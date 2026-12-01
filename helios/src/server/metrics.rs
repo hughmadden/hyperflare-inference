@@ -6,7 +6,7 @@
 
 use std::{
     fmt::Write,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 pub(super) mod scheduler;
@@ -512,6 +512,12 @@ pub(super) struct Metrics {
     host_inbound_rate: AtomicU64,
     host_inbound_waiting: AtomicU64,
     learned_draft_steps: AtomicU64,
+    elastic_enabled: AtomicBool,
+    elastic_expert_slots: AtomicU64,
+    elastic_kv_bands_active: AtomicU64,
+    elastic_transitions: [AtomicU64; 2],
+    elastic_goodput_target_slots: AtomicU64,
+    elastic_relocated_kv_pages: AtomicU64,
 }
 
 impl Metrics {
@@ -523,6 +529,34 @@ impl Metrics {
             speculative: std::array::from_fn(|_| (0..token_capacity).map(|_| RoundMetrics::default()).collect()),
             draft_sources: (0..token_capacity.saturating_sub(1)).map(|_| Default::default()).collect(),
             ..Self::default()
+        }
+    }
+
+    pub(super) fn elastic_state(
+        &self,
+        active_slots: u32,
+        kv_bands_active: usize,
+        goodput_target_slots: u32,
+    ) {
+        self.elastic_enabled.store(true, Ordering::Relaxed);
+        self.elastic_expert_slots
+            .store(u64::from(active_slots), Ordering::Relaxed);
+        self.elastic_kv_bands_active
+            .store(kv_bands_active as u64, Ordering::Relaxed);
+        self.elastic_goodput_target_slots
+            .store(u64::from(goodput_target_slots), Ordering::Relaxed);
+    }
+
+    pub(super) fn elastic_transition(&self, shrink: bool) {
+        self.elastic_enabled.store(true, Ordering::Relaxed);
+        self.elastic_transitions[usize::from(!shrink)].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn elastic_relocated_kv_pages(&self, count: u64) {
+        if count != 0 {
+            self.elastic_enabled.store(true, Ordering::Relaxed);
+            self.elastic_relocated_kv_pages
+                .fetch_add(count, Ordering::Relaxed);
         }
     }
 
@@ -1261,6 +1295,33 @@ impl Metrics {
         }
         if let Some(worker) = self.persistent_worker_snapshot() {
             render_persistent_worker_metrics(&mut text, &worker);
+        }
+        if self.elastic_enabled.load(Ordering::Relaxed) {
+            let _ = writeln!(
+                text,
+                "# HELP flare_elastic_expert_slots Active resident routed expert slots per layer.\n\
+                 # TYPE flare_elastic_expert_slots gauge\n\
+                 flare_elastic_expert_slots {}\n\
+                 # HELP flare_elastic_kv_bands_active Number of elastic VMM bands currently assigned to GPU KV cache.\n\
+                 # TYPE flare_elastic_kv_bands_active gauge\n\
+                 flare_elastic_kv_bands_active {}\n\
+                 # HELP flare_elastic_transitions_total Completed elastic expert-cache transitions by direction.\n\
+                 # TYPE flare_elastic_transitions_total counter\n\
+                 flare_elastic_transitions_total{{dir=\"shrink\"}} {}\n\
+                 flare_elastic_transitions_total{{dir=\"grow\"}} {}\n\
+                 # HELP flare_elastic_goodput_target_slots Target active expert slots selected by the online goodput crossover controller.\n\
+                 # TYPE flare_elastic_goodput_target_slots gauge\n\
+                 flare_elastic_goodput_target_slots {}\n\
+                 # HELP flare_elastic_relocated_kv_pages_total GPU KV pages relocated out of draining elastic bands via device-to-device copy without eviction or preemption.\n\
+                 # TYPE flare_elastic_relocated_kv_pages_total counter\n\
+                 flare_elastic_relocated_kv_pages_total {}",
+                self.elastic_expert_slots.load(Ordering::Relaxed),
+                self.elastic_kv_bands_active.load(Ordering::Relaxed),
+                self.elastic_transitions[0].load(Ordering::Relaxed),
+                self.elastic_transitions[1].load(Ordering::Relaxed),
+                self.elastic_goodput_target_slots.load(Ordering::Relaxed),
+                self.elastic_relocated_kv_pages.load(Ordering::Relaxed),
+            );
         }
         text.push_str("# HELP flare_sampling_graph_launches_total Successful native submissions by captured sampler mode; includes consumption-only prefill.\n# TYPE flare_sampling_graph_launches_total counter\n");
         for (kind, count) in ["prefill", "decode", "resume", "speculative", "mixed"]
@@ -2558,4 +2619,23 @@ fn core_capacity_sizes_metrics_beyond_copy_mask_depth() {
         assert_eq!(metrics.draft_sources[drafts - 1][0][1].load(Ordering::Relaxed), 1);
         assert_eq!(metrics.draft_sources[drafts - 1][1][1].load(Ordering::Relaxed), 0);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn elastic_expert_cache_metrics_render_only_when_enabled() {
+    let metrics = Metrics::new(100, 256, 0, 8);
+    assert!(!metrics.render().contains("flare_elastic_expert_slots"));
+    metrics.elastic_state(256, 3, 256);
+    metrics.elastic_transition(true);
+    metrics.elastic_transition(true);
+    metrics.elastic_transition(false);
+    metrics.elastic_relocated_kv_pages(42);
+    let rendered = metrics.render();
+    assert!(rendered.contains("flare_elastic_expert_slots 256\n"));
+    assert!(rendered.contains("flare_elastic_kv_bands_active 3\n"));
+    assert!(rendered.contains("flare_elastic_transitions_total{dir=\"shrink\"} 2\n"));
+    assert!(rendered.contains("flare_elastic_transitions_total{dir=\"grow\"} 1\n"));
+    assert!(rendered.contains("flare_elastic_goodput_target_slots 256\n"));
+    assert!(rendered.contains("flare_elastic_relocated_kv_pages_total 42\n"));
 }

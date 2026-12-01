@@ -18,7 +18,7 @@ use crate::{
     cuda::{BATCH_BYTES, BATCH_ENTRIES, Event, PinnedHost, Stream},
 };
 
-use super::{ExecutionManifest, GraphKind, DEFAULT_COMPLETION_TOKEN_CAPACITY, REQUEST_LANES, COMPLETION_METADATA_FIELDS, ReadinessIntervals};
+use super::{Dtype, ExecutionManifest, GraphKind, DEFAULT_COMPLETION_TOKEN_CAPACITY, REQUEST_LANES, COMPLETION_METADATA_FIELDS, ReadinessIntervals};
 
 /// Frame-completion wake for threads that would otherwise poll a running frame in a
 /// `sched_yield` loop. On Linux aarch64 cores with FEAT_WFxT (HWCAP2_WFXT, e.g. the Cortex-X925/A725
@@ -914,11 +914,118 @@ impl GraphUploadIndex {
     }
 }
 
+struct ElasticLayerHandles {
+    expert_to_slot: usize,
+    slot_to_expert: usize,
+    slot_last_used: usize,
+    slot_last_used_is_i64: bool,
+    active_slots: usize,
+}
+
+struct ElasticState {
+    num_experts: u32,
+    min_slots: u32,
+    max_slots: u32,
+    active_slots: u32,
+    layers: Vec<ElasticLayerHandles>,
+    staging: PinnedHost,
+    layer_stride: usize,
+    s2e_offset: usize,
+    slu_offset: usize,
+    active_offset: usize,
+}
+
+impl ElasticState {
+    fn new(stream: &Stream, manifest: &ExecutionManifest) -> Result<Option<Self>> {
+        let Some(elastic) = manifest.elastic.as_ref() else {
+            return Ok(None);
+        };
+        let num_experts = elastic.num_experts as usize;
+        let max_slots = elastic.max_slots as usize;
+        let mut layers = Vec::with_capacity(elastic.layers.len());
+        let mut max_slu_elem = 4usize;
+        for &layer in &elastic.layers {
+            let prefix = format!("elastic.L{layer}");
+            let e2s = manifest.buffer(&format!("{prefix}.expert_to_slot"))?;
+            let s2e = manifest.buffer(&format!("{prefix}.slot_to_expert"))?;
+            let slu = manifest.buffer(&format!("{prefix}.slot_last_used"))?;
+            let act = manifest.buffer(&format!("{prefix}.active_slots"))?;
+            if e2s.dtype != Dtype::Int32
+                || e2s.nbytes < num_experts * 4
+                || s2e.dtype != Dtype::Int32
+                || s2e.nbytes < max_slots * 4
+                || act.dtype != Dtype::Int32
+                || act.nbytes < 4
+            {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    format!("elastic layer {layer} metadata buffers have unexpected layout"),
+                ));
+            }
+            let slot_last_used_is_i64 = match slu.dtype {
+                Dtype::Int32 => {
+                    if slu.nbytes < max_slots * 4 {
+                        return Err(Error::execution(
+                            ExecutionError::Manifest,
+                            format!("elastic layer {layer} int32 slot_last_used buffer too small"),
+                        ));
+                    }
+                    false
+                }
+                Dtype::Int64 => {
+                    if slu.nbytes < max_slots * 8 {
+                        return Err(Error::execution(
+                            ExecutionError::Manifest,
+                            format!("elastic layer {layer} int64 slot_last_used buffer too small"),
+                        ));
+                    }
+                    max_slu_elem = 8;
+                    true
+                }
+                other => {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        format!("elastic layer {layer} unsupported slot_last_used dtype {other:?}"),
+                    ));
+                }
+            };
+            layers.push(ElasticLayerHandles {
+                expert_to_slot: e2s.address,
+                slot_to_expert: s2e.address,
+                slot_last_used: slu.address,
+                slot_last_used_is_i64,
+                active_slots: act.address,
+            });
+        }
+        let s2e_offset = (num_experts * 4).div_ceil(8) * 8;
+        let slu_offset = (s2e_offset + max_slots * 4).div_ceil(8) * 8;
+        let active_offset = (slu_offset + max_slots * max_slu_elem).div_ceil(8) * 8;
+        let layer_stride = active_offset + 8;
+        let total_bytes = layer_stride
+            .checked_mul(layers.len().max(1))
+            .ok_or_else(|| Error::execution(ExecutionError::Manifest, "elastic staging overflow"))?;
+        let staging = stream.host_buffer(total_bytes)?;
+        Ok(Some(Self {
+            num_experts: elastic.num_experts,
+            min_slots: elastic.min_slots,
+            max_slots: elastic.max_slots,
+            active_slots: elastic.initial_active_slots,
+            layers,
+            staging,
+            layer_stride,
+            s2e_offset,
+            slu_offset,
+            active_offset,
+        }))
+    }
+}
+
 struct Resources {
     model: Stream,
     copy: Stream,
     frames: [Frame; 2],
     engram: Option<crate::engram::Transfers>,
+    elastic: Option<ElasticState>,
     input_copies: InputCopyBatches,
     wake: Option<CompletionWake>,
 }
@@ -1041,6 +1148,7 @@ impl GraphExecutor {
             .clone()
             .map(|binding| crate::engram::Transfers::new(binding, &manifest))
             .transpose()?;
+        let elastic = ElasticState::new(&model, &manifest)?;
         Ok(Self {
             manifest,
             upload_index,
@@ -1050,6 +1158,7 @@ impl GraphExecutor {
                 copy,
                 frames,
                 engram,
+                elastic,
                 input_copies: InputCopyBatches::new(upload_capacity.saturating_add(2)),
                 wake,
             }),
@@ -1271,6 +1380,353 @@ impl GraphExecutor {
                 .filter(|frame| frame.pending.is_some())
                 .count()
         })
+    }
+
+    /// Shrink active elastic expert slots from `old_active` down to `new_active_slots`.
+    /// Caller must ensure `self.outstanding() == 0` so no graph is in flight.
+    /// Synchronizes the model stream, invalidates every evicted slot in `expert_to_slot`
+    /// and `slot_to_expert`, zeroes `slot_last_used[new..old]`, updates `active_slots`,
+    /// and synchronizes before returning so upper bands can safely be handed to KV cache.
+    pub fn shrink_expert_slots(&mut self, new_active_slots: u32) -> Result<()> {
+        if let Some(error) = &self.poison {
+            return Err(ExecutionError::Poisoned(Failure::caused_by(
+                format!("executor failed: {error}"),
+                error.clone(),
+            ))
+            .into());
+        }
+        if !self.startup_ready {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "startup tuning has not completed",
+            ));
+        }
+        if self.outstanding() != 0 {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "cannot shrink elastic expert slots while frames are outstanding",
+            ));
+        }
+        let resources = self
+            .resources
+            .as_mut()
+            .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
+        let model = &resources.model;
+        let elastic = resources.elastic.as_mut().ok_or_else(|| {
+            Error::execution(
+                ExecutionError::State,
+                "executor has no elastic expert cache configured",
+            )
+        })?;
+        if new_active_slots < elastic.min_slots || new_active_slots > elastic.active_slots {
+            return Err(Error::execution(
+                ExecutionError::State,
+                format!(
+                    "invalid elastic shrink target {new_active_slots} (active={}, min={})",
+                    elastic.active_slots, elastic.min_slots
+                ),
+            ));
+        }
+        if new_active_slots == elastic.active_slots {
+            return Ok(());
+        }
+        let old_active = elastic.active_slots as usize;
+        let new_active = new_active_slots as usize;
+        let num_experts = elastic.num_experts as usize;
+        let max_slots = elastic.max_slots as usize;
+        let layer_stride = elastic.layer_stride;
+        let s2e_offset = elastic.s2e_offset;
+        let slu_offset = elastic.slu_offset;
+        let active_offset = elastic.active_offset;
+        let evicted = old_active - new_active;
+
+        let result = (|| -> Result<()> {
+            model.synchronize()?;
+            for (i, layer) in elastic.layers.iter().enumerate() {
+                let base = i * layer_stride;
+                // SAFETY: `elastic.staging` stays pinned and exclusively borrowed past `synchronize`.
+                unsafe {
+                    model.download_at(
+                        &elastic.staging,
+                        base,
+                        layer.expert_to_slot,
+                        num_experts * 4,
+                    )?;
+                    model.download_at(
+                        &elastic.staging,
+                        base + s2e_offset,
+                        layer.slot_to_expert,
+                        max_slots * 4,
+                    )?;
+                }
+            }
+            model.synchronize()?;
+
+            let neg_one = (-1i32).to_ne_bytes();
+            let active_bytes = (new_active_slots as i32).to_ne_bytes();
+            let bytes = elastic.staging.bytes_mut();
+            for (i, layer) in elastic.layers.iter().enumerate() {
+                let base = i * layer_stride;
+                for s in new_active..old_active {
+                    let s2e_pos = base + s2e_offset + s * 4;
+                    let old_e = i32::from_ne_bytes(bytes[s2e_pos..s2e_pos + 4].try_into().unwrap());
+                    if old_e >= 0 && (old_e as usize) < num_experts {
+                        let e2s_pos = base + (old_e as usize) * 4;
+                        let mapped =
+                            i32::from_ne_bytes(bytes[e2s_pos..e2s_pos + 4].try_into().unwrap());
+                        if mapped == s as i32 {
+                            bytes[e2s_pos..e2s_pos + 4].copy_from_slice(&neg_one);
+                        }
+                    }
+                    bytes[s2e_pos..s2e_pos + 4].copy_from_slice(&neg_one);
+                }
+                let elem = if layer.slot_last_used_is_i64 { 8 } else { 4 };
+                let slu_start = base + slu_offset + new_active * elem;
+                bytes[slu_start..slu_start + evicted * elem].fill(0);
+                bytes[base + active_offset..base + active_offset + 4]
+                    .copy_from_slice(&active_bytes);
+            }
+
+            for (i, layer) in elastic.layers.iter().enumerate() {
+                let base = i * layer_stride;
+                let elem = if layer.slot_last_used_is_i64 { 8 } else { 4 };
+                // SAFETY: `elastic.staging` stays pinned and immutable until `synchronize` completes.
+                unsafe {
+                    model.upload(
+                        layer.expert_to_slot,
+                        &elastic.staging,
+                        base,
+                        num_experts * 4,
+                    )?;
+                    model.upload(
+                        layer.slot_to_expert + new_active * 4,
+                        &elastic.staging,
+                        base + s2e_offset + new_active * 4,
+                        evicted * 4,
+                    )?;
+                    model.upload(
+                        layer.slot_last_used + new_active * elem,
+                        &elastic.staging,
+                        base + slu_offset + new_active * elem,
+                        evicted * elem,
+                    )?;
+                    model.upload(
+                        layer.active_slots,
+                        &elastic.staging,
+                        base + active_offset,
+                        4,
+                    )?;
+                }
+            }
+            model.synchronize()?;
+            elastic.active_slots = new_active_slots;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Grow active elastic expert slots from `old_active` up to `new_active_slots`.
+    /// Caller must ensure `self.outstanding() == 0` and all KV pages in the reclaimed bands
+    /// have drained and fenced. Evicted slots already hold `slot_to_expert == -1` and
+    /// `slot_last_used == 0`, so updating `active_slots` lets kernels self-warm them cleanly.
+    pub fn grow_expert_slots(&mut self, new_active_slots: u32) -> Result<()> {
+        if let Some(error) = &self.poison {
+            return Err(ExecutionError::Poisoned(Failure::caused_by(
+                format!("executor failed: {error}"),
+                error.clone(),
+            ))
+            .into());
+        }
+        if !self.startup_ready {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "startup tuning has not completed",
+            ));
+        }
+        if self.outstanding() != 0 {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "cannot grow elastic expert slots while frames are outstanding",
+            ));
+        }
+        let resources = self
+            .resources
+            .as_mut()
+            .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
+        let model = &resources.model;
+        let elastic = resources.elastic.as_mut().ok_or_else(|| {
+            Error::execution(
+                ExecutionError::State,
+                "executor has no elastic expert cache configured",
+            )
+        })?;
+        if new_active_slots < elastic.active_slots || new_active_slots > elastic.max_slots {
+            return Err(Error::execution(
+                ExecutionError::State,
+                format!(
+                    "invalid elastic grow target {new_active_slots} (active={}, max={})",
+                    elastic.active_slots, elastic.max_slots
+                ),
+            ));
+        }
+        if new_active_slots == elastic.active_slots {
+            return Ok(());
+        }
+        let active_offset = elastic.active_offset;
+        let result = (|| -> Result<()> {
+            let active_bytes = (new_active_slots as i32).to_ne_bytes();
+            elastic.staging.bytes_mut()[active_offset..active_offset + 4]
+                .copy_from_slice(&active_bytes);
+            for layer in &elastic.layers {
+                // SAFETY: `elastic.staging` stays pinned and immutable past `synchronize`.
+                unsafe {
+                    model.upload(
+                        layer.active_slots,
+                        &elastic.staging,
+                        active_offset,
+                        4,
+                    )?;
+                }
+            }
+            model.synchronize()?;
+            elastic.active_slots = new_active_slots;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Relocate GPU KV cache pages via synchronous device-to-device copies across every
+    /// cache plane (`cuMemcpyDtoDAsync_v2` on the model stream).
+    ///
+    /// Caller must ensure `self.outstanding() == 0` and no asynchronous copy-out holds any
+    /// source page. Source and destination sets must be disjoint with unique elements so
+    /// parallel async copies have zero WAR/WAW hazards.
+    pub fn relocate_kv_pages(&mut self, pairs: &[(u32, u32)]) -> Result<()> {
+        if let Some(error) = &self.poison {
+            return Err(ExecutionError::Poisoned(Failure::caused_by(
+                format!("executor failed: {error}"),
+                error.clone(),
+            ))
+            .into());
+        }
+        if !self.startup_ready {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "startup tuning has not completed",
+            ));
+        }
+        if self.outstanding() != 0 {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "cannot relocate KV pages while frames are outstanding",
+            ));
+        }
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let resources = self
+            .resources
+            .as_ref()
+            .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
+        let cache = self.manifest.cache.as_ref().ok_or_else(|| {
+            Error::execution(
+                ExecutionError::State,
+                "executor has no cache geometry configured for KV page relocation",
+            )
+        })?;
+        let mut srcs = std::collections::HashSet::with_capacity(pairs.len());
+        let mut dsts = std::collections::HashSet::with_capacity(pairs.len());
+        for &(src, dst) in pairs {
+            if src == dst {
+                return Err(Error::execution(
+                    ExecutionError::State,
+                    format!("cannot relocate KV page {src} onto itself"),
+                ));
+            }
+            if u64::from(src) >= cache.page_capacity || u64::from(dst) >= cache.page_capacity {
+                return Err(Error::execution(
+                    ExecutionError::State,
+                    format!(
+                        "relocation pair ({src} -> {dst}) exceeds cache page capacity {}",
+                        cache.page_capacity
+                    ),
+                ));
+            }
+            if !srcs.insert(src) {
+                return Err(Error::execution(
+                    ExecutionError::State,
+                    format!("duplicate KV relocation source page {src}"),
+                ));
+            }
+            if !dsts.insert(dst) {
+                return Err(Error::execution(
+                    ExecutionError::State,
+                    format!("duplicate KV relocation destination page {dst}"),
+                ));
+            }
+        }
+        if dsts.iter().any(|dst| srcs.contains(dst)) {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "KV relocation source and destination page sets must be disjoint",
+            ));
+        }
+        let model = &resources.model;
+        let result = (|| -> Result<()> {
+            model.synchronize()?;
+            for plane in &cache.planes {
+                let unit_bytes = usize::try_from(plane.unit_bytes).map_err(|_| {
+                    Error::execution(
+                        ExecutionError::State,
+                        "KV cache plane unit_bytes overflows usize",
+                    )
+                })?;
+                if unit_bytes == 0 {
+                    continue;
+                }
+                for &(src, dst) in pairs {
+                    let src_offset = u64::from(src)
+                        .checked_mul(plane.unit_bytes)
+                        .ok_or_else(|| {
+                            Error::execution(ExecutionError::State, "KV source offset overflow")
+                        })?;
+                    let dst_offset = u64::from(dst)
+                        .checked_mul(plane.unit_bytes)
+                        .ok_or_else(|| {
+                            Error::execution(
+                                ExecutionError::State,
+                                "KV destination offset overflow",
+                            )
+                        })?;
+                    let src_addr = plane.address.checked_add(src_offset).ok_or_else(|| {
+                        Error::execution(ExecutionError::State, "KV source address overflow")
+                    })?;
+                    let dst_addr = plane.address.checked_add(dst_offset).ok_or_else(|| {
+                        Error::execution(ExecutionError::State, "KV destination address overflow")
+                    })?;
+                    // SAFETY: Both `src` and `dst` are validated within `cache.page_capacity`;
+                    // `srcs` and `dsts` are unique and mutually disjoint, and no graph is in flight.
+                    unsafe {
+                        model.copy_dtod_async(dst_addr, src_addr, unit_bytes)?;
+                    }
+                }
+            }
+            model.synchronize()?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Validate a coordinated submission without touching CUDA or advancing its fence.

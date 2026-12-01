@@ -261,6 +261,7 @@ driver! {
     host_free: "cuMemFreeHost"(Handle);
     upload: "cuMemcpyHtoD_v2"(u64, *const c_void, usize);
     upload_async: "cuMemcpyHtoDAsync_v2"(u64, *const c_void, usize, Handle);
+    copy_dtod_async: "cuMemcpyDtoDAsync_v2"(u64, u64, usize, Handle);
     stream_create: "cuStreamCreate"(*mut Handle, c_uint);
     stream_query: "cuStreamQuery"(Handle);
     stream_sync: "cuStreamSynchronize"(Handle);

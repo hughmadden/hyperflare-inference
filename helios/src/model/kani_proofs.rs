@@ -80,6 +80,7 @@ fn completion_fixture(tokens_below_vocabulary: bool) -> CompletionFixture {
                 image_tokens: None,
             },
             core_parameters: Vec::new(),
+            elastic_expert_cache: None,
         },
         identity: [0; 32],
         model_id: String::new(),

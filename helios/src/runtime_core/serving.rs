@@ -196,6 +196,7 @@ impl NativeResources {
             engram: None,
             cache: self.cache.clone(),
             offload: None,
+            elastic: self.elastic.clone(),
             abi_version: execution.abi_version,
             completion_token_capacity: crate::execution::resolve_completion_token_capacity(execution.completion_token_capacity),
             context: self.execution_context() as usize,

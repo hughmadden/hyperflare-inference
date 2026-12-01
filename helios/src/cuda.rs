@@ -965,9 +965,20 @@ impl Stream {
         device: usize,
         nbytes: usize,
     ) -> Result<()> {
+        unsafe { self.download_at(host, 0, device, nbytes) }
+    }
+
+    /// The pinned destination slice at `offset` is not read or reused until this stream completes.
+    pub(crate) unsafe fn download_at(
+        &self,
+        host: &PinnedHost,
+        offset: usize,
+        device: usize,
+        nbytes: usize,
+    ) -> Result<()> {
         self.driver.check("cuMemcpyDtoHAsync_v2", unsafe {
             (self.driver.download)(
-                host.handle as Handle,
+                (host.handle + offset) as Handle,
                 device as u64,
                 nbytes,
                 self.handle as Handle,

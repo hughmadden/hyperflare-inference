@@ -719,6 +719,169 @@ impl PrefixCheckpointCache {
         report
     }
 
+    /// Retire every unpinned cached leaf checkpoint whose subtree owns any page in `pages`.
+    /// Callers must advance completed fences before reusing the retired storage.
+    pub fn evict_overlapping_pages(&mut self, pages: std::ops::Range<u32>) -> EvictionReport {
+        let mut report = EvictionReport::default();
+        if pages.is_empty() {
+            return report;
+        }
+        let overlaps = |tail: &[PageId]| tail.iter().any(|p| pages.contains(&p.0));
+        loop {
+            let mut dirty: HashSet<CheckpointId> = self
+                .nodes
+                .values()
+                .filter(|node| overlaps(&node.tail_pages))
+                .map(|node| node.id)
+                .collect();
+            if dirty.is_empty() {
+                break;
+            }
+            loop {
+                let mut grew = false;
+                for node in self.nodes.values() {
+                    if !dirty.contains(&node.id)
+                        && node.parent.is_some_and(|parent| dirty.contains(&parent))
+                    {
+                        dirty.insert(node.id);
+                        grew = true;
+                    }
+                }
+                if !grew {
+                    break;
+                }
+            }
+            let candidate = self
+                .nodes
+                .values()
+                .filter(|node| {
+                    dirty.contains(&node.id)
+                        && node.ready
+                        && node.pins == 0
+                        && node.child_count == 0
+                })
+                .min_by_key(|node| (node.retention_rank(), node.id))
+                .map(|node| node.id);
+            let Some(id) = candidate else {
+                break;
+            };
+            let retired = self.retire_leaf(id);
+            report.pages_scheduled += retired.pages.len();
+            report.snapshots_scheduled += 1;
+            report.retired.push(retired);
+        }
+        report
+    }
+
+    /// Pages in `pages` currently owned by live or pending-retirement checkpoints.
+    pub fn owned_pages_in_range(&self, pages: std::ops::Range<u32>) -> Vec<PageId> {
+        self.owned_pages
+            .iter()
+            .copied()
+            .filter(|page| pages.contains(&page.0))
+            .collect()
+    }
+
+    /// Sorted unique GPU-ready cached pages inside `pages` that can be safely relocated
+    /// via device-to-device copy.
+    ///
+    /// Skips unready checkpoints, pages pending retirement, and any checkpoint with a
+    /// non-request pin (`node.pins > node.request_pins`, e.g. Selene outbound copy-out or
+    /// host admission ticket parent, which may read the source GPU pages asynchronously).
+    pub fn relocatable_pages_in_range(&self, pages: std::ops::Range<u32>) -> Vec<PageId> {
+        if pages.is_empty() {
+            return Vec::new();
+        }
+        let retired: HashSet<PageId> = self
+            .retirement
+            .iter()
+            .flat_map(|record| record.pages.iter().copied())
+            .collect();
+        let mut out = Vec::new();
+        for node in self.nodes.values() {
+            if !node.ready || node.pins != node.request_pins {
+                continue;
+            }
+            for &page in &node.tail_pages {
+                if pages.contains(&page.0) && !retired.contains(&page) {
+                    out.push(page);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Atomically remap GPU-ready cached page IDs after device-to-device relocation.
+    ///
+    /// Rejects self-mappings, out-of-capacity or already-owned destinations, duplicate
+    /// destinations, pages pending retirement, and pages owned by unready or
+    /// non-request-pinned checkpoints without mutating cache state.
+    pub fn remap_pages(&mut self, mapping: &HashMap<PageId, PageId>) -> Result<()> {
+        if mapping.is_empty() {
+            return Ok(());
+        }
+        let retired: HashSet<PageId> = self
+            .retirement
+            .iter()
+            .flat_map(|record| record.pages.iter().copied())
+            .collect();
+        let mut seen_dst = HashSet::with_capacity(mapping.len());
+        for (&src, &dst) in mapping {
+            if src == dst {
+                return Err("cannot remap a cached page onto itself".into());
+            }
+            if dst.0 >= self.page_capacity {
+                return Err("remapped destination page exceeds cache page capacity".into());
+            }
+            if !self.owned_pages.contains(&src) {
+                return Err("cannot remap a page not owned by the prefix cache".into());
+            }
+            if self.owned_pages.contains(&dst) {
+                return Err("remapped destination page is already owned by the prefix cache".into());
+            }
+            if !seen_dst.insert(dst) {
+                return Err("remapped destination pages must be unique".into());
+            }
+            if retired.contains(&src) {
+                return Err("cannot remap a cached page pending retirement".into());
+            }
+        }
+        let mut matched = 0usize;
+        for node in self.nodes.values() {
+            let eligible = node.ready && node.pins == node.request_pins;
+            for page in &node.tail_pages {
+                if mapping.contains_key(page) {
+                    if !eligible {
+                        return Err(
+                            "cannot remap a page owned by an unready or non-request-pinned checkpoint"
+                                .into(),
+                        );
+                    }
+                    matched += 1;
+                }
+            }
+        }
+        if matched != mapping.len() {
+            return Err("remapped source page was not found in active checkpoints".into());
+        }
+        for node in self.nodes.values_mut() {
+            for page in &mut node.tail_pages {
+                if let Some(&dst) = mapping.get(page) {
+                    *page = dst;
+                }
+            }
+        }
+        for &src in mapping.keys() {
+            self.owned_pages.remove(&src);
+        }
+        for &dst in mapping.values() {
+            self.owned_pages.insert(dst);
+        }
+        Ok(())
+    }
+
     /// What `evict` could retire if `pin(id)` had happened: both of its rules
     /// run to a fixpoint on the pin-adjusted counts, read-only. A node's
     /// unready children count as live; compaction keeps a node's pages (they

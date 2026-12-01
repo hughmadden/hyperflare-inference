@@ -75,6 +75,7 @@ class CoreStorage:
         self.host_regions = []
         self.dynamic_regions = []
         self.persistent_regions = []
+        self.elastic_regions = []
         self._persistent_arena = None
         self._persistent_closed = False
         self._persistent_model_owned = False
@@ -335,12 +336,16 @@ class CoreStorage:
         return self._persistent_arena.empty(shape, stride, dtype, nbytes, alignment)
 
     def close(self):
-        """Release persistent mappings after every referencing graph and tensor has drained."""
-        if not self._persistent_closed:
+        """Release persistent and elastic mappings after every referencing graph and tensor has drained."""
+        open_elastic = [region for region in self.elastic_regions if not region.closed]
+        if not self._persistent_closed or open_elastic:
             self.cuda.call("cuCtxSynchronize")
-            if self._persistent_arena is not None:
-                self._persistent_arena.close()
-            self._persistent_closed = True
+            if not self._persistent_closed:
+                if self._persistent_arena is not None:
+                    self._persistent_arena.close()
+                self._persistent_closed = True
+            for region in reversed(open_elastic):
+                region.close()
 
     def host_allocate(self, name, shape, dtype):
         size = math.prod(shape) * dtype.itemsize
@@ -380,6 +385,34 @@ class CoreStorage:
         return _tensor_from_pointer(address, shape=shape, dtype=dtype,
                                     device=torch.device("cuda", self.device), nbytes=math.prod(shape) * dtype.itemsize)
 
+    def device_allocate_named(self, name: str, shape, dtype):
+        """Allocate a standalone granularity-aligned named device VMM region."""
+        import torch
+        from b12x.sequence._shared.disk_table import _tensor_from_pointer
+
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("elastic storage name must be a nonempty string")
+        if any(region.name == name for region in self.elastic_regions):
+            raise ValueError(f"duplicate elastic storage name {name!r}")
+        raw_bytes = math.prod(shape) * dtype.itemsize
+        if raw_bytes <= 0:
+            raise ValueError("elastic storage must be nonempty")
+        nbytes = (raw_bytes + self.granularity - 1) // self.granularity * self.granularity
+        address = self._device_cursor
+        if address + nbytes > self.DEVICE_BASE + self.RESERVATION_BYTES:
+            raise MemoryError("elastic storage address range exhausted")
+        region = DeviceRegion(self.cuda, address, nbytes, self.device, gpudirect=self.gpudirect)
+        region.name = name
+        self.elastic_regions.append(region)
+        self._device_cursor += nbytes
+        return _tensor_from_pointer(
+            address,
+            shape=shape,
+            dtype=dtype,
+            device=torch.device("cuda", self.device),
+            nbytes=raw_bytes,
+        )
+
     def grow(self, group, units):
         """Back additional units after compiler contexts have exited."""
         for region in self.dynamic_regions:
@@ -408,7 +441,8 @@ class CoreStorage:
             finally:
                 _ACTIVE_STORAGE.reset(self._context_tokens.pop())
         native_error = self.error if kind is None else None
-        if (self._persistent_arena is not None and not self._persistent_model_owned
+        if ((self._persistent_arena is not None or self.elastic_regions)
+                and not self._persistent_model_owned
                 and (kind is not None or native_error is not None)):
             try:
                 self.close()

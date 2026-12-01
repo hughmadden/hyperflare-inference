@@ -109,6 +109,45 @@ pub struct PreparedContract {
     pub frontend: FrontendContract,
     #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
     pub core_parameters: Vec<CoreParameter>,
+    #[cfg_attr(
+        any(feature = "frontend", feature = "runtime-core"),
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub elastic_expert_cache: Option<ElasticExpertCacheContract>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    serde(deny_unknown_fields)
+)]
+pub struct ElasticExpertBandContract {
+    pub band_id: u32,
+    pub slot_start: u32,
+    pub slot_end: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    serde(deny_unknown_fields)
+)]
+pub struct ElasticExpertCacheContract {
+    pub num_experts: u32,
+    pub min_slots: u32,
+    pub max_slots: u32,
+    pub w13_bytes_per_slot: u64,
+    pub w2_bytes_per_slot: u64,
+    pub bands: Vec<ElasticExpertBandContract>,
+    pub layers: Vec<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -949,7 +988,7 @@ mod tests {
             dtype: Dtype::Int32, shape: vec![2], strides: vec![4],
         };
         let mut manifest = ExecutionManifest {
-            engram: None, collectives: None, cache: None, offload: None,
+            engram: None, collectives: None, cache: None, offload: None, elastic: None,
             abi_version: crate::execution::ABI_VERSION, context: 0, device: 0,
             completion_token_capacity: 8,
             max_active: 1, input_frame_bytes: 8,

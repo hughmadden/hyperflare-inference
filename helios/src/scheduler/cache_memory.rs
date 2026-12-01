@@ -6,6 +6,8 @@
 
 //! Mutually exclusive ownership of snapshot aliases and KV page ids.
 
+use std::collections::HashSet;
+
 use super::*;
 
 #[cfg(test)]
@@ -319,7 +321,9 @@ impl RequestScheduler {
             // Eviction only ever returns pages, so the array built once above stays exact
             // and no per-round rescan of the free set is needed.
             for page in reusable.pages {
-                if let Some(slot) = backing.get_mut(page.0 as usize) {
+                if self.page_elastic_refs.get(page.0 as usize).copied().unwrap_or(0) == 0
+                    && let Some(slot) = backing.get_mut(page.0 as usize)
+                {
                     *slot = true;
                 }
             }
@@ -328,10 +332,11 @@ impl RequestScheduler {
                 if let Some(range) = self.snapshot_pages.get(snapshot.0 as usize) {
                     for page in range.clone() {
                         refs[page as usize] -= 1;
-                        if refs[page as usize] == 0 {
-                            if let Some(slot) = backing.get_mut(page as usize) {
-                                *slot = true;
-                            }
+                        if refs[page as usize] == 0
+                            && self.page_elastic_refs[page as usize] == 0
+                            && let Some(slot) = backing.get_mut(page as usize)
+                        {
+                            *slot = true;
                         }
                     }
                 }
@@ -439,6 +444,11 @@ impl RequestScheduler {
                 available[page] = true;
             }
         }
+        for (page, avail) in available.iter_mut().enumerate() {
+            if self.page_elastic_refs[page] != 0 {
+                *avail = false;
+            }
+        }
         (available, snapshots)
     }
 
@@ -487,6 +497,21 @@ impl RequestScheduler {
         .is_some()
     }
 
+    pub(super) fn release_page(&mut self, page: PageId) {
+        let idx = page.0 as usize;
+        if self.page_snapshot_refs.get(idx).copied().unwrap_or(0) == 0
+            && self.page_elastic_refs.get(idx).copied().unwrap_or(0) == 0
+        {
+            self.free_pages.insert(page);
+        }
+    }
+
+    pub(super) fn release_pages(&mut self, pages: impl IntoIterator<Item = PageId>) {
+        for page in pages {
+            self.release_page(page);
+        }
+    }
+
     pub(super) fn release_snapshot(&mut self, id: SnapshotId) {
         assert!(self.free_snapshots.insert(id), "snapshot released twice");
         if let Some(range) = self.snapshot_pages.get(id.0 as usize) {
@@ -495,10 +520,640 @@ impl RequestScheduler {
                 *count = count.checked_sub(1).expect("snapshot alias ownership");
                 if *count == 0 {
                     self.stats.snapshot_backing_pages -= 1;
-                    assert!(self.free_pages.insert(PageId(page)));
+                    if self.page_elastic_refs[page as usize] == 0 {
+                        assert!(self.free_pages.insert(PageId(page)));
+                    }
                 }
             }
         }
+    }
+
+    /// Configure static double-mapped elastic expert-cache bands before admission begins.
+    ///
+    /// Every band with `slot_end <= initial_active_slots` starts in [`elastic::BandState::ExpertsOwned`]
+    /// and has its aliased KV page range refcounted and removed from `free_pages`.
+    pub fn configure_elastic_bands(
+        &mut self,
+        bands: &[crate::execution::ElasticBandSpec],
+        initial_active_slots: u32,
+    ) -> Result<()> {
+        if self.submitted != Fence(0)
+            || self.slots.iter().any(|s| s.request.is_some())
+            || !self.elastic_bands.is_empty()
+        {
+            return Err("elastic bands must be configured once before admission".into());
+        }
+        for band in bands {
+            if band.slot_start >= band.slot_end
+                || band.kv_pages.start > band.kv_pages.end
+                || band.kv_pages.end > self.limits.pages
+            {
+                return Err("elastic band has invalid slot or KV page range".into());
+            }
+            for snap in &self.snapshot_pages {
+                if !snap.is_empty()
+                    && !band.kv_pages.is_empty()
+                    && snap.start < band.kv_pages.end
+                    && band.kv_pages.start < snap.end
+                {
+                    return Err("elastic band KV pages must not overlap snapshot alias pages".into());
+                }
+            }
+        }
+        let mut runtime = Vec::with_capacity(bands.len());
+        for band in bands {
+            let state = if band.slot_end <= initial_active_slots {
+                elastic::BandState::ExpertsOwned
+            } else {
+                elastic::BandState::KvOwned
+            };
+            if state == elastic::BandState::ExpertsOwned {
+                for page in band.kv_pages.clone() {
+                    self.page_elastic_refs[page as usize] += 1;
+                    self.free_pages.remove(&PageId(page));
+                }
+            }
+            runtime.push(elastic::ElasticBandRuntime {
+                band_id: band.band_id,
+                slot_start: band.slot_start,
+                slot_end: band.slot_end,
+                kv_pages: band.kv_pages.clone(),
+                state,
+                draining_since_ns: None,
+            });
+        }
+        self.elastic_bands = runtime;
+        Ok(())
+    }
+
+    pub fn elastic_bands(&self) -> &[elastic::ElasticBandRuntime] {
+        &self.elastic_bands
+    }
+
+    /// Flip an `ExpertsOwned` band to `KvOwned`, decrementing elastic refcounts and inserting
+    /// newly-unreferenced pages into `free_pages`.
+    pub fn unlock_elastic_band(&mut self, band_idx: usize) {
+        let Some(band) = self.elastic_bands.get_mut(band_idx) else {
+            return;
+        };
+        if band.state != elastic::BandState::ExpertsOwned {
+            return;
+        }
+        let range = band.kv_pages.clone();
+        band.state = elastic::BandState::KvOwned;
+        band.draining_since_ns = None;
+        for page in range {
+            let refs = &mut self.page_elastic_refs[page as usize];
+            *refs = refs.checked_sub(1).expect("elastic band refcount underflow");
+            if *refs == 0 && self.page_snapshot_refs[page as usize] == 0 {
+                self.free_pages.insert(PageId(page));
+            }
+        }
+    }
+
+    /// Begin draining a `KvOwned` band so it can be reclaimed for expert weights.
+    /// Locks all pages in the band out of `free_pages` while preserving warm cached prefixes
+    /// so the runtime can relocate them via GPU-to-GPU DtoD copy before falling back to eviction.
+    pub fn begin_drain_elastic_band(&mut self, band_idx: usize, now_ns: u64) -> Result<()> {
+        let Some(band) = self.elastic_bands.get_mut(band_idx) else {
+            return Ok(());
+        };
+        if band.state != elastic::BandState::KvOwned {
+            return Ok(());
+        }
+        let range = band.kv_pages.clone();
+        band.state = elastic::BandState::DrainingForExperts;
+        band.draining_since_ns = Some(now_ns);
+        for page in range {
+            self.page_elastic_refs[page as usize] += 1;
+            self.free_pages.remove(&PageId(page));
+        }
+        Ok(())
+    }
+
+    /// Abort draining a `DrainingForExperts` band back to `KvOwned`, restoring ONLY pages that
+    /// are no longer refcounted and not owned by any live request, checkpoint, ticket, or retirement.
+    pub fn cancel_drain_elastic_band(&mut self, band_idx: usize) {
+        let Some(band) = self.elastic_bands.get(band_idx) else {
+            return;
+        };
+        if band.state != elastic::BandState::DrainingForExperts {
+            return;
+        }
+        let range = band.kv_pages.clone();
+        let occupied = self.band_occupied_bitmap(&range);
+        let band = &mut self.elastic_bands[band_idx];
+        band.state = elastic::BandState::KvOwned;
+        band.draining_since_ns = None;
+        for (offset, page) in range.clone().enumerate() {
+            let refs = &mut self.page_elastic_refs[page as usize];
+            *refs = refs.checked_sub(1).expect("elastic band refcount underflow");
+            if *refs == 0 && self.page_snapshot_refs[page as usize] == 0 && !occupied[offset] {
+                self.free_pages.insert(PageId(page));
+            }
+        }
+    }
+
+    /// Complete draining a `DrainingForExperts` band once all KV pages in it have drained and fenced.
+    pub fn finish_drain_elastic_band(&mut self, band_idx: usize) -> Result<()> {
+        let Some(band) = self.elastic_bands.get(band_idx) else {
+            return Err("elastic band index out of range".into());
+        };
+        if band.state != elastic::BandState::DrainingForExperts {
+            return Err("elastic band is not draining".into());
+        }
+        if self.band_occupied_pages(band_idx) != 0 {
+            return Err("cannot finalize elastic band while KV pages remain occupied".into());
+        }
+        let band = &mut self.elastic_bands[band_idx];
+        band.state = elastic::BandState::ExpertsOwned;
+        band.draining_since_ns = None;
+        Ok(())
+    }
+
+    /// True if any free page strictly below `page_limit` is currently available.
+    pub fn has_free_page_below(&self, page_limit: u32) -> bool {
+        self.free_pages
+            .first()
+            .is_some_and(|page| page.0 < page_limit)
+    }
+
+    /// True if `band_idx` is draining, has at least one lower free page available, and has
+    /// at least one relocatable page held by an active request with in-flight GPU work
+    /// (`pending != 0`). Used to briefly pause new submissions under 2-deep pipelining so
+    /// in-flight steps drain and relocation can proceed without starvation.
+    pub fn band_has_inflight_relocatable(&self, band_idx: usize) -> bool {
+        let Some(band) = self.elastic_bands.get(band_idx) else {
+            return false;
+        };
+        if band.state != elastic::BandState::DrainingForExperts || band.kv_pages.is_empty() {
+            return false;
+        }
+        let range = band.kv_pages.clone();
+        if !self.has_free_page_below(range.start) {
+            return false;
+        }
+        let mut has_inflight_shared = false;
+        for slot in &self.slots {
+            let Some(request) = &slot.request else {
+                continue;
+            };
+            if request.pending == 0 {
+                continue;
+            }
+            if request
+                .reserved_pages
+                .iter()
+                .chain(&request.private_pages)
+                .any(|page| range.contains(&page.0))
+            {
+                return true;
+            }
+            if request.shared_pages.iter().any(|page| range.contains(&page.0)) {
+                has_inflight_shared = true;
+            }
+        }
+        if !has_inflight_shared {
+            return false;
+        }
+        let relocatable_cache: HashSet<PageId> = self
+            .cache
+            .relocatable_pages_in_range(range)
+            .into_iter()
+            .collect();
+        if relocatable_cache.is_empty() {
+            return false;
+        }
+        self.slots.iter().any(|slot| {
+            slot.request.as_ref().is_some_and(|request| {
+                request.pending != 0
+                    && request
+                        .shared_pages
+                        .iter()
+                        .any(|page| relocatable_cache.contains(page))
+            })
+        })
+    }
+
+    /// Plan GPU-to-GPU KV page relocations and unwritten reserved-page swaps out of a
+    /// `DrainingForExperts` band into lower free pages (`< band.kv_pages.start`).
+    ///
+    /// Priority order:
+    /// 1. Active requests' unwritten `reserved_pages` (zero GPU copy).
+    /// 2. Active requests' written `private_pages` (preserves live sessions with zero preemption).
+    /// 3. Relocatable cached prefix pages (preserves both warm prefixes and active `shared_pages`).
+    pub fn plan_relocate_elastic_band(
+        &self,
+        band_idx: usize,
+    ) -> Result<elastic::ElasticRelocationPlan> {
+        let Some(band) = self.elastic_bands.get(band_idx) else {
+            return Ok(elastic::ElasticRelocationPlan::empty(band_idx));
+        };
+        if band.state != elastic::BandState::DrainingForExperts || band.kv_pages.is_empty() {
+            return Ok(elastic::ElasticRelocationPlan::empty(band_idx));
+        }
+        let range = band.kv_pages.clone();
+        // Lowest free pages first; every page in `free_pages` has zero elastic/snapshot refs
+        // and no live request, cache, ticket, or pending-retirement owner.
+        let mut lower_free = self
+            .free_pages
+            .iter()
+            .copied()
+            .take_while(|page| page.0 < range.start);
+
+        let mut blocked_pages: HashSet<PageId> = HashSet::new();
+        for retired in &self.retired {
+            blocked_pages.extend(retired.pages.iter().copied());
+        }
+        for ticket in self.tickets.values() {
+            blocked_pages.extend(ticket.pages.iter().copied());
+        }
+        for retired in self.cache.pending_retirement() {
+            blocked_pages.extend(retired.pages.iter().copied());
+        }
+        for slot in &self.slots {
+            if let Some(request) = &slot.request
+                && request.pending != 0
+            {
+                blocked_pages.extend(
+                    request
+                        .shared_pages
+                        .iter()
+                        .chain(&request.private_pages)
+                        .chain(&request.reserved_pages)
+                        .copied(),
+                );
+            }
+        }
+
+        let mut plan = elastic::ElasticRelocationPlan::empty(band_idx);
+        let mut seen_copy_src: HashSet<PageId> = HashSet::new();
+
+        // Priority 1: Active requests' unwritten `reserved_pages` (free, zero DtoD copy).
+        for (slot_idx, slot) in self.slots.iter().enumerate() {
+            let Some(request) = &slot.request else {
+                continue;
+            };
+            if request.pending != 0 {
+                continue;
+            }
+            let mut swaps = Vec::new();
+            for (vec_idx, &src) in request.reserved_pages.iter().enumerate() {
+                if !range.contains(&src.0) || blocked_pages.contains(&src) {
+                    continue;
+                }
+                let Some(dst) = lower_free.next() else {
+                    break;
+                };
+                swaps.push((vec_idx, src, dst));
+            }
+            if !swaps.is_empty() {
+                plan.reserved_swaps.push((slot_idx, swaps));
+            }
+        }
+
+        // Priority 2: Active requests' written `private_pages` (zero preemption).
+        for (slot_idx, slot) in self.slots.iter().enumerate() {
+            let Some(request) = &slot.request else {
+                continue;
+            };
+            if request.pending != 0 {
+                continue;
+            }
+            let mut remaps = Vec::new();
+            for (vec_idx, &src) in request.private_pages.iter().enumerate() {
+                if !range.contains(&src.0) || blocked_pages.contains(&src) {
+                    continue;
+                }
+                if !seen_copy_src.insert(src) {
+                    continue;
+                }
+                let Some(dst) = lower_free.next() else {
+                    seen_copy_src.remove(&src);
+                    break;
+                };
+                plan.copies.push((src.0, dst.0));
+                remaps.push((vec_idx, src, dst));
+            }
+            if !remaps.is_empty() {
+                plan.private_remaps.push((slot_idx, remaps));
+            }
+        }
+
+        // Priority 3: Cached prefix pages (warm prefixes and active requests' `shared_pages`).
+        for src in self.cache.relocatable_pages_in_range(range.clone()) {
+            if blocked_pages.contains(&src) || !seen_copy_src.insert(src) {
+                continue;
+            }
+            let Some(dst) = lower_free.next() else {
+                seen_copy_src.remove(&src);
+                break;
+            };
+            plan.copies.push((src.0, dst.0));
+            plan.cache_remap.insert(src, dst);
+        }
+
+        Ok(plan)
+    }
+
+    /// Atomically commit a planned elastic KV relocation after GPU DtoD copies synchronize.
+    ///
+    /// Returns the deduplicated list of active request slot indices whose page-table rows
+    /// must be invalidated for full re-upload on their next step.
+    pub fn commit_relocate_elastic_band(
+        &mut self,
+        plan: elastic::ElasticRelocationPlan,
+    ) -> Result<Vec<usize>> {
+        if plan.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(band) = self.elastic_bands.get(plan.band_idx) else {
+            return Err("elastic relocation band index out of range".into());
+        };
+        if band.state != elastic::BandState::DrainingForExperts {
+            return Err("cannot commit relocation for an elastic band that is not draining".into());
+        }
+        let range = band.kv_pages.clone();
+
+        let mut dst_pages: Vec<PageId> =
+            Vec::with_capacity(plan.copies.len() + plan.reserved_swaps.len());
+        let mut seen_dst: HashSet<PageId> = HashSet::new();
+        for &(_, dst) in &plan.copies {
+            let page = PageId(dst);
+            if dst >= range.start || !seen_dst.insert(page) || !self.free_pages.contains(&page) {
+                return Err(
+                    "relocation destination page is no longer free below the draining band".into(),
+                );
+            }
+            dst_pages.push(page);
+        }
+        for (slot_idx, swaps) in &plan.reserved_swaps {
+            let Some(request) = self.slots.get(*slot_idx).and_then(|s| s.request.as_ref()) else {
+                return Err("relocation target request slot is no longer active".into());
+            };
+            if request.pending != 0 {
+                return Err("cannot commit relocation for a request with in-flight GPU work".into());
+            }
+            for &(vec_idx, src, dst) in swaps {
+                if request.reserved_pages.get(vec_idx).copied() != Some(src) {
+                    return Err("relocation reserved page changed before commit".into());
+                }
+                if dst.0 >= range.start
+                    || !seen_dst.insert(dst)
+                    || !self.free_pages.contains(&dst)
+                {
+                    return Err("relocation swap destination page is no longer free".into());
+                }
+                dst_pages.push(dst);
+            }
+        }
+        for (slot_idx, remaps) in &plan.private_remaps {
+            let Some(request) = self.slots.get(*slot_idx).and_then(|s| s.request.as_ref()) else {
+                return Err("relocation target request slot is no longer active".into());
+            };
+            if request.pending != 0 {
+                return Err("cannot commit relocation for a request with in-flight GPU work".into());
+            }
+            for &(vec_idx, src, _dst) in remaps {
+                if request.private_pages.get(vec_idx).copied() != Some(src) {
+                    return Err("relocation private page changed before commit".into());
+                }
+            }
+        }
+
+        if !plan.cache_remap.is_empty() {
+            self.cache.remap_pages(&plan.cache_remap)?;
+        }
+
+        // Remove chosen lower destination pages from `free_pages`. Vacated `src` pages remain
+        // excluded because `band` is in `DrainingForExperts` (`page_elastic_refs >= 1`).
+        for dst in dst_pages {
+            let removed = self.free_pages.remove(&dst);
+            debug_assert!(removed, "validated destination page must remain in free_pages");
+        }
+
+        let mut affected = BTreeSet::new();
+        if !plan.cache_remap.is_empty() {
+            for (slot_idx, slot) in self.slots.iter_mut().enumerate() {
+                let Some(request) = slot.request.as_mut() else {
+                    continue;
+                };
+                let mut touched = false;
+                for page in &mut request.shared_pages {
+                    if let Some(&dst) = plan.cache_remap.get(page) {
+                        *page = dst;
+                        touched = true;
+                    }
+                }
+                if touched {
+                    affected.insert(slot_idx);
+                }
+            }
+        }
+        for (slot_idx, remaps) in plan.private_remaps {
+            let request = self.slots[slot_idx]
+                .request
+                .as_mut()
+                .expect("validated active slot");
+            for (vec_idx, _src, dst) in remaps {
+                request.private_pages[vec_idx] = dst;
+            }
+            affected.insert(slot_idx);
+        }
+        for (slot_idx, swaps) in plan.reserved_swaps {
+            let request = self.slots[slot_idx]
+                .request
+                .as_mut()
+                .expect("validated active slot");
+            for (vec_idx, _src, dst) in swaps {
+                request.reserved_pages[vec_idx] = dst;
+            }
+            affected.insert(slot_idx);
+        }
+
+        Ok(affected.into_iter().collect())
+    }
+
+    /// Evict unpinned cached checkpoints overlapping `band_idx` and rebind any unwritten
+    /// `reserved_pages` of idle active requests out of the draining band into lower free pages.
+    /// Returns `(evicted_checkpoints, affected_slots_for_page_table_invalidation)`.
+    pub fn evict_band_cache_pages(&mut self, band_idx: usize) -> Result<(usize, Vec<usize>)> {
+        let Some(band) = self.elastic_bands.get(band_idx) else {
+            return Ok((0, Vec::new()));
+        };
+        let range = band.kv_pages.clone();
+        let report = self.cache.evict_overlapping_pages(range.clone());
+        let evicted = report.retired.len();
+        if evicted != 0 {
+            self.record_evictions(&report);
+            self.stats.snapshot_evictions += evicted as u64;
+            let update = self.cache.advance_completed(self.completed)?;
+            self.apply_completion(update);
+        }
+        // Swap unwritten reserved_pages out of the draining band into lower free pages (zero preemption!).
+        let mut swapped_slots = Vec::new();
+        for (slot_idx, slot) in self.slots.iter_mut().enumerate() {
+            let Some(request) = slot.request.as_mut() else {
+                continue;
+            };
+            if request.pending != 0 {
+                continue;
+            }
+            let mut touched = false;
+            for page in &mut request.reserved_pages {
+                if range.contains(&page.0) {
+                    if let Some(&lower) = self.free_pages.first()
+                        && lower.0 < range.start
+                    {
+                        let lower = self.free_pages.pop_first().unwrap();
+                        *page = lower;
+                        touched = true;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if touched {
+                swapped_slots.push(slot_idx);
+            }
+        }
+        Ok((evicted, swapped_slots))
+    }
+
+    fn band_occupied_bitmap(&self, range: &std::ops::Range<u32>) -> Vec<bool> {
+        let len = range.len();
+        let mut occupied = vec![false; len];
+        if len == 0 {
+            return occupied;
+        }
+        let start = range.start;
+        let mark = |occupied: &mut [bool], page: PageId| {
+            if range.contains(&page.0) {
+                occupied[(page.0 - start) as usize] = true;
+            }
+        };
+        for page in self.cache.owned_pages_in_range(range.clone()) {
+            mark(&mut occupied, page);
+        }
+        for slot in &self.slots {
+            if let Some(request) = &slot.request {
+                for &page in request
+                    .shared_pages
+                    .iter()
+                    .chain(&request.private_pages)
+                    .chain(&request.reserved_pages)
+                {
+                    mark(&mut occupied, page);
+                }
+            }
+        }
+        for retired in &self.retired {
+            for &page in &retired.pages {
+                mark(&mut occupied, page);
+            }
+        }
+        for ticket in self.tickets.values() {
+            for &page in &ticket.pages {
+                mark(&mut occupied, page);
+            }
+        }
+        for (offset, page) in range.clone().enumerate() {
+            if self.page_snapshot_refs[page as usize] != 0 {
+                occupied[offset] = true;
+            }
+        }
+        occupied
+    }
+
+    /// Count distinct KV pages in `band_idx` still held by active requests, checkpoints,
+    /// pending retirements, inbound tickets, or snapshot aliases.
+    pub fn band_occupied_pages(&self, band_idx: usize) -> usize {
+        let Some(band) = self.elastic_bands.get(band_idx) else {
+            return 0;
+        };
+        self.band_occupied_bitmap(&band.kv_pages)
+            .into_iter()
+            .filter(|&used| used)
+            .count()
+    }
+
+    pub fn band_total_pages(&self, band_idx: usize) -> usize {
+        self.elastic_bands
+            .get(band_idx)
+            .map_or(0, |band| band.kv_pages.len())
+    }
+
+    /// Preempt straggler decode requests holding written KV pages inside a draining band so the
+    /// runtime can park and readmit them onto lower free pages (skipping terminal GPU snapshot
+    /// capture inside the draining band).
+    pub fn evict_straggler_requests_in_band(&mut self, band_idx: usize) -> Result<usize> {
+        let Some(band) = self.elastic_bands.get(band_idx) else {
+            return Ok(0);
+        };
+        if band.state != elastic::BandState::DrainingForExperts {
+            return Ok(0);
+        }
+        let range = band.kv_pages.clone();
+        let victims: Vec<RequestHandle> = self
+            .slots
+            .iter()
+            .filter_map(|slot| slot.request.as_ref())
+            .filter(|request| {
+                request.phase == RequestPhase::Decode
+                    && request.growable_output
+                    && !request.preempted
+                    && request.pending == 0
+                    && request
+                        .private_pages
+                        .iter()
+                        .chain(&request.shared_pages)
+                        .chain(&request.reserved_pages)
+                        .any(|page| range.contains(&page.0))
+            })
+            .map(|request| request.handle)
+            .collect();
+        let mut evicted = 0usize;
+        for handle in victims {
+            let request = self.request_mut(handle)?;
+            request.preempted = true;
+            request.phase = RequestPhase::Finishing;
+            let unused = std::mem::take(&mut request.reserved_pages);
+            self.release_pages(unused);
+            self.stats.preemptions += 1;
+            evicted += 1;
+        }
+        Ok(evicted)
+    }
+
+    /// Snapshot active requests' KV and waiting-prefill demand for [`elastic::ElasticGoodputController`].
+    pub fn active_kv_demand(&self) -> (usize, u64, u64, u64) {
+        let page_tokens = self.capabilities.page_tokens as u64;
+        let mut active_count = 0usize;
+        let mut total_kv_tokens = 0u64;
+        let mut max_request_kv_tokens = 0u64;
+        let mut waiting_prefill_tokens = 0u64;
+        for slot in &self.slots {
+            let Some(request) = &slot.request else {
+                continue;
+            };
+            active_count += 1;
+            let req_pages =
+                (request.shared_pages.len() + request.private_pages.len() + request.reserved_pages.len())
+                    as u64;
+            let req_kv = req_pages
+                .saturating_mul(page_tokens)
+                .max(request.prompt_tokens as u64 + u64::from(request.generated_tokens));
+            total_kv_tokens = total_kv_tokens.saturating_add(req_kv);
+            max_request_kv_tokens = max_request_kv_tokens.max(req_kv);
+            let remaining_prefill = (request.prompt_tokens as u64).saturating_sub(request.consumed_tokens);
+            waiting_prefill_tokens = waiting_prefill_tokens.saturating_add(remaining_prefill);
+        }
+        (
+            active_count,
+            total_kv_tokens,
+            max_request_kv_tokens,
+            waiting_prefill_tokens,
+        )
     }
 }
 #[cfg(test)]
@@ -1670,5 +2325,375 @@ mod tests {
             )
             .and_then(|ids| ids.first().copied())
         );
+    }
+
+    #[test]
+    fn elastic_band_refcounting_protects_straddling_boundary_and_drains_cleanly() {
+        let mut s = super::super::tests::scheduler(2, 24, 4);
+        // Snapshots alias strictly inside base pages [0..8).
+        s.share_snapshot_pages(&[0..4, 4..8, 0..0, 0..0]).unwrap();
+        // Band 1 ([8..17)) and Band 0 ([16..24)) share straddling boundary page 16!
+        let bands = [
+            crate::execution::ElasticBandSpec {
+                band_id: 1,
+                slot_start: 256,
+                slot_end: 352,
+                kv_pages: 8..17,
+            },
+            crate::execution::ElasticBandSpec {
+                band_id: 0,
+                slot_start: 176,
+                slot_end: 256,
+                kv_pages: 16..24,
+            },
+        ];
+        s.configure_elastic_bands(&bands, 352).unwrap();
+        // All 16 elastic pages [8..24) are locked out of free_pages; only base [0..8) remain.
+        assert_eq!(s.free_page_count(), 8);
+        assert_eq!(s.page_elastic_refs[16], 2);
+
+        // Unlock Band 1 (352 -> 256): pages [8..16) enter free_pages, while straddling page 16
+        // stays protected (refcount 2 -> 1) because Band 0 is still ExpertsOwned!
+        s.unlock_elastic_band(0);
+        assert_eq!(s.free_page_count(), 16);
+        assert!(!s.free_pages.contains(&PageId(16)));
+        assert_eq!(s.page_elastic_refs[16], 1);
+
+        // Unlock Band 0 (256 -> 176): straddling page 16 and [17..24) now enter free_pages.
+        s.unlock_elastic_band(1);
+        assert_eq!(s.free_page_count(), 24);
+        assert!(s.free_pages.contains(&PageId(16)));
+        assert_eq!(s.page_elastic_refs[16], 0);
+
+        // Begin drain on Band 0: pages [16..24) leave free_pages immediately.
+        s.begin_drain_elastic_band(1, 100).unwrap();
+        assert_eq!(s.free_page_count(), 16);
+        assert_eq!(s.band_occupied_pages(1), 0);
+
+        // Cancel drain returns unused pages cleanly.
+        s.cancel_drain_elastic_band(1);
+        assert_eq!(s.free_page_count(), 24);
+
+        // Re-drain and finalize to ExpertsOwned.
+        s.begin_drain_elastic_band(1, 200).unwrap();
+        s.finish_drain_elastic_band(1).unwrap();
+        assert_eq!(s.elastic_bands()[1].state, elastic::BandState::ExpertsOwned);
+        assert_eq!(s.free_page_count(), 16);
+    }
+
+    #[test]
+    fn configure_elastic_bands_rejects_snapshot_overlap() {
+        let mut s = super::super::tests::scheduler(1, 16, 2);
+        s.share_snapshot_pages(&[0..8, 4..10]).unwrap();
+        let bands = [crate::execution::ElasticBandSpec {
+            band_id: 0,
+            slot_start: 176,
+            slot_end: 352,
+            kv_pages: 8..16,
+        }];
+        assert!(s.configure_elastic_bands(&bands, 352).is_err());
+    }
+
+    #[test]
+    fn elastic_relocation_preserves_warm_cached_prefixes_and_finishes_drain() {
+        let mut s = super::super::tests::scheduler(2, 16, 4);
+        let bands = [crate::execution::ElasticBandSpec {
+            band_id: 0,
+            slot_start: 176,
+            slot_end: 352,
+            kv_pages: 8..16,
+        }];
+        s.configure_elastic_bands(&bands, 176).unwrap();
+
+        let mut history = PrefixHistory::new([9; 32]);
+        history.append(&(0..128u32).collect::<Vec<_>>(), &[]).unwrap();
+        let snap0 = s.reserve_snapshot(0).unwrap();
+        let snap1 = s.reserve_snapshot(0).unwrap();
+        s.free_pages.remove(&PageId(8));
+        s.free_pages.remove(&PageId(9));
+        let root = s
+            .cache
+            .publish(
+                &history,
+                &Publication {
+                    parent: None,
+                    consumed_tokens: 64,
+                    tail_pages: vec![PageId(8)],
+                    snapshot: StateSnapshot {
+                        id: snap0,
+                        consumed_tokens: 64,
+                    },
+                    ready_after: Fence(0),
+                },
+            )
+            .unwrap()
+            .id();
+        let _child = s
+            .cache
+            .publish(
+                &history,
+                &Publication {
+                    parent: Some(root),
+                    consumed_tokens: 128,
+                    tail_pages: vec![PageId(9)],
+                    snapshot: StateSnapshot {
+                        id: snap1,
+                        consumed_tokens: 128,
+                    },
+                    ready_after: Fence(0),
+                },
+            )
+            .unwrap()
+            .id();
+
+        // begin_drain must NOT eagerly evict warm cached checkpoints.
+        s.begin_drain_elastic_band(0, 100).unwrap();
+        assert_eq!(s.band_occupied_pages(0), 2);
+        assert_eq!(
+            s.cache.lookup(&history).unwrap().pages,
+            vec![PageId(8), PageId(9)]
+        );
+
+        let plan = s.plan_relocate_elastic_band(0).unwrap();
+        assert_eq!(plan.relocated_pages(), 2);
+        assert_eq!(plan.copies, vec![(8, 0), (9, 1)]);
+        assert!(plan.private_remaps.is_empty());
+        assert!(plan.reserved_swaps.is_empty());
+
+        let affected = s.commit_relocate_elastic_band(plan).unwrap();
+        assert!(affected.is_empty());
+        assert_eq!(s.band_occupied_pages(0), 0);
+        assert_eq!(
+            s.cache.lookup(&history).unwrap().pages,
+            vec![PageId(0), PageId(1)]
+        );
+        assert_eq!(s.free_page_count(), 6);
+        s.finish_drain_elastic_band(0).unwrap();
+        assert_eq!(s.elastic_bands()[0].state, elastic::BandState::ExpertsOwned);
+    }
+
+    #[test]
+    fn elastic_relocation_moves_active_request_shared_private_and_reserved_pages_without_preemption()
+    {
+        let mut s = super::super::tests::scheduler(2, 16, 4);
+        let bands = [crate::execution::ElasticBandSpec {
+            band_id: 0,
+            slot_start: 176,
+            slot_end: 352,
+            kv_pages: 8..16,
+        }];
+        s.configure_elastic_bands(&bands, 176).unwrap();
+
+        // Seed a warm 1-page cached prefix on page 8 inside the elastic band.
+        let mut history = PrefixHistory::new([9; 32]);
+        history.append(&(0..64u32).collect::<Vec<_>>(), &[]).unwrap();
+        let snap0 = s.reserve_snapshot(0).unwrap();
+        s.free_pages.remove(&PageId(8));
+        let _prefix = s
+            .cache
+            .publish(
+                &history,
+                &Publication {
+                    parent: None,
+                    consumed_tokens: 64,
+                    tail_pages: vec![PageId(8)],
+                    snapshot: StateSnapshot {
+                        id: snap0,
+                        consumed_tokens: 64,
+                    },
+                    ready_after: Fence(0),
+                },
+            )
+            .unwrap()
+            .id();
+
+        // Temporarily hold lower pages [0..8) so the admitted request's pages land in [9..16).
+        let held_lower: Vec<PageId> = (0..8).map(PageId).collect();
+        for p in &held_lower {
+            assert!(s.free_pages.remove(p));
+        }
+
+        // Request matches the 64-token cached prefix (`shared_pages = [8]`), and reserves
+        // 2 more pages `[9, 10]` for tokens 64..128 + output inside band [8..16).
+        let handle = s.admit(super::super::tests::spec(128, 16)).unwrap();
+        // Move one reserved page into `private_pages` to model an active decode/prefill request
+        // holding all 3 categories (`shared_pages`, `private_pages`, `reserved_pages`) in the band.
+        {
+            let req = s.request_mut(handle).unwrap();
+            let written = req.reserved_pages.pop().unwrap();
+            req.private_pages.push(written);
+            assert_eq!(req.shared_pages, vec![PageId(8)]);
+            assert_eq!(req.private_pages.len(), 1);
+            assert!(!req.reserved_pages.is_empty());
+            assert!(req.private_pages.iter().all(|p| (8..16).contains(&p.0)));
+            assert!(req.reserved_pages.iter().all(|p| (8..16).contains(&p.0)));
+        }
+
+        // Return lower pages [0..8) to `free_pages` and drain band [8..16).
+        s.free_pages.extend(held_lower);
+        s.begin_drain_elastic_band(0, 100).unwrap();
+        let occupied_before = s.band_occupied_pages(0);
+        assert_eq!(occupied_before, 3);
+
+        let plan = s.plan_relocate_elastic_band(0).unwrap();
+        assert_eq!(plan.reserved_swaps.len(), 1);
+        assert_eq!(plan.private_remaps.len(), 1);
+        assert_eq!(plan.cache_remap.len(), 1);
+        // Only written pages (`private` + `cache`) require GPU DtoD copies; `reserved` is free.
+        assert_eq!(plan.relocated_pages(), 2);
+
+        let affected = s.commit_relocate_elastic_band(plan).unwrap();
+        assert_eq!(affected, vec![handle.slot as usize]);
+        assert_eq!(s.band_occupied_pages(0), 0);
+        assert_eq!(s.stats().preemptions, 0);
+        {
+            let req = s.request(handle).unwrap();
+            assert!(req.shared_pages.iter().all(|p| p.0 < 8));
+            assert!(req.private_pages.iter().all(|p| p.0 < 8));
+            assert!(req.reserved_pages.iter().all(|p| p.0 < 8));
+        }
+        s.finish_drain_elastic_band(0).unwrap();
+        assert_eq!(s.elastic_bands()[0].state, elastic::BandState::ExpertsOwned);
+    }
+
+    #[test]
+    fn elastic_relocation_skips_non_request_pinned_checkpoint_until_unpin() {
+        let mut s = super::super::tests::scheduler(1, 16, 4);
+        let bands = [crate::execution::ElasticBandSpec {
+            band_id: 0,
+            slot_start: 176,
+            slot_end: 352,
+            kv_pages: 8..16,
+        }];
+        s.configure_elastic_bands(&bands, 176).unwrap();
+
+        let mut history = PrefixHistory::new([9; 32]);
+        history.append(&(0..64u32).collect::<Vec<_>>(), &[]).unwrap();
+        let snap = s.reserve_snapshot(0).unwrap();
+        s.free_pages.remove(&PageId(8));
+        let id = s
+            .cache
+            .publish(
+                &history,
+                &Publication {
+                    parent: None,
+                    consumed_tokens: 64,
+                    tail_pages: vec![PageId(8)],
+                    snapshot: StateSnapshot {
+                        id: snap,
+                        consumed_tokens: 64,
+                    },
+                    ready_after: Fence(0),
+                },
+            )
+            .unwrap()
+            .id();
+
+        // Simulate Selene outbound copy-out holding a non-request pin (`pins > request_pins`).
+        s.cache.pin(id).unwrap();
+        s.begin_drain_elastic_band(0, 100).unwrap();
+
+        let blocked_plan = s.plan_relocate_elastic_band(0).unwrap();
+        assert!(blocked_plan.is_empty());
+        assert_eq!(s.band_occupied_pages(0), 1);
+
+        // Once Selene copy-out completes (`unpin`), relocation proceeds cleanly.
+        s.cache.unpin(id).unwrap();
+        let plan = s.plan_relocate_elastic_band(0).unwrap();
+        assert_eq!(plan.copies, vec![(8, 0)]);
+        s.commit_relocate_elastic_band(plan).unwrap();
+        assert_eq!(s.band_occupied_pages(0), 0);
+        assert_eq!(s.cache.lookup(&history).unwrap().pages, vec![PageId(0)]);
+        s.finish_drain_elastic_band(0).unwrap();
+    }
+
+    #[test]
+    fn elastic_relocation_partial_lower_free_space_relocates_what_fits_then_allows_fallback_eviction()
+    {
+        let mut s = super::super::tests::scheduler(2, 16, 4);
+        let bands = [crate::execution::ElasticBandSpec {
+            band_id: 0,
+            slot_start: 176,
+            slot_end: 352,
+            kv_pages: 8..16,
+        }];
+        s.configure_elastic_bands(&bands, 176).unwrap();
+
+        // Two independent warm 2-page checkpoints inside band [8..16): A=[8, 9], B=[10, 11].
+        let mut hist_a = PrefixHistory::new([9; 32]);
+        hist_a.append(&(0..128u32).collect::<Vec<_>>(), &[]).unwrap();
+        let mut hist_b = PrefixHistory::new([9; 32]);
+        hist_b
+            .append(&(1000..1128u32).collect::<Vec<_>>(), &[])
+            .unwrap();
+        let snap_a = s.reserve_snapshot(0).unwrap();
+        let snap_b = s.reserve_snapshot(0).unwrap();
+        for p in [8u32, 9, 10, 11] {
+            s.free_pages.remove(&PageId(p));
+        }
+        s.cache
+            .publish(
+                &hist_a,
+                &Publication {
+                    parent: None,
+                    consumed_tokens: 128,
+                    tail_pages: vec![PageId(8), PageId(9)],
+                    snapshot: StateSnapshot {
+                        id: snap_a,
+                        consumed_tokens: 128,
+                    },
+                    ready_after: Fence(0),
+                },
+            )
+            .unwrap();
+        s.cache
+            .publish(
+                &hist_b,
+                &Publication {
+                    parent: None,
+                    consumed_tokens: 128,
+                    tail_pages: vec![PageId(10), PageId(11)],
+                    snapshot: StateSnapshot {
+                        id: snap_b,
+                        consumed_tokens: 128,
+                    },
+                    ready_after: Fence(0),
+                },
+            )
+            .unwrap();
+
+        // Leave only 2 lower free pages `[0, 1]` by occupying `[2..8)`.
+        let held: Vec<PageId> = (2..8).map(PageId).collect();
+        for p in &held {
+            s.free_pages.remove(p);
+        }
+
+        s.begin_drain_elastic_band(0, 100).unwrap();
+        assert_eq!(s.free_page_count(), 2);
+        assert_eq!(s.band_occupied_pages(0), 4);
+
+        // Relocate what fits (pages 8, 9 -> 0, 1), preserving checkpoint A completely.
+        let plan = s.plan_relocate_elastic_band(0).unwrap();
+        assert_eq!(plan.copies, vec![(8, 0), (9, 1)]);
+        s.commit_relocate_elastic_band(plan).unwrap();
+        assert_eq!(s.free_page_count(), 0);
+        assert_eq!(s.band_occupied_pages(0), 2);
+        assert_eq!(
+            s.cache.lookup(&hist_a).unwrap().pages,
+            vec![PageId(0), PageId(1)]
+        );
+
+        // Fallback eviction clears ONLY checkpoint B (`[10, 11]`), leaving relocated A intact!
+        let (evicted, swapped) = s.evict_band_cache_pages(0).unwrap();
+        assert_eq!(evicted, 1);
+        assert!(swapped.is_empty());
+        assert_eq!(s.band_occupied_pages(0), 0);
+        assert_eq!(
+            s.cache.lookup(&hist_a).unwrap().pages,
+            vec![PageId(0), PageId(1)]
+        );
+        assert_eq!(s.cache.lookup(&hist_b).unwrap().checkpoint, None);
+        s.finish_drain_elastic_band(0).unwrap();
+        s.free_pages.extend(held);
     }
 }

@@ -15,6 +15,7 @@ pub use describe::InspectionOptions;
 pub mod address_space;
 mod device_memory;
 pub mod driver;
+mod elastic;
 mod engram;
 #[cfg(test)]
 mod event_tests;
@@ -120,6 +121,8 @@ pub struct NativeResources {
     integrated: bool,
     events: HashMap<String, Handle>,
     cache: Option<flare_selene::CacheGeometry>,
+    elastic_handles: Vec<elastic::ElasticPhysicalHandle>,
+    elastic: Option<crate::execution::ElasticManifest>,
     #[cfg(windows)]
     host_mappings: Vec<(u64, usize)>,
     green_partition: Option<persistent_worker::GreenContextPartition>,
@@ -325,7 +328,7 @@ impl NativeResources {
         let mut owner = unsafe { Self::initialize(&core, ordinal)? };
         unsafe {
             owner.reserve(&core)?;
-            owner.allocate(&core, &phase)?;
+            owner.allocate(&core, &phase, None)?;
             owner.load_payload(files, &core, &phase, 1)?;
             owner.prepare_kernels(files, &core, &phase, None)?;
             owner.prepare_graphs(files, &core, &phase)?;
@@ -416,6 +419,8 @@ impl NativeResources {
                 integrated: integrated != 0,
                 events: HashMap::new(),
                 cache: None,
+                elastic_handles: Vec::new(),
+                elastic: None,
                 #[cfg(windows)]
                 host_mappings: Vec::new(),
                 green_partition: None,
@@ -532,7 +537,15 @@ impl NativeResources {
         Ok(())
     }
 
-    unsafe fn allocate(&mut self, core: &Core, phase: &Phase) -> Result<()> {
+    unsafe fn allocate(
+        &mut self,
+        core: &Core,
+        phase: &Phase,
+        elastic: Option<(
+            &crate::model::contract::ElasticExpertCacheContract,
+            &[crate::model::contract::ElasticExpertBandContract],
+        )>,
+    ) -> Result<()> {
         #[cfg(windows)]
         if self.host_mappings.is_empty() {
             unsafe { self.allocate_host(core)? };
@@ -582,6 +595,24 @@ impl NativeResources {
                             mappings: Vec::new(),
                         },
                     );
+                    continue;
+                }
+                if let Some((spec, bands)) = elastic
+                    && allocation.address.is_some()
+                    && matches!(allocation.memory, Memory::Device)
+                    && let Some((layer, kind)) =
+                        elastic::parse_elastic_allocation_name(&allocation.name)
+                {
+                    let address = allocation.address.unwrap();
+                    self.allocate_elastic_allocation(allocation, layer, kind, spec, bands)?;
+                    self.grant_storage_access(&allocation.name)?;
+                    if allocation.stored_bytes() < allocation.nbytes {
+                        driver.check(
+                            "cuMemsetD8_v2",
+                            (driver.zero)(address, 0, allocation.nbytes),
+                        )?;
+                    }
+                    phase.advance(allocation.nbytes as u64);
                     continue;
                 }
                 let mut base = 0;
@@ -1671,6 +1702,9 @@ impl NativeResources {
                     }
                     (Memory::Peer, _) => {}
                 }
+            }
+            for handle in self.elastic_handles.drain(..) {
+                (self.driver.physical_release)(handle.handle);
             }
             #[cfg(windows)]
             for (address, bytes) in self.host_mappings.drain(..).rev() {

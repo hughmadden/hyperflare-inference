@@ -589,6 +589,11 @@ impl ModelRuntime {
                         error: Some(error),
                     };
                 }
+                let world_size = match &peers {
+                    Some(crate::execution::RankPeers::Threads(ranks)) => ranks.len() + 1,
+                    Some(crate::execution::RankPeers::Processes(peers)) => peers.len() + 1,
+                    None => 1,
+                };
                 // SAFETY: start's caller retains all prepared resources through
                 // confirmed drain. This thread exclusively owns the executor;
                 // construction binds both streams to the manifest's context.
@@ -623,6 +628,13 @@ impl ModelRuntime {
                             scheduler.share_snapshot_pages(&cache.snapshot_pages)
                         }
                         _ => Ok(()),
+                    })
+                    .and_then(|()| match &executor.manifest().elastic {
+                        Some(elastic) => scheduler.configure_elastic_bands(
+                            &elastic.bands,
+                            elastic.initial_active_slots,
+                        ),
+                        None => Ok(()),
                     })
                     .and_then(|()| scheduler.enable_speculation(&worker_config.speculative_widths))
                     .and_then(|()| {
@@ -725,6 +737,7 @@ impl ModelRuntime {
                     queue_capacity,
                 );
                 worker.attach_store(store);
+                worker.attach_elastic(executor.manifest().elastic.as_ref(), world_size);
                 if worker.config.contract.vision.enabled() {
                     worker.image_preparation = Some(ImagePreparation::new(worker_input_store));
                 }
@@ -1073,6 +1086,15 @@ struct CopyoutResources {
     next: Option<(usize, u32, bool)>,
 }
 
+struct ElasticRuntime {
+    controller: crate::scheduler::elastic::ElasticGoodputController,
+    world_size: usize,
+    /// Pending GPU slot adjustment waiting for `executor.outstanding() == 0`: `(is_shrink, target_slots)`.
+    pending_transition: Option<(bool, u32)>,
+    last_eval_ns: u64,
+    last_store_bytes_in: u64,
+}
+
 struct Worker<'a> {
     config: &'a ModelConfig,
     frontend: &'a crate::frontend::Frontend,
@@ -1102,6 +1124,7 @@ struct Worker<'a> {
     preparing_image: Option<RequestHandle>,
     image_preparation_cursor: usize,
     prefill_started: VecDeque<(crate::cache::Fence, std::time::Instant, u64)>,
+    elastic: Option<ElasticRuntime>,
 }
 
 impl<'a> Worker<'a> {
@@ -1138,6 +1161,7 @@ impl<'a> Worker<'a> {
             image_preparation: None,
             preparing_image: None,
             image_preparation_cursor: 0,
+            elastic: None,
         }
     }
 
@@ -1155,10 +1179,14 @@ impl<'a> Worker<'a> {
             }
             progress |= self.publish()?;
             progress |= self.service_store()?;
-            let (step, planned) = self.plan(executor.outstanding())?;
-            progress |= planned;
-            if let Some(step) = step {
-                progress |= self.submit(executor, &step)?;
+            let (elastic_progress, pause_plan) = self.service_elastic(executor)?;
+            progress |= elastic_progress;
+            if !pause_plan {
+                let (step, planned) = self.plan(executor.outstanding())?;
+                progress |= planned;
+                if let Some(step) = step {
+                    progress |= self.submit(executor, &step)?;
+                }
             }
             if progress {
                 self.publish_gauges();
@@ -1251,6 +1279,394 @@ impl<'a> Worker<'a> {
             }
         }
         self.store = store;
+    }
+
+    fn attach_elastic(
+        &mut self,
+        manifest: Option<&crate::execution::ElasticManifest>,
+        world_size: usize,
+    ) {
+        let Some(manifest) = manifest else {
+            return;
+        };
+        let config = crate::scheduler::elastic::ElasticConfig::from_env();
+        let controller =
+            crate::scheduler::elastic::ElasticGoodputController::new(manifest, config);
+        let active = controller.current_slots();
+        let kv_bands = controller.kv_bands_active_for(active);
+        let target = controller.last_goodput_target_slots();
+        self.metrics.elastic_state(active, kv_bands, target);
+        self.elastic = Some(ElasticRuntime {
+            controller,
+            world_size: world_size.max(1),
+            pending_transition: None,
+            last_eval_ns: 0,
+            last_store_bytes_in: 0,
+        });
+    }
+
+    fn clear_blocked_incoming(&mut self) {
+        for incoming in self.pending.iter_mut() {
+            incoming.blocked = None;
+        }
+        for (incoming, _) in self.parked.iter_mut() {
+            incoming.blocked = None;
+        }
+    }
+
+    fn execute_elastic_shrink(
+        &mut self,
+        executor: &mut RankExecutor,
+        elastic: &mut ElasticRuntime,
+        target_slots: u32,
+    ) -> Result<bool> {
+        let current = elastic.controller.current_slots();
+        if target_slots >= current {
+            return Ok(false);
+        }
+        executor.shrink_expert_slots(target_slots)?;
+        let band_count = self.scheduler.elastic_bands().len();
+        for idx in 0..band_count {
+            let band = &self.scheduler.elastic_bands()[idx];
+            if band.slot_start >= target_slots {
+                match band.state {
+                    crate::scheduler::elastic::BandState::ExpertsOwned => {
+                        self.scheduler.unlock_elastic_band(idx);
+                    }
+                    crate::scheduler::elastic::BandState::DrainingForExperts => {
+                        self.scheduler.cancel_drain_elastic_band(idx);
+                    }
+                    crate::scheduler::elastic::BandState::KvOwned => {}
+                }
+            }
+        }
+        elastic.controller.set_current_slots(target_slots);
+        self.clear_blocked_incoming();
+        let kv_bands = elastic.controller.kv_bands_active_for(target_slots);
+        self.metrics.elastic_transition(true);
+        self.metrics.elastic_state(
+            target_slots,
+            kv_bands,
+            elastic.controller.last_goodput_target_slots(),
+        );
+        Ok(true)
+    }
+
+    fn execute_elastic_grow(
+        &mut self,
+        executor: &mut RankExecutor,
+        elastic: &mut ElasticRuntime,
+        target_slots: u32,
+    ) -> Result<bool> {
+        let current = elastic.controller.current_slots();
+        if target_slots <= current {
+            return Ok(false);
+        }
+        // Re-verify maximal contiguous prefix of completely drained bands starting at `current`.
+        let mut ready_slots = current;
+        let mut ready_indices = Vec::new();
+        loop {
+            let next = self
+                .scheduler
+                .elastic_bands()
+                .iter()
+                .enumerate()
+                .find(|(_, band)| {
+                    band.slot_start == ready_slots
+                        && band.slot_end <= target_slots
+                        && band.state == crate::scheduler::elastic::BandState::DrainingForExperts
+                })
+                .map(|(idx, band)| (idx, band.slot_end));
+            let Some((idx, slot_end)) = next else {
+                break;
+            };
+            if self.scheduler.band_occupied_pages(idx) != 0 {
+                break;
+            }
+            ready_indices.push(idx);
+            ready_slots = slot_end;
+        }
+        if ready_slots <= current {
+            return Ok(false);
+        }
+        for idx in ready_indices {
+            self.scheduler.finish_drain_elastic_band(idx)?;
+        }
+        executor.grow_expert_slots(ready_slots)?;
+        elastic.controller.set_current_slots(ready_slots);
+        let kv_bands = elastic.controller.kv_bands_active_for(ready_slots);
+        self.metrics.elastic_transition(false);
+        self.metrics.elastic_state(
+            ready_slots,
+            kv_bands,
+            elastic.controller.last_goodput_target_slots(),
+        );
+        Ok(true)
+    }
+
+    /// Service the online goodput crossover controller and elastic VMM band state machine.
+    /// Returns `(made_progress, pause_new_submissions)`.
+    fn service_elastic(&mut self, executor: &mut RankExecutor) -> Result<(bool, bool)> {
+        let Some(mut elastic) = self.elastic.take() else {
+            return Ok((false, false));
+        };
+        let outcome = self.service_elastic_inner(executor, &mut elastic);
+        self.elastic = Some(elastic);
+        outcome
+    }
+
+    fn service_elastic_inner(
+        &mut self,
+        executor: &mut RankExecutor,
+        elastic: &mut ElasticRuntime,
+    ) -> Result<(bool, bool)> {
+        use crate::scheduler::elastic::{BandState, ElasticDecision, ElasticDemand};
+
+        // 1. Complete any pending GPU slot transition once in-flight steps drain.
+        if let Some((is_shrink, target_slots)) = elastic.pending_transition {
+            if executor.outstanding() > 0 {
+                return Ok((false, true));
+            }
+            elastic.pending_transition = None;
+            let moved = if is_shrink {
+                self.execute_elastic_shrink(executor, elastic, target_slots)?
+            } else {
+                self.execute_elastic_grow(executor, elastic, target_slots)?
+            };
+            return Ok((moved, false));
+        }
+
+        let now_ns = super::observation::monotonic_ns();
+        let has_blocked = self.pending.iter().any(|inc| inc.blocked.is_some())
+            || self.parked.iter().any(|(inc, _)| inc.blocked.is_some());
+        let any_draining = self
+            .scheduler
+            .elastic_bands()
+            .iter()
+            .any(|band| band.state == BandState::DrainingForExperts);
+        const EVAL_INTERVAL_NS: u64 = 250_000_000; // 250 ms normal cadence; instant when blocked
+        if !has_blocked
+            && !any_draining
+            && elastic.last_eval_ns != 0
+            && now_ns.saturating_sub(elastic.last_eval_ns) < EVAL_INTERVAL_NS
+        {
+            return Ok((false, false));
+        }
+        elastic.last_eval_ns = now_ns;
+
+        // 2. Refresh live Selene per-GPU KV bandwidth when real transfers have completed.
+        if let Some(store) = self.store.as_ref() {
+            let stats = store.stats();
+            if stats.bytes_in > elastic.last_store_bytes_in {
+                elastic.last_store_bytes_in = stats.bytes_in;
+                elastic
+                    .controller
+                    .observe_selene_bandwidth(stats.inbound_rate / elastic.world_size as f64);
+            }
+        }
+
+        // 3. Build instantaneous demand snapshot across active + queued requests.
+        let (active_count, mut total_kv_tokens, mut max_request_kv_tokens, mut waiting_prefill_tokens) =
+            self.scheduler.active_kv_demand();
+        let mut total_concurrency = active_count;
+        let page_tokens = self.config.contract.cache.page_tokens as u64;
+        let max_seq = self.config.limits.max_sequence_tokens as u64;
+        for incoming in self
+            .pending
+            .iter()
+            .chain(self.parked.iter().map(|(inc, _)| inc))
+        {
+            total_concurrency += 1;
+            let prompt_len = incoming.prompt.tokens.len() as u64;
+            let req_kv = prompt_len.saturating_add(page_tokens).min(max_seq);
+            total_kv_tokens = total_kv_tokens.saturating_add(req_kv);
+            max_request_kv_tokens = max_request_kv_tokens.max(req_kv);
+            waiting_prefill_tokens = waiting_prefill_tokens.saturating_add(prompt_len);
+        }
+        let decode_width = self.config.speculative_widths.last().copied().unwrap_or(1) as u64;
+        let demand = ElasticDemand {
+            total_concurrency,
+            active_concurrency: active_count,
+            max_concurrency: self.config.limits.max_active,
+            total_kv_tokens,
+            max_request_kv_tokens,
+            waiting_prefill_tokens,
+            active_decode_budget_tokens: (active_count as u64).saturating_mul(decode_width),
+            mean_output_tokens_override: None,
+        };
+
+        let mut progress = false;
+        let current_slots = elastic.controller.current_slots();
+        let decision = elastic.controller.evaluate(&demand, now_ns);
+        let goodput_target = match decision {
+            ElasticDecision::Hold { goodput_target_slots }
+            | ElasticDecision::Shrink { goodput_target_slots, .. }
+            | ElasticDecision::Grow { goodput_target_slots, .. } => goodput_target_slots,
+        };
+        self.metrics.elastic_state(
+            current_slots,
+            elastic.controller.kv_bands_active_for(current_slots),
+            goodput_target,
+        );
+
+        match decision {
+            ElasticDecision::Shrink { target_slots, .. } => {
+                // Cancel any active drains first so those KV pages return immediately.
+                let band_count = self.scheduler.elastic_bands().len();
+                for idx in 0..band_count {
+                    if self.scheduler.elastic_bands()[idx].state == BandState::DrainingForExperts {
+                        self.scheduler.cancel_drain_elastic_band(idx);
+                        progress = true;
+                    }
+                }
+                if progress {
+                    self.clear_blocked_incoming();
+                }
+                if executor.outstanding() == 0 {
+                    progress |= self.execute_elastic_shrink(executor, elastic, target_slots)?;
+                    return Ok((progress, false));
+                }
+                elastic.pending_transition = Some((true, target_slots));
+                return Ok((progress, true));
+            }
+            ElasticDecision::Grow { target_slots, .. } => {
+                let band_count = self.scheduler.elastic_bands().len();
+                for idx in 0..band_count {
+                    let (slot_start, slot_end, state) = {
+                        let b = &self.scheduler.elastic_bands()[idx];
+                        (b.slot_start, b.slot_end, b.state)
+                    };
+                    if slot_start >= current_slots && slot_end <= target_slots {
+                        if state == BandState::KvOwned {
+                            self.scheduler.begin_drain_elastic_band(idx, now_ns)?;
+                            progress = true;
+                        }
+                    } else if slot_end > target_slots && state == BandState::DrainingForExperts {
+                        self.scheduler.cancel_drain_elastic_band(idx);
+                        self.clear_blocked_incoming();
+                        progress = true;
+                    }
+                }
+            }
+            ElasticDecision::Hold { goodput_target_slots } => {
+                // If demand rose above a draining band, abort its drain immediately so KV stays responsive.
+                let band_count = self.scheduler.elastic_bands().len();
+                for idx in 0..band_count {
+                    let (slot_end, state) = {
+                        let b = &self.scheduler.elastic_bands()[idx];
+                        (b.slot_end, b.state)
+                    };
+                    if state == BandState::DrainingForExperts && slot_end > goodput_target_slots {
+                        self.scheduler.cancel_drain_elastic_band(idx);
+                        self.clear_blocked_incoming();
+                        progress = true;
+                    }
+                }
+            }
+        }
+
+        // 4. Advance any active band drains in contiguous reclaim order (lowest `slot_start` /
+        // highest `kv_pages` first): relocate warm cached + active KV pages via GPU DtoD copy
+        // before falling back to cache eviction or straggler preemption.
+        let band_count = self.scheduler.elastic_bands().len();
+        for idx in (0..band_count).rev() {
+            if self.scheduler.elastic_bands()[idx].state != BandState::DrainingForExperts {
+                continue;
+            }
+            let plan = self.scheduler.plan_relocate_elastic_band(idx)?;
+            if !plan.is_empty() {
+                if executor.outstanding() > 0 {
+                    // Pause new submissions so in-flight GPU steps drain (~15 ms) before DtoD copy.
+                    return Ok((progress, true));
+                }
+                if !plan.copies.is_empty() {
+                    executor.relocate_kv_pages(&plan.copies)?;
+                }
+                let copied = plan.relocated_pages() as u64;
+                let affected_slots = self.scheduler.commit_relocate_elastic_band(plan)?;
+                if let Some(inputs) = self.inputs.as_mut() {
+                    for slot in affected_slots {
+                        inputs.invalidate_page_table_slot(slot);
+                    }
+                }
+                if copied > 0 {
+                    self.metrics.elastic_relocated_kv_pages(copied);
+                }
+                progress = true;
+            } else if executor.outstanding() > 0
+                && self.scheduler.band_has_inflight_relocatable(idx)
+            {
+                // Under 2-deep pipelining an actively decoding request may always have `pending > 0`;
+                // briefly pause new submissions so its in-flight frames finish and its pages can
+                // relocate without preemption.
+                return Ok((progress, true));
+            }
+            // Fall back to evicting unpinned cached checkpoints ONLY when the band still holds
+            // pages AND lower free pages are exhausted (cannot relocate without freeing space).
+            let band_start = self.scheduler.elastic_bands()[idx].kv_pages.start;
+            if self.scheduler.band_occupied_pages(idx) > 0
+                && !self.scheduler.has_free_page_below(band_start)
+            {
+                let (evicted, swapped_slots) = self.scheduler.evict_band_cache_pages(idx)?;
+                if let Some(inputs) = self.inputs.as_mut() {
+                    for slot in swapped_slots {
+                        inputs.invalidate_page_table_slot(slot);
+                    }
+                }
+                if evicted > 0 {
+                    progress = true;
+                }
+            }
+        }
+        // Reclaim contiguously upward starting from `current_slots` (Band 0 -> Band 1 -> ... -> Band 5).
+        let mut ready_slots = current_slots;
+        let mut blocking_band: Option<(usize, usize)> = None;
+        loop {
+            let next = self
+                .scheduler
+                .elastic_bands()
+                .iter()
+                .enumerate()
+                .find(|(_, band)| {
+                    band.slot_start == ready_slots
+                        && band.state == BandState::DrainingForExperts
+                })
+                .map(|(idx, band)| (idx, band.slot_end));
+            let Some((idx, slot_end)) = next else {
+                break;
+            };
+            let occupied = self.scheduler.band_occupied_pages(idx);
+            if occupied == 0 {
+                ready_slots = slot_end;
+            } else {
+                blocking_band = Some((idx, occupied));
+                break;
+            }
+        }
+        if ready_slots > current_slots {
+            if executor.outstanding() == 0 {
+                progress |= self.execute_elastic_grow(executor, elastic, ready_slots)?;
+                return Ok((progress, false));
+            }
+            elastic.pending_transition = Some((false, ready_slots));
+            return Ok((progress, true));
+        }
+        if let Some((idx, occupied)) = blocking_band {
+            let total = self.scheduler.band_total_pages(idx);
+            let draining_since = self.scheduler.elastic_bands()[idx]
+                .draining_since_ns
+                .unwrap_or(now_ns);
+            let lower_free = self.scheduler.free_page_count();
+            if total > 0
+                && occupied.saturating_mul(20) < total
+                && lower_free >= occupied
+                && now_ns.saturating_sub(draining_since) >= elastic.controller.straggler_hold_ns()
+                && self.scheduler.evict_straggler_requests_in_band(idx)? > 0
+            {
+                progress = true;
+            }
+        }
+        Ok((progress, false))
     }
 
     /// Queue arriving requests, starting each one's pool lookup so its answer is
@@ -1759,6 +2175,24 @@ impl<'a> Worker<'a> {
         self.metrics
             .progress(prefill, generated.len(), accepted, draft_rounds,
                 verification_drafts, verification_rounds);
+        if let Some(elastic) = self.elastic.as_mut()
+            && let Some(step_ns) = crate::scheduler::observed_duration_ns(completion.timing)
+            && step_ns > 0
+        {
+            let secs = step_ns as f64 * 1e-9;
+            let active_slots = elastic.controller.current_slots();
+            if prefill > 0 && generated.is_empty() {
+                elastic
+                    .controller
+                    .observe_prefill(active_slots, prefill as f64 / secs);
+            } else if !generated.is_empty() && prefill == 0 {
+                elastic.controller.observe_decode(
+                    active_slots,
+                    measured_step.lanes.len(),
+                    generated.len() as f64 / secs,
+                );
+            }
+        }
         if kind.samples() {
             self.metrics.model_step(prefill + generated.len() as u64);
         }
@@ -1915,6 +2349,9 @@ impl<'a> Worker<'a> {
                             output_limit: false,
                         },
                     );
+                    if let Some(elastic) = self.elastic.as_mut() {
+                        elastic.controller.observe_output_tokens(generated_tokens);
+                    }
                     request
                         .incoming
                         .emit(GenerationEvent::Finished {
@@ -2080,6 +2517,9 @@ impl<'a> Worker<'a> {
                                 output_limit: reason == "length",
                             },
                         );
+                        if let Some(elastic) = self.elastic.as_mut() {
+                            elastic.controller.observe_output_tokens(generated_tokens);
+                        }
                         for token in request.stops.finish() {
                             request
                                 .incoming

@@ -8,6 +8,7 @@
 
 mod cost;
 mod checkpoints;
+pub mod elastic;
 pub use checkpoints::CheckpointAccounting;
 mod learning;
 mod policy;
@@ -669,6 +670,8 @@ pub struct RequestScheduler {
     free_snapshots: BTreeSet<SnapshotId>,
     snapshot_pages: Vec<std::ops::Range<u32>>,
     page_snapshot_refs: Vec<u32>,
+    elastic_bands: Vec<elastic::ElasticBandRuntime>,
+    page_elastic_refs: Vec<u32>,
     retired: Vec<RetiredRequest>,
     submissions: BTreeMap<Fence, Submission>,
     completed: Fence,
@@ -765,6 +768,8 @@ impl RequestScheduler {
             free_snapshots: (0..limits.snapshots).map(SnapshotId).collect(),
             snapshot_pages: Vec::new(),
             page_snapshot_refs: vec![0; limits.pages as usize],
+            elastic_bands: Vec::new(),
+            page_elastic_refs: vec![0; limits.pages as usize],
             retired: Vec::new(),
             submissions: BTreeMap::new(),
             completed: Fence(0),
@@ -1677,7 +1682,7 @@ impl RequestScheduler {
             return Ok(());
         }
         let unused = std::mem::take(&mut request.reserved_pages);
-        self.free_pages.extend(unused);
+        self.release_pages(unused);
         if let Some(snapshot) = self.retain_snapshot()? {
             let request = self.request_mut(handle)?;
             request.terminal_snapshot = Some(snapshot);
@@ -2114,7 +2119,7 @@ impl RequestScheduler {
         let (id, ready) = match result {
             PublishResult::Created { id, ready } => (id, ready),
             PublishResult::Existing { id, ready } => {
-                self.free_pages.extend(ticket.pages.iter().copied());
+                self.release_pages(ticket.pages.iter().copied());
                 self.release_snapshot(ticket.snapshot);
                 (id, ready)
             }
@@ -2153,7 +2158,7 @@ impl RequestScheduler {
     }
 
     fn fail_ticket(&mut self, ticket: Ticket) -> Result<Vec<RequestHandle>> {
-        self.free_pages.extend(ticket.pages);
+        self.release_pages(ticket.pages);
         self.release_snapshot(ticket.snapshot);
         if let Some(parent) = ticket.parent {
             self.cache.unpin(parent)?;
@@ -2268,7 +2273,7 @@ impl RequestScheduler {
         for id in update.published {
             self.record_publication(id);
         }
-        self.free_pages.extend(update.reusable.pages);
+        self.release_pages(update.reusable.pages);
         for snapshot in update.reusable.snapshots {
             self.release_snapshot(snapshot);
         }
@@ -2441,14 +2446,15 @@ impl RequestScheduler {
             // Unsubmitted page reservations may be rebound around the snapshot's backing pages.
             let pages = std::mem::take(&mut self.request_mut(handle)?.reserved_pages);
             let count = pages.len();
-            self.free_pages.extend(pages);
+            self.release_pages(pages);
             let resources = self.ensure_resources(count, 1);
             let snapshot = if resources.is_ok() {
                 self.reserve_snapshot(count)
             } else {
                 None
             };
-            let mut reserved: Vec<_> = (0..count)
+            let take = count.min(self.free_pages.len());
+            let mut reserved: Vec<_> = (0..take)
                 .map(|_| self.free_pages.pop_first().unwrap())
                 .collect();
             reserved.reverse();
@@ -3193,7 +3199,7 @@ impl RequestScheduler {
                 let request = self.request_mut(handle)?;
                 if request.pending == 0 {
                     let unused = std::mem::take(&mut request.reserved_pages);
-                    self.free_pages.extend(unused);
+                    self.release_pages(unused);
                 }
             }
             let armed = if matches!(kind, Some(BoundaryKind::ConditionedWindow)) { None }
@@ -3337,7 +3343,7 @@ impl RequestScheduler {
                 if let Some(slot) = retired.image_slot {
                     self.free_image_slots.insert(slot);
                 }
-                self.free_pages.extend(retired.pages);
+                self.release_pages(retired.pages);
                 for snapshot in retired.snapshots.into_iter().flatten() {
                     self.release_snapshot(snapshot);
                 }

@@ -520,6 +520,17 @@ fn capacities(
     Ok((execution + cached, low, cached))
 }
 
+struct ElasticCachePlan<'a> {
+    spec: &'a crate::model::contract::ElasticExpertCacheContract,
+    bands_yield_order: Vec<crate::model::contract::ElasticExpertBandContract>,
+    band_bytes: Vec<u64>,
+    base_bytes_aligned: u64,
+    snapshot_pages_cap: u64,
+    elastic_start_page: u64,
+    total_mapped_bytes: u64,
+    initial_active_slots: u32,
+}
+
 impl NativeModel {
     /// Refuse an occupied limit smaller than the known fixed model storage before loading it.
     pub(super) unsafe fn check_memory_limit(
@@ -944,13 +955,84 @@ impl NativeModel {
         } else {
             0
         };
+        let virtual_pages = cores
+            .iter()
+            .flat_map(|p| &p.allocations)
+            .filter_map(|a| a.sizing.as_ref().filter(|s| s.capacity == 1))
+            .map(|s| s.maximum)
+            .min()
+            .unwrap();
+        let elastic_setup = if let Some(elastic_spec) = contract.elastic_expert_cache.as_ref() {
+            let bands_yield_order = super::elastic::validate_contract(elastic_spec)?;
+            let mut kv_geometry: Option<(u64, u64, u64)> = None;
+            for core in cores.iter() {
+                let kv_allocs: Vec<_> = core
+                    .allocations
+                    .iter()
+                    .filter(|a| a.sizing.as_ref().is_some_and(|s| s.capacity == 1))
+                    .collect();
+                if kv_allocs.len() != 1 {
+                    return Err(invalid(
+                        "elastic expert cache requires a single paged KV cache plane",
+                    ));
+                }
+                let kv = kv_allocs[0];
+                let sizing = kv.sizing.as_ref().unwrap();
+                let tuple = (sizing.unit_bytes, kv.alignment as u64, kv.extent() as u64);
+                if let Some(prev) = kv_geometry {
+                    if prev != tuple {
+                        return Err(invalid(
+                            "ranks disagree on paged KV cache geometry for elastic expert cache",
+                        ));
+                    }
+                } else {
+                    kv_geometry = Some(tuple);
+                }
+            }
+            let (plane0_unit_bytes, plane0_alignment, plane0_extent) = kv_geometry.unwrap();
+            let (band_bytes, elastic_total_bytes) = super::elastic::band_byte_totals(
+                &self.ranks,
+                &bands_yield_order,
+                plane0_alignment,
+            )?;
+            if elastic_total_bytes >= plane0_extent {
+                return Err(invalid(
+                    "paged KV virtual extent cannot fit elastic expert bands",
+                ));
+            }
+            let max_base_bytes =
+                (plane0_extent - elastic_total_bytes) / plane0_alignment * plane0_alignment;
+            let max_base_pages = max_base_bytes / plane0_unit_bytes;
+            let elastic_pages = elastic_total_bytes / plane0_unit_bytes;
+            let base_max = ceiling.map_or(max_base_pages, |limit| limit.maximum.min(max_base_pages));
+            let base_min = minimum_pages.saturating_sub(elastic_pages).max(1).min(base_max);
+            Some((
+                elastic_spec,
+                bands_yield_order,
+                band_bytes,
+                elastic_total_bytes,
+                plane0_unit_bytes,
+                plane0_alignment,
+                max_base_bytes,
+                PageLimit {
+                    minimum: base_min,
+                    maximum: base_max,
+                },
+            ))
+        } else {
+            None
+        };
+        let planning_ceiling = elastic_setup
+            .as_ref()
+            .map(|setup| setup.7)
+            .or(ceiling);
         let (local_rows, local_pages, _) = capacities(
             cores,
             &available,
             active as u64,
             width,
             page_tokens,
-            ceiling,
+            planning_ceiling,
             |rank, pages| {
                 let Some(layout) = &capture_layout else {
                     return Some(0);
@@ -962,14 +1044,73 @@ impl NativeModel {
         // Fewer pages only shrink KV, and fewer rows only the snapshot slots aliased into it, so
         // the smallest capacity any rank can back fits every rank. Snapshot rows need no
         // dedicated backing; the alias layout below rejects rows the agreed pages cannot back.
-        let (rows, pages) = agree.caches((local_rows, local_pages))?;
-        let virtual_pages = cores
-            .iter()
-            .flat_map(|p| &p.allocations)
-            .filter_map(|a| a.sizing.as_ref().filter(|s| s.capacity == 1))
-            .map(|s| s.maximum)
-            .min()
-            .unwrap();
+        let (mut rows, agreed_base_pages) = agree.caches((local_rows, local_pages))?;
+        let execution = 1 + active as u64 * width;
+        if rows > local_rows || agreed_base_pages > local_pages || rows < execution {
+            return Err(invalid(
+                "ranks agreed on a cache capacity this rank cannot back",
+            ));
+        }
+        let (pages, elastic_plan) = if let Some((
+            elastic_spec,
+            bands_yield_order,
+            band_bytes,
+            elastic_total_bytes,
+            plane0_unit_bytes,
+            plane0_alignment,
+            max_base_bytes,
+            _,
+        )) = elastic_setup
+        {
+            let base_bytes_aligned = ((agreed_base_pages * plane0_unit_bytes)
+                .div_ceil(plane0_alignment)
+                * plane0_alignment)
+                .min(max_base_bytes);
+            let total_mapped_bytes = base_bytes_aligned
+                .checked_add(elastic_total_bytes)
+                .ok_or_else(|| invalid("elastic KV cache mapped size overflow"))?;
+            let mut total_pages = (total_mapped_bytes / plane0_unit_bytes).min(virtual_pages);
+            if let Some(limit) = ceiling {
+                total_pages = total_pages.min(limit.maximum);
+            }
+            if total_pages < minimum_pages {
+                return Err(invalid(format!(
+                    "elastic KV capacity ({total_pages} pages) is below minimum required ({minimum_pages} pages)"
+                )));
+            }
+            let elastic_start_page = base_bytes_aligned / plane0_unit_bytes;
+            let snapshot_limit_bytes =
+                (elastic_start_page * plane0_unit_bytes) / plane0_alignment * plane0_alignment;
+            let snapshot_pages_cap = snapshot_limit_bytes / plane0_unit_bytes;
+            let snapshot_backed_bytes =
+                (snapshot_pages_cap * plane0_unit_bytes).div_ceil(plane0_alignment)
+                    * plane0_alignment;
+            // Ensure continuation snapshots alias strictly inside [0 .. snapshot_backed_bytes)
+            // so no snapshot row can ever conflict with an elastic expert band.
+            for core in cores.iter() {
+                let allowed_row_bytes = bytes(core, 0, execution)? + snapshot_backed_bytes;
+                while rows > execution && bytes(core, 0, rows)? > allowed_row_bytes {
+                    rows -= 1;
+                }
+            }
+            let initial_active_slots =
+                super::elastic::resolve_initial_active_slots(elastic_spec, &bands_yield_order)?;
+            (
+                total_pages,
+                Some(ElasticCachePlan {
+                    spec: elastic_spec,
+                    bands_yield_order,
+                    band_bytes,
+                    base_bytes_aligned,
+                    snapshot_pages_cap,
+                    elastic_start_page,
+                    total_mapped_bytes,
+                    initial_active_slots,
+                }),
+            )
+        } else {
+            (agreed_base_pages, None)
+        };
         let limiting = if ceiling.is_some_and(|limit| pages == limit.maximum) {
             options.kv_cache_limit.to_string()
         } else if pages == virtual_pages {
@@ -1014,13 +1155,19 @@ impl NativeModel {
                 summary.push_str(&format!(" · KV capped at {active} contexts"));
             }
         }
-        let execution = 1 + active as u64 * width;
-        if rows > local_rows || pages > local_pages || rows < execution {
-            return Err(invalid(
-                "ranks agreed on a cache capacity this rank cannot back",
+        if let Some(plan) = &elastic_plan {
+            summary.push_str(&format!(
+                " · {pages} max KV pages ({} base + {} elastic) · {} shared snapshot slots",
+                plan.elastic_start_page,
+                pages.saturating_sub(plan.elastic_start_page),
+                rows - execution
+            ));
+        } else {
+            summary.push_str(&format!(
+                " · {pages} KV pages · {} shared snapshot slots",
+                rows - execution
             ));
         }
-        summary.push_str(&format!(" · {pages} KV pages · {} shared snapshot slots", rows - execution));
         progress.phase("Plan cache", None).finish(summary);
         unsafe {
             self.allocate_cache_capacity(
@@ -1033,6 +1180,7 @@ impl NativeModel {
                 pages,
                 execution,
                 &limiting,
+                elastic_plan.as_ref(),
             )
         }
     }
@@ -1049,21 +1197,23 @@ impl NativeModel {
         pages: u64,
         execution: u64,
         limiting: &str,
+        elastic_plan: Option<&ElasticCachePlan<'_>>,
     ) -> Result<()> {
         let snapshots = rows - execution;
         // Scheduler page ids count the model contract's tokens per page, which
         // exceeds the physical page when pages are sharded across ranks.
         let logical_page_tokens = contract.cache.page_tokens as u64;
-        let mut geometry = cores
+        let layout_pages = elastic_plan.map_or(pages, |plan| plan.snapshot_pages_cap);
+        let mut layout_geometry = cores
             .iter()
-            .map(|core| cache_geometry(core, logical_page_tokens, rows, pages, codec_layout))
+            .map(|core| cache_geometry(core, logical_page_tokens, rows, layout_pages, codec_layout))
             .collect::<Result<Vec<_>>>()?;
-        for g in &mut geometry {
+        for g in &mut layout_geometry {
             g.placement = compression;
         }
         let mut layouts = cores
             .iter()
-            .zip(&geometry)
+            .zip(&layout_geometry)
             .map(|(core, geometry)| {
                 let alignment = |name: &str| {
                     core.allocations
@@ -1085,7 +1235,7 @@ impl NativeModel {
             })
             .collect::<Result<Vec<_>>>()?;
         let (original, planned) = super::cache_memory::compact_cache_layouts(
-            &self.ranks, &geometry, &mut layouts, execution,
+            &self.ranks, &layout_geometry, &mut layouts, execution,
             super::cache_memory::local_handle_limit(std::env::consts::OS, self.cluster().is_some()),
         )?;
         if original != planned {
@@ -1093,6 +1243,12 @@ impl NativeModel {
                 "{original} → {planned} estimated VMM handles across {} local GPUs",
                 self.ranks.len(),
             ));
+        }
+        if let Some(plan) = elastic_plan {
+            let elastic_start = plan.elastic_start_page as u32;
+            for (layout, geom) in layouts.iter_mut().zip(&layout_geometry) {
+                layout.extend_aliases_for_backing(geom, execution, elastic_start);
+            }
         }
         let mut aliases = vec![u32::MAX..0; snapshots as usize];
         for layout in &layouts {
@@ -1108,18 +1264,51 @@ impl NativeModel {
                 *range = 0..0;
             }
         }
+        let mut geometry = if elastic_plan.is_some() {
+            let mut full = cores
+                .iter()
+                .map(|core| cache_geometry(core, logical_page_tokens, rows, pages, codec_layout))
+                .collect::<Result<Vec<_>>>()?;
+            for g in &mut full {
+                g.placement = compression;
+            }
+            full
+        } else {
+            layout_geometry
+        };
         for geometry in &mut geometry {
             geometry.snapshot_pages = aliases.clone();
         }
+        let elastic_manifest = if let Some(plan) = elastic_plan {
+            Some(super::elastic::build_manifest(
+                plan.spec,
+                &plan.bands_yield_order,
+                &plan.band_bytes,
+                plan.base_bytes_aligned,
+                geometry[0].planes[0].unit_bytes,
+                logical_page_tokens,
+                pages,
+                plan.initial_active_slots,
+            )?)
+        } else {
+            None
+        };
         let mut gpu_bytes = 0;
         for core in cores.iter_mut() {
-            gpu_bytes += bytes(core, 0, rows - snapshots)? + bytes(core, 1, pages)?;
+            gpu_bytes += bytes(core, 0, rows - snapshots)?
+                + elastic_plan.map_or_else(|| bytes(core, 1, pages), |plan| Ok(plan.base_bytes_aligned))?;
             for allocation in &mut core.allocations {
                 if let Some(sizing) = allocation.sizing.as_ref() {
-                    let units = if sizing.capacity == 0 { rows } else { pages };
-                    allocation.nbytes =
-                        (units * sizing.unit_bytes).div_ceil(allocation.alignment as u64) as usize
-                            * allocation.alignment;
+                    if sizing.capacity == 1
+                        && let Some(plan) = elastic_plan
+                    {
+                        allocation.nbytes = plan.total_mapped_bytes as usize;
+                    } else {
+                        let units = if sizing.capacity == 0 { rows } else { pages };
+                        allocation.nbytes =
+                            (units * sizing.unit_bytes).div_ceil(allocation.alignment as u64) as usize
+                                * allocation.alignment;
+                    }
                 }
             }
             for buffer in &mut core.execution.as_mut().unwrap().buffers {
@@ -1156,6 +1345,8 @@ impl NativeModel {
             }
         }
         let phase = progress.phase("Allocate cache", Some(gpu_bytes));
+        let elastic_map_arg = elastic_plan
+            .map(|plan| (plan.base_bytes_aligned, plan.bands_yield_order.as_slice()));
         for (((rank, core), geometry), layout) in self
             .ranks
             .iter_mut()
@@ -1164,7 +1355,7 @@ impl NativeModel {
             .zip(&layouts)
         {
             unsafe {
-                rank.allocate_shared_cache(core, geometry, layout)?;
+                rank.allocate_shared_cache(core, geometry, layout, elastic_map_arg)?;
             }
         }
         // Publish capacities only after every rank has mapped and granted its cache.
@@ -1175,6 +1366,7 @@ impl NativeModel {
                     (rank.driver.context_set)(rank.context),
                 )?;
                 rank.cache = Some(geometry);
+                rank.elastic = elastic_manifest.clone();
                 let binding = core
                     .execution
                     .as_ref()
@@ -1197,7 +1389,7 @@ impl NativeModel {
                 rank.execution = core.execution.clone();
             }
         }
-        for core in cores {
+        for core in cores.iter_mut() {
             for allocation in &mut core.allocations {
                 allocation.sizing = None;
             }
@@ -1210,6 +1402,40 @@ impl NativeModel {
             gpu_bytes as f64 / (1u64 << 30) as f64,
             pages * logical_page_tokens,
         ));
+        if let Some(plan) = elastic_plan {
+            let seed_phase = progress.phase("Seed elastic experts", None);
+            let spec = plan.spec;
+            let seed_slots = plan.initial_active_slots;
+            let results: Vec<Result<()>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = self
+                    .ranks
+                    .iter_mut()
+                    .zip(cores.iter())
+                    .map(|(rank, core)| {
+                        scope.spawn(move || unsafe {
+                            rank.warm_seed_elastic(core, spec, seed_slots)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join()
+                            .unwrap_or_else(|_| Err(invalid("elastic warm-seed thread panicked")))
+                    })
+                    .collect()
+            });
+            for result in results {
+                result?;
+            }
+            seed_phase.finish(format!(
+                "{}/{} slots · {} layers · {} bands",
+                seed_slots,
+                spec.max_slots,
+                spec.layers.len(),
+                plan.bands_yield_order.len(),
+            ));
+        }
         Ok(())
     }
 }
@@ -1842,7 +2068,7 @@ mod tests {
             p.allocations[0].nbytes = 8 << 20;
             let mut owner = NativeResources::initialize(&p, 0).unwrap();
             let phase = StartupProgress::silent().phase("Test memory", None);
-            owner.allocate(&p, &phase).unwrap();
+            owner.allocate(&p, &phase, None).unwrap();
             let memory = owner.memory_snapshot().unwrap();
             assert_eq!(memory.total, initial.total);
             let loaded = fixed_bytes(&p, owner.integrated)

@@ -41,6 +41,21 @@ impl Chunk {
         let row = geometry.row.unit_bytes;
         let unit = geometry.planes[self.plane].unit_bytes;
         let plane_bytes = geometry.page_capacity * unit;
+        self.record_conflicts_bounded(geometry, execution, aliases, plane_bytes);
+    }
+
+    fn record_conflicts_bounded(
+        &self,
+        geometry: &CacheGeometry,
+        execution: u64,
+        aliases: &mut [Range<u32>],
+        plane_bytes: u64,
+    ) {
+        if self.row_bytes == 0 {
+            return;
+        }
+        let row = geometry.row.unit_bytes;
+        let unit = geometry.planes[self.plane].unit_bytes;
         let end = self.row_offset + self.row_bytes;
         for id in
             (self.row_offset / row).max(execution)..end.div_ceil(row).min(geometry.row_capacity)
@@ -84,6 +99,44 @@ impl Layout {
             })
     }
 
+    pub(super) fn plane_backed_bytes(&self, plane: usize) -> u64 {
+        self.chunks
+            .iter()
+            .filter(|chunk| chunk.plane == plane)
+            .map(|chunk| chunk.offset + chunk.bytes)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Re-record snapshot conflict page ranges using each plane's actual physical backed extent
+    /// (needed when alignment padding above `snapshot_pages_cap * unit` still lies below the
+    /// elastic KV start offset and shares a page with a snapshot chunk).
+    pub(super) fn extend_aliases_for_backing(
+        &mut self,
+        geometry: &CacheGeometry,
+        execution: u64,
+        max_page: u32,
+    ) {
+        let mut aliases = vec![u32::MAX..0; self.aliases.len()];
+        for chunk in &self.chunks {
+            let backed = self.plane_backed_bytes(chunk.plane);
+            chunk.record_conflicts_bounded(geometry, execution, &mut aliases, backed);
+        }
+        for (dst, src) in self.aliases.iter_mut().zip(aliases) {
+            if src != (u32::MAX..0) && src.start < src.end {
+                let clamped_end = src.end.min(max_page);
+                if src.start < clamped_end {
+                    if dst.is_empty() {
+                        *dst = src.start..clamped_end;
+                    } else {
+                        dst.start = dst.start.min(src.start);
+                        dst.end = dst.end.max(clamped_end);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn new(
         geometry: &CacheGeometry,
         execution: u64,
@@ -113,7 +166,7 @@ impl Layout {
         // Interleave short page runs so a snapshot borrows approximately its
         // own byte cost in logical pages. Requests allocate low page IDs first.
         let group = if geometry.row_capacity == execution {
-            geometry.page_capacity
+            geometry.page_capacity.max(1)
         } else {
             (geometry.row.unit_bytes / geometry.page_bytes() / 8).clamp(1, 32)
         };
@@ -1172,7 +1225,7 @@ mod tests {
                     );
                 }
                 owner
-                    .allocate_shared_cache(&core, &geometry, &layout)
+                    .allocate_shared_cache(&core, &geometry, &layout, None)
                     .unwrap();
                 // Distinct bytes within each row detect repeated or misplaced
                 // backing, not just writes crossing snapshot boundaries.
@@ -1333,6 +1386,7 @@ impl NativeResources {
         core: &Core,
         geometry: &CacheGeometry,
         layout: &Layout,
+        elastic: Option<(u64, &[crate::model::contract::ElasticExpertBandContract])>,
     ) -> Result<()> {
         unsafe {
             self.driver
@@ -1379,18 +1433,46 @@ impl NativeResources {
                 }
                 self.map_cache_chunk(chunk.bytes, &mappings)?;
             }
+            if let Some((base_bytes_aligned, bands_yield_order)) = elastic {
+                let plane = &geometry.planes[0];
+                let covered = layout.plane_backed_bytes(0);
+                if covered > base_bytes_aligned {
+                    return Err(invalid(
+                        "snapshot KV layout extends past base_bytes_aligned into elastic bands",
+                    ));
+                }
+                if covered < base_bytes_aligned {
+                    let gap = base_bytes_aligned - covered;
+                    self.map_cache_chunk(
+                        gap,
+                        &[(plane.name.as_str(), plane.address + covered, gap)],
+                    )?;
+                }
+                self.map_elastic_handles_into_kv(
+                    &plane.name,
+                    plane.address,
+                    base_bytes_aligned,
+                    bands_yield_order,
+                )?;
+            }
             for plane in std::iter::once(&geometry.row).chain(&geometry.planes) {
                 self.grant_storage_access(&plane.name)?;
             }
             // Zero each physical byte once, before any graph or transfer can read an alias.
+            // Elastic physical handles were already zeroed once during fixed memory allocation.
             self.driver.check(
                 "cuMemsetD8_v2",
                 (self.driver.zero)(geometry.row.address, 0, layout.fixed_bytes as usize),
             )?;
-            for plane in &geometry.planes {
-                let bytes = self.allocations[&plane.name].nbytes;
-                self.driver
-                    .check("cuMemsetD8_v2", (self.driver.zero)(plane.address, 0, bytes))?;
+            for (index, plane) in geometry.planes.iter().enumerate() {
+                let bytes = match elastic {
+                    Some((base_bytes_aligned, _)) if index == 0 => base_bytes_aligned as usize,
+                    _ => self.allocations[&plane.name].nbytes,
+                };
+                if bytes > 0 {
+                    self.driver
+                        .check("cuMemsetD8_v2", (self.driver.zero)(plane.address, 0, bytes))?;
+                }
             }
             self.driver
                 .check("cuCtxSynchronize", (self.driver.context_sync)())?;

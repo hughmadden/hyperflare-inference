@@ -765,11 +765,19 @@ impl NativeModel {
                 }
                 payload_bytes += allocation.stored_bytes() as u64;
             }
+            let elastic_contract = prepared
+                .elastic_expert_cache
+                .as_ref()
+                .map(|spec| super::elastic::validate_contract(spec).map(|bands| (spec, bands)))
+                .transpose()?;
             let phase = progress.phase("Allocate model memory", Some(gpu_bytes + host_bytes));
             // Reservations cover all ranks and must exist before parallel mapping.
             model.ranks[0].reserve(&cores[0])?;
+            let elastic_arg = elastic_contract
+                .as_ref()
+                .map(|(spec, bands)| (*spec, bands.as_slice()));
             model.parallel(&cores, &files, |rank, core, _| {
-                rank.allocate(core, &phase)
+                rank.allocate(core, &phase, elastic_arg)
             })?;
             phase.finish(format!(
                 "{:.1} GiB GPU · {:.1} GiB host",

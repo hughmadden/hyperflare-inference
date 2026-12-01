@@ -217,6 +217,33 @@ impl TensorParallelExecutor {
         self.pending.len()
     }
 
+    pub fn shrink_expert_slots(&mut self, new_active_slots: u32) -> Result<()> {
+        if self.peers.is_empty() {
+            return self.local.shrink_expert_slots(new_active_slots);
+        }
+        Err(invalid(
+            "elastic expert cache transitions are only supported on single-host executors",
+        ))
+    }
+
+    pub fn grow_expert_slots(&mut self, new_active_slots: u32) -> Result<()> {
+        if self.peers.is_empty() {
+            return self.local.grow_expert_slots(new_active_slots);
+        }
+        Err(invalid(
+            "elastic expert cache transitions are only supported on single-host executors",
+        ))
+    }
+
+    pub fn relocate_kv_pages(&mut self, pairs: &[(u32, u32)]) -> Result<()> {
+        if self.peers.is_empty() {
+            return self.local.relocate_kv_pages(pairs);
+        }
+        Err(invalid(
+            "elastic KV page relocation is only supported on single-host executors",
+        ))
+    }
+
     /// Park on rank zero's own running frame; peers' completions arrive over their sockets
     /// and are polled by the caller as before. See [`GraphExecutor::park`].
     pub fn park(&self) -> bool {

@@ -649,6 +649,7 @@ mod tests {
             ],
             graphs: Vec::new(),
             cache: None,
+            elastic: None,
         }
     }
 

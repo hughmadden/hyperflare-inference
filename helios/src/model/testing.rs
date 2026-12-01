@@ -239,6 +239,7 @@ pub fn metadata() -> PreparedContract {
             image_tokens: None,
         },
         core_parameters: vec![],
+        elastic_expert_cache: None,
     }
 }
 
@@ -396,5 +397,6 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
         collectives: None,
         engram: None,
         offload: None,
+        elastic: None,
     }
 }
