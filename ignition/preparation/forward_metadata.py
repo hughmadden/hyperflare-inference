@@ -14,6 +14,7 @@ import pickle
 import socket
 import sys
 import types
+import weakref
 from contextvars import ContextVar
 from importlib.machinery import ExtensionFileLoader
 from threading import Lock, RLock, local
@@ -186,6 +187,7 @@ class _ForwardPickler(pickle.Pickler):
         from torch._dynamo.aot_compile_types import _deserialize_triton_kernel, _serialize_triton_kernel
         from .device_binding import restore_device, restore_prepared_device
         from .core_storage import CoreStorage
+        from .packed_host_weights import PackedHostWeights
         from .peer_storage import PeerStorage
 
         if isinstance(value, PreparationSession):
@@ -250,7 +252,7 @@ class _ForwardPickler(pickle.Pickler):
                               ctypes._CFuncPtr, ctypes.Structure, ctypes.Array, ctypes._SimpleCData,
                               CompiledKernel, JitCompiledFunction, CompiledCuTeProgram, CuTeRuntimeTensor, local,
                               DeferredCuTeKernel, DeferredTritonKernel, PreparationSession, CoreStorage,
-                              PeerStorage, *_LOCK_TYPES)):
+                              PackedHostWeights, PeerStorage, weakref.ReferenceType, *_LOCK_TYPES)):
             # Preparation sessions, allocators and peer storage retain process-local contexts, not forward
             # metadata; collective runtimes keep peer storage for teardown. CuTe runtime tensors describe
             # device pointers, and their __class__ is not their type, so default pickling rejects them.

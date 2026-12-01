@@ -616,15 +616,69 @@ impl NativeResources {
                         Memory::MappedHost => {
                             #[cfg(unix)]
                             {
-                                let mapped = libc::mmap(
-                                    address as Handle,
-                                    allocation.nbytes,
-                                    libc::PROT_READ | libc::PROT_WRITE,
-                                    libc::MAP_PRIVATE
-                                        | libc::MAP_ANONYMOUS
-                                        | libc::MAP_FIXED_NOREPLACE,
-                                    -1,
-                                    0,
+                                // On Linux with aikitoria's 2 MiB hugetlb fast path, prefer
+                                // explicit MAP_HUGETLB | MAP_HUGE_2MB when 2 MiB aligned (clean
+                                // fallback to regular anonymous mmap if no hugepages are reserved).
+                                // Avoid madvise(MADV_HUGEPAGE) by default because Linux's
+                                // defrag=madvise triggers massive synchronous compact_stall hangs
+                                // when OS page cache is warm while NVIDIA's driver maps THP as
+                                // 4 KiB GPU PTEs anyway.
+                                #[cfg(target_os = "linux")]
+                                let (mapped, used_hugetlb) = {
+                                    const HUGE_2M: usize = 2 << 20;
+                                    const MAP_HUGE_2MB: libc::c_int = 21 << 26;
+                                    let want_hugetlb = std::env::var("FLARE_MAPPED_HOST_HUGETLB")
+                                        .map(|v| v != "0")
+                                        .unwrap_or(true);
+                                    let aligned_2m = (address as usize) % HUGE_2M == 0
+                                        && allocation.nbytes >= HUGE_2M
+                                        && allocation.nbytes % HUGE_2M == 0;
+                                    let mut ptr = libc::MAP_FAILED;
+                                    let mut hugetlb = false;
+                                    if want_hugetlb && aligned_2m {
+                                        ptr = libc::mmap(
+                                            address as Handle,
+                                            allocation.nbytes,
+                                            libc::PROT_READ | libc::PROT_WRITE,
+                                            libc::MAP_PRIVATE
+                                                | libc::MAP_ANONYMOUS
+                                                | libc::MAP_FIXED_NOREPLACE
+                                                | libc::MAP_HUGETLB
+                                                | MAP_HUGE_2MB,
+                                            -1,
+                                            0,
+                                        );
+                                        if ptr == address as Handle {
+                                            hugetlb = true;
+                                        }
+                                    }
+                                    if !hugetlb {
+                                        ptr = libc::mmap(
+                                            address as Handle,
+                                            allocation.nbytes,
+                                            libc::PROT_READ | libc::PROT_WRITE,
+                                            libc::MAP_PRIVATE
+                                                | libc::MAP_ANONYMOUS
+                                                | libc::MAP_FIXED_NOREPLACE,
+                                            -1,
+                                            0,
+                                        );
+                                    }
+                                    (ptr, hugetlb)
+                                };
+                                #[cfg(not(target_os = "linux"))]
+                                let (mapped, used_hugetlb) = (
+                                    libc::mmap(
+                                        address as Handle,
+                                        allocation.nbytes,
+                                        libc::PROT_READ | libc::PROT_WRITE,
+                                        libc::MAP_PRIVATE
+                                            | libc::MAP_ANONYMOUS
+                                            | libc::MAP_FIXED_NOREPLACE,
+                                        -1,
+                                        0,
+                                    ),
+                                    false,
                                 );
                                 if mapped != address as Handle {
                                     return Err(invalid(format!(
@@ -632,6 +686,30 @@ impl NativeResources {
                                         std::io::Error::last_os_error()
                                     )));
                                 }
+                                #[cfg(target_os = "linux")]
+                                let _pin = {
+                                    let want_thp = std::env::var("FLARE_MAPPED_HOST_THP")
+                                        .map(|v| v == "1")
+                                        .unwrap_or(false);
+                                    if !used_hugetlb
+                                        && want_thp
+                                        && allocation.nbytes >= (2 << 20)
+                                    {
+                                        let _ = libc::madvise(
+                                            mapped,
+                                            allocation.nbytes,
+                                            libc::MADV_HUGEPAGE,
+                                        );
+                                    }
+                                    let numa = crate::numa::device_numa_node(self.device);
+                                    crate::numa::bind_memory_preferred(
+                                        mapped as usize,
+                                        allocation.nbytes,
+                                        numa,
+                                    );
+                                    crate::numa::pin_scope(numa, "flare-mapped-host-pin")
+                                };
+                                let _ = used_hugetlb;
                                 // Registration does not pin host memory for an integrated GPU, and a
                                 // swapped-out page turns each GPU access during replay into a fault.
                                 if self.integrated && libc::mlock(mapped, allocation.nbytes) != 0 {

@@ -139,6 +139,7 @@ pub(super) struct ActionCosts {
     packed_round_durations: [Vec<Option<u64>>; crate::execution::BATCH_CAPACITIES.len()],
     now_ns: u64,
     ttl_ns: u64,
+    warmup_steps_remaining: usize,
 }
 
 impl ActionCosts {
@@ -190,9 +191,14 @@ impl ActionCosts {
             ));
         }
         let index = entries.iter().enumerate().map(|(index, (key, _))| (*key, index)).collect();
+        let warmup_steps_remaining = std::env::var("FLARE_COST_WARMUP_STEPS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
         let mut costs = Self { entries, index,
             packed_round_durations: std::array::from_fn(|_| vec![None; token_capacity + 1]),
-            ttl_ns: super::PolicyConfig::default().estimate_ttl_ns, ..Default::default() };
+            ttl_ns: super::PolicyConfig::default().estimate_ttl_ns,
+            warmup_steps_remaining, ..Default::default() };
         costs.refresh_packed_durations();
         Ok(costs)
     }
@@ -339,6 +345,12 @@ impl ActionCosts {
     }
 
     pub fn observe(&mut self, step: &ScheduledStep, timing: ExecutionTiming) {
+        if self.warmup_steps_remaining > 0
+            && matches!(step.kind, GraphKind::Speculative | GraphKind::Decode)
+        {
+            self.warmup_steps_remaining -= 1;
+            return;
+        }
         let Some(raw_sample) = timing.gpu_ns.into_iter().flatten().max().filter(|n| *n > 0) else {
             return;
         };
@@ -551,5 +563,48 @@ mod tests {
         costs.observe(&step, ExecutionTiming { gpu_ns, ..Default::default() });
         costs.advance_to(20_000 + 2 * ttl, ttl);
         assert_eq!(costs.refresh_order(key), (false, 0));
+    }
+
+    #[test]
+    fn warmup_steps_skip_cold_decode_outliers_before_recording() {
+        use super::ExecutionTiming;
+        let graph = GraphDescriptor {
+            name: "spec1x4".into(),
+            kind: GraphKind::Speculative,
+            sampling_mode: SamplingMode::General,
+            confidence_width: 0,
+            draft_tokens: 3,
+            draft_source: None,
+            handle: 1,
+            batch_capacity: 1,
+            token_capacity: 4,
+            packed_token_capacity: 4,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        };
+        let step = ScheduledStep {
+            draft_tokens: 3,
+            kind: GraphKind::Speculative,
+            batch_capacity: 1,
+            token_capacity: 4,
+            packed_token_capacity: 4,
+            mixed: None,
+            lanes: vec![],
+            requires_feedback: false,
+        };
+        let mut costs = ActionCosts::prepared(&[graph], 8).unwrap();
+        costs.warmup_steps_remaining = 2;
+        let mut cold_ns = [None; 16];
+        cold_ns[0] = Some(65_000_000);
+        let mut warm_ns = [None; 16];
+        warm_ns[0] = Some(17_000_000);
+        costs.observe(&step, ExecutionTiming { gpu_ns: cold_ns, ..Default::default() });
+        assert_eq!(costs.get(&step), Some(0));
+        costs.observe(&step, ExecutionTiming { gpu_ns: cold_ns, ..Default::default() });
+        assert_eq!(costs.get(&step), Some(0));
+        costs.observe(&step, ExecutionTiming { gpu_ns: warm_ns, ..Default::default() });
+        assert_eq!(costs.get(&step), Some(17_000_000));
     }
 }

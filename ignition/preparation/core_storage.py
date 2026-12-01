@@ -11,6 +11,7 @@ import math
 import json
 import mmap
 import os
+import sys
 
 from .runtime_core import _Cuda
 
@@ -421,6 +422,70 @@ class CoreStorage:
         if native_error is not None:
             raise RuntimeError("native core allocator failed") from native_error
 
+_MADV_HUGEPAGE = 14
+_MPOL_PREFERRED = 1
+_SYS_MBIND = {"x86_64": 237, "aarch64": 235}
+
+
+def _device_numa_node(cuda, device):
+    """Best-effort Linux NUMA node for CUDA `device`, or None when unavailable."""
+    try:
+        numa = C.c_int(-1)
+        cuda.call("cuDeviceGetAttribute", C.byref(numa), C.c_int(134), C.c_int(device))
+        if numa.value >= 0:
+            return numa.value
+    except Exception:
+        pass
+    try:
+        bus_id = C.create_string_buffer(64)
+        cuda.call("cuDeviceGetPCIBusId", bus_id, C.c_int(len(bus_id)), C.c_int(device))
+        raw = bus_id.value.decode("ascii").strip().lower()
+        candidates = [raw] if raw else []
+        domain, sep, rest = raw.partition(":")
+        if sep and domain:
+            normalized = f"{int(domain, 16):04x}:{rest}"
+            if normalized != raw:
+                candidates.append(normalized)
+        for candidate in candidates:
+            path = f"/sys/bus/pci/devices/{candidate}/numa_node"
+            if os.path.exists(path):
+                with open(path, "r", encoding="ascii") as handle:
+                    node = int(handle.read().strip())
+                if node >= 0:
+                    return node
+                break
+    except Exception:
+        pass
+    return None
+
+
+def _hint_host_region(libc, cuda, device, address, extent):
+    """Fail-soft Linux THP and NUMA MPOL_PREFERRED hints before first-touch host pinning."""
+    if os.name != "posix" or sys.platform != "linux":
+        return
+    if extent >= (2 << 20):
+        try:
+            libc.madvise(C.c_void_p(address), C.c_size_t(extent), C.c_int(_MADV_HUGEPAGE))
+        except Exception:
+            pass
+    try:
+        sys_mbind = _SYS_MBIND.get(os.uname().machine)
+        node = _device_numa_node(cuda, device) if sys_mbind is not None else None
+        if node is not None and 0 <= node < C.sizeof(C.c_ulong) * 8 and address and extent:
+            mask = C.c_ulong(1 << node)
+            libc.syscall(
+                C.c_long(sys_mbind),
+                C.c_void_p(address),
+                C.c_ulong(extent),
+                C.c_ulong(_MPOL_PREFERRED),
+                C.byref(mask),
+                C.c_ulong(node + 2),
+                C.c_ulong(0),
+            )
+    except Exception:
+        pass
+
+
 class HostRegion:
     """Registered storage with identical CPU and device addresses."""
 
@@ -440,6 +505,7 @@ class HostRegion:
         if pointer != address:
             raise OSError(C.get_errno(), f"cannot reserve native core host address {address:#x}")
         try:
+            _hint_host_region(self.libc, cuda, device, address, extent)
             if lock and self.libc.mlock(C.c_void_p(address), C.c_size_t(extent)):
                 raise OSError(C.get_errno(), f"cannot lock {extent} bytes of mapped host storage; raise RLIMIT_MEMLOCK")
             cuda.call("cuMemHostRegister_v2", C.c_void_p(address), C.c_size_t(extent), C.c_uint(2))

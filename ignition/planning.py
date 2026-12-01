@@ -351,7 +351,9 @@ class Plan:
     def page_tokens(self) -> int:
         if not self.context_parallel or self.costs.page_tokens is None:
             return self.recipe.page_tokens
-        return self.recipe.page_tokens * (self.context_parallel_size or self.world_size)
+        if self.context_parallel_size is not None:
+            return self.recipe.page_tokens * self.context_parallel_size
+        return self.costs.page_tokens
 
     @property
     def minimum_pages(self) -> int:
@@ -533,7 +535,12 @@ def fit(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *, concur
     images = (0 if language_model_only else (min(4, concurrency) if recipe.max_images else 0)
               if image_concurrency is None else image_concurrency)
     costs = recipe.costs(len(gpus), speculation, checkpoint)
-    graph_credit = recipe.hybrid_context_parallel_graph_credits.get((len(gpus), context_parallel_size))
+    default_dcp = (costs.page_tokens // recipe.page_tokens
+                   if context_parallel and costs.page_tokens is not None else None)
+    if default_dcp == len(gpus):
+        default_dcp = None
+    resolved_dcp = default_dcp if context_parallel_size is None else context_parallel_size
+    graph_credit = recipe.hybrid_context_parallel_graph_credits.get((len(gpus), resolved_dcp))
     if graph_credit is not None:
         max_bytes, max_pages = graph_credit
         credit = min(max_bytes, max_pages * costs.page_bytes)
@@ -550,7 +557,7 @@ def fit(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *, concur
                 ),
                 costs.graph_bytes,
                 context_parallel=context_parallel and costs.page_tokens is not None,
-                context_parallel_size=context_parallel_size,
+                context_parallel_size=resolved_dcp,
                 stream_overlap=stream_overlap and recipe.stream_overlap, mixed_prefill=mixed_prefill, prompt_logprobs=prompt_logprobs,
                 expert_scale_compression=expert_scale_compression, roce_ring=roce_ring, roce_chain=roce_chain,
                 row_shard_prefill=row_shard_prefill, row_shard_attention=row_shard_attention, mla_compute_mode=mla_compute_mode,
