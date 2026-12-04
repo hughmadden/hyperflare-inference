@@ -1007,13 +1007,16 @@ Offload limits interference through bounded work and explicit ownership:
   stream uses the default priority, which CUDA defines as the least priority
   as well, so stream priority does not separate offload work from model work.
   When a loaded model contains CUDA graphs with in-graph peer-to-peer Copy Engine
-  nodes (`Node::Copy` referencing `Memory::Peer`), Helios coordinates offload
-  batches against those graphs through a per-model `CopyEngineGate`: new offload
-  batches pause between 16 MiB windows while a peer-copy graph executes, waiting
-  peer-copy graphs bound their drain wait at 120 seconds, and continuous pipelined
-  peer-copy execution yields bounded fairness turns to waiting offload workers.
-  Models without peer-copy graphs omit the gate and keep one synchronization per
-  transfer window. Creating the model and copy streams at a greater priority
+  nodes (`Node::Copy` referencing `Memory::Peer`), or runs on a single-host PCIe
+  multi-rank topology (without all-pairs NVLink peer links) with graphs whose
+  kernels, memsets, module globals, or indirect pointer tables access
+  `Memory::Peer`, Helios coordinates offload batches against those graphs through
+  a per-model `CopyEngineGate`: new offload batches pause between 16 MiB windows
+  while a gated graph executes, waiting gated graphs bound their drain wait at
+  120 seconds, and continuous pipelined execution yields bounded fairness turns
+  to waiting offload workers. Models without gated graphs omit the gate and keep
+  one synchronization per transfer window. Creating the model and copy streams at
+  a greater priority
   requires the section 4 measurements to show a benefit. Measure delays to
   input uploads, completion downloads, and Engram row copies on shared copy
   engines through per-token latency. Batch size and stream priority alone do

@@ -91,6 +91,7 @@ pub(crate) fn bounce_pool_geometry(max_extent_bytes: u64, alignment: u32) -> (us
 #[derive(Clone, Debug)]
 pub struct ChannelConfig {
     pub name: String,
+    pub rank: usize,
     pub device_pool_base: u64,
     pub device_pool_bytes: u64,
     pub host_pool_bytes: u64,
@@ -107,6 +108,7 @@ pub struct ChannelConfig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AsyncTransferSnapshot {
     pub name: String,
+    pub rank: usize,
     pub state: ChannelState,
     pub device_pool_bytes: u64,
     pub host_pool_bytes: u64,
@@ -314,12 +316,15 @@ struct PendingEventDma {
     op_id: OpId,
     event: Handle,
     failed: bool,
+    hardware_signaled: bool,
     completion_action: EventCompletionAction,
 }
 
 struct UntrackedFaultedDma {
     op_id: OpId,
     pending_notice: Option<CompletionNotice>,
+    hardware_signaled: bool,
+    host_mirror_on_drain: Option<(u32, u64)>,
 }
 
 enum WorkerExit {
@@ -483,6 +488,10 @@ impl AsyncTransferRuntime {
 
     pub fn name(&self) -> &str {
         &self.config.name
+    }
+
+    pub fn rank(&self) -> usize {
+        self.config.rank
     }
 
     pub fn state(&self) -> ChannelState {
@@ -706,6 +715,7 @@ impl AsyncTransferRuntime {
         let counters = self.control.read_counters();
         AsyncTransferSnapshot {
             name: self.config.name.clone(),
+            rank: self.config.rank,
             state: self.state(),
             device_pool_bytes: self.config.device_pool_bytes,
             host_pool_bytes: self.config.host_pool_bytes,
@@ -1026,12 +1036,15 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                 // Sticky CUDA error on `cuEventQuery`: retain event and bounce slot inside
                 // `scheduler.inflight_dma` until `copy_stream` confirms drain (or `FailedDrain`).
                 leaked_events.push(done.event);
-                if let Some(notice) = scheduler.mark_dma_faulted(done.op_id) {
-                    publish_notice(notice, true);
+                if let Some(notice) = scheduler.mark_dma_faulted(done.op_id, done.hardware_signaled)
+                {
+                    publish_notice(notice, !done.hardware_signaled);
                 }
                 untracked_faulted_dmas.push(UntrackedFaultedDma {
                     op_id: done.op_id,
                     pending_notice: None,
+                    hardware_signaled: done.hardware_signaled,
+                    host_mirror_on_drain: None,
                 });
             }
         }
@@ -1040,22 +1053,32 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             if stream_status == 0 {
                 did_work = true;
                 for mut item in untracked_faulted_dmas.drain(..) {
-                    let _ = scheduler.complete_dma(item.op_id, false);
-                    if let Some(notice) = item.pending_notice.take() {
+                    let _ = scheduler.complete_dma(item.op_id, item.hardware_signaled);
+                    if item.hardware_signaled {
+                        // Hardware already executed `cuStreamWriteValue64_v2` with the success
+                        // cookie on `copy_stream` before drain; advance the host mirror if
+                        // applicable and record `last_error` without overwriting the slot.
+                        if let Some((slot, val)) = item.host_mirror_on_drain {
+                            update_host_comp(slot, val);
+                        }
+                        if let Some(notice) = item.pending_notice.take() {
+                            publish_notice(notice, false);
+                        }
+                    } else if let Some(notice) = item.pending_notice.take() {
                         publish_notice(notice, true);
                     }
                 }
             } else if stream_status != CUDA_ERROR_NOT_READY {
-                // Stream entered a sticky CUDA error: signal any unsent fault notices while
-                // keeping `untracked_faulted_dmas` pinned in `scheduler.inflight_dma` so bounce
-                // slots and host memory are never reclaimed prematurely.
+                // Stream entered a sticky CUDA error: signal any unsent fault notices for
+                // non-hardware-signaled ops while keeping `untracked_faulted_dmas` pinned in
+                // `scheduler.inflight_dma` so bounce slots and host memory are never reclaimed.
                 header
                     .last_error
                     .store(ErrorCode::CudaFailure as u32, Ordering::Release);
                 for item in &mut untracked_faulted_dmas {
                     if let Some(notice) = item.pending_notice.take() {
                         did_work = true;
-                        publish_notice(notice, true);
+                        publish_notice(notice, !item.hardware_signaled);
                     }
                 }
             }
@@ -1099,6 +1122,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
 
             let mut completion_action = EventCompletionAction::None;
             let mut signal_status = 0;
+            let mut hardware_signaled = false;
             if let Some(slot) = dma.completion_slot {
                 if args.use_write_value64 {
                     let writes_device_word = args.config.device_completions_base != 0;
@@ -1120,9 +1144,12 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                                 CU_STREAM_WRITE_VALUE_DEFAULT,
                             )
                         };
-                        if signal_status == 0 && writes_device_word {
-                            completion_action =
-                                EventCompletionAction::HostOnly(slot, dma.signal_value);
+                        if signal_status == 0 {
+                            hardware_signaled = true;
+                            if writes_device_word {
+                                completion_action =
+                                    EventCompletionAction::HostOnly(slot, dma.signal_value);
+                            }
                         }
                     } else {
                         completion_action =
@@ -1142,6 +1169,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                     op_id: dma.op_id,
                     event: ev,
                     failed: signal_status != 0,
+                    hardware_signaled,
                     completion_action: if signal_status == 0 {
                         completion_action
                     } else {
@@ -1153,10 +1181,18 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                 // Retain `dma` and its bounce slot in `scheduler.inflight_dma` until `copy_stream`
                 // confirms drain (or permanently into `FailedDrain`).
                 free_events.push(ev);
-                let pending_notice = scheduler.mark_dma_faulted(dma.op_id);
+                let host_mirror_on_drain = match completion_action {
+                    EventCompletionAction::HostOnly(slot, val) if hardware_signaled => {
+                        Some((slot, val))
+                    }
+                    _ => None,
+                };
+                let pending_notice = scheduler.mark_dma_faulted(dma.op_id, hardware_signaled);
                 untracked_faulted_dmas.push(UntrackedFaultedDma {
                     op_id: dma.op_id,
                     pending_notice,
+                    hardware_signaled,
+                    host_mirror_on_drain,
                 });
                 break;
             }
@@ -1189,12 +1225,28 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             };
             if res.is_ok() {
                 submitted_io = true;
+                let flushed_now = scheduler
+                    .unflushed_io_count()
+                    .saturating_sub(args.io_backend.pending_submissions());
+                if flushed_now > 0 {
+                    scheduler.mark_io_flushed(flushed_now);
+                }
             } else if let Some(notice) = scheduler.complete_io(io_op.op_id, false) {
                 publish_notice(notice, true);
             }
         }
-        if submitted_io {
-            if args.io_backend.flush().is_err() {
+        // Flush unconditionally whenever new reads were staged or earlier SQEs remain queued
+        // after an EINTR/partial submit so DEMAND loads can never strand in the SQ ring.
+        if submitted_io || args.io_backend.pending_submissions() > 0 {
+            let flush_result = args.io_backend.flush();
+            let flushed_now = scheduler
+                .unflushed_io_count()
+                .saturating_sub(args.io_backend.pending_submissions());
+            if flushed_now > 0 {
+                scheduler.mark_io_flushed(flushed_now);
+                did_work = true;
+            }
+            if flush_result.is_err() {
                 header
                     .last_error
                     .store(ErrorCode::IoFailure as u32, Ordering::Release);
@@ -1236,6 +1288,12 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
     let io_drained = args
         .io_backend
         .cancel_and_drain(DRAIN_TIMEOUT, &mut io_completions);
+    let flushed_now = scheduler
+        .unflushed_io_count()
+        .saturating_sub(args.io_backend.pending_submissions());
+    if flushed_now > 0 {
+        scheduler.mark_io_flushed(flushed_now);
+    }
     let _ = args.io_backend.poll_completions(&mut io_completions);
     for c in io_completions.drain(..) {
         let _ = scheduler.complete_io(c.op_id, c.ok);
@@ -1260,7 +1318,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             free_events.push(done.event);
         }
         for item in untracked_faulted_dmas.drain(..) {
-            let _ = scheduler.complete_dma(item.op_id, false);
+            let _ = scheduler.complete_dma(item.op_id, item.hardware_signaled);
         }
         for ev in free_events.drain(..).chain(leaked_events.drain(..)) {
             unsafe {
@@ -1470,6 +1528,7 @@ mod cuda_tests {
         {
             let cfg = ChannelConfig {
                 name: "cuda-3tier".into(),
+                rank: 0,
                 device_pool_base: dev_pool,
                 device_pool_bytes: dev_pool_bytes as u64,
                 host_pool_bytes: 2 << 20,
@@ -1676,6 +1735,7 @@ mod cuda_tests {
             });
             let cfg = ChannelConfig {
                 name: "cuda-ram0-bounce".into(),
+                rank: 0,
                 device_pool_base: dev_pool,
                 device_pool_bytes: dev_pool_bytes as u64,
                 host_pool_bytes: 0,

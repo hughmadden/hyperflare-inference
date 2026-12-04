@@ -1561,6 +1561,15 @@ fn render_async_transfer_metrics(
     text: &mut String,
     channels: &[std::sync::Arc<crate::async_transfer::AsyncTransferRuntime>],
 ) {
+    let snapshots: Vec<_> = channels.iter().map(|c| c.snapshot()).collect();
+    render_async_transfer_snapshots(text, &snapshots);
+}
+
+#[cfg(feature = "runtime-core")]
+fn render_async_transfer_snapshots(
+    text: &mut String,
+    snapshots: &[crate::async_transfer::AsyncTransferSnapshot],
+) {
     text.push_str(
         "# HELP flare_async_transfer_device_pool_bytes Mapped device pool capacity in bytes.\n\
          # TYPE flare_async_transfer_device_pool_bytes gauge\n\
@@ -1583,8 +1592,8 @@ fn render_async_transfer_metrics(
          # HELP flare_async_transfer_last_error Most recent non-zero async transfer error code (0 when error-free).\n\
          # TYPE flare_async_transfer_last_error gauge\n",
     );
-    for (rank, channel) in channels.iter().enumerate() {
-        let s = channel.snapshot();
+    for s in snapshots {
+        let rank = s.rank;
         let label = escape_prometheus_label(&s.name);
         let _ = writeln!(
             text,
@@ -1615,6 +1624,47 @@ fn render_async_transfer_metrics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "runtime-core")]
+    #[test]
+    fn async_transfer_metrics_label_true_rank_ids_not_flat_vector_indices() {
+        use crate::async_transfer::{AsyncTransferSnapshot, ChannelState};
+
+        let make = |name: &str, rank: usize, submitted: u64| AsyncTransferSnapshot {
+            name: name.into(),
+            rank,
+            state: ChannelState::Running,
+            device_pool_bytes: 1024,
+            host_pool_bytes: 2048,
+            extent_count: 4,
+            submitted_cmds: submitted,
+            completed_cmds: submitted,
+            canceled_cmds: 0,
+            rejected_cmds: 0,
+            bytes_disk_to_host: 0,
+            bytes_host_to_dev: 0,
+            bytes_disk_to_dev: 0,
+            last_error: 0,
+        };
+        let snapshots = vec![
+            make("experts_a", 0, 11),
+            make("experts_b", 0, 22),
+            make("experts_a", 3, 33),
+        ];
+        let mut text = String::new();
+        render_async_transfer_snapshots(&mut text, &snapshots);
+        assert!(text.contains(
+            "flare_async_transfer_submitted_cmds_total{channel=\"experts_a\",rank=\"0\"} 11\n"
+        ));
+        assert!(text.contains(
+            "flare_async_transfer_submitted_cmds_total{channel=\"experts_b\",rank=\"0\"} 22\n"
+        ));
+        assert!(text.contains(
+            "flare_async_transfer_submitted_cmds_total{channel=\"experts_a\",rank=\"3\"} 33\n"
+        ));
+        assert!(!text.contains("rank=\"1\""));
+        assert!(!text.contains("rank=\"2\""));
+    }
 
     #[test]
     fn checkpoint_metrics_report_capture_roles_rejection_reasons_work_and_reservations() {

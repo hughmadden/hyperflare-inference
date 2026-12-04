@@ -8,11 +8,15 @@
 
 use crate::os::FileReadAt;
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     fs::File,
     io,
     ptr::null_mut,
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
 };
 
@@ -205,6 +209,8 @@ struct Chunk {
     destination: u64,
     nbytes: usize,
     memory: Memory,
+    alloc_index: usize,
+    alloc_offset: usize,
 }
 
 impl Chunk {
@@ -236,16 +242,21 @@ impl Chunk {
 }
 
 /// The owner's mapped allocations must be live and unused by graph execution.
+///
+/// When `peer_intervals` is nonempty, scans loaded 8-byte aligned payload words and returns the
+/// names of allocations whose stored bytes contain an address within a `Memory::Peer` interval
+/// (such as kernel-P2P pointer tables).
 pub(super) unsafe fn load<F: Files>(
     owner: &NativeResources,
     files: &F,
     core: &Core,
     phase: &Phase,
     ranks: usize,
-) -> Result<()> {
-    let chunk_bytes = CHUNK / ranks;
+    peer_intervals: &[(u64, u64)],
+) -> Result<HashSet<String>> {
+    let chunk_bytes = ((CHUNK / ranks) & !7).max(8);
     let mut chunks = Vec::new();
-    for allocation in &core.allocations {
+    for (alloc_index, allocation) in core.allocations.iter().enumerate() {
         if allocation.is_payload_bound() {
             // Every span names the payload resource that supplies it, so initializations that draw
             // from several payloads stay exact: no ordering or contiguity is assumed across spans.
@@ -264,6 +275,8 @@ pub(super) unsafe fn load<F: Files>(
                             + (offset + start) as u64,
                         nbytes,
                         memory: allocation.memory,
+                        alloc_index,
+                        alloc_offset: offset + start,
                     });
                     file_offset += nbytes as u64;
                 }
@@ -285,14 +298,19 @@ pub(super) unsafe fn load<F: Files>(
                         + (offset + start) as u64,
                     nbytes,
                     memory: allocation.memory,
+                    alloc_index,
+                    alloc_offset: offset + start,
                 });
                 file_offset += nbytes as u64;
             }
         }
     }
     if chunks.is_empty() {
-        return Ok(());
+        return Ok(HashSet::new());
     }
+    let peer_flagged: Vec<AtomicBool> = (0..core.allocations.len())
+        .map(|_| AtomicBool::new(false))
+        .collect();
     let count = SLOTS.min(chunks.len());
     let chunk_size = chunks
         .iter()
@@ -311,12 +329,13 @@ pub(super) unsafe fn load<F: Files>(
         let available = Arc::new(Mutex::new(available));
         let (ready, finished) = mpsc::sync_channel(count);
         for index in 0..READERS.min(count) {
-            let (available, chunks, buffers, ready, path) = (
+            let (available, chunks, buffers, ready, path, peer_flagged) = (
                 available.clone(),
                 &chunks,
                 &buffers,
                 ready.clone(),
                 files.path().to_path_buf(),
+                &peer_flagged,
             );
             thread::Builder::new()
                 .name(format!("flare-reader-{index}"))
@@ -356,6 +375,16 @@ pub(super) unsafe fn load<F: Files>(
                                     chunk.file_offset
                                 ))
                             })?;
+                            if !peer_intervals.is_empty()
+                                && !peer_flagged[chunk.alloc_index].load(Ordering::Relaxed)
+                                && super::contains_interval_address(
+                                    bytes,
+                                    peer_intervals,
+                                    Some(chunk.alloc_offset),
+                                )
+                            {
+                                peer_flagged[chunk.alloc_index].store(true, Ordering::Relaxed);
+                            }
                             if matches!(chunk.memory, Memory::MappedHost) {
                                 unsafe {
                                     std::ptr::copy_nonoverlapping(
@@ -436,7 +465,14 @@ pub(super) unsafe fn load<F: Files>(
         }
         drop(work);
         Ok(())
-    })
+    })?;
+    let mut peer_tables = HashSet::new();
+    for (alloc_index, flag) in peer_flagged.into_iter().enumerate() {
+        if flag.into_inner() {
+            peer_tables.insert(core.allocations[alloc_index].name.clone());
+        }
+    }
+    Ok(peer_tables)
 }
 
 #[cfg(test)]
@@ -470,6 +506,8 @@ mod tests {
                 destination: 0,
                 nbytes: payload.len(),
                 memory: Memory::Device,
+                alloc_index: 0,
+                alloc_offset: 0,
             };
             let mut buffer = Aligned([0xa5; 3 * BLOCK]);
             assert_eq!(chunk.read(&reader, &mut buffer.0).unwrap(), payload);

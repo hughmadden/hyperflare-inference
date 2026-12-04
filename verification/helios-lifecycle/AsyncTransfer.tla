@@ -25,7 +25,9 @@ Initial ==
      bInDma |-> 0,
      freeBounce |-> BounceSlots,
      canRelease |-> 1,
-     faultedDma |-> 0]
+     faultedDma |-> 0,
+     unflushedIo |-> 0,
+     hwSignaledFaulted |-> 0]
 
 Init == state = Initial
 
@@ -75,7 +77,14 @@ DispatchIo(before, after) ==
                 !.inDemIo = @ + IF isBg THEN 0 ELSE 1,
                 !.inBgIo = @ + IF isBg THEN 1 ELSE 0,
                 !.bInIo = @ + takeBounce,
-                !.freeBounce = @ - takeBounce])
+                !.freeBounce = @ - takeBounce,
+                !.unflushedIo = @ + 1])
+
+FlushIo(before, after) ==
+    /\ before.phase \in {RUNNING, DRAINING}
+    /\ before.unflushedIo > 0
+    /\ \E flushed \in 1..before.unflushedIo :
+          after = WithRelease([before EXCEPT !.unflushedIo = @ - flushed])
 
 DispatchDma(before, after) ==
     /\ before.phase = RUNNING
@@ -94,38 +103,49 @@ DispatchDma(before, after) ==
 
 CompleteIo(before, after) ==
     /\ before.phase \in {RUNNING, DRAINING, FAILED_DRAIN}
-    /\ \E isBg \in BOOLEAN, promoteDma \in BOOLEAN, hasBounce \in 0..1 :
+    /\ \E isBg \in BOOLEAN, promoteDma \in BOOLEAN, hasBounce \in 0..1, wasUnflushed \in 0..1 :
           /\ IF isBg THEN before.inBgIo > 0 ELSE before.inDemIo > 0
           /\ hasBounce <= before.bInIo
           /\ (before.bInIo - hasBounce) <= (before.inDemIo + before.inBgIo - 1)
+          /\ wasUnflushed <= before.unflushedIo
+          /\ (before.unflushedIo - wasUnflushed) <= (before.inDemIo + before.inBgIo - 1)
+          /\ (wasUnflushed = 1 => ~promoteDma)
           /\ (promoteDma => before.phase = RUNNING /\ before.qDma < MaxQueue + MaxTotalIo)
           /\ after = WithRelease([before EXCEPT
                 !.inDemIo = @ - IF isBg THEN 0 ELSE 1,
                 !.inBgIo = @ - IF isBg THEN 1 ELSE 0,
                 !.bInIo = @ - hasBounce,
+                !.unflushedIo = @ - wasUnflushed,
                 !.qDma = @ + IF promoteDma THEN 1 ELSE 0,
                 !.bQDma = @ + IF promoteDma THEN hasBounce ELSE 0,
                 !.freeBounce = @ + IF promoteDma THEN 0 ELSE hasBounce])
 
 CompleteDma(before, after) ==
     /\ before.phase \in {RUNNING, DRAINING, FAILED_DRAIN}
-    /\ \E isBg \in BOOLEAN, hasBounce \in 0..1, wasFaulted \in 0..1 :
+    /\ \E isBg \in BOOLEAN, hasBounce \in 0..1, wasFaulted \in 0..1, wasHwSignaled \in 0..1 :
           /\ IF isBg THEN before.inBgDma > 0 ELSE before.inDemDma > 0
           /\ hasBounce <= before.bInDma
           /\ (before.bInDma - hasBounce) <= (before.inDemDma + before.inBgDma - 1)
           /\ wasFaulted <= before.faultedDma
           /\ (before.faultedDma - wasFaulted) <= (before.inDemDma + before.inBgDma - 1)
+          /\ wasHwSignaled <= wasFaulted
+          /\ wasHwSignaled <= before.hwSignaledFaulted
+          /\ (before.hwSignaledFaulted - wasHwSignaled) <= (before.faultedDma - wasFaulted)
           /\ after = WithRelease([before EXCEPT
                 !.inDemDma = @ - IF isBg THEN 0 ELSE 1,
                 !.inBgDma = @ - IF isBg THEN 1 ELSE 0,
                 !.bInDma = @ - hasBounce,
                 !.freeBounce = @ + hasBounce,
-                !.faultedDma = @ - wasFaulted])
+                !.faultedDma = @ - wasFaulted,
+                !.hwSignaledFaulted = @ - wasHwSignaled])
 
 MarkDmaFaulted(before, after) ==
     /\ before.phase \in {RUNNING, DRAINING}
     /\ before.faultedDma < before.inDemDma + before.inBgDma
-    /\ after = WithRelease([before EXCEPT !.faultedDma = @ + 1])
+    /\ \E hwSignaled \in 0..1 :
+          after = WithRelease([before EXCEPT
+                !.faultedDma = @ + 1,
+                !.hwSignaledFaulted = @ + hwSignaled])
 
 BeginDrain(before, after) ==
     \/ /\ before.phase = IDLE
@@ -142,6 +162,8 @@ FinishDrainOk(before, after) ==
     /\ before.phase = DRAINING
     /\ before.inDemIo = 0 /\ before.inBgIo = 0
     /\ before.inDemDma = 0 /\ before.inBgDma = 0
+    /\ before.unflushedIo = 0
+    /\ before.faultedDma = 0 /\ before.hwSignaledFaulted = 0
     /\ before.freeBounce = BounceSlots
     /\ after = WithRelease([before EXCEPT !.phase = STOPPED])
 
@@ -161,6 +183,7 @@ Step(before, after) ==
     \/ FinishDrainOk(before, after)
     \/ FinishDrainFail(before, after)
     \/ MarkDmaFaulted(before, after)
+    \/ FlushIo(before, after)
 
 Next == Step(state, state') \/ UNCHANGED state
 
@@ -179,6 +202,8 @@ WellTyped(st) ==
     /\ st.freeBounce \in 0..BounceSlots
     /\ st.canRelease \in 0..1
     /\ st.faultedDma \in 0..MaxTotalDma
+    /\ st.unflushedIo \in 0..MaxTotalIo
+    /\ st.hwSignaledFaulted \in 0..MaxTotalDma
 
 NoUnmapWhileInflightAt(st) ==
     (st.inDemIo + st.inBgIo + st.inDemDma + st.inBgDma > 0) => st.canRelease = 0
@@ -190,7 +215,9 @@ StoppedHasZeroInflightAt(st) ==
     st.phase = STOPPED =>
         /\ st.inDemIo = 0 /\ st.inBgIo = 0
         /\ st.inDemDma = 0 /\ st.inBgDma = 0
+        /\ st.unflushedIo = 0
         /\ st.faultedDma = 0
+        /\ st.hwSignaledFaulted = 0
         /\ st.qIo = 0 /\ st.qDma = 0
         /\ st.freeBounce = BounceSlots
 
@@ -217,6 +244,16 @@ FaultedDmaRetainsOwnershipAt(st) ==
     /\ st.faultedDma > 0 => st.canRelease = 0
     /\ st.phase = STOPPED => st.faultedDma = 0
 
+UnflushedIoBoundedAt(st) ==
+    /\ st.unflushedIo <= st.inDemIo + st.inBgIo
+    /\ st.unflushedIo > 0 => st.canRelease = 0
+    /\ st.phase = STOPPED => st.unflushedIo = 0
+
+HwSignaledFaultedSafeAt(st) ==
+    /\ st.hwSignaledFaulted <= st.faultedDma
+    /\ st.hwSignaledFaulted > 0 => st.canRelease = 0
+    /\ st.phase = STOPPED => st.hwSignaledFaulted = 0
+
 ObservedSafe(st) ==
     /\ WellTyped(st)
     /\ NoUnmapWhileInflightAt(st)
@@ -227,6 +264,8 @@ ObservedSafe(st) ==
     /\ DrainingHasEmptyQueuesAt(st)
     /\ CanReleaseExactAt(st)
     /\ FaultedDmaRetainsOwnershipAt(st)
+    /\ UnflushedIoBoundedAt(st)
+    /\ HwSignaledFaultedSafeAt(st)
 
 TypeOK == WellTyped(state)
 NoUnmapWhileInflight == NoUnmapWhileInflightAt(state)
@@ -237,12 +276,14 @@ BounceSlotConservation == BounceSlotConservationAt(state)
 DrainingHasEmptyQueues == DrainingHasEmptyQueuesAt(state)
 CanReleaseExact == CanReleaseExactAt(state)
 FaultedDmaRetainsOwnership == FaultedDmaRetainsOwnershipAt(state)
+UnflushedIoBounded == UnflushedIoBoundedAt(state)
+HwSignaledFaultedSafe == HwSignaledFaultedSafeAt(state)
 
 Projection(st) ==
     <<st.phase, st.activeEpoch, st.qIo, st.qDma,
       st.inDemIo, st.inBgIo, st.inDemDma, st.inBgDma,
       st.bInIo, st.bQDma, st.bInDma, st.freeBounce, st.canRelease,
-      st.faultedDma>>
+      st.faultedDma, st.unflushedIo, st.hwSignaledFaulted>>
 
 Decode(v) ==
     [phase |-> v[1],
@@ -258,7 +299,9 @@ Decode(v) ==
      bInDma |-> v[11],
      freeBounce |-> v[12],
      canRelease |-> v[13],
-     faultedDma |-> v[14]]
+     faultedDma |-> v[14],
+     unflushedIo |-> v[15],
+     hwSignaledFaulted |-> v[16]]
 
 ObservedState(v) == Decode(v)
 
@@ -274,6 +317,7 @@ ActionMatches(before, kind, after) ==
     \/ /\ kind = 9 /\ FinishDrainOk(before, after)
     \/ /\ kind = 10 /\ FinishDrainFail(before, after)
     \/ /\ kind = 11 /\ MarkDmaFaulted(before, after)
+    \/ /\ kind = 12 /\ FlushIo(before, after)
 
 AllowedEdge(edge) ==
     LET before == ObservedState(edge[1])

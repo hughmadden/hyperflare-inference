@@ -42,6 +42,11 @@ pub trait IoBackend: Send {
     /// Flush any locally staged submission entries to the kernel without blocking.
     fn flush(&mut self) -> io::Result<()>;
 
+    /// Number of staged submission entries not yet accepted by the kernel.
+    fn pending_submissions(&self) -> usize {
+        0
+    }
+
     /// Harvest all currently completed I/O operations without blocking.
     fn poll_completions(&mut self, out: &mut Vec<IoCompletion>) -> io::Result<()>;
 
@@ -138,6 +143,23 @@ pub mod linux_uring {
         }
     }
 
+    pub(super) fn flush_queued_sqes(
+        queued_sqes: &mut usize,
+        mut submit: impl FnMut() -> io::Result<usize>,
+    ) -> io::Result<()> {
+        while *queued_sqes > 0 {
+            match submit() {
+                Ok(0) => break,
+                Ok(submitted) => {
+                    *queued_sqes = queued_sqes.saturating_sub(submitted);
+                }
+                Err(err) if err.raw_os_error() == Some(libc::EINTR) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+
     impl IoBackend for IoUringBackend {
         unsafe fn submit_read(
             &mut self,
@@ -157,12 +179,12 @@ pub mod linux_uring {
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            if self.queued_sqes == 0 {
-                return Ok(());
-            }
-            let submitted = self.ring.submit()?;
-            self.queued_sqes = self.queued_sqes.saturating_sub(submitted);
-            Ok(())
+            let ring = &mut self.ring;
+            flush_queued_sqes(&mut self.queued_sqes, || ring.submit())
+        }
+
+        fn pending_submissions(&self) -> usize {
+            self.queued_sqes
         }
 
         fn poll_completions(&mut self, out: &mut Vec<IoCompletion>) -> io::Result<()> {
@@ -193,12 +215,16 @@ pub mod linux_uring {
                 for op_id in pending_ids {
                     let cancel = opcode::AsyncCancel::new(op_id).build().user_data(0);
                     if self.ring.submission().is_full() {
-                        let _ = self.ring.submit();
+                        if let Ok(submitted) = self.ring.submit() {
+                            self.queued_sqes = self.queued_sqes.saturating_sub(submitted);
+                        }
                     }
                     // SAFETY: AsyncCancel references no caller buffer.
                     let _ = unsafe { self.ring.submission().push(&cancel) };
                 }
-                let _ = self.ring.submit();
+                if let Ok(submitted) = self.ring.submit() {
+                    self.queued_sqes = self.queued_sqes.saturating_sub(submitted);
+                }
             }
             let deadline = Instant::now() + timeout;
             while !self.expected.is_empty() {
@@ -215,14 +241,18 @@ pub mod linux_uring {
                 let ts = types::Timespec::from(remaining);
                 let args = types::SubmitArgs::new().timespec(&ts);
                 match self.ring.submitter().submit_with_args(1, &args) {
-                    Ok(_) => {}
+                    Ok(submitted) => {
+                        self.queued_sqes = self.queued_sqes.saturating_sub(submitted);
+                    }
                     Err(err) if err.raw_os_error() == Some(libc::ETIME) => {
                         let _ = self.poll_completions(out);
                         return self.expected.is_empty();
                     }
                     Err(err) if err.raw_os_error() == Some(libc::EINTR) => continue,
                     Err(_) => {
-                        let _ = self.ring.submit();
+                        if let Ok(submitted) = self.ring.submit() {
+                            self.queued_sqes = self.queued_sqes.saturating_sub(submitted);
+                        }
                         let _ = self.poll_completions(out);
                         if self.expected.is_empty() {
                             break;
@@ -342,7 +372,9 @@ mod tests {
                 .submit_read(7, 0, 0, buf.as_mut_ptr(), 64)
                 .expect("submit pipe read");
         }
+        assert_eq!(pipe_backend.pending_submissions(), 1);
         pipe_backend.flush().expect("flush pipe read");
+        assert_eq!(pipe_backend.pending_submissions(), 0);
         let mut out: Vec<IoCompletion> = Vec::new();
         let start = Instant::now();
         // Cancelable pipe read must drain promptly and return true.
@@ -375,5 +407,46 @@ mod tests {
         );
         assert_eq!(stuck.in_flight(), 1);
         drop(w2);
+    }
+
+    #[test]
+    fn flush_queued_sqes_retries_eintr_handles_partial_submit_and_preserves_unsubmitted_count() {
+        use super::linux_uring::flush_queued_sqes;
+        use std::collections::VecDeque;
+
+        // EINTR retries and partial submissions drain all queued SQEs cleanly.
+        let mut queued = 3usize;
+        let mut responses = VecDeque::from([
+            Err(std::io::Error::from_raw_os_error(libc::EINTR)),
+            Ok(1),
+            Err(std::io::Error::from_raw_os_error(libc::EINTR)),
+            Ok(2),
+        ]);
+        flush_queued_sqes(&mut queued, || responses.pop_front().unwrap()).expect("flush succeeds");
+        assert_eq!(queued, 0);
+        assert!(responses.is_empty());
+
+        // Returning Ok(0) stops the inner loop without spinning while retaining queued > 0
+        // so the worker retries flushing on the next iteration.
+        let mut queued = 2usize;
+        let mut calls = 0usize;
+        flush_queued_sqes(&mut queued, || {
+            calls += 1;
+            Ok(0)
+        })
+        .expect("Ok(0) returns cleanly");
+        assert_eq!(calls, 1);
+        assert_eq!(queued, 2);
+
+        // Non-EINTR errors propagate immediately while keeping unsubmitted SQEs accounted for.
+        let mut queued = 2usize;
+        let mut responses = VecDeque::from([
+            Ok(1),
+            Err(std::io::Error::from_raw_os_error(libc::EBUSY)),
+        ]);
+        let err = flush_queued_sqes(&mut queued, || responses.pop_front().unwrap())
+            .expect_err("EBUSY propagates");
+        assert_eq!(err.raw_os_error(), Some(libc::EBUSY));
+        assert_eq!(queued, 1);
     }
 }

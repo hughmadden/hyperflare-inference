@@ -129,12 +129,57 @@ fn validate_persistent_worker_topology(
     Ok(())
 }
 
+/// Returns true only when every distinct pair of local GPUs has pairwise NVLink P2P access.
+/// Falls back to `false` (treat as PCIe) when fewer than two ranks are local or NVML cannot
+/// confirm NVLink connectivity.
+fn all_nvlink_p2p(pci_bus_ids: &[String]) -> bool {
+    if pci_bus_ids.len() < 2 {
+        return false;
+    }
+    let Ok(nvml) = crate::nvml::Nvml::load() else {
+        return false;
+    };
+    let mut handles = Vec::with_capacity(pci_bus_ids.len());
+    for bus_id in pci_bus_ids {
+        let Ok(c_bus_id) = std::ffi::CString::new(bus_id.as_str()) else {
+            return false;
+        };
+        let Ok(handle) = nvml.device_by_pci_bus_id(&c_bus_id) else {
+            return false;
+        };
+        handles.push(handle);
+    }
+    for i in 0..handles.len() {
+        for j in (i + 1)..handles.len() {
+            if nvml.device_p2p_status(handles[i], handles[j], crate::nvml::P2P_CAPS_INDEX_NVLINK)
+                != Some(Ok(crate::nvml::P2P_STATUS_OK))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Decides whether `CopyEngineGate` is required and whether single-host PCIe multi-rank
+/// kernel peer-access graphs must be gated alongside Copy Engine `Node::Copy(Memory::Peer)` graphs.
+fn copy_gate_policy(
+    local_ranks: usize,
+    all_nvlink: bool,
+    has_peer_copy_nodes: bool,
+    has_peer_access_graphs: bool,
+) -> (bool, bool) {
+    let gate_peer_access = local_ranks > 1 && !all_nvlink;
+    let enable_gate = has_peer_copy_nodes || (gate_peer_access && has_peer_access_graphs);
+    (gate_peer_access, enable_gate)
+}
+
 /// Reject cores that combine `Execution.async_transfers` with graphs containing Copy Engine
 /// peer-to-peer copy nodes (`Memory::Peer`). Captured in-graph demand waits cannot yield to
 /// `CopyEngineGate` without circular deadlock, and ungated concurrent Copy Engine H2D transfers
 /// trigger PCIe TP>=2 Copy Engine deadlock.
 fn validate_async_transfer_peer_copy_compatibility(
-    has_peer_copy_graphs: bool,
+    has_peer_copy_nodes: bool,
     cores: &[Core],
 ) -> Result<()> {
     let has_async_transfers = cores.iter().any(|core| {
@@ -142,7 +187,7 @@ fn validate_async_transfer_peer_copy_compatibility(
             .as_ref()
             .is_some_and(|execution| !execution.async_transfers.is_empty())
     });
-    if has_peer_copy_graphs && has_async_transfers {
+    if has_peer_copy_nodes && has_async_transfers {
         return Err(invalid(
             "Execution.async_transfers cannot accompany graphs with Copy Engine peer-to-peer copy nodes; \
              in-graph demand waits cannot serialize behind CopyEngineGate without deadlocking the Copy Engine",
@@ -873,12 +918,27 @@ impl NativeModel {
             model.parallel(&cores, &files, |rank, core, files| {
                 rank.prepare_graphs(files, core, &phase)
             })?;
-            let has_peer_copy_graphs = model
+            let has_peer_copy_nodes = model
                 .ranks
                 .iter()
                 .any(NativeResources::has_any_peer_copy_graphs);
-            validate_async_transfer_peer_copy_compatibility(has_peer_copy_graphs, &cores)?;
-            model.copy_gate = has_peer_copy_graphs
+            validate_async_transfer_peer_copy_compatibility(has_peer_copy_nodes, &cores)?;
+            let has_peer_access_graphs = model
+                .ranks
+                .iter()
+                .any(NativeResources::has_any_peer_access_graphs);
+            let (gate_peer_access, enable_copy_gate) = copy_gate_policy(
+                model.ranks.len(),
+                all_nvlink_p2p(&pci_bus_ids),
+                has_peer_copy_nodes,
+                has_peer_access_graphs,
+            );
+            if gate_peer_access {
+                for rank in &mut model.ranks {
+                    rank.set_gate_peer_access(true);
+                }
+            }
+            model.copy_gate = enable_copy_gate
                 .then(|| std::sync::Arc::new(crate::offload::CopyEngineGate::new()));
             phase.finish(format!("concurrency {active}"));
             if !engram.is_empty() {
@@ -1001,10 +1061,12 @@ impl NativeModel {
             return Ok(());
         }
         let phase = progress.phase("Prepare async transfers", None);
+        let cluster_rank = self.cluster.as_ref().map(|cluster| cluster.rank);
         for (idx, (rank, core)) in self.ranks.iter_mut().zip(cores.iter()).enumerate() {
             let planned_cap = planned_host_caps.get(idx).copied().unwrap_or(0);
+            let global_rank = cluster_rank.unwrap_or(idx);
             unsafe {
-                rank.prepare_async_transfers(files, core, planned_cap)?;
+                rank.prepare_async_transfers(files, core, planned_cap, global_rank)?;
             }
             rank.start_async_transfers()?;
         }
@@ -1202,26 +1264,61 @@ impl NativeModel {
     }
 }
 
+/// Three-phase cross-rank teardown barrier:
+/// 1. Drain every rank (stop workers/transfers without short-circuiting and synchronize contexts)
+///    before any rank unmaps peer-accessible `Memory::Device` or `Memory::MappedHost` allocations.
+/// 2. Join Engram threads and reset host offload while `MappedHost` mailboxes and CUDA contexts
+///    remain live, then destroy graphs, modules, and allocations across every rank.
+/// 3. Release green contexts, shared VA reservations, and CUDA contexts (rank zero last).
+///
+/// Returns `false` without executing later phases if any rank fails to confirm drain.
+fn teardown_model_ranks<R>(
+    ranks: &mut Vec<R>,
+    mut drain_rank: impl FnMut(&mut R) -> bool,
+    release_host_subsystems: impl FnOnce(),
+    mut destroy_rank: impl FnMut(&mut R) -> bool,
+    mut release_rank_context: impl FnMut(R),
+) -> bool {
+    let mut all_drained = true;
+    for rank in ranks.iter_mut().rev() {
+        let drained = drain_rank(rank);
+        all_drained &= drained;
+    }
+    if !all_drained {
+        return false;
+    }
+    release_host_subsystems();
+    let mut all_destroyed = true;
+    for rank in ranks.iter_mut().rev() {
+        let destroyed = destroy_rank(rank);
+        all_destroyed &= destroyed;
+    }
+    if !all_destroyed {
+        return false;
+    }
+    while let Some(rank) = ranks.pop() {
+        release_rank_context(rank);
+    }
+    true
+}
+
 impl Drop for NativeModel {
     fn drop(&mut self) {
-        // Phase 1: stop persistent workers, drain contexts, and destroy graphs, modules,
-        // and peer-accessible mappings across every rank before releasing host offload/Engram
-        // buffers, shared VA reservations, or CUDA contexts.
-        let mut all_drained = true;
-        for rank in self.ranks.iter_mut().rev() {
-            all_drained &= rank.release_execution_resources();
-        }
-        // Phase 2: once every rank drained, tear down host offload and Engram resources while
-        // primary and green contexts remain live, then destroy green contexts, release shared
-        // VA reservations, and destroy CUDA contexts (rank zero last). If any rank failed drain,
-        // retain offload, Engram, and remaining contexts until process exit.
-        if all_drained {
-            self.offload.reset();
-            self.engram.clear();
-            while let Some(mut rank) = self.ranks.pop() {
-                rank.release_reservations_and_context();
-            }
-        } else {
+        let engram = &mut self.engram;
+        let offload = &mut self.offload;
+        let completed = teardown_model_ranks(
+            &mut self.ranks,
+            NativeResources::drain_execution_context,
+            || {
+                // Join background Engram reader threads and tear down host prefix offload while
+                // `MappedHost` mailboxes and CUDA contexts remain live on every rank.
+                engram.clear();
+                offload.reset();
+            },
+            NativeResources::destroy_execution_resources,
+            |mut rank| rank.release_reservations_and_context(),
+        );
+        if !completed {
             let retained_offload = std::mem::take(&mut self.offload);
             let retained_engram = std::mem::take(&mut self.engram);
             let retained = std::mem::take(&mut self.ranks);
@@ -1550,6 +1647,89 @@ mod tests {
         validate_async_transfer_peer_copy_compatibility(false, &[make_core(true)]).unwrap();
         // Peer-copy graphs without async_transfers succeed.
         validate_async_transfer_peer_copy_compatibility(true, &[make_core(false)]).unwrap();
+    }
+
+    #[test]
+    fn copy_gate_policy_gates_pcie_kernel_peer_access_without_blocking_nvlink_or_single_rank() {
+        // Single-host PCIe TP>=2 with kernel-only Memory::Peer access (no Node::Copy(Peer))
+        // must enable CopyEngineGate and gate all peer-access graphs.
+        assert_eq!(copy_gate_policy(4, false, false, true), (true, true));
+        // Single-host PCIe TP>=2 with both Node::Copy(Peer) and kernel peer access.
+        assert_eq!(copy_gate_policy(4, false, true, true), (true, true));
+        // Single-host PCIe TP>=2 with no peer-touching graphs does not enable the gate.
+        assert_eq!(copy_gate_policy(4, false, false, false), (true, false));
+        // All-NVLink TP>=2 with SM kernel P2P (no Node::Copy(Peer)) skips PCIe gating.
+        assert_eq!(copy_gate_policy(4, true, false, true), (false, false));
+        // All-NVLink TP>=2 with explicit Node::Copy(Peer) still gates those copy graphs.
+        assert_eq!(copy_gate_policy(4, true, true, true), (false, true));
+        // Single-rank / multi-host RoCE rank does not enable PCIe peer-access gating.
+        assert_eq!(copy_gate_policy(1, false, false, false), (false, false));
+    }
+
+    #[test]
+    fn teardown_model_ranks_enforces_three_phase_cross_rank_barrier() {
+        let events = std::cell::RefCell::new(Vec::new());
+        let mut ranks = vec![0usize, 1, 2, 3];
+        let ok = teardown_model_ranks(
+            &mut ranks,
+            |rank| {
+                events.borrow_mut().push(format!("drain-{rank}"));
+                true
+            },
+            || events.borrow_mut().push("host-subsystems".into()),
+            |rank| {
+                events.borrow_mut().push(format!("destroy-{rank}"));
+                true
+            },
+            |rank| events.borrow_mut().push(format!("release-ctx-{rank}")),
+        );
+        assert!(ok);
+        assert!(ranks.is_empty());
+        assert_eq!(
+            events.into_inner(),
+            vec![
+                "drain-3",
+                "drain-2",
+                "drain-1",
+                "drain-0",
+                "host-subsystems",
+                "destroy-3",
+                "destroy-2",
+                "destroy-1",
+                "destroy-0",
+                "release-ctx-3",
+                "release-ctx-2",
+                "release-ctx-1",
+                "release-ctx-0",
+            ]
+        );
+    }
+
+    #[test]
+    fn teardown_model_ranks_drains_all_ranks_and_retains_resources_on_failed_drain() {
+        let events = std::cell::RefCell::new(Vec::new());
+        let mut ranks = vec![0usize, 1, 2, 3];
+        let ok = teardown_model_ranks(
+            &mut ranks,
+            |rank| {
+                events.borrow_mut().push(format!("drain-{rank}"));
+                *rank != 2
+            },
+            || events.borrow_mut().push("host-subsystems".into()),
+            |rank| {
+                events.borrow_mut().push(format!("destroy-{rank}"));
+                true
+            },
+            |rank| events.borrow_mut().push(format!("release-ctx-{rank}")),
+        );
+        assert!(!ok);
+        assert_eq!(ranks, vec![0, 1, 2, 3]);
+        // Every rank still attempts Phase 1 drain without short-circuiting, while Phases 2 and 3
+        // are skipped so P2P Device memory, MappedHost mailboxes, and Engram/offload stay live.
+        assert_eq!(
+            events.into_inner(),
+            vec!["drain-3", "drain-2", "drain-1", "drain-0"]
+        );
     }
 }
 

@@ -33,7 +33,7 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 14),
           ("CheckpointReservation", "scheduler::checkpoint_lifecycle_tests::",
            "CHECKPOINT_RESERVATION_EDGE ", 16),
           ("AsyncTransfer", "async_transfer::lifecycle_tests::async_transfer_scheduler_matches_lifecycle_model",
-           "ASYNC_TRANSFER_EDGE ", 14)]
+           "ASYNC_TRANSFER_EDGE ", 16)]
 MODELS = [check[0] for check in CHECKS] + ["RankDispatch"]
 
 
@@ -422,12 +422,36 @@ def main():
                  "MarkDmaFaulted(before, after) ==\n"
                  "    /\\ before.phase \\in {RUNNING, DRAINING}\n"
                  "    /\\ before.faultedDma < before.inDemDma + before.inBgDma\n"
-                 "    /\\ after = WithRelease([before EXCEPT !.faultedDma = @ + 1])",
+                 "    /\\ \\E hwSignaled \\in 0..1 :\n"
+                 "          after = WithRelease([before EXCEPT\n"
+                 "                !.faultedDma = @ + 1,\n"
+                 "                !.hwSignaledFaulted = @ + hwSignaled])",
                  "MarkDmaFaulted(before, after) ==\n"
                  "    /\\ before.phase \\in {RUNNING, DRAINING}\n"
                  "    /\\ before.faultedDma < before.inDemDma + before.inBgDma\n"
-                 "    /\\ after = WithRelease([before EXCEPT !.faultedDma = @ + 1, !.inDemDma = 0, !.inBgDma = 0])",
+                 "    /\\ \\E hwSignaled \\in 0..1 :\n"
+                 "          after = WithRelease([before EXCEPT\n"
+                 "                !.faultedDma = @ + 1,\n"
+                 "                !.hwSignaledFaulted = @ + hwSignaled,\n"
+                 "                !.inDemDma = 0, !.inBgDma = 0])",
                  "FaultedDmaRetainsOwnership"),
+                ("AsyncTransfer",
+                 "FlushIo(before, after) ==\n"
+                 "    /\\ before.phase \\in {RUNNING, DRAINING}\n"
+                 "    /\\ before.unflushedIo > 0\n"
+                 "    /\\ \\E flushed \\in 1..before.unflushedIo :\n"
+                 "          after = WithRelease([before EXCEPT !.unflushedIo = @ - flushed])",
+                 "FlushIo(before, after) ==\n"
+                 "    /\\ before.phase \\in {RUNNING, DRAINING}\n"
+                 "    /\\ before.unflushedIo > 0\n"
+                 "    /\\ after = WithRelease([before EXCEPT !.unflushedIo = @ + 1])",
+                 "UnflushedIoBounded"),
+                ("AsyncTransfer",
+                 "                !.faultedDma = @ - wasFaulted,\n"
+                 "                !.hwSignaledFaulted = @ - wasHwSignaled])",
+                 "                !.faultedDma = @ - wasFaulted,\n"
+                 "                !.hwSignaledFaulted = @])",
+                 "HwSignaledFaultedSafe"),
             ]
             with ThreadPoolExecutor(max_workers=min(args.jobs, len(model_mutations))) as pool:
                 futures = [
@@ -741,9 +765,17 @@ def main():
                  "                op.signal_value\n            },\n            error: if ok {\n                ErrorCode::Ok\n            } else {\n                ErrorCode::CudaFailure\n            },",
                  "failed transfer must signal error sentinel, not success value"),
                 ("faulted dma freed bounce slot early",
-                 "        op.faulted = true;\n        let completion_slot = op.completion_slot;",
-                 "        op.faulted = true;\n        if let Some(slot) = op.bounce_slot.take() { self.free_bounce_slots.push(slot); }\n        let completion_slot = op.completion_slot;",
+                 "        op.faulted = true;\n        op.hardware_signaled = hardware_signaled;",
+                 "        op.faulted = true;\n        op.hardware_signaled = hardware_signaled;\n        if let Some(slot) = op.bounce_slot.take() { self.free_bounce_slots.push(slot); }",
                  "faulted DMA must retain inflight and bounce ownership"),
+                ("unflushed io completed ok before flush",
+                 "        if ok && !self.inflight_io[pos].flushed {\n            return None;\n        }",
+                 "        if false && ok && !self.inflight_io[pos].flushed {\n            return None;\n        }",
+                 "unflushed IO must not complete with ok=true before kernel submission"),
+                ("hardware-signaled faulted dma clobbered completion slot",
+                 "        let completion_slot = if hardware_signaled {\n            None\n        } else {\n            op.completion_slot\n        };",
+                 "        let completion_slot = op.completion_slot;",
+                 "hardware-signaled faulted DMA must not overwrite live/reused completion slot"),
             ])
             restored_bin = build_test_binary(cargo)
             run_observed_checks(restored_bin, directory, args.java, jar, args.jobs)

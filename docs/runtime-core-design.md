@@ -693,13 +693,19 @@ serving dashboard without synchronizing GPU streams. Shutdown drains compute and
 copy streams first, writes `1u32` (release) to the mapped-host `stop_flag`
 reference, and polls `cuStreamQuery` on the worker stream against a bounded
 drain timeout with context save/restore (returning `ExecutionError::Drain` and
-retaining GPU resources on timeout). Resource teardown stops any still-running
-worker, synchronizes the primary context, drains active telemetry counter
-readers before unmapping allocations, and only after context synchronization
-succeeds destroys worker and compute streams, executables, modules, mappings,
-all created green contexts (worker, compute, and optional codec, clearing rather
-than restoring the caller's current context if it referred to any destroyed
-green context), virtual-address reservations, and the primary context.
+retaining GPU resources on timeout). Multi-rank model teardown executes a
+three-phase cross-rank barrier: first, every rank stops both persistent workers
+and async-transfer workers without short-circuiting and synchronizes its CUDA
+context before any rank frees shared memory; second, while `Memory::MappedHost`
+mailboxes and CUDA contexts remain live, Engram background workers and prefix
+offload workers join, after which every rank destroys its streams, executables,
+modules, and allocations (draining active telemetry counter readers before
+unmapping); third, every rank destroys all created green contexts (worker,
+compute, and optional codec, clearing rather than restoring the caller's current
+context if it referred to any destroyed green context), virtual-address
+reservations, and primary CUDA contexts in reverse rank order. If any rank fails
+drain, all ranks retain their CUDA and host resources until process
+exit.
 
 Before CUDA initialization or serving worker threads, Flare restricts
 `CUDA_VISIBLE_DEVICES` to `--gpus`, resolving indices within an inherited mask.

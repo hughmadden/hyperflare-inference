@@ -16,11 +16,12 @@ use super::{
     scheduler::TransferScheduler,
 };
 
-/// Compact 14-integer projection shared with `AsyncTransfer.tla`.
+/// Compact 16-integer projection shared with `AsyncTransfer.tla`.
 ///
 /// `[phase, active_epoch, q_io, q_dma, in_dem_io, in_bg_io, in_dem_dma, in_bg_dma,
-///   b_in_io, b_q_dma, b_in_dma, free_bounce, can_release, faulted_dma]`
-type Projection = [i64; 14];
+///   b_in_io, b_q_dma, b_in_dma, free_bounce, can_release, faulted_dma, unflushed_io,
+///   hw_signaled_faulted]`
+type Projection = [i64; 16];
 
 fn project(sched: &TransferScheduler) -> Projection {
     let in_bg_io = sched.bg_io_inflight();
@@ -42,13 +43,16 @@ fn project(sched: &TransferScheduler) -> Projection {
         sched.free_bounce_count() as i64,
         i64::from(sched.can_release_memory()),
         sched.faulted_dma_count() as i64,
+        sched.unflushed_io_count() as i64,
+        sched.hw_signaled_faulted_dma_count() as i64,
     ]
 }
 
 fn format_json_vec(v: &Projection) -> String {
     format!(
-        "[{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}]",
-        v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13]
+        "[{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}]",
+        v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13],
+        v[14], v[15]
     )
 }
 
@@ -103,10 +107,18 @@ fn async_transfer_scheduler_matches_lifecycle_model() {
             sched.faulted_dma_count() <= sched.inflight_dma_count(),
             "faulted DMA count exceeded inflight DMA count"
         );
-        if sched.faulted_dma_count() > 0 {
+        assert!(
+            sched.hw_signaled_faulted_dma_count() <= sched.faulted_dma_count(),
+            "hw-signaled faulted DMA count exceeded faulted DMA count"
+        );
+        assert!(
+            sched.unflushed_io_count() <= sched.inflight_io_count(),
+            "unflushed IO count exceeded inflight IO count"
+        );
+        if sched.faulted_dma_count() > 0 || sched.unflushed_io_count() > 0 {
             assert!(
                 !sched.can_release_memory(),
-                "faulted DMA must retain inflight and bounce ownership"
+                "faulted DMA and unflushed IO must retain inflight and bounce ownership"
             );
         }
         assert_eq!(
@@ -248,11 +260,32 @@ fn async_transfer_scheduler_matches_lifecycle_model() {
             }
         }
 
-        // 6. Complete any in-flight IO (both ok=true and ok=false)
+        // 12. Flush staged IO SQEs (partial and full flush).
+        if matches!(sched.state(), ChannelState::Running | ChannelState::Draining)
+            && sched.unflushed_io_count() > 0
+        {
+            for count in 1..=sched.unflushed_io_count() {
+                let mut n = sched.clone();
+                let marked = n.mark_io_flushed(count);
+                assert_eq!(marked, count);
+                push_next(12, n, io_ids.clone(), dma_ids.clone());
+            }
+        }
+
+        // 6. Complete any in-flight IO (both ok=true for flushed ops and ok=false for any op).
         for (idx, &op_id) in io_ids.iter().enumerate() {
+            let is_flushed = sched.is_io_flushed(op_id);
             for ok in [true, false] {
                 let mut n = sched.clone();
+                let before_count = n.inflight_io_count();
                 let notice = n.complete_io(op_id, ok);
+                if ok && !is_flushed {
+                    assert!(
+                        notice.is_none() && n.inflight_io_count() == before_count,
+                        "unflushed IO must not complete with ok=true before kernel submission"
+                    );
+                    continue;
+                }
                 if !ok {
                     let notice = notice.expect("failed IO must emit an error completion notice");
                     assert_eq!(notice.error, ErrorCode::IoFailure);
@@ -296,39 +329,53 @@ fn async_transfer_scheduler_matches_lifecycle_model() {
             }
         }
 
-        // 11. Mark an in-flight DMA faulted after partial CUDA submission failure.
+        // 11. Mark an in-flight DMA faulted after partial CUDA submission failure,
+        // both before and after `cuStreamWriteValue64_v2` hardware signaling.
         if matches!(sched.state(), ChannelState::Running | ChannelState::Draining) {
             for &op_id in &dma_ids {
                 if sched.is_dma_faulted(op_id) {
                     continue;
                 }
-                let mut n = sched.clone();
-                let notice = n
-                    .mark_dma_faulted(op_id)
-                    .expect("unfaulted in-flight DMA must transition to faulted");
-                assert_eq!(notice.error, ErrorCode::CudaFailure);
-                assert_eq!(
-                    notice.signal_value,
-                    completion_error_sentinel(ErrorCode::CudaFailure),
-                    "failed transfer must signal error sentinel, not success value"
-                );
-                assert_eq!(
-                    n.inflight_dma_count(),
-                    sched.inflight_dma_count(),
-                    "faulted DMA must retain inflight and bounce ownership"
-                );
-                assert_eq!(
-                    n.free_bounce_count(),
-                    sched.free_bounce_count(),
-                    "faulted DMA must retain inflight and bounce ownership"
-                );
-                assert_eq!(
-                    n.bounce_in_dma(),
-                    sched.bounce_in_dma(),
-                    "faulted DMA must retain inflight and bounce ownership"
-                );
-                assert!(!n.can_release_memory());
-                push_next(11, n, io_ids.clone(), dma_ids.clone());
+                for hardware_signaled in [false, true] {
+                    let mut n = sched.clone();
+                    let notice = n
+                        .mark_dma_faulted(op_id, hardware_signaled)
+                        .expect("unfaulted in-flight DMA must transition to faulted");
+                    assert_eq!(notice.error, ErrorCode::CudaFailure);
+                    if hardware_signaled {
+                        assert!(
+                            notice.completion_slot.is_none(),
+                            "hardware-signaled faulted DMA must not overwrite live/reused completion slot"
+                        );
+                    } else {
+                        assert!(
+                            notice.completion_slot.is_some(),
+                            "un-signaled faulted DMA must report its completion slot for error sentinel"
+                        );
+                        assert_eq!(
+                            notice.signal_value,
+                            completion_error_sentinel(ErrorCode::CudaFailure),
+                            "failed transfer must signal error sentinel, not success value"
+                        );
+                    }
+                    assert_eq!(
+                        n.inflight_dma_count(),
+                        sched.inflight_dma_count(),
+                        "faulted DMA must retain inflight and bounce ownership"
+                    );
+                    assert_eq!(
+                        n.free_bounce_count(),
+                        sched.free_bounce_count(),
+                        "faulted DMA must retain inflight and bounce ownership"
+                    );
+                    assert_eq!(
+                        n.bounce_in_dma(),
+                        sched.bounce_in_dma(),
+                        "faulted DMA must retain inflight and bounce ownership"
+                    );
+                    assert!(!n.can_release_memory());
+                    push_next(11, n, io_ids.clone(), dma_ids.clone());
+                }
             }
         }
 

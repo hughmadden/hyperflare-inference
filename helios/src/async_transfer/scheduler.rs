@@ -97,6 +97,8 @@ pub struct InflightIo {
     pub epoch: u64,
     pub completion_slot: Option<u32>,
     pub signal_value: u64,
+    /// True once the backend has flushed this read's submission entry to the kernel.
+    pub flushed: bool,
 }
 
 /// An active H2D DMA operation submitted to the Copy Engine stream.
@@ -115,6 +117,10 @@ pub struct InflightDma {
     /// True once a post-enqueue CUDA failure (`cuEventRecord`/`cuEventQuery`) has been recorded
     /// while hardware drain of `copy_stream` has not yet been confirmed.
     pub faulted: bool,
+    /// True when `cuStreamWriteValue64_v2` was already enqueued on `copy_stream` with the
+    /// caller's success cookie before the post-enqueue fault occurred, so writing an error
+    /// sentinel later could clobber a completed or reused completion slot.
+    pub hardware_signaled: bool,
 }
 
 /// Completion notification emitted by the scheduler when an operation finishes.
@@ -206,6 +212,41 @@ impl TransferScheduler {
     #[inline]
     pub fn faulted_dma_count(&self) -> usize {
         self.inflight_dma.iter().filter(|op| op.faulted).count()
+    }
+
+    #[inline]
+    pub fn hw_signaled_faulted_dma_count(&self) -> usize {
+        self.inflight_dma
+            .iter()
+            .filter(|op| op.faulted && op.hardware_signaled)
+            .count()
+    }
+
+    #[inline]
+    pub fn unflushed_io_count(&self) -> usize {
+        self.inflight_io.iter().filter(|op| !op.flushed).count()
+    }
+
+    /// Mark up to `count` oldest unflushed in-flight IO entries as submitted to the kernel.
+    pub fn mark_io_flushed(&mut self, count: usize) -> usize {
+        let mut marked = 0;
+        for op in &mut self.inflight_io {
+            if marked >= count {
+                break;
+            }
+            if !op.flushed {
+                op.flushed = true;
+                marked += 1;
+            }
+        }
+        marked
+    }
+
+    #[inline]
+    pub fn is_io_flushed(&self, op_id: OpId) -> bool {
+        self.inflight_io
+            .iter()
+            .any(|op| op.op_id == op_id && op.flushed)
     }
 
     #[inline]
@@ -497,6 +538,7 @@ impl TransferScheduler {
                         epoch,
                         completion_slot,
                         signal_value,
+                        flushed: false,
                     },
                     QueuedOp::DiskToDevIo {
                         op_id,
@@ -517,6 +559,7 @@ impl TransferScheduler {
                         epoch,
                         completion_slot,
                         signal_value,
+                        flushed: false,
                     },
                     QueuedOp::HostToDev { .. } => unreachable!(),
                 };
@@ -534,6 +577,9 @@ impl TransferScheduler {
     /// is skipped and any bounce slot is returned so drain always terminates.
     pub fn complete_io(&mut self, op_id: OpId, ok: bool) -> Option<CompletionNotice> {
         let pos = self.inflight_io.iter().position(|op| op.op_id == op_id)?;
+        if ok && !self.inflight_io[pos].flushed {
+            return None;
+        }
         let op = self.inflight_io.swap_remove(pos);
 
         if let Some(device_offset) = op.device_offset {
@@ -642,6 +688,7 @@ impl TransferScheduler {
                     signal_value,
                     from_disk,
                     faulted: false,
+                    hardware_signaled: false,
                 };
                 self.inflight_dma.push(inflight);
                 return Some(inflight);
@@ -653,9 +700,16 @@ impl TransferScheduler {
     /// Record a post-enqueue CUDA failure on an in-flight Copy Engine DMA while retaining its
     /// in-flight reservation and any owned bounce slot until hardware drain is confirmed.
     ///
-    /// Returns a fault [`CompletionNotice`] carrying `completion_error_sentinel(CudaFailure)` the
-    /// first time `op_id` is marked faulted, or `None` if `op_id` is unknown or already faulted.
-    pub fn mark_dma_faulted(&mut self, op_id: OpId) -> Option<CompletionNotice> {
+    /// When `hardware_signaled` is `true`, `cuStreamWriteValue64_v2` was already enqueued on
+    /// `copy_stream` with the caller's success cookie before the fault, so the returned notice
+    /// suppresses `completion_slot` (`None`) to prevent overwriting a completed or reused
+    /// completion slot with an error sentinel while still reporting `ErrorCode::CudaFailure`.
+    /// Returns `None` if `op_id` is unknown or already faulted.
+    pub fn mark_dma_faulted(
+        &mut self,
+        op_id: OpId,
+        hardware_signaled: bool,
+    ) -> Option<CompletionNotice> {
         if !matches!(self.state, ChannelState::Running | ChannelState::Draining) {
             return None;
         }
@@ -664,7 +718,12 @@ impl TransferScheduler {
             return None;
         }
         op.faulted = true;
-        let completion_slot = op.completion_slot;
+        op.hardware_signaled = hardware_signaled;
+        let completion_slot = if hardware_signaled {
+            None
+        } else {
+            op.completion_slot
+        };
         self.completed_cmds = self.completed_cmds.saturating_add(1);
         Some(CompletionNotice {
             op_id,
@@ -881,6 +940,12 @@ mod tests {
         let io = sched.pop_next_io().unwrap();
         assert_eq!(io.bounce_slot, Some(0));
         assert_eq!(sched.free_bounce_count(), 0);
+        assert_eq!(sched.unflushed_io_count(), 1);
+        // An unflushed SQE cannot succeed in hardware until flushed.
+        assert!(sched.complete_io(io.op_id, true).is_none());
+        assert_eq!(sched.inflight_io_count(), 1);
+        assert_eq!(sched.mark_io_flushed(1), 1);
+        assert_eq!(sched.unflushed_io_count(), 0);
         // Completing IO queues stage-2 DMA keeping bounce_slot=0.
         assert!(sched.complete_io(io.op_id, true).is_none());
         let dma = sched.pop_next_dma().unwrap();
@@ -990,25 +1055,28 @@ mod tests {
             signal_value: 404,
         });
         let io = sched.pop_next_io().unwrap();
+        assert_eq!(sched.mark_io_flushed(1), 1);
         assert!(sched.complete_io(io.op_id, true).is_none());
         let dma = sched.pop_next_dma().unwrap();
         assert_eq!(dma.bounce_slot, Some(0));
         assert_eq!(sched.free_bounce_count(), 0);
 
         // Partial submission failure retains bounce slot and inflight DMA count.
-        let notice = sched.mark_dma_faulted(dma.op_id).unwrap();
+        let notice = sched.mark_dma_faulted(dma.op_id, false).unwrap();
         assert_eq!(notice.error, ErrorCode::CudaFailure);
+        assert_eq!(notice.completion_slot, Some(0));
         assert_eq!(
             notice.signal_value,
             completion_error_sentinel(ErrorCode::CudaFailure)
         );
         assert_eq!(sched.inflight_dma_count(), 1);
         assert_eq!(sched.faulted_dma_count(), 1);
+        assert_eq!(sched.hw_signaled_faulted_dma_count(), 0);
         assert_eq!(sched.free_bounce_count(), 0);
         assert_eq!(sched.bounce_in_dma(), 1);
         assert!(!sched.can_release_memory());
         // Marking a second time is a no-op.
-        assert!(sched.mark_dma_faulted(dma.op_id).is_none());
+        assert!(sched.mark_dma_faulted(dma.op_id, false).is_none());
         assert_eq!(sched.completed_cmds, 1);
 
         // Drain without completing hardware DMA fails into FailedDrain and retains memory.
@@ -1027,5 +1095,30 @@ mod tests {
         sched.begin_drain().unwrap();
         sched.finish_drain(true).unwrap();
         assert!(sched.can_release_memory());
+    }
+
+    #[test]
+    fn hardware_signaled_faulted_dma_suppresses_completion_slot_sentinel() {
+        let mut sched = TransferScheduler::new(2, 1, 2, 1, 1);
+        sched.start().unwrap();
+        sched.enqueue(ValidatedCommand::HostToDev {
+            priority: Priority::Demand,
+            host_offset: 0,
+            device_offset: 0,
+            nbytes: 4096,
+            epoch: 1,
+            completion_slot: Some(5),
+            signal_value: 777,
+        });
+        let dma = sched.pop_next_dma().unwrap();
+        let notice = sched.mark_dma_faulted(dma.op_id, true).unwrap();
+        assert_eq!(notice.error, ErrorCode::CudaFailure);
+        assert_eq!(
+            notice.completion_slot, None,
+            "hardware-signaled faulted DMA must not overwrite live/reused completion slot"
+        );
+        assert_eq!(sched.hw_signaled_faulted_dma_count(), 1);
+        assert!(sched.complete_dma(dma.op_id, true).is_none());
+        assert_eq!(sched.hw_signaled_faulted_dma_count(), 0);
     }
 }
