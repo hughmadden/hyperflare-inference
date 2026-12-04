@@ -580,7 +580,9 @@ impl TransferScheduler {
         if ok && !self.inflight_io[pos].flushed {
             return None;
         }
-        let op = self.inflight_io.swap_remove(pos);
+        // Preserve submission order matching the kernel io_uring SQ FIFO so
+        // `mark_io_flushed` always marks the oldest unsubmitted reads.
+        let op = self.inflight_io.remove(pos);
 
         if let Some(device_offset) = op.device_offset {
             let stale_bg = op.priority.is_background() && op.epoch < self.active_epoch;
@@ -1120,5 +1122,55 @@ mod tests {
         assert_eq!(sched.hw_signaled_faulted_dma_count(), 1);
         assert!(sched.complete_dma(dma.op_id, true).is_none());
         assert_eq!(sched.hw_signaled_faulted_dma_count(), 0);
+    }
+
+    #[test]
+    fn partial_flush_preserves_sq_fifo_order_across_completions() {
+        let mut sched = TransferScheduler::new(4, 2, 2, 1, 1);
+        sched.start().unwrap();
+        for (slot, sig) in [(0, 101), (1, 202), (2, 303)] {
+            sched.enqueue(ValidatedCommand::DiskToHost {
+                priority: Priority::Demand,
+                extent: ext(4096),
+                host_offset: u64::from(slot) * 4096,
+                epoch: 1,
+                completion_slot: Some(slot),
+                signal_value: sig,
+            });
+        }
+        let op_a = sched.pop_next_io().unwrap();
+        let op_b = sched.pop_next_io().unwrap();
+        let op_c = sched.pop_next_io().unwrap();
+        assert_eq!(sched.unflushed_io_count(), 3);
+
+        // Partial flush submits only A.
+        assert_eq!(sched.mark_io_flushed(1), 1);
+        assert!(sched.is_io_flushed(op_a.op_id));
+        assert!(!sched.is_io_flushed(op_b.op_id));
+        assert!(!sched.is_io_flushed(op_c.op_id));
+
+        // Completing A removes index 0 without swapping C ahead of B.
+        let notice_a = sched.complete_io(op_a.op_id, true).unwrap();
+        assert_eq!(notice_a.error, ErrorCode::Ok);
+        assert_eq!(notice_a.signal_value, 101);
+
+        // Next partial flush submits B (oldest remaining SQE), not C.
+        assert_eq!(sched.mark_io_flushed(1), 1);
+        assert!(sched.is_io_flushed(op_b.op_id));
+        assert!(!sched.is_io_flushed(op_c.op_id));
+
+        // B's real kernel CQE must be accepted and never silently dropped.
+        let notice_b = sched.complete_io(op_b.op_id, true).unwrap();
+        assert_eq!(notice_b.error, ErrorCode::Ok);
+        assert_eq!(notice_b.signal_value, 202);
+
+        // C remains unflushed until the final flush, then completes cleanly.
+        assert!(sched.complete_io(op_c.op_id, true).is_none());
+        assert_eq!(sched.mark_io_flushed(1), 1);
+        let notice_c = sched.complete_io(op_c.op_id, true).unwrap();
+        assert_eq!(notice_c.error, ErrorCode::Ok);
+        assert_eq!(notice_c.signal_value, 303);
+        assert_eq!(sched.inflight_io_count(), 0);
+        assert_eq!(sched.unflushed_io_count(), 0);
     }
 }

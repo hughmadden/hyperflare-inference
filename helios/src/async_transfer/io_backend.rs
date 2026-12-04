@@ -143,17 +143,26 @@ pub mod linux_uring {
         }
     }
 
+    const MAX_EINTR_RETRIES: usize = 16;
+
     pub(super) fn flush_queued_sqes(
         queued_sqes: &mut usize,
         mut submit: impl FnMut() -> io::Result<usize>,
     ) -> io::Result<()> {
+        let mut eintr_retries = 0usize;
         while *queued_sqes > 0 {
             match submit() {
                 Ok(0) => break,
                 Ok(submitted) => {
                     *queued_sqes = queued_sqes.saturating_sub(submitted);
+                    eintr_retries = 0;
                 }
-                Err(err) if err.raw_os_error() == Some(libc::EINTR) => continue,
+                Err(err) if err.raw_os_error() == Some(libc::EINTR) => {
+                    eintr_retries += 1;
+                    if eintr_retries >= MAX_EINTR_RETRIES {
+                        return Err(err);
+                    }
+                }
                 Err(err) => return Err(err),
             }
         }
@@ -448,5 +457,17 @@ mod tests {
             .expect_err("EBUSY propagates");
         assert_eq!(err.raw_os_error(), Some(libc::EBUSY));
         assert_eq!(queued, 1);
+
+        // Consecutive EINTR retries are bounded so the worker loop still polls shutdown state.
+        let mut queued = 2usize;
+        let mut eintr_calls = 0usize;
+        let err = flush_queued_sqes(&mut queued, || {
+            eintr_calls += 1;
+            Err(std::io::Error::from_raw_os_error(libc::EINTR))
+        })
+        .expect_err("bounded EINTR retry returns EINTR");
+        assert_eq!(err.raw_os_error(), Some(libc::EINTR));
+        assert_eq!(eintr_calls, 16);
+        assert_eq!(queued, 2);
     }
 }

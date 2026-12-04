@@ -677,13 +677,19 @@ impl RankWedgeWatchdog {
                     }
                     let now = Instant::now();
                     if closing {
-                        let since = *close_since.get_or_insert(now);
-                        let elapsed = now.saturating_duration_since(since);
-                        if elapsed >= stall_timeout {
-                            if let Some(fire) = on_wedge.take() {
-                                fire(WedgeReason::CloseStalled { elapsed });
+                        let current = thread_state.activity.0.load(Ordering::Acquire);
+                        if current != last_activity {
+                            last_activity = current;
+                            close_since = Some(now);
+                        } else {
+                            let since = *close_since.get_or_insert(now);
+                            let elapsed = now.saturating_duration_since(since);
+                            if elapsed >= stall_timeout {
+                                if let Some(fire) = on_wedge.take() {
+                                    fire(WedgeReason::CloseStalled { elapsed });
+                                }
+                                break;
                             }
-                            break;
                         }
                     } else {
                         close_since = None;
@@ -733,13 +739,6 @@ impl RankWedgeWatchdog {
             state,
             thread: Some(thread),
         })
-    }
-
-    fn stop_and_join(mut self) {
-        self.state.stop();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
     }
 }
 
@@ -1214,23 +1213,36 @@ impl ThreadedExecutor {
                 self.poll()?;
                 thread::sleep(Duration::from_micros(50));
             }
+            self.watchdog_state.record_progress();
             if let Some(error) = &self.poison {
                 return Err(error.clone());
             }
-            close_peers(&self.ring, &mut self.peers, self.started, TIMEOUT)
+            close_peers(
+                &self.ring,
+                &mut self.peers,
+                self.started,
+                TIMEOUT,
+                Some(&self.watchdog_state),
+            )
         })();
         if result.is_err() {
+            self.watchdog_state.record_progress();
             // Best-effort drain and join of any peers that can still exit cleanly so live
             // peer threads are not detached on poisoned teardown.
-            best_effort_drain_peers(&self.ring, &mut self.peers, self.started, TIMEOUT);
+            best_effort_drain_peers(
+                &self.ring,
+                &mut self.peers,
+                self.started,
+                TIMEOUT,
+                Some(&self.watchdog_state),
+            );
         }
+        self.watchdog_state.record_progress();
         let shutdown = match result {
             Ok(()) => self.local.close(),
             Err(error) => self.local.abandon(error),
         };
-        if let Some(watchdog) = self.watchdog.take() {
-            watchdog.stop_and_join();
-        }
+        drop(self.watchdog.take());
         self.shutdown = Some(shutdown.clone());
         shutdown
     }
@@ -1246,6 +1258,7 @@ fn close_peers(
     peers: &mut [Peer],
     started: bool,
     timeout: Duration,
+    watchdog: Option<&WatchdogState>,
 ) -> Result<()> {
     ring.request_drain();
     if !started {
@@ -1265,6 +1278,9 @@ fn close_peers(
             .unwrap()
             .join()
             .map_err(|_| invalid("rank thread panicked"))?;
+        if let Some(watchdog) = watchdog {
+            watchdog.record_progress();
+        }
         if !shutdown.drained {
             return Err(invalid("rank thread did not confirm drain"));
         }
@@ -1280,6 +1296,7 @@ fn best_effort_drain_peers(
     peers: &mut [Peer],
     started: bool,
     timeout: Duration,
+    watchdog: Option<&WatchdogState>,
 ) {
     ring.request_drain();
     if !started {
@@ -1290,27 +1307,52 @@ fn best_effort_drain_peers(
         }
     }
     let deadline = Instant::now() + timeout;
-    for peer in peers.iter_mut() {
-        if peer.thread.is_none() {
-            continue;
-        }
-        let mut exited = false;
-        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-            match receive(&peer.receiver, Some(remaining)) {
-                Ok(Ok(Reply::Drained))
-                | Ok(Err(_))
-                | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    exited = true;
-                    break;
+    loop {
+        let mut remaining_live = 0usize;
+        let mut made_progress = false;
+        for peer in peers.iter_mut() {
+            if peer.thread.is_none() {
+                continue;
+            }
+            let mut exited = false;
+            loop {
+                match peer.receiver.try_recv() {
+                    Ok(Ok(Reply::Drained))
+                    | Ok(Err(_))
+                    | Err(mpsc::TryRecvError::Disconnected) => {
+                        exited = true;
+                        break;
+                    }
+                    Ok(Ok(_)) => {
+                        made_progress = true;
+                        continue;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
                 }
-                Ok(Ok(_)) => continue,
-                Err(mpsc::RecvTimeoutError::Timeout) => break,
+            }
+            if exited {
+                if let Some(thread) = peer.thread.take() {
+                    let _ = thread.join();
+                }
+                if let Some(watchdog) = watchdog {
+                    watchdog.record_progress();
+                }
+                made_progress = true;
+            } else {
+                remaining_live += 1;
             }
         }
-        if exited {
-            if let Some(thread) = peer.thread.take() {
-                let _ = thread.join();
-            }
+        if remaining_live == 0 {
+            break;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        if !made_progress {
+            thread::sleep(Duration::from_millis(1).min(remaining));
         }
     }
 }
@@ -3340,7 +3382,7 @@ mod tests {
             });
         }
         let started = Instant::now();
-        close_peers(&ring, &mut peers, false, Duration::from_secs(5)).unwrap();
+        close_peers(&ring, &mut peers, false, Duration::from_secs(5), None).unwrap();
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "pre-start close should wake peers immediately via Command::Drain"
@@ -3427,8 +3469,8 @@ mod tests {
         }
 
         let started = Instant::now();
-        assert!(close_peers(&ring, &mut peers, false, Duration::from_secs(5)).is_err());
-        best_effort_drain_peers(&ring, &mut peers, false, Duration::from_secs(5));
+        assert!(close_peers(&ring, &mut peers, false, Duration::from_secs(5), None).is_err());
+        best_effort_drain_peers(&ring, &mut peers, false, Duration::from_secs(5), None);
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "best-effort pre-start drain should wake surviving peers immediately"
@@ -3489,7 +3531,7 @@ mod tests {
             ));
         }
         let started = Instant::now();
-        close_peers(&ring, &mut peers, true, Duration::from_secs(5)).unwrap();
+        close_peers(&ring, &mut peers, true, Duration::from_secs(5), None).unwrap();
         assert!(started.elapsed() < Duration::from_secs(1));
         assert!(peers.iter().all(|peer| peer.thread.is_none()));
     }
@@ -4043,7 +4085,7 @@ mod tests {
             matches!(reason, WedgeReason::PeerExitedWithoutRecovery { .. }),
             "unexpected wedge reason: {reason:?}"
         );
-        watchdog.stop_and_join();
+        drop(watchdog);
     }
 
     #[test]
@@ -4072,7 +4114,7 @@ mod tests {
             matches!(reason, WedgeReason::CoordinatorStalled { .. }),
             "unexpected wedge reason: {reason:?}"
         );
-        watchdog.stop_and_join();
+        drop(watchdog);
     }
 
     #[test]
@@ -4107,8 +4149,18 @@ mod tests {
             "watchdog must not fire while progress advances"
         );
 
-        // Stalling inside close() must fire CloseStalled.
+        // Multi-stage close() that keeps advancing progress past stall_timeout must stay silent.
         state.begin_close();
+        for _ in 0..6 {
+            state.record_progress();
+            thread::sleep(Duration::from_millis(12));
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "watchdog must not fire during progressing multi-stage close"
+        );
+
+        // Once close() stops making progress, CloseStalled must fire.
         let reason = rx
             .recv_timeout(Duration::from_secs(2))
             .expect("watchdog must detect stalled close");
@@ -4116,7 +4168,107 @@ mod tests {
             matches!(reason, WedgeReason::CloseStalled { .. }),
             "unexpected wedge reason: {reason:?}"
         );
-        watchdog.stop_and_join();
+        drop(watchdog);
+    }
+
+    #[test]
+    fn best_effort_drain_peers_joins_healthy_peers_even_when_earlier_peer_is_wedged() {
+        let ring = Arc::new(DispatchRing::new(16, 4));
+        let release_wedged = Arc::new((Mutex::new(false), Condvar::new()));
+
+        // Peer 0 stays wedged past the shared timeout and never sends Reply::Drained.
+        let (cmd_tx0, _cmd_rx0) = mpsc::channel::<Command>();
+        let (_rep_tx0, rep_rx0) = mpsc::channel::<Result<Reply>>();
+        let release0 = release_wedged.clone();
+        let t0 = thread::spawn(move || {
+            let (lock, cv) = &*release0;
+            let guard = lock.lock().unwrap();
+            drop(cv.wait_while(guard, |done| !*done));
+            Shutdown {
+                drained: false,
+                error: Some(invalid("wedged")),
+            }
+        });
+
+        // Peer 1 already queued Reply::Drained before best_effort_drain_peers runs.
+        let (cmd_tx1, _cmd_rx1) = mpsc::channel::<Command>();
+        let (rep_tx1, rep_rx1) = mpsc::channel::<Result<Reply>>();
+        rep_tx1.send(Ok(Reply::Drained)).unwrap();
+        let t1 = thread::spawn(move || Shutdown {
+            drained: true,
+            error: None,
+        });
+
+        // Peer 2 drains asynchronously after a short delay while peer 0 is wedged.
+        let (cmd_tx2, cmd_rx2) = mpsc::channel::<Command>();
+        let (rep_tx2, rep_rx2) = mpsc::channel::<Result<Reply>>();
+        let t2 = thread::spawn(move || {
+            let _ = cmd_rx2.recv_timeout(Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(10));
+            let _ = rep_tx2.send(Ok(Reply::Drained));
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        });
+
+        let mut peers = vec![
+            Peer {
+                sender: cmd_tx0,
+                receiver: rep_rx0,
+                thread: Some(t0),
+            },
+            Peer {
+                sender: cmd_tx1,
+                receiver: rep_rx1,
+                thread: Some(t1),
+            },
+            Peer {
+                sender: cmd_tx2,
+                receiver: rep_rx2,
+                thread: Some(t2),
+            },
+        ];
+
+        let watchdog = WatchdogState::new();
+        let started = Instant::now();
+        best_effort_drain_peers(
+            &ring,
+            &mut peers,
+            false,
+            Duration::from_millis(50),
+            Some(&watchdog),
+        );
+        let elapsed = started.elapsed();
+
+        assert!(
+            peers[0].thread.is_some(),
+            "wedged peer without confirmed exit must not be joined"
+        );
+        assert!(
+            peers[1].thread.is_none(),
+            "already-drained peer behind a wedged peer must be joined"
+        );
+        assert!(
+            peers[2].thread.is_none(),
+            "promptly draining peer behind a wedged peer must be joined"
+        );
+        assert!(
+            watchdog.activity.0.load(Ordering::Acquire) >= 2,
+            "joining drained peers must record watchdog progress"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "shared drain timeout must stay bounded (elapsed={elapsed:?})"
+        );
+
+        // Clean up the synthetic wedged thread so test exit does not leak it.
+        {
+            let (lock, cv) = &*release_wedged;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let _ = peers[0].thread.take().unwrap().join();
     }
 }
 

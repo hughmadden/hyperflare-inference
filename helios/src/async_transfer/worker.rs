@@ -490,10 +490,6 @@ impl AsyncTransferRuntime {
         &self.config.name
     }
 
-    pub fn rank(&self) -> usize {
-        self.config.rank
-    }
-
     pub fn state(&self) -> ChannelState {
         ChannelState::from_u32(self.atomic_state.load(Ordering::Acquire))
     }

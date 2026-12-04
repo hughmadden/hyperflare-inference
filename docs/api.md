@@ -409,7 +409,7 @@ local store's measured restore rate.
 
 When a loaded core declares `Execution.async_transfers` channels, `/metrics`
 also exports lock-free per-channel gauges and counters labeled by `channel` and
-`rank`: `flare_async_transfer_device_pool_bytes`,
+the global `rank` ID: `flare_async_transfer_device_pool_bytes`,
 `flare_async_transfer_host_pool_bytes`,
 `flare_async_transfer_submitted_cmds_total`,
 `flare_async_transfer_completed_cmds_total`,

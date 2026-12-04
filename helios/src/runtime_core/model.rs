@@ -151,8 +151,18 @@ fn all_nvlink_p2p(pci_bus_ids: &[String]) -> bool {
     }
     for i in 0..handles.len() {
         for j in (i + 1)..handles.len() {
-            if nvml.device_p2p_status(handles[i], handles[j], crate::nvml::P2P_CAPS_INDEX_NVLINK)
-                != Some(Ok(crate::nvml::P2P_STATUS_OK))
+            let forward = nvml.device_p2p_status(
+                handles[i],
+                handles[j],
+                crate::nvml::P2P_CAPS_INDEX_NVLINK,
+            );
+            let reverse = nvml.device_p2p_status(
+                handles[j],
+                handles[i],
+                crate::nvml::P2P_CAPS_INDEX_NVLINK,
+            );
+            if forward != Some(Ok(crate::nvml::P2P_STATUS_OK))
+                || reverse != Some(Ok(crate::nvml::P2P_STATUS_OK))
             {
                 return false;
             }

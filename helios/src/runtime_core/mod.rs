@@ -125,6 +125,9 @@ pub struct NativeResources {
     gate_peer_access: bool,
     /// Allocations whose stored payload bytes contain an address inside a `Memory::Peer` range.
     peer_table_allocations: HashSet<String>,
+    /// Transitive closure of `Memory::Peer` and peer-pointer-table allocations, computed in
+    /// `prepare_kernels` and consumed in `prepare_graphs`.
+    peer_refs: Option<(HashSet<String>, Vec<(u64, u64)>)>,
     /// Loaded CUDA modules whose globals reference `Memory::Peer` storage.
     peer_modules: HashSet<String>,
     reservations: Vec<(u64, usize)>,
@@ -159,10 +162,9 @@ fn merge_sorted_intervals(mut intervals: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     merged
 }
 
-fn peer_address_intervals(allocations: &HashMap<String, Storage>) -> Vec<(u64, u64)> {
-    let intervals = allocations
-        .values()
-        .filter(|storage| matches!(storage.memory, Memory::Peer) && storage.nbytes > 0)
+fn storage_intervals<'a>(storages: impl Iterator<Item = &'a Storage>) -> Vec<(u64, u64)> {
+    let intervals = storages
+        .filter(|storage| storage.nbytes > 0)
         .filter_map(|storage| {
             storage
                 .address
@@ -171,6 +173,14 @@ fn peer_address_intervals(allocations: &HashMap<String, Storage>) -> Vec<(u64, u
         })
         .collect();
     merge_sorted_intervals(intervals)
+}
+
+fn peer_address_intervals(allocations: &HashMap<String, Storage>) -> Vec<(u64, u64)> {
+    storage_intervals(
+        allocations
+            .values()
+            .filter(|storage| matches!(storage.memory, Memory::Peer)),
+    )
 }
 
 #[inline]
@@ -255,18 +265,8 @@ fn collect_peer_referencing_allocations(
             break;
         }
     }
-    let intervals = peer_refs
-        .iter()
-        .filter_map(|name| allocations.get(name))
-        .filter(|storage| storage.nbytes > 0)
-        .filter_map(|storage| {
-            storage
-                .address
-                .checked_add(storage.nbytes as u64)
-                .map(|end| (storage.address, end))
-        })
-        .collect();
-    (peer_refs, merge_sorted_intervals(intervals))
+    let intervals = storage_intervals(peer_refs.iter().filter_map(|name| allocations.get(name)));
+    (peer_refs, intervals)
 }
 
 /// Inspect one graph node and return `(has_peer_copy_node, has_peer_access)`.
@@ -613,6 +613,7 @@ impl NativeResources {
                 peer_access_graphs: vec![],
                 gate_peer_access: false,
                 peer_table_allocations: HashSet::new(),
+                peer_refs: None,
                 peer_modules: HashSet::new(),
                 reservations: vec![],
                 execution: core.execution.clone(),
@@ -1087,6 +1088,7 @@ impl NativeResources {
                 self.functions.insert(function.id, handle);
                 phase.advance(1);
             }
+            self.peer_refs = Some((peer_refs, peer_ref_intervals));
         }
         Ok(())
     }
@@ -1114,11 +1116,13 @@ impl NativeResources {
                 )?;
                 dynamic_shared.insert(function as usize, bytes as u32);
             }
-            let (peer_refs, peer_ref_intervals) = collect_peer_referencing_allocations(
-                core,
-                &self.allocations,
-                &self.peer_table_allocations,
-            );
+            let (peer_refs, peer_ref_intervals) = self.peer_refs.take().unwrap_or_else(|| {
+                collect_peer_referencing_allocations(
+                    core,
+                    &self.allocations,
+                    &self.peer_table_allocations,
+                )
+            });
             let function_modules: HashMap<usize, &str> = core
                 .functions
                 .iter()
@@ -1746,12 +1750,6 @@ impl NativeResources {
         };
         if execution.async_transfers.is_empty() {
             return Ok(());
-        }
-        if self.has_any_peer_copy_graphs() {
-            return Err(invalid(
-                "Execution.async_transfers cannot accompany graphs with Copy Engine peer-to-peer copy nodes; \
-                 in-graph demand waits cannot serialize behind CopyEngineGate without deadlocking the Copy Engine",
-            ));
         }
         let mut remaining_host = planned_host_cap;
         for channel in &execution.async_transfers {
