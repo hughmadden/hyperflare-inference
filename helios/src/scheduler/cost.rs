@@ -83,6 +83,7 @@ pub(super) struct PrefillPredictor {
     theta: [f64; 3],
     u_min: f64,
     u_max: f64,
+    t_at_umin: f64,
     t_at_umax: f64,
     has_deep_context: bool,
 }
@@ -96,12 +97,12 @@ impl PrefillPredictor {
             theta: [nanos_f, 0.0, 0.0],
             u_min: 1.0,
             u_max: 1.0,
+            t_at_umin: nanos_f,
             t_at_umax: nanos_f,
             has_deep_context: false,
         }
     }
 
-    #[cfg(test)]
     pub fn is_constant(&self) -> bool {
         self.constant_nanos.is_some()
     }
@@ -129,7 +130,11 @@ impl PrefillPredictor {
     }
 
     fn upward_extrapolation_floor(&self, u: f64) -> f64 {
-        if (self.u_max - self.u_min) < 0.15 && u > self.u_max && self.u_max > 0.0 {
+        if self.u_min > 0.0
+            && (self.u_max - self.u_min) < 0.15
+            && u > self.u_max
+            && self.u_max > 0.0
+        {
             self.t_at_umax * (u / self.u_max).min(PREFILL_MAX_UPWARD_EXTRAPOLATION)
         } else {
             0.0
@@ -167,6 +172,20 @@ impl PrefillPredictor {
     pub fn predict(&self, work: usize, start_position: u64) -> u64 {
         if let Some(nanos) = self.constant_nanos {
             return nanos;
+        }
+        if work == 0 {
+            let base = if self.theta[0] > 0.0 && self.theta[0].is_finite() {
+                self.theta[0]
+            } else {
+                self.t_at_umin
+            };
+            return if !base.is_finite() || base <= 1.0 {
+                1
+            } else if base >= u64::MAX as f64 {
+                u64::MAX
+            } else {
+                base.round() as u64
+            };
         }
         let cap = self.capacity.max(1);
         let u = work.clamp(1, cap) as f64 / cap as f64;
@@ -264,6 +283,7 @@ impl PrefillBucket {
 #[derive(Clone)]
 struct PrefillCostModel {
     capacity: usize,
+    zero_fill: PrefillBucket,
     strata: [PrefillBucket; PREFILL_STRATA],
     predictor: Option<PrefillPredictor>,
 }
@@ -272,6 +292,7 @@ impl PrefillCostModel {
     fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),
+            zero_fill: PrefillBucket::default(),
             strata: [PrefillBucket::default(); PREFILL_STRATA],
             predictor: None,
         }
@@ -279,6 +300,7 @@ impl PrefillCostModel {
 
     #[cfg(test)]
     fn reset_with_full(&mut self, nanos: u64) {
+        self.zero_fill = PrefillBucket::default();
         self.strata = [PrefillBucket::default(); PREFILL_STRATA];
         if nanos == 0 {
             self.predictor = None;
@@ -288,39 +310,67 @@ impl PrefillCostModel {
         self.predictor = Some(PrefillPredictor::constant(self.capacity, nanos));
     }
 
-    /// Records a prefill replay sample and returns the fitted full-fill, zero-context
-    /// prediction (`predict(capacity, 0)`), which `Estimate::nanos` and telemetry
-    /// (`SubmittedTiming.retained_ns`) retain as the graph's baseline duration.
+    /// Records a prefill or mixed-graph replay sample and returns the fitted full-fill,
+    /// zero-context prediction (`predict(capacity, 0)`), which `Estimate::nanos` and
+    /// telemetry (`SubmittedTiming.retained_ns`) retain as the graph's baseline duration.
     fn observe(&mut self, nanos: u64, work: usize, start_position: u64, fresh: bool) -> u64 {
         if !fresh {
+            self.zero_fill = PrefillBucket::default();
             self.strata = [PrefillBucket::default(); PREFILL_STRATA];
         }
-        let cap = self.capacity.max(1);
-        let u = work.clamp(1, cap) as f64 / cap as f64;
-        let h = u * (start_position as f64 / PREFILL_CTX_SCALE);
-        let fill_bin = usize::from(u > 0.5);
-        let ctx_bin = if start_position < 4096 {
-            0
-        } else if start_position < 32768 {
-            1
+        if work == 0 {
+            self.zero_fill
+                .observe(PrefillSample { nanos, u: 0.0, h: 0.0 });
         } else {
-            2
-        };
-        self.strata[fill_bin * PREFILL_CTX_STRATA + ctx_bin]
-            .observe(PrefillSample { nanos, u, h });
+            let cap = self.capacity.max(1);
+            let u = work.clamp(1, cap) as f64 / cap as f64;
+            let h = u * (start_position as f64 / PREFILL_CTX_SCALE);
+            let fill_bin = usize::from(u > 0.5);
+            let ctx_bin = if start_position < 4096 {
+                0
+            } else if start_position < 32768 {
+                1
+            } else {
+                2
+            };
+            self.strata[fill_bin * PREFILL_CTX_STRATA + ctx_bin]
+                .observe(PrefillSample { nanos, u, h });
+        }
         let predictor = self.fit();
         self.predictor = Some(predictor);
         predictor.predict(self.capacity, 0)
     }
 
     fn fit(&self) -> PrefillPredictor {
-        let mut pts = [(0.0f64, 0.0f64, 0.0f64); PREFILL_STRATA];
+        let mut pts = [(0.0f64, 0.0f64, 0.0f64); PREFILL_STRATA + 1];
         let mut n = 0usize;
         let mut u_min = f64::INFINITY;
         let mut u_max = f64::NEG_INFINITY;
+        let mut t_at_umin = 0.0f64;
+        let mut h_at_umin = f64::INFINITY;
         let mut t_at_umax = 0.0f64;
         let mut h_at_umax = f64::INFINITY;
         let mut has_deep_context = false;
+        let mut record_point = |t: f64, u: f64, h: f64| {
+            pts[n] = (t, u, h);
+            n += 1;
+            if u < u_min - 1e-12 || ((u - u_min).abs() <= 1e-12 && h < h_at_umin) {
+                u_min = u;
+                t_at_umin = t;
+                h_at_umin = h;
+            }
+            if u > u_max + 1e-12 || ((u - u_max).abs() <= 1e-12 && h < h_at_umax) {
+                u_max = u;
+                t_at_umax = t;
+                h_at_umax = h;
+            }
+        };
+        if let Some((t, u, h)) = self.zero_fill.median()
+            && t > 0.0
+            && t.is_finite()
+        {
+            record_point(t, u, h);
+        }
         for (stratum_idx, bucket) in self.strata.iter().enumerate() {
             let Some((t, u, h)) = bucket.median() else {
                 continue;
@@ -331,14 +381,7 @@ impl PrefillCostModel {
             if stratum_idx % PREFILL_CTX_STRATA > 0 {
                 has_deep_context = true;
             }
-            pts[n] = (t, u, h);
-            n += 1;
-            u_min = u_min.min(u);
-            if u > u_max + 1e-12 || ((u - u_max).abs() <= 1e-12 && h < h_at_umax) {
-                u_max = u;
-                t_at_umax = t;
-                h_at_umax = h;
-            }
+            record_point(t, u, h);
         }
         if n == 0 {
             return PrefillPredictor::constant(self.capacity, 1);
@@ -405,6 +448,7 @@ impl PrefillCostModel {
             theta: best_theta,
             u_min,
             u_max,
+            t_at_umin,
             t_at_umax,
             has_deep_context,
         }
@@ -551,6 +595,9 @@ pub(super) struct ActionCosts {
     /// sorted descending by `capacity` so unmeasured-at-deep-context smaller capacities can
     /// borrow KV-attention scaling from strictly larger fresh peers without extra lookups.
     prefill_context_slopes: [Vec<(usize, f64, u64)>; 3],
+    /// Measured `(batch, width, prefill_capacity, theta_2 / prefill_capacity, observed_at_ns)`
+    /// peers for `GraphKind::Mixed`, sorted descending by `prefill_capacity`.
+    mixed_context_slopes: Vec<(usize, usize, usize, f64, u64)>,
     now_ns: u64,
     ttl_ns: u64,
 }
@@ -578,7 +625,7 @@ impl ActionCosts {
         }
         estimate.observed_at_ns = self.now_ns;
         self.refresh_packed_durations();
-        if key.kind.is_prefill() {
+        if key.kind.is_prefill() || key.kind == GraphKind::Mixed {
             self.refresh_prefill_context_slopes();
         }
     }
@@ -603,7 +650,13 @@ impl ActionCosts {
                 Estimate {
                     nanos: 0,
                     replays: ReplayTimes::default(),
-                    prefill: key.kind.is_prefill().then(|| PrefillCostModel::new(key.tokens)),
+                    prefill: if key.kind.is_prefill() {
+                        Some(PrefillCostModel::new(key.tokens))
+                    } else if key.kind == GraphKind::Mixed && key.prefill > 0 {
+                        Some(PrefillCostModel::new(key.prefill))
+                    } else {
+                        None
+                    },
                     observed_at_ns: 0,
                     last_attempt_ns: 0,
                 },
@@ -683,6 +736,49 @@ impl ActionCosts {
 
     pub fn prefill_predictor(&self, kind: GraphKind, capacity: usize) -> Option<PrefillPredictor> {
         self.prefill_entry(kind, capacity).flatten()
+    }
+
+    pub fn mixed_entry(
+        &self,
+        batch: usize,
+        width: usize,
+        prefill: usize,
+    ) -> Option<Option<PrefillPredictor>> {
+        let key = Key {
+            drafts: 0,
+            kind: GraphKind::Mixed,
+            batch,
+            tokens: width,
+            prefill,
+            packed: 0,
+        };
+        let estimate = self.entry(key)?;
+        if estimate.nanos == 0 {
+            return Some(None);
+        }
+        let mut predictor = estimate
+            .prefill
+            .as_ref()
+            .and_then(|model| model.predictor)
+            .unwrap_or_else(|| PrefillPredictor::constant(prefill.max(1), estimate.nanos));
+        if !predictor.has_deep_context()
+            && let Some(theta2) = self.borrowed_mixed_context_slope(batch, width, prefill)
+        {
+            predictor = predictor.with_borrowed_context_slope(theta2);
+        }
+        Some(Some(predictor))
+    }
+
+    pub fn mixed_duration(
+        &self,
+        batch: usize,
+        width: usize,
+        prefill: usize,
+        work: usize,
+        start_position: u64,
+    ) -> Option<u64> {
+        self.mixed_entry(batch, width, prefill)
+            .map(|predictor| predictor.map_or(0, |p| p.predict(work, start_position)))
     }
 
     /// Positive duration estimate for an unmeasured pure-prefill capacity derived
@@ -784,17 +880,33 @@ impl ActionCosts {
             .map(|&(_, slope, _)| slope * capacity.max(1) as f64)
     }
 
+    fn borrowed_mixed_context_slope(
+        &self,
+        batch: usize,
+        width: usize,
+        prefill: usize,
+    ) -> Option<f64> {
+        self.mixed_context_slopes
+            .iter()
+            .find(|&&(peer_batch, peer_width, peer_prefill, slope, observed_at_ns)| {
+                peer_batch == batch
+                    && peer_width == width
+                    && peer_prefill > prefill
+                    && slope > 0.0
+                    && self.now_ns.saturating_sub(observed_at_ns) < self.ttl_ns
+            })
+            .map(|&(_, _, _, slope, _)| slope * prefill.max(1) as f64)
+    }
+
     fn refresh_prefill_context_slopes(&mut self) {
         for list in &mut self.prefill_context_slopes {
             list.clear();
         }
+        self.mixed_context_slopes.clear();
         for (key, estimate) in &self.entries {
-            if key.batch != 1 || estimate.nanos == 0 {
+            if estimate.nanos == 0 {
                 continue;
             }
-            let Some(slot) = prefill_kind_slot(key.kind) else {
-                continue;
-            };
             let Some(slope) = estimate
                 .prefill
                 .as_ref()
@@ -803,11 +915,24 @@ impl ActionCosts {
             else {
                 continue;
             };
-            self.prefill_context_slopes[slot].push((key.tokens, slope, estimate.observed_at_ns));
+            if key.batch == 1
+                && let Some(slot) = prefill_kind_slot(key.kind)
+            {
+                self.prefill_context_slopes[slot].push((key.tokens, slope, estimate.observed_at_ns));
+            } else if key.kind == GraphKind::Mixed && key.prefill > 0 {
+                self.mixed_context_slopes.push((
+                    key.batch,
+                    key.tokens,
+                    key.prefill,
+                    slope,
+                    estimate.observed_at_ns,
+                ));
+            }
         }
         for list in &mut self.prefill_context_slopes {
             list.sort_unstable_by(|a, b| b.0.cmp(&a.0));
         }
+        self.mixed_context_slopes.sort_unstable_by(|a, b| b.2.cmp(&a.2));
     }
 
     fn refresh_packed_durations(&mut self) {
@@ -915,6 +1040,21 @@ impl ActionCosts {
                 );
             }
         }
+        if step.kind == GraphKind::Mixed {
+            let (work, start_position) = step
+                .mixed
+                .as_ref()
+                .and_then(|m| m.prefill_row)
+                .and_then(|row| step.lanes.get(row))
+                .map_or((0, 0), |lane| (lane.tokens, lane.start_position));
+            return self.mixed_duration(
+                step.batch_capacity,
+                step.token_capacity,
+                step.prefill_capacity(),
+                work,
+                start_position,
+            );
+        }
         self.duration_key(Key::from_step(step))
     }
 
@@ -938,17 +1078,28 @@ impl ActionCosts {
             let estimate = &mut self.entries[index].1;
             let fresh = estimate.fresh(self.now_ns, self.ttl_ns);
             if let Some(model) = estimate.prefill.as_mut() {
-                let (work, start_position) = step
-                    .lanes
-                    .first()
-                    .map_or((step.token_capacity, 0), |lane| (lane.tokens, lane.start_position));
+                let (work, start_position) = if step.kind == GraphKind::Mixed {
+                    if step.lanes.is_empty() {
+                        (step.prefill_capacity(), 0)
+                    } else {
+                        step.mixed
+                            .as_ref()
+                            .and_then(|m| m.prefill_row)
+                            .and_then(|row| step.lanes.get(row))
+                            .map_or((0, 0), |lane| (lane.tokens, lane.start_position))
+                    }
+                } else {
+                    step.lanes
+                        .first()
+                        .map_or((step.token_capacity, 0), |lane| (lane.tokens, lane.start_position))
+                };
                 estimate.nanos = model.observe(sample, work, start_position, fresh);
             } else {
                 estimate.nanos = estimate.replays.observe(sample, fresh);
             }
             estimate.observed_at_ns = self.now_ns;
             self.refresh_packed_durations();
-            if key.kind.is_prefill() {
+            if key.kind.is_prefill() || key.kind == GraphKind::Mixed {
                 self.refresh_prefill_context_slopes();
             }
         }
@@ -1585,5 +1736,125 @@ mod tests {
             costs.interpolated_prefill_duration(GraphKind::Prefill, 128, 128, 0),
             Some(expected_spec)
         );
+    }
+
+    #[test]
+    fn mixed_cost_model_tracks_zero_fill_partial_fill_deep_context_and_peer_slope() {
+        use crate::scheduler::{MixedStep, RequestHandle, ScheduledLane};
+
+        let make_mixed = |name: &str, batch: usize, width: usize, prefill: usize| GraphDescriptor {
+            name: name.into(),
+            kind: GraphKind::Mixed,
+            sampling_mode: SamplingMode::General,
+            confidence_width: 0,
+            draft_tokens: 0,
+            handle: 1,
+            batch_capacity: batch,
+            token_capacity: width,
+            packed_token_capacity: 0,
+            prefill_capacity: prefill,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        };
+        let mixed_step = |batch: usize,
+                          width: usize,
+                          prefill: usize,
+                          prompt: Option<(usize, u64)>| ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::Mixed,
+            batch_capacity: batch,
+            token_capacity: width,
+            packed_token_capacity: 0,
+            mixed: Some(MixedStep {
+                prefill_capacity: prefill,
+                prefill_row: prompt.map(|_| 0),
+                speculative: width > 1,
+            }),
+            lanes: match prompt {
+                Some((tokens, start_position)) => vec![
+                    ScheduledLane {
+                        request: RequestHandle { slot: 0, generation: 1 },
+                        start_position,
+                        tokens,
+                    },
+                    ScheduledLane {
+                        request: RequestHandle { slot: 1, generation: 1 },
+                        start_position: 128,
+                        tokens: width,
+                    },
+                ],
+                None => vec![ScheduledLane {
+                    request: RequestHandle { slot: 1, generation: 1 },
+                    start_position: 128,
+                    tokens: width,
+                }],
+            },
+            requires_feedback: true,
+        };
+
+        let graphs = vec![
+            make_mixed("m4-1-512", 4, 1, 512),
+            make_mixed("m4-1-2048", 4, 1, 2048),
+            make_mixed("m2-1-512", 2, 1, 512),
+        ];
+        let mut costs = ActionCosts::prepared(&graphs, 1).unwrap();
+        let ttl = 30_000_000_000u64;
+        costs.advance_to(1_000_000_000, ttl);
+
+        // Observe decode-only (work=0, 15 ms), full shallow prefill (2048 @ 0, 95 ms),
+        // and deep-context full prefill (2048 @ 32768, 175 ms).
+        costs.observe(&mixed_step(4, 1, 2048, None), make_test_timing(15_000_000));
+        costs.observe(&mixed_step(4, 1, 2048, Some((2048, 0))), make_test_timing(95_000_000));
+        costs.observe(&mixed_step(4, 1, 2048, Some((2048, 32_768))), make_test_timing(175_000_000));
+
+        // 50 consecutive decode-only or short-tail steps must not poison full-chunk predictions.
+        for _ in 0..50 {
+            costs.observe(&mixed_step(4, 1, 2048, None), make_test_timing(15_000_000));
+            costs.observe(&mixed_step(4, 1, 2048, Some((256, 0))), make_test_timing(25_000_000));
+        }
+        let decode_only = costs.mixed_duration(4, 1, 2048, 0, 0).unwrap();
+        let quarter_fill = costs.mixed_duration(4, 1, 2048, 512, 0).unwrap();
+        let full_shallow = costs.mixed_duration(4, 1, 2048, 2048, 0).unwrap();
+        let full_mid_ctx = costs.mixed_duration(4, 1, 2048, 2048, 16_384).unwrap();
+        let full_deep = costs.mixed_duration(4, 1, 2048, 2048, 32_768).unwrap();
+        assert!((decode_only as i64 - 15_000_000).abs() < 2_000_000, "decode_only={decode_only}");
+        assert!((quarter_fill as i64 - 35_000_000).abs() < 3_000_000, "quarter={quarter_fill}");
+        assert!((full_shallow as i64 - 95_000_000).abs() < 3_000_000, "shallow={full_shallow}");
+        assert!((full_mid_ctx as i64 - 135_000_000).abs() < 3_000_000, "mid={full_mid_ctx}");
+        assert!((full_deep as i64 - 175_000_000).abs() < 3_000_000, "deep={full_deep}");
+
+        // ActionCosts::get routes Mixed steps through (work, start_position).
+        assert_eq!(costs.get(&mixed_step(4, 1, 2048, None)), Some(decode_only));
+        assert_eq!(costs.get(&mixed_step(4, 1, 2048, Some((2048, 32_768)))), Some(full_deep));
+
+        // Smaller same-(batch, width) Mixed peer borrows per-token KV-context slope from 2048,
+        // while a different-batch peer (batch=2) does not cross-borrow.
+        costs.observe(&mixed_step(4, 1, 512, Some((512, 0))), make_test_timing(35_000_000));
+        costs.observe(&mixed_step(2, 1, 512, Some((512, 0))), make_test_timing(30_000_000));
+        let borrowed_512 = costs.mixed_duration(4, 1, 512, 512, 32_768).unwrap();
+        let isolated_b2 = costs.mixed_duration(2, 1, 512, 512, 32_768).unwrap();
+        assert!(
+            (borrowed_512 as i64 - 55_000_000).abs() < 3_000_000,
+            "same-(B,W) peer must borrow 20ms KV slope at 32k: {borrowed_512}"
+        );
+        assert_eq!(isolated_b2, 30_000_000, "different batch must not borrow slope");
+
+        // Super-linear fill without a work==0 sample (NNLS clamps theta_0 = 0) must fall back
+        // to t_at_umin for work==0 instead of returning 1 ns.
+        costs.advance_to(1_000_000_000 + ttl + 1, ttl);
+        costs.observe(&mixed_step(2, 1, 512, Some((128, 0))), make_test_timing(20_000_000));
+        costs.observe(&mixed_step(2, 1, 512, Some((512, 0))), make_test_timing(90_000_000));
+        let safe_zero = costs.mixed_duration(2, 1, 512, 0, 0).unwrap();
+        assert!(
+            safe_zero >= 20_000_000,
+            "zero-intercept fit must not extrapolate work==0 below t_at_umin: {safe_zero}"
+        );
+
+        // Post-TTL single narrow positive tail (no zero_fill) applies bounded 4x upward floor.
+        costs.advance_to(1_000_000_000 + 2 * ttl + 2, ttl);
+        costs.observe(&mixed_step(4, 1, 2048, Some((128, 0))), make_test_timing(20_000_000));
+        let guarded = costs.mixed_duration(4, 1, 2048, 2048, 0).unwrap();
+        assert_eq!(guarded, 80_000_000);
     }
 }

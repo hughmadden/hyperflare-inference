@@ -232,7 +232,7 @@ impl RequestScheduler {
                 for &(batch, width, prefill) in &self.mixed_catalog {
                     if let Some(ns) = self
                         .costs
-                        .shape_duration(GraphKind::Mixed, batch, width, prefill)
+                        .mixed_duration(batch, width, prefill, 0, 0)
                         .filter(|ns| *ns > 0)
                     {
                         consider(&mut best, ns, batch, mask);
@@ -351,14 +351,13 @@ impl RequestScheduler {
         if !policy::terminal_cleanup(request) {
             let mut mixed_curve = None;
             for &(batch, width, capacity) in &self.mixed_catalog {
-                let Some(ns) = self
+                let Some(predictor) = self
                     .costs
-                    .shape_duration(GraphKind::Mixed, batch, width, capacity)
-                    .filter(|ns| *ns > 0)
+                    .mixed_entry(batch, width, capacity)
+                    .flatten()
                 else {
                     continue;
                 };
-                let per_ms = 1e6 / ns as f64;
                 if prefill
                     && !request.prompt_logprobs
                     && !request.deferred_prefill
@@ -371,15 +370,21 @@ impl RequestScheduler {
                     let start = request.consumed_tokens as usize;
                     let work = self.prefill_work_from(request, start, capacity, cut);
                     if work > 0 {
-                        let first = start + work == request.prompt_tokens;
-                        token_rate = token_rate.max((work as f64 + f64::from(first)) * per_ms);
+                        let ns = predictor.predict(work, request.consumed_tokens);
+                        if ns > 0 {
+                            let per_ms = 1e6 / ns as f64;
+                            let first = start + work == request.prompt_tokens;
+                            token_rate = token_rate.max((work as f64 + f64::from(first)) * per_ms);
+                        }
                     }
                 } else if !prefill
                     && request.generated_tokens > 0
                     && request.generated_tokens < request.max_new_tokens
                 {
+                    let ns = predictor.predict(0, 0);
                     let tokens = self.speculative_tokens(request, width);
-                    if tokens > 0 {
+                    if tokens > 0 && ns > 0 {
+                        let per_ms = 1e6 / ns as f64;
                         let expected = if self.speculative_widths.is_empty() {
                             1.0
                         } else {

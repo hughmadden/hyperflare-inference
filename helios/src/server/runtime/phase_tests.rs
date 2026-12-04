@@ -8512,22 +8512,25 @@ fn content_header_envelope_enters_speculative_reasoning_after_header_and_returns
     assert!(worker.admissions[0].as_ref().unwrap().grammar_mask.is_some());
 
     advance(&mut worker, GraphKind::Init, 1, None);
-    // Prefill emits `<|content_thinking|>`, opening reasoning and triggering transition.
+    // Prefill emits `<|content_thinking|>`, opening reasoning and triggering a checkpoint-preserving
+    // transition (Snapshot -> publish -> Restore) instead of discarding the prompt KV via cancel.
     advance(&mut worker, GraphKind::Prefill, 2, Some(think));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+    assert!(worker.publish().unwrap());
     assert_eq!(worker.parked.len(), 1);
 
-    // Readmits in unconstrained speculative reasoning mode.
+    // Readmits in unconstrained speculative reasoning mode, restoring the cached prompt checkpoint.
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let h1 = worker.active.iter().flatten().next().unwrap().request;
     let s1 = h1.slot as usize;
     assert!(!worker.scheduler.request(h1).unwrap().grammar_constrained);
     assert!(worker.admissions[s1].as_ref().unwrap().grammar_mask.is_none());
 
-    advance(&mut worker, GraphKind::Init, 3, None);
-    advance(&mut worker, GraphKind::Prefill, 4, Some(1)); // "b"
-    advance(&mut worker, GraphKind::Snapshot, 5, None);
+    advance(&mut worker, GraphKind::Restore, 4, None);
+    advance(&mut worker, GraphKind::Prefill, 5, Some(1)); // "b"
+    advance(&mut worker, GraphKind::Snapshot, 6, None);
 
-    let step = planned(&mut worker, GraphKind::Speculative, 6);
+    let step = planned(&mut worker, GraphKind::Speculative, 7);
     assert_eq!(step.lanes[0].tokens, 8);
     assert!(!step.requires_feedback);
     let live = worker.scheduler.request(h1).unwrap();
@@ -8535,7 +8538,7 @@ fn content_header_envelope_enters_speculative_reasoning_after_header_and_returns
     let frame = speculative_burst_frame(
         &worker,
         &step,
-        6,
+        7,
         s1,
         live.consumed_tokens as i64,
         live.generated_tokens as i64,
@@ -8557,16 +8560,16 @@ fn content_header_envelope_enters_speculative_reasoning_after_header_and_returns
     assert!(worker.scheduler.request(h2).unwrap().grammar_constrained);
     assert!(worker.admissions[s2].as_ref().unwrap().grammar_mask.is_some());
 
-    advance(&mut worker, GraphKind::Restore, 7, None);
-    advance(&mut worker, GraphKind::Prefill, 8, Some(model));
+    advance(&mut worker, GraphKind::Restore, 8, None);
+    advance(&mut worker, GraphKind::Prefill, 9, Some(model));
     if worker
         .scheduler
         .request(h2)
         .is_ok_and(|r| r.phase == RequestPhase::Snapshot)
     {
-        advance(&mut worker, GraphKind::Snapshot, 9, None);
+        advance(&mut worker, GraphKind::Snapshot, 10, None);
     }
-    let mut seq = 10;
+    let mut seq = 11;
     for &(token, done) in &[(text, false), (2u32, false), (end, false), (eos, true)] {
         let step = planned(&mut worker, GraphKind::Speculative, seq);
         assert_eq!(step.lanes[0].tokens, 1);
@@ -8616,6 +8619,488 @@ fn content_header_envelope_enters_speculative_reasoning_after_header_and_returns
 }
 
 #[test]
+fn non_speculative_grammar_reasoning_toggles_in_place_without_cancel_or_reprefill() {
+    let (mut fixture, compiler, eos, think_end) = speculative_reasoning_fixture();
+    // Non-speculative core: empty speculative_widths.
+    fixture.config.speculative_widths.clear();
+    fixture.config.speculative_fixed_width = None;
+    let output_cfg = reasoning_output_config(&fixture, crate::output::tagged::OutputStart::Reasoning);
+    let envelope = crate::output::OutputPipeline::grammar_envelope(&output_cfg).unwrap();
+    let grammar = compiler
+        .compile_lark_in("start: \"cd\"", Some(&envelope))
+        .unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, mut generation) = fixture.incoming(vec![0, 1], 16);
+    incoming.prompt.grammar = Some(grammar);
+    incoming.prompt.grammar_reasoning = Some(output_cfg);
+    sender.send(vec![incoming]).unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let handle = worker.active[0].as_ref().unwrap().request;
+    let slot = handle.slot as usize;
+    // Non-speculative models keep grammar_constrained=true (no 2-frame pipelining) while
+    // initializing device grammar_enabled=true with a cached all-ones mask during reasoning.
+    assert!(worker.scheduler.request(handle).unwrap().grammar_constrained);
+    assert!(worker.admissions[slot].as_ref().unwrap().grammar_enabled);
+    assert!(worker.admissions[slot].as_ref().unwrap().grammar_mask.is_none());
+
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(0)); // "a" (reasoning)
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+
+    // Decode emits reasoning token 1 then closes reasoning with `</think>`.
+    let d1 = planned(&mut worker, GraphKind::Decode, 4);
+    assert!(d1.requires_feedback);
+    let f1 = completion(&worker, &d1, 4, Some(1));
+    worker.complete(GraphKind::Decode, f1).unwrap();
+    assert_eq!(worker.active[slot].as_ref().unwrap().request, handle);
+    assert!(worker.admissions[slot].as_ref().unwrap().grammar_mask.is_none());
+
+    let d2 = planned(&mut worker, GraphKind::Decode, 5);
+    assert!(d2.requires_feedback);
+    let f2 = completion(&worker, &d2, 5, Some(think_end));
+    worker.complete(GraphKind::Decode, f2).unwrap();
+
+    // Must stay live on the exact same handle with zero park, zero cancel, and synced mask.
+    assert!(worker.parked.is_empty());
+    assert_eq!(worker.active[slot].as_ref().unwrap().request, handle);
+    assert!(worker.scheduler.request(handle).unwrap().grammar_constrained);
+    assert!(worker.admissions[slot].as_ref().unwrap().grammar_enabled);
+    assert!(worker.admissions[slot].as_ref().unwrap().grammar_mask.is_some());
+    assert!(worker.active[slot].as_ref().unwrap().reasoning.is_none());
+    let synced = worker.active[slot]
+        .as_ref()
+        .unwrap()
+        .incoming
+        .prompt
+        .grammar
+        .as_ref()
+        .unwrap();
+    assert!(synced.allows(2));
+    assert!(!synced.allows(4));
+
+    // Continue decoding answer directly on the live KV cache without Restore or Prefill.
+    let d3 = planned(&mut worker, GraphKind::Decode, 6);
+    let f3 = completion(&worker, &d3, 6, Some(2)); // "c"
+    worker.complete(GraphKind::Decode, f3).unwrap();
+    let d4 = planned(&mut worker, GraphKind::Decode, 7);
+    let f4 = completion(&worker, &d4, 7, Some(3)); // "d"
+    worker.complete(GraphKind::Decode, f4).unwrap();
+    let d5 = planned(&mut worker, GraphKind::Decode, 8);
+    let mut f5 = completion(&worker, &d5, 8, Some(eos));
+    f5.records[slot].status = 2;
+    worker.complete(GraphKind::Decode, f5).unwrap();
+    if worker
+        .scheduler
+        .request(handle)
+        .is_ok_and(|r| r.phase == RequestPhase::Snapshot)
+    {
+        advance(&mut worker, GraphKind::Snapshot, 9, None);
+    }
+    assert!(worker.publish().unwrap());
+
+    let mut tokens = Vec::new();
+    let mut finished = None;
+    while let Ok(event) = generation.events.try_recv() {
+        match event {
+            GenerationEvent::Token(t) => tokens.push(t),
+            GenerationEvent::ObservedToken { .. } => {}
+            GenerationEvent::Finished { generated_tokens, reason, .. } => {
+                finished = Some((generated_tokens, reason));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    assert_eq!(tokens, vec![0, 1, think_end, 2, 3, eos]);
+    assert_eq!(finished, Some((6, "stop")));
+}
+
+#[test]
+fn speculative_grammar_reasoning_with_grammar_enabled_binding_toggles_in_place() {
+    use crate::model::contract::{GraphOperation, InputIndexing, ValueBinding, ValueSource};
+
+    let (mut fixture, compiler, eos, think_end) = speculative_reasoning_fixture();
+    // Declare per-step `GrammarEnabled` binding on every sampling graph in the contract.
+    for graph in &mut fixture.config.contract.graphs {
+        if matches!(
+            graph.kind,
+            GraphOperation::Prefill
+                | GraphOperation::TerminalPrefill
+                | GraphOperation::ScoredPrefill
+                | GraphOperation::Decode
+                | GraphOperation::Speculative
+                | GraphOperation::Mixed
+                | GraphOperation::Resume
+        ) {
+            graph.inputs.push(ValueBinding {
+                buffer: "sampling_grammar_enabled".into(),
+                source: ValueSource::GrammarEnabled,
+                indexing: InputIndexing::RequestRow,
+                value_offset: 0,
+                padding: 0,
+                tensor: String::new(),
+                parameter: String::new(),
+            });
+        }
+    }
+    let output_cfg = reasoning_output_config(&fixture, crate::output::tagged::OutputStart::Reasoning);
+    let envelope = crate::output::OutputPipeline::grammar_envelope(&output_cfg).unwrap();
+    let grammar = compiler
+        .compile_lark_in("start: \"cd\"", Some(&envelope))
+        .unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, mut generation) = fixture.incoming(vec![0, 1], 16);
+    incoming.prompt.grammar = Some(grammar);
+    incoming.prompt.grammar_reasoning = Some(output_cfg);
+    sender.send(vec![incoming]).unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    enable_speculative_worker(&mut worker, &fixture.config);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let handle = worker.active[0].as_ref().unwrap().request;
+    let slot = handle.slot as usize;
+    assert!(!worker.scheduler.request(handle).unwrap().grammar_constrained);
+    assert!(!worker.admissions[slot].as_ref().unwrap().grammar_enabled);
+
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(0));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+
+    // Single speculative frame closes cleanly on `</think>` with skipped == 0 && pending == 0.
+    let step = planned(&mut worker, GraphKind::Speculative, 4);
+    assert_eq!(step.lanes[0].tokens, 8);
+    assert!(!step.requires_feedback);
+    let live = worker.scheduler.request(handle).unwrap();
+    let frame = speculative_burst_frame(
+        &worker,
+        &step,
+        4,
+        slot,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        &[1, think_end],
+        false,
+    );
+    worker.complete(GraphKind::Speculative, frame).unwrap();
+
+    // Toggled strictly in place on the exact same handle: zero cancel, zero park, zero Restore.
+    assert!(worker.parked.is_empty());
+    assert_eq!(worker.active[slot].as_ref().unwrap().request, handle);
+    assert!(worker.scheduler.request(handle).unwrap().grammar_constrained);
+    assert!(worker.admissions[slot].as_ref().unwrap().grammar_enabled);
+    assert!(worker.admissions[slot].as_ref().unwrap().grammar_mask.is_some());
+
+    // Next speculative step runs width-1 constrained directly on the live slot.
+    for (seq, &(tok, done)) in [(2u32, false), (3u32, false), (eos, true)].iter().enumerate() {
+        let s = 5 + seq as u64;
+        let next = planned(&mut worker, GraphKind::Speculative, s);
+        assert_eq!(next.lanes[0].tokens, 1);
+        assert!(next.requires_feedback);
+        let live = worker.scheduler.request(handle).unwrap();
+        let f = speculative_burst_frame(
+            &worker,
+            &next,
+            s,
+            slot,
+            live.consumed_tokens as i64,
+            live.generated_tokens as i64,
+            &[tok],
+            done,
+        );
+        worker.complete(GraphKind::Speculative, f).unwrap();
+    }
+    if worker
+        .scheduler
+        .request(handle)
+        .is_ok_and(|r| r.phase == RequestPhase::Snapshot)
+    {
+        advance(&mut worker, GraphKind::Snapshot, 8, None);
+    }
+    assert!(worker.publish().unwrap());
+
+    let mut tokens = Vec::new();
+    while let Ok(event) = generation.events.try_recv() {
+        if let GenerationEvent::Token(t) = event {
+            tokens.push(t);
+        }
+    }
+    assert_eq!(tokens, vec![0, 1, think_end, 2, 3, eos]);
+}
+
+#[test]
+fn speculative_grammar_reasoning_without_binding_publishes_terminal_checkpoint_for_zero_overshoot_and_pending_frame() {
+    // 1. Existing speculative core (no per-step GrammarEnabled binding) with skipped == 0, pending == 0:
+    //    publishes a terminal checkpoint covering reasoning KV state so Restore reuses all reasoning tokens.
+    {
+        let (fixture, compiler, eos, think_end) = speculative_reasoning_fixture();
+        let output_cfg =
+            reasoning_output_config(&fixture, crate::output::tagged::OutputStart::Reasoning);
+        let envelope = crate::output::OutputPipeline::grammar_envelope(&output_cfg).unwrap();
+        let grammar = compiler
+            .compile_lark_in("start: \"c\"", Some(&envelope))
+            .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let (mut incoming, mut generation) = fixture.incoming(vec![0, 1], 16);
+        incoming.prompt.grammar = Some(grammar);
+        incoming.prompt.grammar_reasoning = Some(output_cfg);
+        sender.send(vec![incoming]).unwrap();
+
+        let mut worker = fixture.worker(receiver);
+        enable_speculative_worker(&mut worker, &fixture.config);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let handle = worker.active[0].as_ref().unwrap().request;
+        let slot = handle.slot as usize;
+
+        advance(&mut worker, GraphKind::Init, 1, None);
+        advance(&mut worker, GraphKind::Prefill, 2, Some(0));
+        advance(&mut worker, GraphKind::Snapshot, 3, None);
+
+        let step = planned(&mut worker, GraphKind::Speculative, 4);
+        let live = worker.scheduler.request(handle).unwrap();
+        // Reasoning burst ends cleanly on `</think>` with skipped == 0 and no 2nd frame queued.
+        let frame = speculative_burst_frame(
+            &worker,
+            &step,
+            4,
+            slot,
+            live.consumed_tokens as i64,
+            live.generated_tokens as i64,
+            &[1, 1, think_end],
+            false,
+        );
+        worker.complete(GraphKind::Speculative, frame).unwrap();
+        // Must arm terminal Snapshot rather than discarding reasoning KV via cancel.
+        assert_eq!(
+            worker.scheduler.request(handle).unwrap().phase,
+            RequestPhase::Snapshot
+        );
+        advance(&mut worker, GraphKind::Snapshot, 5, None);
+        assert!(worker.publish().unwrap());
+        assert_eq!(worker.parked.len(), 1);
+
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let next = worker.active.iter().flatten().next().unwrap().request;
+        let next_live = worker.scheduler.request(next).unwrap();
+        assert!(next_live.grammar_constrained);
+        // Reuses all 5 consumed tokens ([0, 1, 0, 1, 1]) instead of rolling back to 2 prompt tokens!
+        assert_eq!(next_live.consumed_tokens, 5);
+        assert_eq!(next_live.prompt_tokens, 6);
+        advance(&mut worker, GraphKind::Restore, 6, None);
+        advance(&mut worker, GraphKind::Prefill, 7, Some(2)); // only 1 token (`</think>`) prefilled!
+        if worker
+            .scheduler
+            .request(next)
+            .is_ok_and(|r| r.phase == RequestPhase::Snapshot)
+        {
+            advance(&mut worker, GraphKind::Snapshot, 8, None);
+        }
+        let s = planned(&mut worker, GraphKind::Speculative, 9);
+        let live = worker.scheduler.request(next).unwrap();
+        let f = speculative_burst_frame(
+            &worker,
+            &s,
+            9,
+            next.slot as usize,
+            live.consumed_tokens as i64,
+            live.generated_tokens as i64,
+            &[eos],
+            true,
+        );
+        worker.complete(GraphKind::Speculative, f).unwrap();
+        if worker
+            .scheduler
+            .request(next)
+            .is_ok_and(|r| r.phase == RequestPhase::Snapshot)
+        {
+            advance(&mut worker, GraphKind::Snapshot, 10, None);
+        }
+        assert!(worker.publish().unwrap());
+        let tokens: Vec<u32> = std::iter::from_fn(|| generation.events.try_recv().ok())
+            .filter_map(|e| match e {
+                GenerationEvent::Token(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tokens, vec![0, 1, 1, think_end, 2, eos]);
+    }
+
+    // 2. Existing speculative core with skipped == 0 && pending == 1:
+    //    Frame 2 consumes only `</think>` (0 accepted overshoot drafts) -> suppresses Frame 2 token,
+    //    publishes terminal checkpoint at exact_len, and readmits via Restore -> Resume (0 re-prefill!).
+    {
+        let (fixture, compiler, eos, think_end) = speculative_reasoning_fixture();
+        let output_cfg =
+            reasoning_output_config(&fixture, crate::output::tagged::OutputStart::Reasoning);
+        let envelope = crate::output::OutputPipeline::grammar_envelope(&output_cfg).unwrap();
+        let grammar = compiler
+            .compile_lark_in("start: \"c\"", Some(&envelope))
+            .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let (mut incoming, mut generation) = fixture.incoming(vec![0, 1], 16);
+        incoming.prompt.grammar = Some(grammar);
+        incoming.prompt.grammar_reasoning = Some(output_cfg);
+        sender.send(vec![incoming]).unwrap();
+
+        let mut worker = fixture.worker(receiver);
+        enable_speculative_worker(&mut worker, &fixture.config);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let handle = worker.active[0].as_ref().unwrap().request;
+        let slot = handle.slot as usize;
+
+        advance(&mut worker, GraphKind::Init, 1, None);
+        advance(&mut worker, GraphKind::Prefill, 2, Some(0));
+        advance(&mut worker, GraphKind::Snapshot, 3, None);
+
+        let first = planned(&mut worker, GraphKind::Speculative, 4);
+        let second = planned(&mut worker, GraphKind::Speculative, 5);
+        assert_eq!(worker.scheduler.request(handle).unwrap().pending(), 2);
+
+        let live = worker.scheduler.request(handle).unwrap();
+        let consumed_before = live.consumed_tokens as i64;
+        let generated_before = live.generated_tokens as i64;
+        let frame1 = speculative_burst_frame(
+            &worker,
+            &first,
+            4,
+            slot,
+            consumed_before,
+            generated_before,
+            &[1, think_end],
+            false,
+        );
+        // Frame 2 consumes `</think>` (consumed += 1 -> exact_len = 5) and emits 1 overshoot token `4`.
+        let frame2 = speculative_burst_frame(
+            &worker,
+            &second,
+            5,
+            slot,
+            consumed_before + 2,
+            generated_before + 2,
+            &[4],
+            false,
+        );
+
+        worker.complete(GraphKind::Speculative, frame1).unwrap();
+        assert_eq!(worker.scheduler.request(handle).unwrap().pending(), 1);
+        // Must pause the slot so no Frame 3 can be scheduled while Frame 2 drains.
+        assert!(worker.scheduler.plan().is_none());
+        assert!(worker.parked.is_empty());
+
+        worker.complete(GraphKind::Speculative, frame2).unwrap();
+        // Frame 2 consumed exactly through `</think>` (5 == exact_len), so terminal Snapshot arms!
+        assert_eq!(
+            worker.scheduler.request(handle).unwrap().phase,
+            RequestPhase::Snapshot
+        );
+        advance(&mut worker, GraphKind::Snapshot, 6, None);
+        assert!(worker.publish().unwrap());
+        assert_eq!(worker.parked.len(), 1);
+
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let next = worker.active.iter().flatten().next().unwrap().request;
+        let next_live = worker.scheduler.request(next).unwrap();
+        assert!(next_live.grammar_constrained);
+        // Full exact_len (5/5 tokens) cached: Restore -> Resume with zero re-prefill!
+        assert_eq!(next_live.consumed_tokens, 5);
+        assert_eq!(next_live.prompt_tokens, 5);
+        advance(&mut worker, GraphKind::Restore, 7, None);
+        advance(&mut worker, GraphKind::Resume, 8, Some(2)); // "c"
+        let s = planned(&mut worker, GraphKind::Speculative, 9);
+        let live = worker.scheduler.request(next).unwrap();
+        let f = speculative_burst_frame(
+            &worker,
+            &s,
+            9,
+            next.slot as usize,
+            live.consumed_tokens as i64,
+            live.generated_tokens as i64,
+            &[eos],
+            true,
+        );
+        worker.complete(GraphKind::Speculative, f).unwrap();
+        if worker
+            .scheduler
+            .request(next)
+            .is_ok_and(|r| r.phase == RequestPhase::Snapshot)
+        {
+            advance(&mut worker, GraphKind::Snapshot, 10, None);
+        }
+        assert!(worker.publish().unwrap());
+        let tokens: Vec<u32> = std::iter::from_fn(|| generation.events.try_recv().ok())
+            .filter_map(|e| match e {
+                GenerationEvent::Token(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        // Overshoot token `4` from Frame 2 was never emitted!
+        assert_eq!(tokens, vec![0, 1, think_end, 2, eos]);
+    }
+
+    // 3. Existing speculative core with skipped == 0 && pending == 1 where Frame 2 DOES accept
+    //    an overshoot draft into KV/state (consumed_tokens > exact_len): safely falls back to cancel.
+    {
+        let (fixture, compiler, _eos, think_end) = speculative_reasoning_fixture();
+        let output_cfg =
+            reasoning_output_config(&fixture, crate::output::tagged::OutputStart::Reasoning);
+        let envelope = crate::output::OutputPipeline::grammar_envelope(&output_cfg).unwrap();
+        let grammar = compiler
+            .compile_lark_in("start: \"c\"", Some(&envelope))
+            .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let (mut incoming, _generation) = fixture.incoming(vec![0, 1], 16);
+        incoming.prompt.grammar = Some(grammar);
+        incoming.prompt.grammar_reasoning = Some(output_cfg);
+        sender.send(vec![incoming]).unwrap();
+
+        let mut worker = fixture.worker(receiver);
+        enable_speculative_worker(&mut worker, &fixture.config);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let handle = worker.active[0].as_ref().unwrap().request;
+        let slot = handle.slot as usize;
+
+        advance(&mut worker, GraphKind::Init, 1, None);
+        advance(&mut worker, GraphKind::Prefill, 2, Some(0));
+        advance(&mut worker, GraphKind::Snapshot, 3, None);
+
+        let first = planned(&mut worker, GraphKind::Speculative, 4);
+        let second = planned(&mut worker, GraphKind::Speculative, 5);
+        let live = worker.scheduler.request(handle).unwrap();
+        let consumed_before = live.consumed_tokens as i64;
+        let generated_before = live.generated_tokens as i64;
+        let frame1 = speculative_burst_frame(
+            &worker,
+            &first,
+            4,
+            slot,
+            consumed_before,
+            generated_before,
+            &[1, think_end],
+            false,
+        );
+        // Frame 2 emits TWO overshoot tokens `[4, 4]`, advancing consumed_tokens to 6 > exact_len (5).
+        let frame2 = speculative_burst_frame(
+            &worker,
+            &second,
+            5,
+            slot,
+            consumed_before + 2,
+            generated_before + 2,
+            &[4, 4],
+            false,
+        );
+
+        worker.complete(GraphKind::Speculative, frame1).unwrap();
+        worker.complete(GraphKind::Speculative, frame2).unwrap();
+        assert!(worker.active.iter().all(Option::is_none));
+        assert_eq!(worker.parked.len(), 1);
+        let (parked_in, parked_state) = worker.parked.front().unwrap();
+        assert_eq!(parked_in.prompt.tokens, vec![0, 1, 0, 1, think_end]);
+        assert_eq!(parked_state.carried.generated_tokens, 3);
+    }
+}
+
+#[test]
 fn prepare_inference_enables_speculative_grammar_reasoning_only_for_eligible_envelopes() {
     use crate::server::protocol::Protocol;
     use serde_json::json;
@@ -8636,7 +9121,8 @@ fn prepare_inference_enables_speculative_grammar_reasoning_only_for_eligible_env
     assert!(incoming.prompt.grammar.is_some());
     assert!(incoming.prompt.grammar_reasoning.is_some());
     assert!(incoming.speculative_grammar_reasoning());
-    assert!(!incoming.spec().grammar_constrained);
+    assert!(!incoming.spec(true).grammar_constrained);
+    assert!(incoming.spec(false).grammar_constrained);
 
     // 2. Content-start chat request with grammar gets `grammar_reasoning: None` (constrained immediately).
     let content_fixture = Fixture::new();
@@ -8654,7 +9140,8 @@ fn prepare_inference_enables_speculative_grammar_reasoning_only_for_eligible_env
     assert!(incoming.prompt.grammar.is_some());
     assert!(incoming.prompt.grammar_reasoning.is_none());
     assert!(!incoming.speculative_grammar_reasoning());
-    assert!(incoming.spec().grammar_constrained);
+    assert!(incoming.spec(true).grammar_constrained);
+    assert!(incoming.spec(false).grammar_constrained);
 
     // 3. Raw completions request with grammar gets `grammar_reasoning: None` (constrained immediately).
     let (incoming, _, _, _) = prepared_budget_request(
@@ -8670,7 +9157,8 @@ fn prepare_inference_enables_speculative_grammar_reasoning_only_for_eligible_env
     assert!(incoming.prompt.grammar.is_some());
     assert!(incoming.prompt.grammar_reasoning.is_none());
     assert!(!incoming.speculative_grammar_reasoning());
-    assert!(incoming.spec().grammar_constrained);
+    assert!(incoming.spec(true).grammar_constrained);
+    assert!(incoming.spec(false).grammar_constrained);
 }
 
 #[test]
@@ -8718,7 +9206,7 @@ fn prepare_inference_sets_preserve_message_anchor_and_preserves_across_readmissi
     let (incoming, _generation, _, _) =
         prepared_budget_request(&reasoning_fixture, Protocol::Chat, reasoning_body);
     assert!(incoming.prompt.preserve_message_anchor);
-    assert!(incoming.spec().preserve_message_anchor);
+    assert!(incoming.spec(false).preserve_message_anchor);
     let (sender, receiver) = mpsc::channel();
     sender.send(vec![incoming]).unwrap();
     let mut worker = reasoning_fixture.worker(receiver);

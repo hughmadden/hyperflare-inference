@@ -332,7 +332,8 @@ impl RequestScheduler {
     }
 
     pub(super) fn eligible(&self, request: &LiveRequest) -> bool {
-        if request.window_snapshot_ready
+        if request.paused_for_park
+            || request.window_snapshot_ready
             || self.request_kind(request).is_none()
             || (request.phase == RequestPhase::Vision && !request.conditioned_inputs_ready)
         {
@@ -931,10 +932,7 @@ impl RequestScheduler {
         }
         let mut mixed_curve = None;
         for &(batch, width, prefill) in &self.mixed_catalog {
-            let Some(ns) = self
-                .costs
-                .shape_duration(GraphKind::Mixed, batch, width, prefill)
-            else {
+            let Some(predictor) = self.costs.mixed_entry(batch, width, prefill) else {
                 continue;
             };
             if r.consumed_tokens < r.prompt_tokens as u64
@@ -947,6 +945,7 @@ impl RequestScheduler {
                 }
                 let work = self.prefill_work_through(r, prefill, cut);
                 if work > 0 {
+                    let ns = predictor.map_or(0, |p| p.predict(work, r.scheduled_consumed));
                     consider(
                         ns,
                         value.prefill_within(
@@ -957,6 +956,7 @@ impl RequestScheduler {
                     );
                 }
             } else if r.consumed_tokens >= r.prompt_tokens as u64 && r.generated_tokens > 0 {
+                let ns = predictor.map_or(0, |p| p.predict(0, 0));
                 let tokens = self.speculative_tokens(r, width);
                 let expected = if self.speculative_widths.is_empty() {
                     1.0
@@ -1155,9 +1155,157 @@ impl RequestScheduler {
                 }
                 return;
             }
+            let mixed_predictor = if following == GraphKind::Mixed {
+                let Some(predictor) = self.costs.mixed_entry(batch, width, prefill) else {
+                    return;
+                };
+                predictor
+            } else {
+                None
+            };
+            if following == GraphKind::Mixed
+                && let Some(pred) = mixed_predictor
+                && !pred.is_constant()
+            {
+                let first_ms = duration_ns as f64 / 1e6;
+                let decode = if self.speculative_widths.is_empty() {
+                    GraphKind::Decode
+                } else {
+                    GraphKind::Speculative
+                };
+                let mut prompt_offers = [(0usize, 0usize, 0u64, false); REQUEST_LANES];
+                let mut prompt_count = 0usize;
+                for (slot, entry) in self.slots.iter().enumerate() {
+                    let Some(request) = entry.request.as_ref() else {
+                        continue;
+                    };
+                    let offered = mask & (1 << slot) != 0;
+                    if offered && terminal_cleanup(request) {
+                        continue;
+                    }
+                    let promoted_kind = offered
+                        .then(|| self.following_kind(request, kind))
+                        .flatten();
+                    let ready_kind = self
+                        .eligible(request)
+                        .then(|| self.request_kind(request))
+                        .flatten();
+                    let promoted = if promoted_kind == Some(GraphKind::Prefill)
+                        && !request.deferred_prefill
+                    {
+                        true
+                    } else if ready_kind == Some(GraphKind::Prefill) && !request.deferred_prefill {
+                        false
+                    } else {
+                        continue;
+                    };
+                    let cut = self.estimated_checkpoint_cut(request);
+                    let work = self.prefill_work_through(request, prefill, cut);
+                    if work == 0 {
+                        continue;
+                    }
+                    prompt_offers[prompt_count] =
+                        (slot, work, request.scheduled_consumed, promoted);
+                    prompt_count += 1;
+                }
+                let mut eval_mixed = |ns: u64, prompt: Option<(usize, usize, bool)>| {
+                    let horizon = if ns == 0 || duration_ns == 0 {
+                        0
+                    } else {
+                        ns.saturating_add(duration_ns)
+                    };
+                    let total_ms = horizon as f64 / 1e6;
+                    let preceding = if horizon == 0 { 0 } else { duration_ns };
+                    let mut preparing = [(0usize, 0.0); REQUEST_LANES];
+                    let mut ready = preparing;
+                    let mut finishing = preparing;
+                    let (mut p, mut r, mut f) = (0, 0, 0);
+                    for (slot, entry) in self.slots.iter().enumerate() {
+                        let Some(request) = entry.request.as_ref() else {
+                            continue;
+                        };
+                        let offered = mask & (1 << slot) != 0;
+                        if offered && terminal_cleanup(request) {
+                            finishing[f] = (slot, values[slot].finish(first_ms, total_ms));
+                            f += 1;
+                            continue;
+                        }
+                        let promoted_kind = offered
+                            .then(|| self.following_kind(request, kind))
+                            .flatten();
+                        let ready_kind = self
+                            .eligible(request)
+                            .then(|| self.request_kind(request))
+                            .flatten();
+                        let promoted = if promoted_kind == Some(decode) {
+                            true
+                        } else if ready_kind == Some(decode) {
+                            false
+                        } else {
+                            continue;
+                        };
+                        let offer = (
+                            slot,
+                            self.lane_value_within(
+                                request,
+                                decode,
+                                width,
+                                preceding,
+                                horizon,
+                                values[slot],
+                            ),
+                        );
+                        if promoted {
+                            preparing[p] = offer;
+                            p += 1;
+                        } else {
+                            ready[r] = offer;
+                            r += 1;
+                        }
+                    }
+                    let preparing_prompt = usize::from(prompt.is_some_and(|(_, _, pr)| pr));
+                    let Some((mut selected, _, mut value)) =
+                        best_two_stage_cohort::<REQUEST_LANES>(
+                            &preparing[..p],
+                            &ready[..r],
+                            &finishing[..f],
+                            capacity - preparing_prompt,
+                            batch - usize::from(prompt.is_some()),
+                            1 - preparing_prompt,
+                        )
+                    else {
+                        return;
+                    };
+                    if let Some((slot, work, promoted)) = prompt {
+                        let request = self.slots[slot].request.as_ref().unwrap();
+                        value += self.lane_value_for_tokens_within(
+                            request,
+                            GraphKind::Prefill,
+                            work,
+                            preceding,
+                            horizon,
+                            values[slot],
+                        );
+                        if promoted {
+                            selected |= 1 << slot;
+                        }
+                    }
+                    let rate = ValueRate::new(horizon, value, age_price);
+                    if best.is_none_or(|(_, old)| rate.compare(old).is_gt()) {
+                        best = Some((fill(selected), rate));
+                    }
+                };
+                eval_mixed(pred.predict(0, 0), None);
+                for &(slot, work, start_pos, promoted) in &prompt_offers[..prompt_count] {
+                    eval_mixed(pred.predict(work, start_pos), Some((slot, work, promoted)));
+                }
+                return;
+            }
             let ns = if following == GraphKind::Speculative {
                 // The full B x W graph is already included in the packed round aggregate.
                 self.costs.packed_round_duration(batch, width)
+            } else if following == GraphKind::Mixed {
+                Some(mixed_predictor.map_or(0, |p| p.predict(0, 0)))
             } else {
                 self.costs.shape_duration(following, batch, width, prefill)
             };
@@ -1601,12 +1749,124 @@ impl RequestScheduler {
             GraphKind::Speculative
         };
         for &(batch, width, prefill) in &self.mixed_catalog {
-            let Some(duration_ns) =
-                self.costs
-                    .shape_duration(GraphKind::Mixed, batch, width, prefill)
-            else {
+            let Some(predictor) = self.costs.mixed_entry(batch, width, prefill) else {
                 continue;
             };
+            if let Some(pred) = predictor
+                && !pred.is_constant()
+            {
+                let mut decoder_slots = [0usize; REQUEST_LANES];
+                let mut decoder_count = 0usize;
+                let mut prefill_slots = [(0usize, 0usize, 0u64); REQUEST_LANES];
+                let mut prefill_count = 0usize;
+                for (slot, entry) in self.slots.iter().enumerate() {
+                    let Some(r) = entry.request.as_ref().filter(|r| self.eligible(r)) else {
+                        continue;
+                    };
+                    match self.request_kind(r) {
+                        Some(GraphKind::Prefill) if !r.deferred_prefill => {
+                            let work = self.prefill_work(r, prefill);
+                            if work > 0 {
+                                prefill_slots[prefill_count] = (slot, work, r.scheduled_consumed);
+                                prefill_count += 1;
+                            }
+                        }
+                        Some(kind) if kind == decode => {
+                            decoder_slots[decoder_count] = slot;
+                            decoder_count += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                let score_decoders = |duration_ns: u64, limit: usize| -> (u64, f64) {
+                    if decoder_count == 0 || limit == 0 {
+                        return (0, 0.0);
+                    }
+                    let mut decoders = [(0usize, 0.0); REQUEST_LANES];
+                    for (idx, &slot) in decoder_slots[..decoder_count].iter().enumerate() {
+                        let r = self.slots[slot].request.as_ref().unwrap();
+                        let val = if optimistic {
+                            values[slot].decode(
+                                self.optimistic_tokens(r, self.speculative_tokens(r, width)),
+                                duration_ns as f64 / 1e6,
+                            )
+                        } else {
+                            self.lane_value(r, decode, width, duration_ns, values[slot])
+                        };
+                        decoders[idx] = (slot, val);
+                    }
+                    let mask = best_cohort::<REQUEST_LANES>(&decoders[..decoder_count], limit);
+                    let expected = decoders[..decoder_count]
+                        .iter()
+                        .filter(|(s, _)| mask & (1 << s) != 0)
+                        .map(|(_, v)| *v)
+                        .sum::<f64>();
+                    (mask, expected)
+                };
+                let decode_ns = pred.predict(0, 0);
+                let (decode_mask, decode_expected) = score_decoders(decode_ns, batch);
+                if decode_mask != 0 {
+                    output.push(Candidate {
+                        host_lengths: None,
+                        draft_tokens: 0,
+                        packed_token_capacity: 0,
+                        kind: GraphKind::Mixed,
+                        mask: decode_mask,
+                        batch,
+                        capacity: width,
+                        prefill_capacity: prefill,
+                        prefill_slot: None,
+                        work: 0,
+                        duration_ns: decode_ns,
+                        rate: ValueRate::new(decode_ns, decode_expected, age_price),
+                        feedback: true,
+                    });
+                }
+                let mut best_prompt: Option<(usize, u64, u64, ValueRate)> = None;
+                for &(slot, work, start_pos) in &prefill_slots[..prefill_count] {
+                    let slot_ns = pred.predict(work, start_pos);
+                    let r = self.slots[slot].request.as_ref().unwrap();
+                    let prompt_value = self.lane_value_for_tokens(
+                        r,
+                        GraphKind::Prefill,
+                        work,
+                        slot_ns,
+                        values[slot],
+                    );
+                    let (mut mask, mut expected) = score_decoders(slot_ns, batch - 1);
+                    mask |= 1 << slot;
+                    expected += prompt_value;
+                    let rate = ValueRate::new(slot_ns, expected, age_price);
+                    if best_prompt.is_none_or(|(best_slot, _, _, best_rate)| {
+                        match rate.compare(best_rate) {
+                            std::cmp::Ordering::Greater => true,
+                            std::cmp::Ordering::Equal => slot < best_slot,
+                            std::cmp::Ordering::Less => false,
+                        }
+                    }) {
+                        best_prompt = Some((slot, mask, slot_ns, rate));
+                    }
+                }
+                if let Some((slot, mask, duration_ns, rate)) = best_prompt {
+                    output.push(Candidate {
+                        host_lengths: None,
+                        draft_tokens: 0,
+                        packed_token_capacity: 0,
+                        kind: GraphKind::Mixed,
+                        mask,
+                        batch,
+                        capacity: width,
+                        prefill_capacity: prefill,
+                        prefill_slot: Some(slot),
+                        work: 0,
+                        duration_ns,
+                        rate,
+                        feedback: true,
+                    });
+                }
+                continue;
+            }
+            let duration_ns = predictor.map_or(0, |p| p.predict(0, 0));
             let mut decoders = [(0usize, 0.0); REQUEST_LANES];
             let mut count = 0;
             let mut prompt: Option<(usize, f64)> = None;
@@ -1850,7 +2110,13 @@ impl RequestScheduler {
             (kind, capacity, 0, work)
         };
         let duration_ns = if mixed {
-            self.costs.shape_duration(kind, candidate.batch, capacity, prefill)?
+            self.costs.mixed_duration(
+                candidate.batch,
+                capacity,
+                prefill,
+                work,
+                request.scheduled_consumed,
+            )?
         } else {
             self.costs.prefill_duration(kind, capacity, work, request.scheduled_consumed)?
         };
