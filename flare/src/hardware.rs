@@ -305,7 +305,9 @@ mod tests {
         assert_eq!(platform(0x2b8510de), Some("gb202"));
         assert_eq!(platform(0x31c210de), Some("gb300"));
         assert_eq!(platform(0x31c310de), Some("gb300"));
-        assert_eq!(platform(0x26b110de), None);
+        assert_eq!(platform(0x268410de), Some("ad102"));
+        assert_eq!(platform(0x268510de), Some("ad102"));
+        assert_eq!(platform(0x26b110de), Some("ad102"));
         assert_eq!(platform(0x2bb41234), None);
     }
 }
