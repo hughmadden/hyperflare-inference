@@ -96,14 +96,22 @@ def _advisory_requests_fake(token_ids, query_start, history, num_seqs, num_token
 
 
 @torch.library.custom_op("flare::staged_ple", mutates_args=("out", "timings", "barrier_output"))
-def _lookup(source: torch.Tensor, weight: torch.Tensor, scales: torch.Tensor,
-            scale: torch.Tensor, ids: torch.Tensor, count: torch.Tensor, out: torch.Tensor,
+def _lookup(source: torch.Tensor, weight: torch.Tensor, scales: torch.Tensor | None,
+            scale: torch.Tensor | None, ids: torch.Tensor, count: torch.Tensor, out: torch.Tensor,
             timings: torch.Tensor, frame: torch.Tensor, barrier_input: torch.Tensor,
             barrier_output: torch.Tensor, barrier: int, plan: int, event: int) -> None:
     wait_for_readiness(source, event, timings, frame, 0, barrier_input, barrier_output, barrier)
     state = require_prepared(plan_from_handle(plan), "sequence.ple_embedding", out.device)
-    state.run_lookup(weight, scales.view(torch.float8_e4m3fn), scale, ids, count, out,
-                     token_count=out.shape[0])
+    mode = state.query.quant_mode
+    if mode == "bf16":
+        state.run_lookup(weight.view(torch.bfloat16), None, None, ids, count, out,
+                         token_count=out.shape[0])
+    elif mode == "fp8_e4m3_per_tensor":
+        state.run_lookup(weight.view(torch.float8_e4m3fn), scale, None, ids, count, out,
+                         token_count=out.shape[0])
+    else:
+        state.run_lookup(weight, scales.view(torch.float8_e4m3fn), scale, ids, count, out,
+                         token_count=out.shape[0])
 
 
 @_lookup.register_fake
@@ -120,22 +128,32 @@ class PreparedPLELookup:
         tokens, heads = output.shape[0], table.layout.caps.head_count
         self.ids = table.hashes[:tokens]
         self.requests = torch.empty(tokens, dtype=torch.int32, device=output.device)
-        self.weights, self.scales = table.weights[:tokens * heads], table.scales[:tokens * heads]
+        self.weights = table.weights[:tokens * heads]
+        self.scales = None if table.scales is None else table.scales[:tokens * heads]
         self.handle = table.ready.cuda_event
         self.wait = PreparedReadinessWait(table.timings, 0, barrier=barrier)
         geometry = table.geometry
+        mode = caps.quant_mode
+        if mode == "bf16":
+            lookup_weight, lookup_scale, lookup_scale_2 = self.weights.view(torch.bfloat16), None, None
+        elif mode == "fp8_e4m3_per_tensor":
+            lookup_weight, lookup_scale, lookup_scale_2 = self.weights.view(torch.float8_e4m3fn), table.scale, None
+        else:
+            lookup_weight = self.weights
+            lookup_scale = self.scales.view(torch.float8_e4m3fn)
+            lookup_scale_2 = table.scale
         self.plan = ple_embedding.plan(caps, geometry=geometry.geometry,
             prime_sizes=geometry.prime_sizes, table_offsets=geometry.table_offsets,
             multipliers=geometry.multipliers,
-            invocation=ple_embedding.invocation_from_tensors(weight=self.weights,
-                weight_scale=self.scales.view(torch.float8_e4m3fn), weight_scale_2=table.scale,
+            invocation=ple_embedding.invocation_from_tensors(weight=lookup_weight,
+                weight_scale=lookup_scale, weight_scale_2=lookup_scale_2,
                 token_ids=metadata.token_ids, query_start_loc=metadata.query_start_loc,
                 committed_history=metadata.committed_history, num_seqs=metadata.num_seqs,
                 num_tokens=metadata.num_tokens, prime_sizes=geometry.prime_sizes,
                 table_offsets=geometry.table_offsets, multipliers=geometry.multipliers, out=output))
         declare(session, (self.plan.request(name=name, prepare_call=lambda state: PreparedCall(
-            run=lambda: state.run_lookup(self.weights, self.scales.view(torch.float8_e4m3fn),
-                table.scale, self.ids, metadata.num_tokens, output, token_count=tokens),
+            run=lambda: state.run_lookup(lookup_weight, lookup_scale, lookup_scale_2,
+                self.ids, metadata.num_tokens, output, token_count=tokens),
             owners=(table, self.requests))),))
 
     def functional(self, *, session):

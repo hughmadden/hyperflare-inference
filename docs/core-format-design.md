@@ -91,8 +91,8 @@ for byte-distinct layouts required by selected deployments.
 Offloaded DeepSeek Engram and Qwen PLE tables are stored separately from ordinary
 weight groups. Each full two-plane table uses `weights/engram-<index>-weights.safetensors`
 and `weights/engram-<index>-scales.safetensors`, with checkpoint row ordering
-independent of TP size; single-plane encodings such as `BF16` omit the `-scales`
-file. Every host receives the full table; local ranks share
+independent of TP size; single-plane encodings such as `BF16` and
+`FP8_E4M3_GLOBAL` omit the `-scales` file. Every host receives the full table; local ranks share
 its reader and row cache. Disk backing requires only bounded staging and row
 cache memory. DeepSeek's projection and reduction are TP-sharded, while
 its graph requests use canonical full-table row IDs on every rank. A core

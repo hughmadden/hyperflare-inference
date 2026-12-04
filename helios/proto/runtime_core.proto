@@ -661,7 +661,8 @@ message Engram {
 }
 message EngramTable {
   // BF16 stores raw bfloat16 rows of nonzero `embedding_width` with no scale plane (`scale_block == 0`, `global_scale == 0`).
-  enum Encoding { UNSPECIFIED = 0; FP8_E4M3_E8M0 = 1; NVFP4_E4M3_GLOBAL = 2; BF16 = 3; }
+  // FP8_E4M3_GLOBAL stores raw FP8 E4M3 rows of nonzero `embedding_width` with no scale plane (`scale_block == 0`) and a finite positive `global_scale`.
+  enum Encoding { UNSPECIFIED = 0; FP8_E4M3_E8M0 = 1; NVFP4_E4M3_GLOBAL = 2; BF16 = 3; FP8_E4M3_GLOBAL = 4; }
   uint32 layer = 1;
   uint64 rows = 2;
   uint32 embedding_width = 3;

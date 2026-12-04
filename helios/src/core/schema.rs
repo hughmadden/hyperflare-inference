@@ -448,7 +448,10 @@ pub fn engram_encoding_has_scales(encoding: i32) -> Result<bool> {
             wire::engram_table::Encoding::Fp8E4m3E8m0
             | wire::engram_table::Encoding::Nvfp4E4m3Global,
         ) => Ok(true),
-        Ok(wire::engram_table::Encoding::Bf16) => Ok(false),
+        Ok(
+            wire::engram_table::Encoding::Bf16
+            | wire::engram_table::Encoding::Fp8E4m3Global,
+        ) => Ok(false),
         _ => Err(invalid("engram table has no encoding")),
     }
 }
@@ -498,11 +501,14 @@ fn validate_engram(engram: &wire::Engram, ranks: u32, catalog: &Catalog) -> Resu
         bounded_name(&table.weight_buffer, 64, "engram weight buffer")?;
         if has_scales {
             bounded_name(&table.scale_buffer, 64, "engram scale buffer")?;
-        } else if !table.scale_buffer.is_empty()
-            || table.scale_block != 0
-            || table.global_scale.to_bits() != 0
-        {
+        } else if !table.scale_buffer.is_empty() || table.scale_block != 0 {
             return Err(invalid("single-plane engram table cannot carry scale metadata"));
+        } else if table.encoding == wire::engram_table::Encoding::Bf16 as i32 {
+            if table.global_scale.to_bits() != 0 {
+                return Err(invalid("single-plane engram table cannot carry scale metadata"));
+            }
+        } else if !(table.global_scale.is_finite() && table.global_scale > 0.0) {
+            return Err(invalid("FP8 global engram table requires a finite positive global scale"));
         }
         if !table.prefetch_buffer.is_empty() {
             if table.request_buffer.is_empty() {
@@ -552,12 +558,14 @@ fn validate_engram(engram: &wire::Engram, ranks: u32, catalog: &Catalog) -> Resu
         {
             return Err(invalid("engram hash head arrays disagree"));
         }
-        let bf16_row_bytes = if table.encoding == wire::engram_table::Encoding::Bf16 as i32 {
+        let single_plane_row_bytes = if table.encoding == wire::engram_table::Encoding::Bf16 as i32 {
             Some(
                 u64::from(table.embedding_width)
                     .checked_mul(2)
                     .ok_or_else(|| invalid("BF16 engram row width overflow"))?,
             )
+        } else if table.encoding == wire::engram_table::Encoding::Fp8E4m3Global as i32 {
+            Some(u64::from(table.embedding_width))
         } else {
             None
         };
@@ -567,13 +575,13 @@ fn validate_engram(engram: &wire::Engram, ranks: u32, catalog: &Catalog) -> Resu
                 .as_ref()
                 .ok_or_else(|| invalid("engram table has no weights plane"))?;
             catalog.check_use(weights, &roles)?;
-            if let Some(row_bytes) = bf16_row_bytes {
+            if let Some(row_bytes) = single_plane_row_bytes {
                 let expected = table
                     .rows
                     .checked_mul(row_bytes)
-                    .ok_or_else(|| invalid("BF16 engram plane size overflow"))?;
+                    .ok_or_else(|| invalid("single-plane engram plane size overflow"))?;
                 if weights.slice.as_ref().map(|slice| slice.nbytes) != Some(expected) {
-                    return Err(invalid("BF16 engram plane size mismatch"));
+                    return Err(invalid("single-plane engram plane size mismatch"));
                 }
             }
             if let Some(scales) = engram_scales(table.encoding, &table.scales)? {
@@ -611,13 +619,13 @@ fn validate_engram(engram: &wire::Engram, ranks: u32, catalog: &Catalog) -> Resu
                     .as_ref()
                     .ok_or_else(|| invalid("engram partition has no weights plane"))?;
                 catalog.check_use(weights, &roles)?;
-                if let Some(row_bytes) = bf16_row_bytes {
+                if let Some(row_bytes) = single_plane_row_bytes {
                     let expected = shard
                         .rows
                         .checked_mul(row_bytes)
-                        .ok_or_else(|| invalid("BF16 engram partition size overflow"))?;
+                        .ok_or_else(|| invalid("single-plane engram partition size overflow"))?;
                     if weights.slice.as_ref().map(|slice| slice.nbytes) != Some(expected) {
-                        return Err(invalid("BF16 engram partition size mismatch"));
+                        return Err(invalid("single-plane engram partition size mismatch"));
                     }
                 }
                 if let Some(scales) = engram_scales(table.encoding, &shard.scales)? {
@@ -2054,6 +2062,108 @@ mod tests {
         let mut shard_with_scales = partitioned.clone();
         shard_with_scales.tables[0].shards[0].scales = Some(use_(2, 64));
         assert_err(&shard_with_scales, 2, "cannot carry scales plane");
+    }
+
+    #[test]
+    fn validates_single_plane_fp8_global_engram_table() {
+        let mut catalog = Catalog::new();
+        let rows = 4u64;
+        let width = 128u32;
+        let nbytes = rows * u64::from(width);
+        let half = (rows / 2) * u64::from(width);
+        catalog.insert(&descriptor(1, nbytes)).unwrap();
+        catalog.insert(&descriptor(2, 64)).unwrap();
+        catalog.insert(&descriptor(3, half)).unwrap();
+        catalog.insert(&descriptor(4, half)).unwrap();
+        let use_ = |id: u8, bytes: u64| wire::PayloadUse {
+            slice: Some(wire::PayloadSlice {
+                payload_id: vec![id; 32],
+                offset: 0,
+                nbytes: bytes,
+            }),
+            role: wire::PayloadRole::Weights as i32,
+        };
+        let table = wire::EngramTable {
+            layer: 1,
+            rows,
+            embedding_width: width,
+            scale_block: 0,
+            weights: Some(use_(1, nbytes)),
+            scales: None,
+            hash: Some(wire::EngramHash {
+                method: wire::engram_hash::Method::EosXorModulo as i32,
+                orders: vec![2; 16],
+                multipliers: vec![1, 3, 5],
+                primes: vec![2; 16],
+                offsets: vec![0; 16],
+            }),
+            weight_buffer: "ple_weights".into(),
+            scale_buffer: String::new(),
+            hash_buffer: "ple_hashes".into(),
+            request_buffer: "ple_requests".into(),
+            ready_event: "ple_ready".into(),
+            encoding: wire::engram_table::Encoding::Fp8E4m3Global as i32,
+            global_scale: 0.25,
+            ..Default::default()
+        };
+        let engram = wire::Engram {
+            token_map: vec![],
+            pad_token_id: 248044,
+            compressed_vocabulary: 248320,
+            tables: vec![table],
+        };
+        assert!(validate_engram(&engram, 1, &catalog).is_ok());
+
+        let assert_err = |candidate: &wire::Engram, ranks: u32, needle: &str| {
+            let err = validate_engram(candidate, ranks, &catalog).unwrap_err().to_string();
+            assert!(err.contains(needle), "expected {needle:?}, got {err:?}");
+        };
+
+        for bad_scale in [0.0f32, -0.25, f32::NAN, f32::INFINITY] {
+            let mut bad = engram.clone();
+            bad.tables[0].global_scale = bad_scale;
+            assert_err(&bad, 1, "finite positive global scale");
+        }
+
+        let mut bad_block = engram.clone();
+        bad_block.tables[0].scale_block = 16;
+        assert_err(&bad_block, 1, "cannot carry scale metadata");
+
+        let mut with_scale_buf = engram.clone();
+        with_scale_buf.tables[0].scale_buffer = "ple_scales".into();
+        assert_err(&with_scale_buf, 1, "cannot carry scale metadata");
+
+        let mut with_scales = engram.clone();
+        with_scales.tables[0].scales = Some(use_(2, 64));
+        assert_err(&with_scales, 1, "cannot carry scales plane");
+
+        let mut bad_size = engram.clone();
+        bad_size.tables[0].weights = Some(use_(1, nbytes - 1));
+        assert_err(&bad_size, 1, "plane size mismatch");
+
+        let mut partitioned = engram;
+        partitioned.tables[0].weights = None;
+        partitioned.tables[0].shards = vec![
+            wire::EngramTableShard {
+                rank: 0,
+                first_row: 0,
+                rows: 2,
+                weights: Some(use_(3, half)),
+                scales: None,
+            },
+            wire::EngramTableShard {
+                rank: 1,
+                first_row: 2,
+                rows: 2,
+                weights: Some(use_(4, half)),
+                scales: None,
+            },
+        ];
+        assert!(validate_engram(&partitioned, 2, &catalog).is_ok());
+
+        let mut bad_shard_bytes = partitioned;
+        bad_shard_bytes.tables[0].shards[0].weights = Some(use_(3, u64::from(width)));
+        assert_err(&bad_shard_bytes, 2, "partition size mismatch");
     }
 
     #[test]

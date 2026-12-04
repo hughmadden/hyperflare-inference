@@ -523,7 +523,10 @@ Native manifests with Engram tables carry a shared host reader and rank-local
 readiness events. Each table has two pinned payload frames and ready flags.
 Single-plane `BF16` tables store raw `embedding_width * 2`-byte rows without a
 scale plane (`scales` absent, `scale_buffer` empty, `scale_block == 0`,
-`global_scale == 0`). Tables with `EngramHash.Method.IDENTITY` use one lookup
+`global_scale == 0`). Single-plane `FP8_E4M3_GLOBAL` tables store raw
+`embedding_width`-byte FP8 E4M3 rows without a scale plane (`scales` absent,
+`scale_buffer` empty, `scale_block == 0`) and a finite positive `global_scale`.
+Tables with `EngramHash.Method.IDENTITY` use one lookup
 head (`heads = 1`), empty `token_map` and hash arrays, `compressed_vocabulary == rows`,
 and GPU request delivery (`request_buffer`): captured code publishes one `int64`
 row ID per token in `[0, stored_rows)` (converting to partition-local indices
