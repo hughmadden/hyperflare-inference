@@ -12,9 +12,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Platforms a core may be named for. These are the NVIDIA device
 /// identifiers Flare uses for revisions, not SM architecture names.
-pub const PLATFORMS: [&str; 19] = [
-    "ga100", "ga102", "ga103", "ga104", "ga106", "ga107", "ga10b", "gb10", "gb100", "gb102",
-    "gb10b", "gb112", "gb120", "gb202", "gb203", "gb205", "gb206", "gb207", "gb300",
+pub const PLATFORMS: [&str; 20] = [
+    "ad102", "ga100", "ga102", "ga103", "ga104", "ga106", "ga107", "ga10b", "gb10", "gb100",
+    "gb102", "gb10b", "gb112", "gb120", "gb202", "gb203", "gb205", "gb206", "gb207", "gb300",
+];
+
+/// AD102 device identifiers for the SM89 platform: GeForce RTX 4090, 4090 D,
+/// RTX 6000/5000/5880 Ada, L40, L40S, and L20.
+pub const AD102_DEVICES: [u32; 8] = [
+    0x2684, 0x2685, 0x26b1, 0x26b2, 0x26b3, 0x26b5, 0x26b9, 0x26ba,
 ];
 
 /// GA100 device identifiers for the SM80 platform: A100, A800, A30, AX800, and CMP 170HX.
@@ -114,6 +120,7 @@ pub const GB300_DEVICES: [u32; 9] = [
 ];
 
 const PCI_PLATFORMS: &[(&str, &[u32])] = &[
+    ("ad102", &AD102_DEVICES),
     ("ga100", &GA100_DEVICES),
     ("ga102", &GA102_DEVICES),
     ("ga103", &GA103_DEVICES),
@@ -409,10 +416,12 @@ mod tests {
         assert_eq!(platform_from_pci(0x3182_10de), Some("gb300"));
         assert_eq!(platform_from_pci(0x31c2_10de), Some("gb300"));
         assert_eq!(platform_from_pci(0x31c3_10de), Some("gb300"));
-        // Unlisted, Turing, Ada, and Hopper IDs stay None.
+        // AD102 (SM89) devices map to ad102; unlisted, Turing, and Hopper IDs stay None.
+        assert_eq!(platform_from_pci(0x2684_10de), Some("ad102"));
+        assert_eq!(platform_from_pci(0x2685_10de), Some("ad102"));
+        assert_eq!(platform_from_pci(0x26b1_10de), Some("ad102"));
         assert_eq!(platform_from_pci(0x2e07_10de), None);
         assert_eq!(platform_from_pci(0x1e02_10de), None);
-        assert_eq!(platform_from_pci(0x26b1_10de), None);
         assert_eq!(platform_from_pci(0x2330_10de), None);
         // Integrated Tegra GPUs without PCI device IDs.
         assert_eq!(platform_from_capability(8, 7), Some("ga10b"));
