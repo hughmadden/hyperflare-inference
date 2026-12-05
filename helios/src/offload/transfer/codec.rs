@@ -872,28 +872,29 @@ fn partition_restore_pages(
     runs
 }
 
-/// Acquires `CopyEngineGate::enter_offload_batch` before locking the GPU codec mutex so
-/// background capture threads waiting on active peer-copy graphs never hold the codec mutex
-/// and all GPU codec callers share one lock order.
+/// Acquires `CopyEngineGate::enter_offload_batch_for(Direction::Out)` before locking the
+/// GPU codec mutex so background capture threads waiting on active peer-copy graphs never
+/// hold the codec mutex and all GPU codec callers share one lock order.
 fn with_gpu_codec_locked<T, R>(
     copy_gate: Option<&super::super::CopyEngineGate>,
     codec: &Mutex<T>,
     f: impl FnOnce(&mut T) -> Result<R>,
 ) -> Result<R> {
-    let _ce = copy_gate.map(super::super::CopyEngineGate::enter_offload_batch);
+    let _ce = copy_gate.map(|gate| gate.enter_offload_batch_for(Direction::Out));
     let mut guard = codec.lock().unwrap();
     f(&mut guard)
 }
 
-/// Acquires `CopyEngineGate::enter_offload_batch` before `try_lock` on the GPU codec mutex.
-/// Returns `None` when another thread currently holds the codec mutex, releasing the gate
-/// immediately so foreground restores can fall back to CPU decoding without blocking.
+/// Acquires `CopyEngineGate::enter_offload_batch_for(Direction::In)` before `try_lock` on
+/// the GPU codec mutex. Returns `None` when another thread currently holds the codec mutex,
+/// releasing the gate immediately so foreground restores can fall back to CPU decoding
+/// without blocking.
 fn try_with_gpu_codec_locked<T, R>(
     copy_gate: Option<&super::super::CopyEngineGate>,
     codec: &Mutex<T>,
     f: impl FnOnce(&mut T) -> Result<R>,
 ) -> Option<Result<R>> {
-    let _ce = copy_gate.map(super::super::CopyEngineGate::enter_offload_batch);
+    let _ce = copy_gate.map(|gate| gate.enter_offload_batch_for(Direction::In));
     let mut guard = codec.try_lock().ok()?;
     Some(f(&mut guard))
 }
@@ -1060,7 +1061,7 @@ fn copy_spans_batch(
     batch: &[(usize, Vec<DeviceSpan>)],
     host: u64,
 ) -> Result<()> {
-    let mut copies = GatedCopies::new(stream, event, copy_gate);
+    let mut copies = GatedCopies::new(stream, event, copy_gate, direction);
     let mut dsts = Vec::new();
     let mut srcs = Vec::new();
     let mut lens = Vec::new();

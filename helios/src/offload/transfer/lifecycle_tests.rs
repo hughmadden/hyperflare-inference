@@ -52,7 +52,7 @@ impl Fixture {
     fn submit(&mut self, job: Job, accepted: usize, full: bool) -> Result<()> {
         let mut queues = Vec::new();
         for (rank, thread) in self.transfers.ranks.iter_mut().enumerate() {
-            let (sender, receiver) = mpsc::sync_channel(1);
+            let (sender, receiver) = rank_job_channel(1);
             if accepted & (1 << rank) != 0 {
                 queues.push((rank, receiver));
             } else if full {

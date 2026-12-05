@@ -1285,9 +1285,12 @@ struct Worker<'a> {
     /// The checkpoint each served export pins, until its `ExportEnded`: the only
     /// place an export's pin is released.
     exports: HashMap<flare_selene::ExportId, crate::cache::CheckpointId>,
-    /// Cold fallback prefill tokens per second used only when the scheduler's
-    /// prepared prefill graph timings are not yet measured.
+    /// Cold fallback prefill tokens per second for variant 0 used only when the
+    /// scheduler's prepared prefill graph timings are not yet measured.
     prefill_rate: f64,
+    /// Per-variant cold fallback prefill tokens per second for non-zero graph variants
+    /// so faster base-variant prefills do not under-price slower multi-pass variants.
+    variant_prefill_rates: HashMap<u16, f64>,
     /// Separate latency tracker for row-only host restores (`pages == 0`).
     row_restore_latency: RowRestoreLatency,
     image_preparation: Option<ImagePreparation>,
@@ -1347,6 +1350,7 @@ impl<'a> Worker<'a> {
             admissions: (0..config.limits.max_active).map(|_| None).collect(),
             inputs: None,
             prefill_rate: flare_selene::INITIAL_PREFILL_RATE,
+            variant_prefill_rates: HashMap::new(),
             row_restore_latency: RowRestoreLatency::default(),
             image_preparation: None,
             preparing_image: None,
@@ -1678,6 +1682,11 @@ impl<'a> Worker<'a> {
                 incoming.prompt.grammar.is_some() && (!unmasked_reasoning || !speculative);
             self.scheduler
                 .advance_to(super::observation::monotonic_ns())?;
+            let fallback_prefill_rate = prefill_rate_for(
+                self.prefill_rate,
+                &self.variant_prefill_rates,
+                incoming.prompt.variant,
+            );
             let admission = if let Some(store) =
                 self.store.as_mut().filter(|_| incoming.host_lookup && !spec.prompt_logprobs)
             {
@@ -1696,7 +1705,7 @@ impl<'a> Worker<'a> {
                         plan_refreshed,
                         accounting: checkpoint_accounting,
                     },
-                    self.prefill_rate,
+                    fallback_prefill_rate,
                     &mut self.row_restore_latency,
                     self.metrics,
                     &mut incoming.restore_wait,
@@ -3284,16 +3293,22 @@ impl<'a> Worker<'a> {
             }
             progress = true;
             let c = publication.key.consumed_tokens;
+            let variant = self.scheduler.checkpoint_variant(publication.id);
+            let fallback_prefill_rate = prefill_rate_for(
+                self.prefill_rate,
+                &self.variant_prefill_rates,
+                variant,
+            );
             publication.prefill_saved_ns = estimated_prefill_saved_ns(
                 &self.scheduler,
-                0,
+                variant,
                 c as usize,
                 0,
                 c,
                 false,
                 &[],
                 &[],
-                self.prefill_rate,
+                fallback_prefill_rate,
             );
             for evicted in self.scheduler.compacted_ancestors(publication.id) {
                 store.compacted(evicted, publication.key);
@@ -3458,7 +3473,17 @@ impl<'a> Worker<'a> {
         };
         let seconds = duration_ns as f64 * 1e-9;
         if tokens > 0 && seconds > 0.0 {
-            self.prefill_rate = 0.8 * self.prefill_rate + 0.2 * (tokens as f64 / seconds);
+            let observed = tokens as f64 / seconds;
+            let variant = step.variant.unwrap_or(0);
+            if variant == 0 {
+                self.prefill_rate = 0.8 * self.prefill_rate + 0.2 * observed;
+            } else {
+                let entry = self
+                    .variant_prefill_rates
+                    .entry(variant)
+                    .or_insert(flare_selene::INITIAL_PREFILL_RATE);
+                *entry = 0.8 * *entry + 0.2 * observed;
+            }
         }
     }
 
@@ -3647,6 +3672,17 @@ fn admit_with_checkpoint_accounting(
         core_parameters,
     )?;
     Ok(scheduler.admit_planned_with_checkpoint_accounting(spec, plan, None, accounting)?.handle)
+}
+
+fn prefill_rate_for(base_rate: f64, variant_rates: &HashMap<u16, f64>, variant: u16) -> f64 {
+    if variant == 0 {
+        base_rate
+    } else {
+        variant_rates
+            .get(&variant)
+            .copied()
+            .unwrap_or(flare_selene::INITIAL_PREFILL_RATE)
+    }
 }
 
 /// Estimated GPU prefill nanoseconds saved by starting at `candidate_tokens` instead of
