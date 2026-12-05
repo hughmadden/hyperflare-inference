@@ -102,6 +102,13 @@ fn describe_common(sections: DescribeSections<'_>, options: InspectionOptions) -
             "model_id": contract.model_id,
             "identity": contract.identity,
             "served_names": contract.served_names,
+            "model_variants": contract.model_variants.iter().map(|v| json!({
+                "model_name": v.model_name,
+                "graph_variant": v.graph_variant,
+                "aliases": v.aliases,
+                "decode_weight_bytes": v.decode_weight_bytes,
+                "default_core_parameters": v.default_core_parameters,
+            })).collect::<Vec<_>>(),
             "vocabulary": model.vocabulary,
             "input_vocabulary": model.input_vocabulary,
             "max_sequence_tokens": contract.max_sequence_tokens,
@@ -155,6 +162,7 @@ fn describe_common(sections: DescribeSections<'_>, options: InspectionOptions) -
         "ranks": sections.ranks,
         "graph_contracts": model.graphs.iter().map(|g| json!({
             "graph": g.graph,
+            "variant": g.variant,
             "kind": wire::GraphOperation::try_from(g.kind).map_or("UNKNOWN", |k| k.as_str_name()),
             "state_rows_per_request": g.state_rows_per_request,
             "embedding_tables": g.embedding_tables,
@@ -527,6 +535,7 @@ fn rank_json(rank: usize, bundle: &wire::BundleIndex, options: InspectionOptions
         "max_active": execution.map_or(0, |e| e.max_active),
         "execution_graphs": execution.map(|e| e.graphs.iter().map(|g| json!({
             "name": g.name,
+            "variant": g.variant,
             "kind": g.kind,
             "sampling_mode": g.sampling_mode,
             "batch_capacity": g.batch_capacity,
@@ -771,6 +780,7 @@ fn payload_rank_json(
         "max_active": execution.map_or(0, |e| e.max_active),
         "execution_graphs": execution.map(|e| e.graphs.iter().map(|g| json!({
             "name": g.name,
+            "variant": g.variant,
             "kind": g.kind,
             "sampling_mode": g.sampling_mode,
             "batch_capacity": g.batch_capacity,
@@ -1097,6 +1107,7 @@ mod tests {
                     tuned_bindings: vec![],
                     confidence_width: 0,
                     name: "decode_b32".into(),
+                    variant: String::new(),
                     kind: "decode".into(),
                     sampling_mode: "sample".into(),
                     batch_capacity: 32,

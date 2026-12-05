@@ -118,7 +118,29 @@ pub(super) fn decode_body(
 }
 enum PreparationError {
     Http(StatusCode, String),
+    ModelNotFound(String),
     Failure(Error),
+}
+
+pub(super) fn model_not_found_body(protocol: Protocol, model: &str) -> Value {
+    let mut body = protocol.error(
+        StatusCode::NOT_FOUND,
+        format!("The model `{model}` does not exist."),
+    );
+    if protocol != Protocol::Messages {
+        body["error"]["type"] = "invalid_request_error".into();
+        body["error"]["param"] = "model".into();
+        body["error"]["code"] = "model_not_found".into();
+    }
+    body
+}
+
+fn model_not_found(protocol: Protocol, model: &str) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(model_not_found_body(protocol, model)),
+    )
+        .into_response()
 }
 
 fn preparation_error(error: Error) -> PreparationError {
@@ -212,6 +234,19 @@ pub(super) async fn generate(
         let body = decode_body(&bytes, &encoding, prepare_state.max_body_bytes)
             .map_err(|(status, message)| PreparationError::Http(status, message))?;
         let mut decoded = protocol::decode(protocol, body, count).map_err(preparation_error)?;
+        let variant = prepare_state
+            .catalog
+            .resolve_for_generation(decoded.model.as_deref())
+            .map_err(PreparationError::ModelNotFound)?
+            .clone();
+        for (name, &value) in &variant.default_core_parameters {
+            decoded
+                .request
+                .options
+                .core_parameters
+                .entry(name.clone())
+                .or_insert(value);
+        }
         if protocol != Protocol::Completions {
             decoded.request.options.thinking_budget =
                 decoded.request.options.thinking_budget.or(prepare_state
@@ -266,26 +301,35 @@ pub(super) async fn generate(
                 .map_err(preparation_error)?;
         let mut prepared = Vec::with_capacity(size);
         for index in 0..size {
-            prepared.push(
-                request::prepare_validated_inference(
-                    &prepare_state.frontend,
-                    prepare_state.images.as_deref(),
-                    &prepare_state.grammar,
-                    prepare_state.model.config(),
-                    &decoded.request,
-                    index,
-                    count,
-                    prepare_state.model.input_store(),
-                )
-                .map_err(preparation_error)?,
-            );
+            let mut item = request::prepare_validated_inference(
+                &prepare_state.frontend,
+                prepare_state.images.as_deref(),
+                &prepare_state.grammar,
+                prepare_state.model.config(),
+                &decoded.request,
+                index,
+                count,
+                prepare_state.model.input_store(),
+            )
+            .map_err(preparation_error)?;
+            item.prompt.variant = variant.graph_variant_index;
+            item.prompt.model_variant = variant.model_variant_index;
+            prepared.push(item);
         }
-        Ok((decoded, prepared, extra, tool_grammars, strict_validators))
+        Ok((
+            decoded,
+            prepared,
+            extra,
+            tool_grammars,
+            strict_validators,
+            variant.model_name,
+        ))
     })
     .await;
-    let (decoded, prepared, extra, tool_grammars, strict_validators) = match preparation {
+    let (decoded, prepared, extra, tool_grammars, strict_validators, response_model) = match preparation {
         Ok(Ok(v)) => v,
         Ok(Err(PreparationError::Http(status, message))) => return error(protocol, status, message),
+        Ok(Err(PreparationError::ModelNotFound(model))) => return model_not_found(protocol, &model),
         Ok(Err(PreparationError::Failure(failure))) => {
             return failure_response(&state, protocol, failure);
         }
@@ -372,7 +416,7 @@ pub(super) async fn generate(
     let mut encoder = Encoder::new(
         protocol,
         id.clone(),
-        state.response_model.clone(),
+        response_model.clone(),
         created,
         decoded.request.choices,
         prompt_usage,
@@ -516,7 +560,7 @@ pub(super) async fn generate(
                     }
                     if protocol == Protocol::Chat && observation.token_ids {
                         let mut data = super::observed_chunk(
-                            &id, created, &state.response_model,
+                            &id, created, &response_model,
                             token, timestamp_ns, observation.include_usage);
                         if continuous_usage {
                             data["usage"] = encoder.usage_value();
@@ -780,6 +824,9 @@ mod tests {
                         "expected typed failure for {expected_code}, got HTTP {status}: {message}"
                     );
                 }
+                PreparationError::ModelNotFound(model) => {
+                    panic!("expected typed failure for {expected_code}, got 404 model {model}");
+                }
             }
         }
         for (input, expected_message) in [
@@ -801,6 +848,9 @@ mod tests {
                 }
                 PreparationError::Failure(failure) => {
                     panic!("expected HTTP 400 invalid_request_error, got typed failure: {failure}");
+                }
+                PreparationError::ModelNotFound(model) => {
+                    panic!("expected HTTP 400 invalid_request_error, got 404 model {model}");
                 }
             }
         }

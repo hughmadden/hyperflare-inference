@@ -100,6 +100,7 @@ pub fn model_config(contract: crate::model::PreparedContract) -> crate::model::M
         prepared_sequence_tokens: 1048576,
         contract,
         model_id: "frontend-fixture".into(),
+        variants: vec![],
         identity: [0; 32],
         limits: crate::scheduler::SchedulerLimits {
             request_slots: 4,

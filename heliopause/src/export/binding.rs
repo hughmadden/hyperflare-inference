@@ -1367,6 +1367,7 @@ pub(crate) fn serving_metadata(
     if let Some(model_contract) = contract.model_contract.as_ref() {
         helios_core::runtime_core::validate_core_parameters(model_contract)?;
     }
+    helios_core::runtime_core::validate_model_variants(&contract)?;
     index.contract = Some(contract);
     Ok(assets.clone())
 }

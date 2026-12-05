@@ -59,6 +59,7 @@ impl Protocol {
     }
 }
 pub(super) struct Decoded {
+    pub model: Option<String>,
     pub request: inference::Request,
     pub stream: bool,
     pub echo: bool,

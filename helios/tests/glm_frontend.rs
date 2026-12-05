@@ -69,6 +69,7 @@ fn checkpoint_template_tokenization_requests_and_message_boundaries_match_transf
         contract: support::contract("glm53"),
         identity: [9; 32],
         model_id: "glm53".into(),
+        variants: vec![],
         limits: SchedulerLimits {
             request_slots: 4,
             max_active: 4,

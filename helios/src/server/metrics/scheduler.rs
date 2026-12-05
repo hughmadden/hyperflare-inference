@@ -242,6 +242,7 @@ mod tests {
     fn step() -> ScheduledStep {
         ScheduledStep { draft_tokens: 0, packed_token_capacity: 0,
             kind: GraphKind::Decode,
+            variant: None,
             batch_capacity: 1,
             token_capacity: 1,
             mixed: None,

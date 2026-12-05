@@ -128,6 +128,15 @@ impl Bootstrap {
                 error,
             ))
         })?;
+        let variants: Vec<crate::model::ModelVariant> = match object.get("model_variants") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(value) => serde_json::from_value(value.clone()).map_err(|error| {
+                crate::ExecutionError::Manifest(crate::Failure::caused_by(
+                    format!("invalid model_variants metadata: {error}"),
+                    error,
+                ))
+            })?,
+        };
         let prepared_sequence_tokens = usize::try_from(integer("max_sequence_tokens", None)?)
             .map_err(|_| "prepared context extent overflow")?;
         let mut model = ModelConfig {
@@ -171,6 +180,7 @@ impl Bootstrap {
             sampling_ranges,
             speculative_token_capacity: usize::try_from(integer("speculative_token_capacity", Some(0))?).map_err(|_| "speculative token capacity exceeds usize")?,
             decode_weight_bytes: integer("decode_weight_bytes", Some(0))?,
+            variants,
             speculative_fixed_width: object
                 .get("speculative_fixed_width")
                 .filter(|v| !v.is_null())

@@ -81,7 +81,7 @@ fn ranked_prefix_allocation_matches_greedy_frontiers() {
         for allocation in [PrefixAllocation::Host, PrefixAllocation::Gpu] {
             let mut scheduler = planning_scheduler(active, allocation);
             let round = ScheduledStep {
-                kind: GraphKind::Speculative, batch_capacity: active.next_power_of_two(),
+                kind: GraphKind::Speculative, variant: None, batch_capacity: active.next_power_of_two(),
                 draft_tokens: 7, token_capacity: 8, packed_token_capacity: active.next_power_of_two() * 8,
                 mixed: None, requires_feedback: false,
                 lanes: scheduler.slots.iter().filter_map(|slot| slot.request.as_ref()).map(|request|

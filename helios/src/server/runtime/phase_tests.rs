@@ -128,6 +128,7 @@ impl Fixture {
                 contract: crate::model::testing::metadata(),
                 identity: [23; 32],
                 model_id: "qwen-worker-phases".into(),
+                variants: vec![],
                 limits: SchedulerLimits {
                     request_slots: 4,
                     max_active: 4,
@@ -216,6 +217,8 @@ impl Fixture {
             ignore_eos: false,
             grammar: None,
             grammar_reasoning: None,
+            variant: 0,
+            model_variant: 0,
         }
     }
 
@@ -2576,6 +2579,7 @@ fn observe_prefill(worker: &mut Worker<'_>, cap: usize, work: usize, pos: u64, n
         &crate::scheduler::ScheduledStep {
             draft_tokens: 0,
             kind: GraphKind::Prefill,
+            variant: None,
             batch_capacity: 1,
             token_capacity: cap,
             packed_token_capacity: 0,
@@ -4559,8 +4563,11 @@ fn http_state_for(
         metrics: fixture.metrics,
         input_store: None,
     });
-    let response_model =
-        super::super::models::response_name(model.config(), served_names).to_owned();
+    let catalog = Arc::new(super::super::models::ModelCatalog::new(
+        model.config(),
+        served_names,
+        None,
+    ));
     Arc::new(HttpState {
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
@@ -4579,7 +4586,7 @@ fn http_state_for(
         thinking_token_budget: None,
         context_hint: String::new(),
         capacity_hint: String::new(),
-        response_model,
+        catalog,
         started: std::time::Instant::now(),
         generated: Default::default(),
         accepting: Mutex::new(true),
@@ -5762,7 +5769,7 @@ async fn chat_stream_flushes_headers_over_tcp_before_admission_or_tokens() {
     let state = http_state(sender, None);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let router = super::super::router(state, &[], 65536);
+    let router = super::super::router(state, 65536);
     let server = tokio::spawn(async move { axum::serve(listener, router).await });
     let client = tokio::task::spawn_blocking(move || {
         let mut socket = std::net::TcpStream::connect(address).unwrap();
@@ -5830,7 +5837,7 @@ async fn http_pause_rejects_before_body_preparation_and_resume_restores_validati
     let state = http_state(sender, None);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let router = super::super::router(state.clone(), &[], 65536);
+    let router = super::super::router(state.clone(), 65536);
     let serving = tokio::spawn(async move { axum::serve(listener, router).await });
     for (accepting, expected) in [(false, "503"), (true, "400")] {
         *state.accepting.lock().unwrap() = accepting;
@@ -5859,7 +5866,12 @@ async fn http_disconnect_while_waiting_cancels_queued_generation() {
 async fn ollama_discovery_uses_bearer_auth_without_generation_admission() {
     use std::io::{Read, Write};
     let (sender, receiver) = mpsc::sync_channel(4);
-    let state = http_state(sender, Some("serving-key".into()));
+    let state = http_state_for(
+        Fixture::new(),
+        sender,
+        Some("serving-key".into()),
+        &["discovery-model".into()],
+    );
     let permits = state
         .ingress_slots
         .clone()
@@ -5868,7 +5880,7 @@ async fn ollama_discovery_uses_bearer_auth_without_generation_admission() {
         .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let router = super::super::router(state, &["discovery-model".into()], 1024);
+    let router = super::super::router(state, 1024);
     let server = tokio::spawn(async move { axum::serve(listener, router).await });
     let result = tokio::task::spawn_blocking(move || {
         for (method, path, body) in [
@@ -5917,7 +5929,7 @@ async fn metrics_route_serves_prometheus_or_json_without_the_api_key() {
     state.model.metrics().progress(10, 3, 0, 0, 0, 0);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let router = super::super::router(state.clone(), &[], 65536);
+    let router = super::super::router(state.clone(), 65536);
     let server = tokio::spawn(async move { axum::serve(listener, router).await });
     let get = |path: &'static str, accept: Option<&'static str>| {
         tokio::task::spawn_blocking(move || {
@@ -6538,6 +6550,7 @@ fn worker_restores_conditioned_windows_with_fresh_generation_and_unchanged_sampl
     }
     fixture.config.contract.graphs.push(GraphContract { tuned_bindings: vec![],
         graph: "Vision-1-256".into(),
+        variant: String::new(),
         kind: GraphOperation::Vision,
         inputs: semantic,
         state: vec![],
@@ -6550,6 +6563,7 @@ fn worker_restores_conditioned_windows_with_fresh_generation_and_unchanged_sampl
         confidence_width: 0,
         draft_tokens: 0,
         name: "Vision-1-256".into(),
+        variant: String::new(),
         kind: GraphKind::Vision,
         handle: 1,
         batch_capacity: 1,
@@ -10354,6 +10368,7 @@ fn observe_prefill_rate_updates_on_half_filled_single_lane_prefill_and_skips_par
             crate::scheduler::ScheduledStep {
                 draft_tokens: 0,
                 kind,
+                variant: None,
                 batch_capacity: lanes.len().max(1),
                 token_capacity,
                 packed_token_capacity: 0,
@@ -10883,4 +10898,191 @@ fn worker_admit_isolates_admission_and_stop_matcher_failures_without_killing_wor
         assert_eq!(worker.scheduler.free_page_count(), initial_pages);
         assert!(worker.admissions.iter().all(Option::is_none));
     }
+}
+
+#[tokio::test]
+async fn http_chat_routes_model_variants_merges_default_core_parameters_and_rejects_unknown_404() {
+    use crate::model::{
+        ModelVariant,
+        contract::{CoreParameter, CoreParameterRange},
+    };
+    use std::collections::BTreeMap;
+    use std::io::{Read, Write};
+
+    let mut fixture = Fixture::new();
+    fixture.config.model_id = "Qwen4-35B-A3B".into();
+    fixture.config.contract.core_parameters = vec![CoreParameter {
+        name: "loop_cd_omega".into(),
+        default_value: 0.0,
+        range: Some(CoreParameterRange { min: 0.0, max: 1.0 }),
+    }];
+    fixture.config.variants = vec![
+        ModelVariant {
+            model_name: "Qwen4-35B-A3B".into(),
+            graph_variant: String::new(),
+            aliases: vec!["qwen4-t1".into()],
+            decode_weight_bytes: None,
+            default_core_parameters: BTreeMap::new(),
+        },
+        ModelVariant {
+            model_name: "Qwen4-35B-A3B-Looped-T2".into(),
+            graph_variant: "t2".into(),
+            aliases: vec![],
+            decode_weight_bytes: None,
+            default_core_parameters: BTreeMap::new(),
+        },
+        ModelVariant {
+            model_name: "Qwen4-35B-A3B-Looped-T2-CD".into(),
+            graph_variant: "t2".into(),
+            aliases: vec![],
+            decode_weight_bytes: None,
+            default_core_parameters: BTreeMap::from([("loop_cd_omega".into(), 0.20)]),
+        },
+        ModelVariant {
+            model_name: "Qwen4-35B-A3B-Looped-T3".into(),
+            graph_variant: "t3".into(),
+            aliases: vec!["qwen4-t3".into()],
+            decode_weight_bytes: None,
+            default_core_parameters: BTreeMap::new(),
+        },
+        ModelVariant {
+            model_name: "Qwen4-35B-A3B-Looped-T3-CD".into(),
+            graph_variant: "t3".into(),
+            aliases: vec![],
+            decode_weight_bytes: None,
+            default_core_parameters: BTreeMap::from([("loop_cd_omega".into(), 0.15)]),
+        },
+    ];
+
+    let (sender, receiver) = mpsc::sync_channel(8);
+    let receiver = Arc::new(Mutex::new(receiver));
+    let state = http_state_for(fixture, sender, None, &[]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = super::super::router(state, 65536);
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+
+    let post_chat = move |body: serde_json::Value| {
+        tokio::task::spawn_blocking(move || {
+            let payload = body.to_string();
+            let mut socket = std::net::TcpStream::connect(address).unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            write!(
+                socket,
+                "POST /v1/chat/completions HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+                payload.len()
+            )
+            .unwrap();
+            let mut raw = String::new();
+            socket.read_to_string(&mut raw).unwrap();
+            let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+            let status: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+            let json: serde_json::Value = serde_json::from_str(body).unwrap();
+            (status, json)
+        })
+    };
+
+    // 1. Unknown model returns HTTP 404 model_not_found without queuing anything.
+    let (status, err) = post_chat(serde_json::json!({
+        "model": "Qwen4-35B-A3B-Looped-T99",
+        "messages": [{"role": "user", "content": "a"}],
+        "max_tokens": 1
+    }))
+    .await
+    .unwrap();
+    assert_eq!(status, 404);
+    assert_eq!(err["error"]["code"], "model_not_found");
+    assert!(receiver.lock().unwrap().try_recv().is_err());
+
+    // 2. Route across T=1 (omitted model), T=3 (via alias), T=3-CD (default omega=0.15),
+    //    and T=3-CD with explicit override (omega=0.35).
+    let cases: Vec<(serde_json::Value, u16, usize, f32, &str)> = vec![
+        (
+            serde_json::json!({
+                "messages": [{"role": "user", "content": "a"}],
+                "max_tokens": 1
+            }),
+            0,
+            0,
+            0.0,
+            "Qwen4-35B-A3B",
+        ),
+        (
+            serde_json::json!({
+                "model": "qwen4-t3",
+                "messages": [{"role": "user", "content": "a"}],
+                "max_tokens": 1
+            }),
+            2,
+            3,
+            0.0,
+            "Qwen4-35B-A3B-Looped-T3",
+        ),
+        (
+            serde_json::json!({
+                "model": "Qwen4-35B-A3B-Looped-T3-CD",
+                "messages": [{"role": "user", "content": "a"}],
+                "max_tokens": 1
+            }),
+            2,
+            4,
+            0.15,
+            "Qwen4-35B-A3B-Looped-T3-CD",
+        ),
+        (
+            serde_json::json!({
+                "model": "Qwen4-35B-A3B-Looped-T3-CD",
+                "messages": [{"role": "user", "content": "a"}],
+                "max_tokens": 1,
+                "core_parameters": {"loop_cd_omega": 0.35}
+            }),
+            2,
+            4,
+            0.35,
+            "Qwen4-35B-A3B-Looped-T3-CD",
+        ),
+    ];
+
+    for (req_body, expected_variant, expected_mv, expected_omega, expected_model) in cases {
+        let client = post_chat(req_body);
+        let rx = receiver.clone();
+        let incoming = tokio::task::spawn_blocking(move || {
+            rx.lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(incoming[0].prompt.variant, expected_variant);
+        assert_eq!(incoming[0].prompt.model_variant, expected_mv);
+        let actual_omega = incoming[0]
+            .prompt
+            .core_parameters
+            .get("loop_cd_omega")
+            .copied()
+            .unwrap_or(0.0);
+        assert!(
+            (actual_omega - expected_omega).abs() < 1e-6,
+            "expected omega={expected_omega}, got {actual_omega}"
+        );
+        incoming[0].notify_admission(Ok(()));
+        incoming[0].observe_token(1);
+        incoming[0].emit_token(1);
+        incoming[0].emit(GenerationEvent::Finished {
+            prompt_tokens: incoming[0].prompt.tokens.len(),
+            generated_tokens: 1,
+            reused_prompt_tokens: 0,
+            reason: "length",
+            termination: crate::output::Termination::OutputLimit,
+            stop_sequence: None,
+        });
+        let (status, resp) = client.await.unwrap();
+        assert_eq!(status, 200, "{resp}");
+        assert_eq!(resp["model"], expected_model);
+    }
+
+    server.abort();
 }

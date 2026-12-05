@@ -22,7 +22,7 @@ use crate::{
     scheduler::{SchedulerCapabilities, SchedulerLimits},
 };
 pub use admission::Admission;
-pub use contract::PreparedContract;
+pub use contract::{ModelVariant, PreparedContract};
 pub use inputs::{InputStep, pack_inputs};
 pub use packing::Inputs;
 
@@ -111,6 +111,9 @@ pub struct ModelConfig {
     /// Bytes of weights one decode step reads for one request, as the core declares; zero
     /// when it declares none.
     pub decode_weight_bytes: u64,
+    /// Selectable served model variants sharing this core's weights and cache pool.
+    /// Empty for legacy single-model cores.
+    pub variants: Vec<ModelVariant>,
 }
 
 #[cfg_attr(feature = "server", derive(serde::Serialize, serde::Deserialize))]
@@ -274,6 +277,40 @@ impl ModelConfig {
 
     pub fn has_learned_drafts(&self) -> bool {
         !self.speculative_widths.is_empty()
+    }
+
+    /// Ordered distinct graph variant identifiers declared by this model.
+    /// Returns `[""]` for legacy single-model cores.
+    pub fn graph_variants(&self) -> Vec<&str> {
+        if self.variants.is_empty() {
+            return vec![""];
+        }
+        let mut seen = Vec::with_capacity(self.variants.len());
+        for variant in &self.variants {
+            let key = variant.graph_variant.as_str();
+            if !seen.contains(&key) {
+                seen.push(key);
+            }
+        }
+        seen
+    }
+
+    pub fn graph_variant_index(&self, graph_variant: &str) -> Option<u16> {
+        self.graph_variants()
+            .iter()
+            .position(|&candidate| candidate == graph_variant)
+            .and_then(|idx| u16::try_from(idx).ok())
+    }
+
+    pub fn graph_variant_name(&self, index: u16) -> Option<&str> {
+        self.graph_variants().get(index as usize).copied()
+    }
+
+    pub fn variant_decode_weight_bytes(&self, model_variant_index: usize) -> u64 {
+        self.variants
+            .get(model_variant_index)
+            .and_then(|v| v.decode_weight_bytes)
+            .unwrap_or(self.decode_weight_bytes)
     }
 }
 
@@ -506,3 +543,5 @@ pub(crate) mod testing;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod variant_tests;

@@ -64,6 +64,7 @@ fn ready(geometry: Geometry, prompt: usize, budget: u32) -> (RequestScheduler, V
     }
     graphs.push(GraphDescriptor {
         name: "bounded-speculative-accounting".into(),
+        variant: String::new(),
         kind: GraphKind::Speculative,
         sampling_mode: SamplingMode::General,
         confidence_width: geometry.drafts,

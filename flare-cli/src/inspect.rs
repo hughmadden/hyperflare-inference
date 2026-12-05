@@ -798,6 +798,19 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
     {
         canvas.row("served names", &list(&model["served_names"]));
     }
+    if let Some(variants) = model["model_variants"]
+        .as_array()
+        .filter(|variants| !variants.is_empty())
+    {
+        let names = variants
+            .iter()
+            .filter_map(|v| v["model_name"].as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !names.is_empty() {
+            canvas.row("model variants", &names);
+        }
+    }
     canvas.row(
         "context",
         &format!(

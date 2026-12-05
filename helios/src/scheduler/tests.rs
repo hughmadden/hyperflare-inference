@@ -12,6 +12,7 @@ pub(super) fn measured_costs(graphs: &[crate::execution::GraphDescriptor]) -> co
         costs.observe(
             &ScheduledStep { draft_tokens: graph.draft_tokens, packed_token_capacity: graph.packed_token_capacity,
                 kind: graph.kind,
+                variant: None,
                 batch_capacity: graph.batch_capacity,
                 token_capacity: graph.token_capacity,
                 mixed: (graph.kind == GraphKind::Mixed).then_some(MixedStep {
@@ -202,6 +203,7 @@ fn duration_graphs_for_batches(active: usize, batches: &[usize]) -> Vec<crate::e
                     draft_tokens: if kind == GraphKind::Speculative { tokens - 1 } else { 0 },
                     packed_token_capacity: if kind == GraphKind::Speculative { batch * tokens } else { 0 },
                     name: format!("{kind:?}-{batch}-{tokens}"),
+                    variant: String::new(),
                     kind,
                     sampling_mode: crate::execution::SamplingMode::General,
                     handle: 1,
@@ -221,6 +223,7 @@ fn duration_graphs_for_batches(active: usize, batches: &[usize]) -> Vec<crate::e
         for tokens in capacities {
             graphs.push(crate::execution::GraphDescriptor { tuned_bindings: vec![], confidence_width: 0, draft_tokens: 0, packed_token_capacity: 0,
                 name: format!("{kind:?}-{tokens}"),
+                variant: String::new(),
                 kind,
                 sampling_mode: crate::execution::SamplingMode::General,
                 handle: 1,
@@ -2296,7 +2299,7 @@ fn graph_duration_median_excludes_host_delay_and_queue_wait() {
 fn readiness_correction_changes_shape_cost_without_changing_service_time() {
     use crate::execution::{ExecutionTiming, ReadinessIntervals};
     let mut costs = cost::ActionCosts::prepared(&duration_graphs(1), 16).unwrap();
-    let step = ScheduledStep { draft_tokens: 0, kind: GraphKind::Decode, batch_capacity: 1, token_capacity: 1,
+    let step = ScheduledStep { draft_tokens: 0, kind: GraphKind::Decode, variant: None, batch_capacity: 1, token_capacity: 1,
         packed_token_capacity: 0, mixed: None, lanes: vec![], requires_feedback: false };
     let timestamps = [1000u64, 3000, 3100].into_iter().flat_map(u64::to_ne_bytes).collect::<Vec<_>>();
     let mut gpu_ns = [None; 16];
@@ -4157,6 +4160,7 @@ fn scheduler_enumerates_arbitrary_prepared_batch_capacities_and_preserves_legacy
             let ns = 6_000_000 + batch as u64 * 100_000;
             s.costs.set_measured(&ScheduledStep {
                 kind: GraphKind::Decode,
+                variant: None,
                 batch_capacity: batch,
                 token_capacity: 1,
                 draft_tokens: 0,
@@ -4169,6 +4173,7 @@ fn scheduler_enumerates_arbitrary_prepared_batch_capacities_and_preserves_legacy
                 for width in [1usize, 8] {
                     s.costs.set_measured(&ScheduledStep {
                         kind: GraphKind::Speculative,
+                        variant: None,
                         batch_capacity: batch,
                         token_capacity: width,
                         draft_tokens: width - 1,

@@ -72,6 +72,47 @@ pub(super) fn validate_core_parameters(contract: &wire::ModelContract) -> Result
         .map_err(|error| invalid(error.to_string()))
 }
 
+pub(super) fn validate_model_variants(contract: &wire::ServingContract) -> Result<()> {
+    if contract.model_variants.is_empty() {
+        return Ok(());
+    }
+    let Some(model) = contract.model_contract.as_ref() else {
+        return Err(invalid("model_variants requires a model contract"));
+    };
+    let mut core_params = Vec::with_capacity(model.core_parameters.len());
+    for parameter in &model.core_parameters {
+        let default_value = required(parameter.default_value, "core parameter default_value")?;
+        let range = match &parameter.range {
+            Some(range) => Some(crate::model::contract::CoreParameterRange {
+                min: required(range.min, "core parameter range min")?,
+                max: required(range.max, "core parameter range max")?,
+            }),
+            None => None,
+        };
+        core_params.push(crate::model::contract::CoreParameter {
+            name: parameter.name.clone(),
+            default_value,
+            range,
+        });
+    }
+    let mut variants = Vec::with_capacity(contract.model_variants.len());
+    for variant in &contract.model_variants {
+        variants.push(crate::model::ModelVariant {
+            model_name: variant.model_name.clone(),
+            graph_variant: variant.graph_variant.clone(),
+            aliases: variant.aliases.clone(),
+            decode_weight_bytes: variant.decode_weight_bytes,
+            default_core_parameters: variant
+                .default_core_parameters
+                .iter()
+                .map(|(k, &v)| (k.clone(), v))
+                .collect(),
+        });
+    }
+    crate::model::contract::validate_model_variants(&variants, &core_params)
+        .map_err(|error| invalid(error.to_string()))
+}
+
 pub(super) fn serving_contract(
     value: wire::ServingContract,
     _prepared_concurrency: u64,
@@ -83,6 +124,7 @@ pub(super) fn serving_contract(
         return Err(invalid("unsupported prepared model contract version; re-export the model core"));
     }
     validate_core_parameters(contract)?;
+    validate_model_variants(&value)?;
     let mut value = serde_json::to_value(value).map_err(|e| invalid(e.to_string()))?;
     value.as_object_mut().unwrap().retain(|_, v| !v.is_null());
     Ok(value)

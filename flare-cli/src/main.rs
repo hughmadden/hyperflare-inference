@@ -359,6 +359,11 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     }
     if let Some(name) = args.served_model_name {
         config["served_names"] = serde_json::json!([name]);
+        if let Some(variants) = config.get_mut("model_variants").and_then(|v| v.as_array_mut())
+            && let Some(first) = variants.first_mut().and_then(|v| v.as_object_mut())
+        {
+            first.insert("model_name".into(), serde_json::Value::String(name));
+        }
     }
     config["api_key"] = key.into();
     config["thinking_token_budget"] = serde_json::json!(configuration.thinking_token_budget());

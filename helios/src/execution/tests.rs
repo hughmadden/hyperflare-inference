@@ -166,6 +166,7 @@ pub(super) fn manifest() -> ExecutionManifest {
     ];
     let graph = GraphDescriptor { tuned_bindings: vec![], confidence_width: 0, draft_tokens: 0, packed_token_capacity: 0,
         name: "decode4".into(),
+        variant: String::new(),
         kind: GraphKind::Decode,
         sampling_mode: SamplingMode::General,
         handle: 0x5000,
@@ -1172,7 +1173,7 @@ fn confidence_readback_is_declared_per_graph_and_bounded_by_frame_capacity() {
 fn scheduler_width_one_round_has_no_proposal_work() {
     use crate::scheduler::{ScheduledLane, ScheduledStep, RequestHandle};
     let mut step = ScheduledStep {
-        kind: GraphKind::Speculative, batch_capacity: 1, token_capacity: 1,
+        kind: GraphKind::Speculative, variant: None, batch_capacity: 1, token_capacity: 1,
         draft_tokens: 0, packed_token_capacity: 1, mixed: None, requires_feedback: false,
         lanes: vec![ScheduledLane { request: RequestHandle { slot: 0, generation: 1 }, start_position: 64, tokens: 1 }],
     };

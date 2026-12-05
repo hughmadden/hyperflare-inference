@@ -61,6 +61,7 @@ fn jpeg_and_oriented_png_use_actual_checkpoint_request_preparation() {
         prepared_sequence_tokens: 262144,
         contract: support::contract("qwen38"),
         model_id: "local-inference-lab/Qwen3.8-Flash-Next-NVFP4-MXFP8-CSF-QAD".into(),
+        variants: vec![],
         identity: [0; 32],
         limits: SchedulerLimits {
             request_slots: 4,

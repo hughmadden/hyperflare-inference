@@ -18,19 +18,34 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-struct ModelCatalog {
-    card: Value,
-    names: HashSet<String>,
-    ollama_model: Value,
-    ollama_info: Value,
+#[derive(Clone, Debug)]
+pub(super) struct ServedVariant {
+    pub model_variant_index: usize,
+    pub model_name: String,
+    pub graph_variant: String,
+    pub graph_variant_index: u16,
+    pub default_core_parameters: crate::model::CoreParameters,
+    pub decode_weight_bytes: u64,
+}
+
+pub(super) struct ModelCatalog {
+    variants: Vec<ServedVariant>,
+    cards: Vec<Value>,
+    lookup: HashMap<String, usize>,
+    ollama_models: Vec<Value>,
+    ollama_infos: Vec<Value>,
+    strict_routing: bool,
 }
 
 pub(super) fn response_name<'a>(model: &'a ModelConfig, served_names: &'a [String]) -> &'a str {
+    if let Some(first) = model.variants.first() {
+        return first.model_name.as_str();
+    }
     served_names
         .iter()
         .find(|name| !name.is_empty())
@@ -39,7 +54,7 @@ pub(super) fn response_name<'a>(model: &'a ModelConfig, served_names: &'a [Strin
 }
 
 impl ModelCatalog {
-    fn new(
+    pub(super) fn new(
         model: &ModelConfig,
         served_names: &[String],
         thinking_token_budget: Option<u32>,
@@ -49,13 +64,7 @@ impl ModelCatalog {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let id = response_name(model, served_names);
-        let names = std::iter::once(&model.model_id)
-            .chain(served_names)
-            .filter(|name| !name.is_empty())
-            .cloned()
-            .collect();
-        // One card represents the loaded model; its other names only resolve lookups.
+        let strict_routing = !model.variants.is_empty();
         // Bootstrap validated these capacities before serving; a text-only core has none.
         let limits = model
             .contract
@@ -69,49 +78,99 @@ impl ModelCatalog {
                 .ok()
             })
             .flatten();
-        let core_parameters: Vec<_> = model
-            .contract
-            .core_parameters
-            .iter()
-            .map(|parameter| {
-                let range = parameter.range.map(|range| {
-                    crate::model::contract::CoreParameterRange {
-                        min: crate::model::contract::canonical_core_parameter(range.min),
-                        max: crate::model::contract::canonical_core_parameter(range.max),
+        let mut capabilities = vec!["completion"];
+        if model.contract.vision.enabled() {
+            capabilities.push("vision");
+        }
+        if model.contract.frontend.tools.is_some() {
+            capabilities.push("tools");
+        }
+        if model.contract.frontend.reasoning.is_some() {
+            capabilities.push("thinking");
+        }
+        let details = json!({
+            "parent_model": "",
+            "format": "flare",
+            "family": "",
+            "families": [],
+            "parameter_size": "",
+            "quantization_level": "",
+        });
+        let mut variants = Vec::new();
+        let mut lookup = HashMap::new();
+        if strict_routing {
+            for (index, variant) in model.variants.iter().enumerate() {
+                let graph_variant_index = model
+                    .graph_variant_index(&variant.graph_variant)
+                    .unwrap_or(0);
+                let served = ServedVariant {
+                    model_variant_index: index,
+                    model_name: variant.model_name.clone(),
+                    graph_variant: variant.graph_variant.clone(),
+                    graph_variant_index,
+                    default_core_parameters: variant.default_core_parameters.clone(),
+                    decode_weight_bytes: model.variant_decode_weight_bytes(index),
+                };
+                lookup.insert(served.model_name.clone(), index);
+                for alias in &variant.aliases {
+                    if !alias.is_empty() {
+                        lookup.entry(alias.clone()).or_insert(index);
                     }
-                });
-                json!({
-                    "name": &parameter.name,
-                    "default": crate::model::contract::canonical_core_parameter(parameter.default_value),
-                    "range": range,
+                }
+                variants.push(served);
+            }
+            if !model.model_id.is_empty() {
+                lookup.entry(model.model_id.clone()).or_insert(0);
+            }
+            for name in served_names.iter().filter(|name| !name.is_empty()) {
+                lookup.entry(name.clone()).or_insert(0);
+            }
+        } else {
+            let id = response_name(model, served_names).to_owned();
+            variants.push(ServedVariant {
+                model_variant_index: 0,
+                model_name: id,
+                graph_variant: String::new(),
+                graph_variant_index: 0,
+                default_core_parameters: Default::default(),
+                decode_weight_bytes: model.decode_weight_bytes,
+            });
+            for name in std::iter::once(&model.model_id)
+                .chain(served_names)
+                .filter(|name| !name.is_empty())
+            {
+                lookup.insert(name.clone(), 0);
+            }
+        }
+        let mut cards = Vec::with_capacity(variants.len());
+        let mut ollama_models = Vec::with_capacity(variants.len());
+        let mut ollama_infos = Vec::with_capacity(variants.len());
+        for (index, variant) in variants.iter().enumerate() {
+            let id = variant.model_name.as_str();
+            let core_parameters: Vec<_> = model
+                .contract
+                .core_parameters
+                .iter()
+                .map(|parameter| {
+                    let default_value = variant
+                        .default_core_parameters
+                        .get(&parameter.name)
+                        .copied()
+                        .unwrap_or(parameter.default_value);
+                    let range = parameter.range.map(|range| {
+                        crate::model::contract::CoreParameterRange {
+                            min: crate::model::contract::canonical_core_parameter(range.min),
+                            max: crate::model::contract::canonical_core_parameter(range.max),
+                        }
+                    });
+                    json!({
+                        "name": &parameter.name,
+                        "default": crate::model::contract::canonical_core_parameter(default_value),
+                        "range": range,
+                    })
                 })
-            })
-            .collect();
-        // Match vLLM's ModelCard / ModelPermission wire fields while
-        // advertising only features supported by this server.
-        let card = json!({
-            "id": id,
-            "object": "model",
-            "created": created,
-            "owned_by": "local",
-            "root": model.model_id,
-            "parent": null,
-            "max_model_len": model.limits.max_sequence_tokens,
-            "permission": [{
-                "id": format!("modelperm-{created}-0"),
-                "object": "model_permission",
-                "created": created,
-                "allow_create_engine": false,
-                "allow_sampling": true,
-                "allow_logprobs": model.max_top_logprobs != 0,
-                "allow_search_indices": false,
-                "allow_view": true,
-                "allow_fine_tuning": false,
-                "organization": "*",
-                "group": null,
-                "is_blocking": false,
-            }],
-            "flare": {
+                .collect();
+            let mut flare = json!({
                 "vocab_size": model.contract.vocabulary,
                 "max_top_logprobs": model.max_top_logprobs,
                 "max_concurrency": model.limits.max_active,
@@ -133,61 +192,113 @@ impl ModelCatalog {
                     vec!["text"]
                 },
                 "output_modalities": ["text"],
-            },
-        });
-        let mut capabilities = vec!["completion"];
-        if model.contract.vision.enabled() {
-            capabilities.push("vision");
+            });
+            if strict_routing {
+                let obj = flare.as_object_mut().unwrap();
+                obj.insert("graph_variant".into(), json!(variant.graph_variant));
+                if variant.decode_weight_bytes > 0 {
+                    obj.insert(
+                        "decode_weight_bytes".into(),
+                        json!(variant.decode_weight_bytes),
+                    );
+                }
+            }
+            // Match vLLM's ModelCard / ModelPermission wire fields while
+            // advertising only features supported by this server.
+            let card = json!({
+                "id": id,
+                "object": "model",
+                "created": created,
+                "owned_by": "local",
+                "root": model.model_id,
+                "parent": null,
+                "max_model_len": model.limits.max_sequence_tokens,
+                "permission": [{
+                    "id": format!("modelperm-{created}-{index}"),
+                    "object": "model_permission",
+                    "created": created,
+                    "allow_create_engine": false,
+                    "allow_sampling": true,
+                    "allow_logprobs": model.max_top_logprobs != 0,
+                    "allow_search_indices": false,
+                    "allow_view": true,
+                    "allow_fine_tuning": false,
+                    "organization": "*",
+                    "group": null,
+                    "is_blocking": false,
+                }],
+                "flare": flare,
+            });
+            let ollama_info = json!({
+                "details": details,
+                "capabilities": capabilities,
+                "model_info": {
+                    "general.name": id,
+                    "flare.context_length": model.limits.max_sequence_tokens,
+                    "flare.vocab_size": model.contract.vocabulary,
+                },
+            });
+            // Discovery clients cache /api/show by digest, including across server restarts.
+            let mut digest = Sha256::new();
+            digest.update(model.identity);
+            if strict_routing {
+                digest.update(b"\0variant:");
+                digest.update(variant.graph_variant.as_bytes());
+                for (k, v) in &variant.default_core_parameters {
+                    digest.update(b"\0param:");
+                    digest.update(k.as_bytes());
+                    digest.update(b"=");
+                    digest.update(
+                        crate::model::contract::canonical_core_parameter(*v).to_le_bytes(),
+                    );
+                }
+            }
+            digest.update(ollama_info.to_string().as_bytes());
+            let ollama_model = json!({
+                "name": id,
+                "model": id,
+                "modified_at": "0001-01-01T00:00:00Z",
+                "size": 0,
+                "digest": format!("{:x}", digest.finalize()),
+                "details": details,
+            });
+            cards.push(card);
+            ollama_models.push(ollama_model);
+            ollama_infos.push(ollama_info);
         }
-        if model.contract.frontend.tools.is_some() {
-            capabilities.push("tools");
-        }
-        if model.contract.frontend.reasoning.is_some() {
-            capabilities.push("thinking");
-        }
-        let details = json!({
-            "parent_model": "",
-            "format": "flare",
-            "family": "",
-            "families": [],
-            "parameter_size": "",
-            "quantization_level": "",
-        });
-        let ollama_info = json!({
-            "details": details,
-            "capabilities": capabilities,
-            "model_info": {
-                "general.name": id,
-                "flare.context_length": model.limits.max_sequence_tokens,
-                "flare.vocab_size": model.contract.vocabulary,
-            },
-        });
-        // Discovery clients cache /api/show by digest, including across server restarts.
-        let mut digest = Sha256::new();
-        digest.update(model.identity);
-        digest.update(ollama_info.to_string().as_bytes());
-        let ollama_model = json!({
-            "name": id,
-            "model": id,
-            "modified_at": "0001-01-01T00:00:00Z",
-            "size": 0,
-            "digest": format!("{:x}", digest.finalize()),
-            "details": details,
-        });
         Self {
-            card,
-            names,
-            ollama_model,
-            ollama_info,
+            variants,
+            cards,
+            lookup,
+            ollama_models,
+            ollama_infos,
+            strict_routing,
+        }
+    }
+
+    pub(super) fn is_strict(&self) -> bool {
+        self.strict_routing
+    }
+
+    pub(super) fn resolve_for_generation(
+        &self,
+        requested: Option<&str>,
+    ) -> std::result::Result<&ServedVariant, String> {
+        if !self.strict_routing {
+            return Ok(&self.variants[0]);
+        }
+        match requested {
+            None => Ok(&self.variants[0]),
+            Some(name) => self
+                .lookup
+                .get(name)
+                .map(|&index| &self.variants[index])
+                .ok_or_else(|| name.to_owned()),
         }
     }
 }
 
-pub(super) fn router<S>(
-    model: &ModelConfig,
-    served_names: &[String],
-    thinking_token_budget: Option<u32>,
-) -> Router<S>
+pub(super) fn router_with_catalog<S>(catalog: Arc<ModelCatalog>) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
 {
@@ -197,15 +308,27 @@ where
         .route("/v1/models/{*model}", get(retrieve))
         .route("/api/tags", get(ollama_list))
         .route("/api/show", post(ollama_show))
-        .with_state(Arc::new(ModelCatalog::new(
-            model,
-            served_names,
-            thinking_token_budget,
-        )))
+        .with_state(catalog)
+}
+
+#[cfg(test)]
+pub(super) fn router<S>(
+    model: &ModelConfig,
+    served_names: &[String],
+    thinking_token_budget: Option<u32>,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    router_with_catalog(Arc::new(ModelCatalog::new(
+        model,
+        served_names,
+        thinking_token_budget,
+    )))
 }
 
 async fn ollama_list(State(catalog): State<Arc<ModelCatalog>>) -> Json<Value> {
-    Json(json!({"models": [&catalog.ollama_model]}))
+    Json(json!({"models": &catalog.ollama_models}))
 }
 
 #[derive(Deserialize)]
@@ -237,8 +360,8 @@ async fn ollama_show(
         )
             .into_response();
     }
-    if catalog.names.contains(&request.model) {
-        Json(catalog.ollama_info.clone()).into_response()
+    if let Some(&index) = catalog.lookup.get(&request.model) {
+        Json(catalog.ollama_infos[index].clone()).into_response()
     } else {
         (
             StatusCode::NOT_FOUND,
@@ -251,12 +374,12 @@ async fn ollama_show(
 }
 
 async fn list(State(catalog): State<Arc<ModelCatalog>>) -> Json<Value> {
-    Json(json!({"object": "list", "data": [&catalog.card]}))
+    Json(json!({"object": "list", "data": &catalog.cards}))
 }
 
 async fn retrieve(State(catalog): State<Arc<ModelCatalog>>, Path(model): Path<String>) -> Response {
-    if catalog.names.contains(&model) {
-        Json(catalog.card.clone()).into_response()
+    if let Some(&index) = catalog.lookup.get(&model) {
+        Json(catalog.cards[index].clone()).into_response()
     } else {
         (
             StatusCode::NOT_FOUND,
@@ -318,13 +441,14 @@ mod tests {
             speculative_fixed_width: None,
             speculative_token_capacity: 512,
             decode_weight_bytes: 0,
+            variants: Vec::new(),
         }
     }
 
     #[test]
     fn metadata_reports_effective_limits_and_prepared_modalities() {
         let mut model = config();
-        let text = ModelCatalog::new(&model, &[], None).card;
+        let text = ModelCatalog::new(&model, &[], None).cards[0].clone();
         assert_eq!(text["max_model_len"], 8192);
         assert_eq!(text["flare"]["max_concurrency"], 3);
         assert_eq!(text["flare"]["prefill_chunk_size"], 512);
@@ -355,7 +479,7 @@ mod tests {
                 range: None,
             },
         ];
-        let parameter_card = ModelCatalog::new(&model, &[], None).card;
+        let parameter_card = ModelCatalog::new(&model, &[], None).cards[0].clone();
         assert_eq!(
             parameter_card["flare"]["core_parameters"],
             json!([
@@ -384,7 +508,7 @@ mod tests {
 
         assert_eq!(text["flare"]["max_top_logprobs"], 0);
         model.max_top_logprobs = crate::execution::MAX_TOP_LOGPROBS;
-        let logprobs = ModelCatalog::new(&model, &[], None).card;
+        let logprobs = ModelCatalog::new(&model, &[], None).cards[0].clone();
         assert_eq!(logprobs["permission"][0]["allow_logprobs"], true);
         assert_eq!(
             logprobs["flare"]["max_top_logprobs"],
@@ -398,7 +522,7 @@ mod tests {
             patches_per_feature: 4,
             patch_capacities: vec![1024],
         };
-        let vision = ModelCatalog::new(&model, &[], None).card;
+        let vision = ModelCatalog::new(&model, &[], None).cards[0].clone();
         assert_eq!(vision["max_model_len"], 4096);
         assert_eq!(
             vision["flare"]["input_modalities"],
@@ -429,15 +553,15 @@ mod tests {
         ] {
             let aliases = aliases.into_iter().map(String::from).collect::<Vec<_>>();
             let catalog = ModelCatalog::new(&config(), &aliases, None);
-            assert_eq!(catalog.card["id"], expected);
-            assert_eq!(catalog.card["root"], "organization/model");
-            assert!(catalog.names.contains("organization/model"));
-            assert!(!catalog.names.contains(""));
+            assert_eq!(catalog.cards[0]["id"], expected);
+            assert_eq!(catalog.cards[0]["root"], "organization/model");
+            assert!(catalog.lookup.contains_key("organization/model"));
+            assert!(!catalog.lookup.contains_key(""));
             assert!(
                 aliases
                     .iter()
                     .filter(|name| !name.is_empty())
-                    .all(|name| catalog.names.contains(name))
+                    .all(|name| catalog.lookup.contains_key(name))
             );
         }
     }
@@ -498,7 +622,7 @@ mod tests {
                         terminal_markers: vec![],
                     });
                     let catalog = ModelCatalog::new(&model, &[], None);
-                    let capabilities = catalog.ollama_info["capabilities"].as_array().unwrap();
+                    let capabilities = catalog.ollama_infos[0]["capabilities"].as_array().unwrap();
                     assert!(capabilities.contains(&json!("completion")));
                     assert_eq!(capabilities.contains(&json!("vision")), vision);
                     assert_eq!(capabilities.contains(&json!("tools")), tools);
@@ -515,22 +639,22 @@ mod tests {
     #[test]
     fn ollama_digest_invalidates_cached_metadata() {
         let mut model = config();
-        let original = ModelCatalog::new(&model, &[], None).ollama_model["digest"].clone();
+        let original = ModelCatalog::new(&model, &[], None).ollama_models[0]["digest"].clone();
         assert_eq!(
             original,
-            ModelCatalog::new(&model, &[], None).ollama_model["digest"]
+            ModelCatalog::new(&model, &[], None).ollama_models[0]["digest"]
         );
         model.limits.max_sequence_tokens /= 2;
-        let reduced = ModelCatalog::new(&model, &[], None).ollama_model["digest"].clone();
+        let reduced = ModelCatalog::new(&model, &[], None).ollama_models[0]["digest"].clone();
         assert_ne!(original, reduced);
         model.identity[0] = 1;
         assert_ne!(
             reduced,
-            ModelCatalog::new(&model, &[], None).ollama_model["digest"]
+            ModelCatalog::new(&model, &[], None).ollama_models[0]["digest"]
         );
         assert_ne!(
             original,
-            ModelCatalog::new(&config(), &["alias".into()], None).ollama_model["digest"]
+            ModelCatalog::new(&config(), &["alias".into()], None).ollama_models[0]["digest"]
         );
     }
 
@@ -649,6 +773,136 @@ mod tests {
                 assert_eq!(error["error"]["param"], "model");
                 assert_eq!(error["error"]["code"], "model_not_found");
             }
+        })
+        .await;
+        serving.abort();
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn multi_variant_discovery_advertises_all_variants_aliases_defaults_and_strict_routing() {
+        use crate::model::{
+            ModelVariant,
+            contract::{CoreParameter, CoreParameterRange},
+        };
+        use std::collections::{BTreeMap, HashSet};
+
+        let mut model = config();
+        model.model_id = "Qwen4-35B-A3B".into();
+        model.decode_weight_bytes = 3_000_000_000;
+        model.contract.core_parameters = vec![CoreParameter {
+            name: "loop_cd_omega".into(),
+            default_value: 0.0,
+            range: Some(CoreParameterRange { min: 0.0, max: 1.0 }),
+        }];
+        model.variants = vec![
+            ModelVariant {
+                model_name: "Qwen4-35B-A3B".into(),
+                graph_variant: String::new(),
+                aliases: vec!["qwen4-t1".into()],
+                decode_weight_bytes: Some(3_000_000_000),
+                default_core_parameters: BTreeMap::new(),
+            },
+            ModelVariant {
+                model_name: "Qwen4-35B-A3B-Looped-T2".into(),
+                graph_variant: "t2".into(),
+                aliases: vec![],
+                decode_weight_bytes: Some(4_500_000_000),
+                default_core_parameters: BTreeMap::new(),
+            },
+            ModelVariant {
+                model_name: "Qwen4-35B-A3B-Looped-T2-CD".into(),
+                graph_variant: "t2".into(),
+                aliases: vec![],
+                decode_weight_bytes: Some(4_500_000_000),
+                default_core_parameters: BTreeMap::from([("loop_cd_omega".into(), 0.20)]),
+            },
+            ModelVariant {
+                model_name: "Qwen4-35B-A3B-Looped-T3".into(),
+                graph_variant: "t3".into(),
+                aliases: vec!["qwen4-t3".into()],
+                decode_weight_bytes: Some(6_000_000_000),
+                default_core_parameters: BTreeMap::new(),
+            },
+            ModelVariant {
+                model_name: "Qwen4-35B-A3B-Looped-T3-CD".into(),
+                graph_variant: "t3".into(),
+                aliases: vec![],
+                decode_weight_bytes: Some(6_000_000_000),
+                default_core_parameters: BTreeMap::from([("loop_cd_omega".into(), 0.15)]),
+            },
+        ];
+
+        let catalog = Arc::new(ModelCatalog::new(&model, &[], None));
+        assert!(catalog.is_strict());
+        // Resolution check: None -> variant 0, aliases -> canonical variant, unknown -> Err
+        assert_eq!(catalog.resolve_for_generation(None).unwrap().model_name, "Qwen4-35B-A3B");
+        assert_eq!(catalog.resolve_for_generation(None).unwrap().graph_variant_index, 0);
+        let t3 = catalog.resolve_for_generation(Some("qwen4-t3")).unwrap();
+        assert_eq!(t3.model_name, "Qwen4-35B-A3B-Looped-T3");
+        assert_eq!(t3.graph_variant_index, 2);
+        assert_eq!(t3.model_variant_index, 3);
+        let t3_cd = catalog.resolve_for_generation(Some("Qwen4-35B-A3B-Looped-T3-CD")).unwrap();
+        assert_eq!(t3_cd.graph_variant_index, 2);
+        assert_eq!(t3_cd.model_variant_index, 4);
+        assert_eq!(t3_cd.default_core_parameters.get("loop_cd_omega"), Some(&0.15));
+        assert_eq!(
+            catalog.resolve_for_generation(Some("does-not-exist")).unwrap_err(),
+            "does-not-exist"
+        );
+
+        let router = router_with_catalog::<()>(catalog);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let result = tokio::task::spawn_blocking(move || {
+            let (status, list) = get(address, "/v1/models");
+            assert_eq!(status, 200);
+            let cards = list["data"].as_array().unwrap();
+            assert_eq!(cards.len(), 5);
+            let ids: Vec<&str> = cards.iter().map(|c| c["id"].as_str().unwrap()).collect();
+            assert_eq!(
+                ids,
+                vec![
+                    "Qwen4-35B-A3B",
+                    "Qwen4-35B-A3B-Looped-T2",
+                    "Qwen4-35B-A3B-Looped-T2-CD",
+                    "Qwen4-35B-A3B-Looped-T3",
+                    "Qwen4-35B-A3B-Looped-T3-CD",
+                ]
+            );
+            assert_eq!(cards[0]["flare"]["graph_variant"], "");
+            assert_eq!(cards[3]["flare"]["graph_variant"], "t3");
+            assert_eq!(cards[4]["flare"]["graph_variant"], "t3");
+            assert_eq!(cards[0]["flare"]["core_parameters"][0]["default"], 0.0);
+            assert!(
+                (cards[2]["flare"]["core_parameters"][0]["default"].as_f64().unwrap() - 0.20).abs()
+                    < 1e-6
+            );
+            assert!(
+                (cards[4]["flare"]["core_parameters"][0]["default"].as_f64().unwrap() - 0.15).abs()
+                    < 1e-6
+            );
+            // Alias lookup resolves to canonical card
+            let (status, via_alias) = get(address, "/v1/models/qwen4-t3");
+            assert_eq!(status, 200);
+            assert_eq!(via_alias, cards[3]);
+
+            // /api/tags returns 5 distinct digests so discovery clients don't collapse variants
+            let (status, tags) = get(address, "/api/tags");
+            assert_eq!(status, 200);
+            let ollama_models = tags["models"].as_array().unwrap();
+            assert_eq!(ollama_models.len(), 5);
+            let digests: HashSet<&str> = ollama_models
+                .iter()
+                .map(|m| m["digest"].as_str().unwrap())
+                .collect();
+            assert_eq!(digests.len(), 5);
+
+            // /api/show resolves alias to canonical variant
+            let (status, info) = request(address, "POST", "/api/show", r#"{"model":"qwen4-t3"}"#);
+            assert_eq!(status, 200);
+            assert_eq!(info["model_info"]["general.name"], "Qwen4-35B-A3B-Looped-T3");
         })
         .await;
         serving.abort();
