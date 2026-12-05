@@ -802,10 +802,14 @@ impl PreparedContract {
                 }
             }
             if text_forward && graph_parameters.len() != self.core_parameters.len() {
-                return Err(
-                    "every selected text forward graph must bind every declared core parameter"
-                        .into(),
-                );
+                let multi_variant_stock =
+                    graph.variant.is_empty() && self.graphs.iter().any(|g| !g.variant.is_empty());
+                if !multi_variant_stock {
+                    return Err(
+                        "every selected text forward graph must bind every declared core parameter"
+                            .into(),
+                    );
+                }
             }
             let prefix: Vec<_> = graph.inputs.iter().filter(|input| input.source == ValueSource::SpeculativePrefixLimit).collect();
             let query: Vec<_> = graph.inputs.iter().filter(|input| input.source == ValueSource::QueryLength).collect();
