@@ -141,13 +141,16 @@ def graph_contracts(signatures, inputs, *, continuation, pending, cursor=None, r
         states = [] if kind == "vision" else [dict(view=continuation, access=p.READ_WRITE)]
         if pending is not None and kind not in ("snapshot", "vision"):
             states.append(dict(view=pending, access=p.WRITE if kind in ("init", "restore") else p.READ_WRITE))
-        result.append(dict(graph=name, kind=p.GraphOperation.Value(kind.upper()), inputs=values, state=states,
+        entry = dict(graph=name, kind=p.GraphOperation.Value(kind.upper()), inputs=values, state=states,
             tuned_bindings=[],
             state_rows_per_request=signature.token_capacity if rows is None and kind == "speculative" else (rows or 1),
             draft_cursor=cursor if signature.speculation_enabled and kind in ("speculative", "mixed") else None,
             embedding_tables=list(embedding_tables) if kind in (
                 "prefill", "terminal_prefill", "scored_prefill", "decode", "speculative", "mixed") else [],
-            pending_token=pending if kind not in ("init", "restore", "snapshot", "vision") else None))
+            pending_token=pending if kind not in ("init", "restore", "snapshot", "vision") else None)
+        if getattr(signature, "variant", ""):
+            entry["variant"] = signature.variant
+        result.append(entry)
     return result
 
 
@@ -175,6 +178,39 @@ def prefix_boundary(roles, *, append_role=None, minimum_messages=1, required_sta
     return dict(roles=list(roles), append_role=append_role, continue_final_message=append_role is not None,
         minimum_messages=minimum_messages, required_start=required_start, required_end=required_end,
         required_marker=required_marker)
+
+
+def model_variant(model_name, graph_variant="", *, aliases=(), decode_weight_bytes=None,
+                  default_core_parameters=None):
+    """Declare one selectable served model variant sharing this core's weights and cache pool."""
+    if not isinstance(model_name, str) or not model_name.strip() or model_name != model_name.strip():
+        raise ValueError("model variant model_name must be a nonempty trimmed string")
+    if not isinstance(graph_variant, str) or graph_variant != graph_variant.strip():
+        raise ValueError("model variant graph_variant must be a string without surrounding whitespace")
+    alias_list = []
+    for alias in aliases:
+        if not isinstance(alias, str) or not alias.strip() or alias != alias.strip():
+            raise ValueError("model variant aliases must be nonempty trimmed strings")
+        alias_list.append(alias)
+    result = dict(model_name=model_name, graph_variant=graph_variant)
+    if alias_list:
+        result["aliases"] = alias_list
+    if decode_weight_bytes is not None:
+        if not _is_int(decode_weight_bytes) or int(decode_weight_bytes) <= 0:
+            raise ValueError("model variant decode_weight_bytes must be a positive integer")
+        result["decode_weight_bytes"] = int(decode_weight_bytes)
+    if default_core_parameters:
+        if not isinstance(default_core_parameters, dict):
+            raise TypeError("model variant default_core_parameters must be a dict")
+        parsed_params = {}
+        for param_name, param_value in default_core_parameters.items():
+            if not isinstance(param_name, str) or not param_name:
+                raise ValueError("default_core_parameters keys must be nonempty strings")
+            parsed_params[param_name] = _wire_fp32(
+                param_value, f"model variant {model_name!r} default_core_parameters[{param_name!r}]"
+            )
+        result["default_core_parameters"] = parsed_params
+    return result
 
 
 def core_parameter(name, default, *, minimum=None, maximum=None):
