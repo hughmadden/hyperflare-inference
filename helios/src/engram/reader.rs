@@ -127,14 +127,83 @@ struct Read {
     fragments: std::ops::Range<usize>,
 }
 
-struct Aligned(usize, usize);
+#[cfg(target_os = "linux")]
+const HUGETLB_2MB: usize = 2 << 20;
+
+#[cfg(target_os = "linux")]
+fn parse_engram_hugetlb_flag(value: Option<&str>) -> bool {
+    matches!(value, Some("1" | "true" | "TRUE" | "yes" | "YES"))
+}
+
+#[cfg(target_os = "linux")]
+fn engram_hugetlb_enabled() -> bool {
+    let value = std::env::var("FLARE_ENGRAM_HUGETLB").ok();
+    parse_engram_hugetlb_flag(value.as_deref())
+}
+
+#[cfg(target_os = "linux")]
+fn align_up_2mb(nbytes: usize) -> Result<usize> {
+    nbytes
+        .max(1)
+        .checked_add(HUGETLB_2MB - 1)
+        .map(|n| n / HUGETLB_2MB * HUGETLB_2MB)
+        .ok_or_else(|| format!("Engram hugepage allocation overflow for {nbytes} bytes").into())
+}
+
+struct Aligned(usize, usize, bool);
 impl Aligned {
     fn new(nbytes: usize) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        let use_hugetlb = engram_hugetlb_enabled();
+        #[cfg(not(target_os = "linux"))]
+        let use_hugetlb = false;
+        Self::new_with_hugetlb(nbytes, use_hugetlb)
+    }
+
+    fn new_with_hugetlb(nbytes: usize, use_hugetlb: bool) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        if use_hugetlb {
+            match align_up_2mb(nbytes) {
+                Ok(aligned_len) => {
+                    // SAFETY: Anonymous private 2 MiB hugepage mapping; released with
+                    // `libc::munmap(self.0, self.1)` in `Drop` when `self.2 == true`.
+                    let ptr = unsafe {
+                        libc::mmap(
+                            std::ptr::null_mut(),
+                            aligned_len,
+                            libc::PROT_READ | libc::PROT_WRITE,
+                            libc::MAP_PRIVATE
+                                | libc::MAP_ANONYMOUS
+                                | libc::MAP_HUGETLB
+                                | libc::MAP_HUGE_2MB,
+                            -1,
+                            0,
+                        )
+                    };
+                    if ptr != libc::MAP_FAILED {
+                        return Ok(Self(ptr as usize, aligned_len, true));
+                    }
+                    let error = std::io::Error::last_os_error();
+                    eprintln!(
+                        "warning: FLARE_ENGRAM_HUGETLB=1 2 MiB MAP_HUGETLB mmap({aligned_len} bytes) failed ({error}); falling back to standard aligned allocation"
+                    );
+                }
+                Err(error) => {
+                    eprintln!(
+                        "warning: FLARE_ENGRAM_HUGETLB=1 failed ({error}); falling back to standard aligned allocation"
+                    );
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = use_hugetlb;
         Ok(Self(
             crate::os::allocate_aligned(nbytes).map_err(|e| format!("Engram allocation: {e}"))?,
             nbytes,
+            false,
         ))
     }
+
     fn at(&self, slot: usize) -> *mut u8 {
         (self.0 + slot * CHUNK) as *mut u8
     }
@@ -455,6 +524,12 @@ impl Resident {
 }
 impl Drop for Aligned {
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if self.2 {
+            // SAFETY: `self.0` was returned by `libc::mmap` with length `self.1`.
+            unsafe { libc::munmap(self.0 as *mut libc::c_void, self.1) };
+            return;
+        }
         unsafe { crate::os::free_aligned(self.0, self.1) };
     }
 }
@@ -2596,5 +2671,55 @@ mod tests {
         assert_eq!(actual, expected);
 
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn aligned_hugetlb_opt_in_flag_fallback_and_lifecycle() {
+        // Default is OFF; explicit opt-in values enable hugepage attempt.
+        assert!(!parse_engram_hugetlb_flag(None));
+        assert!(!parse_engram_hugetlb_flag(Some("")));
+        assert!(!parse_engram_hugetlb_flag(Some("0")));
+        assert!(!parse_engram_hugetlb_flag(Some("false")));
+        assert!(parse_engram_hugetlb_flag(Some("1")));
+        assert!(parse_engram_hugetlb_flag(Some("true")));
+        assert!(parse_engram_hugetlb_flag(Some("YES")));
+
+        // 2 MiB alignment rounding and overflow guard.
+        assert_eq!(align_up_2mb(0).unwrap(), HUGETLB_2MB);
+        assert_eq!(align_up_2mb(CHUNK).unwrap(), HUGETLB_2MB);
+        assert_eq!(align_up_2mb(HUGETLB_2MB).unwrap(), HUGETLB_2MB);
+        assert_eq!(align_up_2mb(HUGETLB_2MB + 1).unwrap(), 2 * HUGETLB_2MB);
+        assert!(align_up_2mb(usize::MAX).is_err());
+
+        // Standard path (hugetlb = false): allocates via allocate_aligned and drops cleanly.
+        let standard = Aligned::new_with_hugetlb(2 * CHUNK, false).unwrap();
+        assert!(!standard.2);
+        assert_eq!(standard.1, 2 * CHUNK);
+        unsafe {
+            std::ptr::write_bytes(standard.at(0), 0x3A, CHUNK);
+            std::ptr::write_bytes(standard.at(1), 0x7C, CHUNK);
+            assert_eq!(*standard.at(0), 0x3A);
+            assert_eq!(*standard.at(1), 0x7C);
+        }
+        drop(standard);
+
+        // Opt-in path (hugetlb = true): either succeeds with a 2 MiB MAP_HUGETLB mapping
+        // or falls back cleanly to standard aligned allocation without failing, and both
+        // paths support full read/write + Drop (munmap vs free_aligned).
+        let opt_in = Aligned::new_with_hugetlb(2 * CHUNK, true).unwrap();
+        if opt_in.2 {
+            assert_eq!(opt_in.1, HUGETLB_2MB);
+            assert_eq!(opt_in.0 % HUGETLB_2MB, 0);
+        } else {
+            assert_eq!(opt_in.1, 2 * CHUNK);
+        }
+        unsafe {
+            std::ptr::write_bytes(opt_in.at(0), 0x55, CHUNK);
+            std::ptr::write_bytes(opt_in.at(1), 0xAA, CHUNK);
+            assert_eq!(*opt_in.at(0), 0x55);
+            assert_eq!(*opt_in.at(1), 0xAA);
+        }
+        drop(opt_in);
     }
 }
