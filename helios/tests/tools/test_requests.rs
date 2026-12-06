@@ -83,6 +83,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         speculative_fixed_width: None,
         speculative_token_capacity: 0,
         decode_weight_bytes: 0,
+        variants: Vec::new(),
     };
     let mut text_count = 0;
     let mut tool_string_count = 0;

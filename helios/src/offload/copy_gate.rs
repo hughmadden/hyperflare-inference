@@ -33,7 +33,7 @@ pub const PEER_GRAPH_GATE_TIMEOUT: Duration = Duration::from_secs(120);
 /// offload batches (`Direction::Out`) are waiting before the gate yields one
 /// concurrent wave to waiting offload workers. Bounds starvation under 2-frame
 /// pipelined decode while keeping background evictions unobtrusive to decode ITL.
-const MAX_PEER_STREAK_WHILE_OUTBOUND_WAITING: usize = 4;
+const MAX_PEER_STREAK_WHILE_OUTBOUND_WAITING: usize = 32;
 
 /// Maximum consecutive peer-copy graph admissions while at least one foreground
 /// inbound restore batch (`Direction::In`) is waiting before the gate yields a
@@ -788,8 +788,10 @@ mod tests {
     fn inbound_restore_earns_faster_yield_and_priority_without_peer_overlap() {
         let gate = Arc::new(CopyEngineGate::new());
 
-        // 1. Outbound eviction requires 4 peer entries before yield; an arriving
-        //    foreground inbound restore drops the streak threshold immediately to 1.
+        // 1. Outbound eviction requires MAX_PEER_STREAK_WHILE_OUTBOUND_WAITING peer entries
+        //    before yield; an arriving foreground inbound restore drops the streak threshold
+        //    immediately to MAX_PEER_STREAK_WHILE_INBOUND_WAITING (1).
+        assert!(MAX_PEER_STREAK_WHILE_OUTBOUND_WAITING > MAX_PEER_STREAK_WHILE_INBOUND_WAITING);
         let peer1 = gate.enter_peer_graph().unwrap();
         let g_out = Arc::clone(&gate);
         let out_done = Arc::new(AtomicBool::new(false));
@@ -807,11 +809,11 @@ mod tests {
         {
             thread::yield_now();
         }
-        // One peer entry while only outbound is waiting is below the outbound streak (4).
+        // One peer entry while only outbound is waiting is below MAX_PEER_STREAK_WHILE_OUTBOUND_WAITING.
         let peer2 = gate.enter_peer_graph().unwrap();
         assert!(
             !gate.should_yield_to_offload(),
-            "background outbound eviction must not trigger yield after 1 peer entry"
+            "background outbound eviction must not trigger yield after 1 peer entry (threshold={MAX_PEER_STREAK_WHILE_OUTBOUND_WAITING})"
         );
 
         // Now a foreground inbound restore starts waiting -> yield triggers immediately.

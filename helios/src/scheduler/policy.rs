@@ -457,7 +457,7 @@ impl RequestScheduler {
             if terminal_only && resolved == GraphKind::Prefill {
                 continue;
             }
-            if self.costs.duration(self.step_variant_for(resolved, request.variant), resolved, 1, capacity).is_none() {
+            if self.costs.duration(self.step_variant_for_capacity(resolved, capacity, request.variant), resolved, 1, capacity).is_none() {
                 continue;
             }
             if best.is_none_or(|(_, best_work)| work > best_work) {
@@ -492,7 +492,7 @@ impl RequestScheduler {
             }
             let resolved = self.resolve_prefill_kind_from(request, start, capacity, work, None);
             !(terminal_only && resolved == GraphKind::Prefill)
-                && self.costs.prefill_entry(self.step_variant_for(resolved, request.variant), resolved, capacity).is_some()
+                && self.costs.prefill_entry(self.step_variant_for_capacity(resolved, capacity, request.variant), resolved, capacity).is_some()
         })
     }
 
@@ -570,7 +570,7 @@ impl RequestScheduler {
                 Some((w, pos, res)) if w == work && pos == request.scheduled_consumed => res,
                 _ => {
                     let res = self.costs.interpolated_prefill_duration(
-                        self.step_variant_for(kind, request.variant),
+                        self.step_variant_for_capacity(kind, capacity, request.variant),
                         kind,
                         capacity,
                         work,
@@ -942,7 +942,7 @@ impl RequestScheduler {
                 if terminal_only && kind == GraphKind::Prefill {
                     continue;
                 }
-                let step_variant = self.step_variant_for(kind, r.variant);
+                let step_variant = self.step_variant_for_capacity(kind, capacity, r.variant);
                 if let Some(ns) = self.costs.prefill_duration(step_variant, kind, capacity, work, r.scheduled_consumed) {
                     if ns == 0
                         && *natural_fit.get_or_insert_with(|| {
@@ -1170,7 +1170,10 @@ impl RequestScheduler {
                 let mut last_interp: Option<(usize, u64, Option<u64>)> = None;
                 for slot in bits(mask) {
                     let request = self.slots[slot].request.as_ref().unwrap();
-                    if terminal_cleanup(request) || !variant_matches(request) {
+                    if terminal_cleanup(request)
+                        || self.step_variant_for_capacity(following, width, request.variant)
+                            != following_variant
+                    {
                         continue;
                     }
                     let Some(promoted_kind) = self.following_kind(request, kind) else {
@@ -1518,8 +1521,8 @@ impl RequestScheduler {
             }
         };
         for v in variants_for(GraphKind::Prefill) {
-            let sv = self.step_variant_for(GraphKind::Prefill, v);
             for &width in self.prefill_catalog_for(v, GraphKind::Prefill) {
+                let sv = self.step_variant_for_capacity(GraphKind::Prefill, width, v);
                 consider(sv, GraphKind::Prefill, 1, width, 0);
             }
         }
@@ -1901,9 +1904,11 @@ impl RequestScheduler {
                 }
                 if kind.is_prefill() {
                     for &capacity in self.prefill_catalog_for(v, kind) {
+                        let prefill_step_variant =
+                            self.step_variant_for_capacity(kind, capacity, v);
                         self.add_prefill_candidate(
                             output,
-                            step_variant,
+                            prefill_step_variant,
                             kind,
                             capacity,
                             mask,
@@ -2341,7 +2346,7 @@ impl RequestScheduler {
             let kind = self.resolve_prefill_kind(request, capacity, work, cut);
             (kind, capacity, 0, work)
         };
-        let step_variant = self.step_variant_for(kind, request.variant);
+        let step_variant = self.step_variant_for_capacity(kind, capacity, request.variant);
         let duration_ns = if mixed {
             self.costs.mixed_duration(
                 step_variant,
@@ -2502,9 +2507,11 @@ impl RequestScheduler {
             if kind.is_prefill() {
                 let mut prefill_plans = [PrefillSlotPlan::default(); REQUEST_LANES];
                 for &capacity in self.prefill_catalog_for(v, kind) {
+                    let prefill_step_variant =
+                        self.step_variant_for_capacity(kind, capacity, v);
                     self.add_prefill_candidate(
                         &mut candidates,
-                        step_variant,
+                        prefill_step_variant,
                         kind,
                         capacity,
                         mask,

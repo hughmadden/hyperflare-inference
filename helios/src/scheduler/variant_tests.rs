@@ -1396,3 +1396,440 @@ fn unified_four_endpoint_prefix_isolation_and_slot_swap_across_vram_ram_and_disk
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn unbound_core_parameters_do_not_fragment_t1_prefix_cache_while_t3_isolates_omega() {
+    let mut scheduler = ds41_two_depth_scheduler(4);
+    // T=1 ("") binds only overlay_slot (not loop_cd_omega); T=3 ("loop_t3") binds both.
+    scheduler
+        .configure_variant_core_parameters(BTreeMap::from([
+            (
+                String::new(),
+                BTreeSet::from([crate::overlay::OVERLAY_SLOT_PARAMETER.to_owned()]),
+            ),
+            (
+                "loop_t3".to_owned(),
+                BTreeSet::from([
+                    crate::overlay::OVERLAY_SLOT_PARAMETER.to_owned(),
+                    "loop_cd_omega".to_owned(),
+                ]),
+            ),
+        ]))
+        .unwrap();
+
+    let prompt: Vec<u32> = (100..228).collect();
+    let spec = RequestSpec {
+        message_boundaries: vec![],
+        prompt: prompt.clone(),
+        conditioning: vec![],
+        max_new_tokens: 2,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        growable_output: true,
+        preserve_message_anchor: false,
+    };
+    let digest_unc = [0xCCu8; 32];
+
+    // Official (variant=0, ""): loop_cd_omega=0.5 MUST produce the EXACT SAME PrefixHistory hash
+    // as default Official (loop_cd_omega=0.0)!
+    let official_default = scheduler
+        .plan_admission_with_variant_core_parameters_and_salt(
+            &spec,
+            0,
+            &ds41_overlay_params(0.0, 0.0),
+            None,
+        )
+        .unwrap();
+    let official_override = scheduler
+        .plan_admission_with_variant_core_parameters_and_salt(
+            &spec,
+            0,
+            &ds41_overlay_params(0.0, 0.5),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        official_default.history().key_at(0),
+        official_override.history().key_at(0),
+        "unbound loop_cd_omega must not fragment T=1 Official root prefix hash"
+    );
+    assert_eq!(
+        official_default.history().key_at(128),
+        official_override.history().key_at(128),
+        "unbound loop_cd_omega must not fragment T=1 Official prompt prefix hash"
+    );
+
+    // Uncensored (variant=0, "", overlay_digest=Some(digest_unc)): loop_cd_omega=0.5 MUST produce
+    // the EXACT SAME PrefixHistory hash as default Uncensored, while staying isolated from Official!
+    let unc_default = scheduler
+        .plan_admission_with_variant_core_parameters_and_salt(
+            &spec,
+            0,
+            &ds41_overlay_params(1.0, 0.0),
+            Some(digest_unc),
+        )
+        .unwrap();
+    let unc_override = scheduler
+        .plan_admission_with_variant_core_parameters_and_salt(
+            &spec,
+            0,
+            &ds41_overlay_params(1.0, 0.5),
+            Some(digest_unc),
+        )
+        .unwrap();
+    assert_eq!(
+        unc_default.history().key_at(128),
+        unc_override.history().key_at(128),
+        "unbound loop_cd_omega must not fragment T=1 Uncensored prefix hash"
+    );
+    assert_ne!(
+        unc_default.history().key_at(128),
+        official_default.history().key_at(128),
+        "overlay_digest isolation between Official and Uncensored must stay intact"
+    );
+
+    // Official-Looped (variant=1, "loop_t3"): loop_cd_omega IS bound, so 0.0 vs 0.3 MUST produce
+    // DISTINCT PrefixHistory hashes!
+    let looped_0 = scheduler
+        .plan_admission_with_variant_core_parameters_and_salt(
+            &spec,
+            1,
+            &ds41_overlay_params(0.0, 0.0),
+            None,
+        )
+        .unwrap();
+    let looped_03 = scheduler
+        .plan_admission_with_variant_core_parameters_and_salt(
+            &spec,
+            1,
+            &ds41_overlay_params(0.0, 0.3),
+            None,
+        )
+        .unwrap();
+    assert_ne!(
+        looped_0.history().key_at(0),
+        looped_03.history().key_at(0),
+        "bound loop_cd_omega=0.0 vs 0.3 on T=3 Official-Looped must produce distinct root hashes"
+    );
+    assert_ne!(
+        looped_0.history().key_at(128),
+        looped_03.history().key_at(128),
+        "bound loop_cd_omega=0.0 vs 0.3 on T=3 Official-Looped must produce distinct prompt hashes"
+    );
+
+    // End-to-end VRAM cache reuse check: publish Official default -> Official with omega=0.5 hits 128!
+    let h = scheduler
+        .admit_planned(spec.clone(), official_default, None)
+        .unwrap()
+        .handle;
+    let mut fence = 1u64;
+    while scheduler.request(h).unwrap().phase != RequestPhase::Finishing {
+        let plan = scheduler.plan().unwrap();
+        execute_step(&mut scheduler, &plan, fence, 1_000_000);
+        fence += 1;
+    }
+    scheduler.finish(h).unwrap();
+    let hit = scheduler
+        .plan_admission_with_variant_core_parameters_and_salt(
+            &spec,
+            0,
+            &ds41_overlay_params(0.0, 0.5),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        hit.resident_tokens(),
+        128,
+        "Official with unbound loop_cd_omega=0.5 must hit 100% of default Official VRAM prefix"
+    );
+}
+
+#[test]
+fn ds41_shared_non_terminal_prefill_runs_6000_token_loop_t3_prompt_end_to_end() {
+    let max_batch = 4usize;
+    let limits = SchedulerLimits {
+        request_slots: max_batch,
+        max_active: max_batch,
+        max_sequence_tokens: 8192,
+        prefill_chunk_size: 4096,
+        pages: 256,
+        snapshots: 32,
+    };
+    let caps = SchedulerCapabilities {
+        completion_token_capacity: 8,
+        speculative_allocations: vec![],
+        vocabulary: 32_000,
+        page_tokens: 64,
+        vision: crate::model::VisionCapabilities::disabled(),
+        draft_pages_per_request: 1,
+        completion_inputs: vec![],
+        state_rows_per_request: None,
+        core_parameters: ds41_overlay_core_param_defs(),
+    };
+    let mut scheduler = RequestScheduler::new([0x66; 32], limits, caps).unwrap();
+    scheduler.enable_speculation(&[1, 4]).unwrap();
+
+    let make = |name: String,
+                variant: &str,
+                kind: GraphKind,
+                batch: usize,
+                tokens: usize,
+                drafts: usize,
+                packed: usize,
+                ns: u64| GraphDescriptor {
+        name,
+        variant: variant.to_owned(),
+        kind,
+        sampling_mode: SamplingMode::General,
+        handle: 1,
+        batch_capacity: batch,
+        token_capacity: tokens,
+        prefill_capacity: 0,
+        packed_token_capacity: packed,
+        draft_tokens: drafts,
+        confidence_width: 0,
+        estimated_duration_ns: ns,
+        input_bindings: vec![],
+        tuned_bindings: vec![],
+    };
+
+    let mut graphs = Vec::new();
+    for kind in [GraphKind::Init, GraphKind::Restore, GraphKind::Snapshot, GraphKind::Resume] {
+        for batch in 1..=max_batch {
+            graphs.push(make(format!("{kind:?}-{batch}"), "", kind, batch, 1, 0, 0, 100_000));
+        }
+    }
+    // Exact DeepSeek-V4.1 prefill catalog:
+    // - variant="" has Prefill [128, 256, 512, 1024, 2048, 4096] + TerminalPrefill [256..4096]
+    // - variant="loop_t3" has ONLY Prefill [128] + TerminalPrefill [256..4096]
+    for cap in [128usize, 256, 512, 1024, 2048, 4096] {
+        graphs.push(make(
+            format!("Prefill-{cap}"),
+            "",
+            GraphKind::Prefill,
+            1,
+            cap,
+            0,
+            0,
+            500_000 + cap as u64 * 10_000,
+        ));
+        if cap == 128 {
+            graphs.push(make(
+                "Prefill-128-loop_t3".into(),
+                "loop_t3",
+                GraphKind::Prefill,
+                1,
+                128,
+                0,
+                0,
+                1_500_000 + 128 * 30_000,
+            ));
+        } else {
+            graphs.push(make(
+                format!("TerminalPrefill-{cap}"),
+                "",
+                GraphKind::TerminalPrefill,
+                1,
+                cap,
+                0,
+                0,
+                1_000_000 + cap as u64 * 12_000,
+            ));
+            graphs.push(make(
+                format!("TerminalPrefill-{cap}-loop_t3"),
+                "loop_t3",
+                GraphKind::TerminalPrefill,
+                1,
+                cap,
+                0,
+                0,
+                3_000_000 + cap as u64 * 36_000,
+            ));
+        }
+    }
+    for (variant, mult) in [("", 1u64), ("loop_t3", 3u64)] {
+        let suffix = if variant.is_empty() {
+            String::new()
+        } else {
+            format!("-{variant}")
+        };
+        for batch in 1..=max_batch {
+            graphs.push(make(
+                format!("Decode-{batch}{suffix}"),
+                variant,
+                GraphKind::Decode,
+                batch,
+                1,
+                0,
+                0,
+                1_000_000 * mult,
+            ));
+            for width in [1usize, 4] {
+                graphs.push(make(
+                    format!("Speculative-{batch}-{width}{suffix}"),
+                    variant,
+                    GraphKind::Speculative,
+                    batch,
+                    width,
+                    width - 1,
+                    batch * width,
+                    (1_100_000 + width as u64 * 50_000) * mult,
+                ));
+            }
+        }
+    }
+
+    scheduler
+        .configure_variants(&["", "loop_t3"], &graphs)
+        .unwrap();
+    for g in &graphs {
+        let variant_idx = if g.variant.is_empty() { 0 } else { 1 };
+        let step_variant =
+            scheduler.step_variant_for_capacity(g.kind, g.token_capacity, variant_idx);
+        scheduler.costs.set_measured(
+            &ScheduledStep {
+                kind: g.kind,
+                variant: step_variant,
+                batch_capacity: g.batch_capacity,
+                token_capacity: g.token_capacity,
+                packed_token_capacity: g.packed_token_capacity,
+                draft_tokens: g.draft_tokens,
+                mixed: None,
+                lanes: vec![],
+                requires_feedback: false,
+            },
+            g.estimated_duration_ns,
+        );
+    }
+
+    // Verify shared non-terminal Prefill 256..4096 maps to None for BOTH variants,
+    // while Prefill 128 and TerminalPrefill 256..4096 stay strictly variant-scoped!
+    assert_eq!(scheduler.step_variant_for_capacity(GraphKind::Prefill, 128, 0), Some(0));
+    assert_eq!(scheduler.step_variant_for_capacity(GraphKind::Prefill, 128, 1), Some(1));
+    assert_eq!(scheduler.step_variant_for_capacity(GraphKind::Prefill, 4096, 0), None);
+    assert_eq!(scheduler.step_variant_for_capacity(GraphKind::Prefill, 4096, 1), None);
+    assert_eq!(scheduler.step_variant_for_capacity(GraphKind::TerminalPrefill, 2048, 0), Some(0));
+    assert_eq!(scheduler.step_variant_for_capacity(GraphKind::TerminalPrefill, 2048, 1), Some(1));
+
+    // Admit a 6000-token loop_t3 prompt (variant=1) and run it end-to-end:
+    // Init -> shared Prefill 4096 (step.variant == None) -> loop_t3 TerminalPrefill 2048
+    // (step.variant == Some(1)) -> loop_t3 Speculative (step.variant == Some(1)) -> Finishing!
+    let spec = RequestSpec {
+        message_boundaries: vec![],
+        prompt: vec![42u32; 6000],
+        conditioning: vec![],
+        max_new_tokens: 4,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        growable_output: true,
+        preserve_message_anchor: false,
+    };
+    let params = ds41_overlay_params(0.0, 0.3);
+    let plan = scheduler
+        .plan_admission_with_variant_core_parameters_and_salt(&spec, 1, &params, None)
+        .unwrap();
+    let handle = scheduler.admit_planned(spec, plan, None).unwrap().handle;
+
+    let mut saw_shared_prefill_4096 = false;
+    let mut saw_loop_terminal_prefill_2048 = false;
+    let mut saw_loop_decode_or_spec = false;
+    let mut fence = 1u64;
+
+    for _ in 0..32 {
+        let Some(step_plan) = scheduler.plan() else {
+            break;
+        };
+        let step = &step_plan.step;
+        if step.kind == GraphKind::Prefill && step.token_capacity == 4096 {
+            assert_eq!(
+                step.variant, None,
+                "non-terminal Prefill 4096 must execute on shared variant=\"\" graph (step.variant=None)"
+            );
+            assert_eq!(step.lanes[0].tokens, 4096);
+            saw_shared_prefill_4096 = true;
+        } else if step.kind == GraphKind::TerminalPrefill && step.token_capacity == 2048 {
+            assert_eq!(
+                step.variant,
+                Some(1),
+                "TerminalPrefill 2048 must execute strictly on loop_t3 (step.variant=Some(1))"
+            );
+            assert_eq!(step.lanes[0].start_position, 4096);
+            assert_eq!(step.lanes[0].tokens, 1904);
+            saw_loop_terminal_prefill_2048 = true;
+        } else if matches!(step.kind, GraphKind::Decode | GraphKind::Speculative) {
+            assert_eq!(step.variant, Some(1));
+            saw_loop_decode_or_spec = true;
+        }
+
+        // Execute step; verify request.variant remains 1 after every step including shared Prefill!
+        let step_kind = step.kind;
+        execute_step(&mut scheduler, &step_plan, fence, 1_500_000);
+        fence += 1;
+        let live = scheduler.request(handle).unwrap();
+        assert_eq!(
+            live.variant, 1,
+            "request.variant must remain 1 across {step_kind:?}"
+        );
+        if live.phase == RequestPhase::Finishing {
+            scheduler.finish(handle).unwrap();
+            break;
+        }
+    }
+
+    assert!(saw_shared_prefill_4096, "expected shared Prefill 4096 chunk");
+    assert!(
+        saw_loop_terminal_prefill_2048,
+        "expected loop_t3 TerminalPrefill 2048 chunk"
+    );
+    assert!(
+        saw_loop_decode_or_spec,
+        "expected loop_t3 Decode/Speculative after TerminalPrefill"
+    );
+    scheduler.assert_idle().unwrap();
+
+    // Shared cost model verification: the 1.5ms observation from loop_t3's shared Prefill 4096
+    // blended into the shared cost entry seen by variant="" as well (initial 41.46ms -> 21.48ms)!
+    let shared_ns = scheduler
+        .costs
+        .prefill_duration(None, GraphKind::Prefill, 4096, 4096, 0)
+        .unwrap();
+    assert!(
+        shared_ns < 41_460_000,
+        "expected shared Prefill 4096 cost to update from 41_460_000 after 1.5ms loop_t3 run, got {shared_ns}"
+    );
+
+    // Fail-closed commit() guard: executing Prefill 128 (NOT shared!) for loop_t3 with
+    // step.variant = None MUST be rejected by commit()!
+    let short_spec = RequestSpec {
+        message_boundaries: vec![],
+        prompt: vec![7u32; 64],
+        conditioning: vec![],
+        max_new_tokens: 2,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        growable_output: true,
+        preserve_message_anchor: false,
+    };
+    let short_plan = scheduler
+        .plan_admission_with_variant_core_parameters_and_salt(&short_spec, 1, &params, None)
+        .unwrap();
+    let short_h = scheduler
+        .admit_planned(short_spec, short_plan, None)
+        .unwrap()
+        .handle;
+    let init_plan = scheduler.plan().unwrap();
+    assert_eq!(init_plan.step.kind, GraphKind::Init);
+    execute_step(&mut scheduler, &init_plan, fence, 100_000);
+    fence += 1;
+    let mut p128_plan = scheduler.plan().unwrap();
+    assert_eq!(p128_plan.step.kind, GraphKind::Prefill);
+    assert_eq!(p128_plan.step.token_capacity, 128);
+    assert_eq!(p128_plan.step.variant, Some(1));
+    p128_plan.step.variant = None;
+    let err = scheduler.commit(&p128_plan, Fence(fence)).unwrap_err();
+    assert!(
+        err.to_string().contains("variant"),
+        "expected commit() to reject step.variant=None on non-shared Prefill 128, got: {err}"
+    );
+    scheduler.cancel(short_h).unwrap();
+}

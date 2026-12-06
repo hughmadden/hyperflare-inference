@@ -689,16 +689,40 @@ impl ActionCosts {
         Self::prepared_with_variants(&variants, &scoped, graphs, token_capacity)
     }
 
+    #[cfg(test)]
     pub fn prepared_with_variants(
         variants: &[String],
         variant_scoped_kinds: &[bool; 11],
         graphs: &[GraphDescriptor],
         token_capacity: usize,
     ) -> Result<Self> {
+        Self::prepared_with_variants_and_shared_prefill(
+            variants,
+            variant_scoped_kinds,
+            &[],
+            graphs,
+            token_capacity,
+        )
+    }
+
+    pub fn prepared_with_variants_and_shared_prefill(
+        variants: &[String],
+        variant_scoped_kinds: &[bool; 11],
+        shared_base_prefill_capacities: &[usize],
+        graphs: &[GraphDescriptor],
+        token_capacity: usize,
+    ) -> Result<Self> {
         let mut entries = Vec::with_capacity(graphs.len());
         let mut index = std::collections::HashMap::with_capacity(graphs.len());
         for graph in graphs {
-            let variant = if variant_scoped_kinds[kind_index(graph.kind)] {
+            let shared_non_terminal_prefill = graph.kind == GraphKind::Prefill
+                && graph.variant.is_empty()
+                && shared_base_prefill_capacities
+                    .binary_search(&graph.token_capacity)
+                    .is_ok();
+            let variant = if shared_non_terminal_prefill {
+                None
+            } else if variant_scoped_kinds[kind_index(graph.kind)] {
                 let idx = variants
                     .iter()
                     .position(|candidate| candidate == &graph.variant)
@@ -909,7 +933,7 @@ impl ActionCosts {
                 continue;
             }
             if matches!(key.kind, GraphKind::Decode | GraphKind::Speculative)
-                && (key.variant == variant || key.variant.is_none())
+                && (variant.is_none() || key.variant == variant || key.variant.is_none())
             {
                 decode_floor = Some(decode_floor.map_or(estimate.nanos, |f| f.min(estimate.nanos)));
                 continue;

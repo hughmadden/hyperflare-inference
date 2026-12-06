@@ -22,10 +22,11 @@ pub fn validate(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<()
 }
 
 pub fn is_kind_variant_scoped(manifest: &ExecutionManifest, kind: GraphKind) -> bool {
-    manifest
-        .graphs
-        .iter()
-        .any(|graph| graph.kind == kind && !graph.variant.is_empty())
+    manifest.graphs.iter().any(|graph| {
+        !graph.variant.is_empty()
+            && (graph.kind == kind
+                || (kind == GraphKind::Prefill && graph.kind == GraphKind::TerminalPrefill))
+    })
 }
 
 pub fn effective_graph_variant<'a>(
@@ -37,6 +38,46 @@ pub fn effective_graph_variant<'a>(
         variant
     } else {
         ""
+    }
+}
+
+/// Returns true when a non-empty `variant` omits `GraphKind::Prefill` at `tokens`
+/// while declaring `GraphKind::TerminalPrefill` at `tokens`, indicating that
+/// non-terminal `Prefill` at `tokens` is encoder-only and shared with `variant == ""`.
+pub fn shares_base_non_terminal_prefill(
+    manifest: &ExecutionManifest,
+    kind: GraphKind,
+    tokens: usize,
+    variant: &str,
+) -> bool {
+    if kind != GraphKind::Prefill || variant.is_empty() {
+        return false;
+    }
+    let has_own_prefill = manifest.graphs.iter().any(|graph| {
+        graph.kind == GraphKind::Prefill
+            && graph.variant == variant
+            && graph.token_capacity == tokens
+    });
+    if has_own_prefill {
+        return false;
+    }
+    manifest.graphs.iter().any(|graph| {
+        graph.kind == GraphKind::TerminalPrefill
+            && graph.variant == variant
+            && graph.token_capacity == tokens
+    })
+}
+
+pub fn effective_graph_variant_for_shape<'a>(
+    manifest: &ExecutionManifest,
+    kind: GraphKind,
+    tokens: usize,
+    variant: &'a str,
+) -> &'a str {
+    if shares_base_non_terminal_prefill(manifest, kind, tokens, variant) {
+        ""
+    } else {
+        effective_graph_variant(manifest, kind, variant)
     }
 }
 
@@ -217,6 +258,26 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
             SamplingMode::General,
             gv,
         )?;
+        if !gv.is_empty() {
+            let terminal_caps: Vec<usize> = manifest
+                .graphs
+                .iter()
+                .filter(|graph| graph.kind == GraphKind::TerminalPrefill && graph.variant == gv)
+                .map(|graph| graph.token_capacity)
+                .collect();
+            for cap in terminal_caps {
+                select_variant(
+                    config,
+                    manifest,
+                    GraphKind::Prefill,
+                    1,
+                    cap,
+                    0,
+                    SamplingMode::General,
+                    gv,
+                )?;
+            }
+        }
         for &tokens in &config.contract.vision.patch_capacities {
             select_variant(
                 config,
@@ -296,7 +357,7 @@ pub fn select_variant(
     variant: &str,
 ) -> Result<usize> {
     if kind == GraphKind::Speculative {
-        let target_variant = effective_graph_variant(manifest, kind, variant);
+        let target_variant = effective_graph_variant_for_shape(manifest, kind, tokens, variant);
         let mut matching = manifest.graphs.iter().enumerate().filter(|(_, graph)|
             graph.kind == kind && graph.variant == target_variant
                 && graph.batch_capacity == batch && graph.token_capacity == tokens
@@ -342,7 +403,7 @@ pub fn select_shape_with_drafts_variant(
     batch: usize, tokens: usize, prefill: usize, packed: usize, drafts: usize, mode: SamplingMode,
     variant: &str,
 ) -> Result<usize> {
-    let target_variant = effective_graph_variant(manifest, kind, variant);
+    let target_variant = effective_graph_variant_for_shape(manifest, kind, tokens, variant);
     let variant_speculative = !config.speculative_widths.is_empty()
         && manifest.graphs.iter().any(|graph| {
             graph.kind == GraphKind::Speculative

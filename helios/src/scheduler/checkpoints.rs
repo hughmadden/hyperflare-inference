@@ -178,13 +178,14 @@ impl RequestScheduler {
         let catalog = self.prefill_catalog_for(variant, kind);
         let terminal_catalog = self.prefill_catalog_for(variant, GraphKind::TerminalPrefill);
         let has_terminal_catalog = !prompt_logprobs && !terminal_catalog.is_empty();
-        let prefill_variant = self.step_variant_for(kind, variant);
-        let terminal_variant = self.step_variant_for(GraphKind::TerminalPrefill, variant);
         catalog
             .iter()
             .map(|&capacity| {
                 // Prefill dispatch retains measured costs after expiry; aging alone
                 // does not make its predicted work unknown.
+                let prefill_variant = self.step_variant_for_capacity(kind, capacity, variant);
+                let terminal_variant =
+                    self.step_variant_for_capacity(GraphKind::TerminalPrefill, capacity, variant);
                 let prefill = self.costs.prefill_predictor(prefill_variant, kind, capacity);
                 if !has_terminal_catalog {
                     return PrefillCatalogCost {
@@ -946,7 +947,7 @@ impl RequestScheduler {
                 .map_or_else(|| request.checkpoint_anchor(), |cut| cut.endpoint);
             let end = lane.start_position as usize + lane.tokens;
             let deferred_after = (request.deferred_prefill
-                || self.is_non_terminal_prefill(kind, step.token_capacity))
+                || self.is_non_terminal_prefill_for(request.variant, kind, step.token_capacity))
                 && kind != GraphKind::TerminalPrefill;
             let cut = accounting
                 .cuts

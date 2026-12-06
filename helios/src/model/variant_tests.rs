@@ -383,3 +383,341 @@ fn multi_variant_protobuf_and_server_config_json_roundtrip() {
             || legacy_json["model_variants"].as_array().unwrap().is_empty()
     );
 }
+
+#[test]
+fn ds41_shared_non_terminal_prefill_validates_resolves_and_fails_closed_below_terminal_threshold() {
+    use super::contract::{GraphContract, InputIndexing, ValueSource};
+    use crate::execution::GraphDescriptor;
+
+    let mut config = super::tests::config();
+    config.model_id = "DeepSeek-V4.1-Flash-1017".into();
+    config.prepared_sequence_tokens = 8192;
+    config.limits.max_sequence_tokens = 8192;
+    config.limits.prefill_chunk_size = 4096;
+    config.limits.pages = 256;
+    config.speculative_widths = vec![1, 2, 3, 4, 5, 6, 7, 8];
+    config.speculative_token_capacity = 32;
+    config.contract.core_parameters = vec![
+        CoreParameter {
+            name: crate::overlay::OVERLAY_SLOT_PARAMETER.into(),
+            default_value: 0.0,
+            range: Some(CoreParameterRange { min: 0.0, max: 4.0 }),
+        },
+        CoreParameter {
+            name: "loop_cd_omega".into(),
+            default_value: 0.0,
+            range: Some(CoreParameterRange { min: 0.0, max: 1.0 }),
+        },
+    ];
+    config.variants = vec![
+        ModelVariant {
+            model_name: "DeepSeek-V4.1-Flash-1017".into(),
+            graph_variant: String::new(),
+            aliases: vec![],
+            decode_weight_bytes: None,
+            default_core_parameters: BTreeMap::new(),
+        },
+        ModelVariant {
+            model_name: "DeepSeek-V4.1-Flash-1017-Looped".into(),
+            graph_variant: "loop_t3".into(),
+            aliases: vec![],
+            decode_weight_bytes: None,
+            default_core_parameters: BTreeMap::from([("loop_cd_omega".into(), 0.3)]),
+        },
+    ];
+
+    let base_manifest = testing::manifest(&config);
+    // Template contracts/descriptors from the base fixture
+    let prefill_tpl_idx = base_manifest
+        .graphs
+        .iter()
+        .position(|g| g.kind == GraphKind::Prefill && g.batch_capacity == 1)
+        .unwrap();
+    let prefill_c_tpl = config.contract.graphs[prefill_tpl_idx].clone();
+    let prefill_d_tpl = base_manifest.graphs[prefill_tpl_idx].clone();
+
+    let param_nbytes = config.limits.request_capacity() * 4;
+    let base_host_end = base_manifest
+        .graphs
+        .iter()
+        .flat_map(|g| g.input_bindings.iter())
+        .map(|b| b.host_offset + b.nbytes)
+        .max()
+        .unwrap_or(0);
+    let overlay_slot_offset = (base_host_end + 15) / 16 * 16;
+    let omega_offset = overlay_slot_offset + ((param_nbytes + 15) / 16 * 16);
+    let add_param_bindings = |gc: &mut GraphContract, gd: &mut GraphDescriptor, names: &[&str]| {
+        for &name in names {
+            let host_offset = if name == crate::overlay::OVERLAY_SLOT_PARAMETER {
+                overlay_slot_offset
+            } else {
+                omega_offset
+            };
+            let mut binding =
+                testing::binding(name, ValueSource::CoreParameter, InputIndexing::RequestRow, 0, 0);
+            binding.parameter = name.into();
+            gc.inputs.push(binding);
+            gd.input_bindings.push(crate::execution::InputBinding {
+                buffer_name: name.into(),
+                host_offset,
+                nbytes: param_nbytes,
+            });
+        }
+    };
+
+    let mut contract_graphs = Vec::new();
+    let mut manifest_graphs = Vec::new();
+
+    // Shared maintenance graphs + per-variant Decode/Speculative (omitting base Prefill/Mixed).
+    for (gc, gd) in config.contract.graphs.iter().zip(base_manifest.graphs.iter()) {
+        if matches!(
+            gd.kind,
+            GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::Mixed
+        ) {
+            continue;
+        }
+        let scoped = matches!(gd.kind, GraphKind::Decode | GraphKind::Speculative);
+        if !scoped {
+            let mut vc = gc.clone();
+            let mut vd = gd.clone();
+            if gd.kind.is_text_forward() {
+                add_param_bindings(
+                    &mut vc,
+                    &mut vd,
+                    &[crate::overlay::OVERLAY_SLOT_PARAMETER],
+                );
+            }
+            vd.handle = manifest_graphs.len() + 1;
+            contract_graphs.push(vc);
+            manifest_graphs.push(vd);
+            continue;
+        }
+        for variant in ["", "loop_t3"] {
+            let suffix = if variant.is_empty() {
+                String::new()
+            } else {
+                format!("-{variant}")
+            };
+            let mut vc = gc.clone();
+            vc.graph = format!("{}{suffix}", gc.graph);
+            vc.variant = variant.to_owned();
+            let mut vd = gd.clone();
+            vd.name = vc.graph.clone();
+            vd.variant = variant.to_owned();
+            let params: &[&str] = if variant.is_empty() {
+                &[crate::overlay::OVERLAY_SLOT_PARAMETER]
+            } else {
+                &[crate::overlay::OVERLAY_SLOT_PARAMETER, "loop_cd_omega"]
+            };
+            add_param_bindings(&mut vc, &mut vd, params);
+            vd.handle = manifest_graphs.len() + 1;
+            contract_graphs.push(vc);
+            manifest_graphs.push(vd);
+        }
+    }
+
+    // Exact DeepSeek-V4.1 prefill layout:
+    // - variant="" has Prefill [128, 256, 512, 1024, 2048, 4096] + TerminalPrefill [256..4096]
+    // - variant="loop_t3" has Prefill [128] + TerminalPrefill [256..4096] (omitting duplicate
+    //   encoder-only non-terminal Prefill 256..4096!)
+    for cap in [128usize, 256, 512, 1024, 2048, 4096] {
+        // variant="" Prefill
+        let mut vc = prefill_c_tpl.clone();
+        vc.graph = format!("Prefill-{cap}");
+        vc.variant = String::new();
+        let mut vd = prefill_d_tpl.clone();
+        vd.name = vc.graph.clone();
+        vd.variant = String::new();
+        vd.token_capacity = cap;
+        add_param_bindings(
+            &mut vc,
+            &mut vd,
+            &[crate::overlay::OVERLAY_SLOT_PARAMETER],
+        );
+        vd.handle = manifest_graphs.len() + 1;
+        contract_graphs.push(vc);
+        manifest_graphs.push(vd);
+
+        if cap == 128 {
+            // variant="loop_t3" Prefill 128 (terminal-capable full decoder — strictly variant-scoped!)
+            let mut vc = prefill_c_tpl.clone();
+            vc.graph = "Prefill-128-loop_t3".into();
+            vc.variant = "loop_t3".into();
+            let mut vd = prefill_d_tpl.clone();
+            vd.name = vc.graph.clone();
+            vd.variant = "loop_t3".into();
+            vd.token_capacity = 128;
+            add_param_bindings(
+                &mut vc,
+                &mut vd,
+                &[crate::overlay::OVERLAY_SLOT_PARAMETER, "loop_cd_omega"],
+            );
+            vd.handle = manifest_graphs.len() + 1;
+            contract_graphs.push(vc);
+            manifest_graphs.push(vd);
+        } else {
+            // TerminalPrefill 256..4096 for BOTH "" and "loop_t3"
+            for variant in ["", "loop_t3"] {
+                let suffix = if variant.is_empty() {
+                    String::new()
+                } else {
+                    format!("-{variant}")
+                };
+                let mut vc = prefill_c_tpl.clone();
+                vc.graph = format!("TerminalPrefill-{cap}{suffix}");
+                vc.kind = GraphOperation::TerminalPrefill;
+                vc.variant = variant.to_owned();
+                let mut vd = prefill_d_tpl.clone();
+                vd.name = vc.graph.clone();
+                vd.kind = GraphKind::TerminalPrefill;
+                vd.variant = variant.to_owned();
+                vd.token_capacity = cap;
+                let params: &[&str] = if variant.is_empty() {
+                    &[crate::overlay::OVERLAY_SLOT_PARAMETER]
+                } else {
+                    &[crate::overlay::OVERLAY_SLOT_PARAMETER, "loop_cd_omega"]
+                };
+                add_param_bindings(&mut vc, &mut vd, params);
+                vd.handle = manifest_graphs.len() + 1;
+                contract_graphs.push(vc);
+                manifest_graphs.push(vd);
+            }
+        }
+    }
+
+    config.contract.graphs = contract_graphs;
+    let mut manifest = base_manifest;
+    manifest.graphs = manifest_graphs;
+    manifest.input_frame_bytes = manifest
+        .input_frame_bytes
+        .max(omega_offset + param_nbytes);
+    // Grow packed prompt/position buffers to cover 4096-token prefill capacity.
+    for buf in &mut manifest.buffers {
+        if matches!(
+            buf.name.as_str(),
+            "prompt_tokens" | "prompt_positions" | "image_feature_indices"
+        ) {
+            let row_bytes = buf.strides.first().copied().unwrap_or(1) * buf.dtype.size();
+            if buf.shape.first().copied().unwrap_or(0) < 4096 {
+                buf.shape[0] = 4096;
+                buf.nbytes = 4096 * row_bytes;
+            }
+        }
+    }
+    for param in [crate::overlay::OVERLAY_SLOT_PARAMETER, "loop_cd_omega"] {
+        if !manifest.buffers.iter().any(|b| b.name == param) {
+            let next_addr = manifest
+                .buffers
+                .iter()
+                .map(|b| b.address + b.nbytes)
+                .max()
+                .unwrap_or(4096);
+            manifest.buffers.push(crate::execution::BufferDescriptor {
+                name: param.into(),
+                address: (next_addr + 255) / 256 * 256,
+                nbytes: config.limits.request_capacity() * 4,
+                dtype: crate::execution::Dtype::Float32,
+                shape: vec![config.limits.request_capacity()],
+                strides: vec![1],
+            });
+        }
+    }
+
+    // 1. Validation passes even though loop_t3 omits duplicate Prefill 256..4096!
+    config.contract.validate(&manifest).unwrap();
+    catalog::validate(&config, &manifest).unwrap();
+
+    // 2. Non-terminal Prefill 256..4096 for "loop_t3" resolves cleanly to shared "" graph!
+    for cap in [256usize, 512, 1024, 2048, 4096] {
+        let idx_base = select_shape_with_drafts_variant(
+            &config, &manifest, GraphKind::Prefill, 1, cap, 0, 0, 0, SamplingMode::General, "",
+        )
+        .unwrap();
+        let idx_loop = select_shape_with_drafts_variant(
+            &config, &manifest, GraphKind::Prefill, 1, cap, 0, 0, 0, SamplingMode::General, "loop_t3",
+        )
+        .unwrap();
+        assert_eq!(idx_base, idx_loop, "Prefill {cap} must resolve to shared variant=\"\" graph");
+        assert_eq!(manifest.graphs[idx_loop].variant, "");
+        assert_eq!(manifest.graphs[idx_loop].name, format!("Prefill-{cap}"));
+
+        // TerminalPrefill stays strictly variant-scoped!
+        let term_base = select_shape_with_drafts_variant(
+            &config, &manifest, GraphKind::TerminalPrefill, 1, cap, 0, 0, 0, SamplingMode::General, "",
+        )
+        .unwrap();
+        let term_loop = select_shape_with_drafts_variant(
+            &config, &manifest, GraphKind::TerminalPrefill, 1, cap, 0, 0, 0, SamplingMode::General, "loop_t3",
+        )
+        .unwrap();
+        assert_ne!(term_base, term_loop);
+        assert_eq!(manifest.graphs[term_loop].variant, "loop_t3");
+    }
+
+    // 3. Prefill 128 (terminal-capable) resolves strictly to "loop_t3"!
+    let p128_base = select_shape_with_drafts_variant(
+        &config, &manifest, GraphKind::Prefill, 1, 128, 0, 0, 0, SamplingMode::General, "",
+    )
+    .unwrap();
+    let p128_loop = select_shape_with_drafts_variant(
+        &config, &manifest, GraphKind::Prefill, 1, 128, 0, 0, 0, SamplingMode::General, "loop_t3",
+    )
+    .unwrap();
+    assert_ne!(p128_base, p128_loop);
+    assert_eq!(manifest.graphs[p128_base].variant, "");
+    assert_eq!(manifest.graphs[p128_loop].variant, "loop_t3");
+
+    // 4. Fail-closed: if loop_t3 omits Prefill 128, selecting ("loop_t3", Prefill, 128) MUST FAIL!
+    let mut missing_128_cfg = config.clone();
+    let mut missing_128_man = manifest.clone();
+    missing_128_cfg
+        .contract
+        .graphs
+        .retain(|g| g.graph != "Prefill-128-loop_t3");
+    missing_128_man
+        .graphs
+        .retain(|g| g.name != "Prefill-128-loop_t3");
+    assert!(
+        select_shape_with_drafts_variant(
+            &missing_128_cfg,
+            &missing_128_man,
+            GraphKind::Prefill,
+            1,
+            128,
+            0,
+            0,
+            0,
+            SamplingMode::General,
+            "loop_t3",
+        )
+        .is_err(),
+        "missing loop_t3 Prefill 128 must fail closed and never fall back to variant=\"\""
+    );
+
+    // 5. Fail-closed: if loop_t3 omits TerminalPrefill 4096 (without its own Prefill 4096),
+    //    catalog::validate MUST FAIL!
+    let mut missing_term_cfg = config.clone();
+    let mut missing_term_man = manifest.clone();
+    missing_term_cfg
+        .contract
+        .graphs
+        .retain(|g| g.graph != "TerminalPrefill-4096-loop_t3");
+    missing_term_man
+        .graphs
+        .retain(|g| g.name != "TerminalPrefill-4096-loop_t3");
+    assert!(
+        catalog::validate(&missing_term_cfg, &missing_term_man).is_err(),
+        "missing loop_t3 TerminalPrefill 4096 without own Prefill 4096 must fail closed"
+    );
+
+    // 6. Contract bound core parameters distinguish stock ("") from looped ("loop_t3"):
+    let bound_base = config.contract.bound_core_parameters_for_variant("").unwrap();
+    let bound_loop = config
+        .contract
+        .bound_core_parameters_for_variant("loop_t3")
+        .unwrap();
+    assert!(bound_base.contains(crate::overlay::OVERLAY_SLOT_PARAMETER));
+    assert!(!bound_base.contains("loop_cd_omega"));
+    assert!(bound_loop.contains(crate::overlay::OVERLAY_SLOT_PARAMETER));
+    assert!(bound_loop.contains("loop_cd_omega"));
+}

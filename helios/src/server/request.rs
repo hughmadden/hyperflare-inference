@@ -44,11 +44,11 @@ fn prepare_inner(
     body: Value,
 ) -> Result<PreparedRequest> {
     let requested = body.get("model").and_then(Value::as_str);
-    let (variant_index, model_variant_index, default_core_parameters) = if config.variants.is_empty() {
+    let (variant_index, model_variant_index, graph_variant_name, default_core_parameters) = if config.variants.is_empty() {
         if requested != Some(config.model_id.as_str()) {
             return Err("requested model is not loaded".into());
         }
-        (0u16, 0usize, None)
+        (0u16, 0usize, "", None)
     } else {
         let Some(name) = requested else {
             return Err("requested model is not loaded".into());
@@ -65,11 +65,35 @@ fn prepare_inner(
         let gv_idx = config
             .graph_variant_index(&variant.graph_variant)
             .unwrap_or(0);
-        (gv_idx, mv_idx, Some(&variant.default_core_parameters))
+        (
+            gv_idx,
+            mv_idx,
+            variant.graph_variant.as_str(),
+            Some(&variant.default_core_parameters),
+        )
     };
     let mut decoded = super::protocol::decode(super::protocol::Protocol::Chat, body, false)?;
+    if config
+        .contract
+        .core_parameter(crate::overlay::OVERLAY_SLOT_PARAMETER)
+        .is_some()
+        && decoded
+            .request
+            .options
+            .core_parameters
+            .contains_key(crate::overlay::OVERLAY_SLOT_PARAMETER)
+    {
+        return Err(format!(
+            "{} is controlled by the selected model name",
+            crate::overlay::OVERLAY_SLOT_PARAMETER
+        )
+        .into());
+    }
     if let Some(defaults) = default_core_parameters {
         for (name, &value) in defaults {
+            if name == crate::overlay::OVERLAY_SLOT_PARAMETER {
+                continue;
+            }
             decoded
                 .request
                 .options
@@ -87,6 +111,12 @@ fn prepare_inner(
         0,
         false,
     )?;
+    config
+        .contract
+        .normalize_unbound_core_parameters_for_variant(
+            graph_variant_name,
+            &mut prepared.prompt.core_parameters,
+        );
     prepared.prompt.variant = variant_index;
     prepared.prompt.model_variant = model_variant_index;
     Ok(PreparedRequest {
@@ -1153,6 +1183,181 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn prepare_request_rejects_smuggled_overlay_slot_on_overlay_capable_core() {
+        use crate::frontend::{Asset, FrontendAssets};
+        use crate::model::contract::{CoreParameter, CoreParameterRange, ModelVariant};
+        use sha2::{Digest, Sha256};
+
+        let dir = std::env::temp_dir().join(format!(
+            "flare-request-overlay-guard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vocab: tokenizers::models::bpe::Vocab = ["a", "b", "c", "d", "x"]
+            .into_iter()
+            .enumerate()
+            .map(|(id, tok)| (tok.to_owned(), id as u32))
+            .collect();
+        let mut tokenizer = tokenizers::Tokenizer::new(
+            tokenizers::models::bpe::BPE::builder()
+                .vocab_and_merges(vocab, vec![])
+                .build()
+                .unwrap(),
+        );
+        tokenizer.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
+        let _ = tokenizer.add_special_tokens([tokenizers::AddedToken::from("<eos>", true)]);
+        let eos = tokenizer.token_to_id("<eos>").unwrap();
+        let write_asset = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            Asset {
+                range: None,
+                path,
+                sha256: format!("{:x}", Sha256::digest(bytes)),
+            }
+        };
+        let frontend = Frontend::load(
+            FrontendAssets {
+                tokenizer: write_asset(
+                    "tokenizer.json",
+                    tokenizer.to_string(false).unwrap().as_bytes(),
+                ),
+                tokens: Default::default(),
+                chat_template: Some(write_asset(
+                    "chat.jinja",
+                    b"{% mark %}{{ messages[0].content }}",
+                )),
+            },
+            Default::default(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut config = crate::model::ModelConfig {
+            completion_token_capacity: 16,
+            max_top_logprobs: 0,
+            logprob_token_id_capacity: 0,
+            prepared_sequence_tokens: 128,
+            contract: crate::model::testing::metadata(),
+            identity: [9; 32],
+            model_id: "DeepSeek-V4.1-Flash-1017".into(),
+            variants: vec![
+                ModelVariant {
+                    model_name: "DeepSeek-V4.1-Flash-1017".into(),
+                    graph_variant: String::new(),
+                    aliases: vec![],
+                    decode_weight_bytes: None,
+                    default_core_parameters: Default::default(),
+                },
+                ModelVariant {
+                    model_name: "DeepSeek-V4.1-Flash-1017-Looped".into(),
+                    graph_variant: "loop_t3".into(),
+                    aliases: vec![],
+                    decode_weight_bytes: None,
+                    default_core_parameters: std::collections::BTreeMap::from([(
+                        "loop_cd_omega".into(),
+                        0.3,
+                    )]),
+                },
+            ],
+            limits: crate::scheduler::SchedulerLimits {
+                request_slots: 4,
+                max_active: 4,
+                max_sequence_tokens: 128,
+                prefill_chunk_size: 64,
+                pages: 16,
+                snapshots: 8,
+            },
+            eos_token_ids: vec![eos],
+            sampling_ranges: Default::default(),
+            sampling_defaults: SamplingParameters::default(),
+            max_new_tokens: 16,
+            speculative_widths: vec![],
+            speculative_fixed_width: None,
+            speculative_token_capacity: 64,
+            decode_weight_bytes: 0,
+        };
+        config.contract.vision.max_images = 0;
+        config.contract.frontend.image_layout = None;
+        config.contract.frontend.image_preparation = None;
+        config.contract.frontend.image_tokens = None;
+        config.contract.frontend.position_dimensions = 0;
+        config.contract.core_parameters = vec![
+            CoreParameter {
+                name: crate::overlay::OVERLAY_SLOT_PARAMETER.into(),
+                default_value: 0.0,
+                range: Some(CoreParameterRange { min: 0.0, max: 4.0 }),
+            },
+            CoreParameter {
+                name: "loop_cd_omega".into(),
+                default_value: 0.0,
+                range: Some(CoreParameterRange { min: 0.0, max: 1.0 }),
+            },
+        ];
+        let compiler = crate::grammar::GrammarCompiler::new(
+            frontend.tokenizer(),
+            config.contract.vocabulary,
+            &config.eos_token_ids,
+            &[],
+        )
+        .unwrap();
+
+        // Smuggled overlay_slot MUST be rejected on both base and looped variants.
+        for model in [
+            "DeepSeek-V4.1-Flash-1017",
+            "DeepSeek-V4.1-Flash-1017-Looped",
+        ] {
+            let err = prepare(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                serde_json::json!({
+                    "model": model,
+                    "messages": [{"role": "user", "content": "a"}],
+                    "max_tokens": 1,
+                    "core_parameters": {"overlay_slot": 1.0}
+                }),
+            )
+            .err()
+            .expect("prepare_request must reject client-supplied overlay_slot");
+            assert!(
+                matches!(err, Error::Admission(AdmissionError::Invalid(_))),
+                "expected AdmissionError::Invalid, got: {err:?}"
+            );
+            assert!(
+                err.to_string().contains("overlay_slot is controlled by the selected model name"),
+                "unexpected error message: {err}"
+            );
+        }
+
+        // Legitimate request without client overlay_slot succeeds and resolves overlay_slot=0.0.
+        let ok = prepare(
+            &frontend,
+            None,
+            &compiler,
+            &config,
+            serde_json::json!({
+                "model": "DeepSeek-V4.1-Flash-1017-Looped",
+                "messages": [{"role": "user", "content": "a"}],
+                "max_tokens": 1,
+                "core_parameters": {"loop_cd_omega": 0.25}
+            }),
+        )
+        .unwrap();
+        assert_eq!(ok.prompt.variant, 1);
+        assert_eq!(
+            ok.prompt.core_parameters[crate::overlay::OVERLAY_SLOT_PARAMETER],
+            0.0
+        );
+        assert!((ok.prompt.core_parameters["loop_cd_omega"] - 0.25).abs() < 1e-6);
     }
 }
 

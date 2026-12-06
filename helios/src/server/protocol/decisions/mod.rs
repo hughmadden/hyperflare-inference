@@ -876,6 +876,12 @@ fn prepare_questions(
                 false,
                 state.model.input_store(),
             )?;
+            config
+                .contract
+                .normalize_unbound_core_parameters_for_variant(
+                    &variant.graph_variant,
+                    &mut prepared.prompt.core_parameters,
+                );
             prepared.prompt.variant = variant.graph_variant_index;
             prepared.prompt.model_variant = variant.model_variant_index;
             prepared.prompt.overlay_digest = variant.overlay_digest;
