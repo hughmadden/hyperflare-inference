@@ -11,6 +11,12 @@ use super::{
     *,
 };
 
+/// Maximum standalone prefill chunk token capacity while an active age-priced
+/// decode/resume stream is concurrently running (`decode_age_price > 0.0`).
+/// Keeps interactive decode stall gaps bounded while leaving solo/batch prefill
+/// untouched at full chunk capacity (`prefill_chunk_size`).
+pub(super) const ACTIVE_DECODE_PREFILL_CHUNK_CAP: usize = 1024;
+
 #[derive(Clone, Copy, Debug)]
 pub struct PolicyConfig {
     pub output_token_value: f64,
@@ -1462,19 +1468,31 @@ impl RequestScheduler {
         };
         for v in variants_for(GraphKind::Prefill) {
             let sv = self.step_variant_for(GraphKind::Prefill, v);
+            let cap = self.decode_capped_prefill_limit(v, GraphKind::Prefill);
             for &width in self.prefill_catalog_for(v, GraphKind::Prefill) {
+                if cap.is_some_and(|limit| width > limit) {
+                    continue;
+                }
                 consider(sv, GraphKind::Prefill, 1, width, 0);
             }
         }
         for v in variants_for(GraphKind::TerminalPrefill) {
             let sv = self.step_variant_for(GraphKind::TerminalPrefill, v);
+            let cap = self.decode_capped_prefill_limit(v, GraphKind::TerminalPrefill);
             for &width in self.prefill_catalog_for(v, GraphKind::TerminalPrefill) {
+                if cap.is_some_and(|limit| width > limit) {
+                    continue;
+                }
                 consider(sv, GraphKind::TerminalPrefill, 1, width, 0);
             }
         }
         for v in variants_for(GraphKind::ScoredPrefill) {
             let sv = self.step_variant_for(GraphKind::ScoredPrefill, v);
+            let cap = self.decode_capped_prefill_limit(v, GraphKind::ScoredPrefill);
             for &width in self.prefill_catalog_for(v, GraphKind::ScoredPrefill) {
+                if cap.is_some_and(|limit| width > limit) {
+                    continue;
+                }
                 consider(sv, GraphKind::ScoredPrefill, 1, width, 0);
             }
         }
@@ -1750,6 +1768,7 @@ impl RequestScheduler {
         self.mixed_candidates(output, values, age_price, false);
         self.packed_round_candidates(output, values, age_price, false);
         let mut prefill_plans = [PrefillSlotPlan::default(); REQUEST_LANES];
+        let mut prefill_covered = 0u64;
         for kind in [
             GraphKind::Prefill,
             GraphKind::TerminalPrefill,
@@ -1794,10 +1813,50 @@ impl RequestScheduler {
                     continue;
                 }
                 if kind.is_prefill() {
+                    let cap = self.decode_capped_prefill_limit(v, kind);
+                    let before = output.len();
                     for &capacity in self.prefill_catalog_for(v, kind) {
+                        if cap.is_some_and(|limit| capacity > limit) {
+                            continue;
+                        }
                         self.add_prefill_candidate(
                             output, step_variant, kind, capacity, mask, values, age_price, &mut prefill_plans,
                         );
+                    }
+                    let added_mask = output[before..]
+                        .iter()
+                        .fold(0u64, |acc, candidate| acc | candidate.mask);
+                    if kind != GraphKind::ScoredPrefill {
+                        prefill_covered |= added_mask;
+                    }
+                    // Never strand a prefill slot whose smallest legal shape (e.g. a deferred
+                    // TerminalPrefill tail or a ScoredPrefill prompt) exceeds the active-decode
+                    // chunk cap. For non-scored prefills, wait until after TerminalPrefill has
+                    // tried <= cap so slots already covered by Prefill(<= cap) never emit
+                    // oversized TerminalPrefill candidates.
+                    if let Some(limit) = cap {
+                        let uncovered = match kind {
+                            GraphKind::Prefill => 0,
+                            GraphKind::TerminalPrefill => mask & !prefill_covered,
+                            GraphKind::ScoredPrefill => mask & !added_mask,
+                            _ => 0,
+                        };
+                        if uncovered != 0 {
+                            for &capacity in self.prefill_catalog_for(v, kind) {
+                                if capacity <= limit {
+                                    continue;
+                                }
+                                self.add_prefill_candidate(
+                                    output, step_variant, kind, capacity, uncovered, values, age_price, &mut prefill_plans,
+                                );
+                            }
+                            if kind == GraphKind::TerminalPrefill {
+                                let fallback_added = output[before..]
+                                    .iter()
+                                    .fold(0u64, |acc, candidate| acc | candidate.mask);
+                                prefill_covered |= fallback_added;
+                            }
+                        }
                     }
                 } else if kind == GraphKind::Vision {
                     for &capacity in &self.capabilities.vision.patch_capacities {

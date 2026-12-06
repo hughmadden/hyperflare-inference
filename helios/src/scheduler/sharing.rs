@@ -214,7 +214,7 @@ impl RequestScheduler {
         })
     }
 
-    pub(super) fn decode_growth_pages(&self) -> usize {
+    pub(crate) fn decode_growth_pages(&self) -> usize {
         self.slots
             .iter()
             .filter_map(|slot| slot.request.as_ref())
@@ -233,6 +233,26 @@ impl RequestScheduler {
                 .saturating_sub(request.reserved_pages.len())
             })
             .fold(0usize, usize::saturating_add)
+    }
+
+    /// Pages needed to admit `next` without prefix reuse (upper bound for headroom checks).
+    pub(crate) fn next_admission_pages(&self, next: NextAdmission) -> usize {
+        self.admission_pages(next.prompt_tokens, next.max_new_tokens, next.growable, 0)
+    }
+
+    /// Returns `(available_pages, available_snapshots)` that remain free, already
+    /// retiring, or evictable from `PrefixCheckpointCache` without evicting any
+    /// checkpoint in `protected` (e.g. unexported deferred checkpoints). Read-only.
+    pub(crate) fn available_headroom_protecting(
+        &self,
+        protected: &[CheckpointId],
+    ) -> (usize, usize) {
+        let reclaimable = self.cache.reclaimable_protecting(protected);
+        let (available, retiring_snapshots) = self.pending_backing(&reclaimable);
+        let available_pages = available.into_iter().filter(|&ok| ok).count();
+        let mut snapshots = self.free_snapshots.clone();
+        snapshots.extend(retiring_snapshots);
+        (available_pages, snapshots.len())
     }
 
     /// Whether pinning `id` for an export still leaves room for every running

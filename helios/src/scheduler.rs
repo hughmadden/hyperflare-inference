@@ -1190,6 +1190,34 @@ impl RequestScheduler {
         })
     }
 
+    /// True when at least one active, non-preempted decode/resume stream is running
+    /// under an interactive age-priced policy (`decode_age_price > 0.0`).
+    pub(super) fn has_active_decode_stream(&self) -> bool {
+        self.policy.decode_age_price > 0.0
+            && self.slots.iter().filter_map(|s| s.request.as_ref()).any(|r| {
+                !r.preempted && matches!(r.phase, RequestPhase::Decode | RequestPhase::Resume)
+            })
+    }
+
+    /// Dynamic standalone prefill chunk token cap while an active decode stream is
+    /// running, choosing the largest available catalog capacity `<= 1024`. Returns
+    /// `None` when no active decode stream is present, when throughput-only policy
+    /// disables decode age pricing, or when the catalog has no capacity `<= 1024`.
+    pub(super) fn decode_capped_prefill_limit(
+        &self,
+        variant: u16,
+        kind: GraphKind,
+    ) -> Option<usize> {
+        if !self.has_active_decode_stream() {
+            return None;
+        }
+        self.prefill_catalog_for(variant, kind)
+            .iter()
+            .copied()
+            .filter(|&cap| cap <= policy::ACTIVE_DECODE_PREFILL_CHUNK_CAP)
+            .max()
+    }
+
     pub(super) fn prefill_requires_terminal_completion_for_age(
         &self,
         request: &LiveRequest,

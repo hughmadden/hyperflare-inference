@@ -11445,8 +11445,10 @@ fn multimodal_image_turn2_restores_from_host_store_when_worth_restore_passes() {
 #[test]
 fn copy_gated_host_defers_eager_outbound_while_active_and_unpressured_then_flushes_on_idle_pressure_or_shutdown()
 {
-    // 1. Copy-gated host with >25% free VRAM and an active request defers Direction::Out,
-    //    then flushes immediately once active_requests drops to 0.
+    // 1. Copy-gated host defers across active execution, benign pending bursts (Bug 2), and
+    //    brief (<250 ms) idle gaps (Bug 3); after >=250 ms idle quiescence it drip-feeds at
+    //    most 1 checkpoint at a time while outbound_in_flight == 0, and pauses CopyEngineGate
+    //    outbound work if active decode resumes while unpressured.
     {
         let mut fixture = Fixture::new();
         fixture.config.limits.pages = 16;
@@ -11457,27 +11459,39 @@ fn copy_gated_host_defers_eager_outbound_while_active_and_unpressured_then_flush
         store
             .store_outcomes
             .push_back(flare_selene::StoreOutcome::Queued);
+        store
+            .store_outcomes
+            .push_back(flare_selene::StoreOutcome::Queued);
+        let gate = Arc::new(crate::offload::CopyEngineGate::new());
         worker.attach_store(Some(Box::new(store)));
-        worker.set_store_uses_copy_gate(true);
+        worker.set_copy_gate(Some(Arc::clone(&gate)));
 
-        // Publish one 64-token (1-page) checkpoint, leaving 15/16 free pages.
-        let cp_id = unpinned_checkpoint(&mut worker, 0, 64);
+        // Publish two 64-token (1-page) checkpoints (cp1, cp2), leaving 14/16 free pages.
+        let cp1 = unpinned_checkpoint(&mut worker, 0, 64);
+        let cp2 = unpinned_checkpoint(&mut worker, 1, 64);
 
-        // Admit an active 64-token request (consumes 2 pages -> 13/16 = 81% free > 25%).
-        let (req, _gen) = fixture.incoming(vec![5; 64], 4);
-        sender.send(vec![req]).unwrap();
+        // Admit an active 64-token request AND queue a benign non-blocked pending burst
+        // that fits well within >25% VRAM headroom (Bug 2: must NOT flush!).
+        let (req1, _gen1) = fixture.incoming(vec![5; 64], 4);
+        sender.send(vec![req1]).unwrap();
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let (burst_pending, _gen_burst) = fixture.incoming(vec![6; 64], 4);
+        worker.pending.push_back(burst_pending);
         assert_eq!(worker.scheduler.stats().active_requests, 1);
-        assert!(worker.scheduler.free_page_count() * 4 > fixture.config.limits.pages as usize);
 
-        // service_store MUST defer eager Direction::Out during active execution when unpressured!
+        // service_store MUST defer eager Direction::Out and pause outbound on CopyEngineGate!
         worker.service_store().unwrap();
         assert!(
             fake_store(&mut worker).stored.is_empty(),
-            "copy-gated host must defer Direction::Out while active & >25% free VRAM"
+            "copy-gated host must defer Direction::Out during active execution + benign pending burst"
         );
-        assert_eq!(worker.deferred_idle_stores, [cp_id]);
-        assert_eq!(pins(&worker, cp_id), 0);
+        assert_eq!(worker.deferred_idle_stores, [cp1, cp2]);
+        assert_eq!(pins(&worker, cp1), 0);
+        assert_eq!(pins(&worker, cp2), 0);
+        assert!(
+            gate.is_outbound_paused(),
+            "CopyEngineGate must pause outbound during active unpressured decode"
+        );
         assert_eq!(
             fixture
                 .metrics
@@ -11486,27 +11500,129 @@ fn copy_gated_host_defers_eager_outbound_while_active_and_unpressured_then_flush
             0
         );
 
-        // As soon as active requests drop to 0 (server goes idle), flush immediately!
+        // Drop active_requests to 0 (simulating a 1–5 ms inter-request benchmark gap):
+        // Bug 3 fix MUST keep deferring during <250 ms idle quiescence (0 bulk dump!) and
+        // unpause CopyEngineGate since no requests are active.
+        worker.pending.clear();
         let active_handle = worker.active[0].as_ref().unwrap().request;
         worker.scheduler.cancel(active_handle).unwrap();
         worker.clear_active_slot(0);
         assert_eq!(worker.scheduler.stats().active_requests, 0);
 
         worker.service_store().unwrap();
+        assert!(
+            fake_store(&mut worker).stored.is_empty(),
+            "transient <250 ms idle gap must NOT dump deferred Direction::Out"
+        );
+        assert_eq!(worker.deferred_idle_stores, [cp1, cp2]);
+        assert!(worker.idle_since.is_some());
+        assert!(!gate.is_outbound_paused());
+
+        // Advance idle_since past IDLE_COPYOUT_QUIESCENCE (250 ms): MUST drip-feed ONLY cp1!
+        worker.idle_since =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(300));
+        worker.service_store().unwrap();
         assert_eq!(
             fake_store(&mut worker).stored.len(),
             1,
-            "deferred Direction::Out must flush immediately when active_requests drops to 0"
+            "idle quiescence must drip at most 1 deferred checkpoint per tick"
         );
-        assert_eq!(fake_store(&mut worker).stored[0].id, cp_id);
-        assert!(worker.deferred_idle_stores.is_empty());
-        assert_eq!(pins(&worker, cp_id), 1);
-        complete_store(&mut worker, cp_id, true);
+        assert_eq!(fake_store(&mut worker).stored[0].id, cp1);
+        assert_eq!(worker.deferred_idle_stores, [cp2]);
+        assert_eq!(pins(&worker, cp1), 1);
+
+        // While cp1 is still outbound_in_flight == 1, a subsequent idle tick MUST NOT pop cp2!
+        fake_store(&mut worker).outbound_in_flight = 1;
         worker.service_store().unwrap();
-        assert_eq!(pins(&worker, cp_id), 0);
+        assert_eq!(fake_store(&mut worker).stored.len(), 1);
+        assert_eq!(worker.deferred_idle_stores, [cp2]);
+
+        // If a new active request arrives while cp1 is mid-flight (outbound_in_flight == 1),
+        // CopyEngineGate pauses cp1's remaining Direction::Out batches cleanly!
+        let (req_resume, _gen_resume) = fixture.incoming(vec![7; 64], 4);
+        sender.send(vec![req_resume]).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        worker.service_store().unwrap();
+        assert!(
+            gate.is_outbound_paused(),
+            "resuming active decode must pause in-flight CopyEngineGate Direction::Out"
+        );
+        assert!(worker.idle_since.is_none());
+
+        // Cancel resumed request -> idle -> complete cp1 -> advance past quiescence -> cp2 drips!
+        let h_res = worker.active[0].as_ref().unwrap().request;
+        worker.scheduler.cancel(h_res).unwrap();
+        worker.clear_active_slot(0);
+        fake_store(&mut worker).outbound_in_flight = 0;
+        complete_store(&mut worker, cp1, true);
+        worker.idle_since =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(300));
+        worker.service_store().unwrap();
+        assert_eq!(fake_store(&mut worker).stored.len(), 2);
+        assert_eq!(fake_store(&mut worker).stored[1].id, cp2);
+        assert!(worker.deferred_idle_stores.is_empty());
+        assert_eq!(pins(&worker, cp1), 0);
+        assert_eq!(pins(&worker, cp2), 1);
+        complete_store(&mut worker, cp2, true);
+        worker.service_store().unwrap();
+        assert_eq!(pins(&worker, cp2), 0);
     }
 
-    // 2. Copy-gated host flushes immediately when free VRAM drops <= 25%, even while active!
+    // 2. Bug 1 fix: Warm server where >75% of VRAM holds ALREADY-EXPORTED cached prefixes
+    //    (so raw free_page_count() <= 25%) MUST STILL defer new Direction::Out during active
+    //    decode because exported unpinned cache pages are freely reclaimable!
+    {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.pages = 16;
+        fixture.config.limits.snapshots = 16;
+        fixture.config.limits.max_sequence_tokens = 256;
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let mut store = FakeStore::new(None);
+        for _ in 0..12 {
+            store
+                .store_outcomes
+                .push_back(flare_selene::StoreOutcome::Present);
+        }
+        store
+            .store_outcomes
+            .push_back(flare_selene::StoreOutcome::Queued);
+        worker.attach_store(Some(Box::new(store)));
+        // Export 12 distinct 1-page checkpoints to host store (simulating warm server with
+        // 12/16 = 75% of VRAM occupied by already-exported cached prefixes -> only 4/16 free).
+        for seed in 10u32..22u32 {
+            let _ = unpinned_checkpoint(&mut worker, seed, 64);
+        }
+        worker.service_store().unwrap();
+        assert_eq!(fake_store(&mut worker).stored.len(), 12);
+        fake_store(&mut worker).stored.clear();
+
+        // Enable copy-gate mode now (simulating active workload after warm server churn).
+        worker.set_store_uses_copy_gate(true);
+        let cp_new = unpinned_checkpoint(&mut worker, 99, 64);
+        // Admit 1 active 64-token request (2 pages) -> raw free_page_count() is now 1/16 (6.25% <= 25%)!
+        let (req, _gen) = fixture.incoming(vec![8; 64], 4);
+        sender.send(vec![req]).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        assert!(
+            worker.scheduler.free_page_count() * 4 <= fixture.config.limits.pages as usize,
+            "raw free_page_count() must be <=25% to exercise Bug 1 ({}/{})",
+            worker.scheduler.free_page_count(),
+            fixture.config.limits.pages
+        );
+
+        // Because the 12 already-exported checkpoints are evictable headroom (13/16 = 81% > 25%),
+        // service_store MUST STILL DEFER cp_new!
+        worker.service_store().unwrap();
+        assert!(
+            fake_store(&mut worker).stored.is_empty(),
+            "already-exported cached pages must count as reclaimable headroom and keep D-10 active"
+        );
+        assert_eq!(worker.deferred_idle_stores, [cp_new]);
+    }
+
+    // 3. Copy-gated host flushes immediately when REAL headroom (free + exported-reclaimable
+    //    excluding unexported deferred pages) drops <= 25%, even while active!
     {
         let mut fixture = Fixture::new();
         fixture.config.limits.pages = 8;
@@ -11517,10 +11633,11 @@ fn copy_gated_host_defers_eager_outbound_while_active_and_unpressured_then_flush
         store
             .store_outcomes
             .push_back(flare_selene::StoreOutcome::Queued);
+        let gate = Arc::new(crate::offload::CopyEngineGate::new());
         worker.attach_store(Some(Box::new(store)));
-        worker.set_store_uses_copy_gate(true);
+        worker.set_copy_gate(Some(Arc::clone(&gate)));
 
-        // 1-page checkpoint (7/8 free) + 1 small 64-token active request (2 pages -> 5/8 = 62.5% free).
+        // 1-page unexported checkpoint (7/8 free) + 1 small 64-token active request (2 pages -> 5/8 = 62.5% free).
         let cp_id = unpinned_checkpoint(&mut worker, 0, 64);
         let (req1, _gen1) = fixture.incoming(vec![5; 64], 4);
         sender.send(vec![req1]).unwrap();
@@ -11528,8 +11645,9 @@ fn copy_gated_host_defers_eager_outbound_while_active_and_unpressured_then_flush
         worker.service_store().unwrap();
         assert!(fake_store(&mut worker).stored.is_empty());
         assert_eq!(worker.deferred_idle_stores, [cp_id]);
+        assert!(gate.is_outbound_paused());
 
-        // Admit a second active request taking 3 pages -> free_pages drops to 2/8 = 25% (<= 25%)!
+        // Admit a second active request taking 3 pages -> headroom excluding unexported cp_id drops to 2/8 = 25% (<= 25%)!
         let (req2, _gen2) = fixture.incoming(vec![6; 128], 4);
         sender.send(vec![req2]).unwrap();
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
@@ -11541,19 +11659,22 @@ fn copy_gated_host_defers_eager_outbound_while_active_and_unpressured_then_flush
             fixture.config.limits.pages
         );
 
-        // Even with 2 active requests, <=25% free VRAM MUST flush deferred Direction::Out immediately!
+        // Even with 2 active requests, <=25% real headroom MUST flush deferred Direction::Out
+        // immediately AND unpause CopyEngineGate!
         worker.service_store().unwrap();
         assert_eq!(
             fake_store(&mut worker).stored.len(),
             1,
-            "deferred Direction::Out must flush immediately once free VRAM drops <= 25%"
+            "deferred Direction::Out must flush immediately once real headroom drops <= 25%"
         );
         assert_eq!(fake_store(&mut worker).stored[0].id, cp_id);
         assert!(worker.deferred_idle_stores.is_empty());
+        assert!(!gate.is_outbound_paused());
         assert_eq!(pins(&worker, cp_id), 1);
     }
 
-    // 3. Graceful shutdown drains deferred_idle_stores into store.store() before store.close().
+    // 4. Graceful shutdown unpauses CopyEngineGate and drains deferred_idle_stores into
+    //    store.store() before store.close() (bypassing idle quiescence).
     {
         let mut fixture = Fixture::new();
         fixture.config.limits.pages = 16;
@@ -11566,8 +11687,9 @@ fn copy_gated_host_defers_eager_outbound_while_active_and_unpressured_then_flush
             .push_back(flare_selene::StoreOutcome::Queued);
         let close_calls = store.close_calls.clone();
         let stored_ids = store.stored_ids.clone();
+        let gate = Arc::new(crate::offload::CopyEngineGate::new());
         worker.attach_store(Some(Box::new(store)));
-        worker.set_store_uses_copy_gate(true);
+        worker.set_copy_gate(Some(Arc::clone(&gate)));
 
         let cp_id = unpinned_checkpoint(&mut worker, 0, 64);
         let (req, _gen) = fixture.incoming(vec![5; 64], 4);
@@ -11577,6 +11699,7 @@ fn copy_gated_host_defers_eager_outbound_while_active_and_unpressured_then_flush
         assert!(fake_store(&mut worker).stored.is_empty());
         assert!(stored_ids.lock().unwrap().is_empty());
         assert_eq!(worker.deferred_idle_stores, [cp_id]);
+        assert!(gate.is_outbound_paused());
 
         let mut shutdown = Shutdown {
             drained: true,
@@ -11584,13 +11707,14 @@ fn copy_gated_host_defers_eager_outbound_while_active_and_unpressured_then_flush
         };
         worker.close_store(&mut shutdown);
         assert!(shutdown.drained);
+        assert!(!gate.is_outbound_paused());
         assert_eq!(close_calls.load(Ordering::Relaxed), 1);
         assert_eq!(*stored_ids.lock().unwrap(), vec![cp_id]);
         assert!(worker.deferred_idle_stores.is_empty());
         assert_eq!(pins(&worker, cp_id), 0);
     }
 
-    // 4. Non-copy-gated host (e.g. NVLink / single GPU) keeps immediate eager Direction::Out.
+    // 5. Non-copy-gated host (e.g. NVLink / single GPU) keeps immediate eager Direction::Out.
     {
         let mut fixture = Fixture::new();
         fixture.config.limits.pages = 16;
