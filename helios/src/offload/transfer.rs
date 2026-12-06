@@ -33,7 +33,7 @@ use std::{
     collections::HashMap,
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError},
     thread::JoinHandle,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use flare_selene::{
@@ -77,12 +77,14 @@ struct RankReply {
     rank: usize,
     result: Result<()>,
     bytes: u64,
+    dma_elapsed: Duration,
 }
 
 struct Pending {
     direction: Direction,
     remaining: usize,
     bytes: u64,
+    max_rank_elapsed: Duration,
     error: Option<Error>,
     started: Instant,
 }
@@ -298,14 +300,21 @@ pub(super) fn drain_stream(stream: &Stream, event: &Event) {
 /// Sequences one or more batched Copy Engine transfers with optional `CopyEngineGate`
 /// coordination and automatic stream drain on error.
 ///
-/// When `copy_gate` is `Some`, each [`Self::batch`] call acquires an offload lease and
-/// synchronizes before releasing it (including on error). When `None`, batches enqueue
-/// without intermediate syncs and [`Self::finish`] performs one sync at window end;
-/// dropping before `finish` drains any already-enqueued ungated batches.
+/// Issues all `BATCH_BYTES` slices of a transfer window under a single
+/// [`CopyEngineGate`] lease (acquired lazily on the first non-empty batch) and
+/// performs one event synchronization in [`Self::finish`] before releasing the
+/// lease. Measures active DMA execution time strictly after gate acquisition so
+/// queue/gate waits never poison Selene bandwidth estimates.
+///
+/// Dropping before [`Self::finish`] (for example on error or panic unwind) drains
+/// the stream inside `Drop::drop` BEFORE Rust drops `lease`, preserving the
+/// invariant that no offload Copy Engine work outlives its gate guard.
 pub(super) struct GatedCopies<'a> {
     stream: &'a Stream,
     event: &'a Event,
     copy_gate: Option<&'a super::CopyEngineGate>,
+    lease: Option<super::copy_gate::OffloadBatchGuard<'a>>,
+    dma_started: Option<Instant>,
     needs_drain: bool,
 }
 
@@ -319,6 +328,8 @@ impl<'a> GatedCopies<'a> {
             stream,
             event,
             copy_gate,
+            lease: None,
+            dma_started: None,
             needs_drain: false,
         }
     }
@@ -332,36 +343,41 @@ impl<'a> GatedCopies<'a> {
         sources: &[u64],
         sizes: &[usize],
     ) -> Result<()> {
-        if let Some(gate) = self.copy_gate {
-            let _ce = gate.enter_offload_batch();
-            let result = (|| -> Result<()> {
-                unsafe {
-                    self.stream.copy_batch(destinations, sources, sizes)?;
-                }
+        if sizes.is_empty() {
+            return Ok(());
+        }
+        if self.lease.is_none()
+            && let Some(gate) = self.copy_gate
+        {
+            self.lease = Some(gate.enter_offload_batch());
+        }
+        self.dma_started.get_or_insert_with(Instant::now);
+        self.needs_drain = true;
+        unsafe {
+            self.stream.copy_batch(destinations, sources, sizes)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(mut self) -> Result<Duration> {
+        if self.needs_drain {
+            let sync = (|| -> Result<()> {
                 self.stream.record(self.event)?;
                 self.event.synchronize()?;
                 Ok(())
             })();
-            if result.is_err() {
+            if sync.is_err() {
                 drain_stream(self.stream, self.event);
+                self.needs_drain = false;
+                return Err(sync.unwrap_err());
             }
-            result
-        } else {
-            self.needs_drain = true;
-            unsafe {
-                self.stream.copy_batch(destinations, sources, sizes)?;
-            }
-            Ok(())
+            self.needs_drain = false;
         }
-    }
-
-    pub(super) fn finish(mut self) -> Result<()> {
-        if self.copy_gate.is_none() {
-            self.stream.record(self.event)?;
-            self.event.synchronize()?;
-        }
-        self.needs_drain = false;
-        Ok(())
+        let elapsed = self
+            .dma_started
+            .map_or(Duration::ZERO, |started| started.elapsed());
+        drop(self.lease.take());
+        Ok(elapsed)
     }
 }
 
@@ -369,6 +385,7 @@ impl Drop for GatedCopies<'_> {
     fn drop(&mut self) {
         if self.needs_drain {
             drain_stream(self.stream, self.event);
+            self.needs_drain = false;
         }
     }
 }
@@ -445,8 +462,8 @@ impl RankWorker {
         })
     }
 
-    /// Issue every batch of the job, then wait for the last one; returns the bytes copied.
-    fn run(&mut self, job: &Job) -> Result<u64> {
+    /// Issue every batch of the job, then wait for the last one; returns `(bytes, active_dma_elapsed)`.
+    fn run(&mut self, job: &Job) -> Result<(u64, Duration)> {
         if let Some(window) = &job.codec {
             return self
                 .codec
@@ -495,8 +512,8 @@ impl RankWorker {
             }
             start = end;
         }
-        copies.finish()?;
-        Ok(bytes)
+        let dma_elapsed = copies.finish()?;
+        Ok((bytes, dma_elapsed))
     }
 
     /// Wait for every copy issued so far, sleeping on the blocking event where
@@ -507,13 +524,13 @@ impl RankWorker {
 
     fn serve(mut self, jobs: Receiver<Job>, replies: Sender<RankReply>) {
         for job in jobs {
-            let (result, bytes) = match self.run(&job) {
-                Ok(bytes) => (Ok(()), bytes),
+            let (result, bytes, dma_elapsed) = match self.run(&job) {
+                Ok((bytes, dma_elapsed)) => (Ok(()), bytes, dma_elapsed),
                 Err(error) => {
                     // Drain the stream before reporting, so destination ids
                     // are quiescent when the caller frees them.
                     self.drain();
-                    (Err(error), 0)
+                    (Err(error), 0, Duration::ZERO)
                 }
             };
             let reply = RankReply {
@@ -522,6 +539,7 @@ impl RankWorker {
                 rank: self.rank,
                 result,
                 bytes,
+                dma_elapsed,
             };
             if replies.send(reply).is_err() {
                 break;
@@ -710,6 +728,7 @@ impl PageCopier for Transfers {
             direction: job.direction,
             remaining: self.ranks.len(),
             bytes: 0,
+            max_rank_elapsed: Duration::ZERO,
             error: None,
             started: Instant::now(),
         };
@@ -799,6 +818,7 @@ impl Transfers {
             return;
         };
         pending.bytes += reply.bytes;
+        pending.max_rank_elapsed = pending.max_rank_elapsed.max(reply.dma_elapsed);
         if let Err(error) = reply.result {
             pending.error.get_or_insert(error);
         }
@@ -807,13 +827,18 @@ impl Transfers {
             return;
         }
         if let Some(pending) = self.pending.remove(&key) {
+            let elapsed = if pending.max_rank_elapsed.is_zero() {
+                pending.started.elapsed()
+            } else {
+                pending.max_rank_elapsed
+            };
             replies.push(Reply {
                 id: reply.id,
                 window: reply.window,
                 direction: pending.direction,
                 result: pending.error.map_or(Ok(()), Err),
                 bytes: pending.bytes,
-                elapsed: pending.started.elapsed(),
+                elapsed,
             });
         }
     }
@@ -1318,6 +1343,54 @@ mod tests {
     }
 
     #[test]
+    fn absorb_prefers_active_dma_elapsed_over_queue_wait_wall_time() {
+        let (mut transfers, sender) = detached(2);
+        let stale_started = Instant::now()
+            .checked_sub(Duration::from_secs(5))
+            .unwrap_or_else(Instant::now);
+        transfers.pending.insert(
+            (JobId(42), 0),
+            Pending {
+                direction: Direction::In,
+                remaining: 2,
+                bytes: 0,
+                max_rank_elapsed: Duration::ZERO,
+                error: None,
+                started: stale_started,
+            },
+        );
+        sender
+            .send(RankReply {
+                id: JobId(42),
+                window: 0,
+                rank: 0,
+                result: Ok(()),
+                bytes: 54_525_952,
+                dma_elapsed: Duration::from_millis(2),
+            })
+            .unwrap();
+        sender
+            .send(RankReply {
+                id: JobId(42),
+                window: 0,
+                rank: 1,
+                result: Ok(()),
+                bytes: 54_525_952,
+                dma_elapsed: Duration::from_millis(3),
+            })
+            .unwrap();
+        let mut replies = Vec::new();
+        transfers.poll(&mut replies);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].bytes, 109_051_904);
+        assert_eq!(
+            replies[0].elapsed,
+            Duration::from_millis(3),
+            "Reply.elapsed must reflect max active per-rank DMA time, not 5 s queue/gate wait"
+        );
+    }
+
+    #[test]
     fn poll_merges_rank_replies_and_keeps_the_first_error() {
         let (mut transfers, sender) = detached(2);
         let started = Instant::now();
@@ -1328,6 +1401,7 @@ mod tests {
                     direction: Direction::Out,
                     remaining: 2,
                     bytes: 0,
+                    max_rank_elapsed: Duration::ZERO,
                     error: None,
                     started,
                 },
@@ -1339,6 +1413,7 @@ mod tests {
             rank,
             result,
             bytes,
+            dma_elapsed: Duration::ZERO,
         };
         let mut replies = Vec::new();
         sender.send(reply(JobId(1), 0, 1, Ok(()), 100)).unwrap();
@@ -1381,6 +1456,7 @@ mod tests {
                 direction: Direction::In,
                 remaining: 1,
                 bytes: 0,
+                max_rank_elapsed: Duration::ZERO,
                 error: None,
                 started: Instant::now(),
             },
@@ -1461,6 +1537,7 @@ mod tests {
                 rank: 0,
                 result: Ok(()),
                 bytes: 40,
+                dma_elapsed: Duration::ZERO,
             })
             .unwrap();
         transfers.poll(&mut replies);

@@ -18,6 +18,7 @@ use flare_selene::{
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 pub(super) type SharedGpuCodecs = Arc<Mutex<HashMap<(usize, usize), Arc<Mutex<GpuRankCodec>>>>>;
 
@@ -160,7 +161,7 @@ impl RankCodec {
         copy_gate: Option<&super::super::CopyEngineGate>,
         job: &Job,
         window: &Window,
-    ) -> Result<u64> {
+    ) -> Result<(u64, Duration)> {
         let mut stats = DecodeStats::default();
         let result = match job.direction {
             Direction::In => self.restore_window(
@@ -228,7 +229,7 @@ impl RankCodec {
         job: &Job,
         window: &Window,
         stats: &mut DecodeStats,
-    ) -> Result<u64> {
+    ) -> Result<(u64, Duration)> {
         let capture = window
             .capture
             .as_ref()
@@ -236,6 +237,7 @@ impl RankCodec {
         reject_duplicate_pages(job)?;
         let first = window.first;
         let mut transferred = 0u64;
+        let mut active_elapsed = Duration::ZERO;
         let mut stored = 0u64;
         match self.write_mode {
             KvCompression::Gpu => {
@@ -300,6 +302,7 @@ impl RankCodec {
                                     start.elapsed(),
                                 ))
                             })?;
+                        active_elapsed += elapsed;
                         stats.transform_ns += elapsed.as_nanos() as u64;
                         stored += stored_len;
                     }
@@ -334,6 +337,7 @@ impl RankCodec {
                                     start.elapsed(),
                                 ))
                             })?;
+                        active_elapsed += elapsed;
                         stats.transform_ns += elapsed.as_nanos() as u64;
                         stored += stored_len;
                         transferred += page_bytes as u64;
@@ -369,6 +373,7 @@ impl RankCodec {
                                 start.elapsed(),
                             ))
                         })?;
+                    active_elapsed += elapsed;
                     stats.transform_ns += elapsed.as_nanos() as u64;
                     stored += stored_len;
                     transferred += n as u64;
@@ -392,7 +397,7 @@ impl RankCodec {
                         );
                         batch_spans.push((slot_start, spans));
                     }
-                    copy_spans_batch(
+                    active_elapsed += copy_spans_batch(
                         stream,
                         event,
                         copy_gate,
@@ -451,7 +456,9 @@ impl RankCodec {
                         })
                     };
                     let encoded = encoded?;
-                    stats.transform_ns += start.elapsed().as_nanos() as u64;
+                    let encode_elapsed = start.elapsed();
+                    active_elapsed += encode_elapsed;
+                    stats.transform_ns += encode_elapsed.as_nanos() as u64;
                     for (unit, bytes) in encoded {
                         stored += unit.stored_length;
                         capture.push(unit, bytes);
@@ -463,7 +470,7 @@ impl RankCodec {
                     let n = self.cpu.row.original_bytes();
                     let spans = device_spans(geometry, layout, true, u64::from(slot.0))?;
                     zero_span_gaps(&mut self.cpu.staging.bytes_mut()[..n], &spans);
-                    copy_spans_batch(
+                    active_elapsed += copy_spans_batch(
                         stream,
                         event,
                         copy_gate,
@@ -489,7 +496,9 @@ impl RankCodec {
                             Some(pool),
                         )
                         .map_err(decode_error)?;
-                    stats.transform_ns += start.elapsed().as_nanos() as u64;
+                    let encode_elapsed = start.elapsed();
+                    active_elapsed += encode_elapsed;
+                    stats.transform_ns += encode_elapsed.as_nanos() as u64;
                     stored += unit.stored_length;
                     capture.push(unit, self.cpu.encode_buf[..used].to_vec());
                     transferred += n as u64;
@@ -497,7 +506,7 @@ impl RankCodec {
             }
         }
         stats.stored_bytes = stored;
-        Ok(transferred)
+        Ok((transferred, active_elapsed))
     }
 
     fn decode_route(&self, u: &PackedUnit, representation: Representation) -> Result<DecodeRoute> {
@@ -538,7 +547,7 @@ impl RankCodec {
         event: &Event,
         copy_gate: Option<&super::super::CopyEngineGate>,
         stats: &mut DecodeStats,
-    ) -> Result<()> {
+    ) -> Result<Duration> {
         let pool = cpu_pool()?;
         let page_bytes = self.cpu.page.original_bytes();
         let staging_slice = &mut self.cpu.staging.bytes_mut()[..items.len() * page_bytes];
@@ -566,20 +575,22 @@ impl RankCodec {
                     })
             })?;
         }
+        let decode_elapsed = start.elapsed();
         if items
             .iter()
             .any(|(_, route, _)| *route != DecodeRoute::Literal)
         {
-            stats.transform_ns += start.elapsed().as_nanos() as u64;
+            stats.transform_ns += decode_elapsed.as_nanos() as u64;
         }
-        copy_spans_batch(
+        let dma_elapsed = copy_spans_batch(
             stream,
             event,
             copy_gate,
             Direction::In,
             batch_spans,
             self.cpu.staging_alias,
-        )
+        )?;
+        Ok(decode_elapsed + dma_elapsed)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -594,8 +605,9 @@ impl RankCodec {
         event: &Event,
         copy_gate: Option<&super::super::CopyEngineGate>,
         stats: &mut DecodeStats,
-    ) -> Result<usize> {
+    ) -> Result<(usize, Duration)> {
         let n = self.original_bytes(row);
+        let mut active_elapsed = Duration::ZERO;
         if route == DecodeRoute::GpuOnDevice {
             let plan = if row {
                 &self.cpu.gpu_row
@@ -622,6 +634,7 @@ impl RankCodec {
             )
             .transpose()?;
             if let Some(elapsed) = gpu_elapsed {
+                active_elapsed += elapsed;
                 stats.transform_ns += elapsed.as_nanos() as u64;
             } else {
                 route = DecodeRoute::GpuOnCpu;
@@ -640,10 +653,11 @@ impl RankCodec {
                 .transpose()?;
             let start = Instant::now();
             decode_unit_cpu(u, route, chunks, raw, cpu_plan, gpu_plan, pool)?;
+            let decode_elapsed = start.elapsed();
             if route != DecodeRoute::Literal {
-                stats.transform_ns += start.elapsed().as_nanos() as u64;
+                stats.transform_ns += decode_elapsed.as_nanos() as u64;
             }
-            copy_spans_batch(
+            let dma_elapsed = copy_spans_batch(
                 stream,
                 event,
                 copy_gate,
@@ -651,8 +665,9 @@ impl RankCodec {
                 &[(0, spans)],
                 self.cpu.staging_alias,
             )?;
+            active_elapsed += decode_elapsed + dma_elapsed;
         }
-        Ok(n)
+        Ok((n, active_elapsed))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -667,8 +682,9 @@ impl RankCodec {
         job: &Job,
         window: &Window,
         stats: &mut DecodeStats,
-    ) -> Result<u64> {
+    ) -> Result<(u64, Duration)> {
         reject_duplicate_pages(job)?;
+        let mut active_elapsed = Duration::ZERO;
         let first = window.first;
         let mut transferred = 0u64;
         let mut stored = 0u64;
@@ -728,6 +744,7 @@ impl RankCodec {
                     )
                     .transpose()?;
                     if let Some(elapsed) = gpu_elapsed {
+                        active_elapsed += elapsed;
                         stats.transform_ns += elapsed.as_nanos() as u64;
                     } else {
                         // Background GPU capture holds the codec mutex or a peer-copy graph
@@ -745,7 +762,7 @@ impl RankCodec {
                                 .enumerate()
                                 .map(|(s, (_, _, _, sp))| (s * page_bytes, sp.as_slice()))
                                 .collect();
-                            self.decode_pages_cpu_batch(
+                            active_elapsed += self.decode_pages_cpu_batch(
                                 &items,
                                 &batch_spans,
                                 stream,
@@ -771,7 +788,7 @@ impl RankCodec {
                         .enumerate()
                         .map(|(s, (_, _, _, sp))| (s * page_bytes, sp.as_slice()))
                         .collect();
-                    self.decode_pages_cpu_batch(
+                    active_elapsed += self.decode_pages_cpu_batch(
                         &items,
                         &batch_spans,
                         stream,
@@ -785,7 +802,7 @@ impl RankCodec {
                 PageRunKind::Single => {
                     let (u, route, chunks, spans) = &pages[run.start];
                     stored += u.stored_length;
-                    transferred += self.restore_single_unit(
+                    let (bytes, elapsed) = self.restore_single_unit(
                         false,
                         u,
                         *route,
@@ -795,7 +812,9 @@ impl RankCodec {
                         event,
                         copy_gate,
                         stats,
-                    )? as u64;
+                    )?;
+                    transferred += bytes as u64;
+                    active_elapsed += elapsed;
                 }
             }
         }
@@ -806,7 +825,7 @@ impl RankCodec {
             let (u, representation, chunks) = select_packet(window, true, 0, rank, n)?;
             let route = self.decode_route(u, representation)?;
             stored += u.stored_length;
-            transferred += self.restore_single_unit(
+            let (bytes, elapsed) = self.restore_single_unit(
                 true,
                 u,
                 route,
@@ -816,10 +835,12 @@ impl RankCodec {
                 event,
                 copy_gate,
                 stats,
-            )? as u64;
+            )?;
+            transferred += bytes as u64;
+            active_elapsed += elapsed;
         }
         stats.stored_bytes = stored;
-        Ok(transferred)
+        Ok((transferred, active_elapsed))
     }
 }
 
@@ -1066,7 +1087,7 @@ fn copy_spans_batch<S: AsRef<[DeviceSpan]>>(
     direction: Direction,
     batch: &[(usize, S)],
     host: u64,
-) -> Result<()> {
+) -> Result<Duration> {
     let mut copies = GatedCopies::new(stream, event, copy_gate);
     let mut dsts = Vec::new();
     let mut srcs = Vec::new();
@@ -1770,6 +1791,46 @@ mod tests {
             .transpose()
             .unwrap(),
             Some(2)
+        );
+    }
+
+    #[test]
+    fn with_gpu_codec_locked_active_elapsed_excludes_copy_gate_wait() {
+        let gate = Arc::new(crate::offload::CopyEngineGate::new());
+        let codec_mutex = Arc::new(Mutex::new(0usize));
+
+        // Hold CopyEngineGate with a PeerGraphGuard for 45 ms so the codec worker
+        // blocks inside `enter_offload_batch` before acquiring the mutex.
+        let peer_guard = gate.enter_peer_graph().unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let gate_c = Arc::clone(&gate);
+        let mutex_c = Arc::clone(&codec_mutex);
+        let handle = std::thread::spawn(move || {
+            let wall_start = Instant::now();
+            started_tx.send(()).unwrap();
+            let active_elapsed = with_gpu_codec_locked(Some(&gate_c), &mutex_c, |count| {
+                let start = Instant::now();
+                std::thread::sleep(Duration::from_millis(2));
+                *count += 1;
+                Ok(start.elapsed())
+            })
+            .unwrap();
+            (wall_start.elapsed(), active_elapsed)
+        });
+
+        started_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(45));
+        drop(peer_guard);
+
+        let (wall_elapsed, active_elapsed) = handle.join().unwrap();
+        assert_eq!(*codec_mutex.lock().unwrap(), 1);
+        assert!(
+            wall_elapsed >= Duration::from_millis(40),
+            "expected >=40 ms total wall time including gate wait, got {wall_elapsed:?}"
+        );
+        assert!(
+            active_elapsed < Duration::from_millis(20),
+            "post-gate active codec elapsed ({active_elapsed:?}) must exclude CopyEngineGate wait ({wall_elapsed:?})"
         );
     }
 }

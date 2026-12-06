@@ -43,13 +43,13 @@ fn select_snapshots(
     count: usize,
 ) -> Option<Vec<SnapshotId>> {
     let available = backing.iter().filter(|free| **free).count();
-    if available < keep_pages {
-        return None;
-    }
     if count == 0 {
-        return Some(Vec::new());
+        return (available >= keep_pages).then(Vec::new);
     }
     if candidates.len() < count {
+        return None;
+    }
+    if available < keep_pages {
         return None;
     }
     let budget = available - keep_pages;
@@ -250,9 +250,14 @@ fn fill_freeable_page_prefix(
 fn page_pressure_victim_priority(
     snapshot_pages: &[std::ops::Range<u32>],
     freeable_prefix: Option<&[i32]>,
+    prefer_unaliased: bool,
     node: &crate::cache::Checkpoint,
     role_preserving_compaction: bool,
-) -> (bool, bool, u64, bool) {
+) -> (bool, bool, bool, u64, bool) {
+    let releases_unaliased = prefer_unaliased
+        && snapshot_pages
+            .get(node.snapshot().0 as usize)
+            .is_some_and(|range| range.start >= range.end);
     let can_free_page = (node.child_count() == 0 && !node.tail_pages().is_empty())
         || snapshot_pages
             .get(node.snapshot().0 as usize)
@@ -263,6 +268,7 @@ fn page_pressure_victim_priority(
                     })
             });
     (
+        !releases_unaliased,
         !can_free_page,
         node.is_protected(),
         node.retention_rank().use_epoch,
@@ -272,9 +278,19 @@ fn page_pressure_victim_priority(
 
 impl RequestScheduler {
     pub fn share_snapshot_pages(&mut self, ranges: &[std::ops::Range<u32>]) -> Result<()> {
+        self.share_snapshot_pages_with_dedicated(ranges, 0)
+    }
+
+    pub fn share_snapshot_pages_with_dedicated(
+        &mut self,
+        ranges: &[std::ops::Range<u32>],
+        dedicated: usize,
+    ) -> Result<()> {
         if self.submitted != Fence(0)
             || self.slots.iter().any(|s| s.request.is_some())
             || ranges.len() != self.limits.snapshots as usize
+            || dedicated > ranges.len()
+            || ranges[..dedicated].iter().any(|r| r.start < r.end)
             || ranges
                 .iter()
                 .any(|r| r.start > r.end || r.end > self.limits.pages)
@@ -285,6 +301,7 @@ impl RequestScheduler {
             );
         }
         self.snapshot_pages = ranges.to_vec();
+        self.dedicated_snapshots = dedicated;
         Ok(())
     }
 
@@ -406,7 +423,10 @@ impl RequestScheduler {
     ) -> Option<SnapshotQuote> {
         #[cfg(test)]
         STORAGE_SIMULATIONS.set(STORAGE_SIMULATIONS.get() + 1);
-        let keep_pages = keep_pages.max(self.decode_growth_pages());
+        let hard_keep = keep_pages;
+        let soft_keep = hard_keep.max(self.decode_growth_pages());
+        let has_dedicated = self.dedicated_snapshots > 0 && !self.snapshot_pages.is_empty();
+        let zero_cost_fallback = soft_keep > hard_keep && has_dedicated;
         let mut cache = self.cache.clone();
         let mut backing = self.free_backing();
         let mut available_pages = self.free_pages.len();
@@ -420,28 +440,71 @@ impl RequestScheduler {
             let candidates =
                 allowed.map(|allowed| free_snapshots.intersection(allowed).copied().collect());
             let active_candidates = candidates.as_ref().unwrap_or(&free_snapshots);
-            if available_pages >= keep_pages
-                && active_candidates.len() >= rows
-                && let Some(snapshots) = select_snapshots(
+            let selected = if available_pages >= soft_keep && active_candidates.len() >= rows {
+                select_snapshots(
                     &backing,
                     &refs,
                     &self.snapshot_pages,
                     active_candidates,
-                    keep_pages,
+                    soft_keep,
                     rows,
                 )
-            {
+            } else {
+                None
+            }
+            .or_else(|| {
+                // Dedicated unaliased staging snapshot rows (`0..dedicated_snapshots`) consume
+                // zero KV pages, so they cannot starve `decode_growth_pages()` even when
+                // `available_pages < soft_keep` (e.g. `free_pages == 0` at a saturated knee).
+                if zero_cost_fallback
+                    && available_pages >= hard_keep
+                    && active_candidates.len() >= rows
+                {
+                    let unaliased: BTreeSet<SnapshotId> = active_candidates
+                        .iter()
+                        .copied()
+                        .filter(|id| {
+                            (id.0 as usize) < self.dedicated_snapshots
+                                && self
+                                    .snapshot_pages
+                                    .get(id.0 as usize)
+                                    .is_some_and(|range| range.start >= range.end)
+                        })
+                        .collect();
+                    if unaliased.len() >= rows {
+                        select_snapshots(
+                            &backing,
+                            &refs,
+                            &self.snapshot_pages,
+                            &unaliased,
+                            hard_keep,
+                            rows,
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            });
+            if let Some(snapshots) = selected {
                 return Some(SnapshotQuote {
                     witness: snapshots.clone(),
                     snapshots,
                     victims,
                     planned_rows: rows,
-                    keep_pages,
+                    keep_pages: hard_keep,
                     rank,
                     protected_token_budget,
                 });
             }
-            let page_pressure = !self.snapshot_pages.is_empty() && available_pages < keep_pages;
+            // Also enter priority-guided eviction whenever dedicated rows exist and normal
+            // selection failed (e.g. base KV is 100% occupied blocking all shared rows while
+            // elastic KV still has >1,000 free pages): evicting an unpinned dedicated row
+            // frees a guaranteed-usable zero-cost row in 1 step instead of thrashing blocked
+            // aliased rows.
+            let page_pressure = !self.snapshot_pages.is_empty()
+                && (available_pages < soft_keep || has_dedicated);
             let (id, spent) = if page_pressure {
                 let has_prefix = match prefix_state {
                     Some(has_prefix) => has_prefix,
@@ -469,6 +532,7 @@ impl RequestScheduler {
                     }
                 };
                 let freeable_prefix = has_prefix.then_some(scratch.as_slice());
+                let prefer_unaliased = has_dedicated;
                 cache.eviction_candidate_with_priority(
                     Some(rank),
                     true,
@@ -477,6 +541,7 @@ impl RequestScheduler {
                         page_pressure_victim_priority(
                             &self.snapshot_pages,
                             freeable_prefix,
+                            prefer_unaliased,
                             node,
                             role_preserving,
                         )
@@ -816,6 +881,7 @@ impl RequestScheduler {
                 page_pressure_victim_priority(
                     &self.snapshot_pages,
                     freeable_prefix,
+                    false,
                     node,
                     role_preserving,
                 )
@@ -3862,5 +3928,371 @@ mod tests {
             assert_eq!(scratch.capacity(), cap_after_first);
         }
         s.free_pages.extend(held);
+    }
+    #[test]
+    fn dedicated_unaliased_snapshot_rows_capture_and_recycle_at_zero_free_pages() {
+        let mut s = super::super::tests::scheduler(8, 16, 6);
+        // Snapshots 0..2 are dedicated unaliased staging rows (0..0);
+        // Snapshots 2..6 alias all 16 KV pages (4 pages each).
+        s.share_snapshot_pages_with_dedicated(&[0..0, 0..0, 0..4, 4..8, 8..12, 12..16], 2)
+            .unwrap();
+        // Saturate 100% of GPU KV (free_pages == 0, active growable decode -> decode_growth_pages() >= 1).
+        let mut active_req = super::super::tests::spec(64, 256);
+        active_req.growable_output = true;
+        let mut live = Vec::new();
+        for i in 0..8u32 {
+            let mut r = active_req.clone();
+            r.prompt = vec![100 + i; 64];
+            let h = s.admit(r).unwrap();
+            live.push(h);
+        }
+        let spare: Vec<_> = s.free_pages.iter().copied().collect();
+        for pg in spare {
+            s.free_pages.remove(&pg);
+        }
+        assert_eq!(s.free_pages.len(), 0);
+        {
+            let r = s.request_mut(live[0]).unwrap();
+            let used = std::mem::take(&mut r.reserved_pages);
+            r.private_pages.extend(used);
+            r.phase = RequestPhase::Decode;
+            let boundary = (r.private_pages.len() as u64) * 64;
+            r.consumed_tokens = boundary;
+            r.scheduled_consumed = boundary;
+        }
+        assert!(s.decode_growth_pages() >= 1);
+
+        // Captures #1 and #2 allocate dedicated staging rows 0 and 1 even with free_pages == 0.
+        for k in 1..=2u64 {
+            let rank = crate::cache::RetentionRank {
+                use_epoch: k,
+                role: crate::cache::RetentionRole::Endpoint,
+                consumed_tokens: 32,
+            };
+            let snap = s
+                .retain_snapshot(rank, Some(32))
+                .unwrap()
+                .expect("dedicated staging row must allocate at free_pages == 0");
+            assert!(snap.0 < 2, "expected dedicated row 0..2, got {:?}", snap);
+            let h = history_fill(10 + k as u32, 32);
+            let _id = publish_at(
+                &mut s,
+                &h,
+                None,
+                32,
+                Vec::new(),
+                snap,
+                crate::cache::RetentionRole::Endpoint,
+                k,
+            );
+            s.completed = Fence(k);
+            let upd = s.cache.advance_completed(s.completed).unwrap();
+            s.apply_completion(upd);
+        }
+        assert_eq!(s.stats().checkpoint_skip_storage, 0);
+
+        // Captures #3, #4, #5 arrive while free_pages == 0 and BOTH dedicated rows 0..2 are occupied:
+        // must evict & recycle the oldest unpinned dedicated row cleanly instead of failing!
+        for k in 3..=5u64 {
+            let rank = crate::cache::RetentionRank {
+                use_epoch: k,
+                role: crate::cache::RetentionRole::Endpoint,
+                consumed_tokens: 32,
+            };
+            let snap = s
+                .retain_snapshot(rank, Some(32))
+                .unwrap()
+                .expect("must evict & recycle an occupied dedicated staging row");
+            assert!(snap.0 < 2, "expected recycled dedicated row 0..2, got {:?}", snap);
+            let h = history_fill(10 + k as u32, 32);
+            let _id = publish_at(
+                &mut s,
+                &h,
+                None,
+                32,
+                Vec::new(),
+                snap,
+                crate::cache::RetentionRole::Endpoint,
+                k,
+            );
+            s.completed = Fence(k);
+            let upd = s.cache.advance_completed(s.completed).unwrap();
+            s.apply_completion(upd);
+        }
+        assert_eq!(s.stats().checkpoint_skip_storage, 0);
+    }
+
+    #[test]
+    fn elastic_saturated_base_kv_with_free_elastic_pages_uses_and_recycles_dedicated_rows() {
+        // Reproduces 8x RTX 4090 D SM89 S=92/88/84: base_kv [0..128) is 100% occupied by live requests so
+        // ALL 64 shared snapshot rows (64..128) are blocked, while 256 elastic KV pages
+        // [128..384) remain free (available_pages = 256 >> soft_keep!).
+        let dedicated = 64usize;
+        let total_snaps = 128u32;
+        let base_pages = 128u32;
+        let total_pages = 384u32;
+        let mut s = super::super::tests::scheduler(16, total_pages, total_snaps);
+        let mut aliases = Vec::with_capacity(total_snaps as usize);
+        for _ in 0..dedicated {
+            aliases.push(0..0);
+        }
+        for i in 0..(total_snaps as usize - dedicated) {
+            if i == 0 {
+                aliases.push(0..4);
+            } else {
+                let start = 4 + (((i - 1) * 2) as u32) % (base_pages - 8);
+                aliases.push(start..(start + 4));
+            }
+        }
+        s.share_snapshot_pages_with_dedicated(&aliases, dedicated)
+            .unwrap();
+
+        // Park an older (use_epoch=0) aliased checkpoint in shared row 64 (aliases 0..4), then
+        // occupy all remaining base_kv pages [0..128) as live request KV (leaving 256 free elastic
+        // pages [128..384) -> available_pages = 256 >= soft_keep!). Also take page 4..128 so all
+        // shared rows 65..128 are blocked, and add an overlapping live-held page in row 64's range
+        // by occupying pages 0..4 as well after publishing (Wait: row 64 owns 0..4, so let row 65
+        // alias 2..6 and keep pages 4..128 occupied by live KV -> evicting row 64 frees only 0..4
+        // while keeping row 64's range usable only if 0..4 are free, whereas holding another live ref
+        // blocks it — even better, park row 64 with a single live-owned page by removing pages 4..128
+        // and pinning a second overlapping checkpoint or keeping row 64 strictly older!).
+        s.reserve_snapshot_id(SnapshotId(dedicated as u32));
+        let h_old = history_fill(77, 32);
+        let old_aliased = publish_at(
+            &mut s,
+            &h_old,
+            None,
+            32,
+            Vec::new(),
+            SnapshotId(dedicated as u32),
+            crate::cache::RetentionRole::Endpoint,
+            0,
+        );
+        // Occupy all remaining base_kv pages [4..128) as live KV so shared rows 65..128 are blocked.
+        for pg in 4..base_pages {
+            assert!(s.free_pages.remove(&PageId(pg)));
+        }
+        assert_eq!(s.free_pages.len(), 256);
+
+        // 1. Seed 8 older S0..S7 Anchor checkpoints in dedicated rows 0..8 (like t1/t2),
+        //    plus 14 concurrent active requests each holding 2 simultaneous rows (anchor_guard
+        //    + ArmedCapture = 28 pinned rows, reproducing C14 auto_knee_v2_P1!).
+        let mut held_active = Vec::new();
+        for k in 1..=8u64 {
+            let rank = crate::cache::RetentionRank {
+                use_epoch: k,
+                role: crate::cache::RetentionRole::Anchor,
+                consumed_tokens: 32,
+            };
+            let snap = s
+                .retain_snapshot(rank, None)
+                .unwrap()
+                .expect("S0..S7 anchor must allocate dedicated row");
+            assert!((snap.0 as usize) < dedicated);
+            let h = history_fill(100 + k as u32, 32);
+            let _ = publish_at(
+                &mut s,
+                &h,
+                None,
+                32,
+                Vec::new(),
+                snap,
+                crate::cache::RetentionRole::Anchor,
+                k,
+            );
+            s.completed = Fence(k);
+            let upd = s.cache.advance_completed(s.completed).unwrap();
+            s.apply_completion(upd);
+        }
+        for req_idx in 0..14u64 {
+            let rank = crate::cache::RetentionRank {
+                use_epoch: 10 + req_idx,
+                role: crate::cache::RetentionRole::Message,
+                consumed_tokens: 32,
+            };
+            // Each of the 14 concurrent requests holds 2 rows at once (anchor_guard + Message cut).
+            let q = s
+                .quote_snapshots_preserving_with_budget(2, 3, 0, rank, None)
+                .expect("C14 concurrent 2-row capture must succeed with 64 dedicated rows");
+            let rows = s.apply_snapshot_quote(&q).unwrap().unwrap();
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().all(|id| (id.0 as usize) < dedicated));
+            held_active.extend(rows);
+        }
+        // Release the 28 active-capture rows and also park an older aliased checkpoint in row 64
+        // (simulating an earlier S=96 aliased checkpoint whose base_kv is now occupied) so we
+        // prove eviction prioritizes dedicated rows over blocked aliased rows even when
+        // available_pages (256) >= soft_keep!
+        for snap in held_active {
+            s.release_snapshot(snap);
+        }
+
+        // 2. Fill all remaining dedicated rows 8..64 with unpinned published checkpoints, then
+        //    run 16 more captures (#65..#80) while available_pages == 256 >= soft_keep and ALL
+        //    64 shared rows (64..128) remain blocked by base_kv [0..128): every single capture
+        //    must recycle an unpinned dedicated row in 1 eviction with 0 storage skips!
+        for k in 9..=80u64 {
+            let rank = crate::cache::RetentionRank {
+                use_epoch: 100 + k,
+                role: crate::cache::RetentionRole::Message,
+                consumed_tokens: 32,
+            };
+            let q = s
+                .quote_snapshots_preserving_with_budget(1, 2, 0, rank, None)
+                .expect("must allocate or 1-step recycle dedicated row when base_kv is full");
+            if k > dedicated as u64 {
+                assert_eq!(
+                    q.victims.len(),
+                    1,
+                    "capture #{k} must recycle an unpinned dedicated row in 1 eviction"
+                );
+                assert_ne!(
+                    q.victims[0], old_aliased,
+                    "capture #{k} must recycle an unpinned dedicated row before evicting older aliased row 64"
+                );
+            }
+            let rows = s.apply_snapshot_quote(&q).unwrap().unwrap();
+            let snap = rows[0];
+            assert!(
+                (snap.0 as usize) < dedicated,
+                "expected dedicated row 0..{dedicated}, got {:?}",
+                snap
+            );
+            let h = history_fill(200 + k as u32, 32);
+            let _ = publish_at(
+                &mut s,
+                &h,
+                None,
+                32,
+                Vec::new(),
+                snap,
+                crate::cache::RetentionRole::Message,
+                100 + k,
+            );
+            s.completed = Fence(100 + k);
+            let upd = s.cache.advance_completed(s.completed).unwrap();
+            s.apply_completion(upd);
+        }
+        assert_eq!(s.stats().checkpoint_skip_storage, 0);
+    }
+
+    #[test]
+    fn elastic_kv_allocation_prefers_lowest_active_band_keeping_base_kv_and_top_band_clean() {
+        // Geometry: base_kv [0..8) with shared snapshot aliases, Band k=0 [8..16) (slots 88..96,
+        // drained LAST on grow), Band k=1 [16..24) (slots 80..88, drained FIRST on grow).
+        let mut s = super::super::tests::scheduler(4, 24, 6);
+        let aliases = vec![0..0, 0..0, 0..2, 2..4, 4..6, 6..8];
+        s.share_snapshot_pages_with_dedicated(&aliases, 2).unwrap();
+        let bands = [
+            crate::execution::ElasticBandSpec {
+                band_id: 1,
+                slot_start: 88,
+                slot_end: 96,
+                kv_pages: 8..16,
+            },
+            crate::execution::ElasticBandSpec {
+                band_id: 0,
+                slot_start: 80,
+                slot_end: 88,
+                kv_pages: 16..24,
+            },
+        ];
+        // Both bands start KvOwned (shrunk to S=80).
+        s.configure_elastic_bands(&bands, 80).unwrap();
+
+        // Admit a 4-page request: pages MUST come from lowest active elastic band k=0 [8..16),
+        // keeping base_kv [0..8) unpinned (shared aliased snapshots free!) AND keeping top band
+        // k=1 [16..24) completely empty (0 DtoD relocations when growing 80 -> 88!).
+        let h1 = s.admit(super::super::tests::spec(192, 64)).unwrap();
+        let pages1 = s.request(h1).unwrap().reserved_pages.clone();
+        assert!(!pages1.is_empty());
+        assert!(
+            pages1.iter().all(|p| (8..16).contains(&p.0)),
+            "expected allocation strictly in lowest active elastic band [8..16), got {pages1:?}"
+        );
+        // All 8 base_kv pages [0..8) remain free, so shared aliased snapshots stay immediately usable.
+        for p in 0..8u32 {
+            assert!(
+                s.free_pages.contains(&PageId(p)),
+                "base_kv page {p} should remain free while elastic band k=0 has space"
+            );
+        }
+        // Top band k=1 [16..24) drains with ZERO occupied pages and ZERO GPU DtoD relocations!
+        s.begin_drain_elastic_band(1, 100).unwrap();
+        assert_eq!(
+            s.band_occupied_pages(1),
+            0,
+            "top band k=1 must stay empty while k=0 absorbs allocations (0 DtoD relocations)"
+        );
+        let plan = s.plan_relocate_elastic_band(1).unwrap();
+        assert_eq!(plan.relocated_pages(), 0);
+        s.finish_drain_elastic_band(1).unwrap();
+
+        // Fill remaining pages of band k=0 [8..16) and verify seamless fallback into base_kv [0..8).
+        let h2 = s.admit(super::super::tests::spec(320, 64)).unwrap();
+        let pages2 = s.request(h2).unwrap().reserved_pages.clone();
+        assert!(
+            pages2.iter().any(|p| p.0 < 8),
+            "expected fallback into base_kv [0..8) once active elastic bands fill, got {pages2:?}"
+        );
+    }
+
+    #[test]
+    fn ergo_exl3_ep8_17_band_quantum_1_straddling_shrink_and_grow() {
+        // Exact Mia-AiLab EXL3 EP8 topology: 32 local experts, S in [12..29], 17 bands x 1 slot,
+        // unequal w13(8 MiB)+w2(12 MiB)=20 MiB/slot/L -> 1,260 MiB/band -> straddling KV pages
+        // (1,260 MiB / 851,968 B = 1,550.77 pages/band) plus dedicated staging snapshot rows.
+        // Scaled down to 17 bands of 4.5-like straddling ranges (overlap by 1 page on every boundary)
+        // with base_kv = [0..16), 4 dedicated snapshots + 2 aliased snapshots in [0..8).
+        let base_pages = 16u32;
+        let mut bands = Vec::with_capacity(17);
+        let mut cursor = base_pages;
+        for k in 0..17u32 {
+            let band_id = 16 - k;
+            let lo = cursor;
+            let hi = cursor + 5; // 5 pages span; next band starts at hi - 1 (straddling boundary!)
+            bands.push(crate::execution::ElasticBandSpec {
+                band_id,
+                slot_start: 12 + band_id,
+                slot_end: 12 + band_id + 1,
+                kv_pages: lo..hi,
+            });
+            cursor = hi - 1;
+        }
+        let total_pages = bands.last().unwrap().kv_pages.end;
+        let mut s = super::super::tests::scheduler(8, total_pages, 6);
+        let aliases = vec![0..0, 0..0, 0..0, 0..0, 0..4, 4..8];
+        s.share_snapshot_pages_with_dedicated(&aliases, 4).unwrap();
+        // Start at S = 29 (all 17 bands ExpertsOwned -> only base_kv [0..16) free).
+        s.configure_elastic_bands(&bands, 29).unwrap();
+        assert_eq!(s.free_pages.len(), base_pages as usize);
+        // Every straddling page shared by band k and k+1 has refcount == 2.
+        for pair in bands.windows(2) {
+            let straddle = pair[1].kv_pages.start;
+            assert_eq!(pair[0].kv_pages.end, straddle + 1);
+            assert_eq!(s.page_elastic_refs[straddle as usize], 2);
+        }
+
+        // Shrink 29 -> 28 (unlock band 0 = band_id 16): straddling upper page stays locked (refcount 2->1)!
+        s.unlock_elastic_band(0);
+        let first_straddle = bands[1].kv_pages.start;
+        assert_eq!(s.page_elastic_refs[first_straddle as usize], 1);
+        assert!(!s.free_pages.contains(&PageId(first_straddle)));
+        assert_eq!(s.free_pages.len(), (base_pages + 4) as usize);
+
+        // Shrink all remaining 16 bands (28 -> 12): every single page becomes free (0 leaks).
+        for idx in 1..17 {
+            s.unlock_elastic_band(idx);
+        }
+        assert_eq!(s.free_pages.len(), total_pages as usize);
+        assert!(s.page_elastic_refs.iter().all(|&r| r == 0));
+
+        // Grow all 17 bands back in reverse order (12 -> 29): cleanly restores base_kv-only free set.
+        for idx in (0..17).rev() {
+            s.begin_drain_elastic_band(idx, 100 + idx as u64).unwrap();
+            assert_eq!(s.band_occupied_pages(idx), 0);
+            s.finish_drain_elastic_band(idx).unwrap();
+        }
+        assert_eq!(s.free_pages.len(), base_pages as usize);
     }
 }

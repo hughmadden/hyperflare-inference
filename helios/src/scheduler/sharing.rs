@@ -253,6 +253,39 @@ impl RequestScheduler {
         });
         self.projected_fits(&backing, &retiring, decode + pages, snapshots)
     }
+
+    /// Whether pinning `id` for local host copy-out is safe without blocking `next`.
+    ///
+    /// Returns `true` whenever `export_fits(id, next)` holds. When GPU KV is already
+    /// saturated by other active requests so `next` cannot fit even without pinning `id`,
+    /// allows copy-out when either `id` is already pinned by a live request (zero extra
+    /// GPU pages or snapshots locked) or `export_fits(id, None)` holds (active decoders
+    /// retain their growth headroom).
+    pub fn export_allowed_for_offload(
+        &self,
+        id: CheckpointId,
+        next: Option<NextAdmission>,
+    ) -> bool {
+        if self.export_fits(id, next) {
+            return true;
+        }
+        if self.cache.checkpoint(id).is_ok_and(|node| node.pin_count() > 0) {
+            return true;
+        }
+        let Some(next) = next else {
+            return false;
+        };
+        let decode = self.decode_growth_pages();
+        let pages =
+            self.admission_pages(next.prompt_tokens, next.max_new_tokens, next.growable, 0);
+        let unpinned = self.cache.reclaimable_all();
+        let (unpinned_backing, unpinned_retiring) = self.pending_backing(&unpinned);
+        if self.projected_fits(&unpinned_backing, &unpinned_retiring, decode + pages, 1) {
+            // Evicting `id` would immediately admit `next` — defer copy-out so we never block `next`.
+            return false;
+        }
+        self.export_fits(id, None)
+    }
 }
 
 #[cfg(test)]

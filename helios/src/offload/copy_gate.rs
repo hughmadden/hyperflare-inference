@@ -33,6 +33,26 @@ pub const PEER_GRAPH_GATE_TIMEOUT: Duration = Duration::from_secs(120);
 /// keeping prefill bursts prioritized.
 const MAX_PEER_STREAK_WHILE_OFFLOAD_WAITING: usize = 4;
 
+/// Maximum wall-clock wait for a blocked offload batch before the gate yields
+/// an offload lease as soon as active peer-copy graphs drain.
+/// Prevents multi-second cold prefill chunks (3-5 s each) from starving a ~20 ms
+/// Selene DRAM restore across 4x chunk durations (~15-20 s), while leaving
+/// fast decode steps (17-48 ms) on single-wave turns.
+const MAX_OFFLOAD_WAIT_BEFORE_YIELD: Duration = Duration::from_millis(50);
+
+/// Time-bounded offload lease granted when an offload batch waited at least
+/// [`MAX_OFFLOAD_WAIT_BEFORE_YIELD`] behind a long peer-copy graph (e.g. a
+/// multi-second cold prefill chunk). Allows a full multi-window (~65k, 8-window)
+/// Selene DRAM restore to complete cleanly between two cold chunks (<0.5% cold
+/// overhead) rather than starving one 64-page window per chunk.
+const OFFLOAD_LONG_WAVE_BUDGET: Duration = Duration::from_millis(40);
+
+/// Short idle grace inside an active [`OFFLOAD_LONG_WAVE_BUDGET`] window so
+/// Selene can submit the next 64-page window of an in-flight restore without
+/// losing the lease, while letting a waiting peer graph resume promptly once
+/// all restore windows finish.
+const OFFLOAD_WAVE_IDLE_GRACE: Duration = Duration::from_millis(4);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Turn {
     #[default]
@@ -40,27 +60,141 @@ enum Turn {
     Offload,
 }
 
-#[derive(Default, Debug)]
+/// Resolve the optional long-wave offload lease budget when elastic cold-expert
+/// decode pacing is active (`current_slots < max_slots` with active decode).
+///
+/// Defaults to `None` (`0 ms`): suppresses the 40 ms continuous long-wave lease
+/// and bounds each offload turn to a single concurrent 64-page window per rank
+/// (~2.5 ms) so Selene DRAM restores do not starve concurrent zero-copy `W_host`
+/// PCIe reads on Mia-AiLab EXL3 EP8. Set `FLARE_COPY_GATE_ELASTIC_COLD_MAX_WAVE_MS`
+/// to a positive millisecond value to allow a shorter bounded lease, or `"off"` to
+/// keep the standard 40 ms long-wave budget.
+fn configured_elastic_cold_long_wave_budget() -> Option<Duration> {
+    match std::env::var("FLARE_COPY_GATE_ELASTIC_COLD_MAX_WAVE_MS") {
+        Ok(raw) => {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            if matches!(trimmed.as_str(), "off" | "none" | "unlimited" | "false") {
+                return Some(OFFLOAD_LONG_WAVE_BUDGET);
+            }
+            match trimmed.parse::<u64>() {
+                Ok(0) => None,
+                Ok(ms) => Some(Duration::from_millis(ms).min(OFFLOAD_LONG_WAVE_BUDGET)),
+                Err(_) => None,
+            }
+        }
+        Err(_) => None,
+    }
+}
+
+#[derive(Debug)]
 struct State {
     peer_graphs_active: usize,
     peer_graphs_waiting: usize,
     offload_batches_active: usize,
     offload_batches_waiting: usize,
+    offload_waiting_since: Option<Instant>,
     peer_entries_while_offload_waiting: usize,
     turn: Turn,
     offload_wave_remaining: usize,
+    offload_wave_deadline: Option<Instant>,
+    offload_wave_idle_since: Option<Instant>,
+    /// True while an Elastic VMM core has cold experts (`current_slots < max_slots`)
+    /// and active decode without pending prefill chunks, bounding offload turns to
+    /// single-window bursts so Selene H2D does not starve concurrent `W_host` reads.
+    elastic_cold_decode_pacing: bool,
+    elastic_cold_long_wave_budget: Option<Duration>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            peer_graphs_active: 0,
+            peer_graphs_waiting: 0,
+            offload_batches_active: 0,
+            offload_batches_waiting: 0,
+            offload_waiting_since: None,
+            peer_entries_while_offload_waiting: 0,
+            turn: Turn::Peer,
+            offload_wave_remaining: 0,
+            offload_wave_deadline: None,
+            offload_wave_idle_since: None,
+            elastic_cold_decode_pacing: false,
+            elastic_cold_long_wave_budget: configured_elastic_cold_long_wave_budget(),
+        }
+    }
 }
 
 impl State {
-    fn maybe_arm_offload_wave(&mut self) -> bool {
-        if self.peer_graphs_active == 0
-            && self.turn == Turn::Peer
-            && self.offload_batches_waiting > 0
-            && self.peer_entries_while_offload_waiting >= MAX_PEER_STREAK_WHILE_OFFLOAD_WAITING
+    fn offload_wait_exceeded(&self) -> bool {
+        self.offload_waiting_since
+            .is_some_and(|since| since.elapsed() >= MAX_OFFLOAD_WAIT_BEFORE_YIELD)
+    }
+
+    fn offload_earned_turn(&self) -> bool {
+        self.offload_batches_waiting > 0
+            && (self.peer_entries_while_offload_waiting >= MAX_PEER_STREAK_WHILE_OFFLOAD_WAITING
+                || self.offload_wait_exceeded())
+    }
+
+    fn offload_long_wave_active(&self, now: Instant) -> bool {
+        if self.turn != Turn::Offload {
+            return false;
+        }
+        let Some(deadline) = self.offload_wave_deadline else {
+            return false;
+        };
+        if now >= deadline {
+            return false;
+        }
+        if self.offload_batches_active > 0 || self.offload_batches_waiting > 0 {
+            return true;
+        }
+        self.offload_wave_idle_since
+            .is_none_or(|idle| now.saturating_duration_since(idle) < OFFLOAD_WAVE_IDLE_GRACE)
+    }
+
+    fn offload_wave_open(&self, now: Instant) -> bool {
+        self.turn == Turn::Offload
+            && (self.offload_wave_remaining > 0 || self.offload_long_wave_active(now))
+    }
+
+    fn offload_wave_next_expiry(&self) -> Option<Instant> {
+        if self.turn != Turn::Offload {
+            return None;
+        }
+        let deadline = self.offload_wave_deadline?;
+        if self.offload_batches_active == 0 && self.offload_batches_waiting == 0
+            && let Some(idle) = self.offload_wave_idle_since
         {
+            return Some(deadline.min(idle + OFFLOAD_WAVE_IDLE_GRACE));
+        }
+        Some(deadline)
+    }
+
+    fn clear_offload_wave(&mut self) {
+        self.turn = Turn::Peer;
+        self.offload_wave_remaining = 0;
+        self.offload_wave_deadline = None;
+        self.offload_wave_idle_since = None;
+    }
+
+    fn maybe_arm_offload_wave(&mut self) -> bool {
+        if self.peer_graphs_active == 0 && self.turn == Turn::Peer && self.offload_earned_turn() {
+            let long_wait = self.offload_wait_exceeded();
             self.turn = Turn::Offload;
             self.offload_wave_remaining = self.offload_batches_waiting;
+            let long_wave_budget = if self.elastic_cold_decode_pacing {
+                self.elastic_cold_long_wave_budget
+            } else {
+                Some(OFFLOAD_LONG_WAVE_BUDGET)
+            };
+            self.offload_wave_deadline = long_wait
+                .then_some(long_wave_budget)
+                .flatten()
+                .map(|budget| Instant::now() + budget);
+            self.offload_wave_idle_since = None;
             self.peer_entries_while_offload_waiting = 0;
+            self.offload_waiting_since = None;
             true
         } else {
             false
@@ -88,15 +222,25 @@ impl CopyEngineGate {
         Self::default()
     }
 
+    /// Enable or disable single-window offload pacing when Elastic VMM has cold
+    /// experts (`current_slots < max_slots`) under active decode.
+    pub fn set_elastic_cold_decode_pacing(&self, enabled: bool) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.elastic_cold_decode_pacing = enabled;
+    }
+
+    /// Whether Elastic VMM cold-expert decode pacing is currently active.
+    pub fn elastic_cold_decode_pacing(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.elastic_cold_decode_pacing
+    }
+
     /// True when waiting offload batches have earned the next Copy Engine turn so
     /// a pipelined executor should pause submitting additional frames until active
     /// peer-copy frames drain to zero.
     pub fn should_yield_to_offload(&self) -> bool {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.turn == Turn::Offload
-            || (state.offload_batches_waiting > 0
-                && state.peer_entries_while_offload_waiting
-                    >= MAX_PEER_STREAK_WHILE_OFFLOAD_WAITING)
+        state.offload_wave_open(Instant::now()) || state.offload_earned_turn()
     }
 
     /// Wait up to [`PEER_GRAPH_GATE_TIMEOUT`] for any in-flight offload Copy Engine
@@ -117,17 +261,19 @@ impl CopyEngineGate {
         }
         // Only wait for an offload turn when no peer graph is currently active so
         // a single-threaded pipelined caller can never self-deadlock on its own frame.
-        let needs_wait = |s: &State| {
+        let needs_wait = |s: &State, now: Instant| {
             s.offload_batches_active > 0
-                || (s.peer_graphs_active == 0
-                    && s.turn == Turn::Offload
-                    && s.offload_wave_remaining > 0)
+                || (s.peer_graphs_active == 0 && s.offload_wave_open(now))
         };
-        if needs_wait(&state) {
+        if needs_wait(&state, Instant::now()) {
             state.peer_graphs_waiting += 1;
             let deadline = Instant::now() + timeout;
-            while needs_wait(&state) {
-                let remaining = deadline.saturating_duration_since(Instant::now());
+            loop {
+                let now = Instant::now();
+                if !needs_wait(&state, now) {
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(now);
                 if remaining.is_zero() {
                     state.peer_graphs_waiting = state.peer_graphs_waiting.saturating_sub(1);
                     if state.peer_graphs_waiting == 0 {
@@ -145,18 +291,26 @@ impl CopyEngineGate {
                         ),
                     ));
                 }
-                let (guard, wait_res) = self
-                    .changed
-                    .wait_timeout(state, remaining)
-                    .unwrap_or_else(|e| e.into_inner());
-                state = guard;
-                if wait_res.timed_out() && needs_wait(&state) {
+                let wait_step = if state.offload_batches_active == 0 {
+                    state
+                        .offload_wave_next_expiry()
+                        .map(|expiry| remaining.min(expiry.saturating_duration_since(now)))
+                        .unwrap_or(remaining)
+                } else {
+                    remaining
+                };
+                if wait_step.is_zero() {
                     continue;
                 }
+                let (guard, _) = self
+                    .changed
+                    .wait_timeout(state, wait_step)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = guard;
             }
             state.peer_graphs_waiting = state.peer_graphs_waiting.saturating_sub(1);
         }
-        state.turn = Turn::Peer;
+        state.clear_offload_wave();
         if state.offload_batches_waiting > 0 {
             state.peer_entries_while_offload_waiting += 1;
         } else {
@@ -168,17 +322,19 @@ impl CopyEngineGate {
         })
     }
 
-    fn offload_must_wait(s: &State) -> bool {
-        s.peer_graphs_active > 0
-            || (s.peer_graphs_waiting > 0
-                && !(s.turn == Turn::Offload && s.offload_wave_remaining > 0))
+    fn offload_must_wait(s: &State, now: Instant) -> bool {
+        s.peer_graphs_active > 0 || (s.peer_graphs_waiting > 0 && !s.offload_wave_open(now))
     }
 
     fn take_offload_lease(&self, state: &mut State) -> OffloadBatchGuard<'_> {
-        if state.turn == Turn::Offload && state.offload_wave_remaining > 0 {
-            state.offload_wave_remaining -= 1;
-            if state.offload_wave_remaining == 0 {
-                state.turn = Turn::Peer;
+        let now = Instant::now();
+        state.offload_wave_idle_since = None;
+        if state.turn == Turn::Offload {
+            if state.offload_wave_remaining > 0 {
+                state.offload_wave_remaining -= 1;
+            }
+            if state.offload_wave_remaining == 0 && !state.offload_long_wave_active(now) {
+                state.clear_offload_wave();
             }
         }
         state.offload_batches_active += 1;
@@ -189,12 +345,18 @@ impl CopyEngineGate {
     /// returning the active offload batch lease.
     pub fn enter_offload_batch(&self) -> OffloadBatchGuard<'_> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if Self::offload_must_wait(&state) {
+        if Self::offload_must_wait(&state, Instant::now()) {
+            if state.offload_waiting_since.is_none() {
+                state.offload_waiting_since = Some(Instant::now());
+            }
             state.offload_batches_waiting += 1;
-            while Self::offload_must_wait(&state) {
+            while Self::offload_must_wait(&state, Instant::now()) {
                 state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
             }
             state.offload_batches_waiting = state.offload_batches_waiting.saturating_sub(1);
+            if state.offload_batches_waiting == 0 {
+                state.offload_waiting_since = None;
+            }
         }
         self.take_offload_lease(&mut state)
     }
@@ -203,7 +365,7 @@ impl CopyEngineGate {
     /// entry; returns `None` without waiting or mutating wait/wave counters otherwise.
     pub fn try_enter_offload_batch(&self) -> Option<OffloadBatchGuard<'_>> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if Self::offload_must_wait(&state) {
+        if Self::offload_must_wait(&state, Instant::now()) {
             return None;
         }
         Some(self.take_offload_lease(&mut state))
@@ -224,8 +386,9 @@ impl Drop for PeerGraphGuard {
         if state.peer_graphs_active == 0 {
             if !state.maybe_arm_offload_wave() && state.offload_batches_waiting == 0 {
                 state.peer_entries_while_offload_waiting = 0;
-                if state.offload_wave_remaining == 0 {
-                    state.turn = Turn::Peer;
+                state.offload_waiting_since = None;
+                if !state.offload_wave_open(Instant::now()) {
+                    state.clear_offload_wave();
                 }
             }
             self.gate.changed.notify_all();
@@ -245,6 +408,12 @@ impl Drop for OffloadBatchGuard<'_> {
         let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
         state.offload_batches_active = state.offload_batches_active.saturating_sub(1);
         if state.offload_batches_active == 0 {
+            if state.turn == Turn::Offload
+                && state.offload_wave_deadline.is_some()
+                && state.offload_batches_waiting == 0
+            {
+                state.offload_wave_idle_since = Some(Instant::now());
+            }
             self.gate.changed.notify_all();
         }
     }
@@ -697,5 +866,215 @@ mod tests {
             assert_eq!(state.offload_batches_waiting, 0);
             state.peer_graphs_waiting = 0;
         }
+    }
+    #[test]
+    fn long_peer_graph_exceeding_wait_budget_yields_after_one_graph() {
+        let gate = Arc::new(CopyEngineGate::new());
+        let first_peer = gate.enter_peer_graph().unwrap();
+
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let gate_offload = Arc::clone(&gate);
+        let worker = std::thread::spawn(move || {
+            waiting_tx.send(()).unwrap();
+            let _guard = gate_offload.enter_offload_batch();
+            entered_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        });
+        waiting_rx.recv().unwrap();
+        // Wait past MAX_OFFLOAD_WAIT_BEFORE_YIELD (50 ms) while ONLY 1 peer graph runs
+        // (simulating a multi-second cold prefill chunk with peer_entries_while_offload_waiting == 0).
+        std::thread::sleep(Duration::from_millis(65));
+        assert!(
+            gate.should_yield_to_offload(),
+            "long peer graph exceeding 50 ms offload wait budget must signal yield immediately"
+        );
+        // Dropping the single peer graph immediately arms the offload wave so offload enters
+        // ahead of any second peer graph.
+        drop(first_peer);
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("offload batch must enter immediately after long peer graph completes");
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn long_wait_offload_wave_drains_multiple_windows_then_yields_back_to_peer() {
+        let gate = Arc::new(CopyEngineGate::new());
+        let first_peer = gate.enter_peer_graph().unwrap();
+
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        let (win1_tx, win1_rx) = std::sync::mpsc::channel();
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let windows_completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peer2_entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let gate_offload = Arc::clone(&gate);
+        let wins_c = Arc::clone(&windows_completed);
+        let peer2_c = Arc::clone(&peer2_entered);
+        let worker = std::thread::spawn(move || {
+            waiting_tx.send(()).unwrap();
+            // Window 1 enters as soon as first_peer drains; hold it briefly until peer2 is
+            // confirmed queued on the gate, then run windows 2..=6 back-to-back inside the
+            // same 40 ms long-wave lease without peer2 preempting mid-restore.
+            for win in 0..6 {
+                let _guard = gate_offload.enter_offload_batch();
+                if win == 0 {
+                    win1_tx.send(()).unwrap();
+                    proceed_rx.recv().unwrap();
+                }
+                assert!(
+                    !peer2_c.load(std::sync::atomic::Ordering::Acquire),
+                    "second peer graph must not preempt multi-window long-wait offload lease (win={win})"
+                );
+                wins_c.fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
+            done_tx.send(()).unwrap();
+        });
+
+        waiting_rx.recv().unwrap();
+        // Wait until worker is queued behind first_peer, then exceed MAX_OFFLOAD_WAIT_BEFORE_YIELD (50 ms).
+        let wait_q = Instant::now() + Duration::from_secs(1);
+        while gate.state.lock().unwrap().offload_batches_waiting == 0 && Instant::now() < wait_q {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(65));
+        assert!(gate.should_yield_to_offload());
+
+        // Drain first_peer cleanly (mirroring ThreadedExecutor yielding to offload before next frame).
+        drop(first_peer);
+        win1_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("window 1 must enter immediately after first_peer drains");
+
+        // Now launch peer2 while window 1 is active so peer2 is guaranteed to block waiting
+        // (`peer_graphs_waiting == 1`) throughout windows 1..=6.
+        let gate_peer2 = Arc::clone(&gate);
+        let peer2_flag = Arc::clone(&peer2_entered);
+        let (peer2_tx, peer2_rx) = std::sync::mpsc::channel();
+        let peer2 = std::thread::spawn(move || {
+            let _g = gate_peer2.enter_peer_graph().unwrap();
+            peer2_flag.store(true, std::sync::atomic::Ordering::Release);
+            peer2_tx.send(Instant::now()).unwrap();
+        });
+        let wait_p2 = Instant::now() + Duration::from_secs(1);
+        while gate.state.lock().unwrap().peer_graphs_waiting == 0 && Instant::now() < wait_p2 {
+            std::thread::yield_now();
+        }
+        assert_eq!(gate.state.lock().unwrap().peer_graphs_waiting, 1);
+
+        // Release window 1 -> windows 2..=6 must ALL complete inside the long-wave lease before peer2.
+        proceed_tx.send(()).unwrap();
+
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("all 6 offload windows must complete in one long-wait lease");
+        let after_offload = Instant::now();
+        let peer2_at = peer2_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("peer2 must enter promptly after offload idle grace");
+        assert_eq!(
+            windows_completed.load(std::sync::atomic::Ordering::Acquire),
+            6
+        );
+        assert!(
+            peer2_at.saturating_duration_since(after_offload) < Duration::from_millis(100),
+            "peer2 took too long after offload finished: {:?}",
+            peer2_at.saturating_duration_since(after_offload)
+        );
+        worker.join().unwrap();
+        peer2.join().unwrap();
+    }
+
+    #[test]
+    fn long_wait_offload_wave_caps_at_budget_so_peer_cannot_starve() {
+        let gate = Arc::new(CopyEngineGate::new());
+        let first_peer = gate.enter_peer_graph().unwrap();
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        let gate_offload = Arc::clone(&gate);
+        let stop_c = Arc::clone(&stop);
+        let worker = std::thread::spawn(move || {
+            waiting_tx.send(()).unwrap();
+            while !stop_c.load(std::sync::atomic::Ordering::Acquire) {
+                let _guard = gate_offload.enter_offload_batch();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+
+        waiting_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(65));
+        let start = Instant::now();
+        drop(first_peer);
+
+        // Even under continuous offload windows, peer graph must reclaim the gate
+        // right after OFFLOAD_LONG_WAVE_BUDGET (40 ms) + one active 2 ms batch.
+        let second_peer = gate.enter_peer_graph_timeout(Duration::from_millis(500)).unwrap();
+        let waited = start.elapsed();
+        assert!(
+            waited < Duration::from_millis(250),
+            "peer graph waited {waited:?}, exceeding bounded long-wave lease"
+        );
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        drop(second_peer);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn elastic_cold_decode_pacing_caps_offload_turn_to_single_window_without_long_lease() {
+        let gate = Arc::new(CopyEngineGate::new());
+        // Force deterministic 0 ms cold-decode long-wave budget regardless of host env.
+        {
+            let mut st = gate.state.lock().unwrap();
+            st.elastic_cold_long_wave_budget = None;
+        }
+        gate.set_elastic_cold_decode_pacing(true);
+        assert!(gate.elastic_cold_decode_pacing());
+
+        let first_peer = gate.enter_peer_graph().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let batches_before_second_peer = Arc::new(AtomicUsize::new(0));
+        let second_peer_entered = Arc::new(AtomicBool::new(false));
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+
+        let gate_offload = Arc::clone(&gate);
+        let stop_c = Arc::clone(&stop);
+        let batches_c = Arc::clone(&batches_before_second_peer);
+        let entered_c = Arc::clone(&second_peer_entered);
+        let worker = thread::spawn(move || {
+            waiting_tx.send(()).unwrap();
+            while !stop_c.load(Ordering::Acquire) {
+                let _guard = gate_offload.enter_offload_batch();
+                if !entered_c.load(Ordering::Acquire) {
+                    batches_c.fetch_add(1, Ordering::Relaxed);
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+        });
+
+        waiting_rx.recv().unwrap();
+        // Exceed MAX_OFFLOAD_WAIT_BEFORE_YIELD (50 ms) to trigger long_wait == true.
+        thread::sleep(Duration::from_millis(65));
+        let start = Instant::now();
+        drop(first_peer);
+
+        // Under cold-decode pacing, long_wait must NOT arm the 40 ms continuous lease:
+        // second_peer must reclaim the gate right after 1 offload batch (~2 ms, well < 30 ms).
+        let second_peer = gate.enter_peer_graph_timeout(Duration::from_millis(500)).unwrap();
+        second_peer_entered.store(true, Ordering::Release);
+        let waited = start.elapsed();
+        let count = batches_before_second_peer.load(Ordering::Relaxed);
+        assert!(
+            count <= 2 && waited < Duration::from_millis(35),
+            "expected single-window offload turn under elastic cold-decode pacing (batches={count}, waited={waited:?})"
+        );
+        stop.store(true, Ordering::Release);
+        drop(second_peer);
+        worker.join().unwrap();
+
+        gate.set_elastic_cold_decode_pacing(false);
+        assert!(!gate.elastic_cold_decode_pacing());
     }
 }

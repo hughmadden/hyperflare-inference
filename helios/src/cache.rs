@@ -1120,6 +1120,11 @@ impl PrefixCheckpointCache {
         Ok(self.reclaimable(&self.chain(id)?))
     }
 
+    /// Storage reclaimable from the cache without pinning any additional checkpoint.
+    pub fn reclaimable_all(&self) -> Reclaimable {
+        self.reclaimable(&[])
+    }
+
     fn reclaimable(&self, chain: &[CheckpointId]) -> Reclaimable {
         let pinned = |node: &Checkpoint| node.pins + u64::from(chain.contains(&node.id));
         let direct =

@@ -649,7 +649,7 @@ pub(super) fn sampling_parameters(
         .top_k
         .unwrap_or_else(|| SamplingRange::fixed(defaults.top_k));
     let sampling = SamplingParameters {
-        seed: integer(object, "seed", defaults.seed)?,
+        seed: optional_seed(object)?,
         temperature: sampling_number(
             object,
             "temperature",
@@ -719,18 +719,41 @@ fn sampling_number(
         .unwrap_or(Ok(default))
 }
 
-fn integer(object: &Map<String, Value>, name: &str, default: u64) -> Result<u64> {
-    object
-        .get(name)
-        .map(|v| {
-            v.as_u64().ok_or_else(|| {
-                Error::admission(
-                    AdmissionError::Invalid,
-                    format!("{name} must be a nonnegative integer"),
-                )
-            })
-        })
-        .unwrap_or(Ok(default))
+fn next_random_seed() -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static STATE: OnceLock<AtomicU64> = OnceLock::new();
+    let counter = STATE.get_or_init(|| {
+        let mut hasher = RandomState::new().build_hasher();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        hasher.write_u64(nanos);
+        hasher.write_u32(std::process::id());
+        AtomicU64::new(hasher.finish())
+    });
+    let mut z = counter
+        .fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed)
+        .wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn optional_seed(object: &Map<String, Value>) -> Result<u64> {
+    match object.get("seed") {
+        None | Some(Value::Null) => Ok(next_random_seed()),
+        Some(v) => v.as_u64().ok_or_else(|| {
+            Error::admission(
+                AdmissionError::Invalid,
+                "seed must be a nonnegative integer",
+            )
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -1116,6 +1139,43 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn omitted_and_null_seed_generate_distinct_entropy_while_explicit_seed_stays_deterministic() {
+        let defaults = SamplingParameters::default();
+        let ranges = SamplingRanges::default();
+        let empty = Map::new();
+        let null_seed = serde_json::json!({"seed": null});
+        let zero_seed = serde_json::json!({"seed": 0});
+        let fixed_seed = serde_json::json!({"seed": 42});
+
+        let mut unseeded = std::collections::HashSet::new();
+        for _ in 0..16 {
+            unseeded.insert(sampling_parameters(&empty, &defaults, &ranges).unwrap().seed);
+            unseeded.insert(
+                sampling_parameters(null_seed.as_object().unwrap(), &defaults, &ranges)
+                    .unwrap()
+                    .seed,
+            );
+        }
+        assert_eq!(
+            unseeded.len(),
+            32,
+            "omitted and null seeds must produce fresh distinct per-request entropy"
+        );
+        assert_eq!(
+            sampling_parameters(zero_seed.as_object().unwrap(), &defaults, &ranges)
+                .unwrap()
+                .seed,
+            0
+        );
+        assert_eq!(
+            sampling_parameters(fixed_seed.as_object().unwrap(), &defaults, &ranges)
+                .unwrap()
+                .seed,
+            42
+        );
     }
 }
 

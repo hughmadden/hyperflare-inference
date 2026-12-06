@@ -427,6 +427,45 @@ fn capture_growth(
     host_share.checked_add(extra.div_ceil(512))
 }
 
+/// Number of dedicated, non-aliased continuation snapshot staging rows to back
+/// directly in `fixed_bytes` so host-offload checkpoints can always capture and
+/// stream out to Selene DRAM even when GPU KV (or base KV under Elastic VMM) is
+/// 100% saturated.
+///
+/// Under Elastic VMM, all shared aliased snapshot rows can only alias base KV
+/// pages (never elastic bands), which saturate as soon as >= 3 long requests run
+/// concurrently while elastic KV still has thousands of free pages. In that mode
+/// because elastic-first private KV allocation keeps `base_kv` unpinned until
+/// active requests overflow the unlocked elastic bands into `base_kv`, we default
+/// Elastic cores scale default dedicated staging rows by
+/// `min(active.clamp(16, 32), (base_kv_pages / 96).max(16))` when `base_kv_pages`
+/// is known (giving Mia-AiLab EXL3 `S=29` ~16-20 rows instead of 32, preserving
+/// ~80-136 MiB/GPU of S=29 base KV while keeping >=16 unaliased staging rows).
+/// Non-elastic offload-enabled cores default to `active.clamp(16, 24)` (avoiding
+/// the 8-row staging bottleneck at C=24..32 on EXLR8), and 0 when offload is
+/// disabled. Always overridable via `FLARE_DEDICATED_SNAPSHOT_ROWS`.
+fn configured_dedicated_snapshot_rows(
+    offload_enabled: bool,
+    elastic_enabled: bool,
+    active: u64,
+    base_kv_pages: Option<u64>,
+) -> (u64, bool) {
+    if let Ok(raw) = std::env::var("FLARE_DEDICATED_SNAPSHOT_ROWS")
+        && let Ok(parsed) = raw.trim().parse::<u64>()
+    {
+        return (parsed, true);
+    }
+    if !offload_enabled {
+        (0, false)
+    } else if elastic_enabled {
+        let upper = active.clamp(16, 32);
+        let scaled = base_kv_pages.map_or(upper, |pages| upper.min((pages / 96).max(16)));
+        (scaled, false)
+    } else {
+        (active.clamp(16, 24), false)
+    }
+}
+
 fn capacities(
     cores: &[Core],
     available: &[u64],
@@ -436,6 +475,32 @@ fn capacities(
     page_limit: Option<PageLimit>,
     capture_growth: impl Fn(usize, u64) -> Option<u64>,
 ) -> Result<(u64, u64, u64)> {
+    let (rows, pages, cached, _) = capacities_with_dedicated(
+        cores,
+        available,
+        active,
+        width,
+        page_tokens,
+        page_limit,
+        0,
+        0,
+        capture_growth,
+    )?;
+    Ok((rows, pages, cached))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capacities_with_dedicated(
+    cores: &[Core],
+    available: &[u64],
+    active: u64,
+    width: u64,
+    page_tokens: u64,
+    page_limit: Option<PageLimit>,
+    requested_dedicated: u64,
+    dedicated_base_page_floor: u64,
+    capture_growth: impl Fn(usize, u64) -> Option<u64>,
+) -> Result<(u64, u64, u64, u64)> {
     if cores.len() != available.len()
         || cores.is_empty()
         || !(1..=64).contains(&active)
@@ -519,16 +584,35 @@ fn capacities(
             )));
         }
     }
+    // Clamp dedicated staging snapshot rows so they never exceed virtual row extent,
+    // prevent minimum_pages from fitting on tight budgets, or erode an auto-guarded
+    // base KV floor (e.g. >= 1,024 pages for 128k at max expert cache on Elastic VMM).
+    let dedicated_min_pages = {
+        let guarded = dedicated_base_page_floor
+            .max(minimum_pages)
+            .min(maximum_pages);
+        if guarded > minimum_pages && fits(execution, guarded) {
+            guarded
+        } else {
+            minimum_pages
+        }
+    };
+    let mut dedicated = requested_dedicated.min(cached);
+    while dedicated > 0 && !fits(execution + dedicated, dedicated_min_pages) {
+        dedicated -= 1;
+    }
+    let fixed_rows = execution + dedicated;
     let (mut low, mut high) = (minimum_pages, maximum_pages);
     while low < high {
         let mid = low + (high - low).div_ceil(2);
-        if fits(execution, mid) {
+        if fits(fixed_rows, mid) {
             low = mid;
         } else {
             high = mid - 1;
         }
     }
-    // Snapshot virtual rows alias KV backing; they do not consume another physical budget.
+    // Dedicated snapshot rows live in `fixed_rows`; additional snapshot virtual rows alias
+    // KV backing so they do not consume another physical budget.
     for core in cores {
         let row = core
             .allocations
@@ -566,13 +650,13 @@ fn capacities(
             })
             .map(|(a, s)| (low * s.unit_bytes).div_ceil(a.alignment as u64) * a.alignment as u64)
             .sum();
-        let mapped = bytes(core, 0, execution)? + borrowed;
+        let mapped = bytes(core, 0, fixed_rows)? + borrowed;
         cached = cached.min(mapped / unit - execution);
-        while cached > 0 && bytes(core, 0, execution + cached)? > mapped {
+        while cached > dedicated && bytes(core, 0, execution + cached)? > mapped {
             cached -= 1;
         }
     }
-    Ok((execution + cached, low, cached))
+    Ok((execution + cached, low, cached, dedicated))
 }
 
 struct ElasticCachePlan<'a> {
@@ -1140,26 +1224,58 @@ impl NativeModel {
             .as_ref()
             .map(|setup| setup.7)
             .or(ceiling);
-        let (local_rows, local_pages, _) = capacities(
+        let elastic_enabled = elastic_setup.is_some();
+        let growth_fn = |rank: usize, pages: u64| {
+            let Some(layout) = &capture_layout else {
+                return Some(0);
+            };
+            let shared = if self.ranks[rank].integrated { integrated } else { 0 };
+            capture_growth(layout, pages, tier_host, host_growth, shared)
+        };
+        let (mut requested_dedicated, explicit_dedicated) =
+            configured_dedicated_snapshot_rows(cfg.enabled(), elastic_enabled, active as u64, None);
+        if !explicit_dedicated && cfg.enabled() && elastic_enabled {
+            if let Ok((_, base_pages_est, _, _)) = capacities_with_dedicated(
+                cores,
+                &available,
+                active as u64,
+                width,
+                page_tokens,
+                planning_ceiling,
+                0,
+                0,
+                &growth_fn,
+            ) {
+                requested_dedicated = configured_dedicated_snapshot_rows(
+                    true,
+                    true,
+                    active as u64,
+                    Some(base_pages_est),
+                )
+                .0;
+            }
+        }
+        let dedicated_base_page_floor = if !explicit_dedicated && elastic_enabled {
+            1024
+        } else {
+            0
+        };
+        let (local_rows, local_pages, _, local_dedicated) = capacities_with_dedicated(
             cores,
             &available,
             active as u64,
             width,
             page_tokens,
             planning_ceiling,
-            |rank, pages| {
-                let Some(layout) = &capture_layout else {
-                    return Some(0);
-                };
-                let shared = if self.ranks[rank].integrated { integrated } else { 0 };
-                capture_growth(layout, pages, tier_host, host_growth, shared)
-            },
+            requested_dedicated,
+            dedicated_base_page_floor,
+            &growth_fn,
         )?;
         // Fewer pages only shrink KV, and fewer rows only the snapshot slots aliased into it, so
-        // the smallest capacity any rank can back fits every rank. Snapshot rows need no
-        // dedicated backing; the alias layout below rejects rows the agreed pages cannot back.
+        // the smallest capacity any rank can back fits every rank.
         let (mut rows, agreed_base_pages) = agree.caches((local_rows, local_pages))?;
         let execution = 1 + active as u64 * width;
+        let dedicated_snapshots = local_dedicated.min(rows.saturating_sub(execution));
         if rows > local_rows || agreed_base_pages > local_pages || rows < execution {
             return Err(invalid(
                 "ranks agreed on a cache capacity this rank cannot back",
@@ -1199,11 +1315,12 @@ impl NativeModel {
             let snapshot_backed_bytes =
                 (snapshot_pages_cap * plane0_unit_bytes).div_ceil(plane0_alignment)
                     * plane0_alignment;
-            // Ensure continuation snapshots alias strictly inside [0 .. snapshot_backed_bytes)
+            // Ensure aliased continuation snapshots alias strictly inside [0 .. snapshot_backed_bytes)
             // so no snapshot row can ever conflict with an elastic expert band.
+            let fixed_rows = execution + dedicated_snapshots;
             for core in cores.iter() {
-                let allowed_row_bytes = bytes(core, 0, execution)? + snapshot_backed_bytes;
-                while rows > execution && bytes(core, 0, rows)? > allowed_row_bytes {
+                let allowed_row_bytes = bytes(core, 0, fixed_rows)? + snapshot_backed_bytes;
+                while rows > fixed_rows && bytes(core, 0, rows)? > allowed_row_bytes {
                     rows -= 1;
                 }
             }
@@ -1280,18 +1397,23 @@ impl NativeModel {
         } else {
             None
         };
+        let total_snaps = rows - execution;
+        let snap_summary = if dedicated_snapshots > 0 {
+            format!(
+                "{total_snaps} snapshot slots ({dedicated_snapshots} dedicated + {} shared)",
+                total_snaps.saturating_sub(dedicated_snapshots)
+            )
+        } else {
+            format!("{total_snaps} shared snapshot slots")
+        };
         if let Some(plan) = &elastic_plan {
             summary.push_str(&format!(
-                " · {pages} max KV pages ({} base + {} elastic) · {} shared snapshot slots",
+                " · {pages} max KV pages ({} base + {} elastic) · {snap_summary}",
                 plan.elastic_start_page,
                 pages.saturating_sub(plan.elastic_start_page),
-                rows - execution
             ));
         } else {
-            summary.push_str(&format!(
-                " · {pages} KV pages · {} shared snapshot slots",
-                rows - execution
-            ));
+            summary.push_str(&format!(" · {pages} KV pages · {snap_summary}"));
         }
         progress.phase("Plan cache", None).finish(summary);
         unsafe {
@@ -1304,6 +1426,7 @@ impl NativeModel {
                 rows,
                 pages,
                 execution,
+                dedicated_snapshots,
                 &limiting,
                 elastic_plan.as_ref(),
             )?;
@@ -1322,6 +1445,7 @@ impl NativeModel {
         rows: u64,
         pages: u64,
         execution: u64,
+        dedicated_snapshots: u64,
         limiting: &str,
         elastic_plan: Option<&ElasticCachePlan<'_>>,
     ) -> Result<()> {
@@ -1348,9 +1472,10 @@ impl NativeModel {
                         .unwrap()
                         .alignment as u64
                 };
-                super::cache_memory::Layout::new(
+                super::cache_memory::Layout::new_with_dedicated(
                     geometry,
                     rows - snapshots,
+                    dedicated_snapshots,
                     &geometry
                         .planes
                         .iter()
@@ -1421,7 +1546,7 @@ impl NativeModel {
         };
         let mut gpu_bytes = 0;
         for core in cores.iter_mut() {
-            gpu_bytes += row_backing_bytes(core, rows - snapshots)?
+            gpu_bytes += row_backing_bytes(core, (rows - snapshots) + dedicated_snapshots)?
                 + elastic_plan.map_or_else(|| bytes(core, 1, pages), |plan| Ok(plan.base_bytes_aligned))?;
             for allocation in &mut core.allocations {
                 if let Some(sizing) = allocation.sizing.as_ref() {
@@ -2368,5 +2493,30 @@ mod tests {
             planned_host_future(0, input_window, source_window).unwrap(),
             input_window + source_window
         );
+    }
+
+    #[test]
+    fn dedicated_snapshot_rows_auto_size_for_elastic_offload() {
+        // Only run default-path assertions when operator did not override via env.
+        if std::env::var_os("FLARE_DEDICATED_SNAPSHOT_ROWS").is_some() {
+            return;
+        }
+        assert_eq!(configured_dedicated_snapshot_rows(false, false, 32, None), (0, false));
+        assert_eq!(configured_dedicated_snapshot_rows(false, true, 32, Some(1920)), (0, false));
+        // Non-elastic offload-enabled cores (e.g. EXLR8): active.clamp(16, 24).
+        assert_eq!(configured_dedicated_snapshot_rows(true, false, 8, None), (16, false));
+        assert_eq!(configured_dedicated_snapshot_rows(true, false, 20, None), (20, false));
+        assert_eq!(configured_dedicated_snapshot_rows(true, false, 32, None), (24, false));
+        // Elastic cores without base-page hint clamp to active.clamp(16, 32).
+        assert_eq!(configured_dedicated_snapshot_rows(true, true, 8, None), (16, false));
+        assert_eq!(configured_dedicated_snapshot_rows(true, true, 32, None), (32, false));
+        assert_eq!(configured_dedicated_snapshot_rows(true, true, 64, None), (32, false));
+        // Elastic cores with base_kv_pages scale by min(active.clamp(16, 32), (base_kv_pages / 96).max(16)):
+        // Mia-AiLab S=29 (~1,536..1,920 base pages) gets 16..20 rows instead of 32.
+        assert_eq!(configured_dedicated_snapshot_rows(true, true, 32, Some(1200)), (16, false));
+        assert_eq!(configured_dedicated_snapshot_rows(true, true, 32, Some(1632)), (17, false));
+        assert_eq!(configured_dedicated_snapshot_rows(true, true, 32, Some(1920)), (20, false));
+        // Large base-KV elastic cores still saturate at 32.
+        assert_eq!(configured_dedicated_snapshot_rows(true, true, 32, Some(4096)), (32, false));
     }
 }

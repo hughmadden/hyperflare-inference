@@ -452,6 +452,17 @@ impl Forecasts {
         self.surplus.build_table(depth)
     }
 
+    /// True once either surplus ring has reached `SURPLUS_HISTORY_CAPACITY` (256 entries),
+    /// indicating steady-state acceptance calibration is well-populated.
+    pub(super) fn surplus_history_full(&self) -> bool {
+        self.surplus.deep.len() >= SURPLUS_HISTORY_CAPACITY
+            || self.surplus.depth_one.len() >= SURPLUS_HISTORY_CAPACITY
+    }
+
+    pub(super) fn population_snapshot(&self) -> Vec<f32> {
+        self.population.clone()
+    }
+
     #[cfg(test)]
     pub(super) fn surplus_deep_entries(&self) -> usize {
         self.surplus.deep.len()

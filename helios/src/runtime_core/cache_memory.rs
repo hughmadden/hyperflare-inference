@@ -38,7 +38,6 @@ impl Chunk {
         if self.row_bytes == 0 {
             return;
         }
-        let row = geometry.row.unit_bytes;
         let unit = geometry.planes[self.plane].unit_bytes;
         let plane_bytes = geometry.page_capacity * unit;
         self.record_conflicts_bounded(geometry, execution, aliases, plane_bytes);
@@ -74,6 +73,7 @@ impl Chunk {
 #[derive(Clone, Debug)]
 pub(super) struct Layout {
     alignment: u64,
+    dedicated_snapshots: u64,
     fixed_bytes: u64,
     sentinel_granules: u64,
     chunks: Vec<Chunk>,
@@ -304,14 +304,41 @@ impl Layout {
         alignments: &[u64],
         row_alignment: u64,
     ) -> Result<Self> {
-        let mut layout = Self::unmerged(geometry, execution, alignments, row_alignment)?;
+        Self::new_with_dedicated(geometry, execution, 0, alignments, row_alignment)
+    }
+
+    pub fn new_with_dedicated(
+        geometry: &CacheGeometry,
+        execution: u64,
+        dedicated_snapshots: u64,
+        alignments: &[u64],
+        row_alignment: u64,
+    ) -> Result<Self> {
+        let mut layout = Self::unmerged_with_dedicated(
+            geometry,
+            execution,
+            dedicated_snapshots,
+            alignments,
+            row_alignment,
+        )?;
         layout.pack_rows(geometry)?;
         Ok(layout)
     }
 
+    #[cfg(test)]
     fn unmerged(
         geometry: &CacheGeometry,
         execution: u64,
+        alignments: &[u64],
+        row_alignment: u64,
+    ) -> Result<Self> {
+        Self::unmerged_with_dedicated(geometry, execution, 0, alignments, row_alignment)
+    }
+
+    fn unmerged_with_dedicated(
+        geometry: &CacheGeometry,
+        execution: u64,
+        dedicated_snapshots: u64,
         alignments: &[u64],
         row_alignment: u64,
     ) -> Result<Self> {
@@ -324,24 +351,47 @@ impl Layout {
                 "cache aliases require matching CUDA allocation granularity",
             ));
         }
+        let fixed_rows = execution
+            .saturating_add(dedicated_snapshots)
+            .min(geometry.row_capacity);
         // Interleave short page runs so a snapshot borrows approximately its
         // own byte cost in logical pages. Requests allocate low page IDs first.
-        let group = if geometry.row_capacity == execution {
+        let group = if geometry.row_capacity <= fixed_rows {
             geometry.page_capacity.max(1)
         } else {
             (geometry.row.unit_bytes / geometry.page_bytes() / 8).clamp(1, 32)
         };
-        Self::grouped(geometry, execution, row_alignment, group)
+        Self::grouped_with_dedicated(
+            geometry,
+            execution,
+            dedicated_snapshots,
+            row_alignment,
+            group,
+        )
     }
 
+    #[cfg(test)]
     fn grouped(
         geometry: &CacheGeometry,
         execution: u64,
         row_alignment: u64,
         group: u64,
     ) -> Result<Self> {
+        Self::grouped_with_dedicated(geometry, execution, 0, row_alignment, group)
+    }
+
+    fn grouped_with_dedicated(
+        geometry: &CacheGeometry,
+        execution: u64,
+        dedicated_snapshots: u64,
+        row_alignment: u64,
+        group: u64,
+    ) -> Result<Self> {
         let row_bytes = geometry.row.unit_bytes;
-        let fixed_bytes = (execution * row_bytes).div_ceil(row_alignment) * row_alignment;
+        let fixed_rows = execution
+            .saturating_add(dedicated_snapshots)
+            .min(geometry.row_capacity);
+        let fixed_bytes = (fixed_rows * row_bytes).div_ceil(row_alignment) * row_alignment;
         let row_end = (geometry.row_capacity * row_bytes).div_ceil(row_alignment) * row_alignment;
         let snapshots = geometry.row_capacity - execution;
         let mut aliases = vec![u32::MAX..0; snapshots as usize];
@@ -467,6 +517,7 @@ impl Layout {
         };
         Ok(Self {
             alignment: row_alignment,
+            dedicated_snapshots: fixed_rows.saturating_sub(execution),
             fixed_bytes,
             sentinel_granules,
             chunks,
@@ -688,6 +739,7 @@ impl Layout {
         }
         Some(Self {
             alignment: self.alignment,
+            dedicated_snapshots: self.dedicated_snapshots,
             fixed_bytes: self.fixed_bytes,
             sentinel_granules: self.sentinel_granules,
             chunks,
@@ -828,7 +880,13 @@ pub(super) fn plan_mapping_handles(
             {
                 prev_layout.clone()
             } else {
-                let mut built = Layout::grouped(g, execution, orig.alignment, group)?;
+                let mut built = Layout::grouped_with_dedicated(
+                    g,
+                    execution,
+                    orig.dedicated_snapshots,
+                    orig.alignment,
+                    group,
+                )?;
                 built.pack_rows(g)?;
                 cached = Some((rank, orig.alignment, built.clone()));
                 built
@@ -2084,6 +2142,37 @@ mod tests {
             .map(|c| 2 + u64::from(c.row_bytes != 0))
             .sum();
         assert_eq!(zero_exec.handle_charge(1, &[1, 1]).unwrap(), zero_chunks);
+    }
+
+    #[test]
+    fn dedicated_staging_snapshot_rows_stay_unaliased_and_preserve_compaction() {
+        let a = 2 << 20; // 2 MiB CUDA VMM granularity
+        let execution = 289u64; // 1 + 32 * 9 (Ergo TP8 / EP2xTP4)
+        let dedicated = 8u64;
+        let rows = execution + 120;
+        let pages = 1_715u64;
+        let g = geometry(7_176_192, &[851_968], pages, rows);
+        let layout = Layout::new_with_dedicated(&g, execution, dedicated, &[a], a).unwrap();
+        assert_eq!(layout.aliases.len(), (rows - execution) as usize);
+        assert_eq!(layout.dedicated_snapshots, dedicated);
+        for s in 0..dedicated as usize {
+            assert_eq!(
+                layout.aliases[s],
+                0..0,
+                "dedicated staging row {s} must have empty KV alias range"
+            );
+        }
+        assert!(
+            layout.aliases[dedicated as usize..].iter().any(|r| !r.is_empty()),
+            "shared snapshot rows after dedicated rows must alias KV backing"
+        );
+        // Compaction (pack_prefixes) must preserve the dedicated rows' empty aliases.
+        if let Some(packed) = layout.pack_prefixes(&g, execution) {
+            assert_eq!(packed.dedicated_snapshots, dedicated);
+            for s in 0..dedicated as usize {
+                assert_eq!(packed.aliases[s], 0..0);
+            }
+        }
     }
 }
 

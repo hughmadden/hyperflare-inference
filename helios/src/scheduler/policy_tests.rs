@@ -9918,3 +9918,37 @@ fn mixed_candidates_price_fill_and_kv_context_per_prompt_and_decode_only() {
     assert!((est as i64 - (2 * MS) as i64).abs() < 100_000, "est={est}");
     assert_eq!(s.estimated_duration_ns(&plan), Some(est));
 }
+
+
+#[test]
+fn warm_short_tail_preempts_long_non_terminal_cold_prefill_chunk() {
+    let mut s = engine(4, false);
+    // `engine()` uses prefill_chunk_size = 512, page_tokens = 64, max_sequence_tokens = 8192.
+    s.prefill_graphs(&[128, 512]).unwrap();
+    // 512-token cold chunk takes 1,000 ms vs 64-token warm tail in 128-cap graph taking 300 ms:
+    // Without warm-tail bonus: cold rate ~512/1.0s=512 > warm rate ~(64+64)/0.3s=426 -> cold wins.
+    // With warm-tail bonus (+512 tokens): warm rate ~(64+512+64)/0.3s=2133 >> 512 -> warm wins!
+    set_cost(&mut s, GraphKind::Prefill, 1, 512, 1_000 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 128, 300 * MS);
+
+    let cold = add(&mut s, 1, 4096, 64);
+    let warm = add(&mut s, 2, 4096, 64);
+    initialize(&mut s, cold);
+    initialize(&mut s, warm);
+    {
+        let r = s.request_mut(warm).unwrap();
+        r.prefix_tokens = 4032;
+        r.admission_reused_tokens = 4032;
+        r.consumed_tokens = 4032;
+        r.scheduled_consumed = 4032;
+    }
+
+    let plan = s.plan().unwrap();
+    assert_eq!(plan.kind, GraphKind::Prefill);
+    assert_eq!(plan.lanes.len(), 1);
+    assert_eq!(
+        plan.lanes[0].request, warm,
+        "warm 64-token tail must preempt non-terminal 512-token cold chunk"
+    );
+    assert_eq!(plan.lanes[0].tokens, 64);
+}

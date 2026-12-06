@@ -23,6 +23,7 @@ struct Fixture {
     config: ModelConfig,
     frontend: Frontend,
     stop: AtomicBool,
+    frontend_preparing: AtomicUsize,
     metrics: Arc<super::super::metrics::Metrics>,
 }
 
@@ -147,6 +148,7 @@ impl Fixture {
             },
             frontend,
             stop: AtomicBool::new(false),
+            frontend_preparing: AtomicUsize::new(0),
             metrics: Arc::new(super::super::metrics::Metrics::new(0, 0, 0, 16)),
         }
     }
@@ -171,6 +173,7 @@ impl Fixture {
             &self.config,
             &self.frontend,
             &self.stop,
+            &self.frontend_preparing,
             &self.metrics,
             scheduler,
             receiver,
@@ -1897,6 +1900,7 @@ fn packed_dashboard_depth_uses_allocated_prefixes_and_live_request_count() {
         &fixture.config,
         &fixture.frontend,
         &fixture.stop,
+        &fixture.frontend_preparing,
         &fixture.metrics,
         scheduler,
         receiver,
@@ -4035,6 +4039,7 @@ fn group_runtime(
             sender,
             stop: Arc::new(AtomicBool::new(false)),
             healthy: Arc::new(AtomicBool::new(true)),
+            frontend_preparing: Arc::new(AtomicUsize::new(0)),
             config: Arc::new(fixture.config.clone()),
             event_capacity: 16,
             capacity: Arc::new(tokio::sync::Semaphore::new(capacity)),
@@ -4555,6 +4560,7 @@ fn http_state_for(
         sender,
         stop: Arc::new(AtomicBool::new(false)),
         healthy: Arc::new(AtomicBool::new(true)),
+        frontend_preparing: Arc::new(AtomicUsize::new(0)),
         config: Arc::new(fixture.config),
         event_capacity: 64,
         capacity: Arc::new(Semaphore::new(4)),
@@ -6623,6 +6629,7 @@ fn worker_restores_conditioned_windows_with_fresh_generation_and_unchanged_sampl
         &fixture.config,
         &fixture.frontend,
         &fixture.stop,
+        &fixture.frontend_preparing,
         &fixture.metrics,
         scheduler,
         receiver,
@@ -10089,6 +10096,7 @@ fn host_restore_cold_fallback_works_when_prefill_costs_are_unmeasured() {
         &fixture.config,
         &fixture.frontend,
         &fixture.stop,
+        &fixture.frontend_preparing,
         &fixture.metrics,
         scheduler,
         receiver,

@@ -1567,6 +1567,28 @@ impl RequestScheduler {
         let first_output = end == r.prompt_tokens;
         let initial = r.initial_prefill_tokens();
         let mut val = value.prefill_within(tokens, initial, first_output);
+        // Short warm-cache tails (`<= 1024` uncached tokens with `>= 1024` cached prefix)
+        // finish prefill and unlock a decode stream in ~0.25-0.35 s, but `prefill_within`
+        // alone values them at only `tokens + 64`, causing them to wait 4.85 s behind a
+        // full non-terminal cold chunk. Credit bounded completion urgency up to one full
+        // prefill chunk while still scaling by proportional-fair `value.prefill_token` so
+        // warm bursts cannot starve cold requests.
+        if first_output && !r.prompt_logprobs && tokens > 0 {
+            let cached_prefix = (r.prefix_tokens as usize)
+                .max(r.admission_reused_tokens as usize)
+                .max(r.inbound_reused_tokens as usize);
+            let remaining_uncached = r.prompt_tokens.saturating_sub(r.scheduled_consumed as usize);
+            if remaining_uncached <= 1024 && cached_prefix >= 1024 {
+                let max_chunk = self
+                    .prefill_catalog
+                    .last()
+                    .copied()
+                    .or_else(|| self.terminal_prefill_catalog.last().copied())
+                    .unwrap_or(0);
+                let bonus_tokens = cached_prefix.min(max_chunk);
+                val += value.prefill_token * bonus_tokens as f64;
+            }
+        }
         if !first_output
             && kind == GraphKind::TerminalPrefill
             && r.deferred_prefill

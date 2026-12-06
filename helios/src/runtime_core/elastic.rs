@@ -933,4 +933,85 @@ mod tests {
         let total_kv_tokens = total_pages * 128;
         assert!(total_kv_tokens > 4_000_000, "expected >4M KV tokens, got {total_kv_tokens}");
     }
+
+    #[test]
+    fn ergo_exl3_ep8_unequal_w13_w2_quantum_1_validates_and_builds_manifest() {
+        // Mia-AiLab Ergo-1.1T EXL3 2.50 bpw EP8: 32 local experts/GPU, 63 MoE layers,
+        // unequal dual-tensor slots: w13 (up_proj 2 bpw) = 8 MiB, w2 (down_proj 3 bpw) = 12 MiB
+        // -> 20 MiB/slot/layer, 17 single-slot bands (band_quantum = 1) partitioning [12..29).
+        let w13_slot = 8u64 * 1024 * 1024;
+        let w2_slot = 12u64 * 1024 * 1024;
+        let vmm_gran = 2u64 * 1024 * 1024;
+        assert_eq!(w13_slot % vmm_gran, 0);
+        assert_eq!(w2_slot % vmm_gran, 0);
+        let bands: Vec<ElasticExpertBandContract> = (0..17u32)
+            .map(|i| ElasticExpertBandContract {
+                band_id: i,
+                slot_start: 12 + i,
+                slot_end: 12 + i + 1,
+            })
+            .collect();
+        let spec = ElasticExpertCacheContract {
+            num_experts: 32,
+            min_slots: 12,
+            max_slots: 29,
+            w13_bytes_per_slot: w13_slot,
+            w2_bytes_per_slot: w2_slot,
+            layers: (1..64u32).collect(),
+            bands,
+        };
+        let yield_order =
+            validate_contract(&spec).expect("Mia EXL3 EP8 dual-tensor contract must validate");
+        assert_eq!(yield_order.len(), 17);
+        assert_eq!(yield_order[0].band_id, 16);
+        assert_eq!((yield_order[0].slot_start, yield_order[0].slot_end), (28, 29));
+        assert_eq!(yield_order[16].band_id, 0);
+        assert_eq!((yield_order[16].slot_start, yield_order[16].slot_end), (12, 13));
+
+        let levels = discrete_slot_levels(&spec, &yield_order);
+        assert_eq!(levels, (12..=29u32).rev().collect::<Vec<_>>());
+        assert_eq!(snap_slots_to_band(&levels, 20), 20);
+        assert_eq!(snap_slots_to_band(&levels, 32), 29);
+        assert_eq!(snap_slots_to_band(&levels, 4), 12);
+
+        // 63L * (8 + 12) MiB = 1,260 MiB/band (exact 2 MiB multiple); KV unit = 851,968 B.
+        let per_band_bytes = 63u64 * (w13_slot + w2_slot);
+        assert_eq!(per_band_bytes, 1_260 * 1024 * 1024);
+        assert_eq!(per_band_bytes % vmm_gran, 0);
+        let band_bytes = vec![per_band_bytes; 17];
+        let base_bytes = 1_636_302_848u64; // ~1.52 GiB base KV (1,920 pages = ~245.8k tok)
+        let kv_unit_bytes = 851_968u64;
+        let total_bytes = base_bytes + 17 * per_band_bytes;
+        let total_pages = total_bytes / kv_unit_bytes;
+
+        let manifest = build_manifest(
+            &spec,
+            &yield_order,
+            &band_bytes,
+            base_bytes,
+            kv_unit_bytes,
+            128,
+            total_pages,
+            29,
+        )
+        .expect("Mia EXL3 EP8 manifest must build cleanly");
+
+        assert_eq!(manifest.num_experts, 32);
+        assert_eq!(manifest.min_slots, 12);
+        assert_eq!(manifest.max_slots, 29);
+        assert_eq!(manifest.initial_active_slots, 29);
+        assert_eq!(manifest.bands.len(), 17);
+        assert_eq!(manifest.layers.len(), 63);
+        assert_eq!(manifest.bands.last().unwrap().kv_pages.end, total_pages as u32);
+        // Adjacent bands overlap by at most 1 straddling KV page (refcounted via page_elastic_refs).
+        for pair in manifest.bands.windows(2) {
+            assert!(pair[0].kv_pages.end <= pair[1].kv_pages.start + 1);
+            assert!(pair[0].kv_pages.end >= pair[1].kv_pages.start);
+        }
+        let total_kv_tokens = total_pages * 128;
+        assert!(
+            total_kv_tokens > 3_500_000,
+            "expected >3.5M KV tokens at S=12, got {total_kv_tokens}"
+        );
+    }
 }

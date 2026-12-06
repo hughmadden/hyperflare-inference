@@ -83,6 +83,9 @@ pub struct ElasticConfig {
     pub max_slots: Option<u32>,
     /// Required sustained hold duration before a goodput-driven shrink (seconds).
     pub shrink_hold_s: f64,
+    /// Clamped shrink hold duration (seconds) when pending/parked requests are actively blocked
+    /// on KV admission and shrinking unlocks immediate admission (`FLARE_ELASTIC_BLOCKED_SHRINK_HOLD_S`).
+    pub blocked_shrink_hold_s: f64,
     /// Required sustained hold duration before initiating a grow drain (seconds).
     pub grow_hold_s: f64,
     /// Minimum relative goodput multiplier required to justify a non-floor shrink.
@@ -104,6 +107,7 @@ impl Default for ElasticConfig {
             min_slots: None,
             max_slots: None,
             shrink_hold_s: 10.0,
+            blocked_shrink_hold_s: 1.0,
             grow_hold_s: 30.0,
             shrink_gain: 1.10,
             straggler_hold_s: 30.0,
@@ -128,6 +132,9 @@ impl ElasticConfig {
         }
         if let Some(v) = parse_env_f64("FLARE_ELASTIC_SHRINK_HOLD_S") {
             cfg.shrink_hold_s = v.max(0.0);
+        }
+        if let Some(v) = parse_env_f64("FLARE_ELASTIC_BLOCKED_SHRINK_HOLD_S") {
+            cfg.blocked_shrink_hold_s = v.max(0.0);
         }
         if let Some(v) = parse_env_f64("FLARE_ELASTIC_GROW_HOLD_S") {
             cfg.grow_hold_s = v.max(0.0);
@@ -227,6 +234,28 @@ const PRIOR_ERGO_PREFILL_HIGH: f64 = 900.0;
 const PRIOR_ERGO_PREFILL_MID: f64 = 620.0;
 const PRIOR_ERGO_PREFILL_LOW: f64 = 380.0;
 
+// Measured 8x RTX 4090 D Ergo-TFQ-Balanced v9b-EP2xTP4 (128 routed experts/socket,
+// ECC OFF + 2 MiB HugeTLB + DSpark, S in [32..96]) decode & prefill tok/s priors.
+const PRIOR_ERGO_EP2TP4_DECODE_HIGH: [f64; 6] = [68.3, 125.8, 177.4, 203.0, 228.6, 311.5]; // S = 96
+const PRIOR_ERGO_EP2TP4_DECODE_MID: [f64; 6] = [47.7, 74.2, 80.6, 95.1, 109.7, 143.2]; // S = 64
+const PRIOR_ERGO_EP2TP4_DECODE_LOW: [f64; 6] = [28.4, 38.1, 42.3, 47.8, 53.2, 75.9]; // S = 32
+
+const PRIOR_ERGO_EP2TP4_PREFILL_HIGH: f64 = 2668.8; // S = 96
+const PRIOR_ERGO_EP2TP4_PREFILL_MID: f64 = 2143.1; // S = 64
+const PRIOR_ERGO_EP2TP4_PREFILL_LOW: f64 = 1710.9; // S = 32
+
+// Calibrated 8x RTX 4090 D Ergo EP8 (32 routed experts/GPU, e.g. Mia-AiLab EXL3 2.50 bpw
+// mcg up=2/dn=3 = 20 MiB/expert/layer, S in [12..29], ECC OFF + 2 MiB HugeTLB + DSpark +
+// 2-MB ping-pong prefill) decode & prefill tok/s priors anchored to live EXLR8 K2 v2 EP8
+// (32/32 all-VRAM: 94/239/347/583/733 dec, 4,431 pf) and EP8 Zipfian cold-H2D scaling.
+const PRIOR_ERGO_EXL3_EP8_DECODE_HIGH: [f64; 6] = [85.0, 210.0, 310.0, 410.0, 505.0, 625.0]; // S = 29 (90.6%)
+const PRIOR_ERGO_EXL3_EP8_DECODE_MID: [f64; 6] = [58.0, 122.0, 160.0, 205.0, 245.0, 305.0]; // S ~ 20 (62.5%)
+const PRIOR_ERGO_EXL3_EP8_DECODE_LOW: [f64; 6] = [39.0, 68.0, 84.0, 105.0, 126.0, 162.0]; // S = 12 (37.5%)
+
+const PRIOR_ERGO_EXL3_EP8_PREFILL_HIGH: f64 = 4150.0; // S = 29 (3 cold exp = 60 MiB/L, 0 ms exposed H2D)
+const PRIOR_ERGO_EXL3_EP8_PREFILL_MID: f64 = 3320.0; // S ~ 20 (12 cold exp = 240 MiB/L)
+const PRIOR_ERGO_EXL3_EP8_PREFILL_LOW: f64 = 2570.0; // S = 12 (20 cold exp = 400 MiB/L)
+
 #[derive(Clone, Copy)]
 struct PriorCurves {
     decode_high: [f64; 6],
@@ -239,8 +268,31 @@ struct PriorCurves {
 }
 
 fn select_prior_curves(manifest: &ElasticManifest) -> PriorCurves {
-    // Ergo-TFQ-Balanced TP8 (256 experts, partial VRAM LRU S <= 200) vs Step-5 (352 experts).
-    if manifest.num_experts == 256 && manifest.max_slots < manifest.num_experts {
+    // Ergo EP8 (32 routed experts/GPU, e.g. Mia-AiLab EXL3 2.5 bpw S in [12..29]),
+    // Ergo-TFQ-Balanced v9b-EP2xTP4 (128 experts/socket, S <= 96),
+    // Ergo-TFQ-Balanced TP8 (256 experts, partial VRAM LRU S <= 200),
+    // vs Step-5 (352 experts).
+    if manifest.num_experts == 32 && manifest.max_slots <= manifest.num_experts {
+        PriorCurves {
+            decode_high: PRIOR_ERGO_EXL3_EP8_DECODE_HIGH,
+            decode_mid: PRIOR_ERGO_EXL3_EP8_DECODE_MID,
+            decode_low: PRIOR_ERGO_EXL3_EP8_DECODE_LOW,
+            prefill_high: PRIOR_ERGO_EXL3_EP8_PREFILL_HIGH,
+            prefill_mid: PRIOR_ERGO_EXL3_EP8_PREFILL_MID,
+            prefill_low: PRIOR_ERGO_EXL3_EP8_PREFILL_LOW,
+            knee_ratio: 0.5,
+        }
+    } else if manifest.num_experts == 128 && manifest.max_slots <= 96 {
+        PriorCurves {
+            decode_high: PRIOR_ERGO_EP2TP4_DECODE_HIGH,
+            decode_mid: PRIOR_ERGO_EP2TP4_DECODE_MID,
+            decode_low: PRIOR_ERGO_EP2TP4_DECODE_LOW,
+            prefill_high: PRIOR_ERGO_EP2TP4_PREFILL_HIGH,
+            prefill_mid: PRIOR_ERGO_EP2TP4_PREFILL_MID,
+            prefill_low: PRIOR_ERGO_EP2TP4_PREFILL_LOW,
+            knee_ratio: 0.5,
+        }
+    } else if manifest.num_experts == 256 && manifest.max_slots < manifest.num_experts {
         PriorCurves {
             decode_high: PRIOR_ERGO_DECODE_HIGH,
             decode_mid: PRIOR_ERGO_DECODE_MID,
@@ -282,6 +334,10 @@ pub struct ElasticGoodputController {
     num_experts: u32,
     kv_bytes_per_token: f64,
     page_tokens: u64,
+    /// Model-specific prior decode curve at `E = max_slots` (used for live EWMA scaling/clamping).
+    prior_decode_high: [f64; 6],
+    /// Model-specific prior prefill rate at `E = max_slots` (used for live EWMA clamping).
+    prior_prefill_high: f64,
     /// Shared context-dependent live decode throughput baseline at `E = max_slots`.
     base_decode_tok_s: [f64; 6],
     /// Shared context-dependent live prefill throughput baseline at `E = max_slots`.
@@ -467,6 +523,8 @@ impl ElasticGoodputController {
             num_experts: manifest.num_experts,
             kv_bytes_per_token,
             page_tokens,
+            prior_decode_high: curves.decode_high,
+            prior_prefill_high: curves.prefill_high,
             base_decode_tok_s: curves.decode_high,
             base_prefill_tok_s: curves.prefill_high,
             levels,
@@ -543,14 +601,14 @@ impl ElasticGoodputController {
         if !rel.is_finite() || rel <= 0.0 {
             return;
         }
-        let prior_bucket = PRIOR_DECODE_HIGH[bucket];
+        let prior_bucket = self.prior_decode_high[bucket];
         let implied_base = (tokens_per_sec / rel).clamp(prior_bucket * 0.15, prior_bucket * 2.5);
         let implied_scale = implied_base / prior_bucket;
         for (idx, base) in self.base_decode_tok_s.iter_mut().enumerate() {
             let target = if idx == bucket {
                 implied_base
             } else {
-                implied_scale * PRIOR_DECODE_HIGH[idx]
+                implied_scale * self.prior_decode_high[idx]
             };
             *base = (1.0 - alpha) * *base + alpha * target;
         }
@@ -573,8 +631,8 @@ impl ElasticGoodputController {
         if !rel.is_finite() || rel <= 0.0 {
             return;
         }
-        let implied_base =
-            (tokens_per_sec / rel).clamp(PRIOR_PREFILL_HIGH * 0.15, PRIOR_PREFILL_HIGH * 2.5);
+        let implied_base = (tokens_per_sec / rel)
+            .clamp(self.prior_prefill_high * 0.15, self.prior_prefill_high * 2.5);
         self.base_prefill_tok_s = (1.0 - alpha) * self.base_prefill_tok_s + alpha * implied_base;
     }
 
@@ -639,23 +697,23 @@ impl ElasticGoodputController {
         if !prefill_heavy {
             return u_dec;
         }
-        let u_pf = self.effective_prefill_goodput(slots, demand);
-        let norm_dec = u_dec / cur_dec.max(1.0);
-        let norm_pf = u_pf / cur_pf.max(1.0);
-        0.3 * norm_dec + 0.7 * norm_pf
+        // Queued incoming prompts do not slow GPU prefill throughput once a single request fits;
+        // use a path-independent geometric blend (`norm_dec^0.7 * norm_pf^0.3`) so the argmax
+        // never shifts with `current_slots`, still shrinks smoothly toward the decode goodput
+        // knee during bursts, and cleanly holds the knee instead of over-shrinking to E_min.
+        let u_pf = self.effective_prefill_goodput(slots);
+        let norm_dec = (u_dec / cur_dec.max(1.0)).max(0.0);
+        let norm_pf = (u_pf / cur_pf.max(1.0)).max(0.0);
+        norm_dec.powf(0.7) * norm_pf.powf(0.3)
     }
 
-    fn effective_prefill_goodput(&self, slots: u32, demand: &ElasticDemand) -> f64 {
+    fn effective_prefill_goodput(&self, slots: u32) -> f64 {
         let Some(level) = self.levels.iter().find(|l| l.slots == slots) else {
             return 0.0;
         };
-        let fit_ratio = if demand.total_kv_tokens <= level.kv_tokens || demand.total_kv_tokens == 0
-        {
-            1.0
-        } else {
-            (level.kv_tokens as f64 / demand.total_kv_tokens as f64).clamp(0.1, 1.0)
-        };
-        self.raw_prefill(level) * fit_ratio
+        // Once `level.kv_tokens >= required_single` (enforced by caller), queuing additional
+        // incoming prompts does not reduce GPU prefill throughput.
+        self.raw_prefill(level)
     }
 
     /// Evaluate the current demand at monotonic timestamp `now_ns` and return the next action.
@@ -733,7 +791,7 @@ impl ElasticGoodputController {
 
         // 2. Closed-form goodput maximization over all feasible allowed bands.
         let cur_dec = self.effective_decode_goodput(self.current_slots, demand);
-        let cur_pf = self.effective_prefill_goodput(self.current_slots, demand);
+        let cur_pf = self.effective_prefill_goodput(self.current_slots);
         let cur_score = self.effective_score(self.current_slots, demand, cur_dec, cur_pf);
 
         let mut best_slots = self.current_slots;
@@ -756,10 +814,27 @@ impl ElasticGoodputController {
         self.last_goodput_target_slots = best_slots;
 
         // 3. Shrink hysteresis: require `shrink_gain` (1.10x) sustained for `shrink_hold_s` (10 s).
+        //    When pending/parked requests are actively blocked on KV admission
+        //    (`active_concurrency < total_concurrency.min(max_concurrency)` and `total_kv_tokens > cur_kv`)
+        //    and `best_slots` unlocks immediate admission (`best_kv >= total_kv_tokens` or
+        //    `best_kv >= cur_kv + required_single`), clamp `hold_ns` to `blocked_shrink_hold_s`
+        //    (default 1.0 s) so `C4/C8 @ 300k` shrinks after the first chunk instead of waiting 10 s.
         if best_slots < self.current_slots && best_score > self.config.shrink_gain * cur_score {
             self.grow_candidate_since_ns = None;
             let since = *self.shrink_candidate_since_ns.get_or_insert(now_ns);
-            let hold_ns = (self.config.shrink_hold_s.max(0.0) * 1e9) as u64;
+            let mut hold_s = self.config.shrink_hold_s.max(0.0);
+            let has_blocked_admission = demand.active_concurrency
+                < demand.total_concurrency.min(demand.max_concurrency)
+                && demand.total_kv_tokens > cur_kv;
+            if has_blocked_admission {
+                let best_kv = self.kv_tokens_for(best_slots);
+                let unlocks_admission = best_kv >= demand.total_kv_tokens
+                    || best_kv >= cur_kv.saturating_add(required_single);
+                if unlocks_admission {
+                    hold_s = hold_s.min(self.config.blocked_shrink_hold_s.max(0.0));
+                }
+            }
+            let hold_ns = (hold_s * 1e9) as u64;
             if now_ns.saturating_sub(since) >= hold_ns {
                 self.shrink_candidate_since_ns = None;
                 return ElasticDecision::Shrink {
@@ -774,16 +849,18 @@ impl ElasticGoodputController {
         }
         self.shrink_candidate_since_ns = None;
 
-        // 4. Grow hysteresis: grow when demand fits in a higher-E band for `>= grow_hold_s` (30 s).
+        // 4. Grow hysteresis: grow when demand + decode-growth headroom fits in a higher-E band
+        // for `>= grow_hold_s` (30 s). Never allow a higher `best_slots` to bypass KV feasibility
+        // (which would reclaim KV still needed by active requests and trigger preemptions).
+        let grow_required_kv = demand
+            .total_kv_tokens
+            .saturating_add((demand.active_concurrency as u64).saturating_mul(256));
         let highest_fitting_slots = self
             .levels
             .iter()
             .filter(|l| l.slots > self.current_slots && l.slots <= self.effective_max_slots)
             .filter(|l| l.kv_tokens >= required_single)
-            .filter(|l| {
-                demand.total_kv_tokens <= l.kv_tokens
-                    || (l.slots <= best_slots && best_slots > self.current_slots)
-            })
+            .filter(|l| grow_required_kv <= l.kv_tokens)
             .map(|l| l.slots)
             .max();
 
@@ -1268,6 +1345,547 @@ mod tests {
             ElasticDecision::Shrink {
                 target_slots: 184,
                 reason: ShrinkReason::HardAdmissionFloor,
+                ..
+            }
+        ));
+    }
+
+    fn ergo_ep2tp4_manifest(initial_active_slots: u32) -> ElasticManifest {
+        // Exact v9b-EP2xTP4 geometry: 128 routed experts/socket, S in [32..96] (16 bands x 4 slots),
+        // base 1,715 KV pages (~219.5k tok) + 16 x 1,861 pages/band (~238.2k tok/band) = 4.03M KV.
+        let base_pages = 1_715u32;
+        let pages_per_band = 1_861u32;
+        let bands: Vec<ElasticBandSpec> = (0..16u32)
+            .map(|k| {
+                let band_id = 15 - k;
+                let lo = base_pages + k * pages_per_band;
+                ElasticBandSpec {
+                    band_id,
+                    slot_start: 32 + band_id * 4,
+                    slot_end: 32 + (band_id + 1) * 4,
+                    kv_pages: lo..(lo + pages_per_band),
+                }
+            })
+            .collect();
+        ElasticManifest {
+            num_experts: 128,
+            min_slots: 32,
+            max_slots: 96,
+            initial_active_slots,
+            kv_unit_bytes: 851_968,
+            page_tokens: 128,
+            base_kv_pages: base_pages,
+            bands,
+            layers: (1..64u32).collect(),
+        }
+    }
+
+    #[test]
+    fn ergo_ep2tp4_stops_shrinking_at_goodput_knee_and_queues() {
+        let manifest = ergo_ep2tp4_manifest(96);
+        let mut ctrl = ElasticGoodputController::new(&manifest, ElasticConfig::default());
+        assert_eq!(ctrl.current_slots(), 96);
+        assert_eq!(ctrl.prior_decode_high, PRIOR_ERGO_EP2TP4_DECODE_HIGH);
+        assert_eq!(ctrl.prior_prefill_high, PRIOR_ERGO_EP2TP4_PREFILL_HIGH);
+        assert_eq!(ctrl.kv_tokens_for(96), 1_715 * 128);
+        assert!(ctrl.kv_tokens_for(32) > 4_000_000);
+
+        // Live observations at exact v9b-EP2xTP4 rates must not drift toward Step-5 priors.
+        for _ in 0..50 {
+            ctrl.observe_decode(96, 16, 228.6);
+            ctrl.observe_prefill(96, 2668.8);
+        }
+        for (i, &expected) in PRIOR_ERGO_EP2TP4_DECODE_HIGH.iter().enumerate() {
+            assert!(
+                (ctrl.base_decode_tok_s[i] - expected).abs() < 1e-6,
+                "decode prior bucket {i} drifted: got {}, expected {expected}",
+                ctrl.base_decode_tok_s[i]
+            );
+        }
+        assert!((ctrl.base_prefill_tok_s - PRIOR_ERGO_EP2TP4_PREFILL_HIGH).abs() < 1e-6);
+
+        // Verify strict monotonicity across all 17 levels (96 -> 32).
+        for win in ctrl.levels.windows(2) {
+            assert!(win[0].slots > win[1].slots);
+            assert!(win[0].kv_tokens < win[1].kv_tokens);
+            assert!(win[0].prefill_rel > win[1].prefill_rel);
+            for i in 0..6 {
+                assert!(win[0].decode_rel[i] > win[1].decode_rel[i]);
+            }
+        }
+
+        // Sweep 64k-token concurrency ramp C = 1,2,4,8,12,16,24,32,48 in BOTH decode-heavy
+        // AND prefill-heavy (queued prompts waiting_prefill_tokens > 0) modes.
+        let prompt_len = 65_536u64;
+        for prefill_heavy in [false, true] {
+            let mode = if prefill_heavy { "prefill_heavy" } else { "decode_heavy" };
+            let mut probe_from_96 = ElasticGoodputController::new(&manifest, ElasticConfig::default());
+            let mut ramped = ElasticGoodputController::new(&manifest, ElasticConfig::default());
+            let mut t_ns = 0u64;
+            for c in [1usize, 2, 4, 8, 12, 16, 24, 32, 48] {
+                let total_kv = (c as u64) * prompt_len;
+                let fit_at_cur = (ramped.kv_tokens_for(ramped.current_slots()) / prompt_len)
+                    .max(1) as usize;
+                let active = c.min(32).min(fit_at_cur);
+                let queued = c.saturating_sub(active) as u64;
+                let waiting_pf = if prefill_heavy {
+                    queued.max(1) * prompt_len
+                } else {
+                    0
+                };
+                let demand = ElasticDemand {
+                    total_concurrency: c,
+                    active_concurrency: active,
+                    max_concurrency: 32,
+                    total_kv_tokens: total_kv,
+                    max_request_kv_tokens: prompt_len,
+                    waiting_prefill_tokens: waiting_pf,
+                    active_decode_budget_tokens: (active as u64) * 9,
+                    mean_output_tokens_override: Some(500.0),
+                };
+
+                // Stateless check from S=96 + sustained ramp evaluation (past 10s hold window).
+                let d_from_96 = probe_from_96.evaluate(&demand, 0);
+                let tgt_from_96 = match d_from_96 {
+                    ElasticDecision::Hold { goodput_target_slots }
+                    | ElasticDecision::Shrink { goodput_target_slots, .. }
+                    | ElasticDecision::Grow { goodput_target_slots, .. } => goodput_target_slots,
+                };
+                let _ = ramped.evaluate(&demand, t_ns);
+                t_ns += 12 * SEC;
+                let d_ramped = ramped.evaluate(&demand, t_ns);
+                if let ElasticDecision::Shrink { target_slots, .. } = d_ramped {
+                    ramped.set_current_slots(target_slots);
+                }
+                let tgt_ramped = ramped.last_goodput_target_slots();
+                let u_tgt = ramped.effective_decode_goodput(tgt_ramped, &demand);
+                let u_64 = ramped.effective_decode_goodput(64, &demand);
+                let u_32 = ramped.effective_decode_goodput(32, &demand);
+                eprintln!(
+                    "EP2TP4[{mode:13}] C={c:2} kv={:.2}M | tgt96=S{tgt_from_96:2} tgt_ramp=S{tgt_ramped:2} act=S{:2} | U(tgt)={u_tgt:6.1} U(64)={u_64:6.1} U(32)={u_32:6.1}",
+                    total_kv as f64 / 1e6,
+                    ramped.current_slots()
+                );
+
+                // Path independence: target slot never depends on starting slot!
+                assert_eq!(tgt_from_96, tgt_ramped, "{mode} C={c}: path-dependent target");
+
+                match c {
+                    1 | 2 => {
+                        assert_eq!(tgt_ramped, 96, "{mode} C={c}: expected S=96");
+                        assert_eq!(ramped.current_slots(), 96);
+                    }
+                    4 => assert_eq!(tgt_ramped, 92, "{mode} C=4: expected S=92"),
+                    8 | 12 => assert_eq!(tgt_ramped, 88, "{mode} C={c}: expected S=88"),
+                    16 => assert_eq!(tgt_ramped, 84, "{mode} C=16: expected S=84"),
+                    24 | 32 | 48 => {
+                        // CRITICAL: stops shrinking at the goodput knee S=84 (never S<=64)
+                        // so Helios queues incoming requests & RAM-pages KV via Selene!
+                        assert_eq!(tgt_ramped, 84, "{mode} C={c}: expected knee hold at S=84");
+                        assert!(
+                            ramped.current_slots() >= 84,
+                            "{mode} C={c}: over-shrank below knee to S={}",
+                            ramped.current_slots()
+                        );
+                        assert!(u_tgt > u_64 && u_tgt > u_32 * 2.0);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+
+            // Single 1.5M-token request MUST still trigger immediate HardAdmissionFloor -> S=72.
+            let single_1_5m = ElasticDemand {
+                total_concurrency: 1,
+                active_concurrency: 0,
+                max_concurrency: 32,
+                total_kv_tokens: 1_500_000,
+                max_request_kv_tokens: 1_500_000,
+                waiting_prefill_tokens: 1_500_000,
+                active_decode_budget_tokens: 0,
+                mean_output_tokens_override: Some(500.0),
+            };
+            t_ns += SEC;
+            assert_eq!(
+                ramped.evaluate(&single_1_5m, t_ns),
+                ElasticDecision::Shrink {
+                    target_slots: 72,
+                    reason: ShrinkReason::HardAdmissionFloor,
+                    goodput_target_slots: 72,
+                }
+            );
+            ramped.set_current_slots(72);
+
+            // Idle reclaims cleanly back to S=96 after grow_hold_s (30 s).
+            let idle = ElasticDemand {
+                max_concurrency: 32,
+                ..ElasticDemand::default()
+            };
+            t_ns += SEC;
+            assert_eq!(
+                ramped.evaluate(&idle, t_ns),
+                ElasticDecision::Hold {
+                    goodput_target_slots: 96
+                }
+            );
+            t_ns += 31 * SEC;
+            assert_eq!(
+                ramped.evaluate(&idle, t_ns),
+                ElasticDecision::Grow {
+                    target_slots: 96,
+                    forced: false,
+                    goodput_target_slots: 96,
+                }
+            );
+            ramped.set_current_slots(96);
+            assert_eq!(ramped.current_slots(), 96);
+        }
+    }
+
+    #[test]
+    fn grow_rejects_band_when_total_kv_plus_headroom_exceeds_capacity_even_if_best_slots_higher() {
+        // Reproduces Exp B Pass-1 t=703s: currently shrunk to S=80 (~1.17M KV), 16 active 65k
+        // requests hold ~1.05M KV while S=84 (~934k KV) has higher steady-state Selene-paged
+        // goodput (`best_slots == 84 > current_slots == 80`). Growing back to S=84 would exceed
+        // its KV ceiling and force live preemptions; controller MUST Hold until demand fits.
+        let manifest = ergo_ep2tp4_manifest(80);
+        let mut ctrl = ElasticGoodputController::new(&manifest, ElasticConfig::default());
+        assert_eq!(ctrl.current_slots(), 80);
+        let kv_84 = ctrl.kv_tokens_for(84);
+        let kv_80 = ctrl.kv_tokens_for(80);
+        assert!(kv_84 < 1_050_000 && kv_80 > 1_050_000);
+
+        let over_84 = ElasticDemand {
+            total_concurrency: 24,
+            active_concurrency: 16,
+            max_concurrency: 32,
+            total_kv_tokens: 1_050_000,
+            max_request_kv_tokens: 65_536,
+            waiting_prefill_tokens: 0,
+            active_decode_budget_tokens: 16 * 9,
+            mean_output_tokens_override: Some(500.0),
+        };
+        // Even well past grow_hold_s (30 s), S=84 is infeasible so controller MUST Hold.
+        for t in [0, 15 * SEC, 45 * SEC, 90 * SEC] {
+            assert_eq!(
+                ctrl.evaluate(&over_84, t),
+                ElasticDecision::Hold {
+                    goodput_target_slots: 84,
+                },
+                "must not grow into S=84 while total_kv exceeds S=84 capacity"
+            );
+        }
+
+        // Also check the decode-growth headroom margin (`active_concurrency * 256`):
+        // total_kv_tokens == kv_84 - 1_000 fits raw KV but NOT with 16 * 256 = 4,096 headroom.
+        let tight_84 = ElasticDemand {
+            total_kv_tokens: kv_84 - 1_000,
+            ..over_84
+        };
+        for t in [100 * SEC, 140 * SEC] {
+            assert_eq!(
+                ctrl.evaluate(&tight_84, t),
+                ElasticDecision::Hold {
+                    goodput_target_slots: 84,
+                },
+                "must hold when active decode headroom pushes demand over target band KV"
+            );
+        }
+
+        // Once total_kv + headroom fits cleanly inside S=84, grow triggers after grow_hold_s.
+        let safe_84 = ElasticDemand {
+            total_concurrency: 12,
+            active_concurrency: 12,
+            total_kv_tokens: kv_84 - 12 * 256 - 1_000,
+            ..over_84
+        };
+        assert!(matches!(
+            ctrl.evaluate(&safe_84, 200 * SEC),
+            ElasticDecision::Hold { .. }
+        ));
+        assert!(matches!(
+            ctrl.evaluate(&safe_84, 231 * SEC),
+            ElasticDecision::Grow {
+                target_slots: 84,
+                forced: false,
+                ..
+            }
+        ));
+    }
+
+    fn ergo_exl3_ep8_manifest(initial_active_slots: u32) -> ElasticManifest {
+        // Exact Mia-AiLab Ergo-1.1T EXL3 2.50 bpw EP8 geometry:
+        // 32 routed experts/GPU, S in [12..29] (17 bands x 1 slot, band_quantum = 1),
+        // w13 = 8 MiB/slot (up 2 bpw) + w2 = 12 MiB/slot (down 3 bpw) = 20 MiB/slot/L
+        // -> 63L * 20 MiB = 1,260 MiB/band (~1,551 KV pages = ~198.5k tok/band @ 851,968 B/page),
+        // base 1,920 KV pages (~245.8k tok) + 17 bands -> ~3.62M max GPU KV.
+        let kv_unit_bytes = 851_968u64;
+        let base_bytes = 1_636_302_848u64; // 780 x 2 MiB + alignment -> 1,920 base pages (~245.8k tok)
+        let base_pages = (base_bytes / kv_unit_bytes) as u32;
+        let band_bytes = 63u64 * 20 * 1024 * 1024; // 1,260 MiB = 1,321,205,760 B
+        let total_pages = (base_bytes + 17 * band_bytes) / kv_unit_bytes;
+        let mut cursor = base_bytes;
+        let mut bands = Vec::with_capacity(17);
+        for k in 0..17u32 {
+            let band_id = 16 - k;
+            let byte_lo = cursor;
+            let byte_hi = cursor + band_bytes;
+            let page_lo = (byte_lo / kv_unit_bytes).min(total_pages) as u32;
+            let page_hi = byte_hi.div_ceil(kv_unit_bytes).min(total_pages) as u32;
+            bands.push(ElasticBandSpec {
+                band_id,
+                slot_start: 12 + band_id,
+                slot_end: 12 + band_id + 1,
+                kv_pages: page_lo..page_hi,
+            });
+            cursor = byte_hi;
+        }
+        ElasticManifest {
+            num_experts: 32,
+            min_slots: 12,
+            max_slots: 29,
+            initial_active_slots,
+            kv_unit_bytes,
+            page_tokens: 128,
+            base_kv_pages: base_pages,
+            bands,
+            layers: (1..64u32).collect(),
+        }
+    }
+
+    #[test]
+    fn ergo_exl3_ep8_priors_monotonic_and_goodput_knee_with_quantum_1() {
+        let manifest = ergo_exl3_ep8_manifest(29);
+        let mut ctrl = ElasticGoodputController::new(&manifest, ElasticConfig::default());
+        assert_eq!(ctrl.current_slots(), 29);
+        assert_eq!(ctrl.prior_decode_high, PRIOR_ERGO_EXL3_EP8_DECODE_HIGH);
+        assert_eq!(ctrl.prior_prefill_high, PRIOR_ERGO_EXL3_EP8_PREFILL_HIGH);
+        assert_eq!(ctrl.levels.len(), 18); // [29, 28, ..., 12]
+        assert_eq!(ctrl.kv_tokens_for(29), u64::from(manifest.base_kv_pages) * 128);
+        assert!(
+            ctrl.kv_tokens_for(12) > 3_500_000,
+            "expected >3.5M elastic KV at S=12, got {}",
+            ctrl.kv_tokens_for(12)
+        );
+
+        // Live observations at exact EP8 rates must stay anchored (zero drift toward Step-5 priors).
+        for _ in 0..50 {
+            ctrl.observe_decode(29, 16, 505.0);
+            ctrl.observe_prefill(29, 4150.0);
+        }
+        for (i, &expected) in PRIOR_ERGO_EXL3_EP8_DECODE_HIGH.iter().enumerate() {
+            assert!((ctrl.base_decode_tok_s[i] - expected).abs() < 1e-6);
+        }
+        assert!((ctrl.base_prefill_tok_s - PRIOR_ERGO_EXL3_EP8_PREFILL_HIGH).abs() < 1e-6);
+
+        // Strict monotonicity across all 18 single-slot levels (29 -> 12).
+        for win in ctrl.levels.windows(2) {
+            assert_eq!(win[0].slots, win[1].slots + 1);
+            assert!(win[0].kv_tokens < win[1].kv_tokens);
+            assert!(win[0].prefill_rel > win[1].prefill_rel);
+            for i in 0..6 {
+                assert!(win[0].decode_rel[i] > win[1].decode_rel[i]);
+            }
+        }
+
+        // Sweep 64k concurrency ramp in both decode-heavy and prefill-heavy modes:
+        // must remain path-independent and hold a high-residency goodput knee (never cratering to S=12).
+        let prompt_len = 65_536u64;
+        for prefill_heavy in [false, true] {
+            let mut probe_from_29 = ElasticGoodputController::new(&manifest, ElasticConfig::default());
+            let mut ramped = ElasticGoodputController::new(&manifest, ElasticConfig::default());
+            let mut t_ns = 0u64;
+            for c in [1usize, 2, 4, 8, 12, 16, 24, 32, 48] {
+                let total_kv = (c as u64) * prompt_len;
+                let fit_at_cur = (ramped.kv_tokens_for(ramped.current_slots()) / prompt_len)
+                    .max(1) as usize;
+                let active = c.min(32).min(fit_at_cur);
+                let queued = c.saturating_sub(active) as u64;
+                let waiting_pf = if prefill_heavy {
+                    queued.max(1) * prompt_len
+                } else {
+                    0
+                };
+                let demand = ElasticDemand {
+                    total_concurrency: c,
+                    active_concurrency: active,
+                    max_concurrency: 32,
+                    total_kv_tokens: total_kv,
+                    max_request_kv_tokens: prompt_len,
+                    waiting_prefill_tokens: waiting_pf,
+                    active_decode_budget_tokens: (active as u64) * 9,
+                    mean_output_tokens_override: Some(500.0),
+                };
+                let d_from_29 = probe_from_29.evaluate(&demand, 0);
+                let tgt_from_29 = match d_from_29 {
+                    ElasticDecision::Hold { goodput_target_slots }
+                    | ElasticDecision::Shrink { goodput_target_slots, .. }
+                    | ElasticDecision::Grow { goodput_target_slots, .. } => goodput_target_slots,
+                };
+                let _ = ramped.evaluate(&demand, t_ns);
+                t_ns += 12 * SEC;
+                let d_ramped = ramped.evaluate(&demand, t_ns);
+                if let ElasticDecision::Shrink { target_slots, .. } = d_ramped {
+                    ramped.set_current_slots(target_slots);
+                }
+                let tgt_ramped = ramped.last_goodput_target_slots();
+                assert_eq!(tgt_from_29, tgt_ramped, "EP8 path-dependent target at C={c}");
+                if c <= 2 {
+                    assert_eq!(tgt_ramped, 29, "C={c} @ 64k fits in base 245k KV -> stay S=29");
+                } else if c >= 16 {
+                    assert!(
+                        tgt_ramped >= 22 && tgt_ramped <= 27,
+                        "expected EP8 goodput knee in [22..27] at C={c}, got S={tgt_ramped}"
+                    );
+                    let u_tgt = ramped.effective_decode_goodput(tgt_ramped, &demand);
+                    let u_12 = ramped.effective_decode_goodput(12, &demand);
+                    assert!(u_tgt > u_12 * 1.8, "expected U(S={tgt_ramped})={u_tgt:.1} >> U(S=12)={u_12:.1}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ergo_exl3_ep8_hard_admission_floor_and_grow_back() {
+        let manifest = ergo_exl3_ep8_manifest(29);
+        let mut ctrl = ElasticGoodputController::new(&manifest, ElasticConfig::default());
+
+        // Single 1.0M-token prompt exceeds base 245k -> immediate HardAdmissionFloor shrink without 10s hold.
+        let prompt_1m = ElasticDemand {
+            total_concurrency: 1,
+            active_concurrency: 0,
+            max_concurrency: 32,
+            total_kv_tokens: 1_000_000,
+            max_request_kv_tokens: 1_000_000,
+            waiting_prefill_tokens: 1_000_000,
+            active_decode_budget_tokens: 9,
+            mean_output_tokens_override: Some(500.0),
+        };
+        let d_1m = ctrl.evaluate(&prompt_1m, 0);
+        match d_1m {
+            ElasticDecision::Shrink {
+                target_slots,
+                reason: ShrinkReason::HardAdmissionFloor,
+                ..
+            } => {
+                assert_eq!(target_slots, 25, "1.0M prompt needs 4 elastic bands (29 -> 25)");
+                assert!(ctrl.kv_tokens_for(target_slots) >= 1_000_256);
+                assert!(ctrl.kv_tokens_for(target_slots + 1) < 1_000_256);
+                ctrl.set_current_slots(target_slots);
+            }
+            other => panic!("expected HardAdmissionFloor shrink to S=25, got {other:?}"),
+        }
+
+        // Single 3.5M-token prompt shrinks all the way to floor S=12 immediately.
+        let prompt_3_5m = ElasticDemand {
+            total_kv_tokens: 3_500_000,
+            max_request_kv_tokens: 3_500_000,
+            waiting_prefill_tokens: 3_500_000,
+            ..prompt_1m
+        };
+        assert_eq!(
+            ctrl.evaluate(&prompt_3_5m, 1 * SEC),
+            ElasticDecision::Shrink {
+                target_slots: 12,
+                reason: ShrinkReason::HardAdmissionFloor,
+                goodput_target_slots: 12,
+            }
+        );
+        ctrl.set_current_slots(12);
+
+        // Drain to idle -> holds during 30s hysteresis, then grows cleanly back to S=29.
+        let idle = ElasticDemand {
+            max_concurrency: 32,
+            ..ElasticDemand::default()
+        };
+        assert_eq!(
+            ctrl.evaluate(&idle, 10 * SEC),
+            ElasticDecision::Hold {
+                goodput_target_slots: 29
+            }
+        );
+        assert_eq!(
+            ctrl.evaluate(&idle, 35 * SEC),
+            ElasticDecision::Hold {
+                goodput_target_slots: 29
+            }
+        );
+        assert_eq!(
+            ctrl.evaluate(&idle, 40 * SEC),
+            ElasticDecision::Grow {
+                target_slots: 29,
+                forced: false,
+                goodput_target_slots: 29,
+            }
+        );
+    }
+
+    #[test]
+    fn blocked_admission_clamps_shrink_hold_to_one_second_for_300k_batches() {
+        let mut ctrl =
+            ElasticGoodputController::new(&ergo_exl3_ep8_manifest(29), ElasticConfig::default());
+        let batch_4x300k = ElasticDemand {
+            total_concurrency: 4,
+            active_concurrency: 1,
+            max_concurrency: 32,
+            total_kv_tokens: 1_200_000,
+            max_request_kv_tokens: 300_000,
+            waiting_prefill_tokens: 900_000,
+            active_decode_budget_tokens: 9,
+            mean_output_tokens_override: Some(500.0),
+        };
+        // Step 1: HardAdmissionFloor immediately shrinks S=29 -> floor_slots for 300k single request.
+        let floor_slots = match ctrl.evaluate(&batch_4x300k, 0) {
+            ElasticDecision::Shrink {
+                target_slots,
+                reason: ShrinkReason::HardAdmissionFloor,
+                ..
+            } => target_slots,
+            other => panic!("expected HardAdmissionFloor shrink for 300k request, got {other:?}"),
+        };
+        ctrl.set_current_slots(floor_slots);
+
+        // Step 2: 3 requests remain KV-blocked (`active=1 < total=4`, `total_kv=1.20M > cur_kv`).
+        // Before 1.0 s -> Hold; at 1.0 s -> Shrink immediately (not 10.0 s!).
+        let expected_target = match ctrl.evaluate(&batch_4x300k, 100_000_000) {
+            ElasticDecision::Hold {
+                goodput_target_slots,
+            } => {
+                assert!(goodput_target_slots < floor_slots);
+                goodput_target_slots
+            }
+            other => panic!("expected Hold at t=0.1s, got {other:?}"),
+        };
+        assert_eq!(
+            ctrl.evaluate(&batch_4x300k, 900_000_000),
+            ElasticDecision::Hold {
+                goodput_target_slots: expected_target,
+            }
+        );
+        assert_eq!(
+            ctrl.evaluate(&batch_4x300k, 1_100_000_000),
+            ElasticDecision::Shrink {
+                target_slots: expected_target,
+                reason: ShrinkReason::Goodput,
+                goodput_target_slots: expected_target,
+            }
+        );
+
+        // Step 3: When NO requests are blocked (`active_concurrency == total_concurrency`),
+        // full 10.0 s shrink_hold_s anti-thrash hysteresis still applies.
+        let mut ctrl2 = ElasticGoodputController::new(
+            &ergo_exl3_ep8_manifest(floor_slots),
+            ElasticConfig::default(),
+        );
+        let unblocked = ElasticDemand {
+            active_concurrency: 4,
+            ..batch_4x300k
+        };
+        assert!(matches!(ctrl2.evaluate(&unblocked, 0), ElasticDecision::Hold { .. }));
+        assert!(matches!(ctrl2.evaluate(&unblocked, 5 * SEC), ElasticDecision::Hold { .. }));
+        assert!(matches!(
+            ctrl2.evaluate(&unblocked, 10 * SEC),
+            ElasticDecision::Shrink {
+                reason: ShrinkReason::Goodput,
                 ..
             }
         ));

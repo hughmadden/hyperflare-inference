@@ -498,8 +498,23 @@ pub trait TierStore: HostStore {
     }
 }
 
-/// Bytes per second assumed for a tier before its first transfers are measured.
+/// Bytes per second assumed for a single-rank memory tier before its first transfers are measured.
 pub const INITIAL_MEMORY_RATE: f64 = 20e9;
+/// Per-rank bytes per second assumed for multi-GPU memory tiers before measured transfers arrive
+/// (e.g. `8 * 18 GB/s = 144 GB/s` on TP8/EP8 PCIe Gen4, matching ~185 GB/s measured restore BW
+/// so cold short-prefix `2k-8k` DRAM restores are not falsely cost-rejected).
+pub const INITIAL_MEMORY_RATE_PER_RANK: f64 = 18e9;
+
+/// Initial host-memory transfer rate prior scaled by rank count (`20 GB/s` on 1 GPU,
+/// `ranks * 18 GB/s` on multi-GPU setups such as `144 GB/s` on TP8/EP8).
+pub fn initial_memory_rate_for_ranks(ranks: usize) -> f64 {
+    let ranks = ranks.max(1);
+    if ranks == 1 {
+        INITIAL_MEMORY_RATE
+    } else {
+        (ranks as f64 * INITIAL_MEMORY_RATE_PER_RANK).max(INITIAL_MEMORY_RATE)
+    }
+}
 pub const INITIAL_STAGED_DISK_RATE: f64 = 3e9;
 /// Prefill tokens per second assumed before the worker supplies a measurement.
 pub const INITIAL_PREFILL_RATE: f64 = 8000.0;
@@ -648,5 +663,14 @@ mod tests {
             ..base
         }
         .materially_differs_from(&base));
+    }
+
+    #[test]
+    fn initial_memory_rate_scales_with_rank_count_for_multi_gpu() {
+        assert_eq!(initial_memory_rate_for_ranks(0), INITIAL_MEMORY_RATE);
+        assert_eq!(initial_memory_rate_for_ranks(1), INITIAL_MEMORY_RATE);
+        assert_eq!(initial_memory_rate_for_ranks(2), 36e9);
+        assert_eq!(initial_memory_rate_for_ranks(4), 72e9);
+        assert_eq!(initial_memory_rate_for_ranks(8), 144e9);
     }
 }

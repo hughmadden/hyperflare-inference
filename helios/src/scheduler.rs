@@ -664,6 +664,7 @@ pub struct RequestScheduler {
     free_image_slots: BTreeSet<usize>,
     free_snapshots: BTreeSet<SnapshotId>,
     snapshot_pages: Vec<std::ops::Range<u32>>,
+    dedicated_snapshots: usize,
     page_snapshot_refs: Vec<u32>,
     elastic_bands: Vec<elastic::ElasticBandRuntime>,
     page_elastic_refs: Vec<u32>,
@@ -767,6 +768,7 @@ impl RequestScheduler {
             free_pages: (0..limits.pages).map(PageId).collect(),
             free_snapshots: (0..limits.snapshots).map(SnapshotId).collect(),
             snapshot_pages: Vec::new(),
+            dedicated_snapshots: 0,
             page_snapshot_refs: vec![0; limits.pages as usize],
             elastic_bands: Vec::new(),
             page_elastic_refs: vec![0; limits.pages as usize],
@@ -1313,6 +1315,31 @@ impl RequestScheduler {
     pub fn free_page_count(&self) -> usize {
         self.free_pages.len()
     }
+
+    /// Allocate one free KV page.
+    ///
+    /// When Elastic VMM bands are configured and any `KvOwned` elastic band has
+    /// free pages, prefer the lowest free page at or above the lowest elastic
+    /// band (`>= elastic_start`) before touching `base_kv` (`0..elastic_start`).
+    /// This preserves two invariants simultaneously:
+    /// 1. `base_kv` (where shared aliased snapshot rows live) stays unpinned so
+    ///    shared snapshots remain available without over-allocating dedicated rows.
+    /// 2. Lower active elastic bands (drained LAST when growing expert slots)
+    ///    fill before the highest active elastic band (drained FIRST on grow),
+    ///    minimizing GPU DtoD relocations compared to naive `pop_last()`.
+    fn alloc_kv_page(&mut self) -> Option<PageId> {
+        if let Some(elastic_start) = self.elastic_bands.iter().map(|b| b.kv_pages.start).min()
+            && let Some(page) = self
+                .free_pages
+                .range(PageId(elastic_start)..)
+                .next()
+                .copied()
+        {
+            self.free_pages.remove(&page);
+            return Some(page);
+        }
+        self.free_pages.pop_first()
+    }
     pub fn free_snapshot_count(&self) -> usize {
         self.free_snapshots.len()
     }
@@ -1499,7 +1526,7 @@ impl RequestScheduler {
             let take = want.min(self.free_pages.len());
             // Reserved pages are taken from the back, so new pages go behind the remaining ones.
             let mut pages: Vec<_> = (0..take)
-                .map(|_| self.free_pages.pop_first().unwrap())
+                .map(|_| self.alloc_kv_page().unwrap())
                 .rev()
                 .collect();
             let request = self.slots[slot].request.as_mut().unwrap();
@@ -1825,7 +1852,7 @@ impl RequestScheduler {
                     .reserve_snapshot(reserved_count + ticket_pages)
                     .unwrap();
                 let pages: Vec<_> = (0..inbound.pages)
-                    .map(|_| self.free_pages.pop_first().unwrap())
+                    .map(|_| self.alloc_kv_page().unwrap())
                     .collect();
                 self.tickets.insert(
                     inbound.key,
@@ -1853,7 +1880,7 @@ impl RequestScheduler {
             }
         }
         let mut reserved_pages: Vec<_> = (0..reserved_count)
-            .map(|_| self.free_pages.pop_first().unwrap())
+            .map(|_| self.alloc_kv_page().unwrap())
             .collect();
         reserved_pages.reverse();
         let (phase, prefix, prefix_snapshot, shared_pages) = if inbound.is_some() {
@@ -2393,7 +2420,7 @@ impl RequestScheduler {
             };
             let take = count.min(self.free_pages.len());
             let mut reserved: Vec<_> = (0..take)
-                .map(|_| self.free_pages.pop_first().unwrap())
+                .map(|_| self.alloc_kv_page().unwrap())
                 .collect();
             reserved.reverse();
             self.request_mut(handle)?.reserved_pages = reserved;
@@ -3072,12 +3099,23 @@ impl RequestScheduler {
                 request.scheduled_consumed = request.consumed_tokens;
             }
         }
+        let pop_before = self.forecasts.population_snapshot();
         for row_population in population {
             self.forecasts.observe_population_row(&row_population);
         }
         if let Some(confidence) = confidence {
             self.observe_packed_forecasts(&step, records, confidence, &calibration);
         }
+        let max_pop_delta = pop_before
+            .iter()
+            .zip(self.forecasts.population.iter())
+            .map(|(&before, &after)| (f64::from(after) - f64::from(before)).abs())
+            .fold(0.0f64, f64::max);
+        self.refresh.observe_acceptance_stability(
+            submission.origin,
+            self.forecasts.surplus_history_full(),
+            max_pop_delta,
+        );
         for lane in &step.lanes {
             let pending = self.pending_token_ceiling(lane.request) as u64;
             if let Ok(request) = self.request_mut(lane.request) {
