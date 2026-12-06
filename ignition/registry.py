@@ -78,6 +78,16 @@ def snapshot_directory(hub_cache: Path, checkpoint: Checkpoint) -> Path:
     return exact
 
 
+def _is_exlr8_snapshot(snapshot: Path) -> bool:
+    return (
+        (snapshot / "dense" / "exlr8-vocab.safetensors").is_file()
+        and (snapshot / "manifests").is_dir()
+        and any((snapshot / "manifests").glob("exlr8-manifest-*.json"))
+        and (snapshot / "experts").is_dir()
+        and any((snapshot / "experts").glob("exlr8-layer-*.index.safetensors"))
+    )
+
+
 def _csf_container(snapshot: Path):
     path = snapshot / "manifest.json"
     if not path.is_file():
@@ -105,6 +115,8 @@ def _snapshot_cached(snapshot: Path) -> bool:
         if not index_path.exists() and (snapshot / "model.safetensors").is_file():
             return (snapshot / "model.safetensors").stat().st_size > 0
         if not index_path.exists() and any(p.is_file() and p.stat().st_size > 0 for p in snapshot.glob("*.gguf")):
+            return True
+        if not index_path.exists() and _is_exlr8_snapshot(snapshot):
             return True
         index = json.loads(index_path.read_text())
         return all((snapshot / shard).is_file() for shard in set(index["weight_map"].values()))
@@ -151,6 +163,8 @@ class ResolvedModel:
             if not index_path.exists() and (snapshot / "model.safetensors").is_file():
                 if (snapshot / "model.safetensors").stat().st_size <= 0:
                     raise UsageError(f"{snapshot} has an invalid safetensors file size")
+                return
+            if not index_path.exists() and _is_exlr8_snapshot(snapshot):
                 return
             index = json.loads(index_path.read_text())
         except FileNotFoundError:
