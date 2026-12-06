@@ -21,7 +21,7 @@ use crate::{
     execution::{CompletionRecord, ExecutionManifest, GraphKind},
     scheduler::{SchedulerCapabilities, SchedulerLimits},
 };
-pub use admission::Admission;
+pub use admission::{Admission, AdmissionGrammar};
 pub use contract::PreparedContract;
 pub use inputs::{InputStep, pack_inputs};
 pub use packing::Inputs;
@@ -404,8 +404,23 @@ pub fn validate_completion(
 }
 
 pub fn validate_prompt_data(config: &ModelConfig, tokens: &[u32], data: &PromptData) -> Result<()> {
+    validate_continuation_prompt_data(config, tokens, data, tokens.len())
+}
+
+/// Validates prompt metadata when `tokens[initial_prompt_tokens..]` holds generated continuation
+/// tokens appended after parking. Positions in `0..initial_prompt_tokens` retain strict
+/// feature-token and atomic-span checks; continuation positions require `-1` feature indices and
+/// in-vocabulary tokens so decoded image feature or span tokens remain ordinary text.
+pub fn validate_continuation_prompt_data(
+    config: &ModelConfig,
+    tokens: &[u32],
+    data: &PromptData,
+    initial_prompt_tokens: usize,
+) -> Result<()> {
     let positions = config.contract.frontend.position_dimensions;
-    if (positions == 0 && !data.positions.is_empty())
+    if (initial_prompt_tokens == 0 && !tokens.is_empty())
+        || initial_prompt_tokens > tokens.len()
+        || (positions == 0 && !data.positions.is_empty())
         || (positions == 3
             && (data.positions.len() != tokens.len()
                 || data.positions.iter().flatten().any(|p| *p < 0)))
@@ -414,11 +429,23 @@ pub fn validate_prompt_data(config: &ModelConfig, tokens: &[u32], data: &PromptD
                 || data
                     .vision_token_indices
                     .iter()
-                    .any(|i| *i < -1 || (*i >= 0 && (!config.contract.vision.enabled() || *i as usize >= tokens.len())))))
+                    .enumerate()
+                    .any(|(position, i)| {
+                        *i < -1
+                            || (*i >= 0
+                                && (!config.contract.vision.enabled()
+                                    || position >= initial_prompt_tokens
+                                    || *i as usize >= initial_prompt_tokens))
+                    })))
         || data.spans.windows(2).any(|p| p[0].end > p[1].start)
         || data.spans.iter().any(|s| {
-            s.start >= s.end || s.end > tokens.len() || s.len() > config.limits.prefill_chunk_size
+            s.start >= s.end
+                || s.end > initial_prompt_tokens
+                || s.len() > config.limits.prefill_chunk_size
         })
+        || tokens[initial_prompt_tokens..]
+            .iter()
+            .any(|token| *token as usize >= config.contract.vocabulary)
     {
         return Err("prompt arrays violate prepared geometry".into());
     }
@@ -427,7 +454,14 @@ pub fn validate_prompt_data(config: &ModelConfig, tokens: &[u32], data: &PromptD
             || tokens
                 .iter()
                 .zip(&data.vision_token_indices)
-                .any(|(token, index)| (*token == layout.feature_token) != (*index >= 0))
+                .enumerate()
+                .any(|(position, (token, index))| {
+                    if position < initial_prompt_tokens {
+                        (*token == layout.feature_token) != (*index >= 0)
+                    } else {
+                        *index != -1
+                    }
+                })
         {
             return Err("image feature tokens do not match their feature indices".into());
         }
@@ -436,15 +470,19 @@ pub fn validate_prompt_data(config: &ModelConfig, tokens: &[u32], data: &PromptD
                 s.len() > span.max_tokens
                     || tokens[s.start] != span.start_token
                     || tokens[s.end - 1] != span.end_token
-            }) || tokens.iter().enumerate().any(|(position, token)| {
-                let scoped = *token == layout.feature_token
-                    || *token == span.start_token
-                    || *token == span.end_token
-                    || span.interior_tokens.contains(token);
-                scoped
-                    && !span.unscoped_tokens.contains(token)
-                    && !data.spans.iter().any(|s| s.contains(&position))
-            }) {
+            }) || tokens[..initial_prompt_tokens]
+                .iter()
+                .enumerate()
+                .any(|(position, token)| {
+                    let scoped = *token == layout.feature_token
+                        || *token == span.start_token
+                        || *token == span.end_token
+                        || span.interior_tokens.contains(token);
+                    scoped
+                        && !span.unscoped_tokens.contains(token)
+                        && !data.spans.iter().any(|s| s.contains(&position))
+                })
+            {
                 return Err("image token spans do not match their declared boundaries".into());
             }
         } else if !data.spans.is_empty() {

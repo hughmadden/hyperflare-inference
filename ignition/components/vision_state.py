@@ -23,7 +23,7 @@ class PrefillVisionInputs:
 
 
 class VisionState:
-    def __init__(self, inputs, prefill, requests, *, image_token, features, hidden, image_slots=None):
+    def __init__(self, inputs, prefill, requests, *, image_token=None, features, hidden, image_slots=None):
         self.inputs, self.prefill, self.requests = inputs, prefill, requests
         self.image_token = image_token
         device = inputs.token_ids.device
@@ -40,14 +40,22 @@ class VisionState:
         slot = b.row_slot_ids[:1].long().clamp(0, self.requests.capacity - 1)
         index = self.prefill.vision_token_indices[:tokens.numel()]
         live = torch.arange(tokens.numel(), device=tokens.device) < lengths[0]
-        image = tokens == self.image_token
-        valid = (~image & (index == -1)) | (image & (index >= 0) & (index < self.count[slot]))
-        valid &= ~image | (self.generation[slot] == b.row_generations[0])
-        valid &= ~image | ((self.feature_slot >= 0) & (self.feature_slot < self.arena.shape[0]))
+        visual = index >= 0
+        valid = (index == -1) | (visual & (index < self.count[slot]) & (index < self.arena.shape[1]))
+        if self.image_token is not None:
+            valid &= ~visual | (tokens == self.image_token)
+        valid &= ~visual | (self.generation[slot] == b.row_generations[0])
+        valid &= ~visual | ((self.feature_slot >= 0) & (self.feature_slot < self.arena.shape[0]))
         return (~live | valid).all()
 
     def inject(self, metadata, embedding):
+        index = self.prefill.vision_token_indices[:embedding.shape[0]]
         slot = self.feature_slot.long().clamp(0, self.arena.shape[0] - 1)
-        indices = self.prefill.vision_token_indices[:embedding.shape[0]].long().clamp(0, self.arena.shape[1] - 1)
-        embedding.copy_(torch.where((metadata.token_ids == self.image_token)[:, None],
-                                    self.arena[slot, indices], embedding))
+        indices = index.long().clamp(0, self.arena.shape[1] - 1)
+        visual = (
+            (index >= 0)
+            & (index < self.arena.shape[1])
+            & (self.feature_slot >= 0)
+            & (self.feature_slot < self.arena.shape[0])
+        )
+        embedding.copy_(torch.where(visual[:, None], self.arena[slot, indices], embedding))

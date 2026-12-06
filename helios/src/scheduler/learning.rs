@@ -5,18 +5,20 @@
 
 //! Cost-bounded acquisition of request-local speculative yield observations.
 
-use super::{policy::{Candidate, bits}, utility::LaneValue, *};
+use super::{policy::{Candidate, CurveCache, bits}, utility::LaneValue, *};
 
 impl RequestScheduler {
+    #[cfg(test)]
     pub(super) fn optimistic_tokens(&self, request: &LiveRequest, width: usize) -> f64 {
-        super::rounds::forecast_tokens(&self.powered_curve(request, true), width)
+        self.proposal_forecast_tokens(request, width, true)
     }
 
     pub(super) fn acceptance_probe(&self, ordinary: Candidate,
         values: &[LaneValue; REQUEST_LANES], age_price: f64) -> Option<Candidate> {
         let mut candidates = Vec::new();
-        self.packed_round_candidates(&mut candidates, values, age_price, true);
-        self.mixed_candidates(&mut candidates, values, age_price, true);
+        let mut curves = CurveCache::new(true);
+        self.packed_round_candidates_with_curves(&mut candidates, values, age_price, true, &mut curves);
+        self.mixed_candidates_with_curves(&mut candidates, values, age_price, true, &mut curves);
         let count = self.prune_padding(&mut candidates);
         // Round lengths depend only on the candidate, so each is estimated once.
         let widths = |candidate: Candidate, optimistic: bool| -> [usize; REQUEST_LANES] {

@@ -48,9 +48,10 @@ speculative pending bounds, and publication before checkpoint-copy completion.
 
 `Lifecycle.tla` checks two request slots, two queued submissions, four submission
 identities, and two generations per slot. Its initial state represents two
-requests ready for ordinary decode. A slot is free, live, or retiring. Each
-submission retains its fence, participating slots and generations, and whether it
-requires exclusive execution. Completion consumes the oldest submission.
+requests ready for ordinary decode. A slot is free, live, retiring, or paused
+for a checkpoint-preserving park. Each submission retains its fence,
+participating slots and generations, and whether it requires exclusive
+execution. Completion consumes the oldest submission.
 
 | Model operation | Rust implementation |
 |---|---|
@@ -58,6 +59,9 @@ requires exclusive execution. Completion consumes the oldest submission.
 | `Commit` | `RequestScheduler::commit` |
 | `Complete` | `RequestScheduler::complete_inner` and `advance_retirement` |
 | `Cancel` | `RequestScheduler::cancel` and `retire` |
+| `PauseForPark` | `RequestScheduler::pause_for_park` |
+| `FinishForPark` | `RequestScheduler::finish_for_park` |
+| `ToggleGrammar` | `RequestScheduler::set_grammar_constrained` |
 | `UnconfirmedDrain`, `ConfirmedDrain` | `RequestScheduler::release_after_shutdown` |
 
 The invariants require ordered completion, retained ownership and generation

@@ -209,17 +209,18 @@ def _selected_plan_catalog(requests):
 
     entries = []
 
-    def selected(plan, key):
+    def selected(plan, key, name, variant=()):
         if is_composite_plan(plan):
             for count, child in plan_variants(plan).items():
-                selected(child, (key, count))
+                selected(child, (key, count), name, (*variant, count))
         else:
             config = plan.selection.config
-            entries.append((plan, key, plan.contract.config_payload(config), config))
+            entries.append((plan, key, (name, variant, plan.component_id),
+                            plan.contract.config_payload(config), config))
 
     for request in requests:
         if request.collective is None:
-            selected(request.plan, identity(request.name))
+            selected(request.plan, identity(request.name), request.name)
     return entries
 
 
@@ -395,32 +396,54 @@ class CollectivePreparation:
                                f"{differing[:3]}; preparing again adopts rank zero's tuning decisions")
 
     def reconcile_selections(self, requests):
-        """Choose one actual configuration for matching declarations across ranks.
+        """Choose one actual configuration for matching requests or declarations across ranks.
 
         Unsharded remainder components in unequal catalogs (or catalogs on
         heterogeneous hardware) still need matching scratch layouts before
-        compiled forwards are shared.
+        compiled forwards are shared. Matching by request name first ensures
+        rank-divergent declarations for the same request adopt rank zero's
+        configuration, while portable declaration matching covers shared plans
+        whose request names differ across ranks.
         """
         entries = _selected_plan_catalog(requests)
-        local = {}
-        for _, key, payload, config in entries:
-            local.setdefault(key, {}).setdefault(payload, config)
+        local = [(decl_key, name_key, payload, config)
+                 for _, decl_key, name_key, payload, config in entries]
         gathered = [None] * len(self.ranks)
         dist.all_gather_object(gathered, local, group=self.group)
-        chosen, participants = {}, {}
-        for catalog in gathered:
-            for key, values in catalog.items():
-                chosen.setdefault(key, next(iter(values.items())))
-                participants[key] = participants.get(key, 0) + 1
-        common = {key for key, count in participants.items() if count > 1}
-        changed = any(payload != chosen[key][0]
-                      for catalog in gathered for key, values in catalog.items() if key in common
-                      for payload in values)
+        chosen_decl, decl_participants = {}, {}
+        chosen_name, name_participants = {}, {}
+        for rank_entries in gathered:
+            seen_decl, seen_name = set(), set()
+            for decl_key, name_key, payload, config in rank_entries:
+                chosen_decl.setdefault(decl_key, (payload, config))
+                if decl_key not in seen_decl:
+                    seen_decl.add(decl_key)
+                    decl_participants[decl_key] = decl_participants.get(decl_key, 0) + 1
+                chosen_name.setdefault(name_key, (payload, config))
+                if name_key not in seen_name:
+                    seen_name.add(name_key)
+                    name_participants[name_key] = name_participants.get(name_key, 0) + 1
+        common_decl = {key for key, count in decl_participants.items() if count > 1}
+        common_name = {key for key, count in name_participants.items() if count > 1}
+
+        def target_for(decl_key, name_key):
+            if name_key in common_name:
+                return chosen_name[name_key]
+            if decl_key in common_decl:
+                return chosen_decl[decl_key]
+            return None
+
+        changed = any(
+            (target := target_for(decl_key, name_key)) is not None and payload != target[0]
+            for rank_entries in gathered
+            for decl_key, name_key, payload, _ in rank_entries
+        )
         configs = {}
-        for plan, key, payload, _ in entries:
-            if key in common and payload != chosen[key][0]:
-                config = chosen[key][1]
-                if plan in configs and plan.contract.config_payload(configs[plan]) != chosen[key][0]:
+        for plan, decl_key, name_key, payload, _ in entries:
+            target = target_for(decl_key, name_key)
+            if target is not None and payload != target[0]:
+                target_payload, config = target
+                if plan in configs and plan.contract.config_payload(configs[plan]) != target_payload:
                     raise ValueError("one plan has conflicting rank-shared configurations")
                 configs[plan] = config
         return configs, changed

@@ -87,7 +87,7 @@ def _parser(*, recipes=(), prog="ignition", recipe=None, checkpoint=None) -> arg
     recipes = tuple(recipes)
     parser = argparse.ArgumentParser(
         prog=prog, allow_abbrev=False,
-        description="Prepare native runtime cores for NVIDIA SM87, SM103, SM110, SM120, and SM121 GPUs.",
+        description="Prepare native runtime cores for NVIDIA SM87, SM89, SM103, SM110, SM120, and SM121 GPUs.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=catalog_epilog(recipes=recipes, prog=prog),
     )

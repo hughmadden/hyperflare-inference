@@ -141,7 +141,12 @@ def test_prefix_and_preprocessing_reuse_across_host_tiers(tmp_path, tier):
         if tier in ("disk", "combined"):
             assert list(directory.rglob("*.input"))
             metrics = settled(service)
-            assert metrics["flare_host_cache_disk_bytes"] + metrics["flare_input_cache_disk_bytes"] <= 16 * 2**30
+            assert (
+                metrics["flare_host_cache_disk_bytes"]
+                + metrics["flare_host_cache_disk_reserved_bytes"]
+                + metrics["flare_input_cache_disk_bytes"]
+                <= 16 * 2**30
+            )
 
     if tier not in ("disk", "combined"):
         return

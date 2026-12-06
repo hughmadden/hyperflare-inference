@@ -22,6 +22,8 @@ pub(crate) mod pool;
 mod registrar;
 pub mod shard;
 pub mod transfer;
+#[cfg(test)]
+pub(crate) use transfer::GpuRankCodec;
 
 pub use copy_gate::{CopyEngineGate, PeerGraphGuard, PeerGraphLeases};
 
@@ -174,7 +176,7 @@ pub fn input_staging_bytes(
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LookupOutcome {
     NoMatch,
     CostRejected,

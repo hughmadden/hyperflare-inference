@@ -545,3 +545,61 @@ fn export_headroom_protects_anchor_guard_rows_and_their_alias_pages() {
     assert_eq!(s.request(handle).unwrap().anchor_guard, Some(guard));
     assert!(!s.free_snapshots.contains(&guard));
 }
+
+#[test]
+fn compaction_into_unready_or_deferred_heir_preserves_lineage_for_later_publications() {
+    // (a) Unready child C absorbs offered B while keeping `heir: None` on the
+    // eviction notice; once C becomes ready, `compacted_ancestors(c)` reports B.
+    let h = history(4);
+    let mut s = scheduler(2, 16, 4);
+    s.enable_publications();
+    s.enable_evictions();
+    let a = publish(&mut s, &h, None, 64, &[0], 0);
+    let b = publish(&mut s, &h, Some(a), 128, &[1], 0);
+    s.record_publication(a);
+    s.record_publication(b);
+    let _ = s.take_publications();
+    let c = publish(&mut s, &h, Some(b), 192, &[2], 9);
+    s.cache.pin(a).unwrap();
+    s.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 1,
+    });
+    let notices = s.take_evictions();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].key, h.key_at(128).unwrap());
+    assert_eq!(notices[0].heir, None);
+    assert_eq!(s.compacted_ancestors(c), [h.key_at(128).unwrap()]);
+    let update = s.cache.advance_completed(Fence(9)).unwrap();
+    s.apply_completion(update);
+    let pub_c = s.publication(c).unwrap();
+    assert_eq!(pub_c.ancestors, [h.key_at(64).unwrap()]);
+    assert_eq!(s.compacted_ancestors(c), [h.key_at(128).unwrap()]);
+
+    // (b) Deferred ready child C absorbs offered B (no offered descendant yet),
+    // and later offered grandchild D inherits B's compaction lineage through C.
+    let mut s2 = scheduler(2, 16, 4);
+    s2.enable_publications();
+    s2.enable_evictions();
+    let a2 = publish(&mut s2, &h, None, 64, &[0], 0);
+    let b2 = publish(&mut s2, &h, Some(a2), 128, &[1], 0);
+    let c2 = publish(&mut s2, &h, Some(b2), 192, &[2], 0);
+    s2.record_publication(a2);
+    s2.record_publication(b2);
+    let _ = s2.take_publications();
+    s2.cache.pin(a2).unwrap();
+    s2.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 1,
+    });
+    let notices2 = s2.take_evictions();
+    assert_eq!(notices2.len(), 1);
+    assert_eq!(notices2[0].key, h.key_at(128).unwrap());
+    assert_eq!(notices2[0].heir, None);
+
+    let d2 = publish(&mut s2, &h, Some(c2), 256, &[3], 0);
+    s2.record_publication(d2);
+    let pub_d2 = s2.publication(d2).unwrap();
+    assert_eq!(pub_d2.ancestors, [h.key_at(64).unwrap()]);
+    assert_eq!(s2.compacted_ancestors(d2), [h.key_at(128).unwrap()]);
+}

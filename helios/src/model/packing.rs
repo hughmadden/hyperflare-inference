@@ -302,6 +302,16 @@ impl Inputs {
         self.staging.uploads()
     }
 
+    /// Force full re-upload of a request slot's page-table rows on its next submission
+    /// (for example after GPU-to-GPU KV page relocation).
+    pub fn invalidate_page_table_slot(&mut self, slot: usize) {
+        if slot < REQUEST_LANES {
+            for view in &mut self.pages {
+                view[slot] = (0, 0);
+            }
+        }
+    }
+
     pub fn completion_contract(
         &self,
         step: &crate::scheduler::ScheduledStep,
@@ -601,9 +611,9 @@ impl Inputs {
                     // Grammar masks already contain packed i32 bit patterns.
                     // Preserve those bytes without widening and validating every word.
                     let count = admission
-                        .grammar_mask
-                        .as_ref()
-                        .map_or(input.width, Vec::len);
+                        .grammar
+                        .mask()
+                        .map_or(input.width, <[i32]>::len);
                     if count == 0 {
                         continue;
                     }
@@ -613,7 +623,7 @@ impl Inputs {
                     {
                         return Err("packed values exceed prepared input storage".into());
                     }
-                    if let Some(mask) = &admission.grammar_mask {
+                    if let Some(mask) = admission.grammar.mask() {
                         // A constrained mask may overlap any unconstrained range of this buffer.
                         self.unconstrained_masks.retain(|(name, _, _)| *name != binding.buffer);
                         self.staging.i32(
@@ -794,13 +804,13 @@ impl Inputs {
                         }
                     }
                     GrammarMask => {
-                        if let Some(mask) = &admission.grammar_mask {
+                        if let Some(mask) = admission.grammar.mask() {
                             values.extend(mask.iter().map(|v| *v as i64));
                         } else {
                             values.resize(input.width, -1);
                         }
                     }
-                    GrammarEnabled => values.push(i64::from(admission.grammar_mask.is_some())),
+                    GrammarEnabled => values.push(i64::from(admission.grammar.is_enabled())),
                     // Legacy copy-draft inputs in existing cores receive inactive sentinels.
                     CopyTokenIds => values.resize(input.width, -1),
                     CopyTokenCount | CopyGeneration | CopyGrammarCount => values.push(0),

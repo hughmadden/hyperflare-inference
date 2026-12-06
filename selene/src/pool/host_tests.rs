@@ -87,6 +87,7 @@ impl Rig {
             chain_pages: (0..pages as u32).map(|p| PageId(first_id + p)).collect(),
             tail_pages: pages,
             slot: StateSlotId(first_id),
+            prefill_saved_ns: 0,
         }
     }
 

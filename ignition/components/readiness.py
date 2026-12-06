@@ -25,6 +25,14 @@ def _timestamp(timestamps, frame, STRIDE: tl.constexpr, SLOT: tl.constexpr):
     tl.store(timestamps + index * STRIDE + SLOT, globaltimer())
 
 
+@triton.jit
+def _timestamp_pair(timestamps, frame, STRIDE: tl.constexpr, SLOT0: tl.constexpr, SLOT1: tl.constexpr):
+    index = tl.load(frame)
+    now = globaltimer()
+    tl.store(timestamps + index * STRIDE + SLOT0, now)
+    tl.store(timestamps + index * STRIDE + SLOT1, now)
+
+
 def record_timestamp(timestamps, frame, slot):
     _timestamp[(1,)](timestamps, frame, timestamps.shape[1], slot, num_warps=1)
 
@@ -38,10 +46,12 @@ def wait_for_readiness(source, event, timings, frame, interval, barrier_input, b
     status, = driver.cuStreamWaitEvent(driver.CUstream(stream.cuda_stream), driver.CUevent(event), flags)
     if int(status):
         raise RuntimeError(f"embedding readiness wait failed: {status}")
-    record_timestamp(timings, frame, 3 * interval + 1)
     if barrier_handle > 0:
+        record_timestamp(timings, frame, 3 * interval + 1)
         _BARRIERS[barrier_handle - 1](barrier_input, barrier_output)
-    record_timestamp(timings, frame, 3 * interval + 2)
+        record_timestamp(timings, frame, 3 * interval + 2)
+    else:
+        _timestamp_pair[(1,)](timings, frame, timings.shape[1], 3 * interval + 1, 3 * interval + 2, num_warps=1)
 
 
 class ReadinessTimings:

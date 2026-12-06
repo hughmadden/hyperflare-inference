@@ -718,7 +718,9 @@ message endpoint as a best-effort anchor while zero falls back to the prompt end
 Zero snapshot capacity disables all checkpoint cuts. Any retained interior anchor
 split, earlier messages, and a distinct prompt end share the fraction of estimated
 uncached prefill work; a distinct terminal endpoint earns its allowance from
-completed productive decode. Extra work includes snapshot copies and additional prefill caused by
+completed productive decode (allowing at most one in-flight zero-priced discovery
+copy when no snapshot cost has been measured yet and the fraction is positive).
+Extra work includes snapshot copies and additional prefill caused by
 splitting chunks. Snapshot storage remains globally shared and reclaimable for
 mandatory execution. This option requires no core re-export.
 

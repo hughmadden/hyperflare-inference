@@ -565,6 +565,9 @@ fn name(path: &Path) -> Result<&str> {
 struct Pending {
     kind: Kind,
     results: Vec<Option<Result<u64>>>,
+    /// True when any rank reported `StoreInvalidated` (for example after a
+    /// post-rename failure), so callers must not assume the prior file survived.
+    invalidated: bool,
     /// Rank zero's committed header (carrying packed v4 metadata when compressed).
     header: Option<Box<Header>>,
     /// A store's record file, removed from the ranks that wrote it when another rank failed.
@@ -627,6 +630,7 @@ impl Sharded {
             Pending {
                 kind,
                 results,
+                invalidated: false,
                 header: None,
                 path,
                 cleanup: None,
@@ -646,17 +650,22 @@ impl Sharded {
         if self.poison.is_some() {
             return;
         }
-        let Some(pending) = self.pending.get_mut(&(kind, id)) else {
+        let (pending_kind, invalidated) = match kind {
+            Kind::StoreInvalidated => (Kind::Stored, true),
+            other => (other, false),
+        };
+        let Some(pending) = self.pending.get_mut(&(pending_kind, id)) else {
             return;
         };
         if rank == 0 && header.is_some() {
             pending.header = header;
         }
         if pending.results[rank].is_none() {
+            pending.invalidated |= invalidated;
             pending.results[rank] = Some(result);
         }
         if pending.results.iter().all(Option::is_some) {
-            let pending = self.pending.remove(&(kind, id)).unwrap();
+            let pending = self.pending.remove(&(pending_kind, id)).unwrap();
             self.finish(id, pending);
         }
     }
@@ -717,6 +726,10 @@ impl Sharded {
             .collect();
         match (pending.kind, pending.path) {
             (Kind::Stored, Some(path)) if !wrote.is_empty() => self.remove(&wrote, path, id, error),
+            (Kind::Stored, _) if pending.invalidated => {
+                self.events
+                    .push(TransportEvent::StoreInvalidated { id, error });
+            }
             (kind, _) => self.events.push(kind.event(id, Err(error))),
         }
     }
@@ -749,6 +762,7 @@ impl Sharded {
         let pending = Pending {
             kind: Kind::Unlinked,
             results,
+            invalidated: false,
             header: None,
             path: None,
             cleanup: Some((store, error)),

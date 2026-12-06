@@ -227,7 +227,12 @@ impl Layout {
 
     /// Bytes a record with `pages` tail pages and a row occupies.
     pub fn record_bytes(&self, pages: u64) -> u64 {
-        pages * self.page_record_bytes + self.row_record_bytes
+        self.record_bytes_for(pages, true)
+    }
+
+    /// Bytes a record with `pages` tail pages and an optional continuation row occupies.
+    pub fn record_bytes_for(&self, pages: u64, row: bool) -> u64 {
+        pages * self.page_record_bytes + if row { self.row_record_bytes } else { 0 }
     }
 }
 

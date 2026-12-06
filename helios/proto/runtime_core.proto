@@ -273,6 +273,22 @@ message ModelContract {
   FrontendContract frontend = 7;
   // Generic per-request FP32 values consumed by CORE_PARAMETER graph bindings.
   repeated CoreParameter core_parameters = 8;
+  // Optional elastic VMM-aliased expert cache configuration (absent for static cores).
+  ElasticExpertCache elastic_expert_cache = 9;
+}
+message ElasticExpertBand {
+  uint32 band_id = 1;
+  uint32 slot_start = 2;
+  uint32 slot_end = 3;
+}
+message ElasticExpertCache {
+  uint32 num_experts = 1;
+  uint32 min_slots = 2;
+  uint32 max_slots = 3;
+  uint64 w13_bytes_per_slot = 4;
+  uint64 w2_bytes_per_slot = 5;
+  repeated ElasticExpertBand bands = 6;
+  repeated uint32 layers = 7;
 }
 message CoreParameter {
   string name = 1;

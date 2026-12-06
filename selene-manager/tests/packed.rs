@@ -1597,3 +1597,648 @@ async fn cancelled_accepted_put_with_fence_reclaims_granted_window_for_next_put(
     drop((writer, pool));
     host.stop();
 }
+
+fn tp2_descriptor() -> selene_manager::record::Descriptor {
+    let mut desc = support::descriptor();
+    desc.ranks[0].row_bytes = 4096;
+    let rank = desc.ranks[0].clone();
+    desc.ranks.push(rank);
+    desc
+}
+
+fn tp2_ident(name: &str, capable: bool, rank_secret: Option<[u8; 32]>) -> Ident {
+    let desc = tp2_descriptor();
+    let mut ident = Ident::new(name);
+    ident.scope = support::scope_of(&desc);
+    if capable {
+        let mut g = flare_selene::testing::geometry(64, &[("kv", 4096)], 4096);
+        for plane in g.planes.iter().chain([&g.row]) {
+            g.codec_fields.push(flare_selene::geometry::CodecField {
+                buffer: plane.name.clone(),
+                offset: 0,
+                length: plane.unit_bytes,
+                encoding: 0,
+            });
+        }
+        ident.codec = Some(flare_selene::codec_copy::reader_caps(g.codec_profile()));
+    }
+    if let Some(secret) = rank_secret {
+        ident.rank_secret = secret.to_vec();
+    }
+    ident
+}
+
+fn tp2_offer_and_payload(first_page: u64, pages: &[usize], include_row: bool) -> (v2::PackedOffer, Vec<u8>) {
+    let packets = fixture_packets();
+    let profile = tp2_ident("tp2-profile", true, None)
+        .codec
+        .unwrap()
+        .receive_profiles
+        .remove(0);
+    let mut units = Vec::new();
+    let mut bytes = Vec::new();
+    for (idx, &pkt_idx) in pages.iter().enumerate() {
+        let logical_index = first_page + idx as u64;
+        for stored_rank in [0u32, 1u32] {
+            let src = &packets[(pkt_idx + stored_rank as usize) % 2];
+            units.push(v2::PackedUnit {
+                kind: v2::packed_unit::Kind::Page as i32,
+                logical_index,
+                stored_rank,
+                representation: v2::packed_unit::Representation::Packet as i32,
+                profile: profile.clone(),
+                original_length: 4096,
+                stored_length: src.0.len() as u64,
+                replicas: Vec::new(),
+                stored_crc: packed::crc32(&src.0),
+                original_crc: src.1,
+                raw_xxh3: 0,
+            });
+            bytes.extend_from_slice(&src.0);
+        }
+    }
+    if include_row {
+        // Store rank 0 once and replicate to rank 1 so multi-rank replication is exercised too.
+        let src = &packets[2];
+        units.push(v2::PackedUnit {
+            kind: v2::packed_unit::Kind::Row as i32,
+            logical_index: 0,
+            stored_rank: 0,
+            representation: v2::packed_unit::Representation::Packet as i32,
+            profile,
+            original_length: 4096,
+            stored_length: src.0.len() as u64,
+            replicas: vec![1],
+            stored_crc: packed::crc32(&src.0),
+            original_crc: src.1,
+            raw_xxh3: 0,
+        });
+        bytes.extend_from_slice(&src.0);
+    }
+    (v2::PackedOffer { first_page, units }, bytes)
+}
+
+async fn put_packed_with_descriptor(
+    writer: &mut Session,
+    descriptor: &selene_manager::record::Descriptor,
+    put_id: u64,
+    tokens: u64,
+    chain_pages: u32,
+    tail_pages: u32,
+    packed_offer: v2::PackedOffer,
+    packed_payload: &[u8],
+) {
+    writer
+        .send(v2::client_message::M::PutBegin(v2::PutBegin {
+            ancestor_keys: Vec::new(),
+            put_id,
+            key: Some(v2::PrefixKey {
+                consumed_tokens: tokens,
+                digest: key(tokens).digest.to_vec(),
+            }),
+            chain_pages: u64::from(chain_pages),
+            capture_role: flare_selene::CaptureRole::Endpoint as i32,
+            child_paths: 0,
+            descendant_row: false,
+            next_child: None,
+            row: true,
+            has_published_parent: false,
+            published_parent: None,
+            bucket: vec![4; 16],
+            published_tail_pages: u64::from(tail_pages),
+            mode: v2::CopyMode::SharedWindows as i32,
+            packed: Some(packed_offer.clone()),
+        }))
+        .await;
+    let accept = writer
+        .take(|m| match m {
+            v2::server_message::M::PutAccept(a) if a.put_id == put_id => Some(a.clone()),
+            _ => None,
+        })
+        .await;
+    assert!(accept.packed, "manager should accept single-host TP2 packed put");
+    let header = selene_manager::record::new_header(
+        descriptor,
+        key(tokens),
+        None,
+        [4; 16],
+        tail_pages,
+    )
+    .unwrap()
+    .with_capture_role(flare_selene::CaptureRole::Endpoint)
+    .with_packed(packed_offer)
+    .unwrap();
+    let metadata = header.packed_metadata().unwrap();
+    assert_eq!(accept.record_bytes, header.length(true));
+    let mut filled = 0usize;
+    while filled < packed_payload.len() {
+        let grant = writer
+            .take(|m| match m {
+                v2::server_message::M::PutGrant(g) if g.put_id == put_id => {
+                    Some(g.window.clone().unwrap())
+                }
+                _ => None,
+            })
+            .await;
+        assert!(grant.packed.is_some());
+        let len = grant.length as usize;
+        writer
+            .shm
+            .as_ref()
+            .unwrap()
+            .write(&grant, &packed_payload[filled..filled + len]);
+        filled += len;
+        writer
+            .send(v2::client_message::M::PutFilled(v2::PutFilled {
+                put_id,
+                index: grant.index,
+                row_xxh3: 0,
+                page_xxh3: Vec::new(),
+                has_row: false,
+                rank_sums: Vec::new(),
+            }))
+            .await;
+    }
+    writer
+        .send(v2::client_message::M::PutCommit(v2::PutCommit {
+            put_id,
+            metadata_offset: 0,
+            metadata,
+        }))
+        .await;
+    let stored = writer
+        .take(|m| match m {
+            v2::server_message::M::Stored(s) if s.put_id == put_id => Some(s.bytes),
+            _ => None,
+        })
+        .await;
+    assert_eq!(stored, header.length(true));
+    support::put::fence(writer, put_id).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_host_tp2_packed_put_stores_and_serves_over_shm_and_tcp() {
+    let base = support::base("packed-tp2-put");
+    let mut config = selene_manager::store::Config::new(
+        base.join("records"),
+        base.join("run/m.sock"),
+        1 << 20,
+        64 << 20,
+    );
+    config.name = support::instance_name("packed-tp2-put");
+    config.listen = Some(support::net::free_address());
+    config.listen_data = Some(support::net::free_address());
+    let mut host = Host::open_config(config);
+    host.run();
+
+    let mut pool = Pool::connect(&host.config.socket).await;
+    let writer_ident = tp2_ident("tp2-writer", true, None);
+    let reader_ident = tp2_ident("tp2-reader", true, None);
+    let mut writer = pool.open(&writer_ident).await;
+    let mut reader = pool.open(&reader_ident).await;
+    assert_eq!(writer.opened.codec, writer_ident.codec);
+    assert_eq!(reader.opened.codec, reader_ident.codec);
+    writer.snapshot(vec![]).await;
+    reader.snapshot(vec![]).await;
+
+    let desc = tp2_descriptor();
+    let (tp2_offer, tp2_payload) = tp2_offer_and_payload(0, &[0, 1], true);
+    put_packed_with_descriptor(&mut writer, &desc, 1, 128, 2, 2, tp2_offer.clone(), &tp2_payload)
+        .await;
+
+    for (claim_id, tcp) in [(10u64, false), (11u64, true)] {
+        let cand = reader.manager_candidate(claim_id, 128).await;
+        let mut claim = reader.claim_for(claim_id, &cand, 0, true);
+        if tcp {
+            claim.mode = v2::CopyMode::DataChannel as i32;
+        }
+        reader.claim(claim).await;
+        let granted = reader.claim_granted(claim_id).await;
+        assert_eq!(granted.records[0].packed.as_ref(), Some(&tp2_offer));
+        let mut conn = if tcp {
+            Some(channel::dial(granted.channel.as_ref().unwrap(), &Security::Plain).await)
+        } else {
+            None
+        };
+        let mut got = Vec::new();
+        while got.len() < tp2_payload.len() {
+            let (index, units, data) = if let Some(c) = &mut conn {
+                let ToInstance::Window(window) = ToInstance::read(c, 64).await.unwrap() else {
+                    panic!("missing packed window on TP2 TCP claim");
+                };
+                let mut data = vec![0; window.shape.length as usize];
+                c.read_exact(&mut data).await.unwrap();
+                (window.shape.index, window.packed.unwrap().units, data)
+            } else {
+                let w = reader.window_ready(claim_id).await.window.unwrap();
+                let data = reader.shm.as_ref().unwrap().read(&w);
+                (w.index, w.packed.unwrap().units, data)
+            };
+            packed::verify_units(&units, &data).unwrap();
+            got.extend_from_slice(&data);
+            if !tcp {
+                reader.released(claim_id, index).await;
+            }
+        }
+        assert_eq!(got, tp2_payload);
+        reader.copy_result(claim_id, v2::CopyOutcome::CopyOk).await;
+        assert_eq!(
+            reader.claim_terminal(claim_id).await.state,
+            v2::ClaimState::Copied as i32
+        );
+        reader.fence(claim_id, v2::FenceOutcome::Drained).await;
+    }
+
+    drop((writer, reader, pool));
+    host.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_host_tp2_peer_dram_packed_export_succeeds_over_shm_and_tcp() {
+    let base = support::base("packed-tp2-peer");
+    let mut config = selene_manager::store::Config::new(
+        base.join("records"),
+        base.join("run/m.sock"),
+        1 << 20,
+        64 << 20,
+    );
+    config.name = support::instance_name("packed-tp2-peer");
+    config.listen = Some(support::net::free_address());
+    config.listen_data = Some(support::net::free_address());
+    let mut host = Host::open_config(config);
+    host.run();
+
+    let mut pool = Pool::connect(&host.config.socket).await;
+    let mut source = pool.open(&tp2_ident("tp2-src", true, None)).await;
+    let mut reader = pool.open(&tp2_ident("tp2-req", true, None)).await;
+    source.snapshot(vec![]).await;
+    reader.snapshot(vec![]).await;
+
+    let (full_offer, _) = tp2_offer_and_payload(0, &[0, 1], true);
+    let (suffix_offer, suffix_payload) = tp2_offer_and_payload(1, &[1], true);
+    let profile = full_offer.units[0].profile.clone();
+    let stored_bytes: u64 = full_offer.units.iter().map(|u| u.stored_length).sum();
+    let mut entry = support::pool::entry(128, None, v2::Tier::Dram);
+    entry.bucket = vec![4; 16];
+    entry.bytes = stored_bytes;
+    entry.packed = true;
+    entry.required_profiles = vec![profile];
+    source
+        .send(v2::client_message::M::Notices(v2::NoticeBatch {
+            notices: vec![support::pool::saved(entry)],
+        }))
+        .await;
+
+    let mut lookup_id = 0u64;
+    let cand = loop {
+        lookup_id += 1;
+        let reply = reader
+            .lookup_request(v2::LookupRequest {
+                lookup_id,
+                boundaries: vec![v2::PrefixKey {
+                    consumed_tokens: 0,
+                    digest: vec![4; 16],
+                }],
+                before_tokens: 129,
+                ..Default::default()
+            })
+            .await;
+        if let Some(c) = reply.candidates.into_iter().next() {
+            break c;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    };
+
+    for (claim_id, tcp) in [(20u64, false), (21u64, true)] {
+        let mut claim = reader.claim_for(claim_id, &cand, 64, true);
+        if tcp {
+            claim.mode = v2::CopyMode::DataChannel as i32;
+        }
+        reader.claim(claim).await;
+
+        let req = source
+            .take(|m| match m {
+                v2::server_message::M::ExportRequest(r) => Some(r.clone()),
+                _ => None,
+            })
+            .await;
+        source
+            .send(v2::client_message::M::PinAck(v2::PinAck {
+                export_id: req.export_id,
+                result: v2::PinResult::Pinned as i32,
+                refusal: 0,
+                records: vec![v2::Record {
+                    key: req.key.clone(),
+                    first_page: 1,
+                    pages: 1,
+                    row: true,
+                    packed: Some(suffix_offer.clone()),
+                }],
+                total_pages: 1,
+                row: true,
+            }))
+            .await;
+
+        let granted = reader.claim_granted(claim_id).await;
+        assert_eq!(granted.records[0].packed.as_ref(), Some(&suffix_offer));
+
+        let fill = source
+            .take(|m| match m {
+                v2::server_message::M::ExportFill(f) if f.export_id == req.export_id => {
+                    Some(f.clone())
+                }
+                _ => None,
+            })
+            .await;
+        for w in &fill.windows {
+            let mut buf = Vec::new();
+            for u in &w.packed.as_ref().unwrap().units {
+                buf.extend_from_slice(payload(u));
+            }
+            source.shm.as_ref().unwrap().write(w, &buf);
+            source
+                .send(v2::client_message::M::WindowFilled(v2::WindowFilled {
+                    export_id: req.export_id,
+                    index: w.index,
+                    status: v2::FillStatus::FillOk as i32,
+                    ..Default::default()
+                }))
+                .await;
+        }
+
+        let mut conn = if tcp {
+            Some(channel::dial(granted.channel.as_ref().unwrap(), &Security::Plain).await)
+        } else {
+            None
+        };
+        let mut got = Vec::new();
+        while got.len() < suffix_payload.len() {
+            let (index, units, data) = if let Some(c) = &mut conn {
+                let ToInstance::Window(window) = ToInstance::read(c, 64).await.unwrap() else {
+                    panic!("missing packed window on TP2 TCP peer relay");
+                };
+                let mut data = vec![0; window.shape.length as usize];
+                c.read_exact(&mut data).await.unwrap();
+                (window.shape.index, window.packed.unwrap().units, data)
+            } else {
+                let w = reader.window_ready(claim_id).await.window.unwrap();
+                let data = reader.shm.as_ref().unwrap().read(&w);
+                (w.index, w.packed.unwrap().units, data)
+            };
+            packed::verify_units(&units, &data).unwrap();
+            got.extend_from_slice(&data);
+            if !tcp {
+                reader.released(claim_id, index).await;
+            }
+        }
+        assert_eq!(got, suffix_payload);
+        reader.copy_result(claim_id, v2::CopyOutcome::CopyOk).await;
+        assert_eq!(
+            reader.claim_terminal(claim_id).await.state,
+            v2::ClaimState::Copied as i32
+        );
+        reader.fence(claim_id, v2::FenceOutcome::Drained).await;
+        source
+            .send(v2::client_message::M::ExportEnd(v2::ExportEnd {
+                export_id: req.export_id,
+                status: v2::ExportEndStatus::ExportComplete as i32,
+                fence: v2::FenceOutcome::Drained as i32,
+            }))
+            .await;
+    }
+
+    drop((source, reader, pool));
+    host.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_process_tp2_stays_raw_only_and_excludes_packed_records() {
+    let base = support::base("packed-tp2-mp");
+    let mut config = selene_manager::store::Config::new(
+        base.join("records"),
+        base.join("run/m.sock"),
+        1 << 20,
+        64 << 20,
+    );
+    config.name = support::instance_name("packed-tp2-mp");
+    config.listen = Some(support::net::free_address());
+    config.listen_data = Some(support::net::free_address());
+    let mut host = Host::open_config(config);
+    host.run();
+
+    let mut pool = Pool::connect(&host.config.socket).await;
+    let desc = tp2_descriptor();
+    let mut sp_writer = pool.open(&tp2_ident("sp-writer", true, None)).await;
+    let mut sp_reader = pool.open(&tp2_ident("sp-reader", true, None)).await;
+    sp_writer.snapshot(vec![]).await;
+    sp_reader.snapshot(vec![]).await;
+
+    // 1. Store one compressed TP2 v4 record (128 tokens), one all-literal TP2 v4 record
+    //    (192 tokens, empty required_profiles), and one raw v3 record (64 tokens).
+    let (tp2_offer, tp2_payload) = tp2_offer_and_payload(0, &[0, 1], true);
+    put_packed_with_descriptor(&mut sp_writer, &desc, 1, 128, 2, 2, tp2_offer.clone(), &tp2_payload)
+        .await;
+
+    let lit_page = vec![0x3Cu8; 4096];
+    let lit_row = vec![0x7Au8; 4096];
+    let mut lit_units = Vec::new();
+    let mut lit_payload = Vec::new();
+    for page in 0..3u64 {
+        lit_units.push(v2::PackedUnit {
+            kind: v2::packed_unit::Kind::Page as i32,
+            logical_index: page,
+            stored_rank: 0,
+            representation: v2::packed_unit::Representation::Literal as i32,
+            profile: Vec::new(),
+            original_length: 4096,
+            stored_length: 4096,
+            replicas: vec![1],
+            stored_crc: 0,
+            original_crc: 0,
+            raw_xxh3: support::pool::xxh3(&lit_page),
+        });
+        lit_payload.extend_from_slice(&lit_page);
+    }
+    lit_units.push(v2::PackedUnit {
+        kind: v2::packed_unit::Kind::Row as i32,
+        logical_index: 0,
+        stored_rank: 0,
+        representation: v2::packed_unit::Representation::Literal as i32,
+        profile: Vec::new(),
+        original_length: 4096,
+        stored_length: 4096,
+        replicas: vec![1],
+        stored_crc: 0,
+        original_crc: 0,
+        raw_xxh3: support::pool::xxh3(&lit_row),
+    });
+    lit_payload.extend_from_slice(&lit_row);
+    let lit_offer = v2::PackedOffer {
+        first_page: 0,
+        units: lit_units,
+    };
+    put_packed_with_descriptor(&mut sp_writer, &desc, 2, 192, 3, 3, lit_offer, &lit_payload).await;
+
+    let raw_payload = vec![0x55u8; (desc.page_bytes() + desc.row_bytes()) as usize];
+    let raw_outcome = support::put::put(
+        &mut sp_writer,
+        &desc,
+        3,
+        key(64),
+        None,
+        support::store_client::PutOptions {
+            role: flare_selene::CaptureRole::Endpoint,
+            ..Default::default()
+        },
+        None,
+        Some(&raw_payload),
+    )
+    .await;
+    assert!(matches!(raw_outcome, support::put::Outcome::Stored { .. }));
+    support::put::fence(&mut sp_writer, 3).await;
+
+    // 2. Open a multi-process TP2 session that even advertises codec capabilities:
+    //    manager must negotiate raw-only (codec == None) on SessionOpened and RankAttached.
+    let secret = [0xABu8; 32];
+    let mp_ident = tp2_ident("mp-tp2", true, Some(secret));
+    let mut mp = pool.open(&mp_ident).await;
+    assert!(
+        mp.opened.codec.is_none(),
+        "multi-process session must negotiate raw-only"
+    );
+    mp.snapshot(vec![]).await;
+
+    let (rtx, rrx) = tokio::sync::mpsc::channel(16);
+    rtx.send(v2::RankClientMessage {
+        m: Some(v2::rank_client_message::M::Attach(v2::RankAttach {
+            manager_incarnation: pool.hello.manager_incarnation,
+            instance_id: mp_ident.instance_id.to_vec(),
+            rank0_nonce: mp_ident.nonce.to_vec(),
+            agent_nonce: vec![0xCD; 16],
+            rank: 1,
+            rank_secret: secret.to_vec(),
+            codec: mp_ident.codec.clone(),
+        })),
+    })
+    .await
+    .unwrap();
+    let mut rstream = pool
+        .client
+        .rank(tonic::Request::new(
+            tokio_stream::wrappers::ReceiverStream::new(rrx),
+        ))
+        .await
+        .expect("rank attach")
+        .into_inner();
+    let attached = tokio::time::timeout(std::time::Duration::from_secs(5), rstream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let Some(v2::rank_server_message::M::Attached(attached)) = attached.m else {
+        panic!("expected RankAttached");
+    };
+    assert_eq!(attached.status, v2::RankAttachStatus::RankOk as i32);
+    assert!(
+        attached.codec.is_none(),
+        "multi-process RankAttached must negotiate raw-only"
+    );
+
+    // 3. Multi-process packed PutBegin must be refused.
+    mp.send(v2::client_message::M::PutBegin(v2::PutBegin {
+        ancestor_keys: Vec::new(),
+        put_id: 99,
+        key: Some(v2::PrefixKey {
+            consumed_tokens: 256,
+            digest: key(256).digest.to_vec(),
+        }),
+        chain_pages: 2,
+        capture_role: flare_selene::CaptureRole::Endpoint as i32,
+        child_paths: 0,
+        descendant_row: false,
+        next_child: None,
+        row: true,
+        has_published_parent: false,
+        published_parent: None,
+        bucket: vec![4; 16],
+        published_tail_pages: 2,
+        mode: v2::CopyMode::SharedWindows as i32,
+        packed: Some(tp2_offer.clone()),
+    }))
+    .await;
+    let refusal = mp
+        .take(|m| match m {
+            v2::server_message::M::PutRefused(r) if r.put_id == 99 => Some(r.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(refusal.reason, v2::Reason::Invalid as i32);
+
+    // 4. Multi-process lookup sees only the raw record (64 tokens), never compressed (128)
+    //    or all-literal (192) packed v4 records.
+    let reply = mp
+        .lookup_request(v2::LookupRequest {
+            lookup_id: 1,
+            boundaries: vec![
+                v2::PrefixKey {
+                    consumed_tokens: 0,
+                    digest: vec![4; 16],
+                },
+                v2::PrefixKey {
+                    consumed_tokens: 64,
+                    digest: support::BUCKET.to_vec(),
+                },
+            ],
+            before_tokens: 200,
+            ..Default::default()
+        })
+        .await;
+    let tokens: Vec<u64> = reply
+        .candidates
+        .iter()
+        .map(|c| c.key.as_ref().unwrap().consumed_tokens)
+        .collect();
+    assert_eq!(tokens, vec![64], "MP lookup must exclude all packed records");
+
+    // 5. Direct claims from MP on packed compressed (128) and packed all-literal (192) fail.
+    for (claim_id, target_tokens) in [(30u64, 128u64), (31u64, 192u64)] {
+        let sp_cand = sp_reader.manager_candidate(claim_id, target_tokens).await;
+        mp.claim(mp.claim_for(claim_id, &sp_cand, 0, true)).await;
+        let refused = mp.claim_terminal(claim_id).await;
+        assert_eq!(refused.state, v2::ClaimState::Failed as i32);
+        assert_eq!(refused.reason, v2::ClaimReason::ChainGap as i32);
+    }
+
+    // 6. Even if a multi-process peer erroneously announces a packed DRAM holding,
+    //    a single-host codec-capable peer must not see it in lookup or claim it.
+    let mut bad_mp_entry = support::pool::entry(256, None, v2::Tier::Dram);
+    bad_mp_entry.bucket = vec![4; 16];
+    bad_mp_entry.packed = true;
+    bad_mp_entry.required_profiles = vec![tp2_offer.units[0].profile.clone()];
+    mp.send(v2::client_message::M::Notices(v2::NoticeBatch {
+        notices: vec![support::pool::saved(bad_mp_entry)],
+    }))
+    .await;
+    // Sync with a lookup from sp_reader covering 256 tokens.
+    let sp_reply = sp_reader
+        .lookup_request(v2::LookupRequest {
+            lookup_id: 40,
+            boundaries: vec![v2::PrefixKey {
+                consumed_tokens: 0,
+                digest: vec![4; 16],
+            }],
+            before_tokens: 257,
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        sp_reply
+            .candidates
+            .iter()
+            .all(|c| c.key.as_ref().unwrap().consumed_tokens != 256),
+        "single-host lookup must exclude packed holdings advertised by a multi-process peer"
+    );
+
+    drop((rtx, rstream, mp, sp_writer, sp_reader, pool));
+    host.stop();
+}

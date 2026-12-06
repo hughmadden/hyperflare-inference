@@ -4,12 +4,53 @@
 
 """Semantic host uploads and persistent-state dependencies of prepared programs."""
 
+from enum import IntEnum
 import math
+import numbers
 import struct
 
 from . import runtime_core_pb2 as p
 
 _FP32_MAX = 3.4028234663852886e38
+
+
+class CodecEncoding(IntEnum):
+    """Lossless KV-checkpoint field encodings matching Selene's codec table."""
+
+    BYTES = 0
+    FLOAT32_MATRIX_128 = 1
+    BFLOAT16 = 2
+    CONVOLUTION_20 = 20
+    CONVOLUTION_32 = 32
+    LATENT_528 = 40
+    INDEX_132 = 41
+    FP8_PAGE_512 = 42
+    WINDOW_FP4 = 45
+    LATENT_FP4 = 47
+    LATENT_576 = 48
+
+    @property
+    def block_bytes(self) -> int:
+        return _CODEC_BLOCK_BYTES[self]
+
+    @property
+    def offset_alignment(self) -> int:
+        return 4 if self is CodecEncoding.FLOAT32_MATRIX_128 else 1
+
+
+_CODEC_BLOCK_BYTES = {
+    CodecEncoding.BYTES: 1,
+    CodecEncoding.FLOAT32_MATRIX_128: 65_536,
+    CodecEncoding.BFLOAT16: 2,
+    CodecEncoding.CONVOLUTION_20: 20,
+    CodecEncoding.CONVOLUTION_32: 32,
+    CodecEncoding.LATENT_528: 135_168,
+    CodecEncoding.INDEX_132: 8_448,
+    CodecEncoding.FP8_PAGE_512: 32_768,
+    CodecEncoding.WINDOW_FP4: 33_792,
+    CodecEncoding.LATENT_FP4: 18_432,
+    CodecEncoding.LATENT_576: 73_728,
+}
 
 
 def _wire_fp32(value, label):
@@ -155,34 +196,140 @@ def core_parameter(name, default, *, minimum=None, maximum=None):
 
 
 def model_contract(*, vocabulary, input_vocabulary=None, vision=None, page_tokens, page_tables, graphs, frontend,
-                   regions, codec_layout=None, core_parameters=()):
+                   regions, codec_layout=None, core_parameters=(), elastic_expert_cache=None):
     result = dict(version=3, vocabulary=vocabulary, input_vocabulary=input_vocabulary or vocabulary,
         vision={"feature_slots": 0, **(vision or dict(features_per_request=0, max_images=0, patches_per_feature=0, patch_capacities=[]))},
         cache=dict(page_tokens=page_tokens, page_tables=page_tables, regions=regions,
                    **({"codec_layout": codec_layout} if codec_layout else {})), graphs=graphs, frontend=frontend)
     if core_parameters:
         result["core_parameters"] = list(core_parameters)
+    if elastic_expert_cache is not None:
+        result["elastic_expert_cache"] = elastic_expert_cache
     return result
 
 
-def codec_layout(pool, regions, buffers, *, field_encoding=None):
-    """Serialize the recipe's encoding for each contiguous checkpoint field."""
+def _is_int(value):
+    return isinstance(value, numbers.Integral) and not isinstance(value, bool)
+
+
+def _validate_codec_encoding(value, *, offset, length, label):
+    if not _is_int(value):
+        raise ValueError(f"codec encoding for {label} must be an integer CodecEncoding")
+    raw_encoding = int(value)
+    try:
+        encoding = CodecEncoding(raw_encoding)
+    except ValueError as error:
+        raise ValueError(f"unsupported codec encoding {raw_encoding} for {label}") from error
+    if not _is_int(offset) or int(offset) < 0:
+        raise ValueError(f"codec field offset for {label} must be a nonnegative integer")
+    if not _is_int(length) or int(length) <= 0:
+        raise ValueError(f"codec field length for {label} must be a positive integer")
+    offset_int = int(offset)
+    length_int = int(length)
+    if length_int % encoding.block_bytes != 0:
+        raise ValueError(
+            f"codec field {label} length {length_int} is not a multiple of "
+            f"{encoding.name} block size {encoding.block_bytes}"
+        )
+    if offset_int % encoding.offset_alignment != 0:
+        raise ValueError(
+            f"codec field {label} offset {offset_int} is not aligned to "
+            f"{encoding.offset_alignment} bytes for {encoding.name}"
+        )
+    return int(encoding)
+
+
+def default_field_encoding(name, dtype, shape):
+    """Conservative lossless encoding for standard continuation and BF16 fields.
+
+    Recipes with model-specific FP8, FP4, or packed uint8 KV/latent planes can
+    classify those planes first and delegate remaining fields here.
+    """
+    dtype_name = str(dtype)
+    dims = tuple(shape)
+    if name.endswith(".recurrent") and dtype_name == "torch.float32" and dims[-2:] == (128, 128):
+        return CodecEncoding.FLOAT32_MATRIX_128
+    if dtype_name == "torch.bfloat16":
+        if (name.endswith(".convolution") or name.endswith("_convolution")) and dims and dims[-1] in (10, 16):
+            return CodecEncoding.CONVOLUTION_20 if dims[-1] == 10 else CodecEncoding.CONVOLUTION_32
+        return CodecEncoding.BFLOAT16
+    return CodecEncoding.BYTES
+
+
+def codec_layout(pool, regions, buffers, *, field_encoding=None, state_buffer=None):
+    """Serialize the recipe's encoding for each contiguous checkpoint field.
+
+    Continuation-state entries in ``regions`` (``kind == CONTINUATION_STATE``)
+    are skipped from the paged-plane loop and select the buffer name for
+    ``pool.layout.regions`` when ``state_buffer`` is omitted.
+    """
+    if state_buffer is not None and (not isinstance(state_buffer, str) or not state_buffer):
+        raise ValueError("state_buffer must be a nonempty string")
     row_regions = getattr(pool.layout, "regions", ())
     if field_encoding is None or not row_regions:
         return None
-    fields = [dict(buffer="state_pool", offset=r.offset, length=r.nbytes,
-                   encoding=field_encoding(r.name, r.dtype, r.shape)) for r in row_regions]
+    continuation_buffer = None
+    page_regions = []
     for region in regions:
+        if region.get("kind") == p.CONTINUATION_STATE:
+            view = region["storage"]
+            if view.get("offset", 0) or view["nbytes"] != view["stride"]:
+                return None
+            buf = view["buffer"]
+            if continuation_buffer is not None and continuation_buffer != buf:
+                raise ValueError(
+                    f"conflicting CONTINUATION_STATE buffers: {continuation_buffer!r} and {buf!r}"
+                )
+            continuation_buffer = buf
+        else:
+            page_regions.append(region)
+    if state_buffer is not None and continuation_buffer is not None and state_buffer != continuation_buffer:
+        raise ValueError(
+            f"state_buffer {state_buffer!r} disagrees with CONTINUATION_STATE buffer {continuation_buffer!r}"
+        )
+    row_buffer = state_buffer or continuation_buffer or "state_pool"
+    row_bytes = getattr(pool.layout, "row_bytes", None)
+    fields = []
+    previous_end = 0
+    for r in sorted(row_regions, key=lambda item: item.offset):
+        if not _is_int(r.offset) or not _is_int(r.nbytes):
+            raise ValueError(f"continuation state region {r.name!r} requires integer offset and nbytes")
+        r_offset = int(r.offset)
+        r_nbytes = int(r.nbytes)
+        if r_offset < previous_end or r_nbytes <= 0:
+            raise ValueError(f"continuation state region {r.name!r} has invalid or overlapping extent")
+        if row_bytes is not None and r_offset + r_nbytes > row_bytes:
+            raise ValueError(f"continuation state region {r.name!r} exceeds row_bytes {row_bytes}")
+        encoding = _validate_codec_encoding(
+            field_encoding(r.name, r.dtype, r.shape),
+            offset=r_offset,
+            length=r_nbytes,
+            label=f"{row_buffer}:{r.name}",
+        )
+        fields.append(dict(buffer=row_buffer, offset=r_offset, length=r_nbytes, encoding=encoding))
+        previous_end = r_offset + r_nbytes
+    seen_buffers = set()
+    for region in page_regions:
         view = region["storage"]
         name = view["buffer"]
+        if name == row_buffer:
+            raise ValueError(f"paged codec field {name!r} collides with continuation state buffer")
+        if name in seen_buffers:
+            raise ValueError(f"duplicate codec layout buffer {name!r}")
+        seen_buffers.add(name)
         tensor = buffers[name]
         if view["offset"] or not tensor[0].is_contiguous():
             return None
         length = tensor[0].numel() * tensor.element_size()
-        if length > view["stride"] or view["nbytes"] != view["stride"]:
+        if length == 0 or length > view["stride"] or view["nbytes"] != view["stride"]:
             return None
-        fields.append(dict(buffer=name, offset=0, length=length,
-                           encoding=field_encoding(name, tensor.dtype, tensor.shape[1:])))
+        encoding = _validate_codec_encoding(
+            field_encoding(name, tensor.dtype, tensor.shape[1:]),
+            offset=0,
+            length=length,
+            label=name,
+        )
+        fields.append(dict(buffer=name, offset=0, length=length, encoding=encoding))
     return dict(revision=1, fields=fields)
 
 

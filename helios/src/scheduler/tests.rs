@@ -2694,6 +2694,7 @@ fn inbound_request_waits_unscheduled_then_restores_like_a_gpu_prefix_hit() {
             chain_pages: ticket.pages.clone(),
             tail_pages: 1,
             slot: ticket.slot,
+            prefill_saved_ns: 0,
         }]
     );
     assert!(scheduler.take_publications().is_empty());
@@ -2889,6 +2890,7 @@ fn inbound_restore_above_a_resident_checkpoint_pins_the_ancestor_until_completio
             chain_pages: chain.clone(),
             tail_pages: 1,
             slot: ticket.slot,
+            prefill_saved_ns: 0,
         }]
     );
     init(&mut scheduler, 4);
@@ -3638,6 +3640,7 @@ fn take_publications_reports_boundaries_and_defers_terminals() {
             chain_pages: first_page.clone(),
             tail_pages: 1,
             slot: scheduler.snapshot_slot(scheduler.cache().checkpoint(system).unwrap().snapshot()),
+            prefill_saved_ns: 0,
         }]
     );
     let step = scheduler.plan().unwrap();
@@ -3690,6 +3693,7 @@ fn take_publications_reports_boundaries_and_defers_terminals() {
             chain_pages: pages[..2].to_vec(),
             tail_pages: 1,
             slot: scheduler.snapshot_slot(scheduler.cache().checkpoint(prompt).unwrap().snapshot()),
+            prefill_saved_ns: 0,
         }]
     );
     let terminal = scheduler.cache().checkpoint(terminal).unwrap();
@@ -4231,4 +4235,82 @@ fn scheduler_enumerates_arbitrary_prepared_batch_capacities_and_preserves_legacy
             assert_eq!(step.lanes.len(), concurrency);
         }
     }
+}
+
+#[test]
+fn set_grammar_constrained_and_checkpoint_park_guards_reject_invalid_states_atomically() {
+    let mut s = scheduler(2, 64, 16);
+    let h = s.admit(spec(64, 16)).unwrap();
+
+    // Init -> Prefill -> boundary Snapshot.
+    let init = s.plan().unwrap();
+    assert_eq!(init.kind, GraphKind::Init);
+    s.commit(&init, Fence(1)).unwrap();
+    s.complete(Fence(1), &records(h, 1, 0, 0, -1, 1), Default::default())
+        .unwrap();
+
+    let prefill = s.plan().unwrap();
+    assert_eq!(prefill.kind, GraphKind::Prefill);
+    s.commit(&prefill, Fence(2)).unwrap();
+    // Rejects toggling while GPU work is pending without mutating scheduler state.
+    assert!(s.set_grammar_constrained(h, true).is_err());
+    assert!(!s.request(h).unwrap().grammar_constrained);
+    assert_eq!(s.request(h).unwrap().phase, RequestPhase::Prefill);
+    assert!(s.finish_for_park(h).is_err());
+
+    s.complete(Fence(2), &records(h, 2, 64, 1, 7, 1), Default::default())
+        .unwrap();
+    // Mid-request prompt boundary Snapshot allows set_grammar_constrained when pending == 0.
+    assert_eq!(s.request(h).unwrap().phase, RequestPhase::Snapshot);
+    assert!(s.request(h).unwrap().boundary_capture.is_some());
+    s.set_grammar_constrained(h, true).unwrap();
+    assert!(s.request(h).unwrap().grammar_constrained);
+
+    let snap = s.plan().unwrap();
+    assert_eq!(snap.kind, GraphKind::Snapshot);
+    s.commit(&snap, Fence(3)).unwrap();
+    s.complete(Fence(3), &records(h, 3, 64, 1, -1, 1), Default::default())
+        .unwrap();
+    assert_eq!(s.request(h).unwrap().phase, RequestPhase::Decode);
+
+    // Toggling grammar_constrained changes feedback requirements so stale plans are rejected.
+    let stale_plan = s.plan().unwrap();
+    assert_eq!(stale_plan.kind, GraphKind::Decode);
+    assert!(stale_plan.requires_feedback);
+    s.set_grammar_constrained(h, false).unwrap();
+    assert!(!s.request(h).unwrap().grammar_constrained);
+    assert!(s.commit(&stale_plan, Fence(4)).is_err());
+
+    // pause_for_park requires pending > 0 and rejects pending == 0 without mutating state.
+    assert!(s.pause_for_park(h).is_err());
+    assert!(!s.request(h).unwrap().paused_for_park);
+
+    // Commit a non-feedback decode frame and pause_for_park while pending == 1.
+    let decode = s.plan().unwrap();
+    assert_eq!(decode.kind, GraphKind::Decode);
+    assert!(!decode.requires_feedback);
+    s.commit(&decode, Fence(4)).unwrap();
+    assert_eq!(s.request(h).unwrap().pending(), 1);
+    s.pause_for_park(h).unwrap();
+    // Paused slot must not schedule a second pipelined frame while draining.
+    assert!(s.plan().is_none());
+
+    // Complete draining frame -> finish_for_park arms a terminal Snapshot.
+    s.complete(Fence(4), &records(h, 4, 65, 2, 8, 1), Default::default())
+        .unwrap();
+    assert_eq!(s.request(h).unwrap().pending(), 0);
+    s.finish_for_park(h).unwrap();
+    assert_eq!(s.request(h).unwrap().phase, RequestPhase::Snapshot);
+    assert!(s.request(h).unwrap().terminal_snapshot.is_some());
+    // Terminal Snapshot rejects set_grammar_constrained without mutating flag.
+    assert!(s.set_grammar_constrained(h, true).is_err());
+    assert!(!s.request(h).unwrap().grammar_constrained);
+
+    let term_snap = s.plan().unwrap();
+    assert_eq!(term_snap.kind, GraphKind::Snapshot);
+    s.commit(&term_snap, Fence(5)).unwrap();
+    s.complete(Fence(5), &records(h, 5, 65, 2, -1, 1), Default::default())
+        .unwrap();
+    assert_eq!(s.request(h).unwrap().phase, RequestPhase::Finishing);
+    assert!(s.finish(h).unwrap().is_some());
 }

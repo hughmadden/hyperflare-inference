@@ -209,6 +209,7 @@ def collect_inventory(prepared, storage, core, *, external=()):
             if live < size:
                 claims.append(Claim(start + live, start + size, "Allocator slack", "inactive blocks / alignment", priority=100))
     dynamic = {region.address: region for region in storage.dynamic_regions}
+    elastic = tuple(getattr(storage, "elastic_regions", ()))
     persistent = tuple(getattr(storage, "persistent_regions", ()))
     arena = getattr(storage, "_persistent_arena", None)
     if arena is not None:
@@ -218,6 +219,10 @@ def collect_inventory(prepared, storage, core, *, external=()):
         claims.append(Claim(region.address, region.address + region.nbytes,
                             "Preparation cache backing", region.name,
                             "ignition/preparation/core_storage.py:CoreStorage.device_allocate", 110))
+    for region in elastic:
+        claims.append(Claim(region.address, region.address + region.nbytes,
+                            "Elastic expert cache", region.name,
+                            "ignition/preparation/core_storage.py:CoreStorage.device_allocate_named", 110))
     peers = {} if storage.peer_storage is None else storage.peer_storage.owned
     for address, size in peers.items():
         if address not in dynamic:
@@ -235,6 +240,7 @@ def collect_inventory(prepared, storage, core, *, external=()):
         *((s["address"], s["address"] + s["total_size"]) for s in segments),
         *cache, *globals,
         *((region.address, region.address + region.nbytes) for region in persistent if region.nbytes),
+        *((region.address, region.address + region.nbytes) for region in elastic if region.nbytes),
     ])
     exported = merge_ranges([*fixed, *globals])
     core_padding = subtract_ranges(exported, physical)

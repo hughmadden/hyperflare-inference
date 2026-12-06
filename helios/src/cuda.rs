@@ -374,6 +374,25 @@ pub fn current_context() -> Result<(usize, i32)> {
     Driver::load()?.current()
 }
 
+/// Host NUMA node closest to `device`, or `None` when the host reports no NUMA
+/// affinity (`-1`), `device < 0`, or the CUDA driver cannot be queried.
+#[cfg(target_os = "linux")]
+pub(crate) fn host_numa_id(device: i32) -> Option<u32> {
+    if device < 0 {
+        return None;
+    }
+    let driver = Driver::load().ok()?;
+    let mut node: c_int = -1;
+    // SAFETY: `node` is a valid output pointer and `cuDeviceGetAttribute`
+    // requires no active context.
+    let status = unsafe { (driver.device_attribute)(&mut node, ATTRIBUTE_HOST_NUMA_ID, device) };
+    if status != 0 || node < 0 {
+        return None;
+    }
+    Some(node as u32)
+}
+
+
 /// The UUID of the device with this ordinal, which names the GPU across restarts.
 #[cfg(feature = "runtime-core")]
 pub(crate) fn device_uuid(device: i32) -> Result<[u8; 16]> {
@@ -1052,9 +1071,20 @@ impl Stream {
         device: usize,
         nbytes: usize,
     ) -> Result<()> {
+        unsafe { self.download_at(host, 0, device, nbytes) }
+    }
+
+    /// The pinned destination slice at `offset` is not read or reused until this stream completes.
+    pub(crate) unsafe fn download_at(
+        &self,
+        host: &PinnedHost,
+        offset: usize,
+        device: usize,
+        nbytes: usize,
+    ) -> Result<()> {
         self.driver.check("cuMemcpyDtoHAsync_v2", unsafe {
             (self.driver.download)(
-                host.handle as Handle,
+                (host.handle + offset) as Handle,
                 device as u64,
                 nbytes,
                 self.handle as Handle,

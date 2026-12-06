@@ -173,13 +173,15 @@ reverse) runs on up to eight threads of the manager's host, overlapped with the 
 
 A pooled instance keeps a retiring record's local slots pinned until its put
 finishes. A slow manager can therefore exhaust the instance's free slots and skip
-new host publications. With a local memory or disk tier, the instance's host pool
+new host publications. With a local disk tier, the instance's host pool
 is one set of page-sized slots: the warm checkpoint slots that
 `--prefix-cache-memory` buys plus an automatic intake of
 `2 × --max-concurrency × row slots + 128` slots, where a row occupies as many slots
-as its bytes need. Flare prints one startup warning, `host prefix intake shrunk
-to N slots to fit the host budget`, when the host memory budget cannot hold the
-full intake; the warning states the bytes the full intake needs. Free host memory
+as its bytes need. Without local disk, a warm memory tier allocates zero intake
+slots and uses its warm checkpoint slots directly. Flare prints one startup
+warning, `host prefix intake shrunk to N slots to fit the host budget`, when
+the host memory budget cannot hold the full disk intake; the warning states the
+bytes the full intake needs. Free host memory
 or reduce concurrency; the intake size is a sizing rule, not a guarantee
 that an arbitrarily long persistence backlog will fit.
 

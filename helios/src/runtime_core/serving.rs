@@ -56,7 +56,7 @@ impl NativeResources {
                     .iter()
                     .position(|name| *name == g.name)
                     .ok_or_else(|| invalid("execution references an unknown graph"))?;
-                peer_copy_graphs.push(self.peer_copy_graphs.get(index).copied().unwrap_or(false));
+                peer_copy_graphs.push(self.graph_uses_copy_gate(index));
                 Ok(GraphDescriptor {
                     tuned_bindings: g.tuned_bindings.iter().map(|binding| TunedBinding {
                         buffer: binding.buffer.clone(), tuning_graph: binding.tuning_graph.clone(),
@@ -191,6 +191,7 @@ impl NativeResources {
             engram: None,
             cache: self.cache.clone(),
             offload: None,
+            elastic: self.elastic.clone(),
             abi_version: execution.abi_version,
             completion_token_capacity: crate::execution::resolve_completion_token_capacity(execution.completion_token_capacity),
             context: self.execution_context() as usize,

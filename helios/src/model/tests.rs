@@ -165,7 +165,7 @@ fn generic_core_parameters_resolve_pack_and_enforce_text_forward_contracts() {
             vision_token_indices: vec![-1; 4],
             ..Default::default()
         },
-        grammar_mask: None,
+        grammar: AdmissionGrammar::Disabled,
         ignore_eos: false,
         prompt_logprobs: false,
     });
@@ -418,7 +418,7 @@ fn core_parameters_pack_sparse_permuted_rows_and_preserve_prefix_values() {
                 vision_token_indices: vec![-1; 4],
                 ..Default::default()
             },
-            grammar_mask: None,
+            grammar: AdmissionGrammar::Disabled,
             ignore_eos: false,
             prompt_logprobs: false,
         });
@@ -547,7 +547,7 @@ fn admission_histogram_seed_and_partial_page_uploads_preserve_native_semantics()
             vision_token_indices: vec![-1; 65],
             ..Default::default()
         },
-        grammar_mask: None,
+        grammar: AdmissionGrammar::Disabled,
         ignore_eos: false,
         prompt_logprobs: false,
     });
@@ -695,7 +695,7 @@ fn large_prefill_uploads_preserve_token_position_and_image_indices_without_tail_
             ..Default::default()
         },
         prompt,
-        grammar_mask: None,
+        grammar: AdmissionGrammar::Disabled,
         ignore_eos: false,
         prompt_logprobs: false,
     });
@@ -1007,7 +1007,7 @@ fn packing_follows_value_bindings_after_buffers_and_model_are_renamed() {
             positions: (0..65).map(|p| [p; 3]).collect(),
             ..Default::default()
         },
-        grammar_mask: Some(vec![i32::MIN; config.contract.vocabulary.div_ceil(32)]),
+        grammar: AdmissionGrammar::Masked(vec![i32::MIN; config.contract.vocabulary.div_ceil(32)]),
         ignore_eos: false,
         prompt_logprobs: false,
     });
@@ -1134,7 +1134,7 @@ fn legacy_copy_bindings_pack_neutral_sentinels_without_copy_proposals() {
             vision_token_indices: vec![-1; 65],
             ..Default::default()
         },
-        grammar_mask: None,
+        grammar: AdmissionGrammar::Disabled,
         ignore_eos: false,
         prompt_logprobs: false,
     });
@@ -1251,7 +1251,7 @@ fn mixed_native_uploads_pack_prompt_after_the_decode_extent_and_sample_only_elig
                     vision_token_indices: vec![-1; count],
                     ..Default::default()
                 },
-                grammar_mask: None,
+                grammar: AdmissionGrammar::Disabled,
                 ignore_eos: false,
                 prompt_logprobs: false,
             });
@@ -1466,7 +1466,7 @@ fn state_transfer_and_resume_upload_fixture() {
                 vision_token_indices: vec![-1; 64],
                 ..Default::default()
             },
-            grammar_mask: None,
+            grammar: AdmissionGrammar::Disabled,
             ignore_eos: false,
             prompt_logprobs: false,
         });
@@ -1681,7 +1681,7 @@ fn grammar_packing_fixture() -> (
             max_new_tokens: 512,
             prompt: vec![7; 66],
             data: PromptData::default(),
-            grammar_mask: None,
+            grammar: AdmissionGrammar::Disabled,
             ignore_eos: false,
             prompt_logprobs: false,
         }));
@@ -1735,16 +1735,16 @@ fn grammar_mask_packing_preserves_bits_row_layout_and_transitions() {
                     expected.fill(0);
                 }
                 for (slot, admission) in admissions.iter_mut().enumerate() {
-                    admission.as_mut().unwrap().grammar_mask = match (round, slot) {
-                        (0, 1) | (1, 6) => Some(
+                    admission.as_mut().unwrap().grammar = match (round, slot) {
+                        (0, 1) | (1, 6) => AdmissionGrammar::Masked(
                             (0..words)
                                 .map(|i| [i32::MIN, i32::MAX, 0, -1][i % 4])
                                 .collect(),
                         ),
-                        (0, 6) => Some(vec![0; words]),
-                        (1, 3) => Some(vec![1; words]),
-                        (3, 1) => Some(vec![]),
-                        _ => None,
+                        (0, 6) => AdmissionGrammar::Masked(vec![0; words]),
+                        (1, 3) => AdmissionGrammar::Masked(vec![1; words]),
+                        (3, 1) => AdmissionGrammar::Masked(vec![]),
+                        _ => AdmissionGrammar::Disabled,
                     };
                 }
                 pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
@@ -1766,9 +1766,9 @@ fn grammar_mask_packing_preserves_bits_row_layout_and_transitions() {
                 for (row, lane) in step.lanes.iter().enumerate() {
                     let slot = lane.request.slot as usize;
                     let destination = if indexing == RequestRow { slot } else { row };
-                    let mask = admissions[slot].as_ref().unwrap().grammar_mask.as_ref();
+                    let mask = admissions[slot].as_ref().unwrap().grammar.mask();
                     // Empty masks leave the row untouched, including its padding.
-                    if mask.is_some_and(Vec::is_empty) {
+                    if mask.is_some_and(<[i32]>::is_empty) {
                         continue;
                     }
                     for word in 0..words {
@@ -1806,7 +1806,11 @@ fn grammar_mask_cache_survives_alternating_graph_indexing() {
             step.draft_tokens = if kind == GraphKind::Speculative { 5 } else { 0 };
             step.packed_token_capacity = if kind == GraphKind::Speculative { 48 } else { 0 };
             for admission in admissions.iter_mut().flatten() {
-                admission.grammar_mask = (kind == GraphKind::Speculative).then(|| vec![0; words]);
+                admission.grammar = if kind == GraphKind::Speculative {
+                    AdmissionGrammar::Masked(vec![0; words])
+                } else {
+                    AdmissionGrammar::Disabled
+                };
             }
             pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
             for upload in inputs.uploads().into_iter().filter(|u| u.buffer == "sampling_grammar_mask") {
@@ -1869,13 +1873,94 @@ fn grammar_mask_cache_discards_unsubmitted_rows_after_pack_error() {
     let words = config.contract.vocabulary.div_ceil(32);
     step.lanes = [0, 7].map(|slot| step.lanes[slot].clone()).into();
     let mut inputs = Inputs::new(&config, &manifest).unwrap();
-    admissions[7].as_mut().unwrap().grammar_mask = Some(vec![0; words + 1]);
+    admissions[7].as_mut().unwrap().grammar = AdmissionGrammar::Masked(vec![0; words + 1]);
     assert!(pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).is_err());
-    admissions[7].as_mut().unwrap().grammar_mask = None;
+    admissions[7].as_mut().unwrap().grammar = AdmissionGrammar::Disabled;
     pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
     let uploaded: usize = inputs.uploads().iter().filter(|u| u.buffer == "sampling_grammar_mask").map(|u| u.bytes.len()).sum();
     assert_eq!(uploaded, 2 * words * 4, "the failed pack uploaded neither row");
     pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+    assert!(!inputs.uploads().iter().any(|u| u.buffer == "sampling_grammar_mask"));
+}
+
+#[test]
+fn grammar_enabled_unmasked_packs_enabled_with_cached_all_ones_mask_and_toggles_in_place() {
+    use crate::scheduler::{ScheduledLane, ScheduledStep};
+
+    let (config, manifest, scheduler, mut admissions, step) = grammar_packing_fixture();
+    let words = config.contract.vocabulary.div_ceil(32);
+    let mut inputs = Inputs::new(&config, &manifest).unwrap();
+
+    // Non-speculative unmasked reasoning initializes `grammar_enabled = 1` with `grammar_mask = None`
+    // (all-ones mask) so `Init` sets GPU `grammar_enabled[slot] = 1` while `Decode` caches the
+    // all-ones mask and in-place mask toggling immediately enforces constraints.
+    let h = step.lanes[0].request;
+    let slot = h.slot as usize;
+    admissions[slot].as_mut().unwrap().grammar = AdmissionGrammar::UnmaskedEnabled;
+    let init = ScheduledStep {
+        draft_tokens: 0,
+        packed_token_capacity: 0,
+        kind: GraphKind::Init,
+        batch_capacity: 1,
+        token_capacity: 1,
+        mixed: None,
+        lanes: vec![ScheduledLane {
+            request: h,
+            start_position: 0,
+            tokens: 0,
+        }],
+        requires_feedback: true,
+    };
+    pack_inputs(&mut inputs, &config, &scheduler, &init, &admissions).unwrap();
+    let enabled_upload = inputs
+        .uploads()
+        .into_iter()
+        .find(|u| u.buffer == "admission_grammar_enabled")
+        .expect("Init must upload admission_grammar_enabled");
+    assert_eq!(i32::from_le_bytes(enabled_upload.bytes[..4].try_into().unwrap()), 1);
+    let init_mask = inputs
+        .uploads()
+        .into_iter()
+        .find(|u| u.buffer == "admission_grammar_mask")
+        .expect("Init must upload all-ones admission_grammar_mask");
+    assert_eq!(init_mask.bytes.len(), words * 4);
+    assert!(init_mask.bytes.iter().all(|&b| b == 0xff));
+
+    // Decode step caches all-ones mask on first pack, omits upload on second pack, and uploads
+    // exact constrained mask immediately when toggled in place.
+    let mut decode = step;
+    decode.lanes = vec![ScheduledLane {
+        request: h,
+        start_position: 1,
+        tokens: 1,
+    }];
+    pack_inputs(&mut inputs, &config, &scheduler, &decode, &admissions).unwrap();
+    assert!(inputs
+        .uploads()
+        .iter()
+        .any(|u| u.buffer == "sampling_grammar_mask" && u.bytes.iter().all(|&b| b == 0xff)));
+    pack_inputs(&mut inputs, &config, &scheduler, &decode, &admissions).unwrap();
+    assert!(!inputs.uploads().iter().any(|u| u.buffer == "sampling_grammar_mask"));
+
+    let mut constrained = vec![0i32; words];
+    constrained[0] = 1 << 5;
+    admissions[slot].as_mut().unwrap().grammar = AdmissionGrammar::Masked(constrained);
+    pack_inputs(&mut inputs, &config, &scheduler, &decode, &admissions).unwrap();
+    let mask_upload = inputs
+        .uploads()
+        .into_iter()
+        .find(|u| u.buffer == "sampling_grammar_mask")
+        .expect("in-place mask toggle must upload constrained mask");
+    assert_eq!(i32::from_le_bytes(mask_upload.bytes[..4].try_into().unwrap()), 1 << 5);
+
+    // Toggling back to unmasked reasoning re-uploads all-ones once and caches it again.
+    admissions[slot].as_mut().unwrap().grammar = AdmissionGrammar::UnmaskedEnabled;
+    pack_inputs(&mut inputs, &config, &scheduler, &decode, &admissions).unwrap();
+    assert!(inputs
+        .uploads()
+        .iter()
+        .any(|u| u.buffer == "sampling_grammar_mask" && u.bytes.iter().all(|&b| b == 0xff)));
+    pack_inputs(&mut inputs, &config, &scheduler, &decode, &admissions).unwrap();
     assert!(!inputs.uploads().iter().any(|u| u.buffer == "sampling_grammar_mask"));
 }
 
@@ -1924,7 +2009,7 @@ fn prefill_compacts_execution_feature_indices_and_preserves_admission_metadata()
             vision_token_indices: canonical.clone(),
             ..Default::default()
         },
-        grammar_mask: None,
+        grammar: AdmissionGrammar::Disabled,
         ignore_eos: false,
         prompt_logprobs: false,
     });
@@ -2021,7 +2106,7 @@ fn committed_generation_cursors_require_feedback_while_unused_prompt_positions_d
                 max_new_tokens: 64, prompt: vec![7; 64], data: PromptData {
                     positions: (0..64).map(|position| [position; 3]).collect(),
                     vision_token_indices: vec![-1; 64], ..Default::default()
-                }, grammar_mask: None, ignore_eos: true, prompt_logprobs: false });
+                }, grammar: AdmissionGrammar::Disabled, ignore_eos: true, prompt_logprobs: false });
             let mut timing = ExecutionTiming::default();
             timing.gpu_ns[0] = Some(1000);
             let mut sequence = 0;
@@ -2288,7 +2373,7 @@ fn prompt_lookahead_packing_distributes_budget_across_single_multi_and_mixed_lan
                 vision_token_indices: vec![-1; count],
                 ..Default::default()
             },
-            grammar_mask: None,
+            grammar: AdmissionGrammar::Disabled,
             ignore_eos: false,
             prompt_logprobs: false,
         });
@@ -2455,4 +2540,292 @@ fn prompt_lookahead_packing_distributes_budget_across_single_multi_and_mixed_lan
         read_i64(&ups, "lookahead_token_ids"),
         (1064i64..1576).collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn invalidate_page_table_slot_forces_full_reupload_of_relocated_pages() {
+    let config = config();
+    let m = manifest(&config);
+    let mut scheduler = RequestScheduler::new(
+        config.identity,
+        config.limits,
+        scheduler_capabilities(&config),
+    )
+    .unwrap();
+    scheduler.measured_graph_durations(&m.graphs).unwrap();
+    scheduler
+        .configure_elastic_bands(
+            &[crate::execution::ElasticBandSpec {
+                band_id: 0,
+                slot_start: 176,
+                slot_end: 352,
+                kv_pages: 4..64,
+            }],
+            176,
+        )
+        .unwrap();
+
+    // Request A temporarily occupies lower pages [0..4) so request B allocates inside band [4..64).
+    let a = scheduler
+        .admit(RequestSpec {
+            prompt: vec![7; 200],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 16,
+            grammar_constrained: false,
+            preserve_message_anchor: false,
+            prompt_logprobs: false,
+            growable_output: false,
+        })
+        .unwrap();
+    let prompt_b = vec![9; 128];
+    let b = scheduler
+        .admit(RequestSpec {
+            prompt: prompt_b.clone(),
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 16,
+            grammar_constrained: false,
+            preserve_message_anchor: false,
+            prompt_logprobs: false,
+            growable_output: false,
+        })
+        .unwrap();
+    let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
+    admissions[b.slot as usize] = Some(Admission {
+        handle: b,
+        sampling: SamplingParameters::default(),
+        core_parameters: Default::default(),
+        max_new_tokens: 16,
+        prompt: prompt_b.clone(),
+        data: PromptData {
+            positions: (0..prompt_b.len() as i64).map(|p| [p; 3]).collect(),
+            vision_token_indices: vec![-1; prompt_b.len()],
+            ..Default::default()
+        },
+        grammar: AdmissionGrammar::Disabled,
+        ignore_eos: false,
+        prompt_logprobs: false,
+    });
+
+    for (fence, kind, consumed, generated, token) in [
+        (1u64, GraphKind::Init, 0i64, 0i64, -1i64),
+        (2, GraphKind::Prefill, 128, 1, 9),
+    ] {
+        let step = scheduler.phase_plan(kind, Some(b));
+        scheduler.commit(&step, Fence(fence)).unwrap();
+        let mut recs = vec![CompletionRecord::default(); 4];
+        recs[b.slot as usize] = CompletionRecord {
+            generation: b.generation as i64,
+            submission_sequence: fence as i64,
+            consumed_tokens: consumed,
+            generated_tokens: generated,
+            token_id: token,
+            status: 1,
+            ..Default::default()
+        };
+        scheduler
+            .complete(Fence(fence), &recs, Default::default())
+            .unwrap();
+    }
+
+    let decode_step = crate::scheduler::ScheduledStep {
+        kind: GraphKind::Decode,
+        batch_capacity: 1,
+        token_capacity: 1,
+        packed_token_capacity: 0,
+        draft_tokens: 0,
+        mixed: None,
+        requires_feedback: true,
+        lanes: vec![crate::scheduler::ScheduledLane {
+            request: b,
+            start_position: 128,
+            tokens: 1,
+        }],
+    };
+    let mut inputs = Inputs::new(&config, &m).unwrap();
+    let initial_pages: Vec<i32> = scheduler
+        .request(b)
+        .unwrap()
+        .pages()
+        .map(|p| p.0 as i32)
+        .collect();
+    assert!(!initial_pages.is_empty());
+    assert!(initial_pages.iter().all(|&p| p >= 4));
+
+    // First pack uploads B's initial page table row.
+    pack_inputs(&mut inputs, &config, &scheduler, &decode_step, &admissions).unwrap();
+    let first_upload = inputs
+        .uploads()
+        .into_iter()
+        .find(|u| u.buffer == "page_tables")
+        .expect("initial pack must upload page_tables");
+    let first_ids: Vec<i32> = first_upload
+        .bytes
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(first_ids, initial_pages);
+
+    // Repeated pack without invalidation emits no page_tables upload.
+    pack_inputs(&mut inputs, &config, &scheduler, &decode_step, &admissions).unwrap();
+    assert!(
+        !inputs.uploads().iter().any(|u| u.buffer == "page_tables"),
+        "unchanged page count must not re-upload page_tables before invalidation"
+    );
+
+    // Release lower pages [0..4), drain band 0, relocate B's pages into [0..4), and invalidate slot.
+    scheduler.cancel(a).unwrap();
+    scheduler.begin_drain_elastic_band(0, 1).unwrap();
+    let plan = scheduler.plan_relocate_elastic_band(0).unwrap();
+    assert!(!plan.copies.is_empty());
+    let affected = scheduler.commit_relocate_elastic_band(plan).unwrap();
+    assert!(affected.contains(&(b.slot as usize)));
+    let relocated_pages: Vec<i32> = scheduler
+        .request(b)
+        .unwrap()
+        .pages()
+        .map(|p| p.0 as i32)
+        .collect();
+    assert_eq!(relocated_pages.len(), initial_pages.len());
+    assert!(relocated_pages.iter().all(|&p| p < 4));
+
+    inputs.invalidate_page_table_slot(b.slot as usize);
+    pack_inputs(&mut inputs, &config, &scheduler, &decode_step, &admissions).unwrap();
+    let reupload = inputs
+        .uploads()
+        .into_iter()
+        .find(|u| u.buffer == "page_tables")
+        .expect("invalidated slot must re-upload full page_tables row");
+    let width = config.prepared_sequence_tokens / config.contract.cache.page_tokens;
+    assert_eq!(reupload.offset, (b.slot as usize * width) * 4);
+    let reuploaded_ids: Vec<i32> = reupload
+        .bytes
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(reuploaded_ids, relocated_pages);
+}
+
+#[test]
+fn continuation_prompt_validation_permits_decoded_in_vocab_image_and_span_tokens_only_after_initial_prompt() {
+    let mut cfg = config();
+    cfg.contract.vocabulary = 100;
+    cfg.contract.input_vocabulary = 105;
+    cfg.contract.vision = VisionCapabilities {
+        feature_slots: 4,
+        features_per_request: 64,
+        max_images: 4,
+        patches_per_feature: 4,
+        patch_capacities: vec![256],
+    };
+    cfg.contract.frontend.image_tokens = Some(ImageTokenLayout {
+        feature_token: 18,
+        span: None,
+    });
+
+    let positions = |len: usize| (0..len).map(|p| [p as i64; 3]).collect();
+
+    // Initial prompt with matched image features passes strict validation.
+    let initial_tokens = vec![1, 18, 18, 2];
+    let initial_data = PromptData {
+        positions: positions(4),
+        vision_token_indices: vec![-1, 0, 1, -1],
+        spans: vec![],
+    };
+    validate_prompt_data(&cfg, &initial_tokens, &initial_data).unwrap();
+
+    // Initial prompt with an unindexed feature token fails strict validation.
+    let unindexed_initial = PromptData {
+        positions: positions(4),
+        vision_token_indices: vec![-1, -1, 1, -1],
+        spans: vec![],
+    };
+    assert!(validate_prompt_data(&cfg, &initial_tokens, &unindexed_initial).is_err());
+
+    // Continuation appending an in-vocab feature token with index -1 passes continuation validation.
+    let cont_tokens = vec![1, 18, 18, 2, 7, 18];
+    let cont_data = PromptData {
+        positions: positions(6),
+        vision_token_indices: vec![-1, 0, 1, -1, -1, -1],
+        spans: vec![],
+    };
+    assert!(validate_prompt_data(&cfg, &cont_tokens, &cont_data).is_err());
+    validate_continuation_prompt_data(&cfg, &cont_tokens, &cont_data, 4).unwrap();
+
+    // An Admission constructed for the continuation validates against the original prompt boundary.
+    let admission = Admission {
+        handle: crate::scheduler::RequestHandle {
+            slot: 0,
+            generation: 1,
+        },
+        sampling: SamplingParameters::default(),
+        core_parameters: Default::default(),
+        max_new_tokens: 4,
+        prompt: cont_tokens.clone(),
+        data: cont_data.clone(),
+        grammar: AdmissionGrammar::Disabled,
+        ignore_eos: false,
+        prompt_logprobs: false,
+    };
+    assert!(admission.validate(&cfg).is_err());
+    admission.validate_continuation(&cfg, 4).unwrap();
+
+    // Rejects unindexed feature token inside the original prompt prefix.
+    let bad_prefix = PromptData {
+        positions: positions(6),
+        vision_token_indices: vec![-1, -1, 1, -1, -1, -1],
+        spans: vec![],
+    };
+    assert!(validate_continuation_prompt_data(&cfg, &cont_tokens, &bad_prefix, 4).is_err());
+
+    // Rejects nonnegative feature indices in the generated continuation suffix.
+    let bad_suffix_index = PromptData {
+        positions: positions(6),
+        vision_token_indices: vec![-1, 0, 1, -1, -1, 2],
+        spans: vec![],
+    };
+    assert!(validate_continuation_prompt_data(&cfg, &cont_tokens, &bad_suffix_index, 4).is_err());
+
+    // Rejects out-of-vocabulary sentinel tokens in the generated continuation suffix.
+    let oov_suffix = vec![1, 18, 18, 2, 7, 102];
+    assert!(validate_continuation_prompt_data(&cfg, &oov_suffix, &cont_data, 4).is_err());
+
+    // Rejects invalid initial_prompt_tokens boundaries.
+    assert!(validate_continuation_prompt_data(&cfg, &cont_tokens, &cont_data, 0).is_err());
+    assert!(validate_continuation_prompt_data(&cfg, &cont_tokens, &cont_data, 7).is_err());
+
+    // Atomic image spans remain enforced in 0..initial_prompt_tokens while decoded in-vocab span
+    // tokens are allowed in the continuation suffix without synthetic spans.
+    cfg.contract.frontend.image_tokens = Some(ImageTokenLayout {
+        feature_token: 18,
+        span: Some(ImageSpan {
+            start_token: 16,
+            end_token: 17,
+            max_tokens: 8,
+            interior_tokens: vec![19],
+            unscoped_tokens: vec![],
+        }),
+    });
+    let span_tokens = vec![1, 16, 18, 19, 17, 2, 16, 18, 19, 17];
+    let span_data = PromptData {
+        positions: positions(10),
+        vision_token_indices: vec![-1, -1, 0, -1, -1, -1, -1, -1, -1, -1],
+        spans: vec![1..5],
+    };
+    assert!(validate_prompt_data(&cfg, &span_tokens, &span_data).is_err());
+    validate_continuation_prompt_data(&cfg, &span_tokens, &span_data, 6).unwrap();
+
+    // Unscoped span token inside the initial prompt prefix is rejected.
+    let mut bad_span_prefix = span_tokens.clone();
+    bad_span_prefix[0] = 16;
+    assert!(validate_continuation_prompt_data(&cfg, &bad_span_prefix, &span_data, 6).is_err());
+
+    // Span extending into the continuation suffix is rejected.
+    let bad_span_end = PromptData {
+        positions: positions(10),
+        vision_token_indices: vec![-1, -1, 0, -1, -1, -1, -1, -1, -1, -1],
+        spans: vec![1..5, 6..10],
+    };
+    assert!(validate_continuation_prompt_data(&cfg, &span_tokens, &bad_span_end, 6).is_err());
 }

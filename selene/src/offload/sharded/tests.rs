@@ -169,6 +169,7 @@ fn sharded_export_and_restore_use_each_ranks_real_record_file() {
         chain_pages: vec![PageId(1), PageId(2)],
         tail_pages: 2,
         slot: StateSlotId(1),
+        prefill_saved_ns: 0,
     };
     assert_eq!(store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
     assert!(matches!(
@@ -437,6 +438,7 @@ fn sharded_compressed_v4_store_fetch_truncate_and_restart_agree() {
         chain_pages: vec![PageId(1), PageId(2)],
         tail_pages: 2,
         slot: StateSlotId(1),
+        prefill_saved_ns: 0,
     };
     assert_eq!(store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
     assert!(matches!(

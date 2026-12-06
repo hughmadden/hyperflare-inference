@@ -163,6 +163,86 @@ fn host_cohort_ranking_matches_greedy_reallocation() {
 }
 
 #[test]
+fn narrow_gpu_confidence_rounds_update_deep_forecasts_without_calibrating_unverified_depths() {
+    let mut scheduler = planning_scheduler(1, PrefixAllocation::Gpu);
+    let handle = scheduler.slots[0].request.as_ref().unwrap().handle;
+    let round = ScheduledStep {
+        kind: GraphKind::Speculative,
+        batch_capacity: 1,
+        draft_tokens: 7,
+        token_capacity: 2,
+        packed_token_capacity: 2,
+        mixed: None,
+        requires_feedback: false,
+        lanes: vec![ScheduledLane {
+            request: handle,
+            start_position: 80,
+            tokens: 2,
+        }],
+    };
+    let mut records = vec![CompletionRecord::default(); scheduler.limits.request_capacity()];
+    let confidence = vec![vec![0.95f32; 7]];
+    let realized = vec![(0usize, 0usize, 0.5f64), (0usize, 2usize, 0.0f64), (0usize, 4usize, 0.0f64)];
+    for step_index in 0..16u32 {
+        let generated = 18 + step_index as i64;
+        records[handle.slot as usize] = CompletionRecord {
+            status: 1,
+            generated_tokens: generated,
+            vector: Some(TokenVector {
+                emitted_count: 1,
+                offered_drafts: 1,
+                verification_width: 2,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        scheduler.request_mut(handle).unwrap().generated_tokens = generated as u32;
+        scheduler.observe_packed_forecasts(&round, &records, &confidence, &realized);
+    }
+
+    let depth0_global_cal = scheduler.forecasts.calibration_factor(0);
+    let depth0_request_cal = scheduler.forecasts.request_calibration_factor(handle, 0);
+    assert!(
+        depth0_global_cal < 0.75,
+        "realized depth 0 global calibration should reflect observed 0.5 vs predicted 0.95, got {depth0_global_cal}",
+    );
+    assert!(
+        depth0_request_cal < 0.75,
+        "realized depth 0 request calibration should reflect observed 0.5 vs predicted 0.95, got {depth0_request_cal}",
+    );
+    for depth in 2..7 {
+        let geometric_prior = 0.5f64.powi(depth as i32 + 1);
+        let prefix_mean = scheduler.forecasts.request_prefix_mean(handle, depth);
+        assert!(
+            prefix_mean > geometric_prior + 0.25,
+            "depth {depth} raw prefix forecast should track observed GPU confidence above geometric prior {geometric_prior}, got {prefix_mean}",
+        );
+        assert!(
+            f64::from(scheduler.forecasts.population[depth]) > geometric_prior + 0.05,
+            "depth {depth} population prior should advance from GPU confidence, got {}",
+            scheduler.forecasts.population[depth],
+        );
+        assert!(
+            (scheduler.forecasts.calibration_factor(depth) - depth0_global_cal).abs() < 1e-12,
+            "unverified depth {depth} global calibration must inherit verified depth 0 ({depth0_global_cal}) rather than calibrating against unverified realized zeros, got {}",
+            scheduler.forecasts.calibration_factor(depth),
+        );
+        assert!(
+            (scheduler.forecasts.request_calibration_factor(handle, depth) - depth0_request_cal).abs() < 1e-12,
+            "unverified depth {depth} request calibration must inherit verified depth 0 ({depth0_request_cal}) rather than calibrating against unverified realized zeros, got {}",
+            scheduler.forecasts.request_calibration_factor(handle, depth),
+        );
+    }
+    assert!(
+        scheduler.forecasts.request_calibration_factor(handle, 0) < 0.75,
+        "realized depth 0 request calibration should reflect observed 0.5 vs predicted 0.95, got {}",
+        scheduler.forecasts.request_calibration_factor(handle, 0),
+    );
+    assert_eq!(scheduler.forecasts.surplus_depth_one_entries(), 16);
+    assert_eq!(scheduler.forecasts.surplus_deep_entries(), 0);
+}
+
+#[test]
 #[ignore = "CPU planning benchmark; run in release mode with --ignored --nocapture --test-threads=1"]
 fn benchmark_packed_planning() {
     assert!(!cfg!(debug_assertions), "planning measurements require a release build");

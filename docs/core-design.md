@@ -1455,12 +1455,15 @@ fixed snapshot share to each request.
 
 Extra captures share this request-local work allowance, with a default fraction of
 0.05. An extra endpoint charges the additional predicted prefill time caused by
-splitting its enclosing interval, plus its snapshot-copy time. Prefill estimates
-retain measured costs after expiry, as ordinary dispatch does. Unknown prefill
-costs or unknown or stale snapshot-copy costs exclude extras without excluding the
-selected anchor; under a nonzero fraction unknown prefill costs retain the last
-eligible interior message boundary as a best-effort anchor, whereas under a zero
-fraction unknown prefill costs fall back to the prompt-end anchor. Productive completed decode
+splitting its enclosing interval, plus its snapshot-copy time. Prefill and
+snapshot-copy estimates retain measured costs after expiry, as ordinary dispatch
+does. Unknown prefill costs or unmeasured snapshot-copy costs exclude prefill
+extras without excluding the selected anchor; under a nonzero fraction unknown
+prefill costs retain the last eligible interior message boundary as a best-effort
+anchor, whereas under a zero fraction unknown prefill costs fall back to the
+prompt-end anchor. When the fraction is positive and snapshot-copy cost has not
+been measured yet, terminal capture allows at most one in-flight discovery copy
+(priced at zero) to observe it. Productive completed decode
 earns the same fraction of measured decode time for a distinct terminal
 endpoint. A coincident prompt and terminal endpoint uses one capture. Mandatory
 conditioned-input state transfers do not consume this allowance. Preemption
@@ -1720,14 +1723,22 @@ ordinary function arguments. An active strict function tool constrains its call
 using the declared schema and the core's tool syntax. The output encoder holds
 the call until it has validated the complete arguments; a truncated strict call
 does not publish partial arguments. The composed request grammar validates the entire generation: reasoning, prose,
-and tool calls. While generation is inside an open reasoning region declared by
-the output envelope, the runtime validates emitted tokens on the host without
-device grammar masks, allowing multi-token speculation and two-frame executor
-pipelining; when reasoning closes or a token is rejected by the grammar, the
-runtime truncates any burst overshoot, drains any queued frame, syncs the
-grammar mask, and readmits the continuation with device grammar enforcement.
-While device grammar masking is active (outside open reasoning, including prose
-and tool calls), the request uses MTP width one and the
+and tool calls. While generation is inside an open reasoning region declared by the output
+envelope, the runtime validates emitted tokens on the host without recomputing
+vocabulary masks. Non-speculative models keep one step in flight with device
+`GrammarEnabled` active and a cached all-ones mask during open reasoning, then
+toggle the synced vocabulary mask in place on the live slot when reasoning
+closes or re-opens without thinking-budget expansion (or publish and restore a
+terminal checkpoint when thinking-budget expansion applies). Speculative models run unmasked reasoning with multi-token
+speculation and two-frame executor pipelining; when reasoning closes with no
+overshoot and no pending frame or budget expansion, cores whose sampling graphs
+bind `ValueSource::GrammarEnabled` toggle in place, while cores without
+per-step `GrammarEnabled` bindings (or with one draining frame that does not
+consume past the boundary) preserve KV and recurrent state by publishing a
+terminal checkpoint and restoring it. Speculative burst overshoot or grammar
+rejection falls back to cancelling the live slot and readmitting the truncated
+prefix. While device grammar masking is active (outside open reasoning,
+including prose and tool calls), the request uses MTP width one and the
 [native replay loop](#native-replay-loop) keeps one step in flight for any
 decode batch containing it.
 `tool_choice=required` adds a prompt instruction and requires a completed call

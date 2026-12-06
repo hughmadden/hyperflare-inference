@@ -367,6 +367,7 @@ impl Shared {
             inner,
             Box::new(move || shared.withdraw_lookup(wire)),
             *self.lookup_grace.lock().unwrap(),
+            resident,
         )
     }
 

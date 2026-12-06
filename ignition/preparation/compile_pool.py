@@ -6,10 +6,8 @@
 
 import multiprocessing
 import os
-import tempfile
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
-from pathlib import Path
 
 import torch
 
@@ -101,7 +99,7 @@ def allocate_workers(resources, counts, hosts):
 @_defer_full_collection()
 def _compile_forward(payload, device, options, path, num_threads, grad_enabled):
     runtime_patches.apply()
-    from .aot import aot_forward
+    from .aot import _save_compiled_function, aot_forward
     from .device_binding import bind_device
     from .forward_metadata import loads
 
@@ -112,15 +110,7 @@ def _compile_forward(payload, device, options, path, num_threads, grad_enabled):
     with bind_device(device):
         forward = loads(payload)
     artifact = aot_forward(forward, options=options)
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, suffix='.tmp', delete=False) as file:
-        temporary = Path(file.name)
-    try:
-        artifact.save_compiled_function(str(temporary))
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    _save_compiled_function(artifact, path)
 
 
 class CompilePool:

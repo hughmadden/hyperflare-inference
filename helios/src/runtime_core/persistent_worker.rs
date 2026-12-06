@@ -34,12 +34,15 @@ const PREFERRED_COMPUTE_COSCHEDULED_SMS: u32 = 16;
 /// Partitioned CUDA Green Contexts and non-blocking streams for a core with a persistent worker.
 pub(super) struct GreenContextPartition {
     pub(super) worker_green_ctx: Handle,
+    pub(super) codec_green_ctx: Handle,
     pub(super) compute_green_ctx: Handle,
     pub(super) worker_context: Handle,
+    pub(super) codec_context: Handle,
     pub(super) compute_context: Handle,
     pub(super) worker_stream: Handle,
     pub(super) compute_stream: Handle,
     pub(super) worker_sm_count: u32,
+    pub(super) codec_sm_count: u32,
     pub(super) compute_sm_count: u32,
     pub(super) compute_coscheduled_alignment: u32,
 }
@@ -48,23 +51,31 @@ pub(super) struct GreenContextPartition {
 // `NativeResources`, which serializes creation and teardown.
 unsafe impl Send for GreenContextPartition {}
 
-/// Planned `cuDevSmResourceSplit` requests for the worker and compute groups.
+/// Planned `cuDevSmResourceSplit` requests for the worker, optional GPU codec, and compute groups.
 struct SmSplitPlan {
-    primary: [DevSmResourceGroupParams; 2],
-    fallback: Option<[DevSmResourceGroupParams; 2]>,
+    primary: Vec<DevSmResourceGroupParams>,
+    fallback: Option<Vec<DevSmResourceGroupParams>>,
+    codec_index: Option<usize>,
+    compute_index: usize,
     min_compute_coscheduled: u32,
 }
 
-/// Plan two structured SM resource groups for `cuDevSmResourceSplit`:
-/// group 0 receives `requested_worker_sms` rounded up to the device's co-scheduled SM alignment,
-/// and group 1 uses discovery mode (`sm_count = 0`) with `CU_DEV_SM_RESOURCE_GROUP_BACKFILL`
+/// Plan two or three structured SM resource groups for `cuDevSmResourceSplit`:
+/// group 0 receives `requested_worker_sms` rounded up to the device's co-scheduled SM alignment;
+/// when `reserve_codec_partition` is true, group 1 receives one minimal aligned SM partition for
+/// GPU KV-codec execution so codec kernels never contend with cooperative compute SMs;
+/// and the final group uses discovery mode (`sm_count = 0`) with `CU_DEV_SM_RESOURCE_GROUP_BACKFILL`
 /// to claim all remaining SMs while preserving co-scheduled SM alignment for multi-CTA clusters.
 ///
 /// When the device reports at least 8-SM co-scheduled alignment and at least 16 compute SMs remain,
 /// `primary` requests `coscheduled_sm_count = 16` on the compute group so kernels opting into
 /// non-portable 16-CTA clusters can instantiate in the compute green context, with `fallback`
 /// retrying at the device's baseline alignment if the driver rejects 16.
-fn plan_sm_split(device_sm: DevSmResource, requested_worker_sms: u32) -> Result<SmSplitPlan> {
+fn plan_sm_split(
+    device_sm: DevSmResource,
+    requested_worker_sms: u32,
+    reserve_codec_partition: bool,
+) -> Result<SmSplitPlan> {
     let total_sms = device_sm.sm_count;
     if total_sms == 0 {
         return Err(invalid("device reported zero streaming multiprocessors"));
@@ -80,43 +91,73 @@ fn plan_sm_split(device_sm: DevSmResource, requested_worker_sms: u32) -> Result<
         .max(min_partition)
         .checked_next_multiple_of(coscheduled)
         .ok_or_else(|| invalid("persistent worker SM request overflows alignment"))?;
-    if aligned_worker >= total_sms || total_sms - aligned_worker < min_partition {
-        return Err(invalid(format!(
-            "persistent worker requested {requested_worker_sms} SMs (aligned to {aligned_worker} at co-scheduled alignment {coscheduled}) out of {total_sms}, leaving insufficient structured compute SMs"
-        )));
+    let aligned_codec = reserve_codec_partition
+        .then(|| {
+            min_partition
+                .checked_next_multiple_of(coscheduled)
+                .ok_or_else(|| invalid("GPU codec SM partition overflows alignment"))
+        })
+        .transpose()?;
+    let reserved_sms = aligned_worker
+        .checked_add(aligned_codec.unwrap_or(0))
+        .ok_or_else(|| invalid("persistent worker SM request overflows alignment"))?;
+    if reserved_sms >= total_sms || total_sms - reserved_sms < min_partition {
+        let message = match aligned_codec {
+            Some(codec_sms) => format!(
+                "persistent worker ({aligned_worker} SMs) and GPU codec partition ({codec_sms} SMs) at co-scheduled alignment {coscheduled} out of {total_sms} leave insufficient structured compute SMs for GPU checkpoint compression; use --lossless-kv-compression cpu"
+            ),
+            None => format!(
+                "persistent worker requested {requested_worker_sms} SMs (aligned to {aligned_worker} at co-scheduled alignment {coscheduled}) out of {total_sms}, leaving insufficient structured compute SMs"
+            ),
+        };
+        return Err(invalid(message));
     }
-    let base_params = [
-        DevSmResourceGroupParams {
-            sm_count: aligned_worker,
+    let mut base_params = Vec::with_capacity(if aligned_codec.is_some() { 3 } else { 2 });
+    base_params.push(DevSmResourceGroupParams {
+        sm_count: aligned_worker,
+        coscheduled_sm_count: coscheduled,
+        preferred_coscheduled_sm_count: 0,
+        flags: 0,
+        reserved: [0; 12],
+    });
+    let codec_index = aligned_codec.map(|codec_sms| {
+        base_params.push(DevSmResourceGroupParams {
+            sm_count: codec_sms,
             coscheduled_sm_count: coscheduled,
             preferred_coscheduled_sm_count: 0,
             flags: 0,
             reserved: [0; 12],
-        },
-        DevSmResourceGroupParams {
-            sm_count: 0,
-            coscheduled_sm_count: coscheduled,
-            preferred_coscheduled_sm_count: 0,
-            flags: CU_DEV_SM_RESOURCE_GROUP_BACKFILL,
-            reserved: [0; 12],
-        },
-    ];
-    let remaining_sms = total_sms - aligned_worker;
+        });
+        1
+    });
+    let compute_index = base_params.len();
+    base_params.push(DevSmResourceGroupParams {
+        sm_count: 0,
+        coscheduled_sm_count: coscheduled,
+        preferred_coscheduled_sm_count: 0,
+        flags: CU_DEV_SM_RESOURCE_GROUP_BACKFILL,
+        reserved: [0; 12],
+    });
+    let remaining_sms = total_sms - reserved_sms;
     if coscheduled >= 8
         && PREFERRED_COMPUTE_COSCHEDULED_SMS > coscheduled
         && remaining_sms >= PREFERRED_COMPUTE_COSCHEDULED_SMS
     {
-        let mut preferred = base_params;
-        preferred[1].coscheduled_sm_count = PREFERRED_COMPUTE_COSCHEDULED_SMS;
+        let mut preferred = base_params.clone();
+        preferred[compute_index].coscheduled_sm_count = PREFERRED_COMPUTE_COSCHEDULED_SMS;
         Ok(SmSplitPlan {
             primary: preferred,
             fallback: Some(base_params),
+            codec_index,
+            compute_index,
             min_compute_coscheduled: coscheduled,
         })
     } else {
         Ok(SmSplitPlan {
             primary: base_params,
             fallback: None,
+            codec_index,
+            compute_index,
             min_compute_coscheduled: coscheduled,
         })
     }
@@ -126,8 +167,8 @@ fn plan_sm_split(device_sm: DevSmResource, requested_worker_sms: u32) -> Result<
 /// fallback if the driver rejects the wider compute co-scheduled alignment.
 fn split_sm_groups(
     plan: SmSplitPlan,
-    mut invoke: impl FnMut(&mut [DevSmResourceGroupParams; 2]) -> c_int,
-) -> (c_int, [DevSmResourceGroupParams; 2]) {
+    mut invoke: impl FnMut(&mut [DevSmResourceGroupParams]) -> c_int,
+) -> (c_int, Vec<DevSmResourceGroupParams>) {
     let mut active = plan.primary;
     let status = invoke(&mut active);
     if status != 0 {
@@ -140,13 +181,15 @@ fn split_sm_groups(
 }
 
 impl GreenContextPartition {
-    /// Split the device's SMs with `cuDevSmResourceSplit` into two explicit structured groups:
-    /// a worker partition of at least `requested_worker_sms` and a co-scheduled compute partition,
-    /// then create green contexts and non-blocking streams for both.
+    /// Split the device's SMs with `cuDevSmResourceSplit` into explicit structured groups:
+    /// a worker partition of at least `requested_worker_sms`, an optional disjoint GPU codec
+    /// partition when `reserve_codec_partition` is true, and a co-scheduled compute partition,
+    /// then create green contexts and non-blocking streams for the worker and compute groups.
     pub(super) unsafe fn create(
         driver: &Driver,
         device: i32,
         requested_worker_sms: u32,
+        reserve_codec_partition: bool,
     ) -> Result<Self> {
         let gc = driver
             .green_ctx
@@ -154,12 +197,15 @@ impl GreenContextPartition {
             .ok_or_else(|| invalid("persistent worker requires CUDA driver Green Context APIs"))?;
         let mut partition = Self {
             worker_green_ctx: null_mut(),
+            codec_green_ctx: null_mut(),
             compute_green_ctx: null_mut(),
             worker_context: null_mut(),
+            codec_context: null_mut(),
             compute_context: null_mut(),
             worker_stream: null_mut(),
             compute_stream: null_mut(),
             worker_sm_count: 0,
+            codec_sm_count: 0,
             compute_sm_count: 0,
             compute_coscheduled_alignment: 0,
         };
@@ -175,14 +221,21 @@ impl GreenContextPartition {
                 let device_sm_info = device_sm
                     .sm()
                     .ok_or_else(|| invalid("device did not report an SM resource"))?;
-                let plan = plan_sm_split(device_sm_info, requested_worker_sms)?;
+                let plan = plan_sm_split(
+                    device_sm_info,
+                    requested_worker_sms,
+                    reserve_codec_partition,
+                )?;
                 let coscheduled = plan.min_compute_coscheduled;
-                let mut groups = [DevResource::zeroed(), DevResource::zeroed()];
+                let codec_index = plan.codec_index;
+                let compute_index = plan.compute_index;
+                let group_count = plan.primary.len();
+                let mut groups = vec![DevResource::zeroed(); group_count];
                 let (status, group_params) = split_sm_groups(plan, |params| {
-                    groups = [DevResource::zeroed(), DevResource::zeroed()];
+                    groups.fill(DevResource::zeroed());
                     (gc.dev_sm_resource_split)(
                         groups.as_mut_ptr(),
-                        2,
+                        group_count as u32,
                         &device_sm,
                         null_mut(),
                         0,
@@ -193,7 +246,7 @@ impl GreenContextPartition {
                 let worker_split = groups[0]
                     .sm()
                     .ok_or_else(|| invalid("worker SM split did not return an SM resource"))?;
-                let compute_split = groups[1]
+                let compute_split = groups[compute_index]
                     .sm()
                     .ok_or_else(|| invalid("compute SM split did not return an SM resource"))?;
                 if worker_split.sm_count < group_params[0].sm_count || compute_split.sm_count == 0 {
@@ -201,6 +254,19 @@ impl GreenContextPartition {
                         "SM split for persistent worker ({requested_worker_sms} requested out of {}) left no structured compute SMs",
                         device_sm_info.sm_count
                     )));
+                }
+                if let Some(idx) = codec_index {
+                    let codec_split = groups[idx]
+                        .sm()
+                        .ok_or_else(|| invalid("codec SM split did not return an SM resource"))?;
+                    if codec_split.sm_count < group_params[idx].sm_count {
+                        return Err(invalid(format!(
+                            "SM split for GPU codec ({} requested out of {}) returned {} SMs",
+                            group_params[idx].sm_count,
+                            device_sm_info.sm_count,
+                            codec_split.sm_count
+                        )));
+                    }
                 }
                 if compute_split.sm_coscheduled_alignment < coscheduled {
                     return Err(invalid(format!(
@@ -213,10 +279,21 @@ impl GreenContextPartition {
                     "cuDevResourceGenerateDesc(worker)",
                     (gc.dev_resource_generate_desc)(&mut worker_desc, &mut groups[0], 1),
                 )?;
+                let mut codec_desc = null_mut();
+                if let Some(idx) = codec_index {
+                    driver.check(
+                        "cuDevResourceGenerateDesc(codec)",
+                        (gc.dev_resource_generate_desc)(&mut codec_desc, &mut groups[idx], 1),
+                    )?;
+                }
                 let mut compute_desc = null_mut();
                 driver.check(
                     "cuDevResourceGenerateDesc(compute)",
-                    (gc.dev_resource_generate_desc)(&mut compute_desc, &mut groups[1], 1),
+                    (gc.dev_resource_generate_desc)(
+                        &mut compute_desc,
+                        &mut groups[compute_index],
+                        1,
+                    ),
                 )?;
                 driver.check(
                     "cuGreenCtxCreate(worker)",
@@ -227,6 +304,17 @@ impl GreenContextPartition {
                         CU_GREEN_CTX_DEFAULT_STREAM,
                     ),
                 )?;
+                if codec_index.is_some() {
+                    driver.check(
+                        "cuGreenCtxCreate(codec)",
+                        (gc.green_ctx_create)(
+                            &mut partition.codec_green_ctx,
+                            codec_desc,
+                            device,
+                            CU_GREEN_CTX_DEFAULT_STREAM,
+                        ),
+                    )?;
+                }
                 driver.check(
                     "cuGreenCtxCreate(compute)",
                     (gc.green_ctx_create)(
@@ -263,6 +351,24 @@ impl GreenContextPartition {
                 partition.worker_sm_count = actual_worker_sm.sm_count;
                 partition.compute_sm_count = actual_compute_sm.sm_count;
                 partition.compute_coscheduled_alignment = actual_compute_sm.sm_coscheduled_alignment;
+                if codec_index.is_some() {
+                    let mut actual_codec = DevResource::zeroed();
+                    driver.check(
+                        "cuGreenCtxGetDevResource(codec)",
+                        (gc.green_ctx_get_dev_resource)(
+                            partition.codec_green_ctx,
+                            &mut actual_codec,
+                            CU_DEV_RESOURCE_TYPE_SM,
+                        ),
+                    )?;
+                    let actual_codec_sm = actual_codec
+                        .sm()
+                        .ok_or_else(|| invalid("codec green context did not report an SM resource"))?;
+                    partition.codec_sm_count = actual_codec_sm.sm_count;
+                    if partition.codec_sm_count == 0 {
+                        return Err(invalid("codec green context partition has zero SMs"));
+                    }
+                }
                 if partition.worker_sm_count == 0
                     || partition.compute_sm_count == 0
                     || partition.compute_coscheduled_alignment < coscheduled
@@ -278,6 +384,15 @@ impl GreenContextPartition {
                         partition.worker_green_ctx,
                     ),
                 )?;
+                if !partition.codec_green_ctx.is_null() {
+                    driver.check(
+                        "cuCtxFromGreenCtx(codec)",
+                        (gc.ctx_from_green_ctx)(
+                            &mut partition.codec_context,
+                            partition.codec_green_ctx,
+                        ),
+                    )?;
+                }
                 driver.check(
                     "cuCtxFromGreenCtx(compute)",
                     (gc.ctx_from_green_ctx)(
@@ -331,12 +446,14 @@ impl GreenContextPartition {
         }
     }
 
-    /// Destroy both green contexts after streams, graphs, modules, and allocations are released.
+    /// Destroy all green contexts after streams, graphs, modules, and allocations are released.
     pub(super) unsafe fn destroy_green_contexts(&mut self, driver: &Driver) {
         self.worker_context = null_mut();
+        self.codec_context = null_mut();
         self.compute_context = null_mut();
         let Some(gc) = driver.green_ctx.as_ref() else {
             self.worker_green_ctx = null_mut();
+            self.codec_green_ctx = null_mut();
             self.compute_green_ctx = null_mut();
             return;
         };
@@ -344,6 +461,10 @@ impl GreenContextPartition {
             if !self.worker_green_ctx.is_null() {
                 (gc.green_ctx_destroy)(self.worker_green_ctx);
                 self.worker_green_ctx = null_mut();
+            }
+            if !self.codec_green_ctx.is_null() {
+                (gc.green_ctx_destroy)(self.codec_green_ctx);
+                self.codec_green_ctx = null_mut();
             }
             if !self.compute_green_ctx.is_null() {
                 (gc.green_ctx_destroy)(self.compute_green_ctx);
@@ -758,6 +879,73 @@ mod tests {
         }
     }
 
+    struct TestFiles(std::collections::HashMap<String, Vec<u8>>);
+
+    impl super::super::payload::Files for TestFiles {
+        fn span<'a>(
+            &self,
+            _core: &'a super::super::format::Core,
+            _key: &str,
+        ) -> Result<&'a super::super::protobuf::wire::Span> {
+            Err(invalid("unused test span"))
+        }
+        fn source(
+            &self,
+            _span: &super::super::protobuf::wire::Span,
+        ) -> Result<(&super::super::archive::PayloadFile, u64)> {
+            Err(invalid("unused test source"))
+        }
+        fn read(&self, _core: &super::super::format::Core, key: &str) -> Result<Vec<u8>> {
+            self.0
+                .get(key)
+                .cloned()
+                .ok_or_else(|| invalid(format!("missing test resource {key}")))
+        }
+        fn records<'a>(
+            &'a self,
+            _core: &super::super::format::Core,
+            key: &str,
+        ) -> Result<super::super::payload::RecordReader<'a>> {
+            let bytes = self
+                .0
+                .get(key)
+                .cloned()
+                .ok_or_else(|| invalid(format!("missing test record resource {key}")))?;
+            Ok(super::super::payload::RecordReader::Slice { bytes, position: 0 })
+        }
+        fn path(&self) -> &std::path::Path {
+            std::path::Path::new("")
+        }
+        fn source_index(&self, _span: &super::super::protobuf::wire::Span) -> Result<usize> {
+            Err(invalid("unused test source_index"))
+        }
+        fn asset_path(
+            &self,
+            _span: &super::super::protobuf::wire::Span,
+        ) -> Result<std::path::PathBuf> {
+            Err(invalid("unused test asset_path"))
+        }
+        fn release_page_cache(&self) {}
+        fn retained_files(&self) -> Result<Vec<std::sync::Arc<std::fs::File>>> {
+            Ok(Vec::new())
+        }
+        fn direct_files(
+            &self,
+        ) -> Box<dyn Iterator<Item = Result<std::sync::Arc<std::fs::File>>> + '_> {
+            Box::new(std::iter::empty())
+        }
+        fn validate(&self, _core: &super::super::format::Core) -> Result<()> {
+            Ok(())
+        }
+        fn resource_reader<'a>(
+            &'a self,
+            _core: &super::super::format::Core,
+            _key: &str,
+        ) -> Result<Box<dyn std::io::Read + 'a>> {
+            Err(invalid("unused test resource_reader"))
+        }
+    }
+
     #[test]
     fn lifecycle_start_is_idempotent_and_stop_signals_flag_once() {
         let flag = AtomicU32::new(7);
@@ -875,8 +1063,11 @@ mod tests {
             sm_coscheduled_alignment: 8,
             flags: 0,
         };
-        let plan = plan_sm_split(sm103, 8).unwrap();
+        let plan = plan_sm_split(sm103, 8, false).unwrap();
         assert_eq!(plan.min_compute_coscheduled, 8);
+        assert_eq!(plan.codec_index, None);
+        assert_eq!(plan.compute_index, 1);
+        assert_eq!(plan.primary.len(), 2);
         assert_eq!(plan.primary[0].sm_count, 8);
         assert_eq!(plan.primary[0].coscheduled_sm_count, 8);
         assert_eq!(plan.primary[0].flags, 0);
@@ -889,23 +1080,54 @@ mod tests {
         assert_eq!(fallback[1].flags, CU_DEV_SM_RESOURCE_GROUP_BACKFILL);
 
         // Unaligned requests round up to co-scheduled alignment.
-        let rounded = plan_sm_split(sm103, 4).unwrap();
+        let rounded = plan_sm_split(sm103, 4, false).unwrap();
         assert_eq!(rounded.primary[0].sm_count, 8);
         assert_eq!(rounded.primary[1].coscheduled_sm_count, 16);
-        let rounded_12 = plan_sm_split(sm103, 12).unwrap();
+        let rounded_12 = plan_sm_split(sm103, 12, false).unwrap();
         assert_eq!(rounded_12.primary[0].sm_count, 16);
         assert_eq!(rounded_12.primary[1].coscheduled_sm_count, 16);
 
         // Remaining compute SMs below 16 stay at the device's baseline co-scheduled alignment.
-        let narrow = plan_sm_split(sm103, 144).unwrap();
+        let narrow = plan_sm_split(sm103, 144, false).unwrap();
         assert_eq!(narrow.primary[0].sm_count, 144);
         assert_eq!(narrow.primary[1].coscheduled_sm_count, 8);
         assert!(narrow.fallback.is_none());
 
         // Requests leaving fewer than one aligned compute partition fail.
-        assert!(plan_sm_split(sm103, 0).is_err());
-        assert!(plan_sm_split(sm103, 145).is_err());
-        assert!(plan_sm_split(sm103, 152).is_err());
+        assert!(plan_sm_split(sm103, 0, false).is_err());
+        assert!(plan_sm_split(sm103, 145, false).is_err());
+        assert!(plan_sm_split(sm103, 152, false).is_err());
+
+        // Three-way split reserves one aligned codec partition while keeping 16-CTA compute alignment.
+        let three_way = plan_sm_split(sm103, 8, true).unwrap();
+        assert_eq!(three_way.codec_index, Some(1));
+        assert_eq!(three_way.compute_index, 2);
+        assert_eq!(three_way.primary.len(), 3);
+        assert_eq!(three_way.primary[0].sm_count, 8);
+        assert_eq!(three_way.primary[1].sm_count, 8);
+        assert_eq!(three_way.primary[1].coscheduled_sm_count, 8);
+        assert_eq!(three_way.primary[1].flags, 0);
+        assert_eq!(three_way.primary[2].sm_count, 0);
+        assert_eq!(three_way.primary[2].coscheduled_sm_count, 16);
+        assert_eq!(three_way.primary[2].flags, CU_DEV_SM_RESOURCE_GROUP_BACKFILL);
+        let three_fallback = three_way.fallback.expect("expected 3-way baseline fallback");
+        assert_eq!(three_fallback[2].coscheduled_sm_count, 8);
+
+        // Small GPU without room for worker + codec + compute returns an actionable CPU fallback error.
+        let small_sm103 = DevSmResource {
+            sm_count: 16,
+            min_sm_partition_size: 8,
+            sm_coscheduled_alignment: 8,
+            flags: 0,
+        };
+        let small_err = plan_sm_split(small_sm103, 8, true)
+            .err()
+            .expect("16-SM device cannot fit three 8-SM partitions")
+            .to_string();
+        assert!(
+            small_err.contains("--lossless-kv-compression cpu"),
+            "unexpected small-device error: {small_err}"
+        );
 
         // SM8x devices use 2-SM co-scheduling alignment with no 16-CTA upgrade.
         let sm80 = DevSmResource {
@@ -914,7 +1136,7 @@ mod tests {
             sm_coscheduled_alignment: 2,
             flags: 0,
         };
-        let plan80 = plan_sm_split(sm80, 6).unwrap();
+        let plan80 = plan_sm_split(sm80, 6, false).unwrap();
         assert_eq!(plan80.min_compute_coscheduled, 2);
         assert_eq!(plan80.primary[0].sm_count, 6);
         assert_eq!(plan80.primary[0].coscheduled_sm_count, 2);
@@ -922,6 +1144,12 @@ mod tests {
         assert_eq!(plan80.primary[1].coscheduled_sm_count, 2);
         assert_eq!(plan80.primary[1].flags, CU_DEV_SM_RESOURCE_GROUP_BACKFILL);
         assert!(plan80.fallback.is_none());
+        let plan80_codec = plan_sm_split(sm80, 6, true).unwrap();
+        assert_eq!(plan80_codec.codec_index, Some(1));
+        assert_eq!(plan80_codec.compute_index, 2);
+        assert_eq!(plan80_codec.primary[1].sm_count, 2);
+        assert_eq!(plan80_codec.primary[2].coscheduled_sm_count, 2);
+        assert!(plan80_codec.fallback.is_none());
     }
 
     #[test]
@@ -935,7 +1163,7 @@ mod tests {
 
         // Primary 16-SM compute alignment succeeds without invoking fallback.
         let mut seen = Vec::new();
-        let (status, active) = split_sm_groups(plan_sm_split(sm103, 8).unwrap(), |params| {
+        let (status, active) = split_sm_groups(plan_sm_split(sm103, 8, false).unwrap(), |params| {
             seen.push(params[1].coscheduled_sm_count);
             0
         });
@@ -945,7 +1173,7 @@ mod tests {
 
         // Driver rejection of 16 falls back to the device's 8-SM co-scheduled alignment.
         let mut seen_fallback = Vec::new();
-        let (status, active) = split_sm_groups(plan_sm_split(sm103, 8).unwrap(), |params| {
+        let (status, active) = split_sm_groups(plan_sm_split(sm103, 8, false).unwrap(), |params| {
             seen_fallback.push(params[1].coscheduled_sm_count);
             if params[1].coscheduled_sm_count == 16 {
                 1
@@ -956,6 +1184,21 @@ mod tests {
         assert_eq!(status, 0);
         assert_eq!(seen_fallback, vec![16, 8]);
         assert_eq!(active[1].coscheduled_sm_count, 8);
+
+        // Three-way fallback also retries compute group 2 at baseline alignment.
+        let mut seen_three = Vec::new();
+        let (status, active) = split_sm_groups(plan_sm_split(sm103, 8, true).unwrap(), |params| {
+            assert_eq!(params.len(), 3);
+            seen_three.push(params[2].coscheduled_sm_count);
+            if params[2].coscheduled_sm_count == 16 {
+                1
+            } else {
+                0
+            }
+        });
+        assert_eq!(status, 0);
+        assert_eq!(seen_three, vec![16, 8]);
+        assert_eq!(active[2].coscheduled_sm_count, 8);
     }
 
     #[test]
@@ -1095,68 +1338,13 @@ mod tests {
     fn cuda_green_context_persistent_worker_runs_concurrently_with_cooperative_compute_and_drains_cleanly()
      {
         use super::super::NativeResources;
-        use super::super::archive::PayloadFile;
         use super::super::format::{
             Allocation, Context, Core, Function, Graph, Memory, Module, Reservation,
         };
-        use super::super::payload::{Files, RecordReader};
         use super::super::protobuf::wire;
         use prost::Message;
         use std::collections::HashMap;
         use std::time::{Duration, Instant};
-
-        struct TestFiles(HashMap<String, Vec<u8>>);
-
-        impl Files for TestFiles {
-            fn span<'a>(&self, _core: &'a Core, _key: &str) -> Result<&'a wire::Span> {
-                Err(invalid("unused test span"))
-            }
-            fn source(&self, _span: &wire::Span) -> Result<(&PayloadFile, u64)> {
-                Err(invalid("unused test source"))
-            }
-            fn read(&self, _core: &Core, key: &str) -> Result<Vec<u8>> {
-                self.0
-                    .get(key)
-                    .cloned()
-                    .ok_or_else(|| invalid(format!("missing test resource {key}")))
-            }
-            fn records<'a>(&'a self, _core: &Core, key: &str) -> Result<RecordReader<'a>> {
-                let bytes = self
-                    .0
-                    .get(key)
-                    .cloned()
-                    .ok_or_else(|| invalid(format!("missing test record resource {key}")))?;
-                Ok(RecordReader::Slice { bytes, position: 0 })
-            }
-            fn path(&self) -> &std::path::Path {
-                std::path::Path::new("")
-            }
-            fn source_index(&self, _span: &wire::Span) -> Result<usize> {
-                Err(invalid("unused test source_index"))
-            }
-            fn asset_path(&self, _span: &wire::Span) -> Result<std::path::PathBuf> {
-                Err(invalid("unused test asset_path"))
-            }
-            fn release_page_cache(&self) {}
-            fn retained_files(&self) -> Result<Vec<std::sync::Arc<std::fs::File>>> {
-                Ok(Vec::new())
-            }
-            fn direct_files(
-                &self,
-            ) -> Box<dyn Iterator<Item = Result<std::sync::Arc<std::fs::File>>> + '_> {
-                Box::new(std::iter::empty())
-            }
-            fn validate(&self, _core: &Core) -> Result<()> {
-                Ok(())
-            }
-            fn resource_reader<'a>(
-                &'a self,
-                _core: &Core,
-                _key: &str,
-            ) -> Result<Box<dyn std::io::Read + 'a>> {
-                Err(invalid("unused test resource_reader"))
-            }
-        }
 
         let driver = Driver::load().unwrap();
         let (major, minor, total_sms, max_smem_per_sm, max_smem_optin) = unsafe {
@@ -1671,65 +1859,11 @@ extern "C" __global__ void cluster_2cta(int* out) {
 
         use prost::Message;
 
-        use super::super::archive::PayloadFile;
         use super::super::driver::Driver;
         use super::super::format::{Allocation, Context, Core, Function, Graph, Memory, Module, Reservation};
-        use super::super::payload::{Files, RecordReader};
         use super::super::protobuf::wire;
         use super::super::NativeResources;
         use crate::execution::GraphExecutor;
-
-        struct TestFiles(HashMap<String, Vec<u8>>);
-        impl Files for TestFiles {
-            fn span<'a>(&self, _core: &'a Core, _key: &str) -> Result<&'a wire::Span> {
-                Err(invalid("unused test span"))
-            }
-            fn source(&self, _span: &wire::Span) -> Result<(&PayloadFile, u64)> {
-                Err(invalid("unused test source"))
-            }
-            fn read(&self, _core: &Core, key: &str) -> Result<Vec<u8>> {
-                self.0
-                    .get(key)
-                    .cloned()
-                    .ok_or_else(|| invalid(format!("missing test blob {key}")))
-            }
-            fn records<'a>(&'a self, _core: &Core, key: &str) -> Result<RecordReader<'a>> {
-                let bytes = self
-                    .0
-                    .get(key)
-                    .cloned()
-                    .ok_or_else(|| invalid(format!("missing test record resource {key}")))?;
-                Ok(RecordReader::Slice { bytes, position: 0 })
-            }
-            fn path(&self) -> &std::path::Path {
-                std::path::Path::new("")
-            }
-            fn source_index(&self, _span: &wire::Span) -> Result<usize> {
-                Err(invalid("unused test source_index"))
-            }
-            fn asset_path(&self, _span: &wire::Span) -> Result<std::path::PathBuf> {
-                Err(invalid("unused test asset_path"))
-            }
-            fn release_page_cache(&self) {}
-            fn retained_files(&self) -> Result<Vec<std::sync::Arc<std::fs::File>>> {
-                Ok(Vec::new())
-            }
-            fn direct_files(
-                &self,
-            ) -> Box<dyn Iterator<Item = Result<std::sync::Arc<std::fs::File>>> + '_> {
-                Box::new(std::iter::empty())
-            }
-            fn validate(&self, _core: &Core) -> Result<()> {
-                Ok(())
-            }
-            fn resource_reader<'a>(
-                &'a self,
-                _core: &Core,
-                _key: &str,
-            ) -> Result<Box<dyn std::io::Read + 'a>> {
-                Err(invalid("unused test resource_reader"))
-            }
-        }
 
         let driver = Driver::load().unwrap();
         let (major, minor, total_sms) = unsafe {
@@ -2119,64 +2253,10 @@ extern "C" __global__ void step_emit_completion(
         use prost::Message;
 
         use super::super::NativeResources;
-        use super::super::archive::PayloadFile;
         use super::super::format::{
             Allocation, Context, Core, Function, Graph, Memory, Module, Reservation,
         };
-        use super::super::payload::{Files, RecordReader};
         use super::super::protobuf::wire;
-
-        struct TestFiles(HashMap<String, Vec<u8>>);
-        impl Files for TestFiles {
-            fn span<'a>(&self, _core: &'a Core, _key: &str) -> Result<&'a wire::Span> {
-                Err(invalid("unused test span"))
-            }
-            fn source(&self, _span: &wire::Span) -> Result<(&PayloadFile, u64)> {
-                Err(invalid("unused test source"))
-            }
-            fn read(&self, _core: &Core, key: &str) -> Result<Vec<u8>> {
-                self.0
-                    .get(key)
-                    .cloned()
-                    .ok_or_else(|| invalid(format!("missing test blob {key}")))
-            }
-            fn records<'a>(&'a self, _core: &Core, key: &str) -> Result<RecordReader<'a>> {
-                let bytes = self
-                    .0
-                    .get(key)
-                    .cloned()
-                    .ok_or_else(|| invalid(format!("missing test record resource {key}")))?;
-                Ok(RecordReader::Slice { bytes, position: 0 })
-            }
-            fn path(&self) -> &std::path::Path {
-                std::path::Path::new("")
-            }
-            fn source_index(&self, _span: &wire::Span) -> Result<usize> {
-                Err(invalid("unused test source_index"))
-            }
-            fn asset_path(&self, _span: &wire::Span) -> Result<std::path::PathBuf> {
-                Err(invalid("unused test asset_path"))
-            }
-            fn release_page_cache(&self) {}
-            fn retained_files(&self) -> Result<Vec<std::sync::Arc<std::fs::File>>> {
-                Ok(Vec::new())
-            }
-            fn direct_files(
-                &self,
-            ) -> Box<dyn Iterator<Item = Result<std::sync::Arc<std::fs::File>>> + '_> {
-                Box::new(std::iter::empty())
-            }
-            fn validate(&self, _core: &Core) -> Result<()> {
-                Ok(())
-            }
-            fn resource_reader<'a>(
-                &'a self,
-                _core: &Core,
-                _key: &str,
-            ) -> Result<Box<dyn std::io::Read + 'a>> {
-                Err(invalid("unused test resource_reader"))
-            }
-        }
 
         let driver = Arc::new(Driver::load().unwrap());
         let (major, minor, total_sms) = unsafe {
@@ -2411,6 +2491,613 @@ extern "C" __global__ void worker_ignore_stop(
                 .unwrap();
         }
         drop(timed_worker);
+        drop(owner);
+    }
+
+    #[test]
+    #[ignore = "requires an assigned CUDA_VISIBLE_DEVICES GPU supporting Green Contexts and nvcc"]
+    fn cuda_green_context_three_way_gpu_codec_runs_concurrently_with_persistent_worker_and_cooperative_compute()
+    {
+        use super::super::NativeResources;
+        use super::super::format::{
+            Allocation, Context, Core, Function, Graph, Memory, Module,
+        };
+        use super::super::protobuf::wire;
+        use crate::offload::GpuRankCodec;
+        use flare_selene::shared::{
+            codec::{Encoding, Field, Plan},
+            gpu_codec::{DeviceSpan, GpuPlan},
+            wire::{PackedUnit, packed_unit::Representation},
+        };
+        use prost::Message;
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+
+        let driver = Driver::load().unwrap();
+        let (major, minor, total_sms, max_smem_per_sm, max_smem_optin) = unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            let mut device = 0;
+            driver
+                .check("cuDeviceGet", (driver.device)(&mut device, 0))
+                .unwrap();
+            let attr = |code: i32| {
+                let mut val = 0;
+                driver
+                    .check(
+                        "cuDeviceGetAttribute",
+                        (driver.device_attribute)(&mut val, code, device),
+                    )
+                    .unwrap();
+                val
+            };
+            (attr(75), attr(76), attr(16), attr(81), attr(97))
+        };
+        assert!(driver.green_ctx.is_some());
+        assert!(total_sms >= 24, "3-way test requires >= 24 SMs, got {total_sms}");
+        let one_block_smem = ((max_smem_per_sm as u32) / 2 + 4096).min(max_smem_optin as u32);
+
+        let nvcc = ["/usr/local/cuda-13.2/bin/nvcc", "/opt/cuda/bin/nvcc"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists())
+            .unwrap_or("nvcc");
+        let arch = if (major, minor) == (10, 3) {
+            format!("-arch=sm_{major}{minor}a")
+        } else {
+            format!("-arch=sm_{major}{minor}")
+        };
+        let unique = format!(
+            "flare-3way-codec-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )
+        .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_");
+
+        // 1. Compile the real GPU KV codec kernel (ignition/preparation/kv_codec_gpu.cu).
+        let codec_cu = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../ignition/preparation/kv_codec_gpu.cu");
+        let codec_cubin_path = std::env::temp_dir().join(format!("{unique}-codec.cubin"));
+        let compiled_codec = std::process::Command::new(nvcc)
+            .args([
+                "-cubin",
+                "-O3",
+                &arch,
+                codec_cu.to_str().unwrap(),
+                "-o",
+                codec_cubin_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("failed to execute nvcc for kv_codec_gpu.cu");
+        assert!(
+            compiled_codec.status.success(),
+            "nvcc failed on kv_codec_gpu.cu ({}): {}",
+            compiled_codec.status,
+            String::from_utf8_lossy(&compiled_codec.stderr)
+        );
+        let codec_cubin = std::fs::read(&codec_cubin_path).unwrap();
+        let _ = std::fs::remove_file(&codec_cubin_path);
+
+        // 2. Compile worker_spin + coop_all_sms test kernels.
+        let cu_source = r#"
+extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned long long* metrics) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        unsigned long long iters = 0;
+        while (true) {
+            unsigned int stop = 0;
+            asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(stop) : "l"(stop_flag) : "memory");
+            if (stop != 0u) break;
+            ++iters;
+            asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(metrics), "l"(iters) : "memory");
+            asm volatile("nanosleep.u32 500;");
+        }
+        asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(metrics + 1), "l"(1ULL) : "memory");
+    }
+}
+
+extern "C" __global__ void coop_all_sms(int* state, int step) {
+    extern __shared__ unsigned int dyn_smem[];
+    if (threadIdx.x == 0) {
+        const unsigned int n = gridDim.x;
+        const unsigned int b = blockIdx.x;
+        dyn_smem[0] = b;
+        state[4 + b] = step * 1000 + static_cast<int>(dyn_smem[0]);
+        __threadfence();
+        unsigned int prev = 0;
+        asm volatile("atom.add.acq_rel.gpu.u32 %0, [%1], 1;" : "=r"(prev) : "l"(state) : "memory");
+        (void)prev;
+        while (true) {
+            unsigned int count = 0;
+            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(count) : "l"(state) : "memory");
+            if (count >= n) break;
+            asm volatile("nanosleep.u32 50;");
+        }
+        const int neighbor = state[4 + (n - 1u - b)];
+        state[256 + b] = neighbor + 7;
+        if (b == 0u) state[2] = static_cast<int>(n);
+    }
+}
+"#;
+        let cu_path = std::env::temp_dir().join(format!("{unique}.cu"));
+        let cubin_path = std::env::temp_dir().join(format!("{unique}.cubin"));
+        std::fs::write(&cu_path, cu_source).unwrap();
+        let compiled = std::process::Command::new(nvcc)
+            .args([
+                "-cubin",
+                "-O3",
+                &arch,
+                cu_path.to_str().unwrap(),
+                "-o",
+                cubin_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("failed to execute nvcc");
+        assert!(
+            compiled.status.success(),
+            "nvcc failed ({}): {}",
+            compiled.status,
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let cubin_bytes = std::fs::read(&cubin_path).unwrap();
+        let _ = std::fs::remove_file(&cu_path);
+        let _ = std::fs::remove_file(&cubin_path);
+
+        let encode_record = |msg_bytes: Vec<u8>, out: &mut Vec<u8>| {
+            out.extend_from_slice(&(msg_bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(&msg_bytes);
+        };
+        let ptr_blob = |allocation: &str, offset: u64| wire::Blob {
+            data: vec![0u8; 8],
+            relocations: vec![wire::Relocation {
+                offset: 0,
+                target: Some(wire::Reference {
+                    allocation: allocation.into(),
+                    offset,
+                }),
+                kind: wire::RelocationKind::Pointer as i32,
+            }],
+        };
+
+        let mut worker_records = Vec::new();
+        encode_record(
+            wire::Node {
+                operation: Some(wire::node::Operation::Kernel(wire::Kernel {
+                    function: 0,
+                    grid: vec![1, 1, 1],
+                    block: vec![32, 1, 1],
+                    shared: 0,
+                    arguments: vec![ptr_blob("worker_ctrl", 0), ptr_blob("worker_ctrl", 64)],
+                    attributes: vec![],
+                })),
+            }
+            .encode_to_vec(),
+            &mut worker_records,
+        );
+        let step_val: i32 = 23;
+        let mut coop_records = Vec::new();
+        encode_record(
+            wire::Node {
+                operation: Some(wire::node::Operation::Memset(wire::Memset {
+                    destination: Some(wire::Reference {
+                        allocation: "compute_state".into(),
+                        offset: 0,
+                    }),
+                    pitch: 4096,
+                    value: 0,
+                    element_size: 4,
+                    width: 1024,
+                    height: 1,
+                })),
+            }
+            .encode_to_vec(),
+            &mut coop_records,
+        );
+        encode_record(
+            wire::Node {
+                operation: Some(wire::node::Operation::Kernel(wire::Kernel {
+                    function: 1,
+                    grid: vec![total_sms as u32, 1, 1],
+                    block: vec![256, 1, 1],
+                    shared: one_block_smem,
+                    arguments: vec![
+                        ptr_blob("compute_state", 0),
+                        wire::Blob {
+                            data: step_val.to_le_bytes().to_vec(),
+                            relocations: vec![],
+                        },
+                    ],
+                    attributes: vec![wire::Attribute {
+                        id: 2,
+                        value: Some(wire::Blob {
+                            data: {
+                                let mut bytes = vec![0u8; 64];
+                                bytes[0] = 1;
+                                bytes
+                            },
+                            relocations: vec![],
+                        }),
+                    }],
+                })),
+            }
+            .encode_to_vec(),
+            &mut coop_records,
+        );
+        encode_record(
+            wire::Edge {
+                source: 0,
+                destination: 1,
+                data: vec![0; 8],
+            }
+            .encode_to_vec(),
+            &mut coop_records,
+        );
+
+        let mut blobs = HashMap::new();
+        blobs.insert("worker_test.cubin".to_string(), cubin_bytes);
+        blobs.insert("graph_worker".to_string(), worker_records);
+        blobs.insert("graph_coop".to_string(), coop_records);
+        let files = TestFiles(blobs);
+
+        let host_va = 0xc20_0000_0000u64;
+        let core = Core {
+            resources: HashMap::new(),
+            architecture: [major, minor],
+            allocations: vec![
+                Allocation {
+                    name: "worker_ctrl".into(),
+                    nbytes: 2 << 20,
+                    alignment: 2 << 20,
+                    file: None,
+                    data_spans: vec![],
+                    sources: vec![],
+                    relocations: vec![],
+                    address: Some(host_va),
+                    memory: Memory::MappedHost,
+                    sizing: None,
+                },
+                Allocation {
+                    name: "compute_state".into(),
+                    nbytes: 2 << 20,
+                    alignment: 2 << 20,
+                    file: None,
+                    data_spans: vec![],
+                    sources: vec![],
+                    relocations: vec![],
+                    address: None,
+                    memory: Memory::Device,
+                    sizing: None,
+                },
+            ],
+            modules: vec![Module {
+                name: "worker_mod".into(),
+                file: "worker_test.cubin".into(),
+                globals: vec![],
+            }],
+            functions: vec![
+                Function {
+                    id: 0,
+                    module: "worker_mod".into(),
+                    symbol: "worker_spin".into(),
+                    parameter_sizes: vec![8, 8],
+                    attributes: vec![],
+                },
+                Function {
+                    id: 1,
+                    module: "worker_mod".into(),
+                    symbol: "coop_all_sms".into(),
+                    parameter_sizes: vec![8, 4],
+                    attributes: vec![],
+                },
+            ],
+            events: vec![],
+            graphs: vec![
+                Graph {
+                    name: "worker_loop".into(),
+                    flags: 0,
+                    resource: "graph_worker".into(),
+                    node_count: 1,
+                    edge_count: 0,
+                    functions: [0].into_iter().collect(),
+                },
+                Graph {
+                    name: "coop_step".into(),
+                    flags: 0,
+                    resource: "graph_coop".into(),
+                    node_count: 2,
+                    edge_count: 1,
+                    functions: [1].into_iter().collect(),
+                },
+            ],
+            context: Context {
+                flags: 0x08,
+                cache: 0,
+                limits: vec![[0, 4096]],
+            },
+            reservations: vec![],
+            execution: Some(wire::Execution {
+                abi_version: 5,
+                persistent_workers: vec![wire::PersistentWorker {
+                    graph: "worker_loop".into(),
+                    worker_sm_count: 8,
+                    stop_flag: Some(wire::Reference {
+                        allocation: "worker_ctrl".into(),
+                        offset: 0,
+                    }),
+                    metrics: Some(wire::Reference {
+                        allocation: "worker_ctrl".into(),
+                        offset: 64,
+                    }),
+                    metrics_count: 2,
+                }],
+                ..Default::default()
+            }),
+        };
+
+        let phase = crate::startup::StartupProgress::silent().phase("Load 3-way test", None);
+        let mut owner = unsafe { NativeResources::initialize(&core, 0).unwrap() };
+        unsafe {
+            owner.reserve(&core).unwrap();
+            owner.allocate(&core, &phase, None).unwrap();
+            owner.load_payload(&files, &core, &phase, 1).unwrap();
+            owner
+                .prepare_kernels(&files, &core, &phase, None, true)
+                .unwrap();
+            owner.prepare_graphs(&files, &core, &phase).unwrap();
+        }
+        let partition = owner.green_partition.as_ref().unwrap();
+        assert!(partition.worker_sm_count >= 8);
+        assert!(partition.codec_sm_count >= 8);
+        assert!(partition.compute_sm_count > 0);
+        assert!(
+            partition.worker_sm_count + partition.codec_sm_count + partition.compute_sm_count
+                <= total_sms as u32
+        );
+        assert_eq!(owner.offload_context(), partition.codec_context);
+        assert_ne!(owner.offload_context(), owner.execution_context());
+        assert_ne!(owner.offload_context(), owner.context);
+        assert_eq!(
+            unsafe { query_context_limit(&driver, partition.worker_context, 0) },
+            4096,
+            "worker Green Context did not receive recorded CU_LIMIT_STACK_SIZE"
+        );
+        assert_eq!(
+            unsafe { query_context_limit(&driver, partition.compute_context, 0) },
+            4096,
+            "compute Green Context did not receive recorded CU_LIMIT_STACK_SIZE"
+        );
+        assert_eq!(
+            unsafe { query_context_limit(&driver, partition.codec_context, 0) },
+            4096,
+            "codec Green Context did not receive recorded CU_LIMIT_STACK_SIZE"
+        );
+
+        // 3. Load GpuRankCodec on codec_context BEFORE starting the persistent worker (#698).
+        let row_bytes = 16 * 65_536 + 65_536; // 16 FP32 128x128 matrices + 64 KiB BF16
+        let page_bytes = 32_768; // one FP8_PAGE_512 page
+        let page_plan = GpuPlan::from_plan(
+            &Plan::new(
+                page_bytes,
+                &[Field {
+                    offset: 0,
+                    length: page_bytes,
+                    encoding: Encoding::Fp8Page512,
+                }],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let row_plan = GpuPlan::from_plan(
+            &Plan::new(
+                row_bytes,
+                &[
+                    Field {
+                        offset: 0,
+                        length: 16 * 65_536,
+                        encoding: Encoding::Float32Matrix128,
+                    },
+                    Field {
+                        offset: 16 * 65_536,
+                        length: 65_536,
+                        encoding: Encoding::Bfloat16,
+                    },
+                ],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let codec_ctx = owner.offload_context() as usize;
+        let compute_ctx = owner.execution_context() as usize;
+        let codec_stream = crate::cuda::Stream::open_lowest_priority(codec_ctx, 0).unwrap();
+        let codec_event = codec_stream.blocking_event().unwrap();
+        let mut gpu_codec =
+            GpuRankCodec::new(&page_plan, &row_plan, 4, &codec_cubin, &codec_stream, &codec_event)
+                .unwrap();
+
+        // Populate deterministic compressible FP32 + BF16 source buffer on device.
+        let mut raw_row = vec![0u8; row_bytes];
+        for (i, chunk) in raw_row[..16 * 65_536].chunks_exact_mut(4).enumerate() {
+            let v = ((i % 128) as f32 * 0.001 + (i / 128) as f32 * 0.0001).to_bits();
+            chunk.copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, chunk) in raw_row[16 * 65_536..].chunks_exact_mut(2).enumerate() {
+            let v = 0x3c00u16.wrapping_add((i % 32) as u16);
+            chunk.copy_from_slice(&v.to_le_bytes());
+        }
+        let d_src = codec_stream.alloc_device(row_bytes).unwrap();
+        let d_dst = codec_stream.alloc_device(row_bytes).unwrap();
+        let mut h_io = codec_stream.host_buffer(row_bytes).unwrap();
+        h_io.bytes_mut().copy_from_slice(&raw_row);
+        unsafe {
+            codec_stream
+                .copy_htod_async(d_src.ptr(), h_io.address() as _, row_bytes)
+                .unwrap();
+        }
+        codec_stream.synchronize().unwrap();
+
+        // 4. Now start the persistent worker after cuModuleLoadData completed (#698).
+        owner.start_persistent_worker().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while read_test_counters(&owner)[0] == 0 {
+            assert!(Instant::now() < deadline, "persistent worker failed to start");
+            std::thread::yield_now();
+        }
+
+        let coop_idx = owner
+            .names
+            .iter()
+            .position(|name| name == "coop_step")
+            .unwrap();
+        let coop_graph = owner.executables[coop_idx] as usize;
+        let compute_sms = partition.compute_sm_count;
+        let compute_addr = owner.allocation("compute_state").unwrap().address;
+        let compute_stream = crate::cuda::Stream::open(compute_ctx, 0).unwrap();
+        let mut compute_host = compute_stream.host_buffer(4096).unwrap();
+
+        // Measure baseline cooperative step rate without concurrent GPU codec.
+        let t_base = Instant::now();
+        for _ in 0..50 {
+            compute_stream.launch(coop_graph).unwrap();
+            compute_stream.synchronize().unwrap();
+        }
+        let base_us = t_base.elapsed().as_secs_f64() * 1e6 / 50.0;
+
+        // 5. Run real GpuRankCodec encode+decode concurrently with full-grid cooperative compute
+        //    and the resident persistent worker for 1 second.
+        let stop_flag = AtomicBool::new(false);
+        let coop_steps = AtomicU64::new(0);
+        let codec_rounds = AtomicU64::new(0);
+        let encoded_bytes_total = AtomicU64::new(0);
+        let profile = [0x42u8; 32];
+
+        let t_concurrent = Instant::now();
+        std::thread::scope(|scope| {
+            let stop_ref = &stop_flag;
+            let coop_ref = &coop_steps;
+            let compute_handle = scope.spawn(move || {
+                while !stop_ref.load(Ordering::Relaxed) {
+                    compute_stream.launch(coop_graph).unwrap();
+                    compute_stream.synchronize().unwrap();
+                    coop_ref.fetch_add(1, Ordering::Relaxed);
+                }
+                // Verify barrier correctness after hammering.
+                compute_host.bytes_mut().fill(0);
+                compute_stream.launch(coop_graph).unwrap();
+                unsafe {
+                    compute_stream
+                        .download(&compute_host, compute_addr, 4096)
+                        .unwrap();
+                }
+                compute_stream.synchronize().unwrap();
+                let words: Vec<i32> = compute_host
+                    .bytes()
+                    .chunks_exact(4)
+                    .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+                assert_eq!(words[2], compute_sms as i32);
+                for b in 0..compute_sms as usize {
+                    assert_eq!(
+                        words[256 + b],
+                        step_val * 1000 + (compute_sms as usize - 1 - b) as i32 + 7
+                    );
+                }
+                (compute_stream, compute_host)
+            });
+
+            let codec_ref = &codec_rounds;
+            let bytes_ref = &encoded_bytes_total;
+            let src_ptr = d_src.ptr();
+            let dst_ptr = d_dst.ptr();
+            let codec_handle = scope.spawn(move || {
+                let mut last_packet = Vec::new();
+                let mut last_unit = PackedUnit::default();
+                while !stop_ref.load(Ordering::Relaxed) {
+                    let spans = [DeviceSpan {
+                        device: src_ptr,
+                        offset: 0,
+                        length: row_bytes,
+                    }];
+                    let (unit, pkt) = gpu_codec
+                        .encode_from_device_with(
+                            &row_plan,
+                            PackedUnit {
+                                kind: 1,
+                                logical_index: 0,
+                                original_length: row_bytes as u64,
+                                ..Default::default()
+                            },
+                            &profile,
+                            &spans,
+                            &codec_stream,
+                            &codec_event,
+                            |u, data| (u, data.to_vec()),
+                        )
+                        .unwrap();
+                    assert_eq!(unit.representation, Representation::Packet as i32);
+                    assert!(unit.stored_length < row_bytes as u64);
+                    let dst_spans = [DeviceSpan {
+                        device: dst_ptr,
+                        offset: 0,
+                        length: row_bytes,
+                    }];
+                    gpu_codec
+                        .decode_to_device(
+                            &row_plan,
+                            &[pkt.as_slice()],
+                            &dst_spans,
+                            unit.stored_crc,
+                            unit.original_crc,
+                            &codec_stream,
+                            &codec_event,
+                        )
+                        .unwrap();
+                    bytes_ref.fetch_add(row_bytes as u64, Ordering::Relaxed);
+                    codec_ref.fetch_add(1, Ordering::Relaxed);
+                    last_packet = pkt;
+                    last_unit = unit;
+                }
+                // Verify bit-exact decode result on host.
+                h_io.bytes_mut().fill(0);
+                unsafe {
+                    codec_stream
+                        .download(&h_io, dst_ptr as usize, row_bytes)
+                        .unwrap();
+                }
+                codec_stream.synchronize().unwrap();
+                assert_eq!(h_io.bytes(), raw_row.as_slice());
+                (gpu_codec, codec_stream, codec_event, h_io, last_unit, last_packet)
+            });
+
+            std::thread::sleep(Duration::from_secs(1));
+            stop_flag.store(true, Ordering::Relaxed);
+
+            let (compute_stream, compute_host) = compute_handle.join().unwrap();
+            let (gpu_codec, codec_stream, codec_event, h_io, last_unit, last_packet) =
+                codec_handle.join().unwrap();
+
+            let elapsed = t_concurrent.elapsed().as_secs_f64();
+            let steps = coop_steps.load(Ordering::Relaxed);
+            let rounds = codec_rounds.load(Ordering::Relaxed);
+            let encode_mib_s =
+                (encoded_bytes_total.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0)) / elapsed;
+            eprintln!(
+                "3-way Green Context SM120 check: worker={} SMs, codec={} SMs, compute={} SMs | \
+                 baseline_coop={base_us:.1} us | concurrent_coop={steps} ({:.1}/s) | \
+                 gpu_codec_rounds={rounds} (encode+decode {:.1} MiB/s, ratio {:.2}x)",
+                partition.worker_sm_count,
+                partition.codec_sm_count,
+                partition.compute_sm_count,
+                steps as f64 / elapsed,
+                encode_mib_s,
+                row_bytes as f64 / last_packet.len().max(1) as f64,
+            );
+            assert!(steps >= 1000, "cooperative compute collapsed: only {steps} steps in {elapsed:.2}s");
+            assert!(rounds >= 50, "GPU codec stalled: only {rounds} rounds in {elapsed:.2}s");
+            assert!(last_unit.stored_length < row_bytes as u64);
+
+            // Stop persistent worker BEFORE dropping CUDA host buffers / modules (matching teardown).
+            owner.stop_persistent_worker().unwrap();
+            assert_eq!(owner.persistent_worker_state(), Some(WorkerState::Stopped));
+            drop((gpu_codec, d_src, d_dst, h_io, codec_event, codec_stream));
+            drop((compute_host, compute_stream));
+        });
         drop(owner);
     }
 }

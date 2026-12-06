@@ -110,9 +110,11 @@ fn disk_cached_and_resident_tables_feed_native_b12x_graphs() {
         let mut owner = unsafe { NativeResources::initialize(&core, 0).unwrap() };
         unsafe {
             owner.reserve(&core).unwrap();
-            owner.allocate(&core, &phase).unwrap();
+            owner.allocate(&core, &phase, None).unwrap();
             owner.load_payload(&archive, &core, &phase, 1).unwrap();
-            owner.prepare_kernels(&archive, &core, &phase, None).unwrap();
+            owner
+                .prepare_kernels(&archive, &core, &phase, None, false)
+                .unwrap();
             owner.prepare_graphs(&archive, &core, &phase).unwrap();
         }
         let failed_source = std::env::temp_dir().join(format!(

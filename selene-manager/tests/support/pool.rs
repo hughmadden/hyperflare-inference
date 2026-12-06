@@ -143,6 +143,7 @@ pub use flare_selene::shared::record::checksum as xxh3;
 #[derive(Clone)]
 pub struct Ident {
     pub codec: Option<v2::CodecCaps>,
+    pub rank_secret: Vec<u8>,
     pub instance_id: [u8; 16],
     pub nonce: [u8; 16],
     pub name: String,
@@ -164,6 +165,7 @@ impl Ident {
             .unwrap();
         Self {
             codec: None,
+            rank_secret: Vec::new(),
             instance_id,
             nonce,
             name: name.into(),
@@ -253,6 +255,7 @@ impl Pool {
                 process_nonce: ident.nonce.to_vec(),
                 export_slots: ident.export_slots,
                 claim_slots: ident.claim_slots,
+                rank_secret: ident.rank_secret.clone(),
                 ..Default::default()
             })),
         })

@@ -10,8 +10,11 @@ import inspect
 import operator
 import os
 import pickle
+import struct
 import sys
 import tempfile
+import warnings
+import zipfile
 import zlib
 from concurrent.futures import FIRST_COMPLETED, wait
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -41,6 +44,69 @@ _GUARD_LOCK = RLock()
 _GUARD_TENSOR_MODE = ContextVar("flare_guard_tensor_mode", default=None)
 _DEFERRED_BINDINGS = ContextVar("flare_deferred_bindings", default=False)
 _CHECK_BINDINGS = ContextVar("flare_check_bindings", default=False)
+
+_NON_EXECUTION_B12X_ENV = frozenset({
+    "B12X_COLLECTIVE_BARRIER_TIMEOUT",
+    "B12X_COMPILE_CACHE_DIR",
+    "B12X_COMPILE_DISK_CACHE",
+    "B12X_COMPILE_MEMORY_CACHE",
+    "B12X_COMPILE_MEMORY_CACHE_SIZE",
+    "B12X_COMPILE_SPEC_MEMO",
+    "B12X_COMPILE_WORKERS",
+    "B12X_PREPARATION_TRACE_DIR",
+    "B12X_PRINT_COMPILE_PROGRESS",
+    "B12X_ROCE_CACHE_DIR",
+    "B12X_ROCE_GID_INDEX",
+    "B12X_ROCE_HCA",
+    "B12X_TIMING",
+    "B12X_TIMING_THRESHOLD_MS",
+})
+
+_CORRUPT_ARTIFACT_ERRORS = (
+    EOFError,
+    pickle.UnpicklingError,
+    struct.error,
+    zlib.error,
+    zipfile.BadZipFile,
+)
+
+
+def _b12x_forward_env():
+    """Return sorted execution-relevant B12X_* environment bindings for forward cache identity."""
+    return tuple(sorted(
+        (name, value)
+        for name, value in os.environ.items()
+        if name.startswith("B12X_")
+        and name not in _NON_EXECUTION_B12X_ENV
+        and not name.startswith("B12X_LOG_")
+    ))
+
+
+def _atomic_write_file(path, writer):
+    """Write a binary file via a sibling temporary file, closing it before rename or cleanup."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    file = tempfile.NamedTemporaryFile(dir=path.parent, suffix='.tmp', delete=False)
+    temporary = Path(file.name)
+    try:
+        with file:
+            writer(file)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _save_compiled_function(artifact, path):
+    """Write a compiled forward archive via a sibling temporary file and atomic rename."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, suffix='.tmp', delete=False) as file:
+        temporary = Path(file.name)
+    try:
+        artifact.save_compiled_function(str(temporary))
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _load_inductor(data, original, *, frozen=False):
@@ -209,15 +275,7 @@ def _guard_code_cache(root):
             if path.is_file():
                 return pickle.loads(path.read_bytes())
             result = original(code_parts, closure_args)
-            root.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(dir=root, suffix='.tmp', delete=False) as file:
-                temporary = Path(file.name)
-                try:
-                    pickle.dump(result, file)
-                    file.close()
-                    os.replace(temporary, path)
-                finally:
-                    temporary.unlink(missing_ok=True)
+            _atomic_write_file(path, lambda file: pickle.dump(result, file))
             return result
 
         token = _GUARD_TENSOR_MODE.set(torch._subclasses.FakeTensorMode())
@@ -809,10 +867,7 @@ def _share_artifacts(owned, group, ranks, root=None):
             dist.broadcast_object_list(payload, src=ranks[index], group=group)
             if path in missing:
                 target = _resolve_shared_path(root, path)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".tmp", delete=False) as file:
-                    file.write(payload[0])
-                os.replace(file.name, target)
+                _atomic_write_file(target, lambda file: file.write(payload[0]))
                 missing.discard(path)
 
 
@@ -832,8 +887,9 @@ class ForwardCache:
         self.options = MappingProxyType(_compile_options(options))
         properties = torch.cuda.get_device_properties(device)
         options = {name: value for name, value in self.options.items() if name != 'compile_threads'}
-        key = hashlib.sha256(pickle.dumps((namespace, options, torch_key(), runtime_patches.identity(),
-            properties.name, properties.major, properties.minor, properties.multi_processor_count)))
+        key = hashlib.sha256(pickle.dumps((namespace, options, _b12x_forward_env(), torch_key(),
+            runtime_patches.identity(), properties.name, properties.major, properties.minor,
+            properties.multi_processor_count)))
         for source in (Path(__file__).resolve().parents[1], Path(flashinfer.__file__).resolve().parent):
             for path in sorted(source.rglob('*.py')):
                 if source.name == 'ignition' and (path.name == '__main__.py'
@@ -1119,14 +1175,7 @@ class ForwardCache:
                         name, variant, forward = work[index]
                         path = self._path(forward, name=f"{name}.{variant}", signature=signatures[name])
                         job = jobs / f"{path.stem}.forward"
-                        with tempfile.NamedTemporaryFile(dir=jobs, suffix='.tmp', delete=False) as file:
-                            temporary = Path(file.name)
-                            try:
-                                pickle.dump((dumps(forward), str(path)), file)
-                                file.close()
-                                os.replace(temporary, job)
-                            finally:
-                                temporary.unlink(missing_ok=True)
+                        _atomic_write_file(job, lambda file: pickle.dump((dumps(forward), str(path)), file))
                         sent.append((borrower, str(job)))
                         # The borrower compiles it before every rank gathers the outcome below.
                         paths[name, variant] = path.relative_to(self.root).as_posix(), True
@@ -1260,7 +1309,7 @@ class ForwardCache:
                     rel_path, _ = paths[name, variant]
                     local_path = _resolve_shared_path(self.root, rel_path)
                     if compilers[name, variant] == share:
-                        bound.artifact.save_compiled_function(str(local_path))
+                        _save_compiled_function(bound.artifact, local_path)
                         published.append(rel_path)
                     if stream:
                         selected[name] = DeferredCompiledForward(
@@ -1306,9 +1355,30 @@ class ForwardCache:
         return sizes
 
     def _load(self, forward, path, *, required=False, before_run=None):
-        with bind_device(self.device, freeze_tuning=self.options.get(
-                'triton.autotune_at_compile_time', False)), path.open('rb') as file:
-            artifact = torch.compiler.load_compiled_function(file)
+        path = Path(path)
+        try:
+            file = path.open('rb')
+        except FileNotFoundError:
+            if required:
+                raise
+            return None
+        try:
+            with file, bind_device(self.device, freeze_tuning=self.options.get(
+                    'triton.autotune_at_compile_time', False)):
+                artifact = torch.compiler.load_compiled_function(file)
+        except _CORRUPT_ARTIFACT_ERRORS as error:
+            if required:
+                raise
+            warnings.warn(
+                f"discarding corrupt compiled forward cache entry {path}: {type(error).__name__}: {error}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None
         # Bound forwards remain live for the complete catalog. Collect young
         # deserialization temporaries here; scan the retained heap once at each
         # preparation phase boundary instead of once per restored forward.
@@ -1382,7 +1452,7 @@ class ForwardCache:
                                         source_identity=self.root.name)
         path.parent.mkdir(parents=True, exist_ok=True)
         if not hasattr(bound.artifact._artifacts.compiled_fn.artifact, '_flare_graph'):
-            bound.artifact.save_compiled_function(str(path))
+            _save_compiled_function(bound.artifact, path)
             cached = bound.cache_hit
             bound = self._load(bound.owner, path, required=True, before_run=before_run)
             bound.cache_hit = cached
@@ -1391,5 +1461,5 @@ class ForwardCache:
         selections.warm(bound, warmup, before_run=before_run)
         selections.freeze(bound)
         report("saving compiled forward")
-        bound.artifact.save_compiled_function(str(path))
+        _save_compiled_function(bound.artifact, path)
         return bound

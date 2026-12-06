@@ -151,6 +151,54 @@ impl Arena {
             .any(|(_, offsets)| !offsets.is_empty())
     }
 
+    /// Whether releasing a subset of `candidates` (each `(offset, capacity)` of an
+    /// unshared allocated extent in LRU order) can coalesce a contiguous buddy
+    /// block of at least `length.max(4096).next_power_of_two()` bytes.
+    ///
+    /// Returns `Some((0, 0))` when `length` already fits without evicting any
+    /// candidate, `Some((block_offset, block_size))` for the first coalesced
+    /// buddy block satisfying `length` (so callers need to evict only candidates
+    /// inside `[block_offset, block_offset + block_size)`), or `None` when even
+    /// releasing every candidate cannot form the required buddy block.
+    pub fn coalescing_block(
+        &self,
+        length: usize,
+        candidates: &[(usize, usize)],
+    ) -> Option<(usize, usize)> {
+        let capacity = length.max(4096).checked_next_power_of_two()?;
+        let mut free = self.0.free.lock().unwrap().clone();
+        if free
+            .range(capacity..)
+            .any(|(_, offsets)| !offsets.is_empty())
+        {
+            return Some((0, 0));
+        }
+        for &(mut offset, mut size) in candidates {
+            if size == 0 {
+                continue;
+            }
+            if size >= capacity {
+                return Some((offset, size));
+            }
+            loop {
+                let buddy = offset ^ size;
+                if !free
+                    .get_mut(&size)
+                    .is_some_and(|offsets| offsets.remove(&buddy))
+                {
+                    break;
+                }
+                offset = offset.min(buddy);
+                size *= 2;
+                if size >= capacity {
+                    return Some((offset, size));
+                }
+            }
+            free.entry(size).or_default().insert(offset);
+        }
+        None
+    }
+
     pub fn used(&self) -> usize {
         let free = self.0.free.lock().unwrap();
         self.0.length
@@ -306,5 +354,42 @@ mod tests {
         assert!(!arena.can_allocate(8192));
         drop(held);
         assert_eq!(arena.used(), 0);
+    }
+
+    #[test]
+    fn coalescing_block_detects_contiguous_buddy_feasibility() {
+        let arena = Arena::new(16384).unwrap();
+        // Four 4 KiB blocks: [0..4K], [4K..8K], [8K..12K], [12K..16K].
+        let a = arena.allocate(4096).unwrap();
+        let b = arena.allocate(4096).unwrap();
+        let c = arena.allocate(4096).unwrap();
+        let d = arena.allocate(4096).unwrap();
+        // Two non-buddy 4 KiB candidates (0 and 8K) cannot coalesce into an 8 KiB block.
+        assert_eq!(
+            arena.coalescing_block(
+                8192,
+                &[(a.offset(), a.capacity()), (c.offset(), c.capacity())]
+            ),
+            None
+        );
+        // Adding d (buddy of c) yields the [8K..16K) block without touching a.
+        assert_eq!(
+            arena.coalescing_block(
+                8192,
+                &[
+                    (a.offset(), a.capacity()),
+                    (c.offset(), c.capacity()),
+                    (d.offset(), d.capacity()),
+                ]
+            ),
+            Some((c.offset().min(d.offset()), 8192))
+        );
+        drop((c, d));
+        // Already allocatable without freeing any candidate.
+        assert_eq!(
+            arena.coalescing_block(8192, &[(a.offset(), a.capacity())]),
+            Some((0, 0))
+        );
+        drop((a, b));
     }
 }

@@ -363,8 +363,10 @@ On `hertz`:
 
 For four hosts, use `--ranks 4` and start peer ranks 1, 2, and 3. Rank zero
 admits each peer once, serves checkpoint metadata and selected byte ranges,
-and coordinates preparation. Peers do not create full checkpoint shards.
-Keep checkpoint source files unchanged during loading.
+and coordinates preparation. During admission, rank zero sends the recipe's
+`b12x_environment` settings so each peer applies them alongside its own local
+`kernel_cache` before importing preparation libraries. Peers do not create full
+checkpoint shards. Keep checkpoint source files unchanged during loading.
 
 RoCEnante collectives give up on a peer after about 20 s, which suits serving.
 While compiled forwards warm, the rank that compiled a forward meets its Triton
@@ -411,9 +413,13 @@ throughput separately for each peer. Cache hits skip bulk payload transfer.
 
 Each rank loads its weights and prepares its graphs. Forward compilation is
 shared across ranks, and compiled artifacts go to the ranks that need them.
-Peers send export manifests; rank zero requests missing payload files,
-assembles the core, signs it, and zstd-compresses executable resources. Temporary
-staging is removed after use; reusable cached blobs remain.
+`ForwardCache` keys each host's compiled-forward cache on execution-relevant
+`B12X_*` settings and excludes host-local cache directories, worker counts,
+RDMA device selectors, and logging flags, so distinct hosts share identical
+relative cache keys. Peers send export manifests; rank zero requests missing
+payload files, assembles the core, signs it, and zstd-compresses executable
+resources. Temporary staging is removed after use; reusable cached blobs
+remain.
 
 GLM-5.3 Flash supports `--no-context-parallel` to replicate attention pages and
 `--no-stream-overlap` to serialize concurrent branches. These are preparation

@@ -106,8 +106,12 @@ impl Fixture {
         result[0] = self.logical_fence(s.submitted);
         result[1] = self.logical_fence(s.completed);
         for (index, slot) in s.slots.iter().enumerate() {
-            result[2 + index] = if slot.request.is_some() {
-                1
+            result[2 + index] = if let Some(request) = &slot.request {
+                if request.paused_for_park {
+                    3
+                } else {
+                    1
+                }
             } else if slot.retiring {
                 2
             } else {
@@ -153,6 +157,8 @@ impl Fixture {
                         request.generated_tokens,
                         request.scheduled_consumed,
                         request.pending,
+                        request.paused_for_park,
+                        request.grammar_constrained,
                         (
                             request.private_pages.clone(),
                             request.reserved_pages.clone(),
@@ -308,8 +314,26 @@ impl Fixture {
             actions.push([3, 0, 0]);
         }
         for (index, slot) in s.slots.iter().enumerate() {
-            if slot.request.is_some() {
+            if let Some(request) = &slot.request {
                 actions.push([4, index as u64, 0]);
+                if index == 0 {
+                    if !request.paused_for_park
+                        && request.pending > 0
+                        && !matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)
+                    {
+                        actions.push([7, 0, 0]);
+                    }
+                    if request.paused_for_park && request.pending == 0 {
+                        actions.push([8, 0, 0]);
+                    }
+                    if !request.paused_for_park
+                        && request.pending == 0
+                        && request.phase == RequestPhase::Decode
+                        && !request.grammar_constrained
+                    {
+                        actions.push([9, 0, 0]);
+                    }
+                }
             }
         }
         if s.slots
@@ -493,6 +517,36 @@ impl Fixture {
                     "confirmed drain lost private snapshots"
                 );
             }
+            7 => {
+                let slot = action[1] as usize;
+                let handle = s.slots[slot].request.as_ref().unwrap().handle;
+                s.pause_for_park(handle).unwrap();
+                assert!(s.request(handle).unwrap().paused_for_park);
+                // A paused request must never be scheduled into another frame.
+                if let Some(plan) = s.plan() {
+                    assert!(
+                        plan.lanes.iter().all(|lane| lane.request != handle),
+                        "paused_for_park request was scheduled into a new plan"
+                    );
+                }
+            }
+            8 => {
+                let slot = action[1] as usize;
+                let handle = s.slots[slot].request.as_ref().unwrap().handle;
+                s.finish_for_park(handle).unwrap();
+                assert!(!s.request(handle).unwrap().paused_for_park);
+                assert!(matches!(
+                    s.request(handle).unwrap().phase,
+                    RequestPhase::Snapshot | RequestPhase::Finishing
+                ));
+            }
+            9 => {
+                let slot = action[1] as usize;
+                let handle = s.slots[slot].request.as_ref().unwrap().handle;
+                let target = !s.request(handle).unwrap().grammar_constrained;
+                s.set_grammar_constrained(handle, target).unwrap();
+                assert_eq!(s.request(handle).unwrap().grammar_constrained, target);
+            }
             _ => unreachable!(),
         }
         self.assert_ownership();
@@ -515,6 +569,13 @@ struct Coverage {
     feedback_barrier: bool,
     full_window_rejection: bool,
     feedback_rejection: bool,
+    paused_for_park: bool,
+    finished_for_park: bool,
+    cancelled_while_paused: bool,
+    toggled_grammar: bool,
+    rejected_pause_idle: bool,
+    rejected_toggle_pending: bool,
+    rejected_finish_pending: bool,
 }
 
 fn check_rejections(fixture: &mut Fixture, coverage: &mut Coverage) {
@@ -595,6 +656,57 @@ fn check_rejections(fixture: &mut Fixture, coverage: &mut Coverage) {
             "old request handle cancelled a reused slot"
         );
         coverage.stale_handle = true;
+    }
+    let live_slots = s
+        .slots
+        .iter()
+        .filter_map(|slot| {
+            slot.request.as_ref().map(|request| {
+                (
+                    request.handle,
+                    request.pending,
+                    request.paused_for_park,
+                    request.grammar_constrained,
+                    request.phase,
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    for (handle, pending, paused, grammar_constrained, phase) in live_slots {
+        if pending == 0 {
+            assert!(
+                s.pause_for_park(handle).is_err(),
+                "pause_for_park accepted a request with no pending work"
+            );
+            coverage.rejected_pause_idle = true;
+        } else {
+            assert!(
+                s.set_grammar_constrained(handle, !grammar_constrained)
+                    .is_err(),
+                "set_grammar_constrained accepted a request with pending GPU work"
+            );
+            assert!(
+                s.finish_for_park(handle).is_err(),
+                "finish_for_park accepted a request with pending GPU work"
+            );
+            coverage.rejected_toggle_pending = true;
+            coverage.rejected_finish_pending = true;
+        }
+        if paused
+            && let Some(plan) = s.plan()
+        {
+            assert!(
+                plan.lanes.iter().all(|lane| lane.request != handle),
+                "paused_for_park request was offered by plan()"
+            );
+        }
+        if phase == RequestPhase::Finishing {
+            assert!(
+                s.set_grammar_constrained(handle, !grammar_constrained)
+                    .is_err(),
+                "set_grammar_constrained accepted a finishing request"
+            );
+        }
     }
     assert_eq!(
         fixture.state_key(),
@@ -681,6 +793,10 @@ fn scheduler_matches_lifecycle_model() {
             }
             coverage.uncertain_drain |= action[0] == 5 && before[8] != 0;
             coverage.feedback_barrier |= action[0] == 2 && action[2] == 1;
+            coverage.paused_for_park |= action[0] == 7;
+            coverage.finished_for_park |= action[0] == 8;
+            coverage.cancelled_while_paused |= action[0] == 4 && before[2 + action[1] as usize] == 3;
+            coverage.toggled_grammar |= action[0] == 9;
             edges.insert((before, action, after));
             let mut successor = path.clone();
             successor.push(action);
@@ -709,6 +825,16 @@ fn scheduler_matches_lifecycle_model() {
             && coverage.full_window_rejection
             && coverage.feedback_rejection,
         "missing drain or barrier coverage: {coverage:?}"
+    );
+    assert!(
+        coverage.paused_for_park
+            && coverage.finished_for_park
+            && coverage.cancelled_while_paused
+            && coverage.toggled_grammar
+            && coverage.rejected_pause_idle
+            && coverage.rejected_toggle_pending
+            && coverage.rejected_finish_pending,
+        "missing grammar-toggle or park lifecycle coverage: {coverage:?}"
     );
     for (before, action, after) in &edges {
         println!("LIFECYCLE_EDGE [{before:?}, {action:?}, {after:?}]");

@@ -57,7 +57,7 @@ pub(super) struct PutRec {
     pub transfer: u64,
     pub pending_windows: u32,
     pub remaining: usize,
-    pub windows: std::collections::HashMap<u32, std::sync::Arc<crate::arena::Extent>>,
+    pub windows: std::collections::HashMap<u32, crate::store::WindowHold>,
     pub parties: Vec<Participant>,
     pub refused: bool,
     pub key: Key,
@@ -409,7 +409,7 @@ impl Core {
             return Ok(());
         };
         let descriptor = self.scopes[&scope].valid.descriptor.clone();
-        if m.packed.is_some() && descriptor.ranks.len() >= 2 {
+        if m.packed.is_some() && self.sessions[&sid].ranks.is_some() {
             self.put_refusal(
                 sid,
                 put_id,
@@ -1950,6 +1950,7 @@ mod tests {
             })),
         );
         let hold = Arc::new(core.staging.allocate(3 * 8192).unwrap());
+        let offset = hold.offset() as u64;
         core.put_answer(
             process,
             1,
@@ -1957,14 +1958,14 @@ mod tests {
                 transfer: 42,
                 index: 0,
                 region: v2::Region::Staging as i32,
-                offset: hold.offset() as u64,
+                offset,
                 record_offset: 0,
                 length: 3 * 8192,
                 record: 0,
                 page_first: 2,
                 page_count: 2,
                 row: true,
-                hold,
+                hold: hold.into(),
                 packed: None,
             })),
         );

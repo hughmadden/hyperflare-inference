@@ -6,7 +6,7 @@
 
 use std::{
     fmt::Write,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 pub(super) mod scheduler;
@@ -272,7 +272,7 @@ pub(super) struct Metrics {
     host_retirement_pinned: AtomicU64,
     host_restores_by_tier: [AtomicU64; 3],
     host_lookup_outcomes: [AtomicU64; 5],
-    host_store_reasons: [AtomicU64; 6],
+    host_store_reasons: [AtomicU64; 7],
     pub(super) host_retry_success: AtomicU64,
     pub(super) host_retry_abandoned: [AtomicU64; 6],
     host_cost_sums: [AtomicU64; 3],
@@ -284,6 +284,8 @@ pub(super) struct Metrics {
     host_held: [AtomicU64; 2],
     host_expired: [AtomicU64; 2],
     host_rows_thinned: [AtomicU64; 2],
+    host_spill_skipped_unprofitable: [AtomicU64; 2],
+    host_spill_skipped_unprofitable_bytes: [AtomicU64; 2],
     host_packed_records: [AtomicU64; 2],
     host_per_rank_records: [AtomicU64; 2],
     host_abandoned_stores: AtomicU64,
@@ -309,10 +311,20 @@ pub(super) struct Metrics {
     host_memory_bytes: AtomicU64,
     host_disk_records: AtomicU64,
     host_disk_bytes: AtomicU64,
+    host_disk_reserved_records: AtomicU64,
+    host_disk_reserved_bytes: AtomicU64,
     host_outbound_rate: AtomicU64,
     host_inbound_rate: AtomicU64,
+    host_pool_rates_present: AtomicBool,
+    host_pool_inbound_rates: [AtomicU64; 4],
     host_inbound_waiting: AtomicU64,
     learned_draft_steps: AtomicU64,
+    elastic_enabled: AtomicBool,
+    elastic_expert_slots: AtomicU64,
+    elastic_kv_bands_active: AtomicU64,
+    elastic_transitions: [AtomicU64; 2],
+    elastic_goodput_target_slots: AtomicU64,
+    elastic_relocated_kv_pages: AtomicU64,
 }
 
 impl Metrics {
@@ -326,6 +338,34 @@ impl Metrics {
                 .collect(),
             draft_sources: (0..token_capacity.saturating_sub(1)).map(|_| Default::default()).collect(),
             ..Self::default()
+        }
+    }
+
+    pub(super) fn elastic_state(
+        &self,
+        active_slots: u32,
+        kv_bands_active: usize,
+        goodput_target_slots: u32,
+    ) {
+        self.elastic_enabled.store(true, Ordering::Relaxed);
+        self.elastic_expert_slots
+            .store(u64::from(active_slots), Ordering::Relaxed);
+        self.elastic_kv_bands_active
+            .store(kv_bands_active as u64, Ordering::Relaxed);
+        self.elastic_goodput_target_slots
+            .store(u64::from(goodput_target_slots), Ordering::Relaxed);
+    }
+
+    pub(super) fn elastic_transition(&self, shrink: bool) {
+        self.elastic_enabled.store(true, Ordering::Relaxed);
+        self.elastic_transitions[usize::from(!shrink)].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn elastic_relocated_kv_pages(&self, count: u64) {
+        if count != 0 {
+            self.elastic_enabled.store(true, Ordering::Relaxed);
+            self.elastic_relocated_kv_pages
+                .fetch_add(count, Ordering::Relaxed);
         }
     }
 
@@ -527,22 +567,27 @@ impl Metrics {
             StoreOutcome::Present => 0,
             StoreOutcome::Retry(reason) => reason as usize + 1,
             StoreOutcome::Oversize => 5,
+            StoreOutcome::Unprofitable => 6,
         };
         self.host_store_reasons[reason].fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(super) fn host_lookup_cost(&self, hit: &flare_selene::HostHit, rate: f64) {
-        let missing = hit.consumed_tokens - hit.resident_tokens;
+    pub(super) fn host_lookup_cost(
+        &self,
+        missing_tokens: u64,
+        transfer_seconds: f64,
+        prefill_saved_seconds: f64,
+    ) {
         for (index, (buckets, value, limits)) in [
-            (&self.host_missing_tokens, missing, HOST_TOKEN_BUCKETS),
+            (&self.host_missing_tokens, missing_tokens, HOST_TOKEN_BUCKETS),
             (
                 &self.host_transfer_ns,
-                (hit.estimated_seconds * 1e9) as u64,
+                (transfer_seconds * 1e9) as u64,
                 HOST_TIME_BUCKETS,
             ),
             (
                 &self.host_prefill_ns,
-                (missing as f64 / rate.max(1.0) * 1e9) as u64,
+                (prefill_saved_seconds * 1e9) as u64,
                 HOST_TIME_BUCKETS,
             ),
         ]
@@ -618,6 +663,12 @@ impl Metrics {
                 .store(stats.deeper_link_records[tier], Ordering::Relaxed);
             self.host_deeper_link_pages[tier]
                 .store(stats.deeper_link_pages[tier], Ordering::Relaxed);
+            self.host_spill_skipped_unprofitable[tier]
+                .store(stats.spill_skipped_unprofitable[tier], Ordering::Relaxed);
+            self.host_spill_skipped_unprofitable_bytes[tier].store(
+                stats.spill_skipped_unprofitable_bytes[tier],
+                Ordering::Relaxed,
+            );
             for reason in 0..flare_selene::RootReason::COUNT {
                 self.host_root_records[tier][reason]
                     .store(stats.root_records[tier][reason], Ordering::Relaxed);
@@ -649,12 +700,25 @@ impl Metrics {
             (&self.host_disk_records, stats.disk_records as u64),
             (&self.host_disk_bytes, stats.disk_bytes),
             (
+                &self.host_disk_reserved_records,
+                stats.disk_reserved_records as u64,
+            ),
+            (&self.host_disk_reserved_bytes, stats.disk_reserved_bytes),
+            (
                 &self.host_outbound_rate,
                 stats.outbound_rate.max(0.0) as u64,
             ),
             (&self.host_inbound_rate, stats.inbound_rate.max(0.0) as u64),
         ] {
             target.store(value, Ordering::Relaxed);
+        }
+        if let Some(rates) = stats.pool_inbound_rates {
+            for (target, rate) in self.host_pool_inbound_rates.iter().zip(rates) {
+                target.store(rate.max(0.0) as u64, Ordering::Relaxed);
+            }
+            self.host_pool_rates_present.store(true, Ordering::Release);
+        } else {
+            self.host_pool_rates_present.store(false, Ordering::Release);
         }
     }
 
@@ -839,6 +903,20 @@ impl Metrics {
                 );
             }
         }
+        text.push_str("# HELP flare_host_cache_spill_skipped_unprofitable_total Spills skipped because standalone restore latency exceeds the profitability threshold.\n# TYPE flare_host_cache_spill_skipped_unprofitable_total counter\n");
+        text.push_str("# HELP flare_host_cache_spill_skipped_unprofitable_bytes_total Bytes of spills skipped because standalone restore latency exceeds the profitability threshold.\n# TYPE flare_host_cache_spill_skipped_unprofitable_bytes_total counter\n");
+        for (i, tier) in ["nvme", "pool"].into_iter().enumerate() {
+            let _ = writeln!(
+                text,
+                "flare_host_cache_spill_skipped_unprofitable_total{{tier=\"{tier}\"}} {}",
+                self.host_spill_skipped_unprofitable[i].load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                text,
+                "flare_host_cache_spill_skipped_unprofitable_bytes_total{{tier=\"{tier}\"}} {}",
+                self.host_spill_skipped_unprofitable_bytes[i].load(Ordering::Relaxed)
+            );
+        }
         for (name, label, names, counters) in [
             ("checkpoint_captures_total", "role", &["anchor", "message", "endpoint"][..], &self.checkpoint_captures[..]),
             ("checkpoint_skips_total", "reason", &["unknown_cost", "work_budget", "storage"][..], &self.checkpoint_skips[..]),
@@ -877,7 +955,13 @@ impl Metrics {
             (
                 "host_cache_store_reasons_total",
                 &[
-                    "present", "inflight", "slabs", "queue", "budget", "oversize",
+                    "present",
+                    "inflight",
+                    "slabs",
+                    "queue",
+                    "budget",
+                    "oversize",
+                    "unprofitable",
                 ][..],
                 &self.host_store_reasons[..],
             ),
@@ -968,6 +1052,33 @@ impl Metrics {
         }
         if let Some(worker) = self.persistent_worker_snapshot() {
             render_persistent_worker_metrics(&mut text, &worker);
+        }
+        if self.elastic_enabled.load(Ordering::Relaxed) {
+            let _ = writeln!(
+                text,
+                "# HELP flare_elastic_expert_slots Active resident routed expert slots per layer.\n\
+                 # TYPE flare_elastic_expert_slots gauge\n\
+                 flare_elastic_expert_slots {}\n\
+                 # HELP flare_elastic_kv_bands_active Number of elastic VMM bands currently assigned to GPU KV cache.\n\
+                 # TYPE flare_elastic_kv_bands_active gauge\n\
+                 flare_elastic_kv_bands_active {}\n\
+                 # HELP flare_elastic_transitions_total Completed elastic expert-cache transitions by direction.\n\
+                 # TYPE flare_elastic_transitions_total counter\n\
+                 flare_elastic_transitions_total{{dir=\"shrink\"}} {}\n\
+                 flare_elastic_transitions_total{{dir=\"grow\"}} {}\n\
+                 # HELP flare_elastic_goodput_target_slots Target active expert slots selected by the online goodput crossover controller.\n\
+                 # TYPE flare_elastic_goodput_target_slots gauge\n\
+                 flare_elastic_goodput_target_slots {}\n\
+                 # HELP flare_elastic_relocated_kv_pages_total GPU KV pages relocated out of draining elastic bands via device-to-device copy without eviction or preemption.\n\
+                 # TYPE flare_elastic_relocated_kv_pages_total counter\n\
+                 flare_elastic_relocated_kv_pages_total {}",
+                self.elastic_expert_slots.load(Ordering::Relaxed),
+                self.elastic_kv_bands_active.load(Ordering::Relaxed),
+                self.elastic_transitions[0].load(Ordering::Relaxed),
+                self.elastic_transitions[1].load(Ordering::Relaxed),
+                self.elastic_goodput_target_slots.load(Ordering::Relaxed),
+                self.elastic_relocated_kv_pages.load(Ordering::Relaxed),
+            );
         }
         text.push_str("# HELP flare_sampling_graph_launches_total Successful native submissions by captured sampler mode; includes consumption-only prefill.\n# TYPE flare_sampling_graph_launches_total counter\n");
         for (kind, count) in ["prefill", "decode", "resume", "speculative", "mixed"]
@@ -1348,13 +1459,23 @@ impl Metrics {
             ),
             (
                 "host_cache_disk_records",
-                "Checkpoint records in the host store's record directory.",
+                "Ready indexed checkpoint records in the host store's record directory.",
                 &self.host_disk_records,
             ),
             (
                 "host_cache_disk_bytes",
-                "Bytes of record files in the host store's record directory.",
+                "Logical bytes of ready indexed checkpoint records in the host store's record directory.",
                 &self.host_disk_bytes,
+            ),
+            (
+                "host_cache_disk_reserved_records",
+                "Uncommitted checkpoint records reserved against the disk cache budget.",
+                &self.host_disk_reserved_records,
+            ),
+            (
+                "host_cache_disk_reserved_bytes",
+                "Disk cache budget bytes reserved for uncommitted checkpoint records.",
+                &self.host_disk_reserved_bytes,
             ),
             (
                 "host_cache_outbound_bytes_per_second",
@@ -1374,6 +1495,26 @@ impl Metrics {
                 help,
                 value.load(Ordering::Relaxed),
             );
+        }
+        if self.host_pool_rates_present.load(Ordering::Acquire) {
+            let _ = writeln!(
+                text,
+                "# HELP flare_host_cache_pool_inbound_bytes_per_second Pool restore rate estimate used for source ranking."
+            );
+            let _ = writeln!(
+                text,
+                "# TYPE flare_host_cache_pool_inbound_bytes_per_second gauge"
+            );
+            for ((_, level), value) in flare_selene::levels::POOL_LEVELS
+                .iter()
+                .zip(&self.host_pool_inbound_rates)
+            {
+                let _ = writeln!(
+                    text,
+                    "flare_host_cache_pool_inbound_bytes_per_second{{level=\"{level}\"}} {}",
+                    value.load(Ordering::Relaxed)
+                );
+            }
         }
         for (name, help, value) in [
             (
@@ -1504,7 +1645,7 @@ mod tests {
 
     #[test]
     fn host_outcomes_and_capacity_have_bounded_labels_and_cost_histograms() {
-        use flare_selene::{HostHit, StoreOutcome, StoreReason, Tier};
+        use flare_selene::{StoreOutcome, StoreReason};
         use crate::offload::LookupOutcome;
         let metrics = Metrics::new(0, 0, 0, 16);
         for outcome in [
@@ -1526,31 +1667,7 @@ mod tests {
         ] {
             metrics.host_store_outcome(outcome);
         }
-        let key = crate::cache::PrefixKey {
-            consumed_tokens: 1024,
-            digest: [0; 16],
-        };
-        let chain = flare_selene::index::Match {
-            key,
-            consumed_tokens: 1024,
-            resident_tokens: 0,
-            nodes: vec![key],
-            skip_pages: 0,
-            pages: 16,
-        };
-        metrics.host_lookup_cost(
-            &HostHit {
-                key,
-                consumed_tokens: 1024,
-                resident_tokens: 0,
-                pages: 16,
-                bytes: 1 << 20,
-                tier: Tier::Nvme,
-                estimated_seconds: 0.001,
-                chain,
-            },
-            1024.0,
-        );
+        metrics.host_lookup_cost(1024, 0.001, 1.0);
         metrics.scheduler(SchedulerStats {
             snapshot_capacity: 256,
             ..Default::default()
@@ -1791,6 +1908,10 @@ mod tests {
             retirement_paths: 2,
             retirement_ns: 1_250_000_000,
             retirement_latency_buckets: [0, 0, 0, 1, 2, 2, 2, 2],
+            disk_records: 4,
+            disk_bytes: 4096,
+            disk_reserved_records: 2,
+            disk_reserved_bytes: 2048,
             outbound_rate: 2.5e9,
             ..StoreStats::default()
         });
@@ -1806,10 +1927,18 @@ mod tests {
             ("host_cache_slots_in_use", 3),
             ("host_cache_slots_total", 8),
             ("host_cache_intake_slots", 2),
+            ("host_cache_disk_records", 4),
+            ("host_cache_disk_bytes", 4096),
+            ("host_cache_disk_reserved_records", 2),
+            ("host_cache_disk_reserved_bytes", 2048),
         ] {
             assert!(text.contains(&format!("# TYPE flare_{name} gauge\n")));
             assert!(text.contains(&format!("\nflare_{name} {value}\n")));
         }
+        assert!(
+            !text.contains("flare_host_cache_pool_inbound_bytes_per_second"),
+            "non-pooled store must omit pool inbound rate gauges"
+        );
         assert!(text.contains("flare_host_cache_lookups_total 4\n"));
         assert!(text.contains("flare_host_cache_hits_total 1\n"));
         assert!(text.contains("flare_host_cache_reused_tokens_total 640\n"));
@@ -1946,6 +2075,60 @@ mod tests {
         assert!(stopped.contains("flare_persistent_worker_sm_count{worker=\"custom\\\"worker\"} 8\n"));
         assert!(!stopped.contains("flare_persistent_worker_counter{"));
     }
+
+    #[test]
+    fn pool_inbound_rates_render_only_when_present() {
+        let metrics = Metrics::new(10, 64, 0, 8);
+        metrics.store(StoreStats {
+            inbound_rate: 1.5e9,
+            pool_inbound_rates: None,
+            ..StoreStats::default()
+        });
+        let unpooled = metrics.render();
+        assert!(unpooled.contains("flare_host_cache_inbound_bytes_per_second 1500000000\n"));
+        assert!(!unpooled.contains("flare_host_cache_pool_inbound_bytes_per_second"));
+
+        metrics.store(StoreStats {
+            inbound_rate: 1.5e9,
+            pool_inbound_rates: Some([2.0e10, 1.8e10, 3.0e9, 4.0e8]),
+            ..StoreStats::default()
+        });
+        let pooled = metrics.render();
+        for expected in [
+            "# HELP flare_host_cache_pool_inbound_bytes_per_second Pool restore rate estimate used for source ranking.\n",
+            "# TYPE flare_host_cache_pool_inbound_bytes_per_second gauge\n",
+            "flare_host_cache_pool_inbound_bytes_per_second{level=\"neighbour_gpu\"} 20000000000\n",
+            "flare_host_cache_pool_inbound_bytes_per_second{level=\"host_dram\"} 18000000000\n",
+            "flare_host_cache_pool_inbound_bytes_per_second{level=\"host_nvme\"} 3000000000\n",
+            "flare_host_cache_pool_inbound_bytes_per_second{level=\"remote_nvme\"} 400000000\n",
+            "flare_host_cache_inbound_bytes_per_second 1500000000\n",
+        ] {
+            assert!(pooled.contains(expected), "missing {expected}");
+        }
+    }
+
+    #[test]
+    fn spill_skipped_unprofitable_metrics_and_store_reason_render() {
+        let metrics = Metrics::new(10, 64, 0, 8);
+        metrics.host_store_outcome(flare_selene::StoreOutcome::Unprofitable);
+        metrics.store(StoreStats {
+            spill_skipped_unprofitable: [3, 5],
+            spill_skipped_unprofitable_bytes: [1024, 4096],
+            ..StoreStats::default()
+        });
+        let text = metrics.render();
+        for expected in [
+            "# TYPE flare_host_cache_spill_skipped_unprofitable_total counter\n",
+            "# TYPE flare_host_cache_spill_skipped_unprofitable_bytes_total counter\n",
+            "flare_host_cache_spill_skipped_unprofitable_total{tier=\"nvme\"} 3\n",
+            "flare_host_cache_spill_skipped_unprofitable_total{tier=\"pool\"} 5\n",
+            "flare_host_cache_spill_skipped_unprofitable_bytes_total{tier=\"nvme\"} 1024\n",
+            "flare_host_cache_spill_skipped_unprofitable_bytes_total{tier=\"pool\"} 4096\n",
+            "flare_host_cache_store_reasons_total{reason=\"unprofitable\"} 1\n",
+        ] {
+            assert!(text.contains(expected), "missing {expected}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1979,4 +2162,23 @@ fn core_capacity_sizes_metrics_to_declared_draft_depth() {
         assert_eq!(metrics.draft_sources.len(), drafts);
         assert_eq!(metrics.draft_sources[drafts - 1][1].load(Ordering::Relaxed), 1);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn elastic_expert_cache_metrics_render_only_when_enabled() {
+    let metrics = Metrics::new(100, 256, 0, 8);
+    assert!(!metrics.render().contains("flare_elastic_expert_slots"));
+    metrics.elastic_state(256, 3, 256);
+    metrics.elastic_transition(true);
+    metrics.elastic_transition(true);
+    metrics.elastic_transition(false);
+    metrics.elastic_relocated_kv_pages(42);
+    let rendered = metrics.render();
+    assert!(rendered.contains("flare_elastic_expert_slots 256\n"));
+    assert!(rendered.contains("flare_elastic_kv_bands_active 3\n"));
+    assert!(rendered.contains("flare_elastic_transitions_total{dir=\"shrink\"} 2\n"));
+    assert!(rendered.contains("flare_elastic_transitions_total{dir=\"grow\"} 1\n"));
+    assert!(rendered.contains("flare_elastic_goodput_target_slots 256\n"));
+    assert!(rendered.contains("flare_elastic_relocated_kv_pages_total 42\n"));
 }

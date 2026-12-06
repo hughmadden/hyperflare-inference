@@ -2664,4 +2664,4 @@ mod imp {
     }
 }
 
-pub(super) use imp::GpuRankCodec;
+pub(crate) use imp::GpuRankCodec;

@@ -71,6 +71,7 @@ pub struct LookupTicket {
     inner: Arc<TicketInner>,
     withdraw: Option<Box<dyn FnOnce() + Send>>,
     grace: Duration,
+    resident: u64,
 }
 
 impl LookupTicket {
@@ -78,11 +79,13 @@ impl LookupTicket {
         inner: Arc<TicketInner>,
         withdraw: Box<dyn FnOnce() + Send>,
         grace: Duration,
+        resident: u64,
     ) -> Self {
         Self {
             inner,
             withdraw: Some(withdraw),
             grace,
+            resident,
         }
     }
 
@@ -92,12 +95,18 @@ impl LookupTicket {
             inner: TicketInner::new(LookupState::None),
             withdraw: None,
             grace: LOOKUP_GRACE,
+            resident: 0,
         }
     }
 
     /// Maximum admission hold for this lookup.
     pub fn grace(&self) -> Duration {
         self.grace
+    }
+
+    /// GPU-resident token count the lookup was requested above.
+    pub fn resident(&self) -> u64 {
+        self.resident
     }
 
     /// The current state. Never waits for a reply.
@@ -116,10 +125,21 @@ impl LookupTicket {
     /// A ticket in `state` that runs `withdraw` when it is dropped, for tests of
     /// the code that holds tickets.
     pub fn watched(state: LookupState, withdraw: impl FnOnce() + Send + 'static) -> Self {
+        Self::watched_at(state, 0, withdraw)
+    }
+
+    /// Like [`LookupTicket::watched`], recording the GPU-resident token count
+    /// the lookup was requested above.
+    pub fn watched_at(
+        state: LookupState,
+        resident: u64,
+        withdraw: impl FnOnce() + Send + 'static,
+    ) -> Self {
         Self {
             inner: TicketInner::new(state),
             withdraw: Some(Box::new(withdraw)),
             grace: LOOKUP_GRACE,
+            resident,
         }
     }
 }
@@ -136,6 +156,7 @@ impl std::fmt::Debug for LookupTicket {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LookupTicket")
             .field("state", &self.state())
+            .field("resident", &self.resident)
             .finish()
     }
 }

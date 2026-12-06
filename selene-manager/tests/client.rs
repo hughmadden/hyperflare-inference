@@ -1472,6 +1472,7 @@ fn publication(gpu: &GpuMemory, salt: u32, pages: usize) -> (PublishedCheckpoint
         chain_pages: (base..base + pages as u32).map(PageId).collect(),
         tail_pages: pages,
         slot: StateSlotId(salt),
+        prefill_saved_ns: 0,
     };
     (checkpoint, history)
 }
@@ -1479,7 +1480,7 @@ fn publication(gpu: &GpuMemory, salt: u32, pages: usize) -> (PublishedCheckpoint
 /// Publish as the model worker does: start the copy and poll until it is
 /// reported, and try again after a refusal or a deferral. The device cache
 /// then evicts the checkpoint, as it does under pressure.
-fn publish<S: HostStore>(store: &mut S, checkpoint: &PublishedCheckpoint) {
+fn publish<S: HostStore + ?Sized>(store: &mut S, checkpoint: &PublishedCheckpoint) {
     store_and_wait(store, checkpoint);
     store.evicted(checkpoint.key, None);
 }
@@ -1615,8 +1616,7 @@ fn an_evicted_dram_record_reaches_the_manager_store_and_is_restored_by_another_i
     requester.ready();
     let geometry = geo();
     let layout = Layout::new(&geometry).unwrap();
-    let intake = flare_selene::offload::intake_slots(&layout, 1);
-    let slots = intake + 8 + 2 * layout.row_slots();
+    let slots = 8 + 2 * layout.row_slots();
     let (mut store, gpu) = memory_instance(&manager, &geometry, slots);
     let (first, first_history) = publication(&gpu, 1, 4);
     let (second, second_history) = publication(&gpu, 2, 4);
@@ -1647,8 +1647,7 @@ fn a_codec_reader_retires_raw_to_a_raw_only_manager_session_and_another_instance
     requester.ready();
     let geometry = geo();
     let layout = Layout::new(&geometry).unwrap();
-    let intake = flare_selene::offload::intake_slots(&layout, 1);
-    let slots = intake + 8 + 2 * layout.row_slots();
+    let slots = 8 + 2 * layout.row_slots();
     // The host offers a restore profile, while the pool transport advertises raw-only capabilities.
     struct Reader(flare_selene::SharedCopier, Layout);
     impl flare_selene::PageCopier for Reader {
@@ -1735,6 +1734,7 @@ fn a_retired_same_page_tip_restores_from_its_endpoint_parent() {
                 chain_pages: (0..(tokens / PT) as u32).map(PageId).collect(),
                 tail_pages: tail,
                 slot: StateSlotId(tokens as u32),
+                prefill_saved_ns: 0,
             },
         );
         ancestors.insert(0, key);
@@ -1745,8 +1745,9 @@ fn a_retired_same_page_tip_restores_from_its_endpoint_parent() {
         PooledStore::connect(memory, config(&manager, 1), copier, Arc::new(OkRegistrar)).unwrap();
     wait("Ready", || store.pool().status() == PoolStatus::Ready);
     drive(&mut store, "the entire path to retire", |store| {
-        store.stats().memory_records == 0
+        store.stats().retirement_paths >= 1
     });
+    assert_eq!(store.stats().memory_records, 3);
     store.close().unwrap();
     wait_store_index(&reader, &history);
     let parent_key = history.key_at(2 * PT).unwrap();
@@ -1828,11 +1829,16 @@ fn retire_leaf_over_root_hint(evict_hint: bool, list: bool) {
             chain_pages: (0..pages as u32).map(PageId).collect(),
             tail_pages: 1,
             slot: StateSlotId(pages as u32),
+            prefill_saved_ns: 0,
         };
         store_and_wait(&mut memory, &checkpoint);
         ancestors.insert(0, checkpoint.key);
     }
     assert_eq!(memory.stats().memory_records, 3);
+    // Fill the remaining warm slots with a fresher unrelated record so the older
+    // three-record chain must retire under warm headroom pressure once connected.
+    let (filler, _) = publication(&gpu, 77, 1);
+    store_and_wait(&mut memory, &filler);
     let (copier, _) = SimulatedGpu::shared(&geometry).unwrap();
     let mut store =
         PooledStore::connect(memory, config(&manager, 1), copier, Arc::new(OkRegistrar)).unwrap();
@@ -1863,7 +1869,7 @@ fn retire_leaf_over_root_hint(evict_hint: bool, list: bool) {
             assert_eq!(node.key, history.key_at((2 + i as u64) * PT).unwrap());
             assert_eq!(node.tail_pages, if evict_hint && i == 0 { 2 } else { 1 });
         }
-        store.stats().memory_records < 3
+        store.stats().retirement_paths >= 1
     });
     store.close().unwrap();
     restore(&mut reader, &history, 4, &[100, 101, 102, 103]);
@@ -1906,7 +1912,7 @@ fn a_retired_child_links_to_a_nearer_ancestor_held_only_by_the_manager() {
     let (nearer, history) = publication(&gpu, 7, 3);
     publish(&mut source, &nearer);
     drive(&mut source, "the three-page ancestor to retire", |store| {
-        store.stats().memory_records == 0
+        store.stats().retirement_paths >= 1
     });
     source.close().unwrap();
     wait_store_index(&reader, &history);
@@ -1932,7 +1938,7 @@ fn a_retired_child_links_to_a_nearer_ancestor_held_only_by_the_manager() {
     let mut store =
         PooledStore::connect(memory, config(&manager, 1), copier, Arc::new(OkRegistrar)).unwrap();
     drive(&mut store, "the local chain to retire", |store| {
-        store.stats().memory_records == 0
+        store.stats().retirement_paths >= 1
     });
     assert_eq!(store.stats().deeper_link_records[1], 0);
     store.close().unwrap();
@@ -1953,6 +1959,19 @@ fn a_retired_child_links_to_a_nearer_ancestor_held_only_by_the_manager() {
     reader.client.close().unwrap();
 }
 
+/// Pool-only pass-through capture buffer that drops each record locally once moved.
+fn pass_through_instance(
+    manager: &Manager,
+    geometry: &[CacheGeometry],
+) -> (Box<dyn HostStore>, GpuMemory) {
+    let mut geometry = geometry.to_vec();
+    for rank in &mut geometry {
+        rank.page_capacity = rank.page_capacity.max(64);
+    }
+    let (store, capture, _) = prepared_pool_store_with_geometry(manager, geometry, 10, 0, None);
+    (store, capture)
+}
+
 /// Retire the Anchor before publishing the terminal under its missing prompt end.
 fn retire_anchor_and_terminal(
     manager: &Manager,
@@ -1961,7 +1980,7 @@ fn retire_anchor_and_terminal(
     let layout = Layout::new(geometry).unwrap();
     let page_bytes = layout.page_record_bytes as usize;
     let row_bytes = layout.row_record_bytes as usize;
-    let (mut store, gpu) = memory_instance(manager, geometry, 64 + layout.row_slots());
+    let (mut store, gpu) = pass_through_instance(manager, geometry);
     let reader = instance_on(manager, 2, false, geometry);
     reader.ready();
     let history = history_of(64 * PT as u32);
@@ -2000,19 +2019,20 @@ fn retire_anchor_and_terminal(
             chain_pages: (0..pages as u32).map(PageId).collect(),
             tail_pages: pages - parent.map_or(0, |p| (p.consumed_tokens / PT) as usize),
             slot: StateSlotId(id as u32),
+            prefill_saved_ns: 0,
         }
     };
-    publish(&mut store, &publication(1, anchor, Vec::new()));
-    drive(&mut store, "the Anchor to leave local memory", |store| {
+    publish(store.as_mut(), &publication(1, anchor, Vec::new()));
+    drive(store.as_mut(), "the Anchor to leave local memory", |store| {
         store.stats().memory_records == 0
     });
     wait_store_index(&reader, &history_of(16 * PT as u32));
     // With both ancestors absent locally, the terminal copies its full chain.
     store_and_wait(
-        &mut store,
+        store.as_mut(),
         &publication(2, terminal, vec![prompt_end, anchor]),
     );
-    drive(&mut store, "the terminal to leave local memory", |store| {
+    drive(store.as_mut(), "the terminal to leave local memory", |store| {
         store.stats().memory_records == 0
     });
     let stats = store.stats();
@@ -2160,7 +2180,7 @@ fn successive_retired_conversation_turns_store_only_tails_and_restore_every_rank
     let layout = Layout::new(&geometry).unwrap();
     let page_bytes = layout.page_record_bytes as usize;
     let row_bytes = layout.row_record_bytes as usize;
-    let (mut store, gpu) = memory_instance(&manager, &geometry, 64 + layout.row_slots());
+    let (mut store, gpu) = pass_through_instance(&manager, &geometry);
     let mut reader = instance_on(&manager, 2, false, &geometry);
     reader.ready();
     let history = history_of(64 * PT as u32);
@@ -2195,9 +2215,10 @@ fn successive_retired_conversation_turns_store_only_tails_and_restore_every_rank
             chain_pages: (0..pages as u32).map(PageId).collect(),
             tail_pages: pages - previous_pages,
             slot: StateSlotId(turn as u32),
+            prefill_saved_ns: 0,
         };
-        publish(&mut store, &checkpoint);
-        drive(&mut store, "the turn to leave local memory", |store| {
+        publish(store.as_mut(), &checkpoint);
+        drive(store.as_mut(), "the turn to leave local memory", |store| {
             store.stats().memory_records == 0
         });
         let candidate = stored_candidate(&reader, &history, key);
@@ -2586,6 +2607,7 @@ fn large_recovered_nvme_records_restore_consecutively() {
             chain_pages: (0..pages as u32).map(PageId).collect(),
             tail_pages: pages,
             slot: StateSlotId(salt),
+            prefill_saved_ns: 0,
         };
         store_and_wait(&mut disk, &checkpoint);
         histories.push(history);
@@ -3250,7 +3272,7 @@ fn offload_startup_and_restore_cover_every_tier_combination() {
                 let slots = if capture {
                     (geometry[0].page_capacity as usize + prepared.layout.row_slots()).max(intake_slots(&prepared.layout, 8))
                 } else {
-                    intake_slots(&prepared.layout, 8) + usize::from(warm) * 512
+                    usize::from(disk) * intake_slots(&prepared.layout, 8) + usize::from(warm) * 512
                 };
                 assert!(prepared.memory_pool.is_some());
                 if let Some(pool) = &prepared.memory_pool {
@@ -3266,7 +3288,7 @@ fn offload_startup_and_restore_cover_every_tier_combination() {
                 let mut store =
                     open(startup.binding(0).unwrap().take().unwrap(), &factory).unwrap();
                 let stats = store.stats();
-                let intake = if warm || disk {
+                let intake = if disk {
                     intake_slots(&Layout::new(&geometry).unwrap(), 8)
                 } else {
                     0
@@ -3424,40 +3446,60 @@ fn offload_startup_and_restore_cover_every_tier_combination() {
     }
 }
 
-fn prepared_pool_store(
+fn prepared_pool_store_with_geometry(
     manager: &Manager,
-    uuid: u8,
+    geometry: Vec<CacheGeometry>,
+    uuid_base: u8,
     warm_slots: usize,
-    drain: Duration,
+    drain: Option<Duration>,
 ) -> (Box<dyn HostStore>, GpuMemory, GpuMemory) {
-    use flare_selene::offload::{PrefixCacheOffload, PrepareInputs, Startup, open, prepare_with_inputs};
+    use flare_selene::offload::{
+        PrefixCacheOffload, PrepareInputs, Startup, open, prepare_with_inputs,
+    };
     use flare_selene::pool::{Budget, PoolBuilder, PoolOptions};
 
-    let mut geometry = geo();
-    geometry[0].page_capacity = 1024;
-    let pool = PoolOptions { address: manager.address(), ca: None };
-    let options = PrefixCacheOffload {
+    let pool = PoolOptions {
+        address: manager.address(),
+        ca: None,
+    };
+    let mut options = PrefixCacheOffload {
         pool: Some(pool.clone()),
         memory_bytes: Some((warm_slots * PAGE) as u64),
-        drain_on_shutdown: drain,
         ..Default::default()
     };
+    if let Some(drain) = drain {
+        options.drain_on_shutdown = drain;
+    }
+    let contexts: Vec<_> = (0..geometry.len()).map(|rank| (rank, rank as i32)).collect();
+    let gpu_uuids: Vec<_> = (0..geometry.len())
+        .map(|rank| [uuid_base + rank as u8; 16])
+        .collect();
+    let devices = vec![(u64::MAX, false); geometry.len()];
     let mut startup = Startup::default();
-    startup.start_pool(PoolBuilder {
-        options: &pool,
-        identity: [7; 32],
-        geometry: &geometry,
-        gpu_uuids: vec![[uuid; 16]],
-        registration_context: 0,
-        budget: Budget { host: Ok(u64::MAX), devices: vec![(u64::MAX, false)] },
-        peers: None,
-        disk: false,
-    }, Arc::new(OkRegistrar), Ok).unwrap();
+    startup
+        .start_pool(
+            PoolBuilder {
+                options: &pool,
+                identity: [7; 32],
+                geometry: &geometry,
+                gpu_uuids,
+                registration_context: 0,
+                budget: Budget {
+                    host: Ok(u64::MAX),
+                    devices,
+                },
+                peers: None,
+                disk: false,
+            },
+            Arc::new(OkRegistrar),
+            Ok,
+        )
+        .unwrap();
     let prepared = prepare_with_inputs(
         &options,
         [7; 32],
         geometry,
-        vec![(0, 0)],
+        contexts,
         PrepareInputs {
             max_active: 1,
             input_staging: 0,
@@ -3476,11 +3518,24 @@ fn prepared_pool_store(
     // A ready lookup ensures that a cold miss is an answer from a connected manager.
     let history = salted(0);
     wait("ready pool session", || {
-        let ticket = store.begin_lookup(&history).unwrap();
-        wait("lookup response", || !matches!(ticket.state(), LookupState::Pending));
+        let ticket = store.begin_lookup(&history, 0).unwrap();
+        wait("lookup response", || {
+            !matches!(ticket.state(), LookupState::Pending)
+        });
         matches!(ticket.state(), LookupState::Ready(_))
     });
     (store, capture, restore)
+}
+
+fn prepared_pool_store(
+    manager: &Manager,
+    uuid: u8,
+    warm_slots: usize,
+    drain: Duration,
+) -> (Box<dyn HostStore>, GpuMemory, GpuMemory) {
+    let mut geometry = geo();
+    geometry[0].page_capacity = 1024;
+    prepared_pool_store_with_geometry(manager, geometry, uuid, warm_slots, Some(drain))
 }
 
 fn manager_records(manager: &Manager) -> usize {
@@ -3504,7 +3559,7 @@ fn pool_only_cold_restore_after_producer_exit() {
     manager.wait(|manager| manager.gauge("pool_sessions") == 0);
 
     let (mut reader, _, restored) = prepared_pool_store(&manager, 2, 0, Duration::ZERO);
-    let lookup = reader.begin_lookup(&history).unwrap();
+    let lookup = reader.begin_lookup(&history, 0).unwrap();
     wait("cold pool lookup", || !matches!(lookup.state(), LookupState::Pending));
     let hit = reader.lookup_for(Some(&lookup), &history, 0, u64::MAX).unwrap();
     assert_eq!(hit.key, checkpoint.key);
@@ -3562,7 +3617,9 @@ fn pool_drain_finishes_copies_and_checksum_announcements() {
 
 #[test]
 fn pool_drain_resumes_the_leaf_after_its_ancestor_put() {
-    for warm in [0, 16] {
+    // `parent` + `child` occupy 10 slots; warm=11 leaves 1 free slot (< headroom(11, 1) = 2),
+    // triggering proactive leaf retirement before shutdown drain.
+    for warm in [0, 11] {
         for drain in [Duration::ZERO, Duration::from_secs(3)] {
             let mut manager = Manager::dram_only(8 << 20);
             manager.run();
@@ -3638,4 +3695,58 @@ fn pool_drain_deadline_cancels_a_blocked_put_after_gpu_completion() {
             && manager.gauge("leases") == 0 && manager.gauge("cleanup_records") == 0);
         assert_eq!(manager_records(&manager), 0);
     }
+}
+
+#[test]
+fn warm_dram_retains_clean_l1_copies_as_local_ancestors_and_drains_promptly() {
+    let mut manager = Manager::dram_only(8 << 20);
+    manager.run();
+    // 22 warm slots, zero intake, 10s shutdown drain.
+    let (mut store, gpu, _) = prepared_pool_store(&manager, 1, 22, Duration::from_secs(10));
+    let (mut anchor, anchor_history) = publication(&gpu, 1, 16);
+    anchor.capture_role = flare_selene::CaptureRole::Anchor;
+    let (filler, _) = publication(&gpu, 2, 4);
+    // 17 + 5 = 22 warm slots: fills L1 below capture headroom (2), retiring `anchor`.
+    publish(store.as_mut(), &anchor);
+    publish(store.as_mut(), &filler);
+    drive(store.as_mut(), "anchor to hand off to manager", |store| {
+        store.stats().retirement_paths >= 1 && manager_records(&manager) >= 1
+    });
+
+    // `anchor` stays retained cleanly in L1 DRAM and serves local lookup directly.
+    assert_eq!(store.stats().memory_records, 2);
+    let local_hit = store
+        .lookup(&anchor_history, 0, u64::MAX)
+        .expect("retained clean L1 anchor must serve local lookup");
+    assert_eq!((local_hit.key, local_hit.tier), (anchor.key, Tier::Dram));
+
+    // Publishing a child under `anchor` links locally (copying only its 3-page tail)
+    // and evicts `filler` after `filler` hands off, with zero `NoHeldAncestor` root copies.
+    // `anchor` (17) + `child` (4) = 21 / 22 slots leaves 1 free slot (< headroom 2), so
+    // `child` retires proactively even though `anchor` is already persisted above it.
+    let (mut child, _) = publication(&gpu, 1, 19);
+    child.id = CheckpointId::new(3);
+    child.slot = StateSlotId(3);
+    gpu.rows.lock().unwrap().insert(3, salted_row(3));
+    child.ancestors = vec![anchor.key];
+    child.tail_pages = 3;
+    publish(store.as_mut(), &child);
+    assert_eq!(
+        store.stats().root_records[0][flare_selene::RootReason::NoHeldAncestor as usize],
+        0,
+        "child must link under retained local L1 anchor instead of copying a full root"
+    );
+
+    // Hand off `child`, then verify shutdown drain terminates promptly while clean L1 stays populated.
+    drive(store.as_mut(), "child to hand off to manager", |store| {
+        manager_records(&manager) >= 3 && store.stats().retirement_paths >= 3
+    });
+    assert!(store.stats().memory_records >= 2);
+    let started = Instant::now();
+    store.close().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "persisted clean L1 records must not stall shutdown drain"
+    );
+    assert_eq!(manager_records(&manager), 3);
 }

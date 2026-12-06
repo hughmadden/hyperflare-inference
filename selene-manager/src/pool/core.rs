@@ -288,6 +288,24 @@ pub struct PoolHandle {
     pub shared: Arc<Shared>,
 }
 
+/// Negotiated packed-envelope capabilities for a lookup or claim transfer.
+/// Multi-process sessions (`ranks.is_some()`, world > 1) stay raw-only on both
+/// the requester and source sides; single-process instances (including
+/// single-host multi-GPU TP>=2) remain packed-capable.
+pub(super) fn packed_caps(
+    sessions: &HashMap<u64, Session>,
+    requester_sid: u64,
+    multi_process: bool,
+) -> Option<&v2::CodecCaps> {
+    if multi_process {
+        return None;
+    }
+    sessions
+        .get(&requester_sid)
+        .filter(|s| s.ranks.is_none())
+        .and_then(|s| s.codec.as_ref())
+}
+
 pub(super) struct Session {
     pub(super) codec: Option<v2::CodecCaps>,
     pub(super) offered_codec: Option<v2::CodecCaps>,
@@ -618,10 +636,6 @@ impl Core {
         else {
             return refuse(v2::OpenStatus::InvalidScope, self);
         };
-        let codec = offered_codec
-            .as_ref()
-            .filter(|caps| caps.envelope_revision == flare_selene::shared::packed::REVISION)
-            .cloned();
         if open.manager_incarnation != self.incarnation {
             return refuse(v2::OpenStatus::StaleManager, self);
         }
@@ -644,6 +658,16 @@ impl Core {
                 }),
                 _ => return refuse(v2::OpenStatus::InvalidScope, self),
             }
+        };
+        // Multi-process sessions use the per-rank assembly pass and stay raw-only;
+        // retain offered_codec for RankAttach and reconnect compatibility checks.
+        let codec = if ranks.is_some() {
+            None
+        } else {
+            offered_codec
+                .as_ref()
+                .filter(|caps| caps.envelope_revision == flare_selene::shared::packed::REVISION)
+                .cloned()
         };
         let limits = &self.cfg.limits;
         let shm = peer.shared_memory(self.euid, self.egid);

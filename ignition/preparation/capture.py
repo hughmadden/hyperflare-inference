@@ -167,6 +167,9 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                 warm.synchronize()
                 stage.update(advance=1)
         stream.wait_stream(warm)
+        torch.cuda.synchronize(device)
+        release_unused()
+        torch.cuda.empty_cache()  # return warmup slack to CUDA driver before graph instantiation
         ordered_names = _capture_order(names, compiled, coordinator)
         retired = False
         with phase(progress, label, total=len(names)) as stage:
@@ -207,6 +210,8 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                     with communication, session.capture(), torch.cuda.graph(graph, pool=pool, stream=stream):
                         function()
                     if exporting:
+                        if torch.cuda.mem_get_info(device)[0] < (1 << 30):
+                            torch.cuda.empty_cache()
                         graph = record_export_graph(graph, warmup_storage, owners=(function,))
                     elif retain_graphs:
                         if progress is not None:

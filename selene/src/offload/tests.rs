@@ -146,10 +146,11 @@ fn restore_placement_preserves_warm_capacity() {
         };
         let pool = p.memory_pool.unwrap();
         assert_eq!(p.warm_bytes, memory);
+        assert_eq!(pool.intake_slots(), 0);
         let warm_slots = (memory / 4096) as usize;
         let warm = pool.allocate(warm_slots).unwrap();
-        assert_eq!(pool.free_slots(), pool.intake_slots());
-        assert_eq!(pool.bytes(), memory + pool.intake_slots() as u64 * 4096);
+        assert_eq!(pool.free_slots(), 0);
+        assert_eq!(pool.bytes(), memory);
         pool.release(warm);
     }
 }
@@ -388,8 +389,8 @@ fn memory_headroom_accounts_for_warm_slots_and_intake() {
             .headroom_with_inputs(2, &layout, inputs(1), None)
             .unwrap(),
         (
-            ((16u64 << 30) + intake).div_ceil(2).div_ceil(512) + STORE_DEVICE_MARGIN_BYTES,
-            (16 << 30) + intake
+            (16u64 << 30).div_ceil(2).div_ceil(512) + STORE_DEVICE_MARGIN_BYTES,
+            16 << 30
         )
     );
     options.disk = Some("records".into());
@@ -414,7 +415,7 @@ fn memory_headroom_accounts_for_warm_slots_and_intake() {
             .headroom_with_inputs(2, &layout, inputs(1), None)
             .unwrap()
             .1,
-        (16 << 30) + intake
+        16 << 30
     );
 }
 
@@ -452,20 +453,22 @@ fn ordinary_input_share_preserves_mapping() {
             None,
         )
         .unwrap();
-    let intake = intake_slots(&layout, 1) as u64 * layout.page_record_bytes;
-    assert_eq!(host, (1 << 30) + intake);
+    assert_eq!(host, 1 << 30);
     assert_eq!(
         device,
-        ((1u64 << 30) - ordinary + intake).div_ceil(2).div_ceil(512) + STORE_DEVICE_MARGIN_BYTES
+        ((1u64 << 30) - ordinary).div_ceil(2).div_ceil(512) + STORE_DEVICE_MARGIN_BYTES
     );
 }
 
 #[test]
 fn intake_warning_reports_shrinkage_and_the_required_memory() {
+    let directory = test_directory();
     let geometry = vec![crate::testing::geometry(64, &[("kv", 4096)], 4096)];
     let layout = Layout::new(&geometry).unwrap();
     let options = PrefixCacheOffload {
         memory_bytes: Some(layout.page_record_bytes * 128),
+        disk: Some(directory.clone()),
+        disk_limit: Some(1 << 30),
         pool: Some(pool("unix:/run/selene.sock")),
         ..Default::default()
     };
@@ -513,6 +516,8 @@ fn intake_warning_reports_shrinkage_and_the_required_memory() {
             }
         }
     }
+    drop(prepared);
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
@@ -676,6 +681,7 @@ fn disk_and_memory_share_one_registration_with_independent_copiers_and_safe_clos
 
 #[test]
 fn intake_sizes_active_rows_and_rounds_warm_memory_down() {
+    let directory = test_directory();
     let geometry = vec![crate::testing::geometry(64, &[("kv", 4096)], 3 * 4096)];
     let layout = Layout::new(&geometry).unwrap();
     let active = 32;
@@ -683,13 +689,39 @@ fn intake_sizes_active_rows_and_rounds_warm_memory_down() {
         intake_slots(&layout, active),
         2 * active * 3 + 2 * slab::WINDOW_PAGES
     );
-    let options = PrefixCacheOffload {
+    let disk_options = PrefixCacheOffload {
+        memory_bytes: Some(17 * 4096 + 1),
+        disk: Some(directory.clone()),
+        disk_limit: Some(1 << 30),
+        pool: Some(pool("unix:/run/selene.sock")),
+        ..Default::default()
+    };
+    let Preparation::Store(prepared) = super::prepare_with_inputs(
+        &disk_options,
+        [0; 32],
+        geometry.clone(),
+        vec![(0, 0)],
+        inputs(active),
+        &crate::testing::IdentityRegistrar,
+    )
+    .unwrap() else {
+        panic!("no store")
+    };
+    assert!(prepared.intake_warning().is_none());
+    let pool_mem = prepared.memory_pool.as_ref().unwrap();
+    assert_eq!(pool_mem.intake_slots(), intake_slots(&layout, active));
+    assert_eq!(pool_mem.slot_count(), 17 + pool_mem.intake_slots());
+    drop(prepared);
+    std::fs::remove_dir_all(directory).unwrap();
+
+    // Without local disk, positive warm memory allocates zero intake slots.
+    let memory_pool_options = PrefixCacheOffload {
         memory_bytes: Some(17 * 4096 + 1),
         pool: Some(pool("unix:/run/selene.sock")),
         ..Default::default()
     };
     let Preparation::Store(prepared) = super::prepare_with_inputs(
-        &options,
+        &memory_pool_options,
         [0; 32],
         geometry,
         vec![(0, 0)],
@@ -700,9 +732,9 @@ fn intake_sizes_active_rows_and_rounds_warm_memory_down() {
         panic!("no store")
     };
     assert!(prepared.intake_warning().is_none());
-    let pool = prepared.memory_pool.unwrap();
-    assert_eq!(pool.intake_slots(), intake_slots(&layout, active));
-    assert_eq!(pool.slot_count(), 17 + pool.intake_slots());
+    let pool_mem = prepared.memory_pool.unwrap();
+    assert_eq!(pool_mem.intake_slots(), 0);
+    assert_eq!(pool_mem.slot_count(), 17);
 }
 
 #[test]
@@ -711,6 +743,7 @@ fn intake_shrinks_to_two_full_windows_without_refusing() {
     let memory = u64::MAX - intake_slots(&layout, 1) as u64 * layout.page_record_bytes;
     let options = PrefixCacheOffload {
         memory_bytes: Some(memory),
+        disk: Some("records".into()),
         ..Default::default()
     };
     let (_, host) = options
@@ -745,11 +778,14 @@ fn host_pool_budget_scales_small_socs_and_honors_explicit_limit_override() {
 
 #[test]
 fn prepare_with_inputs_budget_avoids_post_kv_alloc_shrinkage_and_capture_failure() {
+    let directory = test_directory();
     let g = qualified_rank();
     let layout = Layout::new(std::slice::from_ref(&g)).unwrap();
     let full_intake = intake_slots(&layout, 16) as u64 * layout.page_record_bytes;
     let options = PrefixCacheOffload {
         memory_bytes: Some(8 * layout.page_record_bytes),
+        disk: Some(directory.clone()),
+        disk_limit: Some(1 << 30),
         pool: Some(pool("unix:/run/selene.sock")),
         ..Default::default()
     };
@@ -776,7 +812,9 @@ fn prepare_with_inputs_budget_avoids_post_kv_alloc_shrinkage_and_capture_failure
             intake_slots(&layout, if integrated { 1 } else { 16 })
         );
         assert!(prepared.intake_warning().is_none());
+        drop(prepared);
     }
+    std::fs::remove_dir_all(directory).unwrap();
 
     // Pool-only capture honors the pre-planned host budget without failing post-KV-alloc.
     let mut ranked = g;
@@ -1037,7 +1075,7 @@ fn integrated_disk_only_bounds_intake_without_warning_and_preserves_other_modes(
     let (_, warm_only_host) = warm_only
         .headroom_with_inputs_for_budget(1, &layout, integrated_inputs, None, soc_budget)
         .unwrap();
-    assert_eq!(warm_only_host, warm_bytes + bounded_bytes);
+    assert_eq!(warm_only_host, warm_bytes);
     let (_, discrete_warm_host) = warm_and_disk
         .headroom_with_inputs_for_budget(1, &layout, inputs(active), None, soc_budget)
         .unwrap();
@@ -1394,4 +1432,102 @@ fn prepare_restore_only_emits_no_steps_and_preserves_summary() {
     );
 
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn positive_memory_without_disk_allocates_exact_warm_slots_and_rejects_subpage_budget() {
+    let geometry = vec![crate::testing::geometry(64, &[("kv", 8192)], 8192)];
+    let layout = Layout::new(&geometry).unwrap();
+    let memory = 128 * layout.page_record_bytes;
+    let input_share = input_memory_bytes(memory, true);
+    let checkpoint_slots = ((memory - input_share) / layout.page_record_bytes) as usize;
+
+    for with_pool in [false, true] {
+        let options = PrefixCacheOffload {
+            memory_bytes: Some(memory),
+            pool: with_pool.then(|| pool("unix:/run/selene.sock")),
+            ..Default::default()
+        };
+        let (_, host) = options
+            .headroom_with_inputs(
+                1,
+                &layout,
+                PrepareInputs {
+                    input_staging: 4096,
+                    ..inputs(32)
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(host, memory);
+
+        let registrar: &dyn crate::HostRegistrar = if options.pool.is_some() {
+            &crate::testing::IdentityRegistrar
+        } else {
+            &SplitFixtureRegistrar
+        };
+        let Preparation::Store(prepared) = super::prepare_with_inputs(
+            &options,
+            [0; 32],
+            geometry.clone(),
+            vec![(0, 0)],
+            PrepareInputs {
+                input_staging: 4096,
+                ..inputs(32)
+            },
+            registrar,
+        )
+        .unwrap() else {
+            panic!("missing store");
+        };
+        let slab = prepared.memory_pool.as_ref().unwrap();
+        assert_eq!(slab.intake_slots(), 0);
+        assert_eq!(slab.slot_count(), checkpoint_slots);
+        assert!(prepared.intake_warning().is_none());
+        assert_eq!(
+            prepared.inputs.as_ref().unwrap().stats().memory_limit,
+            input_share
+        );
+    }
+
+    // Warm memory smaller than one page record without local disk fails cleanly.
+    let tiny = PrefixCacheOffload {
+        memory_bytes: Some(layout.page_record_bytes - 1),
+        ..Default::default()
+    };
+    let err = super::prepare_with_inputs(
+        &tiny,
+        [0; 32],
+        geometry,
+        vec![(0, 0)],
+        inputs(1),
+        &crate::testing::IdentityRegistrar,
+    )
+    .err()
+    .expect("sub-page memory budget must fail cleanly");
+    assert!(
+        err.to_string().contains("smaller than one"),
+        "{err}"
+    );
+}
+
+#[test]
+fn capture_headroom_decouples_warm_retention_from_disk_streaming_reserve() {
+    let geometry = vec![crate::testing::geometry(64, &[("kv", 4096)], 24 * 4096)];
+    let layout = Layout::new(&geometry).unwrap();
+    assert_eq!(layout.row_slots(), 24);
+    let streaming_reserve = intake_slots(&layout, 32);
+    assert_eq!(streaming_reserve, 2 * 32 * 24 + 2 * crate::slab::WINDOW_PAGES);
+
+    // Inside a 2,123-slot warm retention region, foreground capture headroom is bounded
+    // at 5% (106 slots), decoupled from the 1,664-slot disk streaming reserve.
+    let retention_slots = 2123usize;
+    let headroom = capture_headroom_slots(&layout, retention_slots);
+    assert_eq!(headroom, 106);
+    assert!(headroom < streaming_reserve / 10);
+    assert_eq!(capture_headroom_slots(&layout, 0), 0);
+
+    // Small warm regions respect the 10% ceiling and 2 * row_slots floor.
+    assert_eq!(capture_headroom_slots(&layout, 100), 10);
+    assert_eq!(capture_headroom_slots(&layout, 600), 48);
 }

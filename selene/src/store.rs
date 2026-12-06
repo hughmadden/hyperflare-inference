@@ -39,6 +39,10 @@ pub struct PublishedCheckpoint {
     pub tail_pages: usize,
     /// State slot holding the checkpoint's row.
     pub slot: StateSlotId,
+    /// Estimated GPU prefill time saved by restoring this checkpoint from zero
+    /// resident tokens, in nanoseconds. `0` disables the write-side spill
+    /// profitability gate (unpriced).
+    pub prefill_saved_ns: u64,
 }
 
 /// Limits the length and memory of each publication's ancestor list.
@@ -98,6 +102,9 @@ pub struct HostHit {
     pub pages: usize,
     pub bytes: u64,
     pub tier: Tier,
+    /// True when the restore will be served from a remote/shared pool candidate
+    /// rather than this instance's local host store.
+    pub pooled: bool,
     pub estimated_seconds: f64,
     pub chain: index::Match,
 }
@@ -238,10 +245,24 @@ pub struct StoreStats {
     pub slots_total: usize,
     pub intake_slots: usize,
     pub memory_bytes: u64,
+    /// Ready indexed checkpoint records on disk.
     pub disk_records: usize,
+    /// Logical length in bytes of ready indexed checkpoint records on disk.
     pub disk_bytes: u64,
+    /// Uncommitted checkpoint records reserved against the disk cache budget.
+    pub disk_reserved_records: usize,
+    /// Disk cache budget bytes reserved for uncommitted checkpoint records.
+    pub disk_reserved_bytes: u64,
     pub outbound_rate: f64,
     pub inbound_rate: f64,
+    /// Pool restore rate estimates used for source ranking by source level:
+    /// `[NeighbourGpu, HostDram, HostNvme, RemoteNvme]`. `None` for non-pooled stores.
+    pub pool_inbound_rates: Option<[f64; 4]>,
+    /// Spill writes skipped because standalone restore latency exceeds the profitability
+    /// threshold, by destination tier `[local_nvme, pool]`.
+    pub spill_skipped_unprofitable: [u64; 2],
+    /// Bytes of skipped unprofitable spills, by destination tier `[local_nvme, pool]`.
+    pub spill_skipped_unprofitable_bytes: [u64; 2],
 }
 
 /// Immediate disposition of a publication; only Queued transfers keep a GPU pin.
@@ -251,6 +272,31 @@ pub enum StoreOutcome {
     Present,
     Retry(StoreReason),
     Oversize,
+    Unprofitable,
+}
+
+/// Pool spill destination level and measured restore rate, supplied by [`crate::pool::PooledStore`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PoolSpillPolicy {
+    pub level: crate::levels::Level,
+    pub rate_bytes_per_sec: f64,
+}
+
+impl PoolSpillPolicy {
+    /// Whether `self` differs meaningfully from `other` (level change or >= 5% rate change),
+    /// avoiding clean-slot rescans on small floating-point rate-recovery ticks.
+    pub(crate) fn materially_differs_from(&self, other: &Self) -> bool {
+        self.level != other.level
+            || (self.rate_bytes_per_sec - other.rate_bytes_per_sec).abs()
+                >= 0.05 * other.rate_bytes_per_sec.max(1.0)
+    }
+
+    /// Whether a standalone restore of `bytes` from this pool tier beats half of
+    /// `prefill_saved_ns` (failing open when `prefill_saved_ns == 0`).
+    pub(crate) fn standalone_profitable(&self, bytes: u64, prefill_saved_ns: u64) -> bool {
+        let transfer_seconds = bytes as f64 / self.rate_bytes_per_sec.max(1.0);
+        standalone_spill_profitable(transfer_seconds, prefill_saved_ns)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -281,7 +327,9 @@ pub struct Retiring {
 /// How the move of a retiring record ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Retirement {
-    /// The next tier holds a committed copy: the tier drops its own.
+    /// The next tier holds a committed copy. A pass-through tier drops its own
+    /// copy immediately; warm L1 retains an acknowledged copy until local
+    /// eviction or removal, so acknowledgment alone does not release its slots.
     Moved,
     /// The leaf moved after an ancestor was refused. Its ancestors stay local.
     MovedLeaf,
@@ -321,6 +369,12 @@ pub trait HostStore {
     /// Copy a published checkpoint. Only Queued promises an event and retains
     /// its GPU copy-out pin until Stored or Deferred.
     fn store(&mut self, checkpoint: &PublishedCheckpoint) -> Result<StoreOutcome>;
+    /// Whether retrying a publication deferred for [`StoreReason::Slabs`] can
+    /// make progress now. Returns `false` only when `store(checkpoint)` would
+    /// return `Retry(StoreReason::Slabs)` again without starting new spill work.
+    fn can_retry_slabs(&self, _checkpoint: &PublishedCheckpoint) -> bool {
+        true
+    }
     /// Refresh the indexed host record for a GPU checkpoint used at admission
     /// or refreshed on request completion. An absent key needs no copy-out.
     fn reused(&mut self, _key: PrefixKey) {}
@@ -352,14 +406,19 @@ pub trait HostStore {
     /// removed it as an endpoint; `heir` is the single child that took over its
     /// pages, with its updated publication.
     fn evicted(&mut self, _key: PrefixKey, _heir: Option<&PublishedCheckpoint>) {}
+    /// Records GPU compaction lineage when `evicted` was compacted into a
+    /// surviving descendant `heir` that was not announced as a pool heir
+    /// because it was unready or deferred.
+    fn compacted(&mut self, _evicted: PrefixKey, _heir: PrefixKey) {}
     /// Some eviction notices were dropped because they queued faster than the
     /// worker delivered them, so the announced holdings may be stale and must be
     /// announced again in full.
     fn evictions_lost(&mut self) {}
-    /// Start looking for pool candidates when a request queues, or replace a
-    /// ticket that will never be answered when the request is next selected for
-    /// admission. `None` when no lookup is wanted or possible.
-    fn begin_lookup(&mut self, _history: &dyn History) -> Option<LookupTicket> {
+    /// Start looking for pool candidates above `resident` when a request
+    /// queues, or replace a ticket that will never be answered when the
+    /// request is next selected for admission. `None` when no lookup is wanted
+    /// or possible.
+    fn begin_lookup(&mut self, _history: &dyn History, _resident: u64) -> Option<LookupTicket> {
         None
     }
     /// [`HostStore::lookup`] for a request that holds `ticket`. Without a ticket,
@@ -379,9 +438,13 @@ pub trait HostStore {
 pub trait TierStore: HostStore {
     /// Persist optional host records before pool teardown, retaining transfer owners.
     fn drain_on_shutdown(&mut self) {}
-    /// Switch direct DRAM retention to pass-through and count resident and deferred captures.
+    /// Switch direct DRAM retention to drain mode and count unpersisted resident and deferred captures.
     fn begin_pool_drain(&mut self) -> Option<(usize, u64)> {
         None
+    }
+    /// Local DRAM records that still need pool handover before shutdown drain can finish.
+    fn pending_pool_drain(&self) -> usize {
+        self.stats().memory_records
     }
     /// Announce what this store's tiers hold, now and as they change, through
     /// `announcer`, and serve them as exports. Nothing is recorded before this.
@@ -401,6 +464,20 @@ pub trait TierStore: HostStore {
     /// Whether the last tier may hand its records on to the pool's manager
     /// instead of dropping them. Set whenever the manager's availability changes.
     fn set_spill(&mut self, _enabled: bool) {}
+    /// Update the pool spill destination level and measured restore rate.
+    fn set_pool_spill_policy(&mut self, _policy: Option<PoolSpillPolicy>) {}
+    /// Whether a local record is eligible to spill to the pool under the active policy.
+    fn spill_eligible_pool(&self, _key: PrefixKey) -> bool {
+        true
+    }
+    /// Whether a local record is already acknowledged as persisted in the pool.
+    fn persisted_in_pool(&self, _key: PrefixKey) -> bool {
+        false
+    }
+    /// Whether a local record is stored in packed (compressed) representation.
+    fn record_is_packed(&self, _key: PrefixKey) -> bool {
+        false
+    }
     /// Records the last local tier wants to move to the manager, coldest first.
     /// Each stays in place until [`TierStore::retired`] reports its move.
     fn take_retiring(&mut self) -> Vec<Retiring> {
@@ -410,8 +487,15 @@ pub trait TierStore: HostStore {
     fn retirement_predecessor(&self, _key: PrefixKey, _candidates: bool) -> Option<Retiring> {
         None
     }
-    /// The move of a retiring record ended.
-    fn retired(&mut self, _key: PrefixKey, _tier: PoolTier, _how: Retirement) {}
+    /// The move of a retiring record ended after offering `offered` to the manager.
+    fn retired(
+        &mut self,
+        _key: PrefixKey,
+        _tier: PoolTier,
+        _how: Retirement,
+        _offered: &[Retiring],
+    ) {
+    }
 }
 
 /// Bytes per second assumed for a tier before its first transfers are measured.
@@ -419,6 +503,14 @@ pub const INITIAL_MEMORY_RATE: f64 = 20e9;
 pub const INITIAL_STAGED_DISK_RATE: f64 = 3e9;
 /// Prefill tokens per second assumed before the worker supplies a measurement.
 pub const INITIAL_PREFILL_RATE: f64 = 8000.0;
+
+/// A restore is worthwhile when its transfer (plus any accumulated wait)
+/// takes less than half the GPU prefill time it replaces.
+pub fn worth_restore(transfer_seconds: f64, prefill_saved_seconds: f64) -> bool {
+    transfer_seconds.is_finite()
+        && prefill_saved_seconds.is_finite()
+        && transfer_seconds < 0.5 * prefill_saved_seconds
+}
 
 /// A fetch is worthwhile when the transfer takes less than half the prefill it replaces.
 pub fn worth_fetching(hit: &HostHit, prefill_tokens_per_second: f64) -> bool {
@@ -435,10 +527,39 @@ pub fn worth_transfer(
     estimated_seconds: f64,
     prefill_tokens_per_second: f64,
 ) -> bool {
-    if !estimated_seconds.is_finite() || !prefill_tokens_per_second.is_finite() {
+    if !prefill_tokens_per_second.is_finite() {
         return false;
     }
-    estimated_seconds < 0.5 * gained_tokens as f64 / prefill_tokens_per_second.max(1.0)
+    worth_restore(
+        estimated_seconds,
+        gained_tokens as f64 / prefill_tokens_per_second.max(1.0),
+    )
+}
+
+/// Whether persisting a checkpoint whose standalone restore takes `transfer_seconds`
+/// beats half of its saved GPU prefill time (`prefill_saved_ns`).
+/// `prefill_saved_ns == 0` disables the gate (unpriced).
+pub fn standalone_spill_profitable(transfer_seconds: f64, prefill_saved_ns: u64) -> bool {
+    if prefill_saved_ns == 0 {
+        return true;
+    }
+    worth_restore(transfer_seconds, prefill_saved_ns as f64 * 1e-9)
+}
+
+/// Whether persisting a shared fork prefix once as a parent saves net write bytes
+/// compared with duplicating its `pages` across `child_paths` independent roots.
+pub fn fork_dedup_profitable(
+    pages: u64,
+    child_paths: u32,
+    page_record_bytes: u64,
+    row_record_bytes: u64,
+) -> bool {
+    pages > 0
+        && child_paths >= 2
+        && (u64::from(child_paths) - 1)
+            .saturating_mul(pages)
+            .saturating_mul(page_record_bytes)
+            > row_record_bytes
 }
 
 #[cfg(test)]
@@ -458,6 +579,7 @@ mod tests {
             pages: 125,
             bytes: 1 << 30,
             tier: Tier::Dram,
+            pooled: false,
             estimated_seconds: 0.4,
             chain: index::Match {
                 key,
@@ -475,5 +597,56 @@ mod tests {
         assert!(!worth_fetching(&slow, 8000.0));
         assert!(!worth_transfer(8000, 0.1, f64::NAN));
         assert!(!worth_transfer(8000, f64::NAN, 8000.0));
+        assert!(worth_restore(0.49, 1.0));
+        assert!(!worth_restore(0.50, 1.0));
+        assert!(!worth_restore(0.1, f64::INFINITY));
+        assert!(!worth_restore(f64::NAN, 1.0));
+    }
+
+    #[test]
+    fn spill_profitability_predicates_and_policy_hysteresis() {
+        // `prefill_saved_ns == 0` disables the gate (unpriced).
+        assert!(standalone_spill_profitable(10.0, 0));
+        assert!(standalone_spill_profitable(f64::NAN, 0));
+        // With positive `prefill_saved_ns`, transfer must beat half the saved prefill time.
+        assert!(standalone_spill_profitable(0.049, 100_000_000));
+        assert!(!standalone_spill_profitable(0.050, 100_000_000));
+        assert!(!standalone_spill_profitable(0.080, 100_000_000));
+        assert!(!standalone_spill_profitable(f64::NAN, 100_000_000));
+        assert!(!standalone_spill_profitable(f64::INFINITY, 100_000_000));
+
+        // Fork dedup requires pages > 0, child_paths >= 2, and strict net write savings.
+        assert!(!fork_dedup_profitable(0, 100, 16384, 4096));
+        assert!(!fork_dedup_profitable(8, 1, 905_216, 122_014_720));
+        // qwen38-tp1 geometry: 8 pages * 905,216 B vs 122,014,720 B row -> breaks even at 18 children.
+        assert!(!fork_dedup_profitable(8, 17, 905_216, 122_014_720));
+        assert!(fork_dedup_profitable(8, 18, 905_216, 122_014_720));
+        // deepseek41 geometry: 8 pages * 135,168 B vs 3,043,840 B row -> breaks even at 4 children.
+        assert!(!fork_dedup_profitable(8, 3, 135_168, 3_043_840));
+        assert!(fork_dedup_profitable(8, 4, 135_168, 3_043_840));
+        // Exact equality does not promote.
+        assert!(!fork_dedup_profitable(1, 4, 16_384, 49_152));
+        assert!(fork_dedup_profitable(1, 5, 16_384, 49_152));
+
+        // PoolSpillPolicy hysteresis ignores <5% rate jitter and triggers on >=5% or level change.
+        let base = PoolSpillPolicy {
+            level: crate::levels::Level::RemoteNvme,
+            rate_bytes_per_sec: 1_000_000_000.0,
+        };
+        assert!(!PoolSpillPolicy {
+            rate_bytes_per_sec: 1_049_000_000.0,
+            ..base
+        }
+        .materially_differs_from(&base));
+        assert!(PoolSpillPolicy {
+            rate_bytes_per_sec: 1_050_000_000.0,
+            ..base
+        }
+        .materially_differs_from(&base));
+        assert!(PoolSpillPolicy {
+            level: crate::levels::Level::HostNvme,
+            ..base
+        }
+        .materially_differs_from(&base));
     }
 }

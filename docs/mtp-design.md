@@ -420,15 +420,37 @@ are ready.
 
 While a grammar-constrained request is inside an open reasoning region declared
 by its output envelope (including reasoning opened after a constrained recipient
-or content-header frame), the runtime runs without device grammar masks so the
-request uses full speculative widths and two-frame executor pipelining without a
-feedback barrier. On completion, the runtime validates each emitted token
-against the request grammar on the host without recomputing the full vocabulary
-mask. When a token closes reasoning or is rejected by the grammar, the runtime
-suppresses any trailing overshoot tokens in that burst, cancels the live slot so
-any queued second frame drains without emitting output or publishing a terminal
-snapshot, syncs the vocabulary mask at the exact boundary prefix, and readmits
-the continuation with device grammar masking enabled.
+or content-header frame), the runtime validates each emitted token against the
+request grammar on the host without recomputing the full vocabulary mask. On
+non-speculative models, the request keeps a step-level feedback barrier with
+device `GrammarEnabled` active and a cached all-ones mask during open
+reasoning, and toggles the synced vocabulary mask in place on the live slot
+when reasoning closes or re-opens without thinking-budget expansion (or
+publishes and restores a terminal checkpoint when thinking-budget expansion
+applies). On speculative models, open reasoning runs
+without device grammar masks so the request uses full speculative widths and
+two-frame executor pipelining without a feedback barrier:
+
+- When a token closes reasoning (or re-opens reasoning) with no burst
+  overshoot, no queued second frame, and no thinking-budget expansion, cores
+  whose sampling graphs bind `ValueSource::GrammarEnabled` toggle the
+  scheduler's grammar constraint, device `GrammarEnabled`, and vocabulary mask
+  in place on the live slot.
+- When reasoning closes or re-opens with no burst overshoot on a speculative
+  core whose sampling graphs do not bind `ValueSource::GrammarEnabled` (or when
+  a thinking-budget expansion applies or a single second frame is already in
+  flight), the runtime pauses further scheduling for that slot while any
+  in-flight frame drains. If the drained frame stays at or below the exact
+  boundary length (`consumed_tokens <= exact_len`), Helios publishes an
+  immutable terminal checkpoint (`Snapshot` -> `finish`) and readmits the
+  continuation via `Restore` (`Prefill(1)` or `Resume`) with the updated
+  grammar mode, preserving live KV and recurrent state.
+- When a burst overshoots the boundary, a draining second frame consumes past
+  the boundary, or the host grammar rejects a token, the runtime suppresses any
+  trailing overshoot tokens, cancels the live slot so queued work drains
+  without publishing a terminal snapshot, syncs the vocabulary mask at the
+  exact boundary prefix, and readmits the continuation with device grammar
+  masking enabled.
 
 Host-evaluated custom stops (stop strings and stop token sequences) participate
 in multi-token speculative rounds and two-frame executor pipelining without a

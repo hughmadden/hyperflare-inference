@@ -156,7 +156,7 @@ pub struct Win {
     pub offset: u64,
     pub phase: Phase,
     /// A window allocated on its own (streaming claims).
-    pub extent: Option<std::sync::Arc<Extent>>,
+    pub extent: Option<crate::store::WindowHold>,
     /// Readers that must finish with the window before it is free, one bit per accessor:
     /// bit 0 is the requester's session (or its own leg), bit `r` the leg of rank `r`.
     pub readers: u64,
@@ -634,9 +634,12 @@ impl Core {
         ) else {
             return refuse(self, v2::ClaimReason::ChainGap);
         };
+        let source_mp = matches!(source, SourceId::Instance(_))
+            && self.sessions[&source_sid].ranks.is_some();
+        let packed_caps = super::core::packed_caps(&self.sessions, sid, source_mp);
         if walk.nodes.iter().any(|n| {
             !flare_selene::shared::packed::permits_holding(
-                self.sessions[&sid].codec.as_ref(),
+                packed_caps,
                 n.packed,
                 &n.required_profiles,
             )
@@ -913,10 +916,11 @@ impl Core {
             Ok(GetAnswer::Leased {
                 windows, packed, ..
             }) => {
-                let caps = self
-                    .sessions
-                    .get(&claim.requester_sid)
-                    .and_then(|s| s.codec.as_ref());
+                let caps = super::core::packed_caps(
+                    &self.sessions,
+                    claim.requester_sid,
+                    claim.mp.req.layout.world() > 1 || claim.mp.src.layout.world() > 1,
+                );
                 if packed.iter().flatten().any(|offer| {
                     !flare_selene::shared::packed::permits_offer(caps, offer)
                 }) {
@@ -1168,7 +1172,7 @@ impl Core {
             return bad(self, v2::ClaimReason::RequesterLost);
         };
         let any_packed = ack.records.iter().any(|record| record.packed.is_some());
-        if any_packed && descriptor.ranks.len() >= 2 {
+        if any_packed && (claim.mp.req.layout.world() > 1 || claim.mp.src.layout.world() > 1) {
             return bad(self, v2::ClaimReason::CopyError);
         }
         if !any_packed && claim.retained {
@@ -1378,7 +1382,7 @@ impl Core {
                 match staging.allocate(length) {
                     Some(extent) => {
                         claim.windows[index].offset = extent.offset() as u64;
-                        claim.windows[index].extent = Some(std::sync::Arc::new(extent));
+                        claim.windows[index].extent = Some(std::sync::Arc::new(extent).into());
                     }
                     None => {
                         starved = true;
@@ -2086,7 +2090,8 @@ impl Core {
         {
             claim.block = None;
         }
-        if requester_ok && claim.manager.is_some() {
+        let from_store = claim.manager.is_some();
+        if requester_ok && from_store {
             self.store_release_transfer(key);
         }
     }
@@ -2458,7 +2463,7 @@ mod tests {
         use crate::pool::{
             core::OpenPeer,
             mp::PutMp,
-            store_bridge::{Link, PutPhase, PutRec, StoreHandle},
+            store_bridge::{Link, PutPhase, PutRec},
         };
         use std::process::{Command, Stdio};
 
@@ -2514,9 +2519,9 @@ mod tests {
         let key = delivered(&mut core);
         let window = &mut core.claims.get_mut(&key).unwrap().windows[0];
         window.phase = Phase::RequesterRead;
-        window.extent = Some(std::sync::Arc::new(
-            core.staging.allocate(6 * 4096).unwrap(),
-        ));
+        window.extent = Some(
+            std::sync::Arc::new(core.staging.allocate(6 * 4096).unwrap()).into(),
+        );
         core.get_answer(key, Ok(GetAnswer::Done));
         core.finish(key, v2::ClaimState::Failed, v2::ClaimReason::Cancelled);
         let link = Link {
@@ -2532,7 +2537,13 @@ mod tests {
                 transfer: 2,
                 pending_windows: 0,
                 remaining: 0,
-                windows: [(0, std::sync::Arc::new(core.staging.allocate(4096).unwrap()))].into(),
+                windows: [(
+                    0,
+                    crate::store::WindowHold::new(std::sync::Arc::new(
+                        core.staging.allocate(4096).unwrap(),
+                    )),
+                )]
+                .into(),
                 parties: vec![Participant {
                     owner: Owner::Proc(process),
                     source: true,
@@ -2558,7 +2569,7 @@ mod tests {
             },
         );
         let (commands, mut received) = mpsc::channel(64);
-        core.store = Some(StoreHandle {
+        core.store = Some(crate::pool::store_bridge::StoreHandle {
             commands,
             next_connection: 7,
             next_transfer: 0,
@@ -3074,7 +3085,7 @@ mod tests {
             }];
             claim.windows[0].phase = Phase::RequesterRead;
             claim.windows[0].readers = 1;
-            claim.windows[0].extent = Some(extent);
+            claim.windows[0].extent = Some(extent.into());
         }
         core.channels.insert(77, ChanOwner::Claim(key));
 
@@ -3101,5 +3112,131 @@ mod tests {
         assert_eq!(window.phase, Phase::Free);
         assert!(window.extent.is_none());
         assert_eq!(core.staging.used(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn final_store_window_release_notifies_store() {
+        let (mut core, _out) = core();
+        let key = delivered(&mut core);
+        let (commands, mut received) = mpsc::channel(16);
+        let window_released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        core.store = Some(crate::pool::store_bridge::StoreHandle {
+            commands: commands.clone(),
+            next_connection: 1,
+            next_transfer: 0,
+        });
+        let store_hold = std::sync::Arc::new(core.staging.allocate(4096).unwrap());
+        let make_hold = || {
+            crate::store::WindowHold::with_release(
+                std::sync::Arc::clone(&store_hold),
+                crate::store::WindowReleaseSignal::for_test(
+                    std::sync::Arc::clone(&window_released),
+                    commands.clone(),
+                ),
+            )
+        };
+        {
+            let claim = core.claims.get_mut(&key).unwrap();
+            let mut second_plan = claim.windows[0].plan;
+            second_plan.index = 1;
+            claim.windows[0].phase = Phase::RequesterRead;
+            claim.windows[0].readers = 1;
+            claim.windows[0].extent = Some(make_hold());
+            claim.windows.push(Win {
+                packed: None,
+                plan: second_plan,
+                region: v2::Region::Arena as i32,
+                offset: 0,
+                phase: Phase::RequesterRead,
+                extent: Some(make_hold()),
+                readers: 1,
+                writers: 0,
+                stated: Vec::new(),
+                arrived: false,
+            });
+            claim.manager.as_mut().unwrap().pending = 2;
+        }
+        assert_eq!(std::sync::Arc::strong_count(&store_hold), 3);
+
+        // Dropping the first window signals the store while the second window still references
+        // the extent; clearing the coalesced flag mirrors a store pump between releases.
+        core.reader_done(key, 0, 0);
+        assert_eq!(std::sync::Arc::strong_count(&store_hold), 2);
+        assert!(window_released.swap(false, std::sync::atomic::Ordering::SeqCst));
+        assert!(matches!(
+            received.try_recv(),
+            Ok(crate::store::StoreCommand::WindowReleased)
+        ));
+
+        // Dropping the final window decrements strong_count to 1 and signals the store again.
+        core.reader_done(key, 1, 0);
+        assert_eq!(std::sync::Arc::strong_count(&store_hold), 1);
+        assert!(window_released.swap(false, std::sync::atomic::Ordering::SeqCst));
+        assert!(matches!(
+            received.try_recv(),
+            Ok(crate::store::StoreCommand::WindowReleased)
+        ));
+        assert!(received.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn late_get_answer_ready_on_terminal_claim_notifies_store() {
+        let (mut core, _out) = core();
+        let key = delivered(&mut core);
+        let (commands, mut received) = mpsc::channel(1);
+        let window_released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        core.store = Some(crate::pool::store_bridge::StoreHandle {
+            commands: commands.clone(),
+            next_connection: 1,
+            next_transfer: 0,
+        });
+        core.finish(key, v2::ClaimState::Failed, v2::ClaimReason::Cancelled);
+        assert!(core.claims[&key].is_terminal());
+
+        let store_hold = std::sync::Arc::new(core.staging.allocate(4096).unwrap());
+        let make_grant = |index| crate::store::WindowGrant {
+            hold: crate::store::WindowHold::with_release(
+                std::sync::Arc::clone(&store_hold),
+                crate::store::WindowReleaseSignal::for_test(
+                    std::sync::Arc::clone(&window_released),
+                    commands.clone(),
+                ),
+            ),
+            transfer: 1,
+            index,
+            record: 0,
+            packed: None,
+            record_offset: 0,
+            length: 4096,
+            region: v2::Region::Arena as i32,
+            offset: 0,
+            page_first: 0,
+            page_count: 1,
+            row: false,
+        };
+        let grant = make_grant(0);
+        assert_eq!(std::sync::Arc::strong_count(&store_hold), 2);
+        core.get_answer(key, Ok(GetAnswer::Ready(grant)));
+        assert_eq!(std::sync::Arc::strong_count(&store_hold), 1);
+        assert!(window_released.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(matches!(
+            received.try_recv(),
+            Ok(crate::store::StoreCommand::WindowReleased)
+        ));
+
+        // Even when the bounded command channel is full, the coalesced flag records the release
+        // when a late `GetAnswer::Ready` drops on a terminal claim.
+        window_released.store(false, std::sync::atomic::Ordering::SeqCst);
+        commands.try_send(crate::store::StoreCommand::Tick).unwrap();
+        core.get_answer(key, Ok(GetAnswer::Ready(make_grant(1))));
+        assert_eq!(std::sync::Arc::strong_count(&store_hold), 1);
+        assert!(
+            window_released.load(std::sync::atomic::Ordering::SeqCst),
+            "coalesced flag must be set even when command queue is full"
+        );
+        assert!(matches!(
+            received.try_recv(),
+            Ok(crate::store::StoreCommand::Tick)
+        ));
     }
 }

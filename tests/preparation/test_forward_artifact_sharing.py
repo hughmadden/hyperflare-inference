@@ -127,7 +127,7 @@ class _CompilerMetadata:
 
 
 class _Artifact:
-    def __init__(self, execute):
+    def __init__(self, execute, payload=b""):
         from inspect import signature
         from types import SimpleNamespace
 
@@ -145,12 +145,13 @@ class _Artifact:
             runtime_env=SimpleNamespace(closure=()), guard_manager=GuardManagerWrapper(root=guards),
             compiled_fn=backend, guards_state=b"portable guards", compiler_graph=_CompilerMetadata())
         self.fn = execute
+        self.payload = payload
 
     def __call__(self, owner):
         self.fn(owner)
 
     def save_compiled_function(self, path):
-        assert Path(path).exists()
+        Path(path).write_bytes(self.payload)
 
 
 def _replace_gpu_preparation():
@@ -258,7 +259,7 @@ def _lending_rank(rank, world, store, root, outcome, lifecycle=None, fail_shutdo
             compile_pool.compiler_resources = lambda *args, **kwargs: compile_pool.CompilerResources(
                 int(capacity), 40 << 30, 16, 32 << 30, 8 << 30)
         aot.ForwardCache._load = lambda self, forward, path, required=False, before_run=None: aot.BoundForward(
-            _Artifact(lambda owner: None), forward, True)
+            _Artifact(lambda owner: None, Path(path).read_bytes()), forward, True)
         aot.ForwardCache._allocation_sizes = lambda self, path: ()
         dist.init_process_group("gloo", init_method=f"file://{store}", rank=rank, world_size=world)
         cache = aot.ForwardCache.__new__(aot.ForwardCache)

@@ -318,6 +318,7 @@ pub fn serve(config: Config, stop: Arc<AtomicBool>) -> Result<()> {
         ))
     })?;
     let (commands, receiver) = mpsc::channel::<StoreCommand>(64);
+    store.set_wakeup(commands.clone());
     // Instances on other hosts copy through the data channel, which binds before the
     // pool exists so a taken port fails startup.
     let (channel, channel_events) = match config.data_address()? {

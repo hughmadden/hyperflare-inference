@@ -77,7 +77,10 @@ use super::{
     wire::{PackedOffer, RankPlanes},
 };
 use prost::Message;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 pub const MAGIC: [u8; 8] = *b"FLARECKP";
 /// Header version byte for raw records (packed codec records use `packed::REVISION = 4`).
@@ -352,21 +355,45 @@ impl Header {
     }
 
     /// Read only metadata. A corrupt length never allocates more than the directory bound.
+    ///
+    /// May read ahead past the end of the metadata to cover small packed directories in one
+    /// syscall; callers must not rely on the reader cursor position after this returns.
     pub fn read_metadata(mut file: impl io::Read) -> io::Result<Vec<u8>> {
-        let mut bytes = vec![0; HEADER_BYTES];
-        file.read_exact(&mut bytes)?;
-        if bytes[..8] == MAGIC && bytes[8..12] == packed::REVISION.to_le_bytes() {
-            let size = u32::from_le_bytes(bytes[181..185].try_into().unwrap()) as usize;
+        // One read covers the fixed 4 KiB header plus a typical v4 directory.
+        let mut buf = [0u8; HEADER_BYTES + 4096];
+        let mut filled = 0;
+        while filled < HEADER_BYTES {
+            match file.read(&mut buf[filled..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "failed to fill whole buffer",
+                    ));
+                }
+                Ok(n) => filled += n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        if buf[..8] == MAGIC && buf[8..12] == packed::REVISION.to_le_bytes() {
+            let size = u32::from_le_bytes(buf[181..185].try_into().unwrap()) as usize;
             if size == 0 || size > packed::MAX_DIRECTORY {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "invalid v4 directory length",
                 ));
             }
-            bytes.resize(HEADER_BYTES + size, 0);
-            file.read_exact(&mut bytes[HEADER_BYTES..])?;
+            let total = HEADER_BYTES + size;
+            if filled >= total {
+                return Ok(buf[..total].to_vec());
+            }
+            let mut bytes = Vec::with_capacity(total);
+            bytes.extend_from_slice(&buf[..filled]);
+            bytes.resize(total, 0);
+            file.read_exact(&mut bytes[filled..])?;
+            return Ok(bytes);
         }
-        Ok(bytes)
+        Ok(buf[..HEADER_BYTES].to_vec())
     }
 
     fn version_for_sizes(ranks: &[RankSizes]) -> u32 {
@@ -1112,6 +1139,58 @@ impl DirectoryLock {
     }
 }
 
+const PARALLEL_SCAN_THRESHOLD: usize = 64;
+const PARALLEL_SCAN_CHUNK: usize = 8;
+const MAX_SCAN_WORKERS: usize = 16;
+
+/// Map `f` over `items` in bounded parallel chunks when large enough to amortize
+/// thread spawn overhead, preserving the input order with zero `unsafe`.
+pub(crate) fn par_map<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(items: &[T], f: F) -> Vec<R> {
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(1, MAX_SCAN_WORKERS)
+        .min(items.len().div_ceil(PARALLEL_SCAN_CHUNK));
+    if items.len() < PARALLEL_SCAN_THRESHOLD || workers <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let worker = || {
+        let mut out = Vec::new();
+        loop {
+            let start = next.fetch_add(PARALLEL_SCAN_CHUNK, Ordering::Relaxed);
+            if start >= items.len() {
+                break;
+            }
+            let end = (start + PARALLEL_SCAN_CHUNK).min(items.len());
+            for (offset, item) in items[start..end].iter().enumerate() {
+                out.push((start + offset, f(item)));
+            }
+        }
+        out
+    };
+    let mut ordered = Vec::with_capacity(items.len());
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (1..workers)
+            .filter_map(|_| {
+                std::thread::Builder::new()
+                    .name("flare-scan".into())
+                    .spawn_scoped(scope, worker)
+                    .ok()
+            })
+            .collect();
+        ordered.extend(worker());
+        for handle in handles {
+            ordered.extend(
+                handle
+                    .join()
+                    .unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
+            );
+        }
+    });
+    ordered.sort_unstable_by_key(|(idx, _)| *idx);
+    ordered.into_iter().map(|(_, value)| value).collect()
+}
+
 /// Read every record header in `directory`, delete temporary files, files
 /// whose header or name is invalid or belongs to another identity, fingerprint,
 /// or layout, and records whose parent is missing together with their
@@ -1141,7 +1220,7 @@ pub fn scan(
             error,
         )
     })?;
-    let mut records = Vec::new();
+    let mut candidates = Vec::new();
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
@@ -1157,33 +1236,43 @@ pub fn scan(
         let Some(name) = name.to_str() else {
             continue;
         };
-        let path = entry.path();
-        let metadata = match fs::symlink_metadata(&path) {
+        let is_tmp = name.starts_with('.') && name.ends_with(".tmp");
+        if !is_tmp && !name.ends_with(SUFFIX) {
+            continue;
+        }
+        candidates.push((entry.path(), name.to_owned(), is_tmp));
+    }
+    let outcomes = par_map(&candidates, |(path, name, is_tmp)| {
+        let metadata = match fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Inspection::Absent,
             Err(error) => {
-                return Err(io_failure(
+                return Inspection::Unreadable(io_failure(
                     format!("inspect record file {}", path.display()),
                     error,
                 ));
             }
         };
         if !metadata.is_file() {
-            continue;
+            return Inspection::Absent;
         }
-        if name.starts_with('.') && name.ends_with(".tmp") {
-            remove(&path)?;
-            continue;
+        if *is_tmp {
+            return Inspection::Invalid;
         }
-        if !name.ends_with(SUFFIX) {
-            continue;
-        }
-        match inspect(&path, name, &metadata, identity, fingerprint, page_tokens, ranks) {
+        inspect(path, name, &metadata, identity, fingerprint, page_tokens, ranks)
+    });
+    let mut records = Vec::new();
+    let mut removals = Vec::new();
+    for ((path, _, _), outcome) in candidates.into_iter().zip(outcomes) {
+        match outcome {
             Inspection::Record(scanned) => records.push(scanned),
-            Inspection::Absent => {}
-            Inspection::Invalid => remove(&path)?,
+            Inspection::Invalid => removals.push(path),
             Inspection::Unreadable(error) => return Err(error),
+            Inspection::Absent => {}
         }
+    }
+    for path in removals {
+        remove(&path)?;
     }
     remove_orphans(records)
 }
@@ -2336,5 +2425,317 @@ mod tests {
         raw[off + 16..off + 24].copy_from_slice(&full_len.to_le_bytes());
         raw[HEADER_BYTES..].copy_from_slice(&dir);
         assert!(Header::decode(&raw).is_err());
+    }
+
+    fn packed_header(geometry: &[CacheGeometry], consumed_tokens: u64, parent: Option<u64>) -> Header {
+        use crate::shared::wire::{
+            PackedUnit,
+            packed_unit::{Kind, Representation},
+        };
+        let base = header(geometry, consumed_tokens, parent);
+        let first_page = parent.map_or(0, |p| p / base.page_tokens);
+        let mut units = Vec::new();
+        for offset in 0..u64::from(base.tail_pages) {
+            for (rank_idx, rank_sizes) in base.ranks.iter().enumerate() {
+                units.push(PackedUnit {
+                    kind: Kind::Page as i32,
+                    logical_index: first_page + offset,
+                    stored_rank: rank_idx as u32,
+                    representation: Representation::Packet as i32,
+                    profile: vec![0x42; 32],
+                    original_length: rank_sizes.page_record_bytes(),
+                    stored_length: 256,
+                    replicas: Vec::new(),
+                    stored_crc: 11,
+                    original_crc: 22,
+                    raw_xxh3: 0,
+                });
+            }
+        }
+        for (rank_idx, rank_sizes) in base.ranks.iter().enumerate() {
+            units.push(PackedUnit {
+                kind: Kind::Row as i32,
+                logical_index: 0,
+                stored_rank: rank_idx as u32,
+                representation: Representation::Packet as i32,
+                profile: vec![0x42; 32],
+                original_length: rank_sizes.row_record_bytes(),
+                stored_length: 256,
+                replicas: Vec::new(),
+                stored_crc: 33,
+                original_crc: 44,
+                raw_xxh3: 0,
+            });
+        }
+        base.with_packed(PackedOffer { first_page, units }).unwrap()
+    }
+
+    #[test]
+    fn read_metadata_uses_single_read_for_v3_and_small_v4_and_handles_large_v4() {
+        struct CountingReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            max_chunk: usize,
+            reads: usize,
+            interrupt_once: bool,
+        }
+        impl io::Read for CountingReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.reads += 1;
+                if self.interrupt_once {
+                    self.interrupt_once = false;
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "eintr"));
+                }
+                let avail = self.data.len() - self.pos;
+                let n = avail.min(buf.len()).min(self.max_chunk);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        let read_with = |data: &[u8], max_chunk: usize, interrupt_once: bool| {
+            let mut r = CountingReader {
+                data,
+                pos: 0,
+                max_chunk,
+                reads: 0,
+                interrupt_once,
+            };
+            let meta = Header::read_metadata(&mut r).unwrap();
+            (meta, r.reads)
+        };
+
+        let geometry = geometries().remove(0);
+
+        // v3: 1 read covers HEADER_BYTES
+        let v3 = header(&geometry, 200, None);
+        let mut v3_file = v3.encode().unwrap().to_vec();
+        v3_file.extend_from_slice(&vec![0xAB; 8192]);
+        let (meta, reads) = read_with(&v3_file, usize::MAX, false);
+        assert_eq!(reads, 1);
+        assert_eq!(meta.len(), HEADER_BYTES);
+        assert_eq!(Header::decode(&meta).unwrap(), v3);
+
+        // Small v4 (directory <= 4096 bytes): 1 read covers header + directory
+        let v4_small = packed_header(&geometry, 200, None);
+        let small_meta = v4_small.packed_metadata().unwrap();
+        assert!(small_meta.len() > HEADER_BYTES && small_meta.len() <= HEADER_BYTES + 4096);
+        let mut small_file = small_meta.clone();
+        small_file.extend_from_slice(&vec![0xCD; 8192]);
+        let (meta, reads) = read_with(&small_file, usize::MAX, false);
+        assert_eq!(reads, 1);
+        assert_eq!(meta, small_meta);
+        assert_eq!(Header::decode(&meta).unwrap(), v4_small);
+
+        // Large v4 (directory > 4096 bytes): falls back cleanly to 2 reads
+        let v4_large = packed_header(&geometry, 64 * 80, None);
+        let large_meta = v4_large.packed_metadata().unwrap();
+        assert!(large_meta.len() > HEADER_BYTES + 4096);
+        let mut large_file = large_meta.clone();
+        large_file.extend_from_slice(&vec![0xEF; 4096]);
+        let (meta, reads) = read_with(&large_file, usize::MAX, false);
+        assert_eq!(reads, 2);
+        assert_eq!(meta, large_meta);
+        assert_eq!(Header::decode(&meta).unwrap(), v4_large);
+
+        // Short-reading stream (37 bytes/read) decodes both v3 and v4 identically
+        assert_eq!(read_with(&v3_file, 37, false).0, v3_file[..HEADER_BYTES]);
+        assert_eq!(read_with(&small_file, 37, false).0, small_meta);
+
+        // One-shot EINTR is retried cleanly without failing the header read
+        let (meta, reads) = read_with(&small_file, usize::MAX, true);
+        assert_eq!(meta, small_meta);
+        assert_eq!(reads, 2);
+
+        // Truncated < HEADER_BYTES -> UnexpectedEof
+        let err = Header::read_metadata(&v3_file[..HEADER_BYTES - 1]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        // Truncated v4 directory -> UnexpectedEof
+        let err = Header::read_metadata(&small_meta[..small_meta.len() - 1]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        // Invalid v4 directory length (0 and > MAX_DIRECTORY) -> InvalidData
+        let mut bogus = small_meta.clone();
+        bogus[181..185].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(Header::read_metadata(&bogus[..]).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        bogus[181..185].copy_from_slice(&((packed::MAX_DIRECTORY as u32) + 1).to_le_bytes());
+        assert_eq!(Header::read_metadata(&bogus[..]).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn parallel_scan_handles_large_mixed_v3_v4_directory_deterministically() {
+        let directory = std::env::temp_dir().join(format!(
+            "flare-record-parallel-scan-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        let lock = crate::testing::directory_lock(&directory).unwrap();
+        let geometry = geometries().remove(0);
+
+        let mut expected = Vec::new();
+        // 100 valid v3 records in 20 chains of length 5
+        for chain in 0u64..20 {
+            let mut prev = None;
+            for step in 1u64..=5 {
+                let tokens = (chain * 10 + step) * 64;
+                let h = header(&geometry, tokens, prev);
+                write_record(&directory, &h, &file_name(&h.key), h.length_with_row());
+                expected.push(h.clone());
+                prev = Some(tokens);
+            }
+        }
+        // 40 valid v4 packed records in 10 chains of length 4
+        for chain in 0u64..10 {
+            let mut prev = None;
+            for step in 1u64..=4 {
+                let tokens = (300 + chain * 10 + step) * 64;
+                let h = packed_header(&geometry, tokens, prev);
+                let path = directory.join(file_name(&h.key));
+                let mut file = File::create(&path).unwrap();
+                file.write_all(&h.packed_metadata().unwrap()).unwrap();
+                file.set_len(h.length_with_row()).unwrap();
+                expected.push(h);
+                prev = Some(tokens);
+            }
+        }
+        assert!(expected.len() >= PARALLEL_SCAN_THRESHOLD * 2);
+
+        let mut deleted = Vec::new();
+        // 12 .tmp files
+        for i in 0u64..12 {
+            let path = directory.join(temporary_name(&key(50_000 + i * 64, i as u8)));
+            fs::write(&path, b"pending").unwrap();
+            deleted.push(path);
+        }
+        // 10 truncated .ckpt files
+        for i in 0u64..10 {
+            let h = header(&geometry, (600 + i) * 64, None);
+            let path = write_record(&directory, &h, &file_name(&h.key), h.row_segment - 1);
+            deleted.push(path);
+        }
+        // 10 bogus-header .ckpt files
+        for i in 0u64..10 {
+            let path = directory.join(format!("bogus-{i}.ckpt"));
+            fs::write(&path, b"not a valid header").unwrap();
+            deleted.push(path);
+        }
+        // 6 wrong-identity .ckpt files
+        for i in 0u64..6 {
+            let mut h = header(&geometry, (700 + i) * 64, None);
+            h.identity = [9; 32];
+            deleted.push(write_record(&directory, &h, &file_name(&h.key), h.length_with_row()));
+        }
+        // 10 cascading orphans (missing root at 800 * 64)
+        for i in 1u64..=10 {
+            let h = header(&geometry, (800 + i) * 64, Some((800 + i - 1) * 64));
+            deleted.push(write_record(&directory, &h, &file_name(&h.key), h.length_with_row()));
+        }
+        // Foreign file, subdirectory, and symlinks (dangling and live) must survive untouched.
+        let foreign = directory.join("README");
+        fs::write(&foreign, b"keep").unwrap();
+        let subdir = directory.join("nested.ckpt");
+        fs::create_dir(&subdir).unwrap();
+        #[cfg(unix)]
+        let link = directory.join(file_name(&key(999 * 64, 9)));
+        #[cfg(unix)]
+        symlink("/nonexistent/target.ckpt", &link).unwrap();
+        #[cfg(unix)]
+        let live_link = directory.join(file_name(&key(998 * 64, 8)));
+        #[cfg(unix)]
+        symlink(&foreign, &live_link).unwrap();
+
+        expected.sort_by_key(|h| (h.key.consumed_tokens, h.key.digest));
+        let expected_names: Vec<_> = expected.iter().map(|h| file_name(&h.key)).collect();
+
+        let records = scan(
+            &lock,
+            &IDENTITY,
+            &FINGERPRINT,
+            geometry[0].page_tokens,
+            &rank_sizes(&geometry),
+        )
+        .unwrap();
+        assert_eq!(names(&records), expected_names);
+        assert_eq!(records.iter().filter(|r| r.header.packed.is_some()).count(), 40);
+        assert_eq!(records.iter().filter(|r| r.header.packed.is_none()).count(), 100);
+        for path in &deleted {
+            assert!(!path.exists(), "{} survived parallel scan", path.display());
+        }
+        assert!(foreign.exists());
+        assert!(subdir.is_dir());
+        #[cfg(unix)]
+        {
+            assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+            assert!(fs::symlink_metadata(&live_link).unwrap().is_symlink());
+        }
+
+        let again = scan(
+            &lock,
+            &IDENTITY,
+            &FINGERPRINT,
+            geometry[0].page_tokens,
+            &rank_sizes(&geometry),
+        )
+        .unwrap();
+        assert_eq!(again, records);
+
+        drop(lock);
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn parallel_scan_preserves_directory_on_unreadable_entry() {
+        // SAFETY: `geteuid` has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipping: file modes do not restrict the superuser");
+            return;
+        }
+        let directory = std::env::temp_dir().join(format!(
+            "flare-record-parallel-unreadable-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        let lock = crate::testing::directory_lock(&directory).unwrap();
+        let geometry = geometries().remove(0);
+
+        for i in 1u64..=70 {
+            let h = header(&geometry, i * 64, None);
+            write_record(&directory, &h, &file_name(&h.key), h.length_with_row());
+        }
+        let temp = directory.join(temporary_name(&key(90_000, 1)));
+        fs::write(&temp, b"pending").unwrap();
+        let bogus = directory.join("bogus-unreadable-sibling.ckpt");
+        fs::write(&bogus, b"not a valid header").unwrap();
+        let blocked = header(&geometry, 100 * 64, None);
+        let blocked_path = write_record(
+            &directory,
+            &blocked,
+            &file_name(&blocked.key),
+            blocked.length_with_row(),
+        );
+        fs::set_permissions(&blocked_path, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let error = scan(
+            &lock,
+            &IDENTITY,
+            &FINGERPRINT,
+            geometry[0].page_tokens,
+            &rank_sizes(&geometry),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(&file_name(&blocked.key)), "{error}");
+        assert!(blocked_path.exists());
+        assert!(temp.exists(), "temp file must not be deleted on unreadable scan failure");
+        assert!(bogus.exists(), "invalid file must not be deleted on unreadable scan failure");
+
+        fs::set_permissions(&blocked_path, fs::Permissions::from_mode(0o600)).unwrap();
+        drop(lock);
+        fs::remove_dir_all(&directory).unwrap();
     }
 }

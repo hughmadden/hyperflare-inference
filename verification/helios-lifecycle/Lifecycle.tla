@@ -8,6 +8,7 @@ Slots == {0, 1}
 Free == 0
 Live == 1
 Retiring == 2
+Paused == 3
 
 Members(mask) == CASE mask = 1 -> {0}
                   [] mask = 2 -> {1}
@@ -56,10 +57,25 @@ Complete(before, after) ==
                              IF s \in released THEN 0 ELSE before.lastUse[s]]]
 
 Cancel(before, after, slot) ==
-    /\ before.phase[slot] = Live
+    /\ before.phase[slot] \in {Live, Paused}
     /\ LET waiting == before.lastUse[slot] > before.completed
        IN after = [before EXCEPT !.phase[slot] = IF waiting THEN Retiring ELSE Free,
                                 !.lastUse[slot] = IF waiting THEN @ ELSE 0]
+
+PauseForPark(before, after, slot) ==
+    /\ before.phase[slot] = Live
+    /\ \E i \in 1..Len(before.queue) : slot \in before.queue[i].members
+    /\ after = [before EXCEPT !.phase[slot] = Paused]
+
+FinishForPark(before, after, slot) ==
+    /\ before.phase[slot] \in {Live, Paused}
+    /\ ~\E i \in 1..Len(before.queue) : slot \in before.queue[i].members
+    /\ after = [before EXCEPT !.phase[slot] = Live]
+
+ToggleGrammar(before, after, slot) ==
+    /\ before.phase[slot] = Live
+    /\ ~\E i \in 1..Len(before.queue) : slot \in before.queue[i].members
+    /\ after = before
 
 UnconfirmedDrain(before, after) == after = before
 ConfirmedDrain(before, after) ==
@@ -71,13 +87,16 @@ Next == (\E s \in Slots : Admit(state, state', s))
      \/ (\E mask \in 1..3, barrier \in 0..1 : Commit(state, state', mask, barrier))
      \/ Complete(state, state')
      \/ (\E s \in Slots : Cancel(state, state', s))
+     \/ (\E s \in Slots : PauseForPark(state, state', s))
+     \/ (\E s \in Slots : FinishForPark(state, state', s))
+     \/ (\E s \in Slots : ToggleGrammar(state, state', s))
      \/ UnconfirmedDrain(state, state')
      \/ ConfirmedDrain(state, state')
 
 WellTyped(st) ==
     /\ st.submitted \in 0..MaxSubmissions
     /\ st.completed \in 0..st.submitted
-    /\ st.phase \in [Slots -> {Free, Live, Retiring}]
+    /\ st.phase \in [Slots -> {Free, Live, Retiring, Paused}]
     /\ st.generation \in [Slots -> 1..MaxGeneration]
     /\ st.lastUse \in [Slots -> 0..st.submitted]
     /\ Len(st.queue) <= 2
@@ -152,6 +171,9 @@ AllowedEdge(edge) ==
          [] action[1] = 4 -> Cancel(before, after, action[2])
          [] action[1] = 5 -> UnconfirmedDrain(before, after)
          [] action[1] = 6 -> ConfirmedDrain(before, after)
+         [] action[1] = 7 -> PauseForPark(before, after, action[2])
+         [] action[1] = 8 -> FinishForPark(before, after, action[2])
+         [] action[1] = 9 -> ToggleGrammar(before, after, action[2])
          [] OTHER -> FALSE
 
 Spec == Init /\ [][Next]_state

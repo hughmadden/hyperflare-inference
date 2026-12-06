@@ -168,22 +168,13 @@ impl CopyEngineGate {
         })
     }
 
-    /// Wait until no peer-copy graph is active and this batch is permitted to run,
-    /// returning the active offload batch lease.
-    pub fn enter_offload_batch(&self) -> OffloadBatchGuard<'_> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let must_wait = |s: &State| {
-            s.peer_graphs_active > 0
-                || (s.peer_graphs_waiting > 0
-                    && !(s.turn == Turn::Offload && s.offload_wave_remaining > 0))
-        };
-        if must_wait(&state) {
-            state.offload_batches_waiting += 1;
-            while must_wait(&state) {
-                state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
-            }
-            state.offload_batches_waiting = state.offload_batches_waiting.saturating_sub(1);
-        }
+    fn offload_must_wait(s: &State) -> bool {
+        s.peer_graphs_active > 0
+            || (s.peer_graphs_waiting > 0
+                && !(s.turn == Turn::Offload && s.offload_wave_remaining > 0))
+    }
+
+    fn take_offload_lease(&self, state: &mut State) -> OffloadBatchGuard<'_> {
         if state.turn == Turn::Offload && state.offload_wave_remaining > 0 {
             state.offload_wave_remaining -= 1;
             if state.offload_wave_remaining == 0 {
@@ -192,6 +183,30 @@ impl CopyEngineGate {
         }
         state.offload_batches_active += 1;
         OffloadBatchGuard { gate: self }
+    }
+
+    /// Wait until no peer-copy graph is active and this batch is permitted to run,
+    /// returning the active offload batch lease.
+    pub fn enter_offload_batch(&self) -> OffloadBatchGuard<'_> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if Self::offload_must_wait(&state) {
+            state.offload_batches_waiting += 1;
+            while Self::offload_must_wait(&state) {
+                state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            state.offload_batches_waiting = state.offload_batches_waiting.saturating_sub(1);
+        }
+        self.take_offload_lease(&mut state)
+    }
+
+    /// Acquire an active offload batch lease immediately when no peer-copy graph blocks
+    /// entry; returns `None` without waiting or mutating wait/wave counters otherwise.
+    pub fn try_enter_offload_batch(&self) -> Option<OffloadBatchGuard<'_>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if Self::offload_must_wait(&state) {
+            return None;
+        }
+        Some(self.take_offload_lease(&mut state))
     }
 }
 
@@ -641,5 +656,46 @@ mod tests {
         );
         stop.store(true, Ordering::Release);
         peer.join().unwrap();
+    }
+
+    #[test]
+    fn try_enter_offload_batch_returns_none_without_blocking_or_burning_wave_tokens() {
+        let gate = Arc::new(CopyEngineGate::new());
+
+        // Active peer-copy graph blocks immediate entry without mutating waiting/wave state.
+        let peer = gate.enter_peer_graph().unwrap();
+        assert!(
+            gate.try_enter_offload_batch().is_none(),
+            "try_enter_offload_batch must return None while peer-copy graphs block entry"
+        );
+        {
+            let state = gate.state.lock().unwrap();
+            assert_eq!(state.offload_batches_active, 0);
+            assert_eq!(state.offload_batches_waiting, 0);
+        }
+        drop(peer);
+
+        // Uncontended try-enter acquires and releases cleanly.
+        let lease = gate
+            .try_enter_offload_batch()
+            .expect("uncontended try_enter_offload_batch must succeed");
+        assert_eq!(gate.state.lock().unwrap().offload_batches_active, 1);
+        drop(lease);
+        assert_eq!(gate.state.lock().unwrap().offload_batches_active, 0);
+
+        // Waiting peer-copy graph (not in Turn::Offload wave) also rejects try-enter immediately.
+        {
+            let mut state = gate.state.lock().unwrap();
+            state.peer_graphs_waiting = 1;
+            state.turn = Turn::Peer;
+            state.offload_wave_remaining = 0;
+        }
+        assert!(gate.try_enter_offload_batch().is_none());
+        {
+            let mut state = gate.state.lock().unwrap();
+            assert_eq!(state.offload_batches_active, 0);
+            assert_eq!(state.offload_batches_waiting, 0);
+            state.peer_graphs_waiting = 0;
+        }
     }
 }

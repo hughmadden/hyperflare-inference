@@ -9506,3 +9506,415 @@ fn deferred_terminal_prefill_at_checkpoint_cut_credits_reconciled_segment_wait()
         );
     }
 }
+
+#[test]
+fn waiting_init_prices_each_decoding_lane_curve_once_per_candidate_pass() {
+    let shapes = [
+        (2, 3, 128, 2 * MS),
+        (4, 3, 256, 3 * MS),
+        (8, 8, 512, 4 * MS),
+    ];
+    let mut s = mixed_engine(8, true, &shapes);
+    let decoders: Vec<_> = (0..4).map(|id| add(&mut s, id, 64, 128)).collect();
+    ready(&mut s, &decoders);
+    let _waiting_init = add(&mut s, 99, 128, 128);
+
+    let (values, age, _) = s.lane_values(0);
+    let mut candidates = Vec::new();
+    super::rounds::CURVE_EVALUATIONS.set(0);
+    s.candidates(&mut candidates, &values, age);
+    let evaluations = super::rounds::CURVE_EVALUATIONS.get();
+
+    assert!(candidates.iter().any(|c| c.kind == GraphKind::Init));
+    assert!(candidates.iter().any(|c| c.kind == GraphKind::Speculative));
+    assert!(candidates.iter().any(|c| c.kind == GraphKind::Mixed));
+    assert_eq!(
+        evaluations,
+        decoders.len(),
+        "each decoding lane's powered curve must be evaluated once per candidate pass"
+    );
+}
+
+#[test]
+fn mixed_candidates_price_each_decoding_lane_curve_once_per_call() {
+    let shapes = [
+        (2, 1, 64, MS),
+        (2, 3, 128, 2 * MS),
+        (4, 3, 256, 3 * MS),
+        (8, 8, 512, 4 * MS),
+    ];
+    let mut s = mixed_engine(8, true, &shapes);
+    let decoders: Vec<_> = (0..4).map(|id| add(&mut s, id, 64, 128)).collect();
+    ready(&mut s, &decoders);
+    let prefill = add(&mut s, 99, 256, 128);
+    initialize(&mut s, prefill);
+
+    let (values, age, _) = s.lane_values(0);
+    for optimistic in [false, true] {
+        let mut candidates = Vec::new();
+        super::rounds::CURVE_EVALUATIONS.set(0);
+        s.mixed_candidates(&mut candidates, &values, age, optimistic);
+        let evaluations = super::rounds::CURVE_EVALUATIONS.get();
+
+        assert!(candidates.len() >= shapes.len());
+        assert_eq!(
+            evaluations,
+            decoders.len(),
+            "mixed_candidates(optimistic={optimistic}) must evaluate each decoding lane's powered curve once per call"
+        );
+    }
+}
+
+#[test]
+fn decode_only_candidate_pass_builds_no_forecast_curve() {
+    let shapes = [(2, 1, 128, 2 * MS), (4, 1, 256, 3 * MS)];
+    let mut s = mixed_engine(8, false, &shapes);
+    let decoders: Vec<_> = (0..4).map(|id| add(&mut s, id, 64, 128)).collect();
+    ready(&mut s, &decoders);
+    let _waiting_init = add(&mut s, 99, 128, 128);
+
+    let (values, age, _) = s.lane_values(0);
+    let mut candidates = Vec::new();
+    super::rounds::CURVE_EVALUATIONS.set(0);
+    s.candidates(&mut candidates, &values, age);
+
+    assert!(candidates.iter().any(|c| c.kind == GraphKind::Decode));
+    assert!(candidates.iter().any(|c| c.kind == GraphKind::Init));
+    assert_eq!(
+        super::rounds::CURVE_EVALUATIONS.get(),
+        0,
+        "decode-only candidate pricing must not build speculative forecast curves"
+    );
+}
+
+#[test]
+fn cached_lane_pricing_matches_uncached_for_unit_and_fractional_alpha() {
+    let shapes = [
+        (2, 1, 64, MS),
+        (2, 3, 128, 2 * MS),
+        (3, 3, 192, 2_500_000),
+        (4, 3, 256, 3 * MS),
+        (8, 8, 512, 4 * MS),
+    ];
+    let candidate_key = |c: &Candidate| {
+        (
+            c.kind,
+            c.mask,
+            c.batch,
+            c.capacity,
+            c.packed_token_capacity,
+            c.prefill_capacity,
+            c.prefill_slot,
+            c.duration_ns,
+            c.rate.duration_ns,
+            c.rate.score.to_bits(),
+        )
+    };
+    for alpha in [1.0, 0.6] {
+        let mut s = mixed_engine(8, true, &shapes);
+        s.configure_policy(PolicyConfig {
+            adaptive_verification_alpha: alpha,
+            ..s.policy
+        })
+        .unwrap();
+        // Two decoding lanes with distinct observations and two identical lanes to exercise ties.
+        let wide_decoders: Vec<_> = (0..4).map(|id| add(&mut s, id, 64, 128)).collect();
+        // A decoding lane with one output token remaining has speculative width 1.
+        let last_token_decoder = add(&mut s, 10, 64, 2);
+        let mut all_decoders = wide_decoders.clone();
+        all_decoders.push(last_token_decoder);
+        ready(&mut s, &all_decoders);
+        for (idx, &handle) in wide_decoders.iter().enumerate() {
+            let accepted = match idx {
+                0 => 5,
+                1 => 1,
+                _ => 3, // Slots 2 and 3 share identical observations and values.
+            };
+            let req = s.request_mut(handle).unwrap();
+            req.acceptance
+                .observe(req.generated_tokens, 7, accepted, true, None);
+        }
+        let prefill = add(&mut s, 20, 256, 128);
+        initialize(&mut s, prefill);
+        let _waiting_init = add(&mut s, 30, 128, 128);
+
+        let (values, age, _) = s.lane_values(0);
+        let mut curves = super::policy::CurveCache::new(false);
+        for &handle in &all_decoders {
+            let slot = handle.slot as usize;
+            let r = s.request(handle).unwrap();
+            let mut ordinary_reference_curve = Vec::new();
+            for optimistic in [false, true] {
+                let reference_curve: Vec<f64> = s
+                    .speculative_curve(r, optimistic)
+                    .into_iter()
+                    .map(|p| p.powf(alpha))
+                    .collect();
+                assert_eq!(s.powered_curve(r, optimistic), reference_curve);
+                for width in [0usize, 1, 2, 4, 8] {
+                    let expected = super::rounds::forecast_tokens(&reference_curve, width);
+                    let actual = if optimistic {
+                        s.optimistic_tokens(r, width)
+                    } else {
+                        s.expected_speculative_tokens(r, width)
+                    };
+                    assert_eq!(actual.to_bits(), expected.to_bits());
+                }
+                if !optimistic {
+                    ordinary_reference_curve = reference_curve;
+                }
+            }
+            for (kind, capacity) in [
+                (GraphKind::Decode, 1),
+                (GraphKind::Speculative, 1),
+                (GraphKind::Speculative, 3),
+                (GraphKind::Speculative, 8),
+            ] {
+                let tokens = if kind == GraphKind::Decode {
+                    1
+                } else {
+                    s.speculative_tokens(r, capacity)
+                };
+                let cached =
+                    s.cached_lane_value(r, kind, capacity, 3 * MS, values[slot], &mut curves);
+                let fresh_cache =
+                    s.lane_value_for_tokens_within(r, kind, tokens, 0, 3 * MS, values[slot]);
+                let reference = values[slot].decode(
+                    super::rounds::forecast_tokens(&ordinary_reference_curve, tokens),
+                    3.0,
+                );
+                assert_eq!(cached.to_bits(), fresh_cache.to_bits());
+                assert_eq!(cached.to_bits(), reference.to_bits());
+            }
+        }
+        assert!(
+            !curves.is_cached(last_token_decoder.slot as usize),
+            "a lane with one remaining output token must not populate the curve cache"
+        );
+
+        let mut candidates = Vec::new();
+        super::rounds::CURVE_EVALUATIONS.set(0);
+        s.candidates(&mut candidates, &values, age);
+        assert_eq!(
+            super::rounds::CURVE_EVALUATIONS.get(),
+            wide_decoders.len(),
+            "only lanes with speculative width > 1 should evaluate a curve (alpha={alpha})"
+        );
+        // Repeated passes produce the exact same ordered candidate vector and selected winner.
+        let mut repeat = Vec::new();
+        s.candidates(&mut repeat, &values, age);
+        let keys: Vec<_> = candidates.iter().map(candidate_key).collect();
+        let repeat_keys: Vec<_> = repeat.iter().map(candidate_key).collect();
+        assert_eq!(keys, repeat_keys);
+
+        // Packed speculative candidates from the shared pass match standalone packed_round_candidates.
+        let mut standalone_packed = Vec::new();
+        s.packed_round_candidates(&mut standalone_packed, &values, age, false);
+        let shared_packed: Vec<_> = candidates
+            .iter()
+            .filter(|c| c.kind == GraphKind::Speculative)
+            .map(candidate_key)
+            .collect();
+        let standalone_packed_keys: Vec<_> =
+            standalone_packed.iter().map(candidate_key).collect();
+        assert_eq!(shared_packed, standalone_packed_keys);
+
+        // Verify every Mixed candidate (both ordinary and optimistic) reuses its curve cache
+        // and matches uncached pricing bit-for-bit.
+        for optimistic in [false, true] {
+            let mut mixed = Vec::new();
+            super::rounds::CURVE_EVALUATIONS.set(0);
+            s.mixed_candidates(&mut mixed, &values, age, optimistic);
+            assert_eq!(
+                super::rounds::CURVE_EVALUATIONS.get(),
+                wide_decoders.len(),
+                "mixed_candidates(optimistic={optimistic}, alpha={alpha}) must evaluate only wide decoders once"
+            );
+            if !optimistic {
+                let shared_mixed: Vec<_> = candidates
+                    .iter()
+                    .filter(|c| c.kind == GraphKind::Mixed)
+                    .map(candidate_key)
+                    .collect();
+                let direct_mixed: Vec<_> = mixed.iter().map(candidate_key).collect();
+                assert_eq!(shared_mixed, direct_mixed);
+            }
+            for c in &mixed {
+                let mut expected = 0.0;
+                for slot in super::policy::bits(c.mask) {
+                    let r = s.slots[slot].request.as_ref().unwrap();
+                    if c.prefill_slot == Some(slot) {
+                        expected += s.lane_value_for_tokens_within(
+                            r,
+                            GraphKind::Prefill,
+                            s.prefill_work(r, c.prefill_capacity),
+                            0,
+                            c.duration_ns,
+                            values[slot],
+                        );
+                    } else {
+                        let tokens = s.speculative_tokens(r, c.capacity);
+                        let ref_curve: Vec<f64> = s
+                            .speculative_curve(r, optimistic)
+                            .into_iter()
+                            .map(|p| p.powf(alpha))
+                            .collect();
+                        let expected_tokens = super::rounds::forecast_tokens(&ref_curve, tokens);
+                        if optimistic {
+                            assert_eq!(
+                                s.optimistic_tokens(r, tokens).to_bits(),
+                                expected_tokens.to_bits()
+                            );
+                        }
+                        expected +=
+                            values[slot].decode(expected_tokens, c.duration_ns as f64 / 1e6);
+                    }
+                }
+                let reference_rate = ValueRate::new(c.duration_ns, expected, age);
+                assert_eq!(c.rate.score.to_bits(), reference_rate.score.to_bits());
+            }
+        }
+
+        // Verify waiting Init continuation candidates and selected plan winner stay deterministic
+        // and break ties between identical decoding lanes consistently toward the lower slot.
+        let init_candidates: Vec<_> = candidates
+            .iter()
+            .filter(|c| c.kind == GraphKind::Init)
+            .collect();
+        assert!(!init_candidates.is_empty());
+        let init_plan = s.phase_plan(GraphKind::Init, None);
+        assert_eq!(init_plan.kind, GraphKind::Init);
+        let best_init = init_candidates
+            .iter()
+            .max_by(|a, b| a.rate.compare(b.rate))
+            .unwrap();
+        assert_eq!(
+            init_plan.selection_value_rate.to_bits(),
+            best_init.rate.score.to_bits()
+        );
+        // Batch-3 Mixed with a prompt leaves two decoder slots: slot 0 wins first, and
+        // the tie between identical slots 2 and 3 breaks toward lower slot 2.
+        let tied_mixed = candidates
+            .iter()
+            .find(|c| {
+                c.kind == GraphKind::Mixed
+                    && c.batch == 3
+                    && c.capacity == 3
+                    && c.prefill_slot == Some(prefill.slot as usize)
+            })
+            .unwrap();
+        let slot0 = wide_decoders[0].slot as usize;
+        let slot2 = wide_decoders[2].slot as usize;
+        let slot3 = wide_decoders[3].slot as usize;
+        assert_ne!(tied_mixed.mask & (1 << slot0), 0);
+        assert_ne!(tied_mixed.mask & (1 << slot2), 0);
+        assert_eq!(tied_mixed.mask & (1 << slot3), 0);
+
+        // Optimistic packed candidates and acceptance_probe share one optimistic curve cache
+        // across packed and mixed pricing without mixing curve modes.
+        let mut opt_packed = Vec::new();
+        super::rounds::CURVE_EVALUATIONS.set(0);
+        s.packed_round_candidates(&mut opt_packed, &values, age, true);
+        assert!(!opt_packed.is_empty());
+        assert_eq!(
+            super::rounds::CURVE_EVALUATIONS.get(),
+            wide_decoders.len(),
+            "optimistic packed_round_candidates must evaluate only wide decoders once (alpha={alpha})"
+        );
+        let ordinary_winner = *candidates
+            .iter()
+            .max_by(|a, b| a.rate.compare(b.rate))
+            .unwrap();
+        super::rounds::CURVE_EVALUATIONS.set(0);
+        let _probe = s.acceptance_probe(ordinary_winner, &values, age);
+        assert_eq!(
+            super::rounds::CURVE_EVALUATIONS.get(),
+            wide_decoders.len(),
+            "acceptance_probe must share one optimistic curve cache across packed and mixed pricing (alpha={alpha})"
+        );
+        let winner = s.plan().unwrap();
+        let winner_repeat = s.plan().unwrap();
+        assert_eq!(
+            (
+                winner.kind,
+                winner.batch_capacity,
+                winner.token_capacity,
+                winner.selection_value_rate.to_bits(),
+            ),
+            (
+                winner_repeat.kind,
+                winner_repeat.batch_capacity,
+                winner_repeat.token_capacity,
+                winner_repeat.selection_value_rate.to_bits(),
+            )
+        );
+    }
+}
+
+#[test]
+fn mixed_candidates_price_fill_and_kv_context_per_prompt_and_decode_only() {
+    let mut s = mixed_engine(4, false, &[(4, 1, 2048, 2 * MS)]);
+    throughput_only(&mut s);
+
+    // Train Mixed(4, 1, 2048) with distinct decode-only (1 ms), full shallow (2 ms),
+    // and deep-context full (6 ms at 32k) observations so Mixed beats separate graphs.
+    let observe_mixed = |s: &mut RequestScheduler, prompt: Option<(usize, u64)>, ns: u64| {
+        let step = ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::Mixed,
+            batch_capacity: 4,
+            token_capacity: 1,
+            packed_token_capacity: 0,
+            mixed: Some(MixedStep {
+                prefill_capacity: 2048,
+                prefill_row: prompt.map(|_| 0),
+                speculative: false,
+            }),
+            lanes: match prompt {
+                Some((tokens, start_position)) => vec![
+                    ScheduledLane {
+                        request: RequestHandle { slot: 0, generation: 1 },
+                        start_position,
+                        tokens,
+                    },
+                    ScheduledLane {
+                        request: RequestHandle { slot: 1, generation: 1 },
+                        start_position: 128,
+                        tokens: 1,
+                    },
+                ],
+                None => vec![ScheduledLane {
+                    request: RequestHandle { slot: 1, generation: 1 },
+                    start_position: 128,
+                    tokens: 1,
+                }],
+            },
+            requires_feedback: true,
+        };
+        s.costs.observe(&step, gpu_time(ns));
+    };
+    s.advance_to(s.now_ns + s.policy.estimate_ttl_ns + 1).unwrap();
+    observe_mixed(&mut s, None, MS);
+    observe_mixed(&mut s, Some((2048, 0)), 2 * MS);
+    observe_mixed(&mut s, Some((2048, 32_768)), 6 * MS);
+
+    // Two prefillers with identical 2048-token chunk work: `deep` is at 32k KV context (6 ms)
+    // while `shallow` is at 0 KV context (2 ms), paired with an active decoder.
+    let d = add(&mut s, 1, 64, 1024);
+    ready(&mut s, &[d]);
+    let deep = add(&mut s, 2, 40_000, 128);
+    let shallow = add(&mut s, 3, 4096, 128);
+    initialize(&mut s, deep);
+    initialize(&mut s, shallow);
+    s.request_mut(deep).unwrap().consumed_tokens = 32_768;
+    s.request_mut(deep).unwrap().scheduled_consumed = 32_768;
+
+    let plan = s.plan().unwrap();
+    assert_eq!(plan.kind, GraphKind::Mixed);
+    let prefill_row = plan.mixed.as_ref().unwrap().prefill_row.unwrap();
+    // Shallow prompt (2 ms) yields strictly higher value-rate than deep prompt (6 ms).
+    assert_eq!(plan.lanes[prefill_row].request, shallow);
+    let est = plan.estimated_duration_ns();
+    assert!((est as i64 - (2 * MS) as i64).abs() < 100_000, "est={est}");
+    assert_eq!(s.estimated_duration_ns(&plan), Some(est));
+}

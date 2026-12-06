@@ -193,7 +193,8 @@ def _export_hosts(args):
     rendezvous = HostRendezvous(args.rendezvous, args.ranks, identity=source_identity(),
                                 topology=local_topology(local[0]),
                                 checkpoint_fabric=_checkpoint_fabric(args),
-                                checkpoint_token_file=configuration.get("preparation.checkpoint_token_file").value)
+                                checkpoint_token_file=configuration.get("preparation.checkpoint_token_file").value,
+                                b12x_environment=model.recipe.b12x_environment)
     with phase(progress, "Wait for tensor-parallel hosts") as stage:
         topologies = rendezvous.accept(report=stage.update)
     gpus = tuple(topology_gpu(topology, index) for index, topology in enumerate(topologies))
@@ -415,7 +416,8 @@ def debug_serve(args) -> int:
         rendezvous = HostRendezvous(args.rendezvous, args.ranks, identity=source_identity(),
                                     topology=local_topology(local[0]),
                                     checkpoint_fabric=_checkpoint_fabric(args),
-                                    checkpoint_token_file=configuration.get("preparation.checkpoint_token_file").value)
+                                    checkpoint_token_file=configuration.get("preparation.checkpoint_token_file").value,
+                                    b12x_environment=model.recipe.b12x_environment)
         with phase(progress, "Wait for tensor-parallel hosts") as stage:
             topologies = rendezvous.accept(report=stage.update)
         gpus = tuple(topology_gpu(topology, index) for index, topology in enumerate(topologies))
@@ -542,12 +544,19 @@ def join(args) -> int:
     if not 0 <= args.gpu < len(host.gpus):
         raise UsageError(f"--gpu {args.gpu} names a GPU this host does not have")
     gpu = host.gpus[args.gpu]
-    environment.apply(configuration, (gpu,))
     identity = source_identity()
-    control, executor = knock(args.rendezvous, args.rank, args.ranks, identity=identity,
-                              topology=local_topology(gpu), report=progress)
+    control, executor, b12x_environment = knock(
+        args.rendezvous, args.rank, args.ranks, identity=identity,
+        topology=local_topology(gpu), report=progress)
+    try:
+        environment.apply(configuration, (gpu,), b12x_environment)
+    except BaseException:
+        control.close()
+        executor.close()
+        raise
     serve_peer(control, executor, args.rank, args.ranks, hub_cache=hub_cache, progress=progress,
                export_staging=configuration.directory("export_staging"), identity=identity,
                core_cache=configuration.directory("core_cache"),
+               kernel_cache=configuration.directory("kernel_cache"),
                checkpoint_token_file=configuration.get("preparation.checkpoint_token_file").value)
     return 0

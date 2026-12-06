@@ -104,6 +104,15 @@ impl Default for Ranking {
         }
     }
 }
+/// Pool restore levels paired with their metric labels, in the exact order
+/// returned by [`Ranking::rates`].
+pub const POOL_LEVELS: [(Level, &str); 4] = [
+    (Level::NeighbourGpu, "neighbour_gpu"),
+    (Level::HostDram, "host_dram"),
+    (Level::HostNvme, "host_nvme"),
+    (Level::RemoteNvme, "remote_nvme"),
+];
+
 impl Ranking {
     pub(crate) fn observe(&mut self, level: Level, bytes: u64, elapsed: Duration) {
         if level != Level::ThisGpu {
@@ -115,6 +124,11 @@ impl Ranking {
     }
     pub fn part_seconds(&self, level: Level, bytes: u64) -> f64 {
         bytes as f64 / self.rates[level.index()].get()
+    }
+    /// Current transfer rates in bytes per second for pool restore levels,
+    /// ordered by [`POOL_LEVELS`].
+    pub fn rates(&self) -> [f64; 4] {
+        POOL_LEVELS.map(|(level, _)| self.rates[level.index()].get())
     }
     pub(crate) fn is_degraded(&self, level: Level) -> bool {
         let rate = &self.rates[level.index()];

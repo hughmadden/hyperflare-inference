@@ -381,9 +381,13 @@ allowance (charging the split while leaving the anchor snapshot copy
 uncharged), falling back to the prompt end when it does not, and earlier
 messages plus a distinct prompt end compete for the remaining headroom.
 Productive completed decode earns the same fraction of measured time for a
-distinct terminal capture. There is no capture-count cap or per-request share of
-snapshot rows; the global allocator accounts for snapshot aliases, guards a later
-anchor against earlier optional captures, and reclaims unused guards for
+distinct terminal capture. Both prefill and snapshot-copy estimates retain
+measured costs after expiry; unknown prefill or unmeasured snapshot costs
+exclude prefill extras while preserving best-effort anchor retention, and a
+positive fraction allows at most one in-flight terminal discovery copy when
+snapshot cost is unmeasured. There is no capture-count cap or per-request share
+of snapshot rows; the global allocator accounts for snapshot aliases, guards a
+later anchor against earlier optional captures, and reclaims unused guards for
 mandatory execution. Only obtainable capture destinations introduce prefill cuts.
 See [checkpoint ownership](../docs/core-design.md#exact-endpoint-capture). `prefill_chunk_size` must be 64-aligned, at least 64, and within the
 context capacity. Batched graphs declare batch capacities in `1..=request_slots`

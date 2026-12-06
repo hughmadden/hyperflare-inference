@@ -1051,16 +1051,26 @@ keys or addresses; only the instance's private transfer staging is remotely writ
 of 32-byte receive-profile digests. An absent acknowledgement permits raw transfers only. A
 rank offers its capabilities in `RankAttach.codec` (7) and receives the acknowledgement in
 `RankAttached.codec` (4). Every process of an instance must offer identical capabilities. A
-mismatched attach is refused before it can supersede the live rank. Packed windows use shared
+mismatched attach is refused before it can supersede the live rank.
+
+Packed envelope negotiation and transfers apply to single-process sessions
+(`OpenSession.rank_secret` empty, process world size 1), including single-host multi-GPU
+tensor-parallel instances (`TP >= 2`). Multi-process sessions (`OpenSession.rank_secret`
+non-empty, world size > 1) still validate identical offered capabilities across `RankAttach`
+and reconnect, but negotiate raw-only (`SessionOpened.codec` and `RankAttached.codec` are
+absent), have `PutBegin.packed` refused, and exclude packed holdings and offers (including
+all-literal revision-4 records) during lookup, claim, and peer export on both the requester
+and source sides while raw revision-3 records remain claimable. Packed windows use shared
 memory, a TCP stream, or credited RDMA slots (`PACKED_WINDOW` with a non-`NO_SLOT` slot).
 
-Instance holdings may be raw or packed, and `PutBegin.packed` (15) may supply pre-encoded
-packed units (`PutAccept.packed` confirms acceptance). For manager-owned records, lookup
-requires the receiver to support every packed profile in the chain. A claim repeats this check
-on the pinned records. `Record.packed` (6) describes each selected suffix in the grant. Units
-are ordered by absolute page index and stored rank, followed by the endpoint row's ranks. Each
-unit names its replica destinations. A literal carries the original bytes and their XXH3. A
-packet carries its profile and CRC-32/IEEE checksums of the stored and original bytes.
+For single-process sessions, instance holdings may be raw or packed, and `PutBegin.packed` (15)
+may supply pre-encoded packed units (`PutAccept.packed` confirms acceptance). For manager-owned
+and peer records, lookup requires the receiver to support every packed profile in the chain and
+excludes packed records whenever either side is multi-process. A claim repeats this check on
+the pinned records and leased offers. `Record.packed` (6) describes each selected suffix in the
+grant. Units are ordered by absolute page index and stored rank, followed by the endpoint row's
+ranks. Each unit names its replica destinations. A literal carries the original bytes and their
+XXH3. A packet carries its profile and CRC-32/IEEE checksums of the stored and original bytes.
 
 `WindowSpec.packed` (9) identifies the units in a shared window. TCP tag 8 carries the
 little-endian window shape, a little-endian u32 manifest length, a protobuf `PackedWindow` and

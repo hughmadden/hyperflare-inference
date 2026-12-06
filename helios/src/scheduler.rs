@@ -8,6 +8,7 @@
 
 mod cost;
 mod checkpoints;
+pub mod elastic;
 pub use checkpoints::CheckpointAccounting;
 mod learning;
 mod policy;
@@ -263,6 +264,8 @@ pub struct LiveRequest {
     growable_output: bool,
     /// Finishing to free its pages; the runtime readmits its history instead of completing it.
     preempted: bool,
+    /// Waiting for an in-flight frame to drain before transitioning to a checkpoint-preserving park.
+    paused_for_park: bool,
     admission_order: u64,
     core_parameters: crate::model::CoreParameters,
 }
@@ -270,6 +273,18 @@ pub struct LiveRequest {
 impl LiveRequest {
     pub fn core_parameters(&self) -> &crate::model::CoreParameters {
         &self.core_parameters
+    }
+
+    pub fn pending(&self) -> usize {
+        self.pending
+    }
+
+    pub fn deferred_prefill(&self) -> bool {
+        self.deferred_prefill
+    }
+
+    pub fn paused_for_park(&self) -> bool {
+        self.paused_for_park
     }
 
     pub fn checkpoint_accounting(&self) -> CheckpointAccounting {
@@ -591,6 +606,7 @@ struct Slot {
 /// A validated request with its prefix history and GPU cache lookup, before any
 /// reservation. The worker consults the host store between `plan_admission` and
 /// `admit_planned`.
+#[derive(Clone)]
 pub struct AdmissionPlan {
     history: PrefixHistory,
     lookup: Lookup,
@@ -649,6 +665,9 @@ pub struct RequestScheduler {
     free_snapshots: BTreeSet<SnapshotId>,
     snapshot_pages: Vec<std::ops::Range<u32>>,
     page_snapshot_refs: Vec<u32>,
+    elastic_bands: Vec<elastic::ElasticBandRuntime>,
+    page_elastic_refs: Vec<u32>,
+    freeable_prefix_scratch: std::cell::RefCell<Vec<i32>>,
     retired: Vec<RetiredRequest>,
     submissions: BTreeMap<Fence, Submission>,
     completed: Fence,
@@ -668,6 +687,7 @@ pub struct RequestScheduler {
     mixed_catalog: Vec<(usize, usize, usize)>,
     forecasts: rounds::Forecasts,
     costs: cost::ActionCosts,
+    snapshot_discovery: Option<RequestHandle>,
     refresh: refresh::RefreshState,
     tickets: HashMap<PrefixKey, Ticket>,
     track_publications: bool,
@@ -680,6 +700,10 @@ pub struct RequestScheduler {
     track_evictions: bool,
     evictions: Vec<EvictedCheckpoint>,
     evictions_lost: bool,
+    /// Offered ancestors compacted into each surviving live checkpoint, kept
+    /// until the checkpoint leaves the cache so unready or deferred heirs carry
+    /// compaction lineage to host stores on later publication.
+    compacted_ancestors: HashMap<CheckpointId, Vec<PrefixKey>>,
     admissions: u64,
 }
 
@@ -744,6 +768,9 @@ impl RequestScheduler {
             free_snapshots: (0..limits.snapshots).map(SnapshotId).collect(),
             snapshot_pages: Vec::new(),
             page_snapshot_refs: vec![0; limits.pages as usize],
+            elastic_bands: Vec::new(),
+            page_elastic_refs: vec![0; limits.pages as usize],
+            freeable_prefix_scratch: std::cell::RefCell::new(Vec::new()),
             retired: Vec::new(),
             submissions: BTreeMap::new(),
             completed: Fence(0),
@@ -763,6 +790,7 @@ impl RequestScheduler {
             mixed_catalog: Vec::new(),
             forecasts,
             costs: cost::ActionCosts::default(),
+            snapshot_discovery: None,
             refresh: refresh::RefreshState::default(),
             tickets: HashMap::new(),
             track_publications: false,
@@ -773,6 +801,7 @@ impl RequestScheduler {
             track_evictions: false,
             evictions: Vec::new(),
             evictions_lost: false,
+            compacted_ancestors: HashMap::new(),
             admissions: 0,
         })
     }
@@ -1335,18 +1364,20 @@ impl RequestScheduler {
     }
 
     fn ensure_resources(&mut self, pages: usize, snapshots: usize) -> Result<()> {
+        let mut prefix_state: Option<bool> = None;
         loop {
             let need_pages = pages.saturating_sub(self.free_pages.len());
-            let need_snapshots =
-                snapshots
-                    .saturating_sub(self.free_snapshots.len())
-                    .max(usize::from(
-                        snapshots > 0 && self.available_snapshot(pages).is_none(),
-                    ));
+            let missing_snapshots = snapshots.saturating_sub(self.free_snapshots.len());
+            let snapshot_unavailable = snapshots > 0 && self.available_snapshot(pages).is_none();
+            let backing_conflict = snapshot_unavailable && !self.free_snapshots.is_empty();
+            let need_snapshots = missing_snapshots.max(usize::from(snapshot_unavailable));
             if need_pages == 0 && need_snapshots == 0 {
                 return Ok(());
             }
-            if self.revoke_unused_anchor_guards() { continue; }
+            if self.revoke_unused_anchor_guards() {
+                prefix_state = None;
+                continue;
+            }
             // Defer admission while enough backing is already fenced for reclamation.
             if self.pending_resources(pages, snapshots) {
                 return Err(crate::Error::admission(
@@ -1354,12 +1385,17 @@ impl RequestScheduler {
                     "request resources are awaiting GPU retirement",
                 ));
             }
-            let evicted = self.evict(EvictionTarget {
-                pages: need_pages,
-                snapshots: need_snapshots,
-            });
+            let evicted = self.evict_for_pressure_cached(
+                need_pages,
+                need_snapshots,
+                need_pages > 0 || backing_conflict,
+                &mut prefix_state,
+            );
             self.stats.snapshot_evictions += evicted.retired.len() as u64;
             let update = self.cache.advance_completed(self.completed)?;
+            if !update.published.is_empty() {
+                prefix_state = None;
+            }
             self.apply_completion(update);
             if evicted.retired.is_empty() {
                 return Err(crate::Error::admission(
@@ -1408,6 +1444,7 @@ impl RequestScheduler {
             .any(|request| {
                 request.phase == RequestPhase::Decode
                     && !request.preempted
+                    && !request.paused_for_park
                     && !self.fits_next_rounds(request)
             })
     }
@@ -1423,6 +1460,7 @@ impl RequestScheduler {
                 Some(request)
                     if request.growable_output
                         && !request.preempted
+                        && !request.paused_for_park
                         && request.phase == RequestPhase::Decode =>
                 {
                     self.pages_through(request, request.scheduled_consumed + ahead)
@@ -1433,17 +1471,26 @@ impl RequestScheduler {
             if want == 0 {
                 continue;
             }
+            let mut prefix_state: Option<bool> = None;
             while self.free_pages.len() < want {
-                if self.revoke_unused_anchor_guards() { continue; }
+                if self.revoke_unused_anchor_guards() {
+                    prefix_state = None;
+                    continue;
+                }
                 if self.pending_page_count() >= want {
                     break;
                 }
-                let evicted = self.evict(EvictionTarget {
-                    pages: want - self.free_pages.len(),
-                    snapshots: 0,
-                });
+                let evicted = self.evict_for_pressure_cached(
+                    want - self.free_pages.len(),
+                    0,
+                    true,
+                    &mut prefix_state,
+                );
                 self.stats.snapshot_evictions += evicted.retired.len() as u64;
                 let update = self.cache.advance_completed(self.completed)?;
+                if !update.published.is_empty() {
+                    prefix_state = None;
+                }
                 self.apply_completion(update);
                 if evicted.retired.is_empty() {
                     break;
@@ -1495,6 +1542,7 @@ impl RequestScheduler {
             .filter(|request| {
                 request.growable_output
                     && !request.preempted
+                    && !request.paused_for_park
                     && request.phase == RequestPhase::Decode
                     && request.pending == 0
             })
@@ -1528,7 +1576,7 @@ impl RequestScheduler {
         };
         let gain_tokens = request.consumed_tokens.saturating_sub(request.prefix_tokens);
         let unused = std::mem::take(&mut request.reserved_pages);
-        self.free_pages.extend(unused);
+        self.release_pages(unused);
         if let Some(snapshot) = self.retain_snapshot(rank, Some(gain_tokens))? {
             let request = self.request_mut(handle)?;
             request.terminal_snapshot = Some(snapshot);
@@ -1632,14 +1680,11 @@ impl RequestScheduler {
         })
     }
 
-    /// Recheck GPU residency while retaining a queued request's validated history.
+    /// Recheck GPU residency in place without cloning the queued history or core parameters.
     #[cfg(feature = "server")]
-    pub(crate) fn refresh_admission_plan(&mut self, plan: &AdmissionPlan) -> Result<AdmissionPlan> {
-        Ok(AdmissionPlan {
-            history: plan.history.clone(),
-            lookup: self.cache.lookup(&plan.history)?,
-            core_parameters: plan.core_parameters.clone(),
-        })
+    pub(crate) fn refresh_admission_plan_in_place(&mut self, plan: &mut AdmissionPlan) -> Result<()> {
+        plan.lookup = self.cache.lookup(&plan.history)?;
+        Ok(())
     }
 
     fn free_slot(&self) -> Result<usize> {
@@ -1710,14 +1755,19 @@ impl RequestScheduler {
         let creating = inbound
             .as_ref()
             .is_some_and(|inbound| !self.tickets.contains_key(&inbound.key));
-        // The request pins its own prefix; a new ticket pins the ancestor instead.
-        let pinned = if inbound.is_none() || creating {
+        // The request pins its own prefix (relocatable); a new ticket pins the ancestor (non-request).
+        let pinned_for_request = inbound.is_none();
+        let pinned = if pinned_for_request || creating {
             lookup.checkpoint
         } else {
             None
         };
         if let Some(id) = pinned {
-            self.cache.pin(id)?;
+            if pinned_for_request {
+                self.cache.pin_request(id)?;
+            } else {
+                self.cache.pin(id)?;
+            }
         }
         let execution_limit = self.execution_limit(spec.prompt.len(), spec.max_new_tokens);
         let reserved_count = self.admission_pages(
@@ -1728,7 +1778,11 @@ impl RequestScheduler {
         );
         if reserved_count + (consumed / page_tokens) as usize > self.limits.pages as usize {
             if let Some(id) = pinned {
-                self.cache.unpin(id)?;
+                if pinned_for_request {
+                    self.cache.unpin_request(id)?;
+                } else {
+                    self.cache.unpin(id)?;
+                }
             }
             return Err(crate::Error::admission(
                 crate::AdmissionError::Context,
@@ -1750,7 +1804,11 @@ impl RequestScheduler {
             self.ensure_resources(reserved_count + ticket_pages, ticket_snapshots)
         } {
             if let Some(id) = pinned {
-                self.cache.unpin(id)?;
+                if pinned_for_request {
+                    self.cache.unpin_request(id)?;
+                } else {
+                    self.cache.unpin(id)?;
+                }
             }
             return Err(error);
         }
@@ -1881,6 +1939,7 @@ impl RequestScheduler {
             prefill_spans: Vec::new(),
             growable_output: spec.growable_output,
             preempted: false,
+            paused_for_park: false,
             admission_order: self.admissions,
             core_parameters,
         });
@@ -1958,7 +2017,7 @@ impl RequestScheduler {
         let (id, ready) = match result {
             PublishResult::Created { id, ready } => (id, ready),
             PublishResult::Existing { id, ready } => {
-                self.free_pages.extend(ticket.pages.iter().copied());
+                self.release_pages(ticket.pages.iter().copied());
                 self.release_snapshot(ticket.snapshot);
                 (id, ready)
             }
@@ -1987,7 +2046,7 @@ impl RequestScheduler {
         let shared_pages = self.cache.page_chain(id)?;
         for (handle, _) in ticket.waiters {
             self.request(handle)?;
-            self.cache.pin(id)?;
+            self.cache.pin_request(id)?;
             let request = self.request_mut(handle)?;
             request.prefix = Some(id);
             request.prefix_tokens = key.consumed_tokens;
@@ -2002,7 +2061,7 @@ impl RequestScheduler {
     }
 
     fn fail_ticket(&mut self, ticket: Ticket) -> Result<Vec<RequestHandle>> {
-        self.free_pages.extend(ticket.pages);
+        self.release_pages(ticket.pages);
         self.release_snapshot(ticket.snapshot);
         if let Some(parent) = ticket.parent {
             self.cache.unpin(parent)?;
@@ -2053,6 +2112,7 @@ impl RequestScheduler {
                 - parent.map_or(0, |key| key.consumed_tokens / page_tokens))
                 as usize,
             slot: self.snapshot_slot(checkpoint.snapshot()),
+            prefill_saved_ns: 0,
         })
     }
 
@@ -2117,7 +2177,7 @@ impl RequestScheduler {
         for id in update.published {
             self.record_publication(id);
         }
-        self.free_pages.extend(update.reusable.pages);
+        self.release_pages(update.reusable.pages);
         for snapshot in update.reusable.snapshots {
             self.release_snapshot(snapshot);
         }
@@ -2194,6 +2254,59 @@ impl RequestScheduler {
         Ok(())
     }
 
+    /// Partitions ordered `(index, input)` pairs into contiguous `inputs` index ranges
+    /// whose total feature count fits within `capacity`, paired with each window's
+    /// `prefill_end` (`next_window.token_span.start`, or `prompt_tokens` for the last).
+    #[cfg(any(feature = "server", test))]
+    fn partition_conditioned_windows<'a>(
+        inputs: impl IntoIterator<Item = (usize, &'a ConditionedInput)>,
+        capacity: usize,
+        prompt_tokens: usize,
+    ) -> Vec<(std::ops::Range<usize>, usize)> {
+        if capacity == 0 {
+            return Vec::new();
+        }
+        let mut windows: Vec<(std::ops::Range<usize>, usize)> = Vec::new();
+        let mut features = 0usize;
+        for (index, input) in inputs {
+            if windows.is_empty() || features + input.feature_range.len() > capacity {
+                if let Some(previous) = windows.last_mut() {
+                    previous.1 = input.token_span.start;
+                }
+                windows.push((index..index, prompt_tokens));
+                features = 0;
+            }
+            windows.last_mut().unwrap().0.end = index + 1;
+            features += input.feature_range.len();
+        }
+        windows
+    }
+
+    /// Prefill window boundaries enforced by `set_conditioned_inputs` for a prompt of
+    /// `prompt_tokens` starting at `consumed` tokens.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn conditioned_window_ends(
+        &self,
+        prompt_tokens: usize,
+        consumed: usize,
+        inputs: &[ConditionedInput],
+    ) -> Vec<usize> {
+        let mut ends: Vec<usize> = Self::partition_conditioned_windows(
+            inputs
+                .iter()
+                .enumerate()
+                .filter(|(_, input)| input.token_span.end > consumed),
+            self.capabilities.vision.features_per_request,
+            prompt_tokens,
+        )
+        .into_iter()
+        .map(|(_, prefill_end)| prefill_end)
+        .collect();
+        ends.sort_unstable();
+        ends.dedup();
+        ends
+    }
+
     #[cfg(any(feature = "server", test))]
     pub(crate) fn set_conditioned_inputs(
         &mut self,
@@ -2231,28 +2344,26 @@ impl RequestScheduler {
         {
             return Err("conditioned inputs violate prompt or prepared vision geometry".into());
         }
-        let mut windows: VecDeque<ConditionedWindow> = VecDeque::new();
-        let mut features = 0usize;
-        for (index, input) in inputs.iter().enumerate() {
-            if windows.is_empty() || features + input.feature_range.len() > capacity {
-                if let Some(previous) = windows.back_mut() {
-                    previous.prefill_end = input.token_span.start;
-                }
-                windows.push_back(ConditionedWindow {
-                    inputs: index..index,
-                    token_start: input.token_span.start,
-                    prefill_end: request.prompt_tokens,
-                    features: vec![],
-                    patches: VecDeque::new(),
-                });
-                features = 0;
-            }
-            let window = windows.back_mut().unwrap();
-            window.inputs.end = index + 1;
-            window.features.push(input.feature_range.clone());
-            window.patches.push_back(input.patches);
-            features += input.feature_range.len();
-        }
+        let windows: VecDeque<ConditionedWindow> = Self::partition_conditioned_windows(
+            inputs.iter().enumerate(),
+            capacity,
+            request.prompt_tokens,
+        )
+        .into_iter()
+        .map(|(range, prefill_end)| ConditionedWindow {
+            token_start: inputs[range.start].token_span.start,
+            prefill_end,
+            features: inputs[range.clone()]
+                .iter()
+                .map(|input| input.feature_range.clone())
+                .collect(),
+            patches: inputs[range.clone()]
+                .iter()
+                .map(|input| input.patches)
+                .collect(),
+            inputs: range,
+        })
+        .collect();
         if windows.iter().any(|window| request.prefill_spans.iter().any(|span| {
             (span.start < window.token_start && window.token_start < span.end)
                 || (span.start < window.prefill_end && window.prefill_end < span.end)
@@ -2273,14 +2384,15 @@ impl RequestScheduler {
             // Unsubmitted page reservations may be rebound around the snapshot's backing pages.
             let pages = std::mem::take(&mut self.request_mut(handle)?.reserved_pages);
             let count = pages.len();
-            self.free_pages.extend(pages);
+            self.release_pages(pages);
             let resources = self.ensure_resources(count, 1);
             let snapshot = if resources.is_ok() {
                 self.reserve_snapshot(count)
             } else {
                 None
             };
-            let mut reserved: Vec<_> = (0..count)
+            let take = count.min(self.free_pages.len());
+            let mut reserved: Vec<_> = (0..take)
                 .map(|_| self.free_pages.pop_first().unwrap())
                 .collect();
             reserved.reverse();
@@ -2790,7 +2902,9 @@ impl RequestScheduler {
                     request.error_code = Some(record.error_code);
                     request.terminal_snapshot_ready = false;
                     request.phase = RequestPhase::Finishing;
-
+                    if self.snapshot_discovery == Some(lane.request) {
+                        self.snapshot_discovery = None;
+                    }
                 } else if kind == GraphKind::Snapshot {
                     if request.boundary_capture.is_some() {
                         boundaries.push(lane.request);
@@ -2798,6 +2912,9 @@ impl RequestScheduler {
                         request.terminal_snapshot_ready = true;
                         request.phase = RequestPhase::Finishing;
                         self.stats.checkpoint_endpoint_captures += 1;
+                        if self.snapshot_discovery == Some(lane.request) {
+                            self.snapshot_discovery = None;
+                        }
                     }
                 } else {
                     if kind == GraphKind::Vision {
@@ -2980,7 +3097,7 @@ impl RequestScheduler {
                 let request = self.request_mut(handle)?;
                 if request.pending == 0 {
                     let unused = std::mem::take(&mut request.reserved_pages);
-                    self.free_pages.extend(unused);
+                    self.release_pages(unused);
                 }
             }
             let armed = if matches!(kind, Some(BoundaryKind::ConditionedWindow)) { None }
@@ -3063,9 +3180,9 @@ impl RequestScheduler {
                 return Err("completed boundary copy was not GPU-ready".into());
             }
             self.record_publication(id);
-            self.cache.pin(id)?;
+            self.cache.pin_request(id)?;
             if let Some(parent) = self.request(handle)?.prefix {
-                self.cache.unpin(parent)?;
+                self.cache.unpin_request(parent)?;
             }
             let request = self.request_mut(handle)?;
             request
@@ -3083,8 +3200,8 @@ impl RequestScheduler {
             if let PublishResult::Existing { id, ready: true } = result
                 && matches!(capture.resume, RequestPhase::Snapshot | RequestPhase::Finishing)
             {
-                self.cache.pin(id)?;
-                if let Some(parent) = self.request(handle)?.prefix { self.cache.unpin(parent)?; }
+                self.cache.pin_request(id)?;
+                if let Some(parent) = self.request(handle)?.prefix { self.cache.unpin_request(parent)?; }
                 let snapshot = self.cache.checkpoint(id)?.snapshot();
                 let shared_pages = self.cache.page_chain(id)?;
                 let request = self.request_mut(handle)?;
@@ -3129,7 +3246,7 @@ impl RequestScheduler {
                 if let Some(slot) = retired.image_slot {
                     self.free_image_slots.insert(slot);
                 }
-                self.free_pages.extend(retired.pages);
+                self.release_pages(retired.pages);
                 for snapshot in retired.snapshots.into_iter().flatten() {
                     self.release_snapshot(snapshot);
                 }
@@ -3140,6 +3257,70 @@ impl RequestScheduler {
         }
         self.retired = waiting;
         Ok(())
+    }
+
+    /// Toggles device-side grammar enforcement for an active request with no pending GPU work.
+    pub fn set_grammar_constrained(
+        &mut self,
+        handle: RequestHandle,
+        constrained: bool,
+    ) -> Result<()> {
+        let request = self.request(handle)?;
+        if request.pending != 0
+            || matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)
+            || (request.phase == RequestPhase::Snapshot && request.boundary_capture.is_none())
+        {
+            return Err(
+                "grammar constraint mode requires a live request with no pending GPU work".into(),
+            );
+        }
+        self.request_mut(handle)?.grammar_constrained = constrained;
+        Ok(())
+    }
+
+    /// Pauses a request with pending GPU work from receiving additional steps while its
+    /// in-flight frame drains for a checkpoint-preserving park.
+    pub fn pause_for_park(&mut self, handle: RequestHandle) -> Result<()> {
+        let request = self.request(handle)?;
+        if request.pending == 0
+            || matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)
+        {
+            return Err("pausing for park requires an active request with pending GPU work".into());
+        }
+        self.request_mut(handle)?.paused_for_park = true;
+        Ok(())
+    }
+
+    /// Transitions a live request with no pending GPU work to terminal checkpoint publication
+    /// so the runtime can park and readmit it without discarding KV or recurrent state.
+    pub fn finish_for_park(&mut self, handle: RequestHandle) -> Result<()> {
+        let request = self.request(handle)?;
+        if request.pending != 0 || request.phase == RequestPhase::Inbound {
+            return Err(
+                "finishing for park requires a live request with no pending GPU work".into(),
+            );
+        }
+        if let Some(capture) = request.boundary_capture
+            && matches!(capture.kind, BoundaryKind::ConditionedWindow)
+        {
+            return Err("cannot park during a conditioned-window boundary capture".into());
+        }
+        let now_ns = self.now_ns;
+        let phase = request.phase;
+        let has_boundary = request.boundary_capture.is_some();
+        let has_terminal = request.terminal_snapshot.is_some();
+        self.request_mut(handle)?.paused_for_park = false;
+        match phase {
+            RequestPhase::Finishing => Ok(()),
+            RequestPhase::Snapshot if has_boundary => {
+                let request = self.request_mut(handle)?;
+                request.boundary_capture.as_mut().unwrap().resume = RequestPhase::Finishing;
+                request.accounting.terminal_since_ns.get_or_insert(now_ns);
+                Ok(())
+            }
+            RequestPhase::Snapshot if has_terminal => Ok(()),
+            _ => self.finish_early(handle, false),
+        }
     }
 
     /// Cancels scheduling immediately; resources remain reserved through last GPU use.
@@ -3181,6 +3362,9 @@ impl RequestScheduler {
     }
 
     fn retire(&mut self, handle: RequestHandle, publish: bool) -> Result<Option<CheckpointId>> {
+        if self.snapshot_discovery == Some(handle) {
+            self.snapshot_discovery = None;
+        }
         if self.request(handle)?.phase == RequestPhase::Inbound {
             for ticket in self.tickets.values_mut() {
                 ticket.waiters.retain(|(waiter, _)| *waiter != handle);
@@ -3251,7 +3435,7 @@ impl RequestScheduler {
             if !publish || request.error_code.is_some() {
                 self.record_publication(prefix);
             }
-            self.cache.unpin(prefix)?;
+            self.cache.unpin_request(prefix)?;
         }
         if request.preempted
             && let Some(

@@ -259,3 +259,70 @@ def test_sharded_multihost_tune_shares_cache_and_reconciles_divergent_selections
     assert ("prepare", True, (0, (0,))) in events
     assert ("agree_selections", [{"width": 2}]) in events
     assert shard_calls == [(1, (0, 1)), (0, (0,)), (1, (0, 1))]
+
+
+def _gloo_reconcile_divergent_worker(rank, store_path, queue):
+    from datetime import timedelta
+    import torch.distributed as dist
+
+    dist.init_process_group("gloo", init_method=f"file://{store_path}", rank=rank, world_size=2,
+                            timeout=timedelta(seconds=30))
+    try:
+        coordinator = CollectivePreparation(dist.group.WORLD)
+        # Same request name, divergent portable declaration across ranks (size=32 vs size=48)
+        # and different selected configs (1 on rank 0, 2 on rank 1).
+        divergent = request("decode1.layer10.moe.experts", 32 if rank == 0 else 48)
+        object.__setattr__(
+            divergent.plan,
+            "_prepared",
+            SimpleNamespace(closed=False, selection=SimpleNamespace(source="autotuned", config=1 if rank == 0 else 2)),
+        )
+        # Different request name across ranks, matching portable declaration (size=64).
+        aliased = request(f"rank{rank}.shared_decl", 64)
+        object.__setattr__(
+            aliased.plan,
+            "_prepared",
+            SimpleNamespace(closed=False, selection=SimpleNamespace(source="autotuned", config=1 if rank == 0 else 2)),
+        )
+        configs, changed = coordinator.reconcile_selections((divergent, aliased))
+        assert changed is True
+        if rank == 0:
+            assert configs == {}
+        else:
+            assert configs == {divergent.plan: 1, aliased.plan: 1}
+            for plan, cfg in configs.items():
+                object.__setattr__(
+                    plan,
+                    "_prepared",
+                    SimpleNamespace(closed=False, selection=SimpleNamespace(source="autotuned", config=cfg)),
+                )
+        # Once ranks agree on configs (even with divergent declarations), reconcile_selections is a no-op.
+        configs_after, changed_after = coordinator.reconcile_selections((divergent, aliased))
+        assert changed_after is False
+        assert configs_after == {}
+        # After adopting rank zero's config, agree_selections passes for the divergent request name.
+        coordinator.agree_selections([
+            {"name": divergent.name, "component": divergent.plan.component_id,
+             "config": divergent.plan.contract.config_payload(divergent.plan.selection.config).to_dict()}
+        ])
+        queue.put((rank, "ok"))
+    except BaseException as exc:
+        queue.put((rank, repr(exc)))
+        raise
+    finally:
+        dist.destroy_process_group()
+
+
+def test_reconcile_selections_matches_divergent_declarations_by_request_name(tmp_path):
+    ctx = torch.multiprocessing.get_context("spawn")
+    queue = ctx.Queue()
+    store = tmp_path / "gloo_reconcile_store"
+    procs = [ctx.Process(target=_gloo_reconcile_divergent_worker, args=(rank, str(store), queue))
+             for rank in range(2)]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=30)
+    assert [p.exitcode for p in procs] == [0, 0]
+    results = dict(queue.get(timeout=5) for _ in range(2))
+    assert results == {0: "ok", 1: "ok"}

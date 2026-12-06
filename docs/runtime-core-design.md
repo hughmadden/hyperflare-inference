@@ -644,32 +644,44 @@ When a single-rank core declares an entry in `Execution.persistent_workers`
 multi-host cluster cores declaring a persistent worker are rejected),
 `NativeResources` resolves the CUDA driver Green Context entrypoints optionally
 at driver load (failing load explicitly only when a core requires them on an
-unsupported driver), retains the device's primary context, partitions device
-SMs with `cuDevSmResourceSplit` into two explicit structured SM resource groups
-(a worker green context aligned to the device's co-scheduled SM alignment and a
-compute green context preserving co-scheduled SM alignment for multi-CTA
-cluster launches), applies the core's recorded CUDA context limits and cache
-configuration to the primary context and both green contexts, and opens
-non-blocking streams for each. All modules, kernels, and graph executables are
-loaded, instantiated under their partition's green context (clamping
-cooperative grids to that partition's SM count), and uploaded on their
-partition's non-blocking stream before the persistent worker starts; the
-executor launches the worker graph once on its worker stream only after startup
-completes, while compute graphs replay on the compute green context. When the
-entry also declares an optional mapped-host `metrics` reference with positive
-`metrics_count`, Helios validates that the range is 8-byte aligned and in bounds
-for `metrics_count` 64-bit counters and exposes read-only atomic snapshots of
-worker state and counter values to Prometheus `/metrics`, `GET /v1/worker`, and
-the serving dashboard without synchronizing GPU streams. Shutdown
-drains compute and copy streams first, writes `1u32` (release) to the
-mapped-host `stop_flag` reference, and polls `cuStreamQuery` on the worker
-stream against a bounded drain timeout with context save/restore (returning
-`ExecutionError::Drain` and retaining GPU resources on timeout). Resource
-teardown stops any still-running worker, synchronizes the primary context,
-drains active telemetry counter readers before unmapping allocations, and
-only after context synchronization succeeds destroys worker and compute
-streams, executables, modules, mappings, green contexts, virtual-address
-reservations, and the primary context.
+unsupported driver), retains the device's primary context, and partitions device
+SMs with `cuDevSmResourceSplit` into disjoint structured SM resource groups:
+two groups (a `worker` green context aligned to the device's co-scheduled SM
+alignment and a `compute` backfill green context preserving co-scheduled SM
+alignment for multi-CTA cluster launches) when prefix-cache offload does not use
+GPU compression, or three groups (`worker`, one minimal aligned `codec` green
+context, and `compute` backfill) when prefix-cache offload is enabled with
+`--lossless-kv-compression gpu` (failing load explicitly if remaining SMs cannot
+form a structured compute partition). Helios applies the core's recorded CUDA
+context limits and cache configuration to the primary context and every created
+green context (`worker`, `compute`, and `codec` when present), and opens
+non-blocking streams for the worker and compute contexts. Offload transfers and
+GPU KV-codec kernels bind the `codec` green context when present and the rank's
+base context otherwise, while host slab registration remains portable
+(`CU_MEMHOSTREGISTER_PORTABLE`) on the base context. All modules, kernels, graph
+executables, and host prefix-store GPU codec modules are loaded, instantiated
+under their partition's green context (clamping cooperative grids to that
+partition's SM count), and uploaded on their partition's non-blocking stream
+before the persistent worker starts; `ModelRuntime` opens the host prefix store
+before constructing `RankExecutor` so `cuModuleLoadData` for embedded GPU codec
+kernels finishes before any worker graph launches. The executor launches the
+worker graph once on its worker stream only after startup completes, while
+compute graphs replay on the compute green context. When the entry also declares
+an optional mapped-host `metrics` reference with positive `metrics_count`,
+Helios validates that the range is 8-byte aligned and in bounds for
+`metrics_count` 64-bit counters and exposes read-only atomic snapshots of worker
+state and counter values to Prometheus `/metrics`, `GET /v1/worker`, and the
+serving dashboard without synchronizing GPU streams. Shutdown drains compute and
+copy streams first, writes `1u32` (release) to the mapped-host `stop_flag`
+reference, and polls `cuStreamQuery` on the worker stream against a bounded
+drain timeout with context save/restore (returning `ExecutionError::Drain` and
+retaining GPU resources on timeout). Resource teardown stops any still-running
+worker, synchronizes the primary context, drains active telemetry counter
+readers before unmapping allocations, and only after context synchronization
+succeeds destroys worker and compute streams, executables, modules, mappings,
+all created green contexts (worker, compute, and optional codec, clearing rather
+than restoring the caller's current context if it referred to any destroyed
+green context), virtual-address reservations, and the primary context.
 
 Before CUDA initialization or serving worker threads, Flare restricts
 `CUDA_VISIBLE_DEVICES` to `--gpus`, resolving indices within an inherited mask.
@@ -770,7 +782,12 @@ by CUDA's device total. CPU allocations, registered buffers, and GPU allocations
 share physical DRAM; reclaimable page cache contributes to available memory,
 while swap does not. Discrete GPUs use CUDA's free device-memory query.
 Dedicated rows comprise one null row and the selected request capacity times
-the recipe's execution rows per request. KV pages receive the remaining budget,
+the recipe's execution rows per request. When one continuation row spans more
+than one VMM allocation granule (`row_bytes >= 2 * alignment`), Helios aliases
+the `floor(row_bytes / alignment)` full leading granules of null row zero onto
+one shared zeroed physical granule while keeping row zero's partial tail and
+all live rows uniquely backed, saving `(floor(row_bytes / alignment) - 1) *
+alignment` physical bytes per rank. KV pages receive the remaining budget,
 within their virtual maximum. The planner accounts for mapping alignment and
 requires at least 8,192 cached tokens per active request.
 
@@ -817,15 +834,15 @@ If those spans still exceed the mapping range, the planner groups KV pages in
 successively wider bands derived from CUDA allocation granularity and bytes per
 page, stopping as soon as the aggregate fits. It measures each geometry's handle
 count before creating any GPU backing and keeps reductions in that count. If
-even whole-plane grouping remains at or above the limit, startup fails
+no searched grouping layout fits below the limit, startup fails
 explicitly with the handle shortfall before creating GPU allocations. The
 scheduler receives the actual intersection of each snapshot with its KV planes
 as an enclosing page range. Wider bands can exclude more pages while a snapshot
 is retained. Both policies keep the planned number of KV pages, snapshot slots
 and physical bytes. The RM estimate covers the model's VMM objects; other driver
 objects share the same 524,288-handle range, so deployments near the limit
-(such as the 518,232-handle 3,103-page DCP16 layout, leaving 6,056 handles /
-1.2%) rely on that remaining headroom.
+(such as the 518,504-handle 3,103-page DCP16 layout, leaving 5,784 handles /
+1.1%) rely on that remaining headroom.
 
 Multi-host cache agreement exchanges page and row counts. Each host uses the
 same canonical layout and includes its snapshot conflict ranges in the
@@ -845,11 +862,17 @@ checks do not constitute model-quality evaluation.
 
 Immutable snapshot capacity is bounded by borrowable KV backing and the prepared
 virtual extent. At load, CUDA virtual mappings expose the same allocation chunks
-through the page planes and the snapshot part of the continuation range. Small
-interleaved runs of dense page planes keep each snapshot's conflicting page range
-close to its byte cost. Planes whose allocation granules span more pages than a
-row's byte cost remain dedicated to KV; the densest planes always participate.
-Across ranks, the scheduler uses the union of conflicting ranges.
+through the page planes and the snapshot part of the continuation range. Small interleaved runs of eligible page planes keep each snapshot's conflicting
+page range close to its byte cost. Capacity planning and virtual mapping apply
+identical plane eligibility: the densest planes always participate, planes whose
+mapping granules span at most a row's ideal page cost participate, and when a
+single row already spans at least two mapping-granule bands of the densest
+planes, exact half-width planes (`largest == 2 * unit`) also participate.
+Eligible plane chunks are ordered by descending logical-page interval midpoint so
+half-width granules sit centered within the matching densest-plane band rather
+than widening single-row conflict spans across adjacent bands; planes excluded by
+these eligibility criteria remain dedicated to KV. Across ranks, the scheduler uses
+the union of conflicting ranges.
 Ranks loaded in separate processes must report identical cache capacities and
 snapshot exclusions during the control-channel handshake; a mismatch rejects
 startup before replay. Before cache allocation, hosts agree on the smallest row
@@ -860,8 +883,17 @@ alignment padding excludes no pages. Execution rows never alias KV pages.
 
 Admission reserves the request's KV pages. System, prompt, and terminal snapshots
 acquire backing at their capture boundaries, evicting unpinned checkpoints when
-needed. If active requests or transfers hold all suitable backing, optional
-retention is skipped. An inbound host restore reserves both its row and pages
+needed. Under page pressure (`need_pages > 0`), victim selection prioritizes
+checkpoints that can release usable KV pages (leaf tail pages, or
+snapshot-backing pages not held by any non-evictable owner) over rows whose
+entire backing span is blocked by non-evictable owners. Among candidates with
+equal page-release potential, selection preserves reuse protection and demand
+recency, and within the same protection tier and recency epoch prefers
+role-preserving single-child compactions that retain all cached KV pages in
+their heir. When free KV pages already suffice and only a non-conflicting
+snapshot row is needed, normal recency and protection eviction runs so a free
+snapshot row is reclaimed without displacing hotter leaf pages. If active
+requests or transfers hold all suitable backing, optional retention is skipped. An inbound host restore reserves both its row and pages
 before transfer. A capacity-blocked restore waits while requests, transfers,
 or fenced retirement may release backing and its accumulated wait plus estimated
 transfer time remains below half the estimated prefill time it replaces. Wait-budget expiry

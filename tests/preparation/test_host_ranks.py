@@ -329,3 +329,273 @@ def test_host_export_without_configured_cache_fails_before_peer_commands(tmp_pat
             group, None, options={}, export_id='export', images=None,
             storage=SimpleNamespace(host_regions=[]), publisher=object())
     assert side_effects == [], f"peer or workspace side effects: {side_effects}"
+
+
+def test_host_rendezvous_validates_and_transmits_b12x_environment():
+    import socket
+
+    expected = {"B12X_W4A16_A4_PREFILL": "1"}
+    owner = HostRendezvous("127.0.0.1:0", 2, identity="same", topology=topology("zero"),
+                           b12x_environment=expected)
+    address = f"127.0.0.1:{owner.listener.getsockname()[1]}"
+    assert owner.b12x_environment == expected
+
+    results = []
+    peer = threading.Thread(target=join, args=(address, 1), kwargs={"results": results})
+    peer.start()
+    try:
+        owner.accept(timeout=10)
+        peer.join(timeout=10)
+        assert len(results) == 1 and isinstance(results[0], tuple)
+        control, executor, received = results[0]
+        try:
+            assert received == expected
+        finally:
+            control.close()
+            executor.close()
+    finally:
+        for admitted in owner.peers.values():
+            for sock in (admitted.control, admitted.executor):
+                if sock is not None:
+                    sock.close()
+        owner.listener.close()
+
+    for bad in ({"OTHER_VAR": "1"}, {"B12X_COMPILE_CACHE_DIR": "/tmp/x"}, {"B12X_FLAG": 1}):
+        with pytest.raises(ValueError, match="b12x environment"):
+            HostRendezvous("127.0.0.1:0", 2, identity="same", topology=topology("zero"),
+                           b12x_environment=bad)
+
+    # knock rejects malformed b12x_environment from rank zero and closes its control socket.
+    listener = socket.create_server(("127.0.0.1", 0))
+    port = listener.getsockname()[1]
+
+    def bad_server():
+        conn, _ = listener.accept()
+        with conn:
+            host_ranks.receive_json(conn)
+            host_ranks.send_json(conn, {
+                "accepted": True,
+                "session": "s",
+                "b12x_environment": {"B12X_COMPILE_CACHE_DIR": "/bad"},
+            })
+
+    server = threading.Thread(target=bad_server)
+    server.start()
+    try:
+        with pytest.raises(ValueError, match="b12x environment"):
+            knock(f"127.0.0.1:{port}", 1, 2, identity="same", topology=topology("peer1"), timeout=5)
+    finally:
+        server.join(timeout=5)
+        listener.close()
+
+
+def test_join_applies_b12x_environment_after_knock_before_importing_b12x(tmp_path, monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from ignition.cli import serve
+    from ignition.cli.config import Configuration
+
+    peer_cache = tmp_path / "peer-kernels"
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(f'[paths]\nkernel_cache = "{peer_cache.as_posix()}"\n')
+    config = Configuration.load(cfg_path)
+    gpu = SimpleNamespace(index=0, name="NVIDIA GB10", uuid="GPU-peer", total_bytes=1 << 37,
+                          free_bytes=1 << 36, capability=(12, 1))
+    events = []
+
+    class FakeSocket:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    control, executor = FakeSocket(), FakeSocket()
+    monkeypatch.setattr(serve.Configuration, "load", lambda path: config)
+    monkeypatch.setattr(serve.Host, "discover", lambda: SimpleNamespace(gpus=(gpu,)))
+    monkeypatch.setattr(host_ranks, "source_identity", lambda: (events.append("source_identity") or "id"))
+    monkeypatch.setattr(host_ranks, "local_topology", lambda g: {"host": "peer"})
+
+    def fake_knock(*args, **kwargs):
+        events.append("knock")
+        return control, executor, {"B12X_W4A16_A4_PREFILL": "1"}
+
+    def fake_apply(cfg, gpus, b12x=()):
+        events.append(("environment.apply", tuple(gpus), dict(b12x)))
+
+    def fake_serve_peer(ctrl, exec_, rank, world, **kwargs):
+        events.append(("serve_peer", Path(kwargs["kernel_cache"])))
+
+    monkeypatch.setattr(host_ranks, "knock", fake_knock)
+    monkeypatch.setattr(serve.environment, "apply", fake_apply)
+    monkeypatch.setattr(host_ranks, "serve_peer", fake_serve_peer)
+
+    args = SimpleNamespace(config=cfg_path, gpu=0, rendezvous="127.0.0.1:29630", rank=1, ranks=2)
+    assert serve.join(args) == 0
+    assert events == [
+        "source_identity",
+        "knock",
+        ("environment.apply", (gpu,), {"B12X_W4A16_A4_PREFILL": "1"}),
+        ("serve_peer", peer_cache),
+    ]
+
+    # If environment.apply fails after knock, join closes both rendezvous sockets.
+    control2, executor2 = FakeSocket(), FakeSocket()
+    monkeypatch.setattr(host_ranks, "knock", lambda *a, **kw: (control2, executor2, {"B12X_W4A16_A4_PREFILL": "1"}))
+    monkeypatch.setattr(serve.environment, "apply", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("apply boom")))
+    with pytest.raises(RuntimeError, match="apply boom"):
+        serve.join(args)
+    assert control2.closed and executor2.closed
+
+
+def test_join_does_not_import_b12x_or_torch_before_environment_apply(tmp_path):
+    import subprocess
+    import sys
+
+    code = r'''
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from ignition.cli import serve
+from ignition.cli.config import Configuration
+from ignition.preparation import host_ranks
+
+tmp = Path(sys.argv[1])
+cfg = Configuration.load(tmp / "config.toml")
+gpu = SimpleNamespace(index=0, name="NVIDIA GB10", uuid="GPU-peer", total_bytes=1 << 37,
+                      free_bytes=1 << 36, capability=(12, 1))
+serve.Configuration.load = lambda path: cfg
+serve.Host.discover = lambda: SimpleNamespace(gpus=(gpu,))
+host_ranks.source_identity = lambda: "id"
+host_ranks.local_topology = lambda g: {"host": "peer"}
+host_ranks.knock = lambda *a, **kw: (SimpleNamespace(close=lambda: None), SimpleNamespace(close=lambda: None),
+                                     {"B12X_W4A16_A4_PREFILL": "1"})
+
+def check_apply(configuration, gpus, b12x=()):
+    assert "torch" not in sys.modules, "torch imported before environment.apply"
+    assert "b12x" not in sys.modules, "b12x imported before environment.apply"
+    assert "flashinfer" not in sys.modules, "flashinfer imported before environment.apply"
+    assert dict(b12x) == {"B12X_W4A16_A4_PREFILL": "1"}
+
+serve.environment.apply = check_apply
+host_ranks.serve_peer = lambda *a, **kw: None
+args = SimpleNamespace(config=tmp / "config.toml", gpu=0, rendezvous="127.0.0.1:29630", rank=1, ranks=2)
+assert serve.join(args) == 0
+'''
+    (tmp_path / "config.toml").write_text("")
+    result = subprocess.run([sys.executable, "-c", code, str(tmp_path)],
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
+def test_serve_peer_remaps_kernel_cache_and_forwards_export_options(tmp_path, monkeypatch):
+    import contextlib
+    import signal
+    from pathlib import Path
+    from types import SimpleNamespace
+    import flare_heliopause
+    import torch.distributed as dist
+
+    from ignition.preparation import checkpoint_source as transport, core_snapshot, runtime_core
+    from ignition.preparation.bootstrap import BasePreparationConfig
+
+    rank0_cache = tmp_path / "rank0-host" / "kernels"
+    peer_cache = tmp_path / "peer-host" / "kernels"
+    observed = {}
+
+    def prepare(snapshot, config, *, rank, group, progress=None):
+        observed["rank"] = rank
+        observed["kernel_cache"] = config.kernel_cache
+        return SimpleNamespace(memory_report={}, manifest=lambda: None, close=lambda: None)
+
+    class FakeSource:
+        def __init__(self, *args, **kwargs):
+            self.stats = {"payload_bytes": 0}
+            self.streams = 1
+            self.channel_stats = []
+
+        def activate(self):
+            return contextlib.nullcontext(tmp_path)
+
+        def finish(self, *, keep_transport=False):
+            pass
+
+        def report(self):
+            return {"transport": "test", "payload_seconds": 0.0, "payload_gbps": 0.0}
+
+        def close_transport(self):
+            pass
+
+        def close(self):
+            pass
+
+    class FakeStage:
+        def __init__(self, destination, staging, cache):
+            self.path = str(tmp_path / "stage")
+            (tmp_path / "stage").mkdir(exist_ok=True)
+
+        def rank_path(self, rank):
+            return str(tmp_path / "stage" / f"rank-{rank}.json")
+
+        def close(self):
+            pass
+
+    class Control:
+        def getsockname(self):
+            return "127.0.0.1", 0
+
+        def close(self):
+            pass
+
+    def fake_export_model(*args, **kwargs):
+        active = core_snapshot._OPTIONS.get()
+        observed["export_kernel_cache"] = active.kernel_cache
+        observed["export_remote_cache"] = active.remote_cache
+        observed["export_no_weights"] = active.no_weights
+        return SimpleNamespace(memory_inventory={}, native_output=None)
+
+    config = BasePreparationConfig(kernel_cache=rank0_cache)
+    assignment = {
+        "config": config,
+        "prepare": prepare,
+        "store": ("127.0.0.1", 1234),
+        "exporting": False,
+    }
+    commands = iter((
+        ("checkpoint-source", None),
+        assignment,
+        ("export", {}, core_snapshot.ExportOptions(tmp_path / "rank0-core", no_weights=True, kernel_cache=rank0_cache)),
+        "close",
+    ))
+
+    monkeypatch.setattr(transport, "RemoteSource", FakeSource)
+    monkeypatch.setattr(transport, "token", lambda path: b"test" * 8)
+    monkeypatch.setattr(host_ranks, "_watch_until_closed", lambda *args, **kwargs: None)
+    monkeypatch.setattr(host_ranks, "_use_interface", lambda *args: None)
+    monkeypatch.setattr(host_ranks, "receive_object", lambda *args: next(commands))
+    monkeypatch.setattr(host_ranks, "send_object", lambda *args: None)
+    monkeypatch.setattr(host_ranks, "send_export_sources", lambda *args, **kwargs: None)
+    monkeypatch.setattr(flare_heliopause, "NativeExportStage", FakeStage)
+    monkeypatch.setattr(runtime_core, "export_model", fake_export_model)
+    monkeypatch.setattr(dist, "TCPStore", lambda *args, **kwargs: None)
+    monkeypatch.setattr(dist, "init_process_group", lambda *args, **kwargs: None)
+    monkeypatch.setattr(dist, "destroy_process_group", lambda: None)
+
+    previous = signal.getsignal(signal.SIGINT)
+    try:
+        host_ranks.serve_peer(
+            Control(), SimpleNamespace(close=lambda: None), 1, 2,
+            hub_cache=tmp_path, export_staging=tmp_path, core_cache=tmp_path / "peer-core",
+            kernel_cache=peer_cache, identity="test",
+        )
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+    assert observed == {
+        "rank": 1,
+        "kernel_cache": Path(peer_cache),
+        "export_kernel_cache": peer_cache,
+        "export_remote_cache": True,
+        "export_no_weights": True,
+    }

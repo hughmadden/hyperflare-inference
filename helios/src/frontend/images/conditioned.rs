@@ -148,6 +148,15 @@ impl PreparedImageInput {
     }
 
     #[cfg(feature = "server")]
+    pub(crate) fn conditioned_input(&self) -> crate::scheduler::ConditionedInput {
+        crate::scheduler::ConditionedInput {
+            token_span: self.token_span.clone(),
+            feature_range: self.feature_range.clone(),
+            patches: self.geometry.patches,
+        }
+    }
+
+    #[cfg(feature = "server")]
     pub fn materialize_cached(
         &self,
         store: Option<&flare_selene::input::InputStore>,

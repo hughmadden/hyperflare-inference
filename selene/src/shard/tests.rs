@@ -130,6 +130,7 @@ use std::net::TcpListener;
             Pending {
                 kind: Kind::Stored,
                 results: vec![Some(Ok(8192)), None],
+                invalidated: false,
                 path: Some(third.clone()),
                 cleanup: None,
                 header: None,
@@ -158,6 +159,7 @@ use std::net::TcpListener;
             Pending {
                 kind: Kind::Stored,
                 results: vec![Some(Err(invalid("short write"))), None],
+                invalidated: false,
                 path: Some(fourth.clone()),
                 cleanup: None,
                 header: None,
@@ -194,6 +196,7 @@ use std::net::TcpListener;
             Pending {
                 kind: Kind::Stored,
                 results: vec![Some(Err(invalid("no space"))), None],
+                invalidated: false,
                 path: Some(sixth.clone()),
                 cleanup: None,
                 header: None,
@@ -233,6 +236,7 @@ use std::net::TcpListener;
             Pending {
                 kind: Kind::Stored,
                 results: vec![Some(Err(invalid("write failed"))), None],
+                invalidated: false,
                 path: Some(seventh.clone()),
                 cleanup: None,
                 header: None,
@@ -443,6 +447,7 @@ use std::net::TcpListener;
             Pending {
                 kind: Kind::Unlinked,
                 results: vec![Some(Ok(0)), None],
+                invalidated: false,
                 path: None,
                 cleanup: None,
                 header: None,
@@ -664,6 +669,7 @@ fn record_read_failure_survives_rank_events_and_aggregation() {
         Pending {
             kind: Kind::Fetched,
             results,
+            invalidated: false,
             path: None,
             cleanup: None,
             header: None,
@@ -694,6 +700,7 @@ fn space_pressure_survives_rank_events_and_aggregation() {
             Pending {
                 kind,
                 results: vec![Some(result)],
+                invalidated: false,
                 path: None,
                 cleanup: None,
                 header: None,
@@ -802,4 +809,125 @@ fn agree_prunes_page_only_leaves_after_row_intersection() {
     let agreed = agree(&scanned, &[peer]).unwrap();
     assert_eq!(agreed.get(&k1), Some(&true));
     assert!(!agreed.contains_key(&k2), "page-only leaf must be pruned");
+}
+
+fn insert_pending_store(
+    transport: &mut Sharded,
+    id: JobId,
+    rank0: Result<u64>,
+    path: PathBuf,
+) {
+    transport.pending.insert(
+        (Kind::Stored, id),
+        Pending {
+            kind: Kind::Stored,
+            results: vec![Some(rank0), None],
+            invalidated: false,
+            path: Some(path),
+            cleanup: None,
+            header: None,
+            started: Instant::now(),
+        },
+    );
+}
+
+fn assert_invalidated(transport: &mut Sharded, expected_id: JobId) -> Error {
+    match events(transport, 1).as_slice() {
+        [TransportEvent::StoreInvalidated { id, error }] if *id == expected_id => {
+            assert!(transport.pending.is_empty());
+            error.clone()
+        }
+        other => panic!("expected StoreInvalidated for {expected_id:?}, got {other:?}"),
+    }
+}
+
+#[test]
+fn store_invalidated_matches_pending_store_and_propagates_across_ranks() {
+    let dir = directory("store-invalidated");
+    let fail_dir_sync = dir.join("fail-dir-sync");
+    let (zero, peer) = connected();
+    let mut peer = Link::new(peer).unwrap();
+    let transfers = StoppedCopier::shared(&[geometry(64, &[("kv", 4096)], 4096)]).unwrap();
+    let local = Staged::new(
+        None,
+        transfers,
+        DiskThread::start_with_faults(
+            "flare-shard-invalidated",
+            crate::disk::Faults {
+                fail_dir_sync: Some(fail_dir_sync.clone()),
+                ..crate::disk::Faults::default()
+            },
+        )
+        .unwrap(),
+    );
+    let mut transport = Sharded::new(local, vec![Link::new(zero).unwrap()]).unwrap();
+
+    // Case 1: Peer sends `Kind::StoreInvalidated` over the wire while rank 0 failed pre-rename.
+    // The pending `(Kind::Stored, id)` entry must match, complete, and surface `StoreInvalidated`.
+    let first = record_file(&dir, 128);
+    insert_pending_store(&mut transport, JobId(11), Err(invalid("pre-rename error")), first);
+    peer.send(&encode_event(
+        Kind::StoreInvalidated,
+        JobId(11),
+        &Err(invalid("dir sync failed")),
+    ))
+    .unwrap();
+    let error = assert_invalidated(&mut transport, JobId(11));
+    assert!(error.to_string().contains("pre-rename error"), "{error}");
+
+    // Case 2: Peer sends `Kind::StoreInvalidated` while rank 0 wrote the record.
+    // Rank 0 must clean up its file and surface `StoreInvalidated`.
+    let second = record_file(&dir, 256);
+    insert_pending_store(&mut transport, JobId(12), Ok(8192), second.clone());
+    peer.send(&encode_event(
+        Kind::StoreInvalidated,
+        JobId(12),
+        &Err(invalid("peer dir sync failed")),
+    ))
+    .unwrap();
+    let error = assert_invalidated(&mut transport, JobId(12));
+    assert!(
+        error.to_string().contains("rank 1: peer dir sync failed"),
+        "{error}"
+    );
+    assert!(!second.exists());
+
+    // Case 3: Rank 0's local `Staged` emits `TransportEvent::StoreInvalidated` via fault injection
+    // (`fail_dir_sync` on `store_empty`), and peer replies with a pre-rename failure.
+    // `Sharded` must absorb rank 0's invalidation under `(Kind::Stored, id)` and emit
+    // `StoreInvalidated` once the peer finishes.
+    std::fs::write(&fail_dir_sync, b"fail").unwrap();
+    let k3 = key(32, 0x33);
+    let hdr = Header::new(
+        &[geometry(64, &[("kv", 4096)], 4096)],
+        [7; 32],
+        [2; 16],
+        k3,
+        None,
+        [0; 16],
+        0,
+        SystemTime::now(),
+    )
+    .unwrap();
+    let tmp = dir.join(record::temporary_name(&k3));
+    let final_path = dir.join(record::file_name(&k3));
+    transport
+        .store_empty(JobId(13), hdr, tmp, final_path)
+        .unwrap();
+    assert_eq!(reply(&mut peer).0, STORE_EMPTY);
+    peer.send(&encode_event(
+        Kind::Stored,
+        JobId(13),
+        &Err(invalid("peer write failed")),
+    ))
+    .unwrap();
+    let error = assert_invalidated(&mut transport, JobId(13));
+    assert!(
+        error.to_string().contains("rank 0:") || error.to_string().contains("rank 1:"),
+        "{error}"
+    );
+
+    drop(peer);
+    let _ = transport.close();
+    std::fs::remove_dir_all(dir).unwrap();
 }
