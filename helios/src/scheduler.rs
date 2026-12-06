@@ -679,6 +679,7 @@ pub struct RequestScheduler {
     identity: [u8; 32],
     graph_variants: Vec<String>,
     variant_scoped_kinds: [bool; 11],
+    variant_core_parameters: BTreeMap<String, BTreeSet<String>>,
     extra_variant_catalogs: Vec<VariantCatalog>,
     extra_forecasts: Vec<rounds::Forecasts>,
     cache: PrefixCheckpointCache,
@@ -779,6 +780,7 @@ impl RequestScheduler {
             identity,
             graph_variants: vec![String::new()],
             variant_scoped_kinds: [false; 11],
+            variant_core_parameters: BTreeMap::new(),
             extra_variant_catalogs: Vec::new(),
             extra_forecasts: Vec::new(),
             cache,
@@ -839,6 +841,19 @@ impl RequestScheduler {
 
     pub(super) fn step_variant_for(&self, kind: GraphKind, variant: u16) -> Option<u16> {
         self.is_kind_variant_scoped(kind).then_some(variant)
+    }
+
+    /// Configures per-graph-variant bound core parameters so prefix-cache keys ignore
+    /// core parameters that no text-forward graph of a given variant consumes.
+    pub fn configure_variant_core_parameters(
+        &mut self,
+        bindings: BTreeMap<String, BTreeSet<String>>,
+    ) -> Result<()> {
+        if self.submitted != Fence(0) || self.slots.iter().any(|s| s.request.is_some()) {
+            return Err("variant core parameters must be configured before admission".into());
+        }
+        self.variant_core_parameters = bindings;
+        Ok(())
     }
 
     pub(in crate::scheduler) fn forecasts_for(&self, variant: u16) -> &rounds::Forecasts {
@@ -2031,12 +2046,18 @@ impl RequestScheduler {
             ));
         }
         self.free_slot()?;
-        let parameter_values = parameters.iter().map(|parameter| {
-            (
-                parameter.name.as_str(),
-                core_parameters[parameter.name.as_str()],
-            )
-        });
+        let bound_parameters = self.variant_core_parameters.get(graph_variant.as_str());
+        let parameter_values = parameters
+            .iter()
+            .filter(|parameter| {
+                bound_parameters.is_none_or(|names| names.contains(parameter.name.as_str()))
+            })
+            .map(|parameter| {
+                (
+                    parameter.name.as_str(),
+                    core_parameters[parameter.name.as_str()],
+                )
+            });
         let mut history = PrefixHistory::with_variant_and_core_parameters(
             self.identity,
             graph_variant,

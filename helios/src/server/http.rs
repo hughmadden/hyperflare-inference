@@ -312,6 +312,14 @@ pub(super) async fn generate(
                 prepare_state.model.input_store(),
             )
             .map_err(preparation_error)?;
+            prepare_state
+                .model
+                .config()
+                .contract
+                .normalize_unbound_core_parameters_for_variant(
+                    &variant.graph_variant,
+                    &mut item.prompt.core_parameters,
+                );
             item.prompt.variant = variant.graph_variant_index;
             item.prompt.model_variant = variant.model_variant_index;
             prepared.push(item);
