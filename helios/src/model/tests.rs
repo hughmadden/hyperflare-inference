@@ -35,6 +35,7 @@ pub(super) fn config() -> ModelConfig {
         contract: super::testing::metadata(),
         identity: [1; 32],
         model_id: "qwen38".into(),
+        variants: vec![],
         limits: SchedulerLimits {
             request_slots: 4,
             max_active: 4,
@@ -305,6 +306,7 @@ fn generic_core_parameters_resolve_pack_and_enforce_text_forward_contracts() {
     vision_binding.parameter = "gain".into();
     on_vision.contract.graphs.push(GraphContract {
         graph: "vision-1-1".into(),
+        variant: String::new(),
         kind: GraphOperation::Vision,
         inputs: vec![vision_binding],
         state: vec![],
@@ -317,6 +319,7 @@ fn generic_core_parameters_resolve_pack_and_enforce_text_forward_contracts() {
     let mut vision_manifest = manifest.clone();
     vision_manifest.graphs.push(crate::execution::GraphDescriptor {
         name: "vision-1-1".into(),
+        variant: String::new(),
         kind: GraphKind::Vision,
         batch_capacity: 1,
         token_capacity: 1,
@@ -428,6 +431,7 @@ fn core_parameters_pack_sparse_permuted_rows_and_preserve_prefix_values() {
     let step = crate::scheduler::ScheduledStep {
         draft_tokens: 0,
         kind: GraphKind::Decode,
+        variant: None,
         batch_capacity: 4,
         token_capacity: 1,
         packed_token_capacity: 0,
@@ -1410,6 +1414,7 @@ fn mixed_manifest(config: &mut ModelConfig, width: usize) -> crate::execution::E
         manifest.graphs.push(GraphDescriptor { tuned_bindings: vec![], confidence_width: 0, draft_tokens: 0,
             packed_token_capacity: 0,
             name,
+            variant: String::new(),
             kind: GraphKind::Mixed,
             sampling_mode: SamplingMode::General,
             handle: manifest.graphs.len() + 1,
@@ -1695,6 +1700,7 @@ fn grammar_packing_fixture() -> (
     }
     let step = crate::scheduler::ScheduledStep { draft_tokens: 0,
         kind: GraphKind::Decode,
+        variant: None,
         batch_capacity: 8,
         token_capacity: 1,
         packed_token_capacity: 0,
@@ -1903,6 +1909,7 @@ fn grammar_enabled_unmasked_packs_enabled_with_cached_all_ones_mask_and_toggles_
         draft_tokens: 0,
         packed_token_capacity: 0,
         kind: GraphKind::Init,
+        variant: None,
         batch_capacity: 1,
         token_capacity: 1,
         mixed: None,
@@ -2408,6 +2415,7 @@ fn prompt_lookahead_packing_distributes_budget_across_single_multi_and_mixed_lan
     let single = ScheduledStep {
         draft_tokens: 0,
         kind: GraphKind::Prefill,
+        variant: None,
         batch_capacity: prefill_graph.batch_capacity,
         token_capacity: prefill_graph.token_capacity,
         packed_token_capacity: prefill_graph.packed_token_capacity,
@@ -2429,6 +2437,7 @@ fn prompt_lookahead_packing_distributes_budget_across_single_multi_and_mixed_lan
     let tail = ScheduledStep {
         draft_tokens: 0,
         kind: GraphKind::Prefill,
+        variant: None,
         batch_capacity: prefill_graph.batch_capacity,
         token_capacity: prefill_graph.token_capacity,
         packed_token_capacity: prefill_graph.packed_token_capacity,
@@ -2450,6 +2459,7 @@ fn prompt_lookahead_packing_distributes_budget_across_single_multi_and_mixed_lan
     let multi = ScheduledStep {
         draft_tokens: 0,
         kind: GraphKind::Prefill,
+        variant: None,
         batch_capacity: prefill_graph.batch_capacity,
         token_capacity: prefill_graph.token_capacity,
         packed_token_capacity: prefill_graph.packed_token_capacity,
@@ -2513,6 +2523,7 @@ fn prompt_lookahead_packing_distributes_budget_across_single_multi_and_mixed_lan
     let mixed = ScheduledStep {
         draft_tokens: 0,
         kind: GraphKind::Mixed,
+        variant: None,
         batch_capacity: mixed_graph.batch_capacity,
         token_capacity: mixed_graph.token_capacity,
         packed_token_capacity: mixed_graph.packed_token_capacity,

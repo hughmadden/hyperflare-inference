@@ -169,24 +169,23 @@ impl RequestScheduler {
     /// Each prefill capacity a request can use, with its measured non-terminal and terminal
     /// costs when known and nonzero. Selection reads the costs once instead of once per chunk of
     /// every interval.
-    fn prefill_catalog_costs_for(&self, prompt_logprobs: bool) -> Vec<PrefillCatalogCost> {
-        let catalog = if prompt_logprobs {
-            &self.scored_prefill_catalog
-        } else {
-            &self.prefill_catalog
-        };
+    fn prefill_catalog_costs_for(&self, variant: u16, prompt_logprobs: bool) -> Vec<PrefillCatalogCost> {
         let kind = if prompt_logprobs {
             GraphKind::ScoredPrefill
         } else {
             GraphKind::Prefill
         };
-        let has_terminal_catalog = !prompt_logprobs && !self.terminal_prefill_catalog.is_empty();
+        let catalog = self.prefill_catalog_for(variant, kind);
+        let terminal_catalog = self.prefill_catalog_for(variant, GraphKind::TerminalPrefill);
+        let has_terminal_catalog = !prompt_logprobs && !terminal_catalog.is_empty();
+        let prefill_variant = self.step_variant_for(kind, variant);
+        let terminal_variant = self.step_variant_for(GraphKind::TerminalPrefill, variant);
         catalog
             .iter()
             .map(|&capacity| {
                 // Prefill dispatch retains measured costs after expiry; aging alone
                 // does not make its predicted work unknown.
-                let prefill = self.costs.prefill_predictor(kind, capacity);
+                let prefill = self.costs.prefill_predictor(prefill_variant, kind, capacity);
                 if !has_terminal_catalog {
                     return PrefillCatalogCost {
                         capacity,
@@ -195,10 +194,10 @@ impl RequestScheduler {
                         terminal: prefill,
                     };
                 }
-                let has_terminal = self.terminal_prefill_catalog.binary_search(&capacity).is_ok();
+                let has_terminal = terminal_catalog.binary_search(&capacity).is_ok();
                 let terminal = if has_terminal {
                     self.costs
-                        .prefill_predictor(GraphKind::TerminalPrefill, capacity)
+                        .prefill_predictor(terminal_variant, GraphKind::TerminalPrefill, capacity)
                         .or(prefill)
                 } else {
                     prefill
@@ -215,7 +214,7 @@ impl RequestScheduler {
     }
 
     fn prefill_catalog_costs(&self, request: &LiveRequest) -> Vec<PrefillCatalogCost> {
-        self.prefill_catalog_costs_for(request.prompt_logprobs)
+        self.prefill_catalog_costs_for(request.variant, request.prompt_logprobs)
     }
 
     fn interval_prefill_ns(
@@ -449,9 +448,32 @@ impl RequestScheduler {
     /// when `candidate_start <= resident_start` or bounds are invalid, so callers can
     /// apply a cold fallback estimate. Returns `Some(0)` when both start positions
     /// price identically (for example, both fit in the same partial tail chunk).
-    #[cfg(any(feature = "server", test))]
+    #[cfg(test)]
     pub(crate) fn estimate_prefill_delta_ns(
         &self,
+        prompt_tokens: usize,
+        resident_start: usize,
+        candidate_start: usize,
+        prompt_logprobs: bool,
+        prefill_spans: &[std::ops::Range<usize>],
+        conditioned_inputs: &[ConditionedInput],
+    ) -> Option<u64> {
+        self.estimate_prefill_delta_ns_for_variant(
+            0,
+            prompt_tokens,
+            resident_start,
+            candidate_start,
+            prompt_logprobs,
+            prefill_spans,
+            conditioned_inputs,
+        )
+    }
+
+    #[cfg(any(feature = "server", test))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn estimate_prefill_delta_ns_for_variant(
+        &self,
+        variant: u16,
         prompt_tokens: usize,
         resident_start: usize,
         candidate_start: usize,
@@ -462,11 +484,11 @@ impl RequestScheduler {
         if candidate_start <= resident_start || candidate_start > prompt_tokens {
             return None;
         }
-        let catalog = self.prefill_catalog_costs_for(prompt_logprobs);
+        let catalog = self.prefill_catalog_costs_for(variant, prompt_logprobs);
         let terminal_window = if prompt_logprobs {
             0
         } else {
-            self.terminal_prefill_window()
+            self.terminal_prefill_window_for(variant)
         };
         let resident_windows = if conditioned_inputs.is_empty() {
             Vec::new()
@@ -772,7 +794,8 @@ impl RequestScheduler {
         let Some(prefill) = accounting.initial_prefill_ns else {
             return (accounting, true, false);
         };
-        let Some(copy_ns) = self.costs.measured_duration(GraphKind::Snapshot, 1) else {
+        let snap_variant = self.step_variant_for(GraphKind::Snapshot, request.variant);
+        let Some(copy_ns) = self.costs.measured_duration(snap_variant, GraphKind::Snapshot, 1) else {
             return (accounting, true, false);
         };
         let mut unknown = false;
@@ -1107,10 +1130,12 @@ impl RequestScheduler {
         if capture.role == RetentionRole::Anchor {
             return Ok(true);
         }
-        if self.costs.measured_duration(GraphKind::Snapshot, 1).is_none() {
+        let request = self.request(handle)?;
+        let snap_variant = self.step_variant_for(GraphKind::Snapshot, request.variant);
+        if self.costs.measured_duration(snap_variant, GraphKind::Snapshot, 1).is_none() {
             return Ok(false);
         }
-        let accounting = &self.request(handle)?.checkpoints;
+        let accounting = &request.checkpoints;
         let Some(prefill) = accounting.initial_prefill_ns else {
             return Ok(false);
         };
@@ -1181,7 +1206,8 @@ impl RequestScheduler {
         let (mut accounting, _, _) = self.checkpoint_selection(request);
         accounting.cuts.clear();
         accounting.reserved_ns = 0;
-        let measured = self.costs.measured_duration(GraphKind::Snapshot, 1);
+        let snap_variant = self.step_variant_for(GraphKind::Snapshot, request.variant);
+        let measured = self.costs.measured_duration(snap_variant, GraphKind::Snapshot, 1);
         let discovering = measured.is_none()
             && self.policy.checkpoint_extra_work_fraction > 0.0
             && !self.snapshot_discovery_in_flight();
@@ -1258,6 +1284,7 @@ mod tests {
             &ScheduledStep {
                 draft_tokens: 0,
                 kind,
+                variant: None,
                 batch_capacity: 1,
                 token_capacity: tokens,
                 packed_token_capacity: 0,
@@ -1282,6 +1309,7 @@ mod tests {
             &ScheduledStep {
                 draft_tokens: 0,
                 kind: GraphKind::Prefill,
+                variant: None,
                 batch_capacity: 1,
                 token_capacity: cap,
                 packed_token_capacity: 0,
@@ -1315,6 +1343,7 @@ mod tests {
                 draft_tokens: 0,
                 packed_token_capacity: 0,
                 name: format!("{kind:?}-{tokens}"),
+                variant: String::new(),
                 kind,
                 sampling_mode: crate::execution::SamplingMode::General,
                 handle: 1,
@@ -1395,7 +1424,7 @@ mod tests {
                 max_work = max_work.max(work);
                 let Some(nanos) = scheduler
                     .costs
-                    .duration(request.prefill_kind(), 1, capacity)
+                    .duration(None, request.prefill_kind(), 1, capacity)
                     .filter(|&nanos| nanos != 0)
                 else {
                     if !adds_work || Some(capacity) != pricing_capacity {
@@ -1427,6 +1456,7 @@ mod tests {
             draft_tokens: 0,
             packed_token_capacity: 0,
             name: format!("{kind:?}-{batch}-{tokens}-{prefill}"),
+            variant: String::new(),
             kind,
             sampling_mode: crate::execution::SamplingMode::General,
             handle: 1,
@@ -1659,7 +1689,7 @@ mod tests {
             assert!(
                 !scheduler
                     .costs
-                    .prefill_predictor(GraphKind::Prefill, cap)
+                    .prefill_predictor(None, GraphKind::Prefill, cap)
                     .unwrap()
                     .is_constant(),
                 "expected non-constant predictor for cap={cap}"
@@ -1672,6 +1702,7 @@ mod tests {
             &ScheduledStep {
                 draft_tokens: 0,
                 kind: GraphKind::Snapshot,
+                variant: None,
                 batch_capacity: 1,
                 token_capacity: 1,
                 packed_token_capacity: 0,
@@ -1899,6 +1930,7 @@ mod tests {
         let step = ScheduledStep {
             draft_tokens: 0,
             kind: GraphKind::Mixed,
+            variant: None,
             batch_capacity: 2,
             token_capacity: 1,
             packed_token_capacity: 0,
@@ -2156,6 +2188,7 @@ mod tests {
                 draft_tokens: 0,
                 packed_token_capacity: 0,
                 name: format!("terminal_prefill{tokens}"),
+                variant: String::new(),
                 kind: GraphKind::TerminalPrefill,
                 sampling_mode: crate::execution::SamplingMode::General,
                 handle: 1,
@@ -2868,6 +2901,7 @@ mod tests {
                 draft_tokens: 0,
                 packed_token_capacity: 0,
                 name: format!("prefill{cap}"),
+                variant: String::new(),
                 kind: GraphKind::Prefill,
                 sampling_mode: crate::execution::SamplingMode::General,
                 handle: 1,
@@ -3301,6 +3335,7 @@ mod tests {
             draft_tokens: 0,
             packed_token_capacity: 0,
             name: "mixed_b2_p512".into(),
+            variant: String::new(),
             kind: GraphKind::Mixed,
             sampling_mode: crate::execution::SamplingMode::General,
             handle: 1,
@@ -3478,6 +3513,7 @@ mod tests {
             draft_tokens: 0,
             packed_token_capacity: 0,
             name: "mixed_b2_p256".into(),
+            variant: String::new(),
             kind: GraphKind::Mixed,
             sampling_mode: crate::execution::SamplingMode::General,
             handle: 1,
@@ -3706,6 +3742,7 @@ mod tests {
             draft_tokens: 0,
             packed_token_capacity: 0,
             name: "mixed_b2_p256".into(),
+            variant: String::new(),
             kind: GraphKind::Mixed,
             sampling_mode: crate::execution::SamplingMode::General,
             handle: 1,
@@ -4394,6 +4431,7 @@ mod tests {
                 draft_tokens: 0,
                 packed_token_capacity: 0,
                 name: format!("prefill{cap}"),
+                variant: String::new(),
                 kind: GraphKind::Prefill,
                 sampling_mode: crate::execution::SamplingMode::General,
                 handle: 1,
@@ -5084,7 +5122,7 @@ mod tests {
         let ttl = scheduler.policy.estimate_ttl_ns;
         scheduler.advance_to(ttl).unwrap();
         assert_eq!(
-            scheduler.costs.measured_duration(GraphKind::Snapshot, 1),
+            scheduler.costs.measured_duration(None, GraphKind::Snapshot, 1),
             Some(100_000)
         );
 
@@ -5115,11 +5153,12 @@ mod tests {
     }
 
     fn clear_snapshot_costs(scheduler: &mut RequestScheduler) {
-        for batch in scheduler.costs.batches(GraphKind::Snapshot).to_vec() {
+        for batch in scheduler.costs.batches(None, GraphKind::Snapshot).to_vec() {
             scheduler.costs.set_measured(
                 &ScheduledStep {
                     draft_tokens: 0,
                     kind: GraphKind::Snapshot,
+                    variant: None,
                     batch_capacity: batch,
                     token_capacity: 1,
                     packed_token_capacity: 0,
@@ -5139,7 +5178,7 @@ mod tests {
         // Simulate a warm restart whose restored anchor covers the prompt while no
         // Snapshot has been observed yet (`nanos == 0`).
         clear_snapshot_costs(&mut scheduler);
-        assert_eq!(scheduler.costs.measured_duration(GraphKind::Snapshot, 1), None);
+        assert_eq!(scheduler.costs.measured_duration(None, GraphKind::Snapshot, 1), None);
 
         let anchor = publish_test_checkpoint(&mut scheduler, None, 7, 512, RetentionRole::Anchor);
         let mut spec = super::super::tests::spec(512, 16);
@@ -5208,7 +5247,7 @@ mod tests {
         linear_costs(&mut scheduler);
         // Simulate a warm restart: Anchor checkpoint is already resident, Snapshot is unmeasured.
         clear_snapshot_costs(&mut scheduler);
-        assert_eq!(scheduler.costs.measured_duration(GraphKind::Snapshot, 1), None);
+        assert_eq!(scheduler.costs.measured_duration(None, GraphKind::Snapshot, 1), None);
 
         let anchor = publish_test_checkpoint(&mut scheduler, None, 11, 512, RetentionRole::Anchor);
         let mut spec = super::super::tests::spec(512, 2);
@@ -5237,7 +5276,7 @@ mod tests {
             "warm-restart request hitting cached anchor must execute terminal discovery Snapshot"
         );
         assert_eq!(
-            scheduler.costs.measured_duration(GraphKind::Snapshot, 1),
+            scheduler.costs.measured_duration(None, GraphKind::Snapshot, 1),
             Some(25_000)
         );
         assert_eq!(scheduler.stats().checkpoint_endpoint_captures, 1);

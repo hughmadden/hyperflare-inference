@@ -53,12 +53,12 @@ fn equal_counts_from_different_cohorts_and_different_logical_prefixes_are_not_pr
     let mut s = engine(4, true);
     let handles = (0..2).map(|id| add(&mut s, id, 64, 128)).collect::<Vec<_>>();
     ready(&mut s, &handles);
-    let candidate = Candidate { host_lengths: None, draft_tokens: 0, kind: GraphKind::Speculative, mask: 1 << handles[0].slot,
+    let candidate = Candidate { variant: None, host_lengths: None, draft_tokens: 0, kind: GraphKind::Speculative, mask: 1 << handles[0].slot,
         batch: 1, capacity: 1, packed_token_capacity: 1, prefill_capacity: 0, prefill_slot: None,
         work: 0, duration_ns: MS, rate: ValueRate::new(MS, 1.0, 0.0), feedback: true,
         };
-    assert!(!s.dominates_padding(candidate, Candidate { batch: 4, capacity: 4, draft_tokens: 3, packed_token_capacity: 16, ..candidate }));
-    assert!(!s.dominates_padding(candidate, Candidate { batch: 4, packed_token_capacity: 4, mask: 1 << handles[1].slot, ..candidate }));
+    assert!(!s.dominates_padding(candidate, Candidate { variant: None, batch: 4, capacity: 4, draft_tokens: 3, packed_token_capacity: 16, ..candidate }));
+    assert!(!s.dominates_padding(candidate, Candidate { variant: None, batch: 4, packed_token_capacity: 4, mask: 1 << handles[1].slot, ..candidate }));
 }
 
 #[test]
@@ -78,7 +78,7 @@ fn prefill_keeps_candidate_without_resized_duration() {
         .unwrap();
     // The retained estimate stopped at a cut that the quoted selection omits.
     candidate.work = 100;
-    assert_eq!(s.costs.duration(GraphKind::Prefill, 1, 256), None);
+    assert_eq!(s.costs.duration(None, GraphKind::Prefill, 1, 256), None);
     let plan = s.available_plan(candidate, &values, age_price, scale, PlanOrigin::Ordinary)
         .unwrap();
     assert_eq!((plan.token_capacity, plan.lanes[0].tokens), (128, 128));
@@ -1192,7 +1192,7 @@ fn interactive_engine(active: usize, speculative: bool) -> RequestScheduler {
 
 fn set_cost(s: &mut RequestScheduler, kind: GraphKind, batch: usize, capacity: usize, nanos: u64) {
     let step = ScheduledStep {
-        draft_tokens: if kind == GraphKind::Speculative { capacity - 1 } else { 0 },
+        variant: None, draft_tokens: if kind == GraphKind::Speculative { capacity - 1 } else { 0 },
         packed_token_capacity: if kind == GraphKind::Speculative { batch * capacity } else { 0 },
         kind,
         batch_capacity: batch,
@@ -1880,11 +1880,11 @@ fn mixed_engine(
     for g in &mut graphs {
         g.estimated_duration_ns = s
             .costs
-            .duration(g.kind, g.batch_capacity, g.token_capacity)
+            .duration(None, g.kind, g.batch_capacity, g.token_capacity)
             .unwrap();
     }
     for &(batch, width, prefill, nanos) in shapes {
-        graphs.push(crate::execution::GraphDescriptor { tuned_bindings: vec![], confidence_width: 0, draft_tokens: 0, packed_token_capacity: 0,
+        graphs.push(crate::execution::GraphDescriptor { variant: String::new(), tuned_bindings: vec![], confidence_width: 0, draft_tokens: 0, packed_token_capacity: 0,
             name: format!("mixed-{batch}-{prefill}-{width}"),
             kind: GraphKind::Mixed,
             sampling_mode: SamplingMode::General,
@@ -2137,7 +2137,7 @@ fn mixed_cost_observations_and_expiry_are_specific_to_both_token_capacities() {
         true,
         &[(2, 1, 64, MS), (2, 8, 64, 2 * MS), (2, 8, 512, 3 * MS)],
     );
-    let make = |width, prefill| ScheduledStep { draft_tokens: 0, packed_token_capacity: 0,
+    let make = |width, prefill| ScheduledStep { variant: None, draft_tokens: 0, packed_token_capacity: 0,
         kind: GraphKind::Mixed,
         batch_capacity: 2,
         token_capacity: width,
@@ -2235,7 +2235,7 @@ fn mixed_and_separate_selection_matches_exhaustive_useful_work_per_time() {
             consider(
                 1,
                 p,
-                s.costs.duration(GraphKind::Prefill, 1, p).unwrap(),
+                s.costs.duration(None, GraphKind::Prefill, 1, p).unwrap(),
                 true,
                 false,
             );
@@ -2244,7 +2244,7 @@ fn mixed_and_separate_selection_matches_exhaustive_useful_work_per_time() {
             consider(
                 b,
                 0,
-                s.costs.duration(GraphKind::Decode, b, 1).unwrap(),
+                s.costs.duration(None, GraphKind::Decode, b, 1).unwrap(),
                 false,
                 true,
             );
@@ -2462,9 +2462,9 @@ fn refresh_skips_infeasible_ages_and_resolves_the_oldest_feasible_utility_group(
     let mut s = engine(1, true);
     let h = add(&mut s, 1, 64, 4096);
     ready(&mut s, &[h]);
-    let key = |width| cost::Key { drafts: width - 1, kind: GraphKind::Speculative, batch: 1,
+    let key = |width| cost::Key { variant: None, drafts: width - 1, kind: GraphKind::Speculative, batch: 1,
         tokens: width, prefill: 0, packed: width };
-    let infeasible = cost::Key { drafts: 0, kind: GraphKind::Prefill, batch: 1,
+    let infeasible = cost::Key { variant: None, drafts: 0, kind: GraphKind::Prefill, batch: 1,
         tokens: 64, prefill: 0, packed: 0 };
     let base = s.now_ns;
     s.advance_to(base + MS).unwrap();
@@ -3066,8 +3066,8 @@ fn terminal_snapshot_progress_with_ready_decode(policy: PolicyConfig) {
     assert_eq!(s.request(terminal).unwrap().phase, RequestPhase::Snapshot);
     assert_eq!(s.request(terminal).unwrap().generated_tokens, 1);
     assert_eq!(s.request(terminal).unwrap().pending, 0);
-    assert_eq!(s.costs.duration(GraphKind::Snapshot, 1, 1), Some(MS / 10));
-    assert_eq!(s.costs.duration(GraphKind::Decode, 1, 1), Some(15 * MS));
+    assert_eq!(s.costs.duration(None, GraphKind::Snapshot, 1, 1), Some(MS / 10));
+    assert_eq!(s.costs.duration(None, GraphKind::Decode, 1, 1), Some(15 * MS));
 
     // Both requests reached these phases through ordinary completion records.
     // Only the policy chooses subsequent work; the helper retires requests
@@ -3216,8 +3216,8 @@ fn terminal_snapshot_uses_loaded_shape_with_known_or_unknown_timing() {
         let terminal = add(&mut s, 1, 64, 1);
         execute_phase(&mut s, GraphKind::Init, terminal);
         execute_phase(&mut s, GraphKind::Prefill, terminal);
-        assert_eq!(s.costs.duration(GraphKind::Snapshot, 1, 1), None);
-        assert_eq!(s.costs.duration(GraphKind::Snapshot, 2, 1), Some(nanos));
+        assert_eq!(s.costs.duration(None, GraphKind::Snapshot, 1, 1), None);
+        assert_eq!(s.costs.duration(None, GraphKind::Snapshot, 2, 1), Some(nanos));
         let plan = s.plan().unwrap();
         assert_eq!(plan.kind, GraphKind::Snapshot);
         assert_eq!(plan.batch_capacity, 2);
@@ -3657,7 +3657,7 @@ fn terminal_cohort_matches_exhaustive_common_utility_scoring() {
     let mut best = f64::NEG_INFINITY;
     for mask in 1u64..16 {
         let batch = (mask.count_ones() as usize).next_power_of_two();
-        let ns = s.costs.duration(GraphKind::Snapshot, batch, 1).unwrap();
+        let ns = s.costs.duration(None, GraphKind::Snapshot, batch, 1).unwrap();
         let ms = ns as f64 / 1e6;
         let work = policy::bits(mask).map(|slot| values[slot].finish(ms, ms)).sum();
         best = best.max(ValueRate::new(ns, work, age).score);
@@ -3766,7 +3766,7 @@ fn acceptance_probe_charges_one_round_preserves_timing_credit_and_carries_debt()
     state.complete(PlanOrigin::Ordinary, gpu_time(495 * MS));
     assert!(state.acceptance_ready());
     let timing_credit = state.credit_ns;
-    let round = ScheduledStep { draft_tokens: 7, kind: GraphKind::Speculative,
+    let round = ScheduledStep { variant: None, draft_tokens: 7, kind: GraphKind::Speculative,
         batch_capacity: 1, token_capacity: 8, packed_token_capacity: 8,
         mixed: None, requires_feedback: true,
         lanes: vec![ScheduledLane { request: RequestHandle { slot: 0, generation: 1 }, start_position: 65, tokens: 8 }] };
@@ -3789,7 +3789,7 @@ fn incremental_acceptance_probe_charge_avoids_long_lockout_on_slow_rounds() {
     let mut state = refresh::RefreshState::default();
     state.complete(PlanOrigin::Ordinary, gpu_time(495 * MS));
     assert!(state.acceptance_ready());
-    let round = ScheduledStep { draft_tokens: 7, kind: GraphKind::Speculative,
+    let round = ScheduledStep { variant: None, draft_tokens: 7, kind: GraphKind::Speculative,
         batch_capacity: 1, token_capacity: 8, packed_token_capacity: 8,
         mixed: None, requires_feedback: true,
         lanes: vec![ScheduledLane { request: RequestHandle { slot: 0, generation: 1 }, start_position: 65, tokens: 8 }] };
@@ -3859,7 +3859,7 @@ fn joined_round_engine(allocation: crate::execution::PrefixAllocation) -> Reques
     let mut scheduler = engine(2, true);
     let mut graphs = super::tests::duration_graphs(2);
     graphs.iter_mut().for_each(|graph| graph.estimated_duration_ns = 10 * MS);
-    let graph = crate::execution::GraphDescriptor { tuned_bindings: vec![],
+    let graph = crate::execution::GraphDescriptor { variant: String::new(), tuned_bindings: vec![],
         confidence_width: if allocation == crate::execution::PrefixAllocation::Gpu { 7 } else { 0 },
         name: "speculative-b2-d7-w8-p5".into(),
         kind: GraphKind::Speculative, sampling_mode: SamplingMode::General,
@@ -4006,7 +4006,7 @@ fn funded_acceptance_probe_compares_offered_prefixes_across_equal_width_budgets(
     let mut graphs = super::tests::duration_graphs(2);
     graphs.iter_mut().for_each(|graph| graph.estimated_duration_ns = 10 * MS);
     for (packed, duration) in [(4, MS), (7, 13 * MS / 10)] {
-        graphs.push(crate::execution::GraphDescriptor { tuned_bindings: vec![], confidence_width: 0,
+        graphs.push(crate::execution::GraphDescriptor { variant: String::new(), tuned_bindings: vec![], confidence_width: 0,
             name: format!("speculative-b2-d7-w8-p{packed}"), kind: GraphKind::Speculative,
             sampling_mode: SamplingMode::General, draft_tokens: 7, handle: 1,
             batch_capacity: 2, token_capacity: 8, packed_token_capacity: packed,
@@ -4144,7 +4144,7 @@ fn registered_ragged_graphs_preserve_physical_width_above_average_row_budget() {
             let mut graphs = super::tests::duration_graphs(batch);
             graphs.retain(|graph| graph.kind != GraphKind::Speculative || graph.token_capacity == 1);
             for graph in &mut graphs { graph.estimated_duration_ns = 10 * MS; }
-            graphs.push(crate::execution::GraphDescriptor { tuned_bindings: vec![],
+            graphs.push(crate::execution::GraphDescriptor { variant: String::new(), tuned_bindings: vec![],
                 name: format!("speculative-b{batch}-d7-w8-p{packed}"),
                 kind: GraphKind::Speculative, sampling_mode: SamplingMode::General,
                 confidence_width: if allocation == PrefixAllocation::Gpu { 7 } else { 0 },
@@ -4199,7 +4199,7 @@ fn fixed_host_round_engine(batch: usize, packed: usize) -> RequestScheduler {
     scheduler.fixed_speculative_width(Some(8)).unwrap();
     let mut graphs = super::tests::duration_graphs(4);
     for graph in &mut graphs { graph.estimated_duration_ns = 10 * MS; }
-    graphs.push(crate::execution::GraphDescriptor { tuned_bindings: vec![], confidence_width: 0,
+    graphs.push(crate::execution::GraphDescriptor { variant: String::new(), tuned_bindings: vec![], confidence_width: 0,
         name: format!("speculative-b{batch}-d7-w8-p{packed}"), kind: GraphKind::Speculative,
         sampling_mode: SamplingMode::General, draft_tokens: 7, handle: 1,
         batch_capacity: batch, token_capacity: 8, packed_token_capacity: packed,
@@ -4287,7 +4287,7 @@ fn fixed_host_speculative_duration_ignores_unmeasured_same_width_sibling() {
         };
     }
     graphs.push(crate::execution::GraphDescriptor {
-        tuned_bindings: vec![],
+        variant: String::new(), tuned_bindings: vec![],
         confidence_width: 0,
         name: "speculative-b4-d7-w8-p5".into(),
         kind: GraphKind::Speculative,
@@ -4328,7 +4328,7 @@ fn continuation_candidate_ignores_unmeasured_full_speculative_sibling() {
         };
     }
     graphs.push(crate::execution::GraphDescriptor {
-        tuned_bindings: vec![],
+        variant: String::new(), tuned_bindings: vec![],
         confidence_width: 0,
         name: "speculative-b4-d7-w8-p16".into(),
         kind: GraphKind::Speculative,
@@ -4376,7 +4376,7 @@ fn mixed_tail_planning_cpu_measurement() {
         let mut graphs = super::tests::duration_graphs(active);
         graphs.retain(|graph| graph.kind != GraphKind::Speculative || graph.token_capacity == 1);
         for &(batch, packed) in &shapes {
-            graphs.push(crate::execution::GraphDescriptor { tuned_bindings: vec![], confidence_width: if mode == "adaptive_gpu" { 7 } else { 0 },
+            graphs.push(crate::execution::GraphDescriptor { variant: String::new(), tuned_bindings: vec![], confidence_width: if mode == "adaptive_gpu" { 7 } else { 0 },
                 name: format!("speculative-b{batch}-d7-w8-p{packed}"), kind: GraphKind::Speculative,
                 sampling_mode: SamplingMode::General, draft_tokens: 7, handle: 1,
                 batch_capacity: batch, token_capacity: 8, packed_token_capacity: packed,
@@ -4505,7 +4505,7 @@ fn single_lane_packed_engine(page_tokens: usize) -> RequestScheduler {
     scheduler.enable_speculation(&[1, 8]).unwrap();
     let mut graphs = super::tests::duration_graphs(1);
     for graph in &mut graphs { graph.estimated_duration_ns = 10 * MS; }
-    graphs.push(crate::execution::GraphDescriptor { tuned_bindings: vec![], confidence_width: 7,
+    graphs.push(crate::execution::GraphDescriptor { variant: String::new(), tuned_bindings: vec![], confidence_width: 7,
         name: "speculative-b1-d7-w8-p3".into(), kind: GraphKind::Speculative,
         sampling_mode: SamplingMode::General, draft_tokens: 7, handle: 1,
         batch_capacity: 1, token_capacity: 8, packed_token_capacity: 3,
@@ -4652,7 +4652,7 @@ fn fixed_host_prefixes_preserve_lengths_above_255() {
     scheduler.enable_speculation(&[1, 257]).unwrap();
     scheduler.fixed_speculative_width(Some(257)).unwrap();
     let graphs = vec![crate::execution::GraphDescriptor {
-        tuned_bindings: vec![], confidence_width: 0, name: "speculative-b1-d256-w257-p257".into(),
+        variant: String::new(), tuned_bindings: vec![], confidence_width: 0, name: "speculative-b1-d256-w257-p257".into(),
         kind: GraphKind::Speculative, sampling_mode: SamplingMode::General, draft_tokens: 256,
         handle: 1, batch_capacity: 1, token_capacity: 257, packed_token_capacity: 257,
         prefill_capacity: 0, estimated_duration_ns: MS, input_bindings: vec![],
@@ -4700,7 +4700,7 @@ fn prefill_catalog_engine(
     ] {
         for &capacity in capacities {
             graphs.push(crate::execution::GraphDescriptor {
-                tuned_bindings: vec![],
+                variant: String::new(), tuned_bindings: vec![],
                 confidence_width: 0,
                 name: format!("{prefix}-{capacity}"),
                 kind,
@@ -5096,7 +5096,7 @@ fn mixed_graphs_excluded_for_deferred_prefill_and_prompt_logprobs() {
     graphs.retain(|g| g.kind != GraphKind::Prefill);
     for &capacity in &[64usize, 128, 256, 512] {
         graphs.push(crate::execution::GraphDescriptor {
-            tuned_bindings: vec![],
+            variant: String::new(), tuned_bindings: vec![],
             confidence_width: 0,
             name: format!("prefill-{capacity}"),
             kind: GraphKind::Prefill,
@@ -5111,7 +5111,7 @@ fn mixed_graphs_excluded_for_deferred_prefill_and_prompt_logprobs() {
             input_bindings: vec![],
         });
         graphs.push(crate::execution::GraphDescriptor {
-            tuned_bindings: vec![],
+            variant: String::new(), tuned_bindings: vec![],
             confidence_width: 0,
             name: format!("scored-prefill-{capacity}"),
             kind: GraphKind::ScoredPrefill,
@@ -5128,7 +5128,7 @@ fn mixed_graphs_excluded_for_deferred_prefill_and_prompt_logprobs() {
     }
     for &capacity in &[256usize, 512] {
         graphs.push(crate::execution::GraphDescriptor {
-            tuned_bindings: vec![],
+            variant: String::new(), tuned_bindings: vec![],
             confidence_width: 0,
             name: format!("terminal-prefill-{capacity}"),
             kind: GraphKind::TerminalPrefill,
@@ -5144,7 +5144,7 @@ fn mixed_graphs_excluded_for_deferred_prefill_and_prompt_logprobs() {
         });
     }
     graphs.push(crate::execution::GraphDescriptor {
-        tuned_bindings: vec![],
+        variant: String::new(), tuned_bindings: vec![],
         confidence_width: 0,
         name: "mixed-2-1-512".into(),
         kind: GraphKind::Mixed,
@@ -5579,7 +5579,7 @@ fn gpu_allocation_surplus_rescues_packed_speculative_at_alpha_one_and_falls_back
     }
     // Add a packed B=16, D=7, W=8, P=48 GPU-allocated graph (22 ms) competing against B=16, W=1 (10 ms).
     graphs.push(crate::execution::GraphDescriptor {
-        name: "packed-16x8-p48".into(),
+        variant: String::new(), name: "packed-16x8-p48".into(),
         kind: GraphKind::Speculative,
         sampling_mode: SamplingMode::General,
         handle: graphs.len() + 1,
@@ -5768,7 +5768,7 @@ fn gpu_allocation_surplus_supports_width_two_depth_one_and_falls_back_conservati
         };
     }
     graphs.push(crate::execution::GraphDescriptor {
-        name: "packed-16x2-p24".into(),
+        variant: String::new(), name: "packed-16x2-p24".into(),
         kind: GraphKind::Speculative,
         sampling_mode: SamplingMode::General,
         handle: graphs.len() + 1,
@@ -6133,7 +6133,7 @@ fn refresh_start_still_calibrates_stale_smaller_prefill_shapes() {
     s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
     let probe = measured_step(&mut s, 130 * MS, 0);
     let key_8k = cost::Key {
-        drafts: 0,
+        variant: None, drafts: 0,
         kind: GraphKind::Prefill,
         batch: 1,
         tokens: 8_192,
@@ -6162,7 +6162,7 @@ fn cold_scored_prefill_checkpoint_cuts_and_atomic_spans_use_natural_fit_discover
     for &capacity in &DEEPSEEK_16K_PREFILL_CATALOG {
         for (kind, base) in [(GraphKind::Prefill, 100usize), (GraphKind::ScoredPrefill, 2000)] {
             graphs.push(crate::execution::GraphDescriptor {
-                tuned_bindings: vec![],
+                variant: String::new(), tuned_bindings: vec![],
                 confidence_width: 0,
                 name: format!("{kind:?}-{capacity}"),
                 kind,
@@ -6598,7 +6598,7 @@ fn idle_separated_short_requests_accumulate_refresh_credit_and_recover_stale_sha
     let prefill_caps = [4096, 6144, 8192];
     let terminal_caps = [128, 4096, 6144, 8192];
     let mut s = large_prefill_engine(&prefill_caps, &terminal_caps);
-    let key = |kind, cap| cost::Key { drafts: 0, kind, batch: 1, tokens: cap, prefill: 0, packed: 0 };
+    let key = |kind, cap| cost::Key { variant: None, drafts: 0, kind, batch: 1, tokens: cap, prefill: 0, packed: 0 };
     let fast_prefill_ns = |cap: usize| match cap {
         4096 => 88 * MS,
         6144 => 119 * MS,
@@ -6688,7 +6688,7 @@ fn expensive_stale_shape_does_not_starve_smaller_stale_shapes_under_credit_refil
     let prefill_caps = [2048, 6144, 8192];
     let terminal_caps = [128, 2048, 6144, 8192];
     let mut s = large_prefill_engine(&prefill_caps, &terminal_caps);
-    let key = |cap| cost::Key { drafts: 0, kind: GraphKind::Prefill, batch: 1, tokens: cap, prefill: 0, packed: 0 };
+    let key = |cap| cost::Key { variant: None, drafts: 0, kind: GraphKind::Prefill, batch: 1, tokens: cap, prefill: 0, packed: 0 };
     let actual_prefill_ns = |cap: usize| match cap {
         2048 => 30 * MS,  // 68.27 tok/ms (true fastest after recovery)
         6144 => 100 * MS, // 61.44 tok/ms (fresh incumbent; faster than 8192 even after 8192 refreshes)
@@ -7060,7 +7060,7 @@ fn coalescing_speculative_mean_output_averages_per_decoder_budgets() {
         let mut graphs = super::tests::duration_graphs(4);
         graphs.retain(|g| g.kind != GraphKind::Speculative);
         graphs.push(crate::execution::GraphDescriptor {
-            tuned_bindings: vec![],
+            variant: String::new(), tuned_bindings: vec![],
             name: "speculative-b2-d7-w8-p16".to_string(),
             kind: GraphKind::Speculative,
             sampling_mode: SamplingMode::General,
@@ -7075,7 +7075,7 @@ fn coalescing_speculative_mean_output_averages_per_decoder_budgets() {
             input_bindings: vec![],
         });
         graphs.push(crate::execution::GraphDescriptor {
-            tuned_bindings: vec![],
+            variant: String::new(), tuned_bindings: vec![],
             name: "speculative-b4-d0-w1-p4".to_string(),
             kind: GraphKind::Speculative,
             sampling_mode: SamplingMode::General,
@@ -7092,7 +7092,7 @@ fn coalescing_speculative_mean_output_averages_per_decoder_budgets() {
         let mut registered = vec![(2, 8), (4, 1)];
         if let Some((packed_tokens, nanos_ms)) = packed_b4 {
             graphs.push(crate::execution::GraphDescriptor {
-                tuned_bindings: vec![],
+                variant: String::new(), tuned_bindings: vec![],
                 name: format!("speculative-b4-d7-w8-p{packed_tokens}"),
                 kind: GraphKind::Speculative,
                 sampling_mode: SamplingMode::General,
@@ -7177,7 +7177,7 @@ fn short_prefill_tails_do_not_poison_full_chunk_graph_selection() {
     s.prefill_graphs(&[128, 3584, 4096]).unwrap();
     let observe_prefill = |s: &mut RequestScheduler, cap: usize, work: usize, ns: u64| {
         let step = ScheduledStep {
-            draft_tokens: 0,
+            variant: None, draft_tokens: 0,
             kind: GraphKind::Prefill,
             batch_capacity: 1,
             token_capacity: cap,
@@ -7218,7 +7218,7 @@ fn unmeasured_terminal_prefill_discovery_uses_terminal_catalog_and_mixed_respect
     let mut graphs = super::tests::duration_graphs(2);
     graphs.retain(|g| !g.kind.is_prefill() || matches!(g.token_capacity, 64 | 512 | 4096));
     graphs.push(crate::execution::GraphDescriptor {
-        name: "terminal-4096".into(),
+        variant: String::new(), name: "terminal-4096".into(),
         kind: GraphKind::TerminalPrefill,
         sampling_mode: SamplingMode::General,
         confidence_width: 0,
@@ -7525,7 +7525,7 @@ fn first_output_wait_excludes_mixed_graphs_and_respects_packed_speculative_feasi
     graphs.retain(|g| g.kind != GraphKind::Speculative);
     for (handle, tokens, duration_ns) in [(701, 5, 10 * MS), (702, 32, 20 * MS)] {
         graphs.push(crate::execution::GraphDescriptor {
-            tuned_bindings: vec![],
+            variant: String::new(), tuned_bindings: vec![],
             confidence_width: 0,
             name: format!("spec-b4-w8-t{tokens}"),
             kind: GraphKind::Speculative,
@@ -7865,7 +7865,7 @@ fn gb10_prefill_storm_unblocks_smaller_prefill_chunks_and_eliminates_one_second_
     s.terminal_prefill_graphs(&term_caps).unwrap();
     let mut graphs = vec![
         GraphDescriptor {
-            name: "init-16".into(),
+            variant: String::new(), name: "init-16".into(),
             kind: GraphKind::Init,
             sampling_mode: SamplingMode::General,
             confidence_width: 0,
@@ -7880,7 +7880,7 @@ fn gb10_prefill_storm_unblocks_smaller_prefill_chunks_and_eliminates_one_second_
             tuned_bindings: vec![],
         },
         GraphDescriptor {
-            name: "snap-16".into(),
+            variant: String::new(), name: "snap-16".into(),
             kind: GraphKind::Snapshot,
             sampling_mode: SamplingMode::General,
             confidence_width: 0,
@@ -7897,7 +7897,7 @@ fn gb10_prefill_storm_unblocks_smaller_prefill_chunks_and_eliminates_one_second_
     ];
     for &b in &[1usize, 2, 4, 8, 12, 16] {
         graphs.push(GraphDescriptor {
-            name: format!("decode-{b}"),
+            variant: String::new(), name: format!("decode-{b}"),
             kind: GraphKind::Decode,
             sampling_mode: SamplingMode::General,
             confidence_width: 0,
@@ -7914,7 +7914,7 @@ fn gb10_prefill_storm_unblocks_smaller_prefill_chunks_and_eliminates_one_second_
     }
     for &c in &caps {
         graphs.push(GraphDescriptor {
-            name: format!("prefill-{c}"),
+            variant: String::new(), name: format!("prefill-{c}"),
             kind: GraphKind::Prefill,
             sampling_mode: SamplingMode::General,
             confidence_width: 0,
@@ -7931,7 +7931,7 @@ fn gb10_prefill_storm_unblocks_smaller_prefill_chunks_and_eliminates_one_second_
     }
     for &c in &term_caps {
         graphs.push(GraphDescriptor {
-            name: format!("terminal-prefill-{c}"),
+            variant: String::new(), name: format!("terminal-prefill-{c}"),
             kind: GraphKind::TerminalPrefill,
             sampling_mode: SamplingMode::General,
             confidence_width: 0,
@@ -8080,7 +8080,7 @@ fn continuation_candidate_excludes_oversized_padded_unmeasured_prefill() {
         s.terminal_prefill_graphs(&term_caps).unwrap();
         let make = |name: String, kind: GraphKind, batch: usize, cap: usize, handle: usize| {
             GraphDescriptor {
-                name,
+                variant: String::new(), name,
                 kind,
                 sampling_mode: SamplingMode::General,
                 confidence_width: 0,
@@ -8165,7 +8165,7 @@ fn resize_prefill_caps_age_priced_chunk_when_checkpoint_cut_drops() {
     s.terminal_prefill_graphs(&term_caps).unwrap();
     let make = |name: String, kind: GraphKind, batch: usize, cap: usize, handle: usize| {
         GraphDescriptor {
-            name,
+            variant: String::new(), name,
             kind,
             sampling_mode: SamplingMode::General,
             confidence_width: 0,
@@ -8232,7 +8232,7 @@ fn resize_prefill_caps_age_priced_chunk_when_checkpoint_cut_drops() {
     assert!(age_price > 0.0);
     let slot = heavy.slot as usize;
     let candidate = Candidate {
-        host_lengths: None,
+        variant: None, host_lengths: None,
         draft_tokens: 0,
         packed_token_capacity: 0,
         kind: GraphKind::TerminalPrefill,
@@ -8292,7 +8292,7 @@ fn deferred_prefill_never_selects_non_terminal_catalog_capacity_when_needs_termi
     s.terminal_prefill_graphs(&term_caps).unwrap();
     let make = |name: String, kind: GraphKind, batch: usize, cap: usize, handle: usize| {
         GraphDescriptor {
-            name,
+            variant: String::new(), name,
             kind,
             sampling_mode: SamplingMode::General,
             confidence_width: 0,
@@ -8391,7 +8391,7 @@ fn resize_prefill_uses_terminal_catalog_under_deferred_prefill_and_atomic_span()
     s.terminal_prefill_graphs(&term_caps).unwrap();
     let make = |name: String, kind: GraphKind, batch: usize, cap: usize, handle: usize| {
         GraphDescriptor {
-            name,
+            variant: String::new(), name,
             kind,
             sampling_mode: SamplingMode::General,
             confidence_width: 0,
@@ -8450,7 +8450,7 @@ fn resize_prefill_uses_terminal_catalog_under_deferred_prefill_and_atomic_span()
     assert!(age_price > 0.0);
     let slot = heavy.slot as usize;
     let candidate = Candidate {
-        host_lengths: None,
+        variant: None, host_lengths: None,
         draft_tokens: 0,
         packed_token_capacity: 0,
         kind: GraphKind::TerminalPrefill,
@@ -8516,7 +8516,7 @@ fn service_rates_falls_back_to_measured_prefill_when_terminal_unmeasured_under_a
         s.terminal_prefill_graphs(terminal_catalog).unwrap();
         let make = |name: String, kind: GraphKind, batch: usize, cap: usize, handle: usize| {
             GraphDescriptor {
-                name,
+                variant: String::new(), name,
                 kind,
                 sampling_mode: SamplingMode::General,
                 confidence_width: 0,
@@ -8637,7 +8637,7 @@ fn service_rates_prefers_faster_feasible_prefill_over_slower_measured_terminal_u
         s.terminal_prefill_graphs(&term_caps).unwrap();
         let make = |name: String, kind: GraphKind, batch: usize, cap: usize, handle: usize| {
             GraphDescriptor {
-                name,
+                variant: String::new(), name,
                 kind,
                 sampling_mode: SamplingMode::General,
                 confidence_width: 0,
@@ -8872,7 +8872,7 @@ fn add_candidate_excludes_oversized_unmeasured_terminal_prefill_above_prefill_na
     s.terminal_prefill_graphs(&term_caps).unwrap();
     let make = |name: String, kind: GraphKind, batch: usize, cap: usize, handle: usize| {
         GraphDescriptor {
-            name,
+            variant: String::new(), name,
             kind,
             sampling_mode: SamplingMode::General,
             confidence_width: 0,
@@ -8986,10 +8986,10 @@ fn interpolated_unmeasured_prefill_returns_discovery_even_when_refresh_or_accept
     set_cost(&mut s, GraphKind::Speculative, 2, 1, 200 * MS);
     set_cost(&mut s, GraphKind::Speculative, 2, 8, 200 * MS);
     set_cost(&mut s, GraphKind::Prefill, 1, 4_096, 1_000 * MS);
-    assert!(!s.costs.is_fresh(cost::Key { drafts: 0, kind: GraphKind::Prefill, batch: 1, tokens: 64, prefill: 0, packed: 0 }));
+    assert!(!s.costs.is_fresh(cost::Key { variant: None, drafts: 0, kind: GraphKind::Prefill, batch: 1, tokens: 64, prefill: 0, packed: 0 }));
     assert!(s
         .costs
-        .observation(cost::Key { drafts: 0, kind: GraphKind::Prefill, batch: 1, tokens: 512, prefill: 0, packed: 0 })
+        .observation(cost::Key { variant: None, drafts: 0, kind: GraphKind::Prefill, batch: 1, tokens: 512, prefill: 0, packed: 0 })
         .and_then(|(_, observed, _)| observed)
         .is_none());
 
@@ -9530,7 +9530,7 @@ fn mixed_candidates_price_fill_and_kv_context_per_prompt_and_decode_only() {
     // and deep-context full (6 ms at 32k) observations so Mixed beats separate graphs.
     let observe_mixed = |s: &mut RequestScheduler, prompt: Option<(usize, u64)>, ns: u64| {
         let step = ScheduledStep {
-            draft_tokens: 0,
+            variant: None, draft_tokens: 0,
             kind: GraphKind::Mixed,
             batch_capacity: 4,
             token_capacity: 1,
@@ -9603,6 +9603,7 @@ fn zero_fill_only_mixed_model_does_not_inflate_prefill_service_rates() {
 
     s.advance_to(s.now_ns + s.policy.estimate_ttl_ns + 1).unwrap();
     let decode_only_step = ScheduledStep {
+        variant: None,
         draft_tokens: 0,
         kind: GraphKind::Mixed,
         batch_capacity: 4,
@@ -9622,8 +9623,8 @@ fn zero_fill_only_mixed_model_does_not_inflate_prefill_service_rates() {
     };
     s.costs.observe(&decode_only_step, gpu_time(MS));
 
-    assert_eq!(s.costs.mixed_duration(4, 1, 2048, 0, 0), Some(MS));
-    assert_eq!(s.costs.mixed_duration(4, 1, 2048, 2048, 0), Some(0));
+    assert_eq!(s.costs.mixed_duration(None, 4, 1, 2048, 0, 0), Some(MS));
+    assert_eq!(s.costs.mixed_duration(None, 4, 1, 2048, 2048, 0), Some(0));
     let after_rate = s.service_rates(s.request(prompt).unwrap()).0.unwrap();
     assert!(
         (after_rate - baseline_rate).abs() < 1e-6,

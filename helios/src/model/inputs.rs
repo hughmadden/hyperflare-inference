@@ -34,7 +34,7 @@ pub fn pack_inputs(
 ) -> Result<()> {
     step.validate_mixed()?;
     if let Some(mixed) = &step.mixed {
-        if mixed.speculative != !config.speculative_widths.is_empty()
+        if (mixed.speculative && config.speculative_widths.is_empty())
             || mixed.prefill_capacity > config.limits.prefill_chunk_size
         {
             return Err("mixed graph mode exceeds the loaded model configuration".into());
@@ -70,6 +70,11 @@ pub fn pack_inputs(
             .filter(|admission| admission.handle == lane.request)
             .ok_or("missing or stale native request admission")?;
         let live = scheduler.request(lane.request)?;
+        if let Some(expected_variant) = step.variant
+            && live.variant != expected_variant
+        {
+            return Err("variant-scoped step mixes requests from different model variants".into());
+        }
         if step.kind == GraphKind::Mixed
             && live.phase
                 != if step.lane_kind(row).is_prefill() {

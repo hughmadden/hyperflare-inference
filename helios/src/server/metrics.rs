@@ -59,6 +59,66 @@ struct RoundMetrics {
     accepted: AtomicU64,
 }
 
+struct VariantMetricSlot {
+    model_name: String,
+    graph_variant: String,
+    requests: AtomicU64,
+    prefill_tokens: AtomicU64,
+    generated_tokens: AtomicU64,
+    reused_tokens: AtomicU64,
+    host_reused_tokens: AtomicU64,
+    speculative_rounds: AtomicU64,
+    speculative_emitted_tokens: AtomicU64,
+    speculative_offered_drafts: AtomicU64,
+    speculative_accepted_drafts: AtomicU64,
+    graph_launches: [AtomicU64; 9],
+}
+
+impl VariantMetricSlot {
+    fn new(model_name: String, graph_variant: String) -> Self {
+        Self {
+            model_name,
+            graph_variant,
+            requests: AtomicU64::new(0),
+            prefill_tokens: AtomicU64::new(0),
+            generated_tokens: AtomicU64::new(0),
+            reused_tokens: AtomicU64::new(0),
+            host_reused_tokens: AtomicU64::new(0),
+            speculative_rounds: AtomicU64::new(0),
+            speculative_emitted_tokens: AtomicU64::new(0),
+            speculative_offered_drafts: AtomicU64::new(0),
+            speculative_accepted_drafts: AtomicU64::new(0),
+            graph_launches: Default::default(),
+        }
+    }
+}
+
+fn launch_kind_index(kind: GraphKind) -> usize {
+    match kind {
+        GraphKind::Init => 0,
+        GraphKind::Restore => 1,
+        GraphKind::Resume => 2,
+        GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill => 3,
+        GraphKind::Decode => 4,
+        GraphKind::Vision => 5,
+        GraphKind::Snapshot => 6,
+        GraphKind::Speculative => 7,
+        GraphKind::Mixed => 8,
+    }
+}
+
+const LAUNCH_KIND_LABELS: [&str; 9] = [
+    "init",
+    "restore",
+    "resume",
+    "prefill",
+    "decode",
+    "vision",
+    "snapshot",
+    "speculative",
+    "mixed",
+];
+
 /// Point-in-time serving counters and gauges for dashboards.
 ///
 /// `GET /metrics?format=json` serializes this structure with its field names as
@@ -322,6 +382,7 @@ pub(super) struct Metrics {
     host_pool_inbound_rates: [AtomicU64; 4],
     host_inbound_waiting: AtomicU64,
     learned_draft_steps: AtomicU64,
+    variants: Vec<VariantMetricSlot>,
 }
 
 impl Metrics {
@@ -336,6 +397,121 @@ impl Metrics {
             draft_sources: (0..token_capacity.saturating_sub(1)).map(|_| Default::default()).collect(),
             ..Self::default()
         }
+    }
+
+    pub fn configure_variants(&mut self, variants: &[crate::model::ModelVariant]) {
+        self.variants = variants
+            .iter()
+            .map(|variant| {
+                VariantMetricSlot::new(variant.model_name.clone(), variant.graph_variant.clone())
+            })
+            .collect();
+    }
+
+    pub fn variant_admitted(&self, model_variant: usize, new_request: bool, reused_tokens: u64) {
+        let Some(slot) = self.variants.get(model_variant) else {
+            return;
+        };
+        if new_request {
+            slot.requests.fetch_add(1, Ordering::Relaxed);
+        }
+        if reused_tokens != 0 {
+            slot.reused_tokens.fetch_add(reused_tokens, Ordering::Relaxed);
+        }
+    }
+
+    pub fn variant_host_reused(&self, model_variant: usize, host_reused_tokens: u64) {
+        let Some(slot) = self.variants.get(model_variant) else {
+            return;
+        };
+        if host_reused_tokens != 0 {
+            slot.host_reused_tokens
+                .fetch_add(host_reused_tokens, Ordering::Relaxed);
+        }
+    }
+
+    pub fn variant_prefill(&self, model_variant: usize, tokens: u64) {
+        let Some(slot) = self.variants.get(model_variant) else {
+            return;
+        };
+        if tokens != 0 {
+            slot.prefill_tokens.fetch_add(tokens, Ordering::Relaxed);
+        }
+    }
+
+    pub fn variant_generated(&self, model_variant: usize, tokens: u64) {
+        let Some(slot) = self.variants.get(model_variant) else {
+            return;
+        };
+        if tokens != 0 {
+            slot.generated_tokens.fetch_add(tokens, Ordering::Relaxed);
+        }
+    }
+
+    pub fn variant_speculative_lane(
+        &self,
+        model_variant: usize,
+        rounds: u64,
+        emitted: u64,
+        offered: u64,
+        accepted: u64,
+    ) {
+        let Some(slot) = self.variants.get(model_variant) else {
+            return;
+        };
+        if rounds != 0 {
+            slot.speculative_rounds.fetch_add(rounds, Ordering::Relaxed);
+        }
+        if emitted != 0 {
+            slot.speculative_emitted_tokens
+                .fetch_add(emitted, Ordering::Relaxed);
+        }
+        if offered != 0 {
+            slot.speculative_offered_drafts
+                .fetch_add(offered, Ordering::Relaxed);
+        }
+        if accepted != 0 {
+            slot.speculative_accepted_drafts
+                .fetch_add(accepted, Ordering::Relaxed);
+        }
+    }
+
+    pub fn variant_launched(&self, model_variant: usize, kind: GraphKind) {
+        let Some(slot) = self.variants.get(model_variant) else {
+            return;
+        };
+        slot.graph_launches[launch_kind_index(kind)].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn variant_snapshots_json(&self) -> Option<serde_json::Value> {
+        if self.variants.is_empty() {
+            return None;
+        }
+        let entries: Vec<_> = self
+            .variants
+            .iter()
+            .map(|slot| {
+                let mut launches = serde_json::Map::new();
+                for (kind, count) in LAUNCH_KIND_LABELS.iter().zip(&slot.graph_launches) {
+                    launches.insert((*kind).to_owned(), count.load(Ordering::Relaxed).into());
+                }
+                serde_json::json!({
+                    "model": slot.model_name,
+                    "variant": slot.graph_variant,
+                    "requests": slot.requests.load(Ordering::Relaxed),
+                    "prefill_tokens": slot.prefill_tokens.load(Ordering::Relaxed),
+                    "generated_tokens": slot.generated_tokens.load(Ordering::Relaxed),
+                    "reused_tokens": slot.reused_tokens.load(Ordering::Relaxed),
+                    "host_reused_tokens": slot.host_reused_tokens.load(Ordering::Relaxed),
+                    "speculative_rounds": slot.speculative_rounds.load(Ordering::Relaxed),
+                    "speculative_emitted_tokens": slot.speculative_emitted_tokens.load(Ordering::Relaxed),
+                    "speculative_offered_drafts": slot.speculative_offered_drafts.load(Ordering::Relaxed),
+                    "speculative_accepted_drafts": slot.speculative_accepted_drafts.load(Ordering::Relaxed),
+                    "graph_launches": launches,
+                })
+            })
+            .collect();
+        Some(serde_json::Value::Array(entries))
     }
 
     pub fn progress(&self, prefill: u64, generated: usize, accepted: u64, rounds: u64,
@@ -413,18 +589,7 @@ impl Metrics {
     }
 
     pub fn launched(&self, kind: GraphKind) {
-        let index = match kind {
-            GraphKind::Init => 0,
-            GraphKind::Restore => 1,
-            GraphKind::Resume => 2,
-            GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill => 3,
-            GraphKind::Decode => 4,
-            GraphKind::Vision => 5,
-            GraphKind::Snapshot => 6,
-            GraphKind::Speculative => 7,
-            GraphKind::Mixed => 8,
-        };
-        self.launches[index].fetch_add(1, Ordering::Relaxed);
+        self.launches[launch_kind_index(kind)].fetch_add(1, Ordering::Relaxed);
         let sampling_index = match kind {
             GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill => 0,
             GraphKind::Decode => 1,
@@ -1284,25 +1449,91 @@ impl Metrics {
             self.cache_misses.load(Ordering::Relaxed),
         );
         text.push_str("# HELP flare_graph_launches_total Successful native CUDA graph submissions.\n# TYPE flare_graph_launches_total counter\n");
-        for (kind, count) in [
-            "init",
-            "restore",
-            "resume",
-            "prefill",
-            "decode",
-            "vision",
-            "snapshot",
-            "speculative",
-            "mixed",
-        ]
-        .into_iter()
-        .zip(&self.launches)
-        {
+        for (kind, count) in LAUNCH_KIND_LABELS.into_iter().zip(&self.launches) {
             let _ = writeln!(
                 text,
                 "flare_graph_launches_total{{kind=\"{kind}\"}} {}",
                 count.load(Ordering::Relaxed)
             );
+        }
+        if !self.variants.is_empty() {
+            for (name, help, select) in [
+                (
+                    "requests_total",
+                    "Requests admitted for each served model variant.",
+                    (|s: &VariantMetricSlot| s.requests.load(Ordering::Relaxed))
+                        as fn(&VariantMetricSlot) -> u64,
+                ),
+                (
+                    "prefill_tokens_total",
+                    "Prompt tokens consumed by completed prefill work per served model variant.",
+                    |s: &VariantMetricSlot| s.prefill_tokens.load(Ordering::Relaxed),
+                ),
+                (
+                    "generated_tokens_total",
+                    "Committed generated tokens per served model variant.",
+                    |s: &VariantMetricSlot| s.generated_tokens.load(Ordering::Relaxed),
+                ),
+                (
+                    "reused_tokens_total",
+                    "GPU prefix-cache tokens reused at admission per served model variant.",
+                    |s: &VariantMetricSlot| s.reused_tokens.load(Ordering::Relaxed),
+                ),
+                (
+                    "host_reused_tokens_total",
+                    "Host prefix-store tokens restored beyond the GPU prefix per served model variant.",
+                    |s: &VariantMetricSlot| s.host_reused_tokens.load(Ordering::Relaxed),
+                ),
+                (
+                    "speculative_rounds_total",
+                    "Progressing speculative request rounds offering drafts per served model variant.",
+                    |s: &VariantMetricSlot| s.speculative_rounds.load(Ordering::Relaxed),
+                ),
+                (
+                    "speculative_emitted_tokens_total",
+                    "Tokens emitted in completed speculative lanes per served model variant.",
+                    |s: &VariantMetricSlot| s.speculative_emitted_tokens.load(Ordering::Relaxed),
+                ),
+                (
+                    "speculative_offered_drafts_total",
+                    "Drafts offered in progressing speculative lanes per served model variant.",
+                    |s: &VariantMetricSlot| s.speculative_offered_drafts.load(Ordering::Relaxed),
+                ),
+                (
+                    "speculative_accepted_drafts_total",
+                    "Accepted draft tokens in progressing speculative lanes per served model variant.",
+                    |s: &VariantMetricSlot| s.speculative_accepted_drafts.load(Ordering::Relaxed),
+                ),
+            ] {
+                let _ = writeln!(
+                    text,
+                    "# HELP flare_variant_{name} {help}\n# TYPE flare_variant_{name} counter"
+                );
+                for slot in &self.variants {
+                    let model = escape_prometheus_label(&slot.model_name);
+                    let variant = escape_prometheus_label(&slot.graph_variant);
+                    let _ = writeln!(
+                        text,
+                        "flare_variant_{name}{{model=\"{model}\",variant=\"{variant}\"}} {}",
+                        select(slot)
+                    );
+                }
+            }
+            text.push_str(
+                "# HELP flare_variant_graph_launches_total Successful native CUDA graph submissions per served model variant and graph kind.\n\
+                 # TYPE flare_variant_graph_launches_total counter\n",
+            );
+            for slot in &self.variants {
+                let model = escape_prometheus_label(&slot.model_name);
+                let variant = escape_prometheus_label(&slot.graph_variant);
+                for (kind, count) in LAUNCH_KIND_LABELS.iter().zip(&slot.graph_launches) {
+                    let _ = writeln!(
+                        text,
+                        "flare_variant_graph_launches_total{{model=\"{model}\",variant=\"{variant}\",kind=\"{kind}\"}} {}",
+                        count.load(Ordering::Relaxed)
+                    );
+                }
+            }
         }
         for (name, help, value) in [
             (
@@ -2216,4 +2447,100 @@ fn core_capacity_sizes_metrics_to_declared_draft_depth() {
         assert_eq!(metrics.draft_sources.len(), drafts);
         assert_eq!(metrics.draft_sources[drafts - 1][1].load(Ordering::Relaxed), 1);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn per_variant_prometheus_and_json_metrics_match_eval_scraper_contract() {
+    use crate::model::ModelVariant;
+    use std::collections::BTreeMap;
+
+    // Legacy single-model core emits zero flare_variant_* series.
+    let legacy = Metrics::new(64, 64, 0, 16);
+    assert!(!legacy.render().contains("flare_variant_"));
+    assert!(legacy.variant_snapshots_json().is_none());
+
+    // Multi-variant core emits all 10 counters with exact model & variant labels,
+    // separating T=3 and T=3-CD even though both share graph_variant="t3".
+    let mut metrics = Metrics::new(64, 64, 0, 16);
+    metrics.configure_variants(&[
+        ModelVariant {
+            model_name: "Qwen4-35B-A3B".into(),
+            graph_variant: String::new(),
+            aliases: vec![],
+            decode_weight_bytes: None,
+            default_core_parameters: BTreeMap::new(),
+        },
+        ModelVariant {
+            model_name: "Qwen4-35B-A3B-Looped-T3".into(),
+            graph_variant: "t3".into(),
+            aliases: vec![],
+            decode_weight_bytes: None,
+            default_core_parameters: BTreeMap::new(),
+        },
+        ModelVariant {
+            model_name: "Qwen4-35B-A3B-Looped-T3-CD".into(),
+            graph_variant: "t3".into(),
+            aliases: vec![],
+            decode_weight_bytes: None,
+            default_core_parameters: BTreeMap::from([("loop_cd_omega".into(), 0.15)]),
+        },
+    ]);
+
+    metrics.variant_admitted(0, true, 128);
+    metrics.variant_prefill(0, 64);
+    metrics.variant_generated(0, 12);
+    metrics.variant_speculative_lane(0, 3, 12, 21, 9);
+    metrics.variant_launched(0, GraphKind::Prefill);
+    metrics.variant_launched(0, GraphKind::Speculative);
+
+    metrics.variant_admitted(1, true, 64);
+    metrics.variant_host_reused(1, 256);
+    metrics.variant_prefill(1, 128);
+    metrics.variant_generated(1, 20);
+    metrics.variant_speculative_lane(1, 4, 20, 28, 16);
+    metrics.variant_launched(1, GraphKind::Speculative);
+
+    metrics.variant_admitted(2, true, 0);
+    metrics.variant_generated(2, 5);
+    metrics.variant_launched(2, GraphKind::Decode);
+
+    let text = metrics.render();
+    for expected in [
+        "flare_variant_requests_total{model=\"Qwen4-35B-A3B\",variant=\"\"} 1\n",
+        "flare_variant_reused_tokens_total{model=\"Qwen4-35B-A3B\",variant=\"\"} 128\n",
+        "flare_variant_prefill_tokens_total{model=\"Qwen4-35B-A3B\",variant=\"\"} 64\n",
+        "flare_variant_generated_tokens_total{model=\"Qwen4-35B-A3B\",variant=\"\"} 12\n",
+        "flare_variant_speculative_rounds_total{model=\"Qwen4-35B-A3B\",variant=\"\"} 3\n",
+        "flare_variant_speculative_emitted_tokens_total{model=\"Qwen4-35B-A3B\",variant=\"\"} 12\n",
+        "flare_variant_speculative_offered_drafts_total{model=\"Qwen4-35B-A3B\",variant=\"\"} 21\n",
+        "flare_variant_speculative_accepted_drafts_total{model=\"Qwen4-35B-A3B\",variant=\"\"} 9\n",
+        "flare_variant_graph_launches_total{model=\"Qwen4-35B-A3B\",variant=\"\",kind=\"prefill\"} 1\n",
+        "flare_variant_graph_launches_total{model=\"Qwen4-35B-A3B\",variant=\"\",kind=\"speculative\"} 1\n",
+        "flare_variant_requests_total{model=\"Qwen4-35B-A3B-Looped-T3\",variant=\"t3\"} 1\n",
+        "flare_variant_reused_tokens_total{model=\"Qwen4-35B-A3B-Looped-T3\",variant=\"t3\"} 64\n",
+        "flare_variant_host_reused_tokens_total{model=\"Qwen4-35B-A3B-Looped-T3\",variant=\"t3\"} 256\n",
+        "flare_variant_prefill_tokens_total{model=\"Qwen4-35B-A3B-Looped-T3\",variant=\"t3\"} 128\n",
+        "flare_variant_generated_tokens_total{model=\"Qwen4-35B-A3B-Looped-T3\",variant=\"t3\"} 20\n",
+        "flare_variant_speculative_rounds_total{model=\"Qwen4-35B-A3B-Looped-T3\",variant=\"t3\"} 4\n",
+        "flare_variant_speculative_emitted_tokens_total{model=\"Qwen4-35B-A3B-Looped-T3\",variant=\"t3\"} 20\n",
+        "flare_variant_speculative_offered_drafts_total{model=\"Qwen4-35B-A3B-Looped-T3\",variant=\"t3\"} 28\n",
+        "flare_variant_speculative_accepted_drafts_total{model=\"Qwen4-35B-A3B-Looped-T3\",variant=\"t3\"} 16\n",
+        "flare_variant_graph_launches_total{model=\"Qwen4-35B-A3B-Looped-T3\",variant=\"t3\",kind=\"speculative\"} 1\n",
+        "flare_variant_requests_total{model=\"Qwen4-35B-A3B-Looped-T3-CD\",variant=\"t3\"} 1\n",
+        "flare_variant_generated_tokens_total{model=\"Qwen4-35B-A3B-Looped-T3-CD\",variant=\"t3\"} 5\n",
+        "flare_variant_graph_launches_total{model=\"Qwen4-35B-A3B-Looped-T3-CD\",variant=\"t3\",kind=\"decode\"} 1\n",
+    ] {
+        assert!(text.contains(expected), "missing {expected}\nfull output:\n{text}");
+    }
+
+    let json = metrics.variant_snapshots_json().expect("variants JSON");
+    let entries = json.as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[1]["model"], "Qwen4-35B-A3B-Looped-T3");
+    assert_eq!(entries[1]["variant"], "t3");
+    assert_eq!(entries[1]["host_reused_tokens"], 256);
+    assert_eq!(entries[1]["speculative_accepted_drafts"], 16);
+    assert_eq!(entries[2]["model"], "Qwen4-35B-A3B-Looped-T3-CD");
+    assert_eq!(entries[2]["generated_tokens"], 5);
 }

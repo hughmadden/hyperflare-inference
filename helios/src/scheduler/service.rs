@@ -79,7 +79,7 @@ impl RequestScheduler {
         });
         let mut best_decode = (f64::INFINITY, 0.0f64, 0u64);
         let family = |r: &LiveRequest| match r.phase {
-            RequestPhase::Decode if self.speculative_widths.is_empty() => Some(GraphKind::Decode),
+            RequestPhase::Decode if !self.variant_speculative(r.variant) => Some(GraphKind::Decode),
             RequestPhase::Decode => Some(GraphKind::Speculative),
             RequestPhase::Resume => Some(GraphKind::Resume),
             RequestPhase::Snapshot if policy::terminal_cleanup(r) => Some(GraphKind::Snapshot),
@@ -91,6 +91,13 @@ impl RequestScheduler {
             GraphKind::Resume,
             GraphKind::Snapshot,
         ] {
+            let variants: Vec<Option<u16>> = if self.is_kind_variant_scoped(kind) {
+                (0..self.graph_variant_count() as u16).map(Some).collect()
+            } else {
+                vec![None]
+            };
+            for step_variant in variants {
+            let v_idx = step_variant.unwrap_or(0);
             let mask = self
                 .slots
                 .iter()
@@ -99,7 +106,11 @@ impl RequestScheduler {
                     entry
                         .request
                         .as_ref()
-                        .filter(|r| rates[slot].is_some() && family(r) == Some(kind))
+                        .filter(|r| {
+                            rates[slot].is_some()
+                                && family(r) == Some(kind)
+                                && step_variant.is_none_or(|v| r.variant == v)
+                        })
                         .map(|_| 1u64 << slot)
                 })
                 .fold(0, |a, b| a | b);
@@ -151,7 +162,7 @@ impl RequestScheduler {
                     let mut eligible_lanes = [(0usize, 0usize); REQUEST_LANES];
                     let mut sorted_lengths = [0usize; REQUEST_LANES];
                     for shape in self.costs.packed_round_shapes() {
-                        if shape.nanos == 0 {
+                        if shape.nanos == 0 || shape.variant != step_variant {
                             continue;
                         }
                         let ns = shape.nanos;
@@ -211,9 +222,9 @@ impl RequestScheduler {
                         }
                     }
                 } else {
-                    for &(batch, ref widths) in &self.speculative_catalog {
+                    for &(batch, ref widths) in self.speculative_catalog_for(v_idx) {
                         for &width in widths {
-                            if let Some(ns) = self.costs.packed_round_duration(batch, width) {
+                            if let Some(ns) = self.costs.packed_round_duration(step_variant, batch, width) {
                                 consider(&mut best, ns, batch, mask);
                                 consider_decode(ns, batch.min(streams));
                             }
@@ -221,18 +232,19 @@ impl RequestScheduler {
                     }
                 }
             } else {
-                for &batch in self.costs.batches(kind) {
-                    if let Some(ns) = self.costs.duration(kind, batch, 1) {
+                for &batch in self.costs.batches(step_variant, kind) {
+                    if let Some(ns) = self.costs.duration(step_variant, kind, batch, 1) {
                         consider(&mut best, ns, batch, mask);
                         consider_decode(ns, batch.min(streams));
                     }
                 }
             }
             if matches!(kind, GraphKind::Decode | GraphKind::Speculative) {
-                for &(batch, width, prefill) in &self.mixed_catalog {
+                let mixed_variant = self.step_variant_for(GraphKind::Mixed, v_idx);
+                for &(batch, width, prefill) in self.mixed_catalog_for(v_idx) {
                     if let Some(ns) = self
                         .costs
-                        .mixed_duration(batch, width, prefill, 0, 0)
+                        .mixed_duration(mixed_variant, batch, width, prefill, 0, 0)
                         .filter(|ns| *ns > 0)
                     {
                         consider(&mut best, ns, batch, mask);
@@ -247,6 +259,7 @@ impl RequestScheduler {
                         served_share: (served / count).min(1.0),
                     });
                 }
+            }
             }
         }
         let incumbent_decode_batch_ms = if best_decode.0.is_finite() {
@@ -273,7 +286,10 @@ impl RequestScheduler {
         let mut consider = |kind, batch, capacity, tokens: f64, delivery: bool| {
             let ns = if kind == GraphKind::Speculative {
                 self.speculative_duration(request, batch, capacity)
-            } else { self.costs.duration(kind, batch, capacity) };
+            } else {
+                self.costs
+                    .duration(self.step_variant_for(kind, request.variant), kind, batch, capacity)
+            };
             if let Some(ns) = ns.filter(|n| *n > 0)
             {
                 let per_ms = 1e6 / ns as f64;
@@ -284,16 +300,20 @@ impl RequestScheduler {
             }
         };
         if policy::terminal_cleanup(request) {
-            for &batch in self.costs.batches(GraphKind::Snapshot) {
+            let snap_variant = self.step_variant_for(GraphKind::Snapshot, request.variant);
+            for &batch in self.costs.batches(snap_variant, GraphKind::Snapshot) {
                 consider(GraphKind::Snapshot, batch, 1, 0.0, true);
             }
         } else if prefill {
             let start = request.consumed_tokens as usize;
-            let catalog = if request.prompt_logprobs {
-                &self.scored_prefill_catalog
-            } else {
-                &self.prefill_catalog
-            };
+            let catalog = self.prefill_catalog_for(
+                request.variant,
+                if request.prompt_logprobs {
+                    GraphKind::ScoredPrefill
+                } else {
+                    GraphKind::Prefill
+                },
+            );
             let terminal_only = if self.has_active_age_priced_stream() {
                 self.prefill_must_complete_terminally_from(request, start, cut)
             } else {
@@ -311,7 +331,13 @@ impl RequestScheduler {
                 }
                 if let Some(ns) = self
                     .costs
-                    .prefill_duration(kind, capacity, work, request.consumed_tokens)
+                    .prefill_duration(
+                        self.step_variant_for(kind, request.variant),
+                        kind,
+                        capacity,
+                        work,
+                        request.consumed_tokens,
+                    )
                     .filter(|n| *n > 0)
                 {
                     let per_ms = 1e6 / ns as f64;
@@ -321,16 +347,18 @@ impl RequestScheduler {
         } else {
             let mut curve = None;
             if request.generated_tokens == 0 {
-                for &batch in self.costs.batches(GraphKind::Resume) {
+                let resume_variant = self.step_variant_for(GraphKind::Resume, request.variant);
+                for &batch in self.costs.batches(resume_variant, GraphKind::Resume) {
                     consider(GraphKind::Resume, batch, 1, 1.0, true);
                 }
             } else if request.generated_tokens < request.max_new_tokens {
-                if self.speculative_widths.is_empty() {
-                    for &batch in self.costs.batches(GraphKind::Decode) {
+                if !self.variant_speculative(request.variant) {
+                    let dec_variant = self.step_variant_for(GraphKind::Decode, request.variant);
+                    for &batch in self.costs.batches(dec_variant, GraphKind::Decode) {
                         consider(GraphKind::Decode, batch, 1, 1.0, true);
                     }
                 } else {
-                    for &(batch, ref widths) in &self.speculative_catalog {
+                    for &(batch, ref widths) in self.speculative_catalog_for(request.variant) {
                         for &width in widths {
                             let tokens = self.speculative_tokens(request, width);
                             if tokens > 0 {
@@ -350,10 +378,12 @@ impl RequestScheduler {
         }
         if !policy::terminal_cleanup(request) {
             let mut mixed_curve = None;
-            for &(batch, width, capacity) in &self.mixed_catalog {
+            let mixed_variant = self.step_variant_for(GraphKind::Mixed, request.variant);
+            let v_spec = self.variant_speculative(request.variant);
+            for &(batch, width, capacity) in self.mixed_catalog_for(request.variant) {
                 let Some(predictor) = self
                     .costs
-                    .mixed_entry(batch, width, capacity)
+                    .mixed_entry(mixed_variant, batch, width, capacity)
                     .flatten()
                 else {
                     continue;
@@ -385,7 +415,7 @@ impl RequestScheduler {
                     let tokens = self.speculative_tokens(request, width);
                     if tokens > 0 && ns > 0 {
                         let per_ms = 1e6 / ns as f64;
-                        let expected = if self.speculative_widths.is_empty() {
+                        let expected = if !v_spec {
                             1.0
                         } else {
                             let curve = mixed_curve

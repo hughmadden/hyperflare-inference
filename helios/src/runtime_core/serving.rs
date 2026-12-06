@@ -71,6 +71,7 @@ impl NativeResources {
                     },
                     packed_token_capacity: size(g.packed_token_capacity)?,
                     name: g.name.clone(),
+                    variant: g.variant.clone(),
                     kind: g.kind.as_str().try_into()?,
                     sampling_mode: g.sampling_mode.as_str().try_into()?,
                     handle: self.executables[index] as usize,

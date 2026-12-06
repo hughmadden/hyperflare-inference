@@ -187,6 +187,10 @@ pub(in crate::server) async fn generate(
     let prepared = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let _ingress = preparation_ingress;
+        let requested_model = body
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let response_questions = body["questions"].clone();
         let (input, questions, assets) = if decisions {
             let (input, questions) = adapter::parse(body).map_err(|error| {
@@ -212,21 +216,33 @@ pub(in crate::server) async fn generate(
             })?;
             (parsed.state, questions, assets)
         };
-        let prompts =
-            prepare_questions(&prepare_state, &input, &questions, &assets).map_err(|error| {
-                let error = match error {
-                    Error::Admission(_) => error,
-                    _ => error.admission_context(AdmissionError::Invalid),
-                };
+        let variant = prepare_state
+            .catalog
+            .resolve_for_generation(requested_model.as_deref())
+            .map_err(|model| {
                 (
-                    crate::server::status(&error),
-                    protocol::Protocol::Chat.failure(&error),
+                    StatusCode::NOT_FOUND,
+                    http::model_not_found_body(protocol::Protocol::Chat, &model),
                 )
-            })?;
-        Ok::<_, (StatusCode, Value)>((response_questions, prompts))
+            })?
+            .clone();
+        let prompts =
+            prepare_questions(&prepare_state, &input, &questions, &assets, &variant).map_err(
+                |error| {
+                    let error = match error {
+                        Error::Admission(_) => error,
+                        _ => error.admission_context(AdmissionError::Invalid),
+                    };
+                    (
+                        crate::server::status(&error),
+                        protocol::Protocol::Chat.failure(&error),
+                    )
+                },
+            )?;
+        Ok::<_, (StatusCode, Value)>((response_questions, prompts, variant.model_name))
     })
     .await;
-    let (response_questions, prompts) = match prepared {
+    let (response_questions, prompts, response_model) = match prepared {
         Ok(Ok(value)) => value,
         Ok(Err((status, body))) => return (status, Json(body)).into_response(),
         Err(error) => {
@@ -269,8 +285,13 @@ pub(in crate::server) async fn generate(
             } else {
                 json!({"input_tokens":usage[0],"output_tokens":usage[2]})
             };
+            let model_name = if state.catalog.is_strict() {
+                response_model.as_str()
+            } else {
+                state.model.config().model_id.as_str()
+            };
             Json(
-                json!({"model":state.model.config().model_id,"answers":answers,
+                json!({"model":model_name,"answers":answers,
                 "usage":usage}),
             )
             .into_response()
@@ -714,6 +735,7 @@ fn prepare_questions(
     input: &Value,
     questions: &[Question],
     assets: &Map<String, Value>,
+    variant: &crate::server::models::ServedVariant,
 ) -> Result<Vec<Prompt>> {
     let config = state.model.config();
     if config.logprob_token_id_capacity == 0 {
@@ -798,7 +820,15 @@ fn prepare_questions(
                 continue;
             }
             decoded.request.options.logprobs.as_mut().unwrap().ids = ids;
-            let prepared = request::prepare_inference_cached(
+            for (name, &value) in &variant.default_core_parameters {
+                decoded
+                    .request
+                    .options
+                    .core_parameters
+                    .entry(name.clone())
+                    .or_insert(value);
+            }
+            let mut prepared = request::prepare_inference_cached(
                 &state.frontend,
                 state.images.as_deref(),
                 &state.grammar,
@@ -808,6 +838,8 @@ fn prepare_questions(
                 false,
                 state.model.input_store(),
             )?;
+            prepared.prompt.variant = variant.graph_variant_index;
+            prepared.prompt.model_variant = variant.model_variant_index;
             if prepared.rendered_prompt != rendered.text
                 || prepared.output.as_ref().is_none_or(|output| {
                     output.content.start != crate::output::tagged::OutputStart::Content

@@ -196,6 +196,7 @@ pub struct GraphDescriptor {
     /// Proposal depth of a complete speculative round.
     pub draft_tokens: usize,
     pub name: String,
+    pub variant: String,
     pub kind: GraphKind,
     pub sampling_mode: SamplingMode,
     pub handle: usize,
@@ -879,6 +880,12 @@ impl ExecutionManifest {
                 return Err(Error::execution(
                     ExecutionError::Manifest,
                     "graph names must be nonempty and unique",
+                ));
+            }
+            if graph.variant.trim() != graph.variant {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    "graph variant must not contain surrounding whitespace",
                 ));
             }
             let valid = match graph.kind {

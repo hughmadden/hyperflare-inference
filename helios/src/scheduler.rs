@@ -223,6 +223,7 @@ pub struct LiveRequest {
     acceptance: speculation::AcceptanceProfile,
     accounting: RequestAccounting,
     pub handle: RequestHandle,
+    pub variant: u16,
     pub state_slot: StateSlotId,
     pub terminal_snapshot: Option<SnapshotId>,
     pub phase: RequestPhase,
@@ -368,6 +369,13 @@ impl LiveRequest {
     pub fn reused_prompt_tokens(&self) -> u64 {
         self.admission_reused_tokens
     }
+    pub fn gpu_reused_prompt_tokens(&self) -> u64 {
+        self.admission_reused_tokens
+            .saturating_sub(self.inbound_reused_tokens)
+    }
+    pub fn inbound_reused_tokens(&self) -> u64 {
+        self.inbound_reused_tokens
+    }
     pub(super) fn initial_prefill_tokens(&self) -> usize {
         self.prompt_tokens
             .saturating_sub(self.admission_reused_tokens as usize)
@@ -415,6 +423,7 @@ pub struct MixedStep {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScheduledStep {
+    pub variant: Option<u16>,
     pub draft_tokens: usize,
     pub kind: GraphKind,
     pub batch_capacity: usize,
@@ -612,6 +621,7 @@ pub struct AdmissionPlan {
     history: PrefixHistory,
     lookup: Lookup,
     core_parameters: crate::model::CoreParameters,
+    variant: u16,
 }
 
 impl AdmissionPlan {
@@ -621,6 +631,9 @@ impl AdmissionPlan {
     /// Consumed count of the GPU checkpoint the lookup matched; zero on a miss.
     pub fn resident_tokens(&self) -> u64 {
         self.lookup.consumed_tokens
+    }
+    pub fn variant(&self) -> u16 {
+        self.variant
     }
 }
 
@@ -654,11 +667,25 @@ struct Ticket {
     role: RetentionRole,
 }
 
+#[derive(Clone, Default)]
+struct VariantCatalog {
+    speculative_catalog: Vec<(usize, Vec<usize>)>,
+    prefill_catalog: Vec<usize>,
+    terminal_prefill_catalog: Vec<usize>,
+    terminal_prefill_window: usize,
+    scored_prefill_catalog: Vec<usize>,
+    mixed_catalog: Vec<(usize, usize, usize)>,
+}
+
 pub struct RequestScheduler {
     plan_owner: Arc<()>,
     limits: SchedulerLimits,
     capabilities: SchedulerCapabilities,
     identity: [u8; 32],
+    graph_variants: Vec<String>,
+    variant_scoped_kinds: [bool; 11],
+    extra_variant_catalogs: Vec<VariantCatalog>,
+    extra_forecasts: Vec<rounds::Forecasts>,
     cache: PrefixCheckpointCache,
     slots: Vec<Slot>,
     free_pages: BTreeSet<PageId>,
@@ -756,6 +783,10 @@ impl RequestScheduler {
             free_image_slots: (0..capabilities.vision.feature_slots).collect(),
             capabilities,
             identity,
+            graph_variants: vec![String::new()],
+            variant_scoped_kinds: [false; 11],
+            extra_variant_catalogs: Vec::new(),
+            extra_forecasts: Vec::new(),
             cache,
             slots: (0..limits.max_active)
                 .map(|_| Slot {
@@ -804,12 +835,116 @@ impl RequestScheduler {
         })
     }
 
+    pub(super) fn graph_variant_count(&self) -> usize {
+        self.graph_variants.len()
+    }
+
+    pub(super) fn is_kind_variant_scoped(&self, kind: GraphKind) -> bool {
+        self.variant_scoped_kinds[cost::kind_index(kind)]
+    }
+
+    pub(super) fn step_variant_for(&self, kind: GraphKind, variant: u16) -> Option<u16> {
+        self.is_kind_variant_scoped(kind).then_some(variant)
+    }
+
+    pub(in crate::scheduler) fn forecasts_for(&self, variant: u16) -> &rounds::Forecasts {
+        if variant == 0 {
+            &self.forecasts
+        } else {
+            self.extra_forecasts
+                .get(variant as usize - 1)
+                .unwrap_or(&self.forecasts)
+        }
+    }
+
+    pub(in crate::scheduler) fn forecasts_for_mut(&mut self, variant: u16) -> &mut rounds::Forecasts {
+        if variant == 0 {
+            &mut self.forecasts
+        } else {
+            self.extra_forecasts
+                .get_mut(variant as usize - 1)
+                .unwrap_or(&mut self.forecasts)
+        }
+    }
+
+    pub(super) fn prefill_catalog_for(&self, variant: u16, kind: GraphKind) -> &[usize] {
+        if variant == 0 {
+            match kind {
+                GraphKind::ScoredPrefill => &self.scored_prefill_catalog,
+                GraphKind::TerminalPrefill => &self.terminal_prefill_catalog,
+                _ => &self.prefill_catalog,
+            }
+        } else if let Some(catalog) = self.extra_variant_catalogs.get(variant as usize - 1) {
+            match kind {
+                GraphKind::ScoredPrefill => &catalog.scored_prefill_catalog,
+                GraphKind::TerminalPrefill => &catalog.terminal_prefill_catalog,
+                _ => &catalog.prefill_catalog,
+            }
+        } else {
+            &[]
+        }
+    }
+
+    pub(super) fn mixed_catalog_for(&self, variant: u16) -> &[(usize, usize, usize)] {
+        if variant == 0 {
+            &self.mixed_catalog
+        } else {
+            self.extra_variant_catalogs
+                .get(variant as usize - 1)
+                .map_or(&[], |c| c.mixed_catalog.as_slice())
+        }
+    }
+
+    pub(super) fn speculative_catalog_for(&self, variant: u16) -> &[(usize, Vec<usize>)] {
+        if variant == 0 {
+            &self.speculative_catalog
+        } else {
+            self.extra_variant_catalogs
+                .get(variant as usize - 1)
+                .map_or(&[], |c| c.speculative_catalog.as_slice())
+        }
+    }
+
+    pub(crate) fn variant_speculative(&self, variant: u16) -> bool {
+        if self.speculative_widths.is_empty() {
+            return false;
+        }
+        if self.extra_variant_catalogs.is_empty() && !self.is_kind_variant_scoped(GraphKind::Speculative) {
+            return true;
+        }
+        !self.speculative_catalog_for(variant).is_empty()
+    }
+
+    pub(super) fn speculative_widths_for_variant(&self, variant: u16, batch: usize) -> &[usize] {
+        let catalog = self.speculative_catalog_for(variant);
+        catalog
+            .binary_search_by_key(&batch, |&(b, _)| b)
+            .map_or(&[], |index| catalog[index].1.as_slice())
+    }
+
+    pub(super) fn terminal_prefill_window_for(&self, variant: u16) -> usize {
+        if variant == 0 {
+            self.terminal_prefill_window
+        } else {
+            self.extra_variant_catalogs
+                .get(variant as usize - 1)
+                .map_or(0, |c| c.terminal_prefill_window)
+        }
+    }
+
     pub fn execution_width(&self) -> usize {
         self.speculative_catalog
             .iter()
             .flat_map(|(_, widths)| widths)
             .copied()
             .chain(self.mixed_catalog.iter().map(|(_, width, _)| *width))
+            .chain(self.extra_variant_catalogs.iter().flat_map(|c| {
+                c.speculative_catalog
+                    .iter()
+                    .flat_map(|(_, widths)| widths)
+                    .copied()
+                    .chain(c.mixed_catalog.iter().map(|(_, width, _)| *width))
+            }))
             .max()
             .unwrap_or(1)
     }
@@ -888,8 +1023,16 @@ impl RequestScheduler {
         };
     }
 
+    pub(super) fn is_non_terminal_prefill_for(&self, variant: u16, kind: GraphKind, capacity: usize) -> bool {
+        kind == GraphKind::Prefill
+            && self
+                .prefill_catalog_for(variant, GraphKind::TerminalPrefill)
+                .binary_search(&capacity)
+                .is_ok()
+    }
+
     pub(super) fn is_non_terminal_prefill(&self, kind: GraphKind, capacity: usize) -> bool {
-        kind == GraphKind::Prefill && self.terminal_prefill_catalog.binary_search(&capacity).is_ok()
+        self.is_non_terminal_prefill_for(0, kind, capacity)
     }
 
     pub(super) fn terminal_prefill_window(&self) -> usize {
@@ -926,10 +1069,11 @@ impl RequestScheduler {
             .min(request.prefill_limit())
             .min(request.prompt_tokens);
         let end = start.saturating_add(work);
-        let window = self.terminal_prefill_window();
+        let window = self.terminal_prefill_window_for(request.variant);
         let needs_terminal =
             end >= next_stop || (window > 0 && next_stop.saturating_sub(end) <= window);
-        if self.terminal_prefill_catalog.binary_search(&capacity).is_err() {
+        let terminal_catalog = self.prefill_catalog_for(request.variant, GraphKind::TerminalPrefill);
+        if terminal_catalog.binary_search(&capacity).is_err() {
             return if request.deferred_prefill {
                 GraphKind::TerminalPrefill
             } else {
@@ -957,7 +1101,9 @@ impl RequestScheduler {
         start: usize,
         cut: Option<usize>,
     ) -> bool {
-        if request.prompt_logprobs || self.terminal_prefill_catalog.is_empty() {
+        let terminal_catalog = self.prefill_catalog_for(request.variant, GraphKind::TerminalPrefill);
+        let prefill_catalog = self.prefill_catalog_for(request.variant, GraphKind::Prefill);
+        if request.prompt_logprobs || terminal_catalog.is_empty() {
             return false;
         }
         let next_stop = cut
@@ -969,21 +1115,21 @@ impl RequestScheduler {
             return false;
         }
         if request.deferred_prefill {
-            let Some(&max_terminal) = self.terminal_prefill_catalog.last() else {
+            let Some(&max_terminal) = terminal_catalog.last() else {
                 return false;
             };
             return self.prefill_work_from(request, start, max_terminal, cut) >= remaining;
         }
-        let Some(&max_capacity) = self.prefill_catalog.last() else {
+        let Some(&max_capacity) = prefill_catalog.last() else {
             return false;
         };
         if self.prefill_work_from(request, start, max_capacity, cut) < remaining {
             return false;
         }
-        let Some(&smallest_fit) = self.prefill_catalog.iter().find(|&&cap| cap >= remaining) else {
+        let Some(&smallest_fit) = prefill_catalog.iter().find(|&&cap| cap >= remaining) else {
             return false;
         };
-        self.terminal_prefill_catalog
+        terminal_catalog
             .binary_search(&smallest_fit)
             .is_ok()
     }
@@ -1002,11 +1148,15 @@ impl RequestScheduler {
             return false;
         }
         let catalog = if request.deferred_prefill {
-            &self.terminal_prefill_catalog
+            self.prefill_catalog_for(request.variant, GraphKind::TerminalPrefill)
         } else {
-            &self.prefill_catalog
+            self.prefill_catalog_for(request.variant, GraphKind::Prefill)
         };
-        let limit = if request.deferred_prefill { 0 } else { self.terminal_prefill_window };
+        let limit = if request.deferred_prefill {
+            0
+        } else {
+            self.terminal_prefill_window_for(request.variant)
+        };
         for &capacity in catalog {
             let work = self.prefill_work_from(request, start, capacity, cut);
             if work == 0 {
@@ -1120,14 +1270,10 @@ impl RequestScheduler {
         self.refresh_speculative_catalog();
         Ok(())
     }
-    pub(super) fn speculative_widths_for(&self, batch: usize) -> &[usize] {
-        self.speculative_catalog
-            .binary_search_by_key(&batch, |&(b, _)| b)
-            .map_or(&[], |index| self.speculative_catalog[index].1.as_slice())
-    }
     fn refresh_speculative_catalog(&mut self) {
+        let variant = self.step_variant_for(GraphKind::Speculative, 0);
         self.speculative_catalog = speculation::graph_catalog(
-            self.costs.batches(GraphKind::Speculative),
+            self.costs.batches(variant, GraphKind::Speculative),
             &self.speculative_widths,
             self.speculative_fixed_width,
             self.limits.request_slots,
@@ -1171,13 +1317,233 @@ impl RequestScheduler {
         if self.submitted != Fence(0) || self.slots.iter().any(|s| s.request.is_some()) {
             return Err("graph durations must be configured before admission".into());
         }
-        self.costs = cost::ActionCosts::prepared(graphs, self.capabilities.completion_token_capacity)?;
+        self.costs = cost::ActionCosts::prepared_with_variants(
+            &self.graph_variants,
+            &self.variant_scoped_kinds,
+            graphs,
+            self.capabilities.completion_token_capacity,
+        )?;
         self.costs
             .advance_to(self.now_ns, self.policy.estimate_ttl_ns);
         // Each graph contributes at most one candidate per request slot.
         self.candidates = std::cell::RefCell::new(Vec::with_capacity(self.costs.len() * REQUEST_LANES));
         if !self.speculative_widths.is_empty() && self.speculative_catalog.is_empty() {
             self.refresh_speculative_catalog();
+        }
+        Ok(())
+    }
+
+    /// Configures ordered graph variants, per-variant catalogs, independent timing tables,
+    /// and independent speculative forecasts from a prepared manifest's graphs.
+    pub fn configure_variants(
+        &mut self,
+        variants: &[&str],
+        graphs: &[crate::execution::GraphDescriptor],
+    ) -> Result<()> {
+        if self.submitted != Fence(0) || self.slots.iter().any(|s| s.request.is_some()) {
+            return Err("model variants must be configured before admission".into());
+        }
+        let mut ordered = Vec::new();
+        for &v in variants {
+            if v.trim() != v {
+                return Err("model variant must not contain surrounding whitespace".into());
+            }
+            if !ordered.iter().any(|existing: &String| existing == v) {
+                ordered.push(v.to_owned());
+            }
+        }
+        if ordered.is_empty() {
+            ordered.push(String::new());
+        }
+        if ordered.len() > u16::MAX as usize {
+            return Err("too many model variants".into());
+        }
+        let mut scoped = [false; 11];
+        for graph in graphs {
+            if !ordered.iter().any(|v| v == &graph.variant) {
+                return Err(format!(
+                    "graph {:?} references undeclared variant {:?}",
+                    graph.name, graph.variant
+                )
+                .into());
+            }
+            if !graph.variant.is_empty() {
+                scoped[cost::kind_index(graph.kind)] = true;
+            }
+        }
+        self.graph_variants = ordered;
+        self.variant_scoped_kinds = scoped;
+        self.extra_forecasts = (1..self.graph_variants.len())
+            .map(|_| rounds::Forecasts::new(self.capabilities.completion_token_capacity))
+            .collect();
+        self.costs = cost::ActionCosts::prepared_with_variants(
+            &self.graph_variants,
+            &self.variant_scoped_kinds,
+            graphs,
+            self.capabilities.completion_token_capacity,
+        )?;
+        self.costs
+            .advance_to(self.now_ns, self.policy.estimate_ttl_ns);
+        self.candidates =
+            std::cell::RefCell::new(Vec::with_capacity(self.costs.len() * REQUEST_LANES));
+
+        let build_catalog = |variant_name: &str| -> Result<VariantCatalog> {
+            let match_variant = |kind: GraphKind, g_variant: &str| -> bool {
+                if scoped[cost::kind_index(kind)] {
+                    g_variant == variant_name
+                } else {
+                    g_variant.is_empty()
+                }
+            };
+            let mut prefill: Vec<usize> = graphs
+                .iter()
+                .filter(|g| g.kind == GraphKind::Prefill && match_variant(g.kind, &g.variant))
+                .map(|g| g.token_capacity)
+                .collect();
+            prefill.sort_unstable();
+            if prefill.last() != Some(&self.limits.prefill_chunk_size)
+                || prefill.iter().any(|n| *n == 0 || !n.is_multiple_of(64))
+                || prefill.windows(2).any(|p| p[0] == p[1])
+            {
+                return Err(
+                    "prefill graphs must be distinct aligned capacities covering the chunk size"
+                        .into(),
+                );
+            }
+            let mut scored: Vec<usize> = graphs
+                .iter()
+                .filter(|g| g.kind == GraphKind::ScoredPrefill && match_variant(g.kind, &g.variant))
+                .map(|g| g.token_capacity)
+                .collect();
+            scored.sort_unstable();
+            if !scored.is_empty()
+                && (scored.last() != Some(&self.limits.prefill_chunk_size)
+                    || scored.iter().any(|n| *n == 0 || !n.is_multiple_of(64))
+                    || scored.windows(2).any(|p| p[0] == p[1]))
+            {
+                return Err("scored prefill capacities must cover the chunk size".into());
+            }
+            let mut terminal: Vec<usize> = graphs
+                .iter()
+                .filter(|g| {
+                    g.kind == GraphKind::TerminalPrefill && match_variant(g.kind, &g.variant)
+                })
+                .map(|g| g.token_capacity)
+                .collect();
+            terminal.sort_unstable();
+            if terminal
+                .iter()
+                .any(|n| *n == 0 || !n.is_multiple_of(64) || *n > self.limits.prefill_chunk_size)
+                || terminal.windows(2).any(|p| p[0] == p[1])
+            {
+                return Err(
+                    "terminal prefill capacities must be distinct aligned capacities within the chunk size"
+                        .into(),
+                );
+            }
+            let terminal_window = if terminal.is_empty() {
+                0
+            } else {
+                prefill
+                    .iter()
+                    .copied()
+                    .filter(|cap| terminal.binary_search(cap).is_err())
+                    .max()
+                    .unwrap_or(0)
+            };
+            let mut spec_map: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
+            for g in graphs.iter().filter(|g| {
+                g.kind == GraphKind::Speculative && match_variant(g.kind, &g.variant)
+            }) {
+                if !(1..=self.limits.request_slots).contains(&g.batch_capacity)
+                    || !self.speculative_widths.contains(&g.token_capacity)
+                    || self
+                        .speculative_fixed_width
+                        .is_some_and(|fixed| fixed != g.token_capacity && g.token_capacity != 1)
+                {
+                    return Err("loaded speculative shape is outside runtime limits".into());
+                }
+                let widths = spec_map.entry(g.batch_capacity).or_default();
+                if !widths.contains(&g.token_capacity) {
+                    widths.push(g.token_capacity);
+                }
+            }
+            for widths in spec_map.values_mut() {
+                widths.sort_unstable();
+                if let Some(fixed) = self
+                    .speculative_fixed_width
+                    .filter(|fixed| widths.contains(fixed))
+                {
+                    widths.retain(|w| *w == fixed);
+                }
+            }
+            let speculative_catalog: Vec<(usize, Vec<usize>)> = spec_map.into_iter().collect();
+            let v_spec = !self.speculative_widths.is_empty() && !speculative_catalog.is_empty();
+            let mut mixed: Vec<(usize, usize, usize)> = graphs
+                .iter()
+                .filter(|g| g.kind == GraphKind::Mixed && match_variant(g.kind, &g.variant))
+                .map(|g| (g.batch_capacity, g.token_capacity, g.prefill_capacity))
+                .collect();
+            mixed.sort_unstable();
+            if mixed.windows(2).any(|s| s[0] == s[1])
+                || mixed.iter().any(|&(batch, width, prefill_cap)| {
+                    !(2..=self.limits.request_slots).contains(&batch)
+                        || prefill_cap == 0
+                        || !prefill_cap.is_multiple_of(64)
+                        || prefill_cap > self.limits.prefill_chunk_size
+                        || prefill_cap
+                            .saturating_add(batch.saturating_sub(1).saturating_mul(width))
+                            > i32::MAX as usize
+                        || if !v_spec {
+                            width != 1
+                        } else {
+                            !self.speculative_widths.contains(&width)
+                                || self
+                                    .speculative_fixed_width
+                                    .is_some_and(|w| w != width && width != 1)
+                        }
+                })
+            {
+                return Err("mixed graph shape is duplicated or outside runtime limits".into());
+            }
+            if v_spec
+                && let Some(fixed) = self.speculative_fixed_width
+            {
+                let orig = mixed.clone();
+                mixed.retain(|&(batch, width, _)| {
+                    width == fixed || !orig.iter().any(|&(b, w, _)| b == batch && w == fixed)
+                });
+            }
+            Ok(VariantCatalog {
+                speculative_catalog,
+                prefill_catalog: prefill,
+                terminal_prefill_catalog: terminal,
+                terminal_prefill_window: terminal_window,
+                scored_prefill_catalog: scored,
+                mixed_catalog: mixed,
+            })
+        };
+
+        let mut all_catalogs = Vec::with_capacity(self.graph_variants.len());
+        for name in &self.graph_variants {
+            all_catalogs.push(build_catalog(name)?);
+        }
+        let primary = all_catalogs.remove(0);
+        self.prefill_catalog = primary.prefill_catalog;
+        self.scored_prefill_catalog = primary.scored_prefill_catalog;
+        self.terminal_prefill_catalog = primary.terminal_prefill_catalog;
+        self.terminal_prefill_window = primary.terminal_prefill_window;
+        self.mixed_catalog = primary.mixed_catalog;
+        self.speculative_catalog = primary.speculative_catalog;
+        self.extra_variant_catalogs = all_catalogs;
+        if !self.speculative_widths.is_empty()
+            && self.speculative_catalog.is_empty()
+            && self
+                .extra_variant_catalogs
+                .iter()
+                .all(|catalog| catalog.speculative_catalog.is_empty())
+        {
+            return Err("missing speculative graph for a runtime batch capacity".into());
         }
         Ok(())
     }
@@ -1636,7 +2002,25 @@ impl RequestScheduler {
         spec: &RequestSpec,
         core_parameters: &crate::model::CoreParameters,
     ) -> Result<AdmissionPlan> {
+        self.plan_admission_with_variant_and_core_parameters(spec, 0, core_parameters)
+    }
+
+    /// Validates the request, variant index, and resolved core parameters against the
+    /// scheduler's declared core parameters, builds its variant- and parameter-salted
+    /// prefix history, and looks up the GPU cache without reserving anything.
+    pub fn plan_admission_with_variant_and_core_parameters(
+        &mut self,
+        spec: &RequestSpec,
+        variant: u16,
+        core_parameters: &crate::model::CoreParameters,
+    ) -> Result<AdmissionPlan> {
         let parameters = &self.capabilities.core_parameters;
+        let Some(graph_variant) = self.graph_variants.get(variant as usize) else {
+            return Err(crate::Error::admission(
+                crate::AdmissionError::Invalid,
+                "unknown model graph variant",
+            ));
+        };
         if spec.prompt.is_empty()
             || spec.message_boundaries.first() == Some(&0)
             || spec.message_boundaries.last().is_some_and(|n| *n > spec.prompt.len())
@@ -1665,9 +2049,17 @@ impl RequestScheduler {
                 core_parameters[parameter.name.as_str()],
             )
         });
-        let mut history = PrefixHistory::with_core_parameters(self.identity, parameter_values);
+        let mut history = PrefixHistory::with_variant_and_core_parameters(
+            self.identity,
+            graph_variant,
+            parameter_values,
+        );
         history.append(&spec.prompt, &spec.conditioning)?;
-        if spec.prompt_logprobs && self.scored_prefill_catalog.is_empty() {
+        if spec.prompt_logprobs
+            && self
+                .prefill_catalog_for(variant, GraphKind::ScoredPrefill)
+                .is_empty()
+        {
             return Err(crate::Error::admission(crate::AdmissionError::Invalid,
                 "prompt logprobs are not available in this model core"));
         }
@@ -1678,6 +2070,7 @@ impl RequestScheduler {
             history,
             lookup,
             core_parameters: core_parameters.clone(),
+            variant,
         })
     }
 
@@ -1732,6 +2125,7 @@ impl RequestScheduler {
             history,
             lookup,
             core_parameters,
+            variant,
         } = plan;
         // Lookups count once per admitted request, not per attempt of a waiting one.
         let (hit, reused) = (lookup.checkpoint.is_some(), lookup.consumed_tokens);
@@ -1884,10 +2278,13 @@ impl RequestScheduler {
                 speculation::AcceptanceProfile::new(self.capabilities.completion_token_capacity)
             } else {
                 speculation::AcceptanceProfile::seeded(
-                    self.capabilities.completion_token_capacity, &self.forecasts.population)
+                    self.capabilities.completion_token_capacity,
+                    &self.forecasts_for(variant).population,
+                )
             },
             accounting: self.accounting(),
             handle,
+            variant,
             state_slot: StateSlotId((1 + slot * execution_rows) as u32),
             terminal_snapshot: None,
             phase,
@@ -2553,8 +2950,14 @@ impl RequestScheduler {
             return Err("in-flight execution requires completion feedback".into());
         }
         for (lane, epoch) in step.lanes.iter().zip(&plan.epochs) {
-            if self.request(lane.request)?.epoch != *epoch {
+            let request = self.request(lane.request)?;
+            if request.epoch != *epoch {
                 return Err("execution plan has stale request state".into());
+            }
+            if let Some(expected_variant) = step.variant
+                && request.variant != expected_variant
+            {
+                return Err("variant-scoped execution plan mixes requests from different variants".into());
             }
         }
         let mut needed = Vec::new();
@@ -2609,7 +3012,8 @@ impl RequestScheduler {
         for lane in &step.lanes { self.promote_request_anchor(lane.request)?; }
         self.commit_checkpoint_plans(&plan.checkpoint_plans)?;
         self.commit_checkpoint_copies(step)?;
-        let non_terminal_prefill = self.is_non_terminal_prefill(step.kind, step.token_capacity);
+        let non_terminal_prefill =
+            self.is_non_terminal_prefill_for(step.variant.unwrap_or(0), step.kind, step.token_capacity);
         for (handle, pages, next_consumed_ceiling) in needed {
             let request = self.request_mut(handle)?;
             let allocated: Vec<_> = (0..pages)
@@ -3059,8 +3463,10 @@ impl RequestScheduler {
                 request.scheduled_consumed = request.consumed_tokens;
             }
         }
+        let forecast_variant = step.variant.unwrap_or(0);
         for row_population in population {
-            self.forecasts.observe_population_row(&row_population);
+            self.forecasts_for_mut(forecast_variant)
+                .observe_population_row(&row_population);
         }
         if let Some(confidence) = confidence {
             self.observe_packed_forecasts(&step, records, confidence, &calibration);
@@ -3473,3 +3879,5 @@ mod lifecycle_tests;
 
 #[cfg(test)]
 mod speculative_lifecycle_tests;
+#[cfg(test)]
+mod variant_tests;

@@ -224,6 +224,13 @@ pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<Execution
             confidence_width: field!(graph, "confidence_width", usize),
             draft_tokens: if field!(graph, "kind", String) == "speculative" { field!(graph, "draft_tokens", usize) } else { 0 },
             name: field!(graph, "name", String),
+            variant: graph
+                .get_item("variant")
+                .ok()
+                .filter(|v| !v.is_none())
+                .map(|v| v.extract::<String>())
+                .transpose()?
+                .unwrap_or_default(),
             kind: GraphKind::try_from(field!(graph, "kind", String).as_str())
                 .map_err(|error| PyValueError::new_err(error.to_string()))?,
             sampling_mode: SamplingMode::try_from(field!(graph, "sampling_mode", String).as_str())
