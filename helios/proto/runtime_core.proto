@@ -262,6 +262,17 @@ message ServingContract {
   // checkpoint; absent when the recipe declares none. Multiplied by steps per second it is the
   // memory bandwidth the model consumes, which integrated GPUs do not measure.
   optional uint64 decode_weight_bytes = 25;
+  // Selectable model variants sharing this core's weights and cache pool (e.g. non-looped T=1
+  // alongside looped T=2/T=3 graph sets). Empty for legacy single-model cores.
+  repeated ModelVariant model_variants = 26;
+}
+
+message ModelVariant {
+  string model_name = 1;
+  string graph_variant = 2;
+  repeated string aliases = 3;
+  optional uint64 decode_weight_bytes = 4;
+  map<string, float> default_core_parameters = 5;
 }
 message ModelContract {
   uint32 version = 1;
@@ -451,6 +462,7 @@ message GraphContract {
   StateView pending_token = 7;
   GraphOperation kind = 8;
   repeated TunedBinding tuned_bindings = 9;
+  string variant = 10;
 }
 enum ToolParserKind {
   TOOL_PARSER_UNSPECIFIED = 0;
@@ -910,6 +922,7 @@ message ExecutionGraph {
   // Number of confidence prefixes produced per request in the selected completion frame.
   uint32 confidence_width = 14;
   repeated TunedBinding tuned_bindings = 15;
+  string variant = 16;
 }
 // COPY_DRAFT (2) is retained to decode legacy cores; serving ignores COPY_DRAFT graphs.
 enum DraftSource { NO_DRAFT = 0; MTP = 1; COPY_DRAFT = 2; }

@@ -154,7 +154,12 @@ def relocate_inductor(entry, original, *, freeze_tuning=False):
             kernel.triton_meta["device"] = target.index
             for result in kernel.compile_results:
                 result.compile_meta["device"] = target.index
-            autotuners.append(replace(entry_kernel, cache_key=kernel_keys[entry_kernel.cache_key]))
+            autotuners.append(
+                replace(
+                    entry_kernel,
+                    cache_key=kernel_keys.get(entry_kernel.cache_key, entry_kernel.cache_key),
+                )
+            )
         graph._triton_bundle = replace(bundle,
             kernel_artifacts=[replace(item, device=target.index) for item in bundle.kernel_artifacts],
             static_autotuners=autotuners)

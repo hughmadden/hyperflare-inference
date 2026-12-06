@@ -29,8 +29,11 @@ class GraphSignature:
     packed_token_capacity: int = 0
     draft_tokens: int | None = None
     confidence_width: int = 0
+    variant: str = ""
 
     def __post_init__(self):
+        if not isinstance(self.variant, str) or self.variant != self.variant.strip():
+            raise ValueError("graph variant must be a string without surrounding whitespace")
         if self.kind not in ("init", "restore", "snapshot", "prefill", "terminal_prefill", "scored_prefill",
                              "decode", "resume", "vision", "speculative", "mixed"):
             raise ValueError("unknown prepared graph operation")
@@ -385,13 +388,18 @@ class PreparedExecution(PreparedGraphBundle):
                 offsets[name] = (cursor, nbytes)
                 cursor += nbytes
         graphs = []
-        speculative = any(signature.kind == "speculative"
-                          or signature.kind == "mixed" and signature.speculation_enabled is True
-                          for signature in self.signatures.values())
+        speculative_by_variant: dict[str, bool] = {}
+        for signature in self.signatures.values():
+            is_spec = (signature.kind == "speculative"
+                       or signature.kind == "mixed" and signature.speculation_enabled is True)
+            speculative_by_variant[signature.variant] = (
+                speculative_by_variant.get(signature.variant, False) or is_spec
+            )
         graph_handles = dict(zip(self.graphs, handles, strict=True))
         for name in self.serving_graphs:
             handle = graph_handles[name]
             signature = self.signatures[name]
+            speculative = speculative_by_variant.get(signature.variant, False)
             if not all_variants and signature.speculation_enabled not in (None, speculative):
                 continue
             inputs = (*reserved, *signature.inputs)
@@ -404,6 +412,8 @@ class PreparedExecution(PreparedGraphBundle):
                 "estimated_duration_ns": self.estimated_durations_ns[name],
                 "input_bindings": [{"buffer_name": field, "host_offset": offsets[field][0],
                                     "nbytes": offsets[field][1]} for field in inputs]})
+            if signature.variant:
+                graphs[-1]["variant"] = signature.variant
             graphs[-1]["tuned_bindings"] = [dict(buffer=value.buffer, tuning_graph=value.tuning_graph)
                 for value in self.tuned_bindings.get(name, ())]
             if signature.speculation_enabled is not None:
