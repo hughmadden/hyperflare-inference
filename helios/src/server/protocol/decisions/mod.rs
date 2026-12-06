@@ -187,10 +187,32 @@ pub(in crate::server) async fn generate(
     let prepared = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let _ingress = preparation_ingress;
-        let requested_model = body
-            .get("model")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        if prepare_state.catalog.forbids_client_overlay_slot()
+            && body
+                .get("core_parameters")
+                .and_then(Value::as_object)
+                .is_some_and(|params| params.contains_key(crate::overlay::OVERLAY_SLOT_PARAMETER))
+        {
+            let message = format!(
+                "{} is controlled by the selected model name",
+                crate::overlay::OVERLAY_SLOT_PARAMETER
+            );
+            return Err((
+                StatusCode::BAD_REQUEST,
+                protocol::Protocol::Chat.error(StatusCode::BAD_REQUEST, message),
+            ));
+        }
+        let requested_model = match body.get("model") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(name)) => Some(name.clone()),
+            Some(_) => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    protocol::Protocol::Chat
+                        .error(StatusCode::BAD_REQUEST, "model must be a string"),
+                ));
+            }
+        };
         let response_questions = body["questions"].clone();
         let (input, questions, assets) = if decisions {
             let (input, questions) = adapter::parse(body).map_err(|error| {
@@ -219,11 +241,18 @@ pub(in crate::server) async fn generate(
         let variant = prepare_state
             .catalog
             .resolve_for_generation(requested_model.as_deref())
-            .map_err(|model| {
-                (
+            .map_err(|err| match err {
+                crate::server::models::ModelResolveError::MissingModel => (
+                    StatusCode::BAD_REQUEST,
+                    protocol::Protocol::Chat.error(
+                        StatusCode::BAD_REQUEST,
+                        "model is required when runtime overlays are loaded",
+                    ),
+                ),
+                crate::server::models::ModelResolveError::NotFound(model) => (
                     StatusCode::NOT_FOUND,
                     http::model_not_found_body(protocol::Protocol::Chat, &model),
-                )
+                ),
             })?
             .clone();
         let prompts =
@@ -821,12 +850,21 @@ fn prepare_questions(
             }
             decoded.request.options.logprobs.as_mut().unwrap().ids = ids;
             for (name, &value) in &variant.default_core_parameters {
+                if name == crate::overlay::OVERLAY_SLOT_PARAMETER {
+                    continue;
+                }
                 decoded
                     .request
                     .options
                     .core_parameters
                     .entry(name.clone())
                     .or_insert(value);
+            }
+            if let Some(slot) = variant.overlay_slot {
+                decoded.request.options.core_parameters.insert(
+                    crate::overlay::OVERLAY_SLOT_PARAMETER.into(),
+                    slot as f32,
+                );
             }
             let mut prepared = request::prepare_inference_cached(
                 &state.frontend,
@@ -840,6 +878,7 @@ fn prepare_questions(
             )?;
             prepared.prompt.variant = variant.graph_variant_index;
             prepared.prompt.model_variant = variant.model_variant_index;
+            prepared.prompt.overlay_digest = variant.overlay_digest;
             if prepared.rendered_prompt != rendered.text
                 || prepared.output.as_ref().is_none_or(|output| {
                     output.content.start != crate::output::tagged::OutputStart::Content

@@ -206,6 +206,7 @@ impl Fixture {
             conditioning: vec![],
             sampling: SamplingParameters::default(),
             core_parameters: Default::default(),
+            overlay_digest: None,
             max_new_tokens: limit,
             reasoning_cut: None,
             stop_sequences: vec![],

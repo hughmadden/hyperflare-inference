@@ -434,6 +434,7 @@ impl<'a> TimedGate<'a> {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn enter_offload_batch(&self) -> super::copy_gate::OffloadBatchGuard<'a> {
         self.enter_offload_batch_for(Direction::Out)
     }

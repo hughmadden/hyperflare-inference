@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -31,6 +31,16 @@ pub(super) struct ServedVariant {
     pub graph_variant_index: u16,
     pub default_core_parameters: crate::model::CoreParameters,
     pub decode_weight_bytes: u64,
+    pub overlay_slot: Option<u32>,
+    pub overlay_digest: Option<[u8; 32]>,
+    pub overlay_sha256: Option<String>,
+    pub parent_model: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ModelResolveError {
+    MissingModel,
+    NotFound(String),
 }
 
 pub(super) struct ModelCatalog {
@@ -40,31 +50,55 @@ pub(super) struct ModelCatalog {
     ollama_models: Vec<Value>,
     ollama_infos: Vec<Value>,
     strict_routing: bool,
+    has_overlays: bool,
+    has_overlay_param: bool,
 }
 
 pub(super) fn response_name<'a>(model: &'a ModelConfig, served_names: &'a [String]) -> &'a str {
-    if let Some(first) = model.variants.first() {
-        return first.model_name.as_str();
+    if let Some(custom) = served_names.iter().find(|name| !name.is_empty()) {
+        return custom.as_str();
     }
-    served_names
+    if let Some(base) = model
+        .variants
         .iter()
-        .find(|name| !name.is_empty())
-        .map(String::as_str)
-        .unwrap_or(&model.model_id)
+        .find(|v| v.graph_variant.is_empty())
+        .or_else(|| model.variants.first())
+    {
+        return base.model_name.as_str();
+    }
+    &model.model_id
 }
 
 impl ModelCatalog {
+    #[cfg(test)]
     pub(super) fn new(
         model: &ModelConfig,
         served_names: &[String],
         thinking_token_budget: Option<u32>,
     ) -> Self {
+        Self::try_new(model, served_names, &[], thinking_token_budget)
+            .expect("valid test model catalog")
+    }
+
+    pub(super) fn try_new(
+        model: &ModelConfig,
+        served_names: &[String],
+        overlays: &[crate::overlay::ServedOverlay],
+        thinking_token_budget: Option<u32>,
+    ) -> crate::Result<Self> {
         // The timestamp describes this serving instance, not the source checkpoint.
         let created = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let strict_routing = !model.variants.is_empty();
+        let has_multi_variants = !model.variants.is_empty();
+        let has_overlays = !overlays.is_empty();
+        let has_overlay_param = model
+            .contract
+            .core_parameters
+            .iter()
+            .any(|p| p.name == crate::overlay::OVERLAY_SLOT_PARAMETER);
+        let strict_routing = has_multi_variants || has_overlays;
         // Bootstrap validated these capacities before serving; a text-only core has none.
         let limits = model
             .contract
@@ -88,7 +122,7 @@ impl ModelCatalog {
         if model.contract.frontend.reasoning.is_some() {
             capabilities.push("thinking");
         }
-        let details = json!({
+        let base_details = json!({
             "parent_model": "",
             "format": "flare",
             "family": "",
@@ -96,52 +130,180 @@ impl ModelCatalog {
             "parameter_size": "",
             "quantization_level": "",
         });
+        let base_overlay_slot = (has_overlay_param || has_overlays).then_some(0u32);
         let mut variants = Vec::new();
         let mut lookup = HashMap::new();
-        if strict_routing {
-            for (index, variant) in model.variants.iter().enumerate() {
+        let mut canonical_names = HashSet::new();
+        let mut pending_aliases: Vec<(String, usize)> = Vec::new();
+
+        if has_multi_variants {
+            let base_index = model
+                .variants
+                .iter()
+                .position(|v| v.graph_variant.is_empty())
+                .unwrap_or(0);
+            let declared_base_name = model.variants[base_index].model_name.as_str();
+            let custom_base = served_names
+                .iter()
+                .find(|name| !name.is_empty())
+                .map(String::as_str);
+            let mut base_served_names = Vec::with_capacity(model.variants.len());
+            for (idx, variant) in model.variants.iter().enumerate() {
+                let served_name = if let Some(custom) = custom_base {
+                    if idx == base_index {
+                        custom.to_owned()
+                    } else if let Some(suffix) = variant.model_name.strip_prefix(declared_base_name)
+                    {
+                        format!("{custom}{suffix}")
+                    } else {
+                        variant.model_name.clone()
+                    }
+                } else {
+                    variant.model_name.clone()
+                };
+                if !canonical_names.insert(served_name.clone()) {
+                    return Err(format!("duplicate served model name {served_name:?}").into());
+                }
+                let entry_idx = variants.len();
                 let graph_variant_index = model
                     .graph_variant_index(&variant.graph_variant)
                     .unwrap_or(0);
-                let served = ServedVariant {
-                    model_variant_index: index,
-                    model_name: variant.model_name.clone(),
+                variants.push(ServedVariant {
+                    model_variant_index: entry_idx,
+                    model_name: served_name.clone(),
                     graph_variant: variant.graph_variant.clone(),
                     graph_variant_index,
                     default_core_parameters: variant.default_core_parameters.clone(),
-                    decode_weight_bytes: model.variant_decode_weight_bytes(index),
-                };
-                lookup.insert(served.model_name.clone(), index);
+                    decode_weight_bytes: model.variant_decode_weight_bytes(idx),
+                    overlay_slot: base_overlay_slot,
+                    overlay_digest: None,
+                    overlay_sha256: None,
+                    parent_model: None,
+                });
+                lookup.insert(served_name.clone(), entry_idx);
+                base_served_names.push(served_name);
+                if variant.model_name != base_served_names[idx] {
+                    pending_aliases.push((variant.model_name.clone(), entry_idx));
+                }
                 for alias in &variant.aliases {
                     if !alias.is_empty() {
-                        lookup.entry(alias.clone()).or_insert(index);
+                        pending_aliases.push((alias.clone(), entry_idx));
                     }
                 }
-                variants.push(served);
             }
             if !model.model_id.is_empty() {
-                lookup.entry(model.model_id.clone()).or_insert(0);
+                pending_aliases.push((model.model_id.clone(), base_index));
             }
             for name in served_names.iter().filter(|name| !name.is_empty()) {
-                lookup.entry(name.clone()).or_insert(0);
+                pending_aliases.push((name.clone(), base_index));
+            }
+
+            // Cartesian expansion: every runtime overlay automatically exposes
+            // OVERLAY_NAME (for V_base) and OVERLAY_NAME + suffix_i (for each non-base V_i).
+            for overlay in overlays {
+                let digest = crate::overlay::parse_sha256_hex(&overlay.sha256)?;
+                for (idx, variant) in model.variants.iter().enumerate() {
+                    let ov_name = if idx == base_index {
+                        overlay.name.clone()
+                    } else if let Some(suffix) = variant.model_name.strip_prefix(declared_base_name)
+                    {
+                        format!("{}{suffix}", overlay.name)
+                    } else {
+                        format!("{}-{}", overlay.name, variant.model_name)
+                    };
+                    if !canonical_names.insert(ov_name.clone()) {
+                        return Err(format!(
+                            "duplicate runtime overlay model name {ov_name:?}"
+                        )
+                        .into());
+                    }
+                    let entry_idx = variants.len();
+                    let graph_variant_index = model
+                        .graph_variant_index(&variant.graph_variant)
+                        .unwrap_or(0);
+                    variants.push(ServedVariant {
+                        model_variant_index: entry_idx,
+                        model_name: ov_name.clone(),
+                        graph_variant: variant.graph_variant.clone(),
+                        graph_variant_index,
+                        default_core_parameters: variant.default_core_parameters.clone(),
+                        decode_weight_bytes: model.variant_decode_weight_bytes(idx),
+                        overlay_slot: Some(overlay.slot),
+                        overlay_digest: Some(digest),
+                        overlay_sha256: Some(overlay.sha256.clone()),
+                        parent_model: Some(base_served_names[idx].clone()),
+                    });
+                    lookup.insert(ov_name, entry_idx);
+                }
             }
         } else {
-            let id = response_name(model, served_names).to_owned();
+            let base_id = response_name(model, served_names).to_owned();
+            canonical_names.insert(base_id.clone());
             variants.push(ServedVariant {
                 model_variant_index: 0,
-                model_name: id,
+                model_name: base_id.clone(),
                 graph_variant: String::new(),
                 graph_variant_index: 0,
                 default_core_parameters: Default::default(),
                 decode_weight_bytes: model.decode_weight_bytes,
+                overlay_slot: base_overlay_slot,
+                overlay_digest: None,
+                overlay_sha256: None,
+                parent_model: None,
             });
+            lookup.insert(base_id.clone(), 0);
             for name in std::iter::once(&model.model_id)
                 .chain(served_names)
                 .filter(|name| !name.is_empty())
             {
-                lookup.insert(name.clone(), 0);
+                pending_aliases.push((name.clone(), 0));
+            }
+            for overlay in overlays {
+                let digest = crate::overlay::parse_sha256_hex(&overlay.sha256)?;
+                if !canonical_names.insert(overlay.name.clone()) {
+                    return Err(format!(
+                        "duplicate runtime overlay model name {:?}",
+                        overlay.name
+                    )
+                    .into());
+                }
+                let entry_idx = variants.len();
+                variants.push(ServedVariant {
+                    model_variant_index: entry_idx,
+                    model_name: overlay.name.clone(),
+                    graph_variant: String::new(),
+                    graph_variant_index: 0,
+                    default_core_parameters: Default::default(),
+                    decode_weight_bytes: model.decode_weight_bytes,
+                    overlay_slot: Some(overlay.slot),
+                    overlay_digest: Some(digest),
+                    overlay_sha256: Some(overlay.sha256.clone()),
+                    parent_model: Some(base_id.clone()),
+                });
+                lookup.insert(overlay.name.clone(), entry_idx);
             }
         }
+
+        // Reject overlay names colliding with any base alias/model_id/served_name, and wire aliases.
+        if has_overlays {
+            let overlay_names: HashSet<&str> = variants
+                .iter()
+                .filter(|v| v.overlay_digest.is_some())
+                .map(|v| v.model_name.as_str())
+                .collect();
+            for (alias, _) in &pending_aliases {
+                if overlay_names.contains(alias.as_str()) {
+                    return Err(format!(
+                        "runtime overlay model name {alias:?} collides with a base model alias"
+                    )
+                    .into());
+                }
+            }
+        }
+        for (alias, entry_idx) in pending_aliases {
+            lookup.entry(alias).or_insert(entry_idx);
+        }
+
         let mut cards = Vec::with_capacity(variants.len());
         let mut ollama_models = Vec::with_capacity(variants.len());
         let mut ollama_infos = Vec::with_capacity(variants.len());
@@ -151,6 +313,7 @@ impl ModelCatalog {
                 .contract
                 .core_parameters
                 .iter()
+                .filter(|parameter| parameter.name != crate::overlay::OVERLAY_SLOT_PARAMETER)
                 .map(|parameter| {
                     let default_value = variant
                         .default_core_parameters
@@ -193,7 +356,7 @@ impl ModelCatalog {
                 },
                 "output_modalities": ["text"],
             });
-            if strict_routing {
+            if has_multi_variants {
                 let obj = flare.as_object_mut().unwrap();
                 obj.insert("graph_variant".into(), json!(variant.graph_variant));
                 if variant.decode_weight_bytes > 0 {
@@ -203,6 +366,16 @@ impl ModelCatalog {
                     );
                 }
             }
+            if let (Some(slot), Some(sha256)) = (variant.overlay_slot, variant.overlay_sha256.as_ref())
+            {
+                flare.as_object_mut().unwrap().insert(
+                    "overlay".into(),
+                    json!({
+                        "slot": slot,
+                        "sha256": sha256,
+                    }),
+                );
+            }
             // Match vLLM's ModelCard / ModelPermission wire fields while
             // advertising only features supported by this server.
             let card = json!({
@@ -211,7 +384,7 @@ impl ModelCatalog {
                 "created": created,
                 "owned_by": "local",
                 "root": model.model_id,
-                "parent": null,
+                "parent": variant.parent_model,
                 "max_model_len": model.limits.max_sequence_tokens,
                 "permission": [{
                     "id": format!("modelperm-{created}-{index}"),
@@ -229,6 +402,10 @@ impl ModelCatalog {
                 }],
                 "flare": flare,
             });
+            let mut details = base_details.clone();
+            if let Some(parent) = &variant.parent_model {
+                details["parent_model"] = json!(parent);
+            }
             let ollama_info = json!({
                 "details": details,
                 "capabilities": capabilities,
@@ -241,10 +418,13 @@ impl ModelCatalog {
             // Discovery clients cache /api/show by digest, including across server restarts.
             let mut digest = Sha256::new();
             digest.update(model.identity);
-            if strict_routing {
+            if has_multi_variants {
                 digest.update(b"\0variant:");
                 digest.update(variant.graph_variant.as_bytes());
                 for (k, v) in &variant.default_core_parameters {
+                    if k == crate::overlay::OVERLAY_SLOT_PARAMETER {
+                        continue;
+                    }
                     digest.update(b"\0param:");
                     digest.update(k.as_bytes());
                     digest.update(b"=");
@@ -252,6 +432,10 @@ impl ModelCatalog {
                         crate::model::contract::canonical_core_parameter(*v).to_le_bytes(),
                     );
                 }
+            }
+            if let Some(sha256) = &variant.overlay_sha256 {
+                digest.update(b"\0overlay:");
+                digest.update(sha256.as_bytes());
             }
             digest.update(ollama_info.to_string().as_bytes());
             let ollama_model = json!({
@@ -266,34 +450,63 @@ impl ModelCatalog {
             ollama_models.push(ollama_model);
             ollama_infos.push(ollama_info);
         }
-        Self {
+        Ok(Self {
             variants,
             cards,
             lookup,
             ollama_models,
             ollama_infos,
             strict_routing,
-        }
+            has_overlays,
+            has_overlay_param,
+        })
     }
 
     pub(super) fn is_strict(&self) -> bool {
         self.strict_routing
     }
 
+    pub(super) fn forbids_client_overlay_slot(&self) -> bool {
+        self.has_overlays || self.has_overlay_param
+    }
+
+    pub(super) fn metric_variant_labels(&self) -> Vec<(String, String)> {
+        if !self.strict_routing {
+            return Vec::new();
+        }
+        self.variants
+            .iter()
+            .map(|variant| (variant.model_name.clone(), variant.graph_variant.clone()))
+            .collect()
+    }
+
     pub(super) fn resolve_for_generation(
         &self,
         requested: Option<&str>,
-    ) -> std::result::Result<&ServedVariant, String> {
+    ) -> std::result::Result<&ServedVariant, ModelResolveError> {
         if !self.strict_routing {
             return Ok(&self.variants[0]);
         }
         match requested {
-            None => Ok(&self.variants[0]),
+            None => {
+                if self.has_overlays {
+                    Err(ModelResolveError::MissingModel)
+                } else {
+                    Ok(&self.variants[0])
+                }
+            }
+            Some(name) if name.trim().is_empty() => {
+                if self.has_overlays {
+                    Err(ModelResolveError::MissingModel)
+                } else {
+                    Err(ModelResolveError::NotFound(name.to_owned()))
+                }
+            }
             Some(name) => self
                 .lookup
                 .get(name)
                 .map(|&index| &self.variants[index])
-                .ok_or_else(|| name.to_owned()),
+                .ok_or_else(|| ModelResolveError::NotFound(name.to_owned())),
         }
     }
 }
@@ -848,7 +1061,7 @@ mod tests {
         assert_eq!(t3_cd.default_core_parameters.get("loop_cd_omega"), Some(&0.15));
         assert_eq!(
             catalog.resolve_for_generation(Some("does-not-exist")).unwrap_err(),
-            "does-not-exist"
+            ModelResolveError::NotFound("does-not-exist".into())
         );
 
         let router = router_with_catalog::<()>(catalog);

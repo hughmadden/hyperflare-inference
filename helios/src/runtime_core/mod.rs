@@ -2140,6 +2140,77 @@ impl NativeResources {
         }
         Ok(())
     }
+
+    /// Replace a named execution buffer's contents inside an owned allocation after draining replay.
+    pub fn upload_buffer(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        if matches!(
+            self.persistent_worker_state(),
+            Some(WorkerState::Running | WorkerState::Draining | WorkerState::FailedDrain)
+        ) {
+            return Err(invalid(
+                "cannot synchronize primary context while persistent worker is running",
+            ));
+        }
+        let execution = self
+            .execution
+            .as_ref()
+            .ok_or_else(|| invalid("core has no serving contract"))?;
+        let buffer = execution
+            .buffers
+            .iter()
+            .find(|b| b.name == name)
+            .ok_or_else(|| invalid(format!("unknown execution buffer {name:?}")))?;
+        let reference = buffer
+            .reference
+            .as_ref()
+            .ok_or_else(|| invalid(format!("execution buffer {name:?} lacks an allocation reference")))?;
+        let allocation = self
+            .allocations
+            .get(&reference.allocation)
+            .ok_or_else(|| invalid(format!("unknown allocation {:?}", reference.allocation)))?;
+        if matches!(allocation.memory, Memory::Peer) {
+            return Err(invalid(format!(
+                "cannot upload into peer-owned buffer {name:?}"
+            )));
+        }
+        let offset = usize::try_from(reference.offset)
+            .map_err(|_| invalid("execution buffer offset exceeds usize"))?;
+        let nbytes = usize::try_from(buffer.nbytes)
+            .map_err(|_| invalid("execution buffer size exceeds usize"))?;
+        if offset
+            .checked_add(nbytes)
+            .is_none_or(|end| end > allocation.nbytes)
+        {
+            return Err(invalid(format!(
+                "execution buffer {name:?} exceeds its allocation"
+            )));
+        }
+        if bytes.len() != nbytes {
+            return Err(invalid(format!(
+                "upload size {} differs from buffer {name:?} size {nbytes}",
+                bytes.len()
+            )));
+        }
+        let address = allocation
+            .address
+            .checked_add(offset as u64)
+            .ok_or_else(|| invalid("execution buffer address overflow"))?;
+        // SAFETY: The buffer lies strictly within an owned allocation of `self`,
+        // replay has drained, and `bytes.len() == nbytes`.
+        unsafe {
+            self.driver
+                .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))?;
+            self.driver
+                .check("cuCtxSynchronize", (self.driver.context_sync)())?;
+            self.driver.check(
+                "cuMemcpyHtoD_v2",
+                (self.driver.upload)(address, bytes.as_ptr().cast(), bytes.len()),
+            )?;
+            self.driver
+                .check("cuCtxSynchronize", (self.driver.context_sync)())?;
+        }
+        Ok(())
+    }
 }
 
 fn stop_rank_workers(

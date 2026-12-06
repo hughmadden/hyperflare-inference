@@ -2011,6 +2011,41 @@ impl RequestScheduler {
         variant: u16,
         core_parameters: &crate::model::CoreParameters,
     ) -> Result<AdmissionPlan> {
+        self.plan_admission_with_variant_core_parameters_and_salt(
+            spec,
+            variant,
+            core_parameters,
+            None,
+        )
+    }
+
+    /// Validates the request, resolved core parameters, and optional runtime-overlay
+    /// content digest for the default graph variant.
+    pub fn plan_admission_with_core_parameters_and_salt(
+        &mut self,
+        spec: &RequestSpec,
+        core_parameters: &crate::model::CoreParameters,
+        overlay_digest: Option<[u8; 32]>,
+    ) -> Result<AdmissionPlan> {
+        self.plan_admission_with_variant_core_parameters_and_salt(
+            spec,
+            0,
+            core_parameters,
+            overlay_digest,
+        )
+    }
+
+    /// Validates the request, variant index, resolved core parameters, and optional
+    /// runtime-overlay content digest against the scheduler's declared core parameters,
+    /// builds its domain-separated prefix history, and looks up the GPU cache without
+    /// reserving anything.
+    pub fn plan_admission_with_variant_core_parameters_and_salt(
+        &mut self,
+        spec: &RequestSpec,
+        variant: u16,
+        core_parameters: &crate::model::CoreParameters,
+        overlay_digest: Option<[u8; 32]>,
+    ) -> Result<AdmissionPlan> {
         let parameters = &self.capabilities.core_parameters;
         let Some(graph_variant) = self.graph_variants.get(variant as usize) else {
             return Err(crate::Error::admission(
@@ -2046,10 +2081,11 @@ impl RequestScheduler {
                 core_parameters[parameter.name.as_str()],
             )
         });
-        let mut history = PrefixHistory::with_variant_and_core_parameters(
+        let mut history = PrefixHistory::with_variant_core_parameters_and_salt(
             self.identity,
             graph_variant,
             parameter_values,
+            overlay_digest,
         );
         history.append(&spec.prompt, &spec.conditioning)?;
         if spec.prompt_logprobs

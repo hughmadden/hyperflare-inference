@@ -109,6 +109,13 @@ fn describe_common(sections: DescribeSections<'_>, options: InspectionOptions) -
                 "decode_weight_bytes": v.decode_weight_bytes,
                 "default_core_parameters": v.default_core_parameters,
             })).collect::<Vec<_>>(),
+            "runtime_overlays": model.core_parameters.iter().find(|p| p.name == crate::overlay::OVERLAY_SLOT_PARAMETER).map(|p| {
+                let max_slots = p.range.as_ref().and_then(|r| r.max).map(|m| m.max(0.0) as u32).unwrap_or(0);
+                json!({
+                    "supported": true,
+                    "max_slots": max_slots,
+                })
+            }),
             "vocabulary": model.vocabulary,
             "input_vocabulary": model.input_vocabulary,
             "max_sequence_tokens": contract.max_sequence_tokens,

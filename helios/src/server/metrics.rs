@@ -408,6 +408,15 @@ impl Metrics {
             .collect();
     }
 
+    pub fn configure_variant_labels(&mut self, labels: &[(String, String)]) {
+        self.variants = labels
+            .iter()
+            .map(|(model_name, graph_variant)| {
+                VariantMetricSlot::new(model_name.clone(), graph_variant.clone())
+            })
+            .collect();
+    }
+
     pub fn variant_admitted(&self, model_variant: usize, new_request: bool, reused_tokens: u64) {
         let Some(slot) = self.variants.get(model_variant) else {
             return;

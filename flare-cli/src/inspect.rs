@@ -911,6 +911,18 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
             canvas.row("model variants", &names);
         }
     }
+    if model["runtime_overlays"]["supported"]
+        .as_bool()
+        .unwrap_or(false)
+    {
+        let max_slots = u64_of(&model["runtime_overlays"]["max_slots"]);
+        let summary = if max_slots > 0 {
+            format!("supported (up to {max_slots} slots)")
+        } else {
+            "supported".to_owned()
+        };
+        canvas.row("runtime overlays", &summary);
+    }
     canvas.row(
         "context",
         &format!(

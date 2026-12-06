@@ -122,6 +122,8 @@ pub struct ServerConfig {
     pub api_key: Option<String>,
     /// Names requests may use for the model in addition to its identifier.
     pub served_names: Vec<String>,
+    /// Runtime-loaded low-rank overlays exposed as separate selectable model names.
+    pub overlays: Vec<crate::overlay::ServedOverlay>,
     /// Default reasoning-token cap for conversational requests without a budget.
     pub thinking_token_budget: Option<u32>,
     /// Setting that raises the per-request context, appended to context rejections.
@@ -141,6 +143,7 @@ impl Default for ServerConfig {
             max_body_bytes: 32 * 1024 * 1024,
             api_key: None,
             served_names: Vec::new(),
+            overlays: Vec::new(),
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -280,6 +283,14 @@ impl Server {
         let delimiters =
             crate::model::reasoning_delimiter_tokens(&frontend, &model.contract.frontend)?;
         config.validate_thinking_budget(&frontend, &model)?;
+        config.validate_overlays(&model)?;
+        let catalog = Arc::new(models::ModelCatalog::try_new(
+            &model,
+            &config.served_names,
+            &config.overlays,
+            config.thinking_token_budget,
+        )?);
+        let metric_variant_labels = catalog.metric_variant_labels();
         let grammar = Arc::new(crate::grammar::GrammarCompiler::new(
             frontend.tokenizer(),
             model.contract.vocabulary,
@@ -298,7 +309,7 @@ impl Server {
         // their owners until drain. This server propagates that obligation to the
         // model worker and reports uncertain drain through StartFailure or close.
         let model = Arc::new(unsafe {
-            ModelRuntime::start_retaining_drain(
+            ModelRuntime::start_retaining_drain_with_variant_labels(
                 manifest,
                 model,
                 config.queue_capacity,
@@ -307,13 +318,13 @@ impl Server {
                 peers,
                 config.scheduling_policy,
                 config.log_to_stderr,
+                if metric_variant_labels.is_empty() {
+                    None
+                } else {
+                    Some(metric_variant_labels)
+                },
             )?
         });
-        let catalog = Arc::new(models::ModelCatalog::new(
-            model.config(),
-            &config.served_names,
-            config.thinking_token_budget,
-        ));
         let state = Arc::new(HttpState {
             first_response: Arc::new(latency::FirstResponseSamples::default()),
             log_to_stderr: config.log_to_stderr,

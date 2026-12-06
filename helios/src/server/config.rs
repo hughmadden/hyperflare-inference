@@ -312,6 +312,15 @@ impl Bootstrap {
                 .ok_or("served_names must contain strings")?,
             Some(_) => return Err("served_names must be an array".into()),
         };
+        let overlays: Vec<crate::overlay::ServedOverlay> = match object.get("overlays") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(value) => serde_json::from_value(value.clone()).map_err(|error| {
+                crate::ExecutionError::Manifest(crate::Failure::caused_by(
+                    format!("invalid server configuration overlays: {error}"),
+                    error,
+                ))
+            })?,
+        };
         let mut scheduling_policy = match object.get("scheduler_policy") {
             None => crate::scheduler::PolicyConfig::default(),
             Some(Value::String(value)) if value == "balanced" => crate::scheduler::PolicyConfig::default(),
@@ -350,6 +359,7 @@ impl Bootstrap {
                 .transpose()?,
             api_key: Some(optional_text("api_key")?).filter(|key| !key.is_empty()),
             served_names,
+            overlays,
             context_hint: optional_text("context_hint")?,
             capacity_hint: optional_text("capacity_hint")?,
             bind: object
@@ -396,6 +406,7 @@ impl Bootstrap {
                 })?,
         };
         server.validate_thinking_budget(&frontend, &model)?;
+        server.validate_overlays(&model)?;
         Ok(Self {
             model,
             frontend,
@@ -432,6 +443,59 @@ impl ServerConfig {
                 .map_err(|error| format!("server configuration {error}"))?
                 .ok_or(unsupported)?;
         }
+        Ok(())
+    }
+
+    pub(super) fn validate_overlays(&self, model: &ModelConfig) -> Result<()> {
+        if !self.overlays.is_empty() {
+            let parameter = model
+                .contract
+                .core_parameters
+                .iter()
+                .find(|p| p.name == crate::overlay::OVERLAY_SLOT_PARAMETER)
+                .ok_or_else(|| {
+                    crate::ExecutionError::Manifest(crate::Failure::new(format!(
+                        "runtime overlays require core parameter {:?}",
+                        crate::overlay::OVERLAY_SLOT_PARAMETER
+                    )))
+                })?;
+            let mut seen_slots = std::collections::HashSet::with_capacity(self.overlays.len());
+            for overlay in &self.overlays {
+                if overlay.name.trim().is_empty() || overlay.name != overlay.name.trim() {
+                    return Err(
+                        "runtime overlay name must be a nonempty trimmed string".into(),
+                    );
+                }
+                if overlay.slot == 0 {
+                    return Err(format!(
+                        "runtime overlay {:?} must use a positive slot (>= 1)",
+                        overlay.name
+                    )
+                    .into());
+                }
+                if !seen_slots.insert(overlay.slot) {
+                    return Err(format!("duplicate runtime overlay slot {}", overlay.slot).into());
+                }
+                let slot_f32 = overlay.slot as f32;
+                if let Some(range) = parameter.range {
+                    if slot_f32 < range.min || slot_f32 > range.max {
+                        return Err(format!(
+                            "runtime overlay {:?} slot {} exceeds core parameter range [{}..={}]",
+                            overlay.name, overlay.slot, range.min, range.max
+                        )
+                        .into());
+                    }
+                }
+                crate::overlay::parse_sha256_hex(&overlay.sha256)?;
+            }
+        }
+        // Validate Cartesian model catalog name uniqueness (variants x overlays + served_names).
+        super::models::ModelCatalog::try_new(
+            model,
+            &self.served_names,
+            &self.overlays,
+            self.thinking_token_budget,
+        )?;
         Ok(())
     }
 }

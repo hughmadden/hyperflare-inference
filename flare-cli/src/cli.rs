@@ -984,6 +984,17 @@ pub struct ServingOptions {
     #[arg(long, help_heading = "Multi-host options")]
     pub roce_switch_only: bool,
 
+    /// Runtime-loaded low-rank overlay exposed as an additional selectable model name, as NAME=PATH.
+    /// Repeatable up to the core's exported --max-overlays capacity.
+    #[arg(
+        long = "overlay",
+        value_name = "NAME=PATH",
+        value_parser = flare_helios::overlay::OverlaySpec::parse,
+        action = clap::ArgAction::Append,
+        help_heading = "Serving options"
+    )]
+    pub overlays: Vec<flare_helios::overlay::OverlaySpec>,
+
     /// Maximum simultaneous requests [default: model/default configuration, then core setting].
     #[arg(long, value_name = "N", help_heading = "Serving options")]
     pub max_concurrency: Option<NonZeroUsize>,
@@ -1302,6 +1313,9 @@ impl ServingOptions {
         }
         if let Some(ca) = &self.prefix_cache_pool_ca {
             options.extend(["--prefix-cache-pool-ca".into(), ca.display().to_string()]);
+        }
+        for overlay in &self.overlays {
+            options.extend(["--overlay".into(), overlay.to_arg()]);
         }
         options
     }
@@ -2806,5 +2820,36 @@ mod cache_cli_tests {
             run.rank_options(run_matches),
             vec!["--tensor-parallel", "4"]
         );
+    }
+
+    #[test]
+    fn overlay_flags_parse_repeatable_and_forward_to_rank_options() {
+        let cli = Cli::try_parse_from([
+            "flare",
+            "run",
+            "core.safetensors",
+            "--served-model-name",
+            "ds41-stock",
+            "--overlay",
+            "ds41-uncensored=/tmp/overlays/alpha.safetensors",
+            "--overlay",
+            "ds41-warmind=/tmp/overlays/beta.safetensors",
+        ])
+        .unwrap();
+        let Command::Run(args) = cli.command else {
+            panic!("expected run");
+        };
+        assert_eq!(args.overlays.len(), 2);
+        assert_eq!(args.overlays[0].name, "ds41-uncensored");
+        assert_eq!(
+            args.overlays[0].path,
+            PathBuf::from("/tmp/overlays/alpha.safetensors")
+        );
+        assert_eq!(args.overlays[1].name, "ds41-warmind");
+        let forwarded = args.rank_options();
+        assert!(forwarded.contains(&"--overlay".to_owned()));
+        assert!(forwarded.contains(&"ds41-uncensored=/tmp/overlays/alpha.safetensors".to_owned()));
+        assert!(forwarded.contains(&"ds41-warmind=/tmp/overlays/beta.safetensors".to_owned()));
+        assert!(Cli::try_parse_from(["flare", "run", "core.safetensors", "--overlay", "bad"]).is_err());
     }
 }

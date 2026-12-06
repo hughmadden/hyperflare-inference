@@ -19,6 +19,7 @@ pub mod model;
 pub mod nvml;
 pub mod offload;
 mod os;
+pub mod overlay;
 #[cfg(any(feature = "server", all(kani, feature = "runtime-core")))]
 #[cfg_attr(all(kani, not(feature = "server")), allow(dead_code))]
 pub mod output;

@@ -234,18 +234,50 @@ pub(super) async fn generate(
         let body = decode_body(&bytes, &encoding, prepare_state.max_body_bytes)
             .map_err(|(status, message)| PreparationError::Http(status, message))?;
         let mut decoded = protocol::decode(protocol, body, count).map_err(preparation_error)?;
+        if prepare_state.catalog.forbids_client_overlay_slot()
+            && decoded
+                .request
+                .options
+                .core_parameters
+                .contains_key(crate::overlay::OVERLAY_SLOT_PARAMETER)
+        {
+            return Err(PreparationError::Http(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "{} is controlled by the selected model name",
+                    crate::overlay::OVERLAY_SLOT_PARAMETER
+                ),
+            ));
+        }
         let variant = prepare_state
             .catalog
             .resolve_for_generation(decoded.model.as_deref())
-            .map_err(PreparationError::ModelNotFound)?
+            .map_err(|err| match err {
+                super::models::ModelResolveError::MissingModel => PreparationError::Http(
+                    StatusCode::BAD_REQUEST,
+                    "model is required when runtime overlays are loaded".into(),
+                ),
+                super::models::ModelResolveError::NotFound(model) => {
+                    PreparationError::ModelNotFound(model)
+                }
+            })?
             .clone();
         for (name, &value) in &variant.default_core_parameters {
+            if name == crate::overlay::OVERLAY_SLOT_PARAMETER {
+                continue;
+            }
             decoded
                 .request
                 .options
                 .core_parameters
                 .entry(name.clone())
                 .or_insert(value);
+        }
+        if let Some(slot) = variant.overlay_slot {
+            decoded.request.options.core_parameters.insert(
+                crate::overlay::OVERLAY_SLOT_PARAMETER.into(),
+                slot as f32,
+            );
         }
         if protocol != Protocol::Completions {
             decoded.request.options.thinking_budget =
@@ -314,6 +346,7 @@ pub(super) async fn generate(
             .map_err(preparation_error)?;
             item.prompt.variant = variant.graph_variant_index;
             item.prompt.model_variant = variant.model_variant_index;
+            item.prompt.overlay_digest = variant.overlay_digest;
             prepared.push(item);
         }
         Ok((

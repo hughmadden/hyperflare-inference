@@ -469,6 +469,7 @@ pub(super) fn prepare_validated_inference(
             conditioning,
             sampling,
             core_parameters,
+            overlay_digest: None,
             max_new_tokens,
             reasoning_cut,
             stop_sequences,

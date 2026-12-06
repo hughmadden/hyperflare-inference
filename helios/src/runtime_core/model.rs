@@ -1325,6 +1325,16 @@ impl NativeModel {
     pub fn roce(&self, rank: usize) -> Option<&RoceSpec> {
         self.roce.get(rank).and_then(Option::as_ref)
     }
+
+    /// Upload identical host bytes into a named execution buffer on every local rank
+    /// before replay begins (e.g. runtime overlay metadata, scales, and vector pool).
+    pub fn upload_buffer_all_ranks(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        for (rank_idx, rank) in self.ranks.iter().enumerate() {
+            rank.upload_buffer(name, bytes)
+                .map_err(|error| invalid(format!("rank {rank_idx}: {error}")))?;
+        }
+        Ok(())
+    }
 }
 
 /// Three-phase cross-rank teardown barrier:

@@ -35,6 +35,8 @@ pub struct Prompt {
     pub conditioning: Vec<ConditioningEvent>,
     pub sampling: SamplingParameters,
     pub core_parameters: crate::model::CoreParameters,
+    /// Optional SHA-256 of the active runtime overlay file, salting prefix-cache keys.
+    pub overlay_digest: Option<[u8; 32]>,
     pub max_new_tokens: u32,
     pub reasoning_cut: Option<ReasoningCut>,
     pub stop_sequences: Vec<Vec<u32>>,
@@ -957,6 +959,33 @@ impl ModelRuntime {
         policy: crate::scheduler::PolicyConfig,
         log_to_stderr: bool,
     ) -> std::result::Result<Self, super::StartFailure> {
+        unsafe {
+            Self::start_retaining_drain_with_variant_labels(
+                manifest,
+                config,
+                queue_capacity,
+                event_capacity,
+                frontend,
+                peers,
+                policy,
+                log_to_stderr,
+                None,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn start_retaining_drain_with_variant_labels(
+        manifest: ExecutionManifest,
+        config: ModelConfig,
+        queue_capacity: usize,
+        event_capacity: usize,
+        frontend: Arc<crate::frontend::Frontend>,
+        peers: Option<crate::execution::RankPeers>,
+        policy: crate::scheduler::PolicyConfig,
+        log_to_stderr: bool,
+        variant_labels: Option<Vec<(String, String)>>,
+    ) -> std::result::Result<Self, super::StartFailure> {
         crate::model::catalog::validate(&config, &manifest)?;
         super::observation::initialize_clock();
         if queue_capacity == 0 || queue_capacity > 1024 || !(2..=4096).contains(&event_capacity) {
@@ -987,7 +1016,11 @@ impl ModelRuntime {
                 config.decode_weight_bytes,
                 config.completion_token_capacity,
             );
-        metrics.configure_variants(&config.variants);
+        if let Some(labels) = variant_labels.as_deref() {
+            metrics.configure_variant_labels(labels);
+        } else {
+            metrics.configure_variants(&config.variants);
+        }
         metrics.engram = manifest
             .engram
             .as_ref()
@@ -1905,6 +1938,7 @@ impl<'a> Worker<'a> {
                         prefill_spans: &incoming.prompt.data.spans,
                         conditioned_images: &incoming.prompt.conditioned_inputs,
                         core_parameters: &incoming.prompt.core_parameters,
+                        overlay_digest: incoming.prompt.overlay_digest,
                         pool_lookup: incoming.pool_lookup.as_ref(),
                         queued_plan: incoming.pool_plan.as_ref(),
                         plan_refreshed,
@@ -1927,6 +1961,7 @@ impl<'a> Worker<'a> {
                     spec,
                     incoming.prompt.variant,
                     &incoming.prompt.core_parameters,
+                    incoming.prompt.overlay_digest,
                     checkpoint_accounting,
                 )
             };
@@ -3879,10 +3914,11 @@ fn begin_pool_lookup(
             return false;
         }
     } else {
-        let Ok(plan) = scheduler.plan_admission_with_variant_and_core_parameters(
+        let Ok(plan) = scheduler.plan_admission_with_variant_core_parameters_and_salt(
             &incoming.spec(false),
             incoming.prompt.variant,
             &incoming.prompt.core_parameters,
+            incoming.prompt.overlay_digest,
         ) else {
             return false;
         };
@@ -3900,12 +3936,14 @@ fn admit_with_checkpoint_accounting(
     spec: RequestSpec,
     variant: u16,
     core_parameters: &crate::model::CoreParameters,
+    overlay_digest: Option<[u8; 32]>,
     accounting: Option<crate::scheduler::CheckpointAccounting>,
 ) -> Result<RequestHandle> {
-    let plan = scheduler.plan_admission_with_variant_and_core_parameters(
+    let plan = scheduler.plan_admission_with_variant_core_parameters_and_salt(
         &spec,
         variant,
         core_parameters,
+        overlay_digest,
     )?;
     Ok(scheduler.admit_planned_with_checkpoint_accounting(spec, plan, None, accounting)?.handle)
 }
@@ -3994,6 +4032,7 @@ struct HostAdmissionProbe<'a> {
     prefill_spans: &'a [std::ops::Range<usize>],
     conditioned_images: &'a [crate::frontend::images::PreparedImageInput],
     core_parameters: &'a crate::model::CoreParameters,
+    overlay_digest: Option<[u8; 32]>,
     pool_lookup: Option<&'a flare_selene::pool::LookupTicket>,
     queued_plan: Option<&'a crate::scheduler::AdmissionPlan>,
     plan_refreshed: bool,
@@ -4017,6 +4056,7 @@ fn admit_with_host_store(
         prefill_spans,
         conditioned_images,
         core_parameters,
+        overlay_digest,
         pool_lookup,
         queued_plan,
         plan_refreshed,
@@ -4029,10 +4069,11 @@ fn admit_with_host_store(
             scheduler.refresh_admission_plan_in_place(&mut plan)?;
             plan
         }
-        (None, _) => scheduler.plan_admission_with_variant_and_core_parameters(
+        (None, _) => scheduler.plan_admission_with_variant_core_parameters_and_salt(
             &spec,
             variant,
             core_parameters,
+            overlay_digest,
         )?,
     };
     let reused = (plan.resident_tokens() != 0)
@@ -4135,6 +4176,7 @@ fn admit_with_host_store(
                     spec,
                     variant,
                     core_parameters,
+                    overlay_digest,
                     accounting.clone(),
                 )?;
                 scheduler.record_host_lookup();
@@ -4164,6 +4206,7 @@ fn admit_with_host_store(
                 spec,
                 variant,
                 core_parameters,
+                overlay_digest,
                 Some(admitted_accounting),
             )
             .map(|handle| (handle, Some(LookupOutcome::EnqueueRejected)));
@@ -4528,6 +4571,7 @@ mod tests {
                 conditioning: vec![],
                 sampling: SamplingParameters::default(),
                 core_parameters: Default::default(),
+                overlay_digest: None,
                 max_new_tokens: 10,
                 reasoning_cut: None,
                 stop_sequences: vec![],
