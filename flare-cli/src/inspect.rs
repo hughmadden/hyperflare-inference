@@ -2085,4 +2085,35 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn inspect_renders_model_variants_and_runtime_overlays_together() {
+        let mut doc = document();
+        doc["model"]["model_variants"] = json!([
+            {
+                "model_name": "DeepSeek-V4.1-Flash-1017",
+                "graph_variant": "",
+                "aliases": [],
+                "default_core_parameters": {}
+            },
+            {
+                "model_name": "DeepSeek-V4.1-Flash-1017-Looped",
+                "graph_variant": "loop_t3",
+                "aliases": [],
+                "default_core_parameters": {"loop_cd_omega": 0.3}
+            }
+        ]);
+        doc["model"]["runtime_overlays"] = json!({
+            "supported": true,
+            "max_slots": 4
+        });
+        let rendered = render(&doc, 100, false);
+        assert!(rendered.contains("model variants"), "{rendered}");
+        assert!(
+            rendered.contains("DeepSeek-V4.1-Flash-1017, DeepSeek-V4.1-Flash-1017-Looped"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("runtime overlays"), "{rendered}");
+        assert!(rendered.contains("supported (up to 4 slots)"), "{rendered}");
+    }
 }

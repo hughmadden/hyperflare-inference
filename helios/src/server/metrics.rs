@@ -417,6 +417,10 @@ impl Metrics {
             .collect();
     }
 
+    pub fn variant_count(&self) -> usize {
+        self.variants.len()
+    }
+
     pub fn variant_admitted(&self, model_variant: usize, new_request: bool, reused_tokens: u64) {
         let Some(slot) = self.variants.get(model_variant) else {
             return;

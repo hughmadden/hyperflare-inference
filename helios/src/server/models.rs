@@ -1121,4 +1121,351 @@ mod tests {
         serving.abort();
         result.unwrap();
     }
+
+    #[tokio::test]
+    async fn cartesian_overlay_expansion_custom_served_name_multi_depth_and_duplicate_rejection() {
+        use crate::model::{
+            ModelVariant,
+            contract::{CoreParameter, CoreParameterRange},
+        };
+        use crate::overlay::ServedOverlay;
+        use std::collections::{BTreeMap, HashSet};
+
+        let mut model = config();
+        model.model_id = "DeepSeek-V4.1-Flash-1017".into();
+        model.decode_weight_bytes = 12_000_000_000;
+        model.contract.core_parameters = vec![
+            CoreParameter {
+                name: crate::overlay::OVERLAY_SLOT_PARAMETER.into(),
+                default_value: 0.0,
+                range: Some(CoreParameterRange { min: 0.0, max: 4.0 }),
+            },
+            CoreParameter {
+                name: "loop_cd_omega".into(),
+                default_value: 0.0,
+                range: Some(CoreParameterRange { min: 0.0, max: 1.0 }),
+            },
+        ];
+        model.variants = vec![
+            ModelVariant {
+                model_name: "DeepSeek-V4.1-Flash-1017".into(),
+                graph_variant: String::new(),
+                aliases: vec!["ds41-official".into()],
+                decode_weight_bytes: Some(12_000_000_000),
+                default_core_parameters: BTreeMap::new(),
+            },
+            ModelVariant {
+                model_name: "DeepSeek-V4.1-Flash-1017-Looped".into(),
+                graph_variant: "loop_t3".into(),
+                aliases: vec![],
+                decode_weight_bytes: Some(24_000_000_000),
+                default_core_parameters: BTreeMap::from([("loop_cd_omega".into(), 0.3)]),
+            },
+        ];
+        let overlays = vec![ServedOverlay {
+            name: "DeepSeek-V4.1-Flash-1017-Uncensored".into(),
+            slot: 1,
+            sha256: "ab".repeat(32),
+        }];
+
+        // 1. Standard 4-endpoint DS4.1 expansion.
+        let catalog = Arc::new(ModelCatalog::try_new(&model, &[], &overlays, None).unwrap());
+        assert!(catalog.is_strict());
+        assert!(catalog.forbids_client_overlay_slot());
+        assert_eq!(
+            catalog.resolve_for_generation(None).unwrap_err(),
+            ModelResolveError::MissingModel
+        );
+        assert_eq!(
+            catalog.resolve_for_generation(Some("missing")).unwrap_err(),
+            ModelResolveError::NotFound("missing".into())
+        );
+
+        let official = catalog
+            .resolve_for_generation(Some("DeepSeek-V4.1-Flash-1017"))
+            .unwrap();
+        let official_looped = catalog
+            .resolve_for_generation(Some("DeepSeek-V4.1-Flash-1017-Looped"))
+            .unwrap();
+        let uncensored = catalog
+            .resolve_for_generation(Some("DeepSeek-V4.1-Flash-1017-Uncensored"))
+            .unwrap();
+        let uncensored_looped = catalog
+            .resolve_for_generation(Some("DeepSeek-V4.1-Flash-1017-Uncensored-Looped"))
+            .unwrap();
+
+        // Batching compatibility: Official & Uncensored share graph_variant_index 0;
+        // Official-Looped & Uncensored-Looped share graph_variant_index 1.
+        assert_eq!(official.graph_variant_index, 0);
+        assert_eq!(uncensored.graph_variant_index, 0);
+        assert_eq!(official_looped.graph_variant_index, 1);
+        assert_eq!(uncensored_looped.graph_variant_index, 1);
+        assert_eq!(official.overlay_slot, Some(0));
+        assert_eq!(official.overlay_digest, None);
+        assert_eq!(official_looped.overlay_slot, Some(0));
+        assert_eq!(official_looped.overlay_digest, None);
+        assert_eq!(uncensored.overlay_slot, Some(1));
+        assert_eq!(uncensored.overlay_digest, Some([0xAB; 32]));
+        assert_eq!(uncensored_looped.overlay_slot, Some(1));
+        assert_eq!(uncensored_looped.overlay_digest, Some([0xAB; 32]));
+        assert!((uncensored_looped.default_core_parameters["loop_cd_omega"] - 0.3).abs() < 1e-6);
+
+        // Discovery over HTTP: 4 cards, overlay_slot hidden, loop_cd_omega visible, 4 distinct digests.
+        let router = router_with_catalog::<()>(catalog);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let result = tokio::task::spawn_blocking(move || {
+            let (status, list) = get(address, "/v1/models");
+            assert_eq!(status, 200);
+            let cards = list["data"].as_array().unwrap();
+            assert_eq!(cards.len(), 4);
+            let ids: Vec<&str> = cards.iter().map(|c| c["id"].as_str().unwrap()).collect();
+            assert_eq!(
+                ids,
+                vec![
+                    "DeepSeek-V4.1-Flash-1017",
+                    "DeepSeek-V4.1-Flash-1017-Looped",
+                    "DeepSeek-V4.1-Flash-1017-Uncensored",
+                    "DeepSeek-V4.1-Flash-1017-Uncensored-Looped",
+                ]
+            );
+            for card in cards {
+                let params = card["flare"]["core_parameters"].as_array().unwrap();
+                assert_eq!(params.len(), 1, "overlay_slot must be hidden: {params:?}");
+                assert_eq!(params[0]["name"], "loop_cd_omega");
+            }
+            assert_eq!(cards[2]["parent"], "DeepSeek-V4.1-Flash-1017");
+            assert_eq!(cards[2]["flare"]["overlay"]["slot"], 1);
+            assert_eq!(cards[3]["parent"], "DeepSeek-V4.1-Flash-1017-Looped");
+            assert_eq!(cards[3]["flare"]["overlay"]["slot"], 1);
+            assert!(
+                (cards[3]["flare"]["core_parameters"][0]["default"].as_f64().unwrap() - 0.3).abs()
+                    < 1e-6
+            );
+
+            let (status, retrieved) = get(
+                address,
+                "/v1/models/DeepSeek-V4.1-Flash-1017-Uncensored-Looped",
+            );
+            assert_eq!(status, 200);
+            assert_eq!(retrieved, cards[3]);
+
+            let (status, tags) = get(address, "/api/tags");
+            assert_eq!(status, 200);
+            let models = tags["models"].as_array().unwrap();
+            assert_eq!(models.len(), 4);
+            let digests: HashSet<&str> = models
+                .iter()
+                .map(|m| m["digest"].as_str().unwrap())
+                .collect();
+            assert_eq!(digests.len(), 4);
+
+            let (status, show) = request(
+                address,
+                "POST",
+                "/api/show",
+                r#"{"model":"DeepSeek-V4.1-Flash-1017-Uncensored-Looped"}"#,
+            );
+            assert_eq!(status, 200);
+            assert_eq!(
+                show["model_info"]["general.name"],
+                "DeepSeek-V4.1-Flash-1017-Uncensored-Looped"
+            );
+            assert_eq!(
+                show["details"]["parent_model"],
+                "DeepSeek-V4.1-Flash-1017-Looped"
+            );
+        })
+        .await;
+        serving.abort();
+        result.unwrap();
+
+        // 2. Custom --served-model-name rewrites V_base and B+suffix variants, leaves non-prefixed intact.
+        let mut custom_model = model.clone();
+        custom_model.variants.push(ModelVariant {
+            model_name: "special-thinker".into(),
+            graph_variant: "loop_t2".into(),
+            aliases: vec![],
+            decode_weight_bytes: None,
+            default_core_parameters: BTreeMap::new(),
+        });
+        let custom_overlays = vec![ServedOverlay {
+            name: "ds41-unc".into(),
+            slot: 1,
+            sha256: "cd".repeat(32),
+        }];
+        let custom_cat = ModelCatalog::try_new(
+            &custom_model,
+            &["ds41-custom".into()],
+            &custom_overlays,
+            None,
+        )
+        .unwrap();
+        let custom_ids: Vec<&str> = custom_cat
+            .cards
+            .iter()
+            .map(|c| c["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            custom_ids,
+            vec![
+                "ds41-custom",
+                "ds41-custom-Looped",
+                "special-thinker",
+                "ds41-unc",
+                "ds41-unc-Looped",
+                "ds41-unc-special-thinker",
+            ]
+        );
+
+        // 3. Multi-depth (--expose-all-loop-variants: 5 variants x 2 overlays = 15 unique endpoints).
+        let mut multi_depth = model.clone();
+        multi_depth.variants = vec![
+            ModelVariant {
+                model_name: "DeepSeek-V4.1-Flash-1017".into(),
+                graph_variant: String::new(),
+                aliases: vec![],
+                decode_weight_bytes: None,
+                default_core_parameters: BTreeMap::new(),
+            },
+            ModelVariant {
+                model_name: "DeepSeek-V4.1-Flash-1017-Looped-T2".into(),
+                graph_variant: "loop_t2".into(),
+                aliases: vec![],
+                decode_weight_bytes: None,
+                default_core_parameters: BTreeMap::new(),
+            },
+            ModelVariant {
+                model_name: "DeepSeek-V4.1-Flash-1017-Looped-T2-CD".into(),
+                graph_variant: "loop_t2".into(),
+                aliases: vec![],
+                decode_weight_bytes: None,
+                default_core_parameters: BTreeMap::from([("loop_cd_omega".into(), 0.2)]),
+            },
+            ModelVariant {
+                model_name: "DeepSeek-V4.1-Flash-1017-Looped-T3".into(),
+                graph_variant: "loop_t3".into(),
+                aliases: vec![],
+                decode_weight_bytes: None,
+                default_core_parameters: BTreeMap::new(),
+            },
+            ModelVariant {
+                model_name: "DeepSeek-V4.1-Flash-1017-Looped-T3-CD".into(),
+                graph_variant: "loop_t3".into(),
+                aliases: vec![],
+                decode_weight_bytes: None,
+                default_core_parameters: BTreeMap::from([("loop_cd_omega".into(), 0.3)]),
+            },
+        ];
+        let two_overlays = vec![
+            ServedOverlay {
+                name: "DS41-Uncensored".into(),
+                slot: 1,
+                sha256: "11".repeat(32),
+            },
+            ServedOverlay {
+                name: "DS41-Warmind".into(),
+                slot: 2,
+                sha256: "22".repeat(32),
+            },
+        ];
+        let depth_cat = ModelCatalog::try_new(&multi_depth, &[], &two_overlays, None).unwrap();
+        assert_eq!(depth_cat.cards.len(), 15);
+        assert!(
+            depth_cat
+                .resolve_for_generation(Some("DS41-Warmind-Looped-T3-CD"))
+                .is_ok()
+        );
+        let depth_digests: HashSet<&str> = depth_cat
+            .ollama_models
+            .iter()
+            .map(|m| m["digest"].as_str().unwrap())
+            .collect();
+        assert_eq!(depth_digests.len(), 15);
+
+        // 4. Duplicate model names rejected cleanly at startup validation.
+        let mut bad_cfg = crate::server::ServerConfig::default();
+        bad_cfg.overlays = vec![
+            ServedOverlay {
+                name: "ds41-dup".into(),
+                slot: 1,
+                sha256: "11".repeat(32),
+            },
+            ServedOverlay {
+                name: "ds41-dup-Looped".into(),
+                slot: 2,
+                sha256: "22".repeat(32),
+            },
+        ];
+        assert!(
+            bad_cfg.validate_overlays(&model).is_err(),
+            "Cartesian collision ds41-dup + -Looped == ds41-dup-Looped must be rejected"
+        );
+        bad_cfg.overlays = vec![ServedOverlay {
+            name: "DeepSeek-V4.1-Flash-1017-Looped".into(),
+            slot: 1,
+            sha256: "11".repeat(32),
+        }];
+        assert!(
+            bad_cfg.validate_overlays(&model).is_err(),
+            "overlay colliding with base variant name must be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_single_model_core_exposes_overlays_and_hides_overlay_slot() {
+        let mut model = config();
+        model.contract.core_parameters = vec![
+            crate::model::contract::CoreParameter {
+                name: crate::overlay::OVERLAY_SLOT_PARAMETER.into(),
+                default_value: 0.0,
+                range: Some(crate::model::contract::CoreParameterRange { min: 0.0, max: 4.0 }),
+            },
+            crate::model::contract::CoreParameter {
+                name: "gain".into(),
+                default_value: 0.5,
+                range: None,
+            },
+        ];
+        let overlays = vec![
+            crate::overlay::ServedOverlay {
+                name: "ds41-ablit".into(),
+                slot: 1,
+                sha256: "11".repeat(32),
+            },
+            crate::overlay::ServedOverlay {
+                name: "ds41-warmind".into(),
+                slot: 2,
+                sha256: "22".repeat(32),
+            },
+        ];
+        let aliases = vec!["ds41-stock".into()];
+        let catalog = Arc::new(ModelCatalog::try_new(&model, &aliases, &overlays, None).unwrap());
+        let router = router_with_catalog::<()>(catalog);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let result = tokio::task::spawn_blocking(move || {
+            let (status, list) = get(address, "/v1/models");
+            assert_eq!(status, 200);
+            let cards = list["data"].as_array().unwrap();
+            assert_eq!(cards.len(), 3);
+            assert_eq!(cards[0]["id"], "ds41-stock");
+            assert_eq!(cards[0]["parent"], Value::Null);
+            assert_eq!(
+                cards[0]["flare"]["core_parameters"],
+                json!([{"name":"gain","default":0.5,"range":null}])
+            );
+            assert_eq!(cards[1]["id"], "ds41-ablit");
+            assert_eq!(cards[1]["parent"], "ds41-stock");
+            assert_eq!(cards[1]["flare"]["overlay"]["slot"], 1);
+            assert_eq!(cards[2]["id"], "ds41-warmind");
+            assert_eq!(cards[2]["parent"], "ds41-stock");
+            assert_eq!(cards[2]["flare"]["overlay"]["slot"], 2);
+        })
+        .await;
+        serving.abort();
+        result.unwrap();
+    }
 }

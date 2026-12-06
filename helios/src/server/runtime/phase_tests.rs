@@ -4553,7 +4553,6 @@ fn http_state_for(
     api_key: Option<String>,
     served_names: &[String],
 ) -> Arc<super::super::HttpState> {
-    use super::super::HttpState;
     use tokio::sync::Semaphore;
     let vocabulary = fixture.frontend.tokenizer().get_vocab_size(true);
     fixture.config.contract.vocabulary = vocabulary;
@@ -4587,11 +4586,72 @@ fn http_state_for(
         served_names,
         None,
     ));
+    http_state_with_catalog(fixture.frontend, model, grammar, api_key, catalog)
+}
+
+fn http_state_for_overlays(
+    mut fixture: Fixture,
+    sender: mpsc::SyncSender<Vec<Incoming>>,
+    api_key: Option<String>,
+    served_names: &[String],
+    overlays: &[crate::overlay::ServedOverlay],
+) -> Arc<super::super::HttpState> {
+    use tokio::sync::Semaphore;
+    let vocabulary = fixture.frontend.tokenizer().get_vocab_size(true);
+    fixture.config.contract.vocabulary = vocabulary;
+    fixture.config.contract.input_vocabulary = vocabulary;
+    fixture.config.sampling_defaults.top_k = -1;
+    let grammar = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+    let catalog = Arc::new(
+        super::super::models::ModelCatalog::try_new(&fixture.config, served_names, overlays, None)
+            .unwrap(),
+    );
+    let mut metrics = super::super::metrics::Metrics::new(
+        fixture.config.limits.pages,
+        fixture.config.contract.cache.page_tokens,
+        fixture.config.decode_weight_bytes,
+        fixture.config.completion_token_capacity,
+    );
+    metrics.configure_variant_labels(&catalog.metric_variant_labels());
+    let model = Arc::new(ModelRuntime {
+        sender,
+        stop: Arc::new(AtomicBool::new(false)),
+        healthy: Arc::new(AtomicBool::new(true)),
+        config: Arc::new(fixture.config),
+        event_capacity: 64,
+        capacity: Arc::new(Semaphore::new(4)),
+        thread: Mutex::new(None),
+        shutdown: Mutex::new(Some(Shutdown {
+            drained: true,
+            error: None,
+        })),
+        finished: Arc::new((Mutex::new(true), Condvar::new())),
+        metrics: Arc::new(metrics),
+        input_store: None,
+    });
+    http_state_with_catalog(fixture.frontend, model, grammar, api_key, catalog)
+}
+
+fn http_state_with_catalog(
+    frontend: crate::frontend::Frontend,
+    model: Arc<ModelRuntime>,
+    grammar: crate::grammar::GrammarCompiler,
+    api_key: Option<String>,
+    catalog: Arc<super::super::models::ModelCatalog>,
+) -> Arc<super::super::HttpState> {
+    use super::super::HttpState;
+    use tokio::sync::Semaphore;
     Arc::new(HttpState {
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
         model,
-        frontend: Arc::new(fixture.frontend),
+        frontend: Arc::new(frontend),
         images: None,
         grammar: Arc::new(grammar),
         frontend_slots: Arc::new(Semaphore::new(1)),
@@ -12606,14 +12666,20 @@ async fn http_chat_routes_model_variants_merges_default_core_parameters_and_reje
     for (req_body, expected_variant, expected_mv, expected_omega, expected_model) in cases {
         let client = post_chat(req_body);
         let rx = receiver.clone();
-        let incoming = tokio::task::spawn_blocking(move || {
+        let incoming = match tokio::task::spawn_blocking(move || {
             rx.lock()
                 .unwrap()
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(2))
         })
         .await
-        .unwrap();
+        .unwrap()
+        {
+            Ok(incoming) => incoming,
+            Err(_) => {
+                let (status, resp) = client.await.unwrap();
+                panic!("request for {expected_model} was not queued; HTTP {status}: {resp}");
+            }
+        };
         assert_eq!(incoming[0].prompt.variant, expected_variant);
         assert_eq!(incoming[0].prompt.model_variant, expected_mv);
         let actual_omega = incoming[0]
@@ -12994,4 +13060,389 @@ fn multimodal_image_turn2_restores_from_host_store_when_worth_restore_passes() {
     assert_eq!(live.phase, RequestPhase::Restore);
     assert_eq!(live.reused_prompt_tokens(), 64);
     assert_eq!(worker.scheduler.stats().host_hits, 1);
+}
+
+#[tokio::test]
+async fn http_unified_variants_and_overlays_enforce_security_gates_across_all_five_endpoints() {
+    use crate::model::{
+        ModelVariant,
+        contract::{CoreParameter, CoreParameterRange},
+    };
+    use crate::overlay::ServedOverlay;
+    use std::collections::BTreeMap;
+    use std::io::{Read, Write};
+
+    let mut fixture = Fixture::new();
+    fixture.config.model_id = "DeepSeek-V4.1-Flash-1017".into();
+    fixture.config.contract.core_parameters = vec![
+        CoreParameter {
+            name: crate::overlay::OVERLAY_SLOT_PARAMETER.into(),
+            default_value: 0.0,
+            range: Some(CoreParameterRange { min: 0.0, max: 4.0 }),
+        },
+        CoreParameter {
+            name: "loop_cd_omega".into(),
+            default_value: 0.0,
+            range: Some(CoreParameterRange { min: 0.0, max: 1.0 }),
+        },
+    ];
+    fixture.config.variants = vec![
+        ModelVariant {
+            model_name: "DeepSeek-V4.1-Flash-1017".into(),
+            graph_variant: String::new(),
+            aliases: vec![],
+            decode_weight_bytes: None,
+            default_core_parameters: BTreeMap::new(),
+        },
+        ModelVariant {
+            model_name: "DeepSeek-V4.1-Flash-1017-Looped".into(),
+            graph_variant: "loop_t3".into(),
+            aliases: vec![],
+            decode_weight_bytes: None,
+            default_core_parameters: BTreeMap::from([("loop_cd_omega".into(), 0.3)]),
+        },
+    ];
+    let unc_hex = "ab".repeat(32);
+    let unc_digest = [0xABu8; 32];
+    let overlays = vec![ServedOverlay {
+        name: "DeepSeek-V4.1-Flash-1017-Uncensored".into(),
+        slot: 1,
+        sha256: unc_hex,
+    }];
+
+    let (sender, receiver) = mpsc::sync_channel(8);
+    let receiver = Arc::new(Mutex::new(receiver));
+    let state = http_state_for_overlays(fixture, sender, None, &[], &overlays);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = super::super::router(state, 65536);
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+
+    let send_http = move |method: &'static str,
+                          path: &'static str,
+                          extra_headers: &'static str,
+                          body: Option<serde_json::Value>| {
+        tokio::task::spawn_blocking(move || {
+            let payload = body.map(|v| v.to_string()).unwrap_or_default();
+            let mut socket = std::net::TcpStream::connect(address).unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            if payload.is_empty() {
+                write!(
+                    socket,
+                    "{method} {path} HTTP/1.0\r\nHost: localhost\r\n{extra_headers}\r\n"
+                )
+                .unwrap();
+            } else {
+                write!(
+                    socket,
+                    "{method} {path} HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\n\r\n{payload}",
+                    payload.len()
+                )
+                .unwrap();
+            }
+            let mut raw = String::new();
+            socket.read_to_string(&mut raw).unwrap();
+            let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+            let status: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+            let json: serde_json::Value = serde_json::from_str(body).unwrap();
+            (status, json)
+        })
+    };
+
+    // Gate 1: /v1/models and /v1/models/{*model} hide overlay_slot while exposing loop_cd_omega.
+    let (status, models_list) = send_http("GET", "/v1/models", "", None).await.unwrap();
+    assert_eq!(status, 200);
+    let cards = models_list["data"].as_array().unwrap();
+    assert_eq!(cards.len(), 4);
+    for card in cards {
+        let params = card["flare"]["core_parameters"].as_array().unwrap();
+        assert_eq!(params.len(), 1);
+        assert_eq!(params[0]["name"], "loop_cd_omega");
+    }
+
+    // Gate 2: Client smuggling overlay_slot in core_parameters returns HTTP 400 across ALL 5 endpoints!
+    let smuggle_cases: [(&'static str, &'static str, serde_json::Value); 5] = [
+        (
+            "/v1/chat/completions",
+            "",
+            serde_json::json!({
+                "model": "DeepSeek-V4.1-Flash-1017",
+                "messages": [{"role": "user", "content": "a"}],
+                "max_tokens": 1,
+                "core_parameters": {"overlay_slot": 1.0}
+            }),
+        ),
+        (
+            "/v1/completions",
+            "",
+            serde_json::json!({
+                "model": "DeepSeek-V4.1-Flash-1017",
+                "prompt": "a",
+                "max_tokens": 1,
+                "core_parameters": {"overlay_slot": 1.0}
+            }),
+        ),
+        (
+            "/v1/messages",
+            "anthropic-version: 2023-06-01\r\n",
+            serde_json::json!({
+                "model": "DeepSeek-V4.1-Flash-1017",
+                "messages": [{"role": "user", "content": "a"}],
+                "max_tokens": 1,
+                "core_parameters": {"overlay_slot": 1.0}
+            }),
+        ),
+        (
+            "/v1/responses",
+            "",
+            serde_json::json!({
+                "model": "DeepSeek-V4.1-Flash-1017",
+                "input": "a",
+                "max_output_tokens": 1,
+                "core_parameters": {"overlay_slot": 1.0}
+            }),
+        ),
+        (
+            "/v1/decisions",
+            "",
+            serde_json::json!({
+                "model": "DeepSeek-V4.1-Flash-1017",
+                "input": "a",
+                "questions": [{"id": "q1", "prompt": "p", "options": ["yes", "no"]}],
+                "core_parameters": {"overlay_slot": 1.0}
+            }),
+        ),
+    ];
+    for (path, headers, payload) in smuggle_cases {
+        let (status, err) = send_http("POST", path, headers, Some(payload))
+            .await
+            .unwrap();
+        assert_eq!(
+            status, 400,
+            "overlay_slot smuggling on {path} must return HTTP 400, got {status}: {err}"
+        );
+        assert!(
+            err.to_string().contains("overlay_slot"),
+            "error on {path} should mention overlay_slot: {err}"
+        );
+    }
+    assert!(receiver.lock().unwrap().try_recv().is_err());
+
+    // Gate 3: Unknown model returns HTTP 404 model_not_found.
+    let (status, err) = send_http(
+        "POST",
+        "/v1/chat/completions",
+        "",
+        Some(serde_json::json!({
+            "model": "DeepSeek-V4.1-Flash-1017-DoesNotExist",
+            "messages": [{"role": "user", "content": "a"}],
+            "max_tokens": 1
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 404, "{err}");
+    assert_eq!(err["error"]["code"], "model_not_found");
+
+    // Gate 4: Routing all 4 endpoints + client overriding loop_cd_omega on -Uncensored-Looped
+    // while keeping overlay_slot locked to slot 1 and overlay_digest pinned to unc_digest!
+    let route_cases: [(serde_json::Value, &str, u16, f32, f32, Option<[u8; 32]>); 5] = [
+        (
+            serde_json::json!({
+                "model": "DeepSeek-V4.1-Flash-1017",
+                "messages": [{"role": "user", "content": "a"}],
+                "max_tokens": 1
+            }),
+            "DeepSeek-V4.1-Flash-1017",
+            0,
+            0.0,
+            0.0,
+            None,
+        ),
+        (
+            serde_json::json!({
+                "model": "DeepSeek-V4.1-Flash-1017-Looped",
+                "messages": [{"role": "user", "content": "a"}],
+                "max_tokens": 1
+            }),
+            "DeepSeek-V4.1-Flash-1017-Looped",
+            1,
+            0.0,
+            0.3,
+            None,
+        ),
+        (
+            serde_json::json!({
+                "model": "DeepSeek-V4.1-Flash-1017-Uncensored",
+                "messages": [{"role": "user", "content": "a"}],
+                "max_tokens": 1
+            }),
+            "DeepSeek-V4.1-Flash-1017-Uncensored",
+            0,
+            1.0,
+            0.0,
+            Some(unc_digest),
+        ),
+        (
+            serde_json::json!({
+                "model": "DeepSeek-V4.1-Flash-1017-Uncensored-Looped",
+                "messages": [{"role": "user", "content": "a"}],
+                "max_tokens": 1
+            }),
+            "DeepSeek-V4.1-Flash-1017-Uncensored-Looped",
+            1,
+            1.0,
+            0.3,
+            Some(unc_digest),
+        ),
+        (
+            serde_json::json!({
+                "model": "DeepSeek-V4.1-Flash-1017-Uncensored-Looped",
+                "messages": [{"role": "user", "content": "a"}],
+                "max_tokens": 1,
+                "core_parameters": {"loop_cd_omega": 0.0}
+            }),
+            "DeepSeek-V4.1-Flash-1017-Uncensored-Looped",
+            1,
+            1.0,
+            0.0,
+            Some(unc_digest),
+        ),
+    ];
+    for (body, expected_model, expected_variant, expected_slot, expected_omega, expected_digest) in
+        route_cases
+    {
+        let client = send_http("POST", "/v1/chat/completions", "", Some(body));
+        let rx = receiver.clone();
+        let incoming = match tokio::task::spawn_blocking(move || {
+            rx.lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(2))
+        })
+        .await
+        .unwrap()
+        {
+            Ok(incoming) => incoming,
+            Err(_) => {
+                let (status, resp) = client.await.unwrap();
+                panic!("request for {expected_model} was not queued; HTTP {status}: {resp}");
+            }
+        };
+        assert_eq!(incoming[0].prompt.variant, expected_variant);
+        assert_eq!(
+            incoming[0].prompt.core_parameters[crate::overlay::OVERLAY_SLOT_PARAMETER],
+            expected_slot
+        );
+        assert!(
+            (incoming[0].prompt.core_parameters["loop_cd_omega"] - expected_omega).abs() < 1e-6
+        );
+        assert_eq!(incoming[0].prompt.overlay_digest, expected_digest);
+        incoming[0].notify_admission(Ok(()));
+        incoming[0].observe_token(1, 0);
+        incoming[0].emit_token(1);
+        incoming[0].emit(GenerationEvent::Finished {
+            prompt_tokens: incoming[0].prompt.tokens.len(),
+            generated_tokens: 1,
+            reused_prompt_tokens: 0,
+            reason: "length",
+            termination: crate::output::Termination::OutputLimit,
+            stop_sequence: None,
+        });
+        let (status, resp) = client.await.unwrap();
+        assert_eq!(status, 200, "{resp}");
+        assert_eq!(resp["model"], expected_model);
+    }
+
+    server.abort();
+}
+
+#[test]
+fn runtime_overlay_digest_isolates_host_prefix_hits_across_restarts_for_base_and_looped() {
+    let mut fixture = Fixture::new();
+    fixture.config.contract = crate::model::testing::metadata();
+    fixture.config.contract.core_parameters = vec![
+        crate::model::contract::CoreParameter {
+            name: crate::overlay::OVERLAY_SLOT_PARAMETER.into(),
+            default_value: 0.0,
+            range: Some(crate::model::contract::CoreParameterRange { min: 0.0, max: 4.0 }),
+        },
+        crate::model::contract::CoreParameter {
+            name: "loop_cd_omega".into(),
+            default_value: 0.0,
+            range: Some(crate::model::contract::CoreParameterRange { min: 0.0, max: 1.0 }),
+        },
+    ];
+    for graph in &mut fixture.config.contract.graphs {
+        if !matches!(
+            graph.kind,
+            crate::model::contract::GraphOperation::Prefill
+                | crate::model::contract::GraphOperation::TerminalPrefill
+                | crate::model::contract::GraphOperation::ScoredPrefill
+                | crate::model::contract::GraphOperation::Resume
+                | crate::model::contract::GraphOperation::Decode
+                | crate::model::contract::GraphOperation::Speculative
+                | crate::model::contract::GraphOperation::Mixed
+        ) {
+            continue;
+        }
+        for name in [crate::overlay::OVERLAY_SLOT_PARAMETER, "loop_cd_omega"] {
+            let mut binding = crate::model::testing::binding(
+                name,
+                crate::model::contract::ValueSource::CoreParameter,
+                crate::model::contract::InputIndexing::RequestRow,
+                0,
+                0,
+            );
+            binding.parameter = name.into();
+            graph.inputs.push(binding);
+        }
+    }
+    let tokens = vec![7u32; 70];
+    let digest_a = [0xAAu8; 32];
+    let digest_b = [0xBBu8; 32];
+
+    let mut history_a = crate::cache::PrefixHistory::with_variant_core_parameters_and_salt(
+        fixture.config.identity,
+        "",
+        [
+            (crate::overlay::OVERLAY_SLOT_PARAMETER, 1.0),
+            ("loop_cd_omega", 0.0),
+        ],
+        Some(digest_a),
+    );
+    history_a.append(&tokens, &[]).unwrap();
+
+    // Case 1: Same overlay file (digest_a) loaded at slot 2 hits cached prefix from slot 1!
+    let (sender, receiver) = mpsc::channel();
+    let (mut hit_req, _gen1) = fixture.incoming(tokens.clone(), 2);
+    hit_req.prompt.core_parameters = std::collections::BTreeMap::from([
+        (crate::overlay::OVERLAY_SLOT_PARAMETER.into(), 2.0),
+        ("loop_cd_omega".into(), 0.0),
+    ]);
+    hit_req.prompt.overlay_digest = Some(digest_a);
+
+    let mut worker = fixture.worker(receiver);
+    worker.attach_store(Some(Box::new(FakeStore::new(Some(host_hit(&history_a, 64))))));
+    sender.send(vec![hit_req]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let handle = worker.active[0].as_ref().unwrap().request;
+    assert_eq!(worker.scheduler.request(handle).unwrap().reused_prompt_tokens(), 64);
+
+    // Case 2: Different overlay file (digest_b) at the SAME slot 1 misses overlay_a's prefix!
+    let (sender2, receiver2) = mpsc::channel();
+    let (mut miss_req, _gen2) = fixture.incoming(tokens, 2);
+    miss_req.prompt.core_parameters = std::collections::BTreeMap::from([
+        (crate::overlay::OVERLAY_SLOT_PARAMETER.into(), 1.0),
+        ("loop_cd_omega".into(), 0.0),
+    ]);
+    miss_req.prompt.overlay_digest = Some(digest_b);
+
+    let mut worker2 = fixture.worker(receiver2);
+    worker2.attach_store(Some(Box::new(FakeStore::new(Some(host_hit(&history_a, 64))))));
+    sender2.send(vec![miss_req]).unwrap();
+    assert_eq!(worker2.admit().unwrap(), ControlFlow::Continue(true));
+    let handle2 = worker2.active[0].as_ref().unwrap().request;
+    assert_eq!(worker2.scheduler.request(handle2).unwrap().reused_prompt_tokens(), 0);
 }

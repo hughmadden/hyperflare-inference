@@ -289,4 +289,147 @@ mod variant_hash_tests {
         neg_zero.append(&prompt, &[]).unwrap();
         assert_eq!(neg_zero.key_at(128), histories[3].key_at(128));
     }
+
+    #[test]
+    fn unified_variant_and_overlay_salt_isolates_all_four_endpoints_and_survives_slot_swap() {
+        let id = [0x42u8; 32];
+        let digest_a = [0x11u8; 32];
+        let digest_b = [0x22u8; 32];
+        let tokens: Vec<u32> = (10..=170).collect();
+
+        // Legacy v1 root hash stays bit-identical when graph_variant="" and overlay_digest=None.
+        let mut legacy = PrefixHistory::with_core_parameters(
+            id,
+            [("overlay_slot", 0.0), ("loop_cd_omega", 0.0)],
+        );
+        let mut official = PrefixHistory::with_variant_core_parameters_and_salt(
+            id,
+            "",
+            [("overlay_slot", 0.0), ("loop_cd_omega", 0.0)],
+            None,
+        );
+        legacy.append(&tokens, &[]).unwrap();
+        official.append(&tokens, &[]).unwrap();
+        assert_eq!(legacy.key_at(0), official.key_at(0));
+        assert_eq!(legacy.key_at(128), official.key_at(128));
+
+        // 4 endpoints + loop_cd_omega override on Uncensored-Looped must all be disjoint.
+        let mut uncensored_slot1 = PrefixHistory::with_variant_core_parameters_and_salt(
+            id,
+            "",
+            [("overlay_slot", 1.0), ("loop_cd_omega", 0.0)],
+            Some(digest_a),
+        );
+        let mut official_looped = PrefixHistory::with_variant_core_parameters_and_salt(
+            id,
+            "loop_t3",
+            [("overlay_slot", 0.0), ("loop_cd_omega", 0.3)],
+            None,
+        );
+        let mut uncensored_looped_slot1 = PrefixHistory::with_variant_core_parameters_and_salt(
+            id,
+            "loop_t3",
+            [("overlay_slot", 1.0), ("loop_cd_omega", 0.3)],
+            Some(digest_a),
+        );
+        let mut uncensored_looped_omega0 = PrefixHistory::with_variant_core_parameters_and_salt(
+            id,
+            "loop_t3",
+            [("overlay_slot", 1.0), ("loop_cd_omega", 0.0)],
+            Some(digest_a),
+        );
+        let mut overlay_b_base_slot2 = PrefixHistory::with_variant_core_parameters_and_salt(
+            id,
+            "",
+            [("overlay_slot", 2.0), ("loop_cd_omega", 0.0)],
+            Some(digest_b),
+        );
+        let mut overlay_b_looped_slot2 = PrefixHistory::with_variant_core_parameters_and_salt(
+            id,
+            "loop_t3",
+            [("overlay_slot", 2.0), ("loop_cd_omega", 0.3)],
+            Some(digest_b),
+        );
+        for h in [
+            &mut uncensored_slot1,
+            &mut official_looped,
+            &mut uncensored_looped_slot1,
+            &mut uncensored_looped_omega0,
+            &mut overlay_b_base_slot2,
+            &mut overlay_b_looped_slot2,
+        ] {
+            h.append(&tokens, &[]).unwrap();
+        }
+
+        let distinct = [
+            &official,
+            &uncensored_slot1,
+            &official_looped,
+            &uncensored_looped_slot1,
+            &uncensored_looped_omega0,
+            &overlay_b_base_slot2,
+            &overlay_b_looped_slot2,
+        ];
+        for pos in [0u64, 64, 128, 160] {
+            let keys: HashSet<[u8; 16]> = distinct
+                .iter()
+                .map(|h| h.key_at(pos).unwrap().digest)
+                .collect();
+            assert_eq!(
+                keys.len(),
+                distinct.len(),
+                "prefix key collision across endpoints at pos={pos}"
+            );
+        }
+
+        // Swapping overlay CLI order (A=slot2, B=slot1) preserves 100% identical keys
+        // for BOTH base and looped variants!
+        let mut uncensored_slot2 = PrefixHistory::with_variant_core_parameters_and_salt(
+            id,
+            "",
+            [("overlay_slot", 2.0), ("loop_cd_omega", 0.0)],
+            Some(digest_a),
+        );
+        let mut uncensored_looped_slot2 = PrefixHistory::with_variant_core_parameters_and_salt(
+            id,
+            "loop_t3",
+            [("overlay_slot", 2.0), ("loop_cd_omega", 0.3)],
+            Some(digest_a),
+        );
+        let mut overlay_b_base_slot1 = PrefixHistory::with_variant_core_parameters_and_salt(
+            id,
+            "",
+            [("overlay_slot", 1.0), ("loop_cd_omega", 0.0)],
+            Some(digest_b),
+        );
+        let mut overlay_b_looped_slot1 = PrefixHistory::with_variant_core_parameters_and_salt(
+            id,
+            "loop_t3",
+            [("overlay_slot", 1.0), ("loop_cd_omega", 0.3)],
+            Some(digest_b),
+        );
+        for h in [
+            &mut uncensored_slot2,
+            &mut uncensored_looped_slot2,
+            &mut overlay_b_base_slot1,
+            &mut overlay_b_looped_slot1,
+        ] {
+            h.append(&tokens, &[]).unwrap();
+        }
+        for pos in [0u64, 64, 128, 160] {
+            assert_eq!(uncensored_slot1.key_at(pos), uncensored_slot2.key_at(pos));
+            assert_eq!(
+                uncensored_looped_slot1.key_at(pos),
+                uncensored_looped_slot2.key_at(pos)
+            );
+            assert_eq!(
+                overlay_b_base_slot2.key_at(pos),
+                overlay_b_base_slot1.key_at(pos)
+            );
+            assert_eq!(
+                overlay_b_looped_slot2.key_at(pos),
+                overlay_b_looped_slot1.key_at(pos)
+            );
+        }
+    }
 }

@@ -856,3 +856,543 @@ fn prefix_cache_isolation_across_selene_disk_and_cold_restart() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn ds41_overlay_core_param_defs() -> Vec<CoreParameter> {
+    vec![
+        CoreParameter {
+            name: crate::overlay::OVERLAY_SLOT_PARAMETER.into(),
+            default_value: 0.0,
+            range: Some(CoreParameterRange { min: 0.0, max: 4.0 }),
+        },
+        CoreParameter {
+            name: "loop_cd_omega".into(),
+            default_value: 0.0,
+            range: Some(CoreParameterRange { min: 0.0, max: 1.0 }),
+        },
+    ]
+}
+
+fn ds41_overlay_params(slot: f32, omega: f32) -> CoreParameters {
+    BTreeMap::from([
+        (crate::overlay::OVERLAY_SLOT_PARAMETER.into(), slot),
+        ("loop_cd_omega".into(), omega),
+    ])
+}
+
+fn ds41_two_depth_scheduler(max_batch: usize) -> RequestScheduler {
+    let limits = SchedulerLimits {
+        request_slots: max_batch,
+        max_active: max_batch,
+        max_sequence_tokens: 1024,
+        prefill_chunk_size: 512,
+        pages: 64,
+        snapshots: 32,
+    };
+    let caps = SchedulerCapabilities {
+        completion_token_capacity: 8,
+        speculative_allocations: vec![],
+        vocabulary: 32_000,
+        page_tokens: 64,
+        vision: crate::model::VisionCapabilities::disabled(),
+        draft_pages_per_request: 1,
+        completion_inputs: vec![],
+        state_rows_per_request: None,
+        core_parameters: ds41_overlay_core_param_defs(),
+    };
+    let mut scheduler = RequestScheduler::new([0x55; 32], limits, caps).unwrap();
+    scheduler.enable_speculation(&[1, 4]).unwrap();
+    let mut graphs = variant_graphs(max_batch, true);
+    graphs.retain(|g| g.variant != "t2");
+    for g in &mut graphs {
+        if g.variant == "t3" {
+            g.variant = "loop_t3".into();
+        }
+    }
+    scheduler
+        .configure_variants(&["", "loop_t3"], &graphs)
+        .unwrap();
+    for g in &graphs {
+        let variant = match g.variant.as_str() {
+            "" => scheduler.step_variant_for(g.kind, 0),
+            "loop_t3" => scheduler.step_variant_for(g.kind, 1),
+            _ => unreachable!(),
+        };
+        scheduler.costs.set_measured(
+            &ScheduledStep {
+                kind: g.kind,
+                variant,
+                batch_capacity: g.batch_capacity,
+                token_capacity: g.token_capacity,
+                packed_token_capacity: g.packed_token_capacity,
+                draft_tokens: g.draft_tokens,
+                mixed: None,
+                lanes: vec![],
+                requires_feedback: false,
+            },
+            g.estimated_duration_ns,
+        );
+    }
+    scheduler
+}
+
+#[test]
+fn unified_overlay_and_base_batch_together_within_same_variant_never_across_depths() {
+    let mut scheduler = ds41_two_depth_scheduler(4);
+    let digest_unc = [0x99u8; 32];
+
+    let admit = |sched: &mut RequestScheduler,
+                 tokens: Vec<u32>,
+                 variant: u16,
+                 slot: f32,
+                 omega: f32,
+                 digest: Option<[u8; 32]>| {
+        let spec = RequestSpec {
+            message_boundaries: vec![],
+            prompt: tokens,
+            conditioning: vec![],
+            max_new_tokens: 16,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: true,
+            preserve_message_anchor: false,
+        };
+        let params = ds41_overlay_params(slot, omega);
+        let plan = sched
+            .plan_admission_with_variant_core_parameters_and_salt(&spec, variant, &params, digest)
+            .unwrap();
+        sched.admit_planned(spec, plan, None).unwrap().handle
+    };
+
+    // Admit all 4 DS4.1 endpoints concurrently:
+    let h_official = admit(&mut scheduler, vec![10; 128], 0, 0.0, 0.0, None);
+    let h_uncensored = admit(&mut scheduler, vec![11; 128], 0, 1.0, 0.0, Some(digest_unc));
+    let h_official_looped = admit(&mut scheduler, vec![12; 128], 1, 0.0, 0.3, None);
+    let h_uncensored_looped =
+        admit(&mut scheduler, vec![13; 128], 1, 1.0, 0.3, Some(digest_unc));
+
+    let mut batched_t1_pair = false;
+    let mut batched_t3_pair = false;
+    let mut fence = 1u64;
+    for _ in 0..80 {
+        let Some(plan) = scheduler.plan() else {
+            break;
+        };
+        let step = &plan.step;
+        let step_lanes: Vec<RequestHandle> = step.lanes.iter().map(|l| l.request).collect();
+        // T=1 (variant 0) and T=3 (variant 1) must NEVER mix in any compute step!
+        if step.kind.is_prefill()
+            || matches!(
+                step.kind,
+                GraphKind::Decode | GraphKind::Speculative | GraphKind::Mixed
+            )
+        {
+            let v_set: std::collections::HashSet<u16> = step_lanes
+                .iter()
+                .map(|&h| scheduler.request(h).unwrap().variant)
+                .collect();
+            assert_eq!(
+                v_set.len(),
+                1,
+                "mixed variants in {:?} step: {:?}",
+                step.kind,
+                step_lanes
+            );
+            assert_eq!(step.variant, v_set.into_iter().next());
+            if matches!(step.kind, GraphKind::Decode | GraphKind::Speculative) {
+                if step_lanes.contains(&h_official) && step_lanes.contains(&h_uncensored) {
+                    assert_eq!(step.variant, Some(0));
+                    batched_t1_pair = true;
+                }
+                if step_lanes.contains(&h_official_looped)
+                    && step_lanes.contains(&h_uncensored_looped)
+                {
+                    assert_eq!(step.variant, Some(1));
+                    batched_t3_pair = true;
+                }
+            }
+        }
+        execute_step(&mut scheduler, &plan, fence, 1_000_000);
+        fence += 1;
+    }
+
+    assert!(
+        batched_t1_pair,
+        "Official + Uncensored (both variant_id=0) must batch together in the same decode step"
+    );
+    assert!(
+        batched_t3_pair,
+        "Official-Looped + Uncensored-Looped (both variant_id=1) must batch together in the same decode step"
+    );
+}
+
+#[test]
+fn unified_four_endpoint_prefix_isolation_and_slot_swap_across_vram_ram_and_disk() {
+    use flare_selene::{
+        CaptureRole, HostStore, InboundTicket, Layout, StoreEvent,
+        disk::DiskThread,
+        disk_store::{DiskStore, Staged},
+        memory::MemoryStore,
+        record,
+        slab::SlabPool,
+        testing::{SimulatedGpu, directory_lock, geometry, poll_until},
+    };
+    use std::time::{Duration, Instant};
+
+    let mut scheduler = ds41_two_depth_scheduler(4);
+    let prompt: Vec<u32> = (100..228).collect(); // 128 tokens = 2 pages
+    let digest_a = [0xAAu8; 32];
+    let digest_b = [0xBBu8; 32];
+
+    let spec = RequestSpec {
+        message_boundaries: vec![],
+        prompt: prompt.clone(),
+        conditioning: vec![],
+        max_new_tokens: 2,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        growable_output: true,
+        preserve_message_anchor: false,
+    };
+
+    // 1. VRAM isolation across all 4 endpoints + slot-order swap preserving 100% hit.
+    // Publish Official (v=0, slot=0, None) and Uncensored-Looped (v=1, slot=1, digest_a) in VRAM.
+    let mut fence = 1u64;
+    for (variant, slot, omega, digest) in [
+        (0u16, 0.0f32, 0.0f32, None),
+        (1u16, 1.0f32, 0.3f32, Some(digest_a)),
+    ] {
+        let params = ds41_overlay_params(slot, omega);
+        let plan = scheduler
+            .plan_admission_with_variant_core_parameters_and_salt(&spec, variant, &params, digest)
+            .unwrap();
+        assert_eq!(plan.resident_tokens(), 0);
+        let h = scheduler.admit_planned(spec.clone(), plan, None).unwrap().handle;
+        for _ in 0..16 {
+            let Some(step_plan) = scheduler.plan() else {
+                break;
+            };
+            execute_step(&mut scheduler, &step_plan, fence, 1_000_000);
+            fence += 1;
+            if scheduler.request(h).is_err() {
+                break;
+            }
+        }
+        if scheduler.request(h).is_ok() {
+            scheduler.cancel(h).unwrap();
+        }
+    }
+
+    // Official hits its own VRAM prefix (128 tokens).
+    assert_eq!(
+        scheduler
+            .plan_admission_with_variant_core_parameters_and_salt(
+                &spec,
+                0,
+                &ds41_overlay_params(0.0, 0.0),
+                None
+            )
+            .unwrap()
+            .resident_tokens(),
+        128
+    );
+    // Official-Looped misses Official's VRAM prefix (0 tokens).
+    assert_eq!(
+        scheduler
+            .plan_admission_with_variant_core_parameters_and_salt(
+                &spec,
+                1,
+                &ds41_overlay_params(0.0, 0.3),
+                None
+            )
+            .unwrap()
+            .resident_tokens(),
+        0
+    );
+    // Uncensored base misses both Official and Uncensored-Looped VRAM prefixes (0 tokens).
+    assert_eq!(
+        scheduler
+            .plan_admission_with_variant_core_parameters_and_salt(
+                &spec,
+                0,
+                &ds41_overlay_params(1.0, 0.0),
+                Some(digest_a)
+            )
+            .unwrap()
+            .resident_tokens(),
+        0
+    );
+    // Uncensored-Looped swapped to slot=2 STILL hits 100% (128 tokens) via digest_a!
+    assert_eq!(
+        scheduler
+            .plan_admission_with_variant_core_parameters_and_salt(
+                &spec,
+                1,
+                &ds41_overlay_params(2.0, 0.3),
+                Some(digest_a)
+            )
+            .unwrap()
+            .resident_tokens(),
+        128
+    );
+    // Different overlay (digest_b) on slot=1 looped misses (0 tokens)!
+    assert_eq!(
+        scheduler
+            .plan_admission_with_variant_core_parameters_and_salt(
+                &spec,
+                1,
+                &ds41_overlay_params(1.0, 0.3),
+                Some(digest_b)
+            )
+            .unwrap()
+            .resident_tokens(),
+        0
+    );
+    // Client overriding loop_cd_omega=0.0 on Uncensored-Looped misses omega=0.3 (0 tokens)!
+    assert_eq!(
+        scheduler
+            .plan_admission_with_variant_core_parameters_and_salt(
+                &spec,
+                1,
+                &ds41_overlay_params(1.0, 0.0),
+                Some(digest_a)
+            )
+            .unwrap()
+            .resident_tokens(),
+        0
+    );
+
+    // 2. Selene MemoryStore isolation + slot-order swap across all 4 endpoints + overlay B.
+    let identity = [0x88u8; 32];
+    let fingerprint = [0x44u8; 16];
+    let geom = vec![geometry(64, &[("kv", 4096)], 4096)];
+    let layout = Layout::new(&geom).unwrap();
+    let (copier, gpu) = SimulatedGpu::shared_mapped(&geom).unwrap();
+    for (buffers, bytes) in [
+        (&gpu.pages, layout.page_record_bytes),
+        (&gpu.rows, layout.row_record_bytes),
+    ] {
+        buffers
+            .lock()
+            .unwrap()
+            .extend((0..64).map(|id| (id, vec![0u8; bytes as usize])));
+    }
+
+    let make_hist = |variant: &str, slot: f32, omega: f32, digest: Option<[u8; 32]>| {
+        let mut h = PrefixHistory::with_variant_core_parameters_and_salt(
+            identity,
+            variant,
+            [
+                (crate::overlay::OVERLAY_SLOT_PARAMETER, slot),
+                ("loop_cd_omega", omega),
+            ],
+            digest,
+        );
+        h.append(&prompt, &[]).unwrap();
+        h
+    };
+    let h_official = make_hist("", 0.0, 0.0, None);
+    let h_official_looped = make_hist("loop_t3", 0.0, 0.3, None);
+    let h_a_base_s1 = make_hist("", 1.0, 0.0, Some(digest_a));
+    let h_a_looped_s1 = make_hist("loop_t3", 1.0, 0.3, Some(digest_a));
+    let h_b_base_s2 = make_hist("", 2.0, 0.0, Some(digest_b));
+    let h_b_looped_s2 = make_hist("loop_t3", 2.0, 0.3, Some(digest_b));
+
+    // Reordered after restart: B=slot1, A=slot2.
+    let h_a_base_s2 = make_hist("", 2.0, 0.0, Some(digest_a));
+    let h_a_looped_s2 = make_hist("loop_t3", 2.0, 0.3, Some(digest_a));
+    let h_b_base_s1 = make_hist("", 1.0, 0.0, Some(digest_b));
+    let h_b_looped_s1 = make_hist("loop_t3", 1.0, 0.3, Some(digest_b));
+    let h_a_looped_omega0 = make_hist("loop_t3", 2.0, 0.0, Some(digest_a));
+
+    let make_pub = |id: u64, h: &PrefixHistory, base: u32, byte: u8| {
+        let pages = vec![PageId(base), PageId(base + 1)];
+        let slot = StateSlotId(base);
+        for p in &pages {
+            gpu.pages.lock().unwrap().get_mut(&p.0).unwrap().fill(byte);
+        }
+        gpu.rows.lock().unwrap().get_mut(&slot.0).unwrap().fill(byte);
+        PublishedCheckpoint {
+            capture_role: CaptureRole::Endpoint,
+            id: CheckpointId::new(id),
+            key: h.key_at(128).unwrap(),
+            ancestors: Vec::new(),
+            bucket: h.bucket_at(128).unwrap(),
+            chain_pages: pages,
+            tail_pages: 2,
+            slot,
+            prefill_saved_ns: 500_000_000,
+        }
+    };
+
+    {
+        let pool = SlabPool::new(layout.page_record_bytes, 64, 0).unwrap();
+        let mut mem = MemoryStore::new(identity, pool, copier.clone()).unwrap();
+        let entries = [
+            (1u64, &h_official, 0u32, 0x11u8),
+            (2, &h_official_looped, 4, 0x22),
+            (3, &h_a_base_s1, 8, 0x33),
+            (4, &h_a_looped_s1, 12, 0x44),
+            (5, &h_b_base_s2, 16, 0x55),
+            (6, &h_b_looped_s2, 20, 0x66),
+        ];
+        for (id, hist, base, byte) in entries {
+            let cp = make_pub(id, hist, base, byte);
+            let outcome = mem.store(&cp).unwrap();
+            assert_eq!(outcome, flare_selene::StoreOutcome::Queued, "entry {id} store outcome");
+            poll_until(&mut mem, Instant::now() + Duration::from_secs(5), |e| {
+                matches!(e, StoreEvent::Stored { checkpoint, result: Ok(_), .. } if *checkpoint == CheckpointId::new(id))
+            });
+        }
+        // Unstored omega=0.0 misses cleanly.
+        assert!(mem.lookup(&h_a_looped_omega0, 0, u64::MAX).is_none());
+        // Swapped-slot lookups hit exact payloads in RAM!
+        for (dst_base, hist, expected_byte) in [
+            (30u32, &h_official, 0x11u8),
+            (34, &h_official_looped, 0x22),
+            (38, &h_a_base_s2, 0x33),
+            (42, &h_a_looped_s2, 0x44),
+            (46, &h_b_base_s1, 0x55),
+            (50, &h_b_looped_s1, 0x66),
+        ] {
+            let hit = mem
+                .lookup(hist, 0, u64::MAX)
+                .unwrap_or_else(|| panic!("expected RAM hit for byte 0x{expected_byte:02x}"));
+            assert_eq!(hit.consumed_tokens, 128);
+            let dst_pages = vec![PageId(dst_base), PageId(dst_base + 1)];
+            let dst_row = StateSlotId(dst_base);
+            let key = hit.key;
+            mem.fetch(
+                hit,
+                InboundTicket {
+                    key,
+                    pages: dst_pages.clone(),
+                    slot: dst_row,
+                },
+            )
+            .unwrap();
+            poll_until(&mut mem, Instant::now() + Duration::from_secs(5), |e| {
+                matches!(e, StoreEvent::Fetched { key: k, result: Ok(_) } if *k == key)
+            });
+            for p in &dst_pages {
+                assert!(gpu.pages.lock().unwrap()[&p.0].iter().all(|&b| b == expected_byte));
+            }
+            assert!(gpu.rows.lock().unwrap()[&dst_row.0].iter().all(|&b| b == expected_byte));
+        }
+        mem.close().unwrap();
+    }
+
+    // 3. Real Selene DiskStore cold-restart isolation + slot-order swap (when io_uring is permitted).
+    let disk_thread = match DiskThread::start("unified-overlay-disk") {
+        Ok(thread) => thread,
+        Err(err)
+            if err.cause().is_some_and(|c| {
+                c.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
+            }) =>
+        {
+            return;
+        }
+        Err(err) => panic!("failed to start DiskThread: {err}"),
+    };
+    let dir = std::env::temp_dir().join(format!(
+        "flare-unified-overlay-disk-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    {
+        let pool = SlabPool::new(layout.page_record_bytes, 32, 0).unwrap();
+        let transport = Box::new(Staged::new(Some(pool), copier.clone(), disk_thread));
+        let mut disk = DiskStore::new(
+            directory_lock(&dir).unwrap(),
+            identity,
+            fingerprint,
+            1 << 30,
+            geom.clone(),
+            Vec::new(),
+            transport,
+        )
+        .unwrap();
+        for (id, hist, base, byte) in [
+            (10u64, &h_official, 0u32, 0xA1u8),
+            (11, &h_official_looped, 4, 0xA2),
+            (12, &h_a_base_s1, 8, 0xA3),
+            (13, &h_a_looped_s1, 12, 0xA4),
+        ] {
+            let cp = make_pub(id, hist, base, byte);
+            disk.store(&cp).unwrap();
+            poll_until(&mut disk, Instant::now() + Duration::from_secs(5), |e| {
+                matches!(e, StoreEvent::Stored { checkpoint, result: Ok(_), .. } if *checkpoint == CheckpointId::new(id))
+            });
+        }
+        disk.close().unwrap();
+    }
+    {
+        let lock = directory_lock(&dir).unwrap();
+        let rank_sizes: Vec<_> = layout
+            .ranks
+            .iter()
+            .map(|r| record::RankSizes {
+                planes: r.plane_bytes.clone(),
+                row_bytes: r.row_bytes,
+            })
+            .collect();
+        let scanned = record::scan(&lock, &identity, &fingerprint, layout.page_tokens, &rank_sizes)
+            .unwrap();
+        assert_eq!(scanned.len(), 4);
+        let pool = SlabPool::new(layout.page_record_bytes, 32, 0).unwrap();
+        let transport = Box::new(Staged::new(
+            Some(pool),
+            copier.clone(),
+            DiskThread::start("unified-overlay-disk-reopen").unwrap(),
+        ));
+        let mut reopened = DiskStore::new(
+            lock,
+            identity,
+            fingerprint,
+            1 << 30,
+            geom,
+            scanned,
+            transport,
+        )
+        .unwrap();
+        assert!(reopened.lookup(&h_a_looped_omega0, 0, u64::MAX).is_none());
+        assert!(reopened.lookup(&h_b_looped_s1, 0, u64::MAX).is_none());
+        // After cold restart with swapped slots (A moved from slot 1 to slot 2): 100% hit!
+        for (dst_base, hist, expected_byte) in [
+            (30u32, &h_official, 0xA1u8),
+            (34, &h_official_looped, 0xA2),
+            (38, &h_a_base_s2, 0xA3),
+            (42, &h_a_looped_s2, 0xA4),
+        ] {
+            let hit = reopened
+                .lookup(hist, 0, u64::MAX)
+                .expect("expected DiskStore cold-restart hit");
+            let dst_pages = vec![PageId(dst_base), PageId(dst_base + 1)];
+            let dst_row = StateSlotId(dst_base);
+            let key = hit.key;
+            reopened
+                .fetch(
+                    hit,
+                    InboundTicket {
+                        key,
+                        pages: dst_pages.clone(),
+                        slot: dst_row,
+                    },
+                )
+                .unwrap();
+            poll_until(&mut reopened, Instant::now() + Duration::from_secs(5), |e| {
+                matches!(e, StoreEvent::Fetched { key: k, result: Ok(_) } if *k == key)
+            });
+            for p in &dst_pages {
+                assert!(gpu.pages.lock().unwrap()[&p.0].iter().all(|&b| b == expected_byte));
+            }
+            assert!(gpu.rows.lock().unwrap()[&dst_row.0].iter().all(|&b| b == expected_byte));
+        }
+        reopened.close().unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

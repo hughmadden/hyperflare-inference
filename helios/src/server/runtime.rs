@@ -1330,9 +1330,12 @@ impl ModelRuntime {
             )?;
             crate::model::admission::validate_prompt(&self.config, &prompt)
                 .map_err(|error| error.admission_context(AdmissionError::Invalid))?;
+            let allowed_model_variants = self
+                .metrics
+                .variant_count()
+                .max(self.config.variants.len());
             if (prompt.variant as usize) >= self.config.graph_variants().len()
-                || (!self.config.variants.is_empty()
-                    && prompt.model_variant >= self.config.variants.len())
+                || (allowed_model_variants > 0 && prompt.model_variant >= allowed_model_variants)
             {
                 return Err(Error::admission(
                     AdmissionError::Invalid,
