@@ -876,14 +876,15 @@ fn partition_restore_pages_by(
     runs
 }
 
-/// Acquires `CopyEngineGate::enter_offload_batch` before locking the GPU codec mutex so
-/// background capture threads waiting on active peer-copy graphs never hold the codec mutex.
+/// Acquires `CopyEngineGate::enter_offload_batch_for(Direction::Out)` before locking the
+/// GPU codec mutex so background capture threads waiting on active peer-copy graphs never
+/// hold the codec mutex and all GPU codec callers share one lock order.
 fn with_gpu_codec_locked<T, R>(
     copy_gate: Option<&TimedGate<'_>>,
     codec: &Mutex<T>,
     f: impl FnOnce(&mut T) -> Result<R>,
 ) -> Result<R> {
-    let _ce = copy_gate.map(TimedGate::enter_offload_batch);
+    let _ce = copy_gate.map(|gate| gate.enter_offload_batch_for(Direction::Out));
     let mut guard = codec.lock().unwrap();
     f(&mut guard)
 }
@@ -1067,7 +1068,7 @@ fn copy_spans_batch<S: AsRef<[DeviceSpan]>>(
     batch: &[(usize, S)],
     host: u64,
 ) -> Result<()> {
-    let mut copies = GatedCopies::new(stream, event, copy_gate);
+    let mut copies = GatedCopies::new(stream, event, copy_gate, direction);
     let mut dsts = Vec::new();
     let mut srcs = Vec::new();
     let mut lens = Vec::new();

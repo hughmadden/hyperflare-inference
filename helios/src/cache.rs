@@ -85,6 +85,7 @@ pub struct Checkpoint {
     reused: bool,
     reused_at_evicted_pages: u64,
     reused_at_evicted_nodes: u64,
+    variant: u16,
 }
 
 impl Checkpoint {
@@ -118,6 +119,9 @@ impl Checkpoint {
     }
     pub fn ready(&self) -> bool {
         self.ready
+    }
+    pub fn variant(&self) -> u16 {
+        self.variant
     }
 
     pub fn pin_count(&self) -> u64 {
@@ -440,6 +444,25 @@ impl PrefixCheckpointCache {
         use_epoch: u64,
         record_existing_hit: bool,
     ) -> Result<PublishResult> {
+        self.publish_with_retention_for_variant(
+            history,
+            proposal,
+            role,
+            use_epoch,
+            record_existing_hit,
+            0,
+        )
+    }
+
+    pub(crate) fn publish_with_retention_for_variant(
+        &mut self,
+        history: &PrefixHistory,
+        proposal: &Publication,
+        role: RetentionRole,
+        use_epoch: u64,
+        record_existing_hit: bool,
+        variant: u16,
+    ) -> Result<PublishResult> {
         self.history_matches(history)?;
         let prefix = history.key_at(proposal.consumed_tokens).ok_or(
             "checkpoint endpoint must be an existing nonempty prefix in the supplied history",
@@ -545,6 +568,7 @@ impl PrefixCheckpointCache {
             reused: inherited_reuse,
             reused_at_evicted_pages: self.evicted_pages,
             reused_at_evicted_nodes: self.evicted_checkpoints,
+            variant,
         };
         self.next_id = next_id;
         self.owned_pages.extend(candidate_pages);

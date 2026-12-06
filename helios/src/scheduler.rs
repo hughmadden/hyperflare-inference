@@ -665,6 +665,7 @@ struct Ticket {
     waiters: Vec<(RequestHandle, bool)>,
     demand_epoch: u64,
     role: RetentionRole,
+    variant: u16,
 }
 
 #[derive(Clone, Default)]
@@ -1033,10 +1034,6 @@ impl RequestScheduler {
 
     pub(super) fn is_non_terminal_prefill(&self, kind: GraphKind, capacity: usize) -> bool {
         self.is_non_terminal_prefill_for(0, kind, capacity)
-    }
-
-    pub(super) fn terminal_prefill_window(&self) -> usize {
-        self.terminal_prefill_window
     }
 
     pub(super) fn prefill_cursor(request: &LiveRequest) -> usize {
@@ -2219,6 +2216,7 @@ impl RequestScheduler {
                         waiters: vec![(handle, fresh_admission)],
                         demand_epoch: 0,
                         role: RetentionRole::Endpoint,
+                        variant,
                     },
                 );
                 ticket = Some(InboundTicket {
@@ -2386,12 +2384,13 @@ impl RequestScheduler {
             ready_after: self.completed,
         };
         let has_fresh_waiter = ticket.waiters.iter().any(|&(_, fresh)| fresh);
-        let result = match self.cache.publish_with_retention_with_hit(
+        let result = match self.cache.publish_with_retention_for_variant(
             &ticket.history,
             &proposal,
             ticket.role,
             ticket.demand_epoch,
             has_fresh_waiter,
+            ticket.variant,
         ) {
             Ok(result) => result,
             Err(error) => {
@@ -2474,6 +2473,10 @@ impl RequestScheduler {
     /// Takes all completion refreshes since the previous drain, in retirement order.
     pub fn take_reused(&mut self) -> Vec<PrefixKey> {
         std::mem::take(&mut self.reused)
+    }
+
+    pub(crate) fn checkpoint_variant(&self, id: CheckpointId) -> u16 {
+        self.cache.checkpoint(id).ok().map_or(0, |cp| cp.variant())
     }
 
     pub(crate) fn publication(&self, id: CheckpointId) -> Option<PublishedCheckpoint> {
@@ -3567,7 +3570,15 @@ impl RequestScheduler {
             ready_after: request.last_use,
         };
         let history = request.history.clone();
-        let result = self.cache.publish_with_retention(&history, &proposal, capture.role, request.checkpoints.demand_epoch)?;
+        let variant = request.variant;
+        let result = self.cache.publish_with_retention_for_variant(
+            &history,
+            &proposal,
+            capture.role,
+            request.checkpoints.demand_epoch,
+            true,
+            variant,
+        )?;
         if let PublishResult::Created { id, ready } = result {
             if !ready {
                 return Err("completed boundary copy was not GPU-ready".into());
@@ -3787,7 +3798,15 @@ impl RequestScheduler {
         let result = match &publication {
             Some(proposal) => {
                 let history = request.history.clone();
-                Some(self.cache.publish_with_retention(&history, proposal, RetentionRole::Endpoint, request.checkpoints.demand_epoch)?)
+                let variant = request.variant;
+                Some(self.cache.publish_with_retention_for_variant(
+                    &history,
+                    proposal,
+                    RetentionRole::Endpoint,
+                    request.checkpoints.demand_epoch,
+                    true,
+                    variant,
+                )?)
             }
             None => None,
         };
