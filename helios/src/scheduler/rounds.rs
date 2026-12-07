@@ -441,6 +441,17 @@ impl Forecasts {
         self.surplus.build_table(depth)
     }
 
+    /// True once either surplus ring has reached `SURPLUS_HISTORY_CAPACITY` (256 entries),
+    /// indicating steady-state acceptance calibration is well-populated.
+    pub(super) fn surplus_history_full(&self) -> bool {
+        self.surplus.deep.len() >= SURPLUS_HISTORY_CAPACITY
+            || self.surplus.depth_one.len() >= SURPLUS_HISTORY_CAPACITY
+    }
+
+    pub(super) fn population_snapshot(&self) -> Vec<f32> {
+        self.population.clone()
+    }
+
     #[cfg(test)]
     pub(super) fn surplus_deep_entries(&self) -> usize {
         self.surplus.deep.len()
@@ -694,10 +705,12 @@ impl RequestScheduler {
             let mut forecast = self.forecasts.requests[lane.request.slot as usize].take()
                 .filter(|forecast| forecast.request == lane.request)
                 .unwrap_or_else(|| Forecast::new(lane.request, &self.forecasts.population, generated));
-            let depth_limit = lane.tokens.saturating_sub(1).min(step.draft_tokens);
-            let cal_factors = if gpu_confidence && depth_limit >= 1 {
+            let conf_limit = step.draft_tokens.min(confidence[row].len()).min(forecast.prefixes.len());
+            let realized_limit = lane.tokens.saturating_sub(1).min(conf_limit);
+            let observe_limit = if gpu_confidence { conf_limit } else { realized_limit };
+            let cal_factors = if gpu_confidence && realized_limit >= 1 {
                 let mut cumulative_factor = 1.0f64;
-                (0..depth_limit)
+                (0..realized_limit)
                     .map(|depth| {
                         cumulative_factor *= forecast.calibration_factor(depth, &self.forecasts.calibration);
                         cumulative_factor
@@ -708,7 +721,7 @@ impl RequestScheduler {
             };
             let mut host_pred = if !cal_factors.is_empty() {
                 let mut bound = 1.0f64;
-                (0..depth_limit).map(|depth| {
+                (0..realized_limit).map(|depth| {
                     let calibrated = forecast.prefixes[depth].mean() * cal_factors[depth];
                     bound = bound.min(calibrated.clamp(0.0, 1.0));
                     bound as f32
@@ -717,21 +730,23 @@ impl RequestScheduler {
                 Vec::new()
             };
             let mut actual_cal = if !host_pred.is_empty() {
-                Vec::with_capacity(depth_limit)
+                Vec::with_capacity(realized_limit)
             } else {
                 Vec::new()
             };
-            let mut step_confidences = Vec::with_capacity(depth_limit);
+            let mut step_confidences = Vec::with_capacity(realized_limit);
             let mut prefix = 1.0f32;
             let mut actual_bound = 1.0f64;
-            for depth in 0..depth_limit {
+            for depth in 0..observe_limit {
                 let step_c = confidence[row][depth];
-                step_confidences.push(step_c);
                 prefix *= step_c;
-                if !host_pred.is_empty() {
-                    let calibrated = f64::from(prefix) * cal_factors[depth];
-                    actual_bound = actual_bound.min(calibrated.clamp(0.0, 1.0));
-                    actual_cal.push(actual_bound as f32);
+                if depth < realized_limit {
+                    step_confidences.push(step_c);
+                    if !host_pred.is_empty() {
+                        let calibrated = f64::from(prefix) * cal_factors[depth];
+                        actual_bound = actual_bound.min(calibrated.clamp(0.0, 1.0));
+                        actual_cal.push(actual_bound as f32);
+                    }
                 }
                 forecast.prefixes[depth].observe(f64::from(prefix), generated);
                 if gpu_confidence { self.forecasts.observe_population(depth, prefix); }

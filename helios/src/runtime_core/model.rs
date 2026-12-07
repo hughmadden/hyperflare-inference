@@ -880,11 +880,19 @@ impl NativeModel {
                 }
                 payload_bytes = payload_bytes.saturating_add(core.strided_read_bytes());
             }
+            let elastic_contract = prepared
+                .elastic_expert_cache
+                .as_ref()
+                .map(|spec| super::elastic::validate_contract(spec).map(|bands| (spec, bands)))
+                .transpose()?;
             let phase = progress.phase("Allocate model memory", Some(gpu_bytes + host_bytes));
             // Reservations cover all ranks and must exist before parallel mapping.
             model.ranks[0].reserve(&cores[0])?;
+            let elastic_arg = elastic_contract
+                .as_ref()
+                .map(|(spec, bands)| (*spec, bands.as_slice()));
             model.parallel(&cores, &files, |rank, core, _| {
-                rank.allocate(core, &phase)
+                rank.allocate_with_elastic(core, &phase, elastic_arg)
             })?;
             phase.finish(format!(
                 "{:.1} GiB GPU · {:.1} GiB host",
@@ -1257,6 +1265,11 @@ impl NativeModel {
         }
         let reporter = phase.reporter();
         let scan_observer = std::sync::Arc::new(PhaseScanObserver(reporter.clone()));
+        let numa = self
+            .ranks
+            .first()
+            .and_then(|rank| crate::numa::device_numa_node(rank.device));
+        let _numa_pin = crate::numa::pin_scope(numa, "flare-selene-slab-numa");
         let prepared = crate::offload::prepare_with_inputs_budget_with_scan_progress(
             &options.prefix_cache,
             identity,

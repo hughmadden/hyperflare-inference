@@ -2545,6 +2545,171 @@ fn prompt_lookahead_packing_distributes_budget_across_single_multi_and_mixed_lan
 }
 
 #[test]
+fn invalidate_page_table_slot_forces_full_reupload_of_relocated_pages() {
+    let config = config();
+    let m = manifest(&config);
+    let mut scheduler = RequestScheduler::new(
+        config.identity,
+        config.limits,
+        scheduler_capabilities(&config),
+    )
+    .unwrap();
+    scheduler.measured_graph_durations(&m.graphs).unwrap();
+    scheduler
+        .configure_elastic_bands(
+            &[crate::execution::ElasticBandSpec {
+                band_id: 0,
+                slot_start: 176,
+                slot_end: 352,
+                kv_pages: 4..64,
+            }],
+            176,
+        )
+        .unwrap();
+
+    // Request A temporarily occupies lower pages [0..4) so request B allocates inside band [4..64).
+    let a = scheduler
+        .admit(RequestSpec {
+            prompt: vec![7; 200],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 16,
+            grammar_constrained: false,
+            preserve_message_anchor: false,
+            prompt_logprobs: false,
+            growable_output: false,
+        })
+        .unwrap();
+    let prompt_b = vec![8; 128];
+    let b = scheduler
+        .admit(RequestSpec {
+            prompt: prompt_b.clone(),
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 16,
+            grammar_constrained: false,
+            preserve_message_anchor: false,
+            prompt_logprobs: false,
+            growable_output: false,
+        })
+        .unwrap();
+    let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
+    admissions[b.slot as usize] = Some(Admission {
+        handle: b,
+        sampling: SamplingParameters::default(),
+        core_parameters: Default::default(),
+        max_new_tokens: 16,
+        prompt: prompt_b.clone(),
+        data: PromptData {
+            positions: (0..prompt_b.len() as i64).map(|p| [p; 3]).collect(),
+            vision_token_indices: vec![-1; prompt_b.len()],
+            ..Default::default()
+        },
+        grammar: AdmissionGrammar::Disabled,
+        ignore_eos: false,
+        prompt_logprobs: false,
+    });
+
+    for (fence, kind, consumed, generated, token) in [
+        (1u64, GraphKind::Init, 0i64, 0i64, -1i64),
+        (2, GraphKind::Prefill, 128, 1, 9),
+    ] {
+        let step = scheduler.phase_plan(kind, Some(b));
+        scheduler.commit(&step, Fence(fence)).unwrap();
+        let mut recs = vec![CompletionRecord::default(); 4];
+        recs[b.slot as usize] = CompletionRecord {
+            generation: b.generation as i64,
+            submission_sequence: fence as i64,
+            consumed_tokens: consumed,
+            generated_tokens: generated,
+            token_id: token,
+            status: 1,
+            ..Default::default()
+        };
+        scheduler
+            .complete(Fence(fence), &recs, Default::default())
+            .unwrap();
+    }
+
+    let decode_step = crate::scheduler::ScheduledStep {
+        kind: GraphKind::Decode,
+        batch_capacity: 1,
+        token_capacity: 1,
+        packed_token_capacity: 0,
+        draft_tokens: 0,
+        mixed: None,
+        requires_feedback: true,
+        lanes: vec![crate::scheduler::ScheduledLane {
+            request: b,
+            start_position: 128,
+            tokens: 1,
+        }],
+    };
+    let mut inputs = Inputs::new(&config, &m).unwrap();
+    let initial_pages: Vec<i32> = scheduler
+        .request(b)
+        .unwrap()
+        .pages()
+        .map(|p| p.0 as i32)
+        .collect();
+    assert!(!initial_pages.is_empty());
+    assert!(initial_pages.iter().all(|&p| p >= 4));
+
+    // First pack uploads B's initial page table row.
+    pack_inputs(&mut inputs, &config, &scheduler, &decode_step, &admissions).unwrap();
+    let first_upload = inputs
+        .uploads()
+        .into_iter()
+        .find(|u| u.buffer == "page_tables")
+        .expect("initial pack must upload page_tables");
+    let first_ids: Vec<i32> = first_upload
+        .bytes
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(first_ids, initial_pages);
+
+    // Repeated pack without invalidation emits no page_tables upload.
+    pack_inputs(&mut inputs, &config, &scheduler, &decode_step, &admissions).unwrap();
+    assert!(
+        !inputs.uploads().iter().any(|u| u.buffer == "page_tables"),
+        "unchanged page count must not re-upload page_tables before invalidation"
+    );
+
+    // Release lower pages [0..4), drain band 0, relocate B's pages into [0..4), and invalidate slot.
+    scheduler.cancel(a).unwrap();
+    scheduler.begin_drain_elastic_band(0, 1).unwrap();
+    let plan = scheduler.plan_relocate_elastic_band(0).unwrap();
+    assert!(!plan.copies.is_empty());
+    let affected = scheduler.commit_relocate_elastic_band(plan).unwrap();
+    assert!(affected.contains(&(b.slot as usize)));
+    let relocated_pages: Vec<i32> = scheduler
+        .request(b)
+        .unwrap()
+        .pages()
+        .map(|p| p.0 as i32)
+        .collect();
+    assert_eq!(relocated_pages.len(), initial_pages.len());
+    assert!(relocated_pages.iter().all(|&p| p < 4));
+
+    inputs.invalidate_page_table_slot(b.slot as usize);
+    pack_inputs(&mut inputs, &config, &scheduler, &decode_step, &admissions).unwrap();
+    let reupload = inputs
+        .uploads()
+        .into_iter()
+        .find(|u| u.buffer == "page_tables")
+        .expect("invalidated slot must re-upload full page_tables row");
+    let width = config.prepared_sequence_tokens / config.contract.cache.page_tokens;
+    assert_eq!(reupload.offset, (b.slot as usize * width) * 4);
+    let reuploaded_ids: Vec<i32> = reupload
+        .bytes
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(reuploaded_ids, relocated_pages);
+}
+
+#[test]
 fn continuation_prompt_validation_permits_decoded_in_vocab_image_and_span_tokens_only_after_initial_prompt() {
     let mut cfg = config();
     cfg.contract.vocabulary = 100;

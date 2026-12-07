@@ -8,6 +8,7 @@
 
 mod cost;
 mod checkpoints;
+pub mod elastic;
 pub use checkpoints::CheckpointAccounting;
 mod learning;
 mod policy;
@@ -665,7 +666,10 @@ pub struct RequestScheduler {
     free_image_slots: BTreeSet<usize>,
     free_snapshots: BTreeSet<SnapshotId>,
     snapshot_pages: Vec<std::ops::Range<u32>>,
+    dedicated_snapshots: usize,
     page_snapshot_refs: Vec<u32>,
+    elastic_bands: Vec<elastic::ElasticBandRuntime>,
+    page_elastic_refs: Vec<u32>,
     freeable_prefix_scratch: std::cell::RefCell<Vec<i32>>,
     projection_scratch: std::cell::RefCell<cache_memory::ProjectionScratch>,
     retired: Vec<RetiredRequest>,
@@ -768,7 +772,10 @@ impl RequestScheduler {
             free_pages: (0..limits.pages).map(PageId).collect(),
             free_snapshots: (0..limits.snapshots).map(SnapshotId).collect(),
             snapshot_pages: Vec::new(),
+            dedicated_snapshots: 0,
             page_snapshot_refs: vec![0; limits.pages as usize],
+            elastic_bands: Vec::new(),
+            page_elastic_refs: vec![0; limits.pages as usize],
             freeable_prefix_scratch: std::cell::RefCell::new(Vec::new()),
             projection_scratch: std::cell::RefCell::new(
                 cache_memory::ProjectionScratch::default(),
@@ -1037,6 +1044,36 @@ impl RequestScheduler {
                     && matches!(r.phase, RequestPhase::Decode | RequestPhase::Resume)
             }
         })
+    }
+
+    /// True when at least one active, non-preempted decode/resume stream is running
+    /// under an interactive age-priced policy (`decode_age_price > 0.0`).
+    pub(super) fn has_active_decode_stream(&self) -> bool {
+        self.policy.decode_age_price > 0.0
+            && self.slots.iter().filter_map(|s| s.request.as_ref()).any(|r| {
+                !r.preempted && matches!(r.phase, RequestPhase::Decode | RequestPhase::Resume)
+            })
+    }
+
+    /// Dynamic standalone prefill chunk token cap while an active decode stream is
+    /// running, choosing the largest available catalog capacity `<= 1024`. Returns
+    /// `None` when no active decode stream is present, when throughput-only policy
+    /// disables decode age pricing, or when the catalog has no capacity `<= 1024`.
+    pub(super) fn decode_capped_prefill_limit(&self, kind: GraphKind) -> Option<usize> {
+        if !self.has_active_decode_stream() {
+            return None;
+        }
+        let catalog = match kind {
+            GraphKind::Prefill => &self.prefill_catalog,
+            GraphKind::TerminalPrefill => &self.terminal_prefill_catalog,
+            GraphKind::ScoredPrefill => &self.scored_prefill_catalog,
+            _ => return None,
+        };
+        catalog
+            .iter()
+            .copied()
+            .filter(|&cap| cap <= policy::ACTIVE_DECODE_PREFILL_CHUNK_CAP)
+            .max()
     }
 
     pub(super) fn prefill_requires_terminal_completion_for_age(
@@ -1315,6 +1352,41 @@ impl RequestScheduler {
     pub fn free_page_count(&self) -> usize {
         self.free_pages.len()
     }
+
+    /// Total KV pages currently belonging to the active KV pool (excluding pages
+    /// locked by `ExpertsOwned` or `DrainingForExperts` elastic bands).
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn active_kv_page_capacity(&self) -> usize {
+        if self.elastic_bands.is_empty() {
+            return self.limits.pages as usize;
+        }
+        self.page_elastic_refs.iter().filter(|&&refs| refs == 0).count()
+    }
+
+    /// Allocate one free KV page.
+    ///
+    /// When Elastic VMM bands are configured and any `KvOwned` elastic band has
+    /// free pages, prefer the lowest free page at or above the lowest elastic
+    /// band (`>= elastic_start`) before touching `base_kv` (`0..elastic_start`).
+    /// This preserves two invariants simultaneously:
+    /// 1. `base_kv` (where shared aliased snapshot rows live) stays unpinned so
+    ///    shared snapshots remain available without over-allocating dedicated rows.
+    /// 2. Lower active elastic bands (drained LAST when growing expert slots)
+    ///    fill before the highest active elastic band (drained FIRST on grow),
+    ///    minimizing GPU DtoD relocations compared to naive `pop_last()`.
+    fn alloc_kv_page(&mut self) -> Option<PageId> {
+        if let Some(elastic_start) = self.elastic_bands.iter().map(|b| b.kv_pages.start).min()
+            && let Some(page) = self
+                .free_pages
+                .range(PageId(elastic_start)..)
+                .next()
+                .copied()
+        {
+            self.free_pages.remove(&page);
+            return Some(page);
+        }
+        self.free_pages.pop_first()
+    }
     pub fn free_snapshot_count(&self) -> usize {
         self.free_snapshots.len()
     }
@@ -1500,7 +1572,7 @@ impl RequestScheduler {
             let take = want.min(self.free_pages.len());
             // Reserved pages are taken from the back, so new pages go behind the remaining ones.
             let mut pages: Vec<_> = (0..take)
-                .map(|_| self.free_pages.pop_first().unwrap())
+                .map(|_| self.alloc_kv_page().unwrap())
                 .rev()
                 .collect();
             let request = self.slots[slot].request.as_mut().unwrap();
@@ -1577,7 +1649,7 @@ impl RequestScheduler {
         };
         let gain_tokens = request.consumed_tokens.saturating_sub(request.prefix_tokens);
         let unused = std::mem::take(&mut request.reserved_pages);
-        self.free_pages.extend(unused);
+        self.release_pages(unused);
         if let Some(snapshot) = self.retain_snapshot(rank, Some(gain_tokens))? {
             let request = self.request_mut(handle)?;
             request.terminal_snapshot = Some(snapshot);
@@ -1759,14 +1831,19 @@ impl RequestScheduler {
         let creating = inbound
             .as_ref()
             .is_some_and(|inbound| !self.tickets.contains_key(&inbound.key));
-        // The request pins its own prefix; a new ticket pins the ancestor instead.
-        let pinned = if inbound.is_none() || creating {
+        // The request pins its own prefix (relocatable); a new ticket pins the ancestor (non-request).
+        let pinned_for_request = inbound.is_none();
+        let pinned = if pinned_for_request || creating {
             lookup.checkpoint
         } else {
             None
         };
         if let Some(id) = pinned {
-            self.cache.pin(id)?;
+            if pinned_for_request {
+                self.cache.pin_request(id)?;
+            } else {
+                self.cache.pin(id)?;
+            }
         }
         let execution_limit = self.execution_limit(spec.prompt.len(), spec.max_new_tokens);
         let reserved_count = self.admission_pages(
@@ -1777,7 +1854,11 @@ impl RequestScheduler {
         );
         if reserved_count + (consumed / page_tokens) as usize > self.limits.pages as usize {
             if let Some(id) = pinned {
-                self.cache.unpin(id)?;
+                if pinned_for_request {
+                    self.cache.unpin_request(id)?;
+                } else {
+                    self.cache.unpin(id)?;
+                }
             }
             return Err(crate::Error::admission(
                 crate::AdmissionError::Context,
@@ -1799,7 +1880,11 @@ impl RequestScheduler {
             self.ensure_resources(reserved_count + ticket_pages, ticket_snapshots)
         } {
             if let Some(id) = pinned {
-                self.cache.unpin(id)?;
+                if pinned_for_request {
+                    self.cache.unpin_request(id)?;
+                } else {
+                    self.cache.unpin(id)?;
+                }
                 // A short prefix can pin more shared KV storage than it saves.
                 // When no other work can release storage, try a cold reservation.
                 if inbound.is_none()
@@ -1825,7 +1910,7 @@ impl RequestScheduler {
                     .reserve_snapshot(reserved_count + ticket_pages)
                     .unwrap();
                 let pages: Vec<_> = (0..inbound.pages)
-                    .map(|_| self.free_pages.pop_first().unwrap())
+                    .map(|_| self.alloc_kv_page().unwrap())
                     .collect();
                 self.tickets.insert(
                     inbound.key,
@@ -1853,7 +1938,7 @@ impl RequestScheduler {
             }
         }
         let mut reserved_pages: Vec<_> = (0..reserved_count)
-            .map(|_| self.free_pages.pop_first().unwrap())
+            .map(|_| self.alloc_kv_page().unwrap())
             .collect();
         reserved_pages.reverse();
         let (phase, prefix, prefix_snapshot, shared_pages) = if inbound.is_some() {
@@ -2017,7 +2102,7 @@ impl RequestScheduler {
         let (id, ready) = match result {
             PublishResult::Created { id, ready } => (id, ready),
             PublishResult::Existing { id, ready } => {
-                self.free_pages.extend(ticket.pages.iter().copied());
+                self.release_pages(ticket.pages.iter().copied());
                 self.release_snapshot(ticket.snapshot);
                 (id, ready)
             }
@@ -2046,7 +2131,7 @@ impl RequestScheduler {
         let shared_pages = self.cache.page_chain(id)?;
         for (handle, _) in ticket.waiters {
             self.request(handle)?;
-            self.cache.pin(id)?;
+            self.cache.pin_request(id)?;
             let request = self.request_mut(handle)?;
             request.prefix = Some(id);
             request.prefix_tokens = key.consumed_tokens;
@@ -2061,7 +2146,7 @@ impl RequestScheduler {
     }
 
     fn fail_ticket(&mut self, ticket: Ticket) -> Result<Vec<RequestHandle>> {
-        self.free_pages.extend(ticket.pages);
+        self.release_pages(ticket.pages);
         self.release_snapshot(ticket.snapshot);
         if let Some(parent) = ticket.parent {
             self.cache.unpin(parent)?;
@@ -2177,7 +2262,7 @@ impl RequestScheduler {
         for id in update.published {
             self.record_publication(id);
         }
-        self.free_pages.extend(update.reusable.pages);
+        self.release_pages(update.reusable.pages);
         for snapshot in update.reusable.snapshots {
             self.release_snapshot(snapshot);
         }
@@ -2384,15 +2469,16 @@ impl RequestScheduler {
             // Unsubmitted page reservations may be rebound around the snapshot's backing pages.
             let pages = std::mem::take(&mut self.request_mut(handle)?.reserved_pages);
             let count = pages.len();
-            self.free_pages.extend(pages);
+            self.release_pages(pages);
             let resources = self.ensure_resources(count, 1);
             let snapshot = if resources.is_ok() {
                 self.reserve_snapshot(count)
             } else {
                 None
             };
-            let mut reserved: Vec<_> = (0..count)
-                .map(|_| self.free_pages.pop_first().unwrap())
+            let take = count.min(self.free_pages.len());
+            let mut reserved: Vec<_> = (0..take)
+                .map(|_| self.alloc_kv_page().unwrap())
                 .collect();
             reserved.reverse();
             self.request_mut(handle)?.reserved_pages = reserved;
@@ -3071,12 +3157,23 @@ impl RequestScheduler {
                 request.scheduled_consumed = request.consumed_tokens;
             }
         }
+        let pop_before = self.forecasts.population_snapshot();
         for row_population in population {
             self.forecasts.observe_population_row(&row_population);
         }
         if let Some(confidence) = confidence {
             self.observe_packed_forecasts(&step, records, confidence, &calibration);
         }
+        let max_pop_delta = pop_before
+            .iter()
+            .zip(self.forecasts.population.iter())
+            .map(|(&before, &after)| (f64::from(after) - f64::from(before)).abs())
+            .fold(0.0f64, f64::max);
+        self.refresh.observe_acceptance_stability(
+            submission.origin,
+            self.forecasts.surplus_history_full(),
+            max_pop_delta,
+        );
         for lane in &step.lanes {
             let pending = self.pending_token_ceiling(lane.request) as u64;
             if let Ok(request) = self.request_mut(lane.request) {
@@ -3096,7 +3193,7 @@ impl RequestScheduler {
                 let request = self.request_mut(handle)?;
                 if request.pending == 0 {
                     let unused = std::mem::take(&mut request.reserved_pages);
-                    self.free_pages.extend(unused);
+                    self.release_pages(unused);
                 }
             }
             let armed = if matches!(kind, Some(BoundaryKind::ConditionedWindow)) { None }
@@ -3179,9 +3276,9 @@ impl RequestScheduler {
                 return Err("completed boundary copy was not GPU-ready".into());
             }
             self.record_publication(id);
-            self.cache.pin(id)?;
+            self.cache.pin_request(id)?;
             if let Some(parent) = self.request(handle)?.prefix {
-                self.cache.unpin(parent)?;
+                self.cache.unpin_request(parent)?;
             }
             let request = self.request_mut(handle)?;
             request
@@ -3199,8 +3296,8 @@ impl RequestScheduler {
             if let PublishResult::Existing { id, ready: true } = result
                 && matches!(capture.resume, RequestPhase::Snapshot | RequestPhase::Finishing)
             {
-                self.cache.pin(id)?;
-                if let Some(parent) = self.request(handle)?.prefix { self.cache.unpin(parent)?; }
+                self.cache.pin_request(id)?;
+                if let Some(parent) = self.request(handle)?.prefix { self.cache.unpin_request(parent)?; }
                 let snapshot = self.cache.checkpoint(id)?.snapshot();
                 let shared_pages = self.cache.page_chain(id)?;
                 let request = self.request_mut(handle)?;
@@ -3245,7 +3342,7 @@ impl RequestScheduler {
                 if let Some(slot) = retired.image_slot {
                     self.free_image_slots.insert(slot);
                 }
-                self.free_pages.extend(retired.pages);
+                self.release_pages(retired.pages);
                 for snapshot in retired.snapshots.into_iter().flatten() {
                     self.release_snapshot(snapshot);
                 }
@@ -3434,7 +3531,7 @@ impl RequestScheduler {
             if !publish || request.error_code.is_some() {
                 self.record_publication(prefix);
             }
-            self.cache.unpin(prefix)?;
+            self.cache.unpin_request(prefix)?;
         }
         if request.preempted
             && let Some(

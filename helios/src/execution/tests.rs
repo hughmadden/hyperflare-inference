@@ -196,6 +196,7 @@ pub(super) fn manifest() -> ExecutionManifest {
         collectives: None,
         cache: None,
         offload: None,
+        elastic: None,
         abi_version: ABI_VERSION,
         context: 1,
         device: 0,

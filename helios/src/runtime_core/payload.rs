@@ -437,6 +437,7 @@ pub(super) unsafe fn load<F: Files>(
         .iter()
         .map(|buffer| *buffer as usize)
         .collect();
+    let numa = crate::numa::device_numa_node(owner.device);
     thread::scope(|scope| -> Result<()> {
         let (work, available) = mpsc::sync_channel::<(usize, usize)>(count);
         let available = Arc::new(Mutex::new(available));
@@ -453,6 +454,7 @@ pub(super) unsafe fn load<F: Files>(
             thread::Builder::new()
                 .name(format!("flare-reader-{index}"))
                 .spawn_scoped(scope, move || {
+                    let _pin = crate::numa::pin_scope(numa, "flare-reader-numa");
                     // Each reader thread holds at most one O_DIRECT descriptor at a time,
                     // reopened from the already-pinned handle without pathname lookup.
                     let mut direct: Option<(usize, File)> = None;

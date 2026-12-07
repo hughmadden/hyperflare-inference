@@ -204,6 +204,7 @@ pub(super) async fn generate(
             );
         }
     };
+    let prepare_guard = (!count).then(|| state.model.begin_frontend_prepare());
     let prepare_state = state.clone();
     let preparation_ingress = ingress.clone();
     let preparation = tokio::task::spawn_blocking(move || {
@@ -339,6 +340,10 @@ pub(super) async fn generate(
         state.run,
         state.ids.fetch_add(1, Ordering::Relaxed)
     );
+    // Release immediately before channel submission so solo requests observe
+    // `frontend_preparing == 0` with zero coalescing delay, while siblings still
+    // inside `spawn_blocking` keep `frontend_preparing > 0` for up to 5 ms.
+    drop(prepare_guard);
     let submitted = if prompts.is_empty() {
         Ok(vec![])
     } else {

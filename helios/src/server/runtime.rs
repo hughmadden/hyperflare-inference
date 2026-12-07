@@ -8,7 +8,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -907,10 +907,71 @@ impl Active<'_> {
     }
 }
 
+/// Maximum idle intake coalescing window when `Worker` wakes from idle with a
+/// request while sibling HTTP requests are still finishing tokenization/prep.
+/// Ensures concurrent cold + warm arrivals enter `plan()` together so warm-tail
+/// SJF schedules short warm tails ahead of multi-second cold chunks, while solo
+/// requests exit in 0 ns (`frontend_preparing == 0`).
+const IDLE_INTAKE_COALESCE: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// Bounded polling slice inside [`IDLE_INTAKE_COALESCE`] so an aborted sibling
+/// preparation exits early without waiting the full 5 ms budget.
+const IDLE_INTAKE_POLL_SLICE: std::time::Duration = std::time::Duration::from_micros(250);
+
+/// RAII guard tracking an HTTP request currently in frontend decode/tokenization
+/// before submitting to [`ModelRuntime`].
+pub(super) struct FrontendPrepareGuard {
+    inflight: Arc<AtomicUsize>,
+}
+
+impl Drop for FrontendPrepareGuard {
+    fn drop(&mut self) {
+        self.inflight.fetch_sub(1, Ordering::Release);
+    }
+}
+
+fn coalesce_idle_intake<T>(
+    receiver: &mpsc::Receiver<T>,
+    frontend_preparing: &AtomicUsize,
+    budget: std::time::Duration,
+    mut on_item: impl FnMut(T),
+) {
+    if budget.is_zero() || frontend_preparing.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let deadline = std::time::Instant::now() + budget;
+    while frontend_preparing.load(Ordering::Acquire) > 0 {
+        while let Ok(more) = receiver.try_recv() {
+            on_item(more);
+        }
+        if frontend_preparing.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match receiver.recv_timeout(remaining.min(IDLE_INTAKE_POLL_SLICE)) {
+            Ok(more) => {
+                on_item(more);
+                while let Ok(extra) = receiver.try_recv() {
+                    on_item(extra);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    while let Ok(more) = receiver.try_recv() {
+        on_item(more);
+    }
+}
+
 pub struct ModelRuntime {
     sender: mpsc::SyncSender<Vec<Incoming>>,
     stop: Arc<AtomicBool>,
     healthy: Arc<AtomicBool>,
+    frontend_preparing: Arc<AtomicUsize>,
     config: Arc<ModelConfig>,
     event_capacity: usize,
     capacity: Arc<tokio::sync::Semaphore>,
@@ -986,8 +1047,10 @@ impl ModelRuntime {
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let healthy = Arc::new(AtomicBool::new(false));
+        let frontend_preparing = Arc::new(AtomicUsize::new(0));
         let worker_stop = stop.clone();
         let worker_health = healthy.clone();
+        let worker_frontend_preparing = frontend_preparing.clone();
         let worker_config = config.clone();
         let finished = Arc::new((Mutex::new(false), Condvar::new()));
         let worker_finished = finished.clone();
@@ -1021,10 +1084,19 @@ impl ModelRuntime {
                         error: Some(error),
                     };
                 }
+                let world_size = match &peers {
+                    Some(crate::execution::RankPeers::Threads(ranks)) => ranks.len() + 1,
+                    Some(crate::execution::RankPeers::Processes(peers)) => peers.len() + 1,
+                    None => 1,
+                };
                 // Open the host prefix store before RankExecutor::new starts any
                 // persistent worker graph: GPU codec initialization calls
                 // cuModuleLoadData, which can deadlock in the CUDA driver while
                 // a persistent worker kernel is resident.
+                let worker_copy_gate = manifest
+                    .offload
+                    .as_ref()
+                    .and_then(|binding| binding.copy_gate());
                 let store = match manifest
                     .offload
                     .as_ref()
@@ -1090,9 +1162,24 @@ impl ModelRuntime {
                     .and_then(|()| scheduler.configure_policy(policy))
                     .and_then(|()| match &executor.manifest().cache {
                         Some(cache) if !cache.snapshot_pages.is_empty() => {
-                            scheduler.share_snapshot_pages(&cache.snapshot_pages)
+                            let dedicated = cache
+                                .snapshot_pages
+                                .iter()
+                                .take_while(|r| r.start >= r.end)
+                                .count();
+                            scheduler.share_snapshot_pages_with_dedicated(
+                                &cache.snapshot_pages,
+                                dedicated,
+                            )
                         }
                         _ => Ok(()),
+                    })
+                    .and_then(|()| match &executor.manifest().elastic {
+                        Some(elastic) => scheduler.configure_elastic_bands(
+                            &elastic.bands,
+                            elastic.initial_active_slots,
+                        ),
+                        None => Ok(()),
                     })
                     .and_then(|()| scheduler.enable_speculation(&worker_config.speculative_widths))
                     .and_then(|()| {
@@ -1152,12 +1239,19 @@ impl ModelRuntime {
                     &worker_config,
                     &frontend,
                     &worker_stop,
+                    &worker_frontend_preparing,
                     &worker_metrics,
                     scheduler,
                     receiver,
                     queue_capacity,
                 );
                 worker.attach_store(store);
+                worker.set_copy_gate(worker_copy_gate.clone());
+                worker.attach_elastic(
+                    executor.manifest().elastic.as_ref(),
+                    world_size,
+                    worker_copy_gate,
+                );
                 if worker.config.contract.vision.enabled() {
                     worker.image_preparation = Some(ImagePreparation::new(worker_input_store));
                 }
@@ -1205,6 +1299,7 @@ impl ModelRuntime {
                 sender,
                 stop,
                 healthy,
+                frontend_preparing,
                 config,
                 event_capacity,
                 input_store,
@@ -1235,6 +1330,18 @@ impl ModelRuntime {
 
     pub(super) fn input_store(&self) -> Option<&flare_selene::input::InputStore> {
         self.input_store.as_ref()
+    }
+
+    pub(super) fn begin_frontend_prepare(&self) -> FrontendPrepareGuard {
+        self.frontend_preparing.fetch_add(1, Ordering::Release);
+        FrontendPrepareGuard {
+            inflight: Arc::clone(&self.frontend_preparing),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn frontend_preparing_counter(&self) -> &AtomicUsize {
+        &self.frontend_preparing
     }
 
     pub fn healthy(&self) -> bool {
@@ -1519,10 +1626,80 @@ struct CopyoutResources {
     next: Option<(usize, u32, bool)>,
 }
 
+/// Resolve maximum expert slots to refill per `execute_elastic_grow` tick when
+/// active or inflight requests are present (`FLARE_ELASTIC_MAX_GROW_SLOTS_PER_TICK`).
+/// Defaults to `band_quantum.max(1)` (`1` slot = <=75 ms pause on single-slot bands).
+fn resolve_elastic_max_grow_slots_per_tick(band_quantum: u32) -> u32 {
+    let min_step = band_quantum.max(1);
+    std::env::var("FLARE_ELASTIC_MAX_GROW_SLOTS_PER_TICK")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        .filter(|&v| v >= 1)
+        .map_or(min_step, |v| v.max(min_step))
+}
+
+/// Bound contiguous drained band grow target per tick.
+///
+/// When completely idle (`!is_busy`), allows a full contiguous jump across all drained bands.
+/// Under active or inflight traffic (`is_busy`), caps each tick to
+/// `min(ready_slots, current_slots + max_grow_slots_per_tick)` (always admitting at least
+/// the first drained band for forward progress) so decode/intake steps interleave between
+/// single-band H2D refills instead of freezing all GPUs for 1.0-1.5 s.
+fn bounded_elastic_grow_slots(
+    current_slots: u32,
+    drained_band_ends: &[u32],
+    max_grow_slots_per_tick: u32,
+    is_busy: bool,
+) -> u32 {
+    let Some(&full_ready) = drained_band_ends.last() else {
+        return current_slots;
+    };
+    if !is_busy {
+        return full_ready;
+    }
+    let cap = current_slots.saturating_add(max_grow_slots_per_tick.max(1));
+    let mut chosen = drained_band_ends[0];
+    for &end in drained_band_ends.iter().skip(1) {
+        if end <= cap {
+            chosen = end;
+        } else {
+            break;
+        }
+    }
+    chosen
+}
+
+/// Whether `CopyEngineGate` should bound Selene offload turns to single windows so
+/// host-memory KV transfers do not starve concurrent zero-copy `W_host` cold-expert reads.
+///
+/// Active whenever any local expert is cold (`current_slots < num_experts`) and at least
+/// one request is active — regardless of `waiting_prefill_tokens`, so mixed prefill+decode
+/// workloads stay protected.
+fn should_enable_elastic_cold_decode_pacing(
+    current_slots: u32,
+    num_experts: u32,
+    active_count: usize,
+) -> bool {
+    current_slots < num_experts && active_count > 0
+}
+
+struct ElasticRuntime {
+    controller: crate::scheduler::elastic::ElasticGoodputController,
+    world_size: usize,
+    num_experts: u32,
+    max_grow_slots_per_tick: u32,
+    copy_gate: Option<Arc<crate::offload::CopyEngineGate>>,
+    /// Pending GPU slot adjustment waiting for `executor.outstanding() == 0`: `(is_shrink, target_slots)`.
+    pending_transition: Option<(bool, u32)>,
+    last_eval_ns: u64,
+    last_store_bytes_in: u64,
+}
+
 struct Worker<'a> {
     config: &'a ModelConfig,
     frontend: &'a crate::frontend::Frontend,
     stop: &'a AtomicBool,
+    frontend_preparing: &'a AtomicUsize,
     metrics: &'a super::metrics::Metrics,
     receiver: mpsc::Receiver<Vec<Incoming>>,
     scheduler: RequestScheduler,
@@ -1534,9 +1711,14 @@ struct Worker<'a> {
     inputs: Option<crate::model::Inputs>,
     queue_capacity: usize,
     store: Option<Box<dyn flare_selene::HostStore>>,
+    store_uses_copy_gate: bool,
+    copy_gate: Option<Arc<crate::offload::CopyEngineGate>>,
     deferred_stores: Vec<(crate::cache::CheckpointId, flare_selene::StoreReason)>,
     store_progress: u64,
     deferred_copyouts: Vec<crate::cache::CheckpointId>,
+    deferred_idle_stores: Vec<crate::cache::CheckpointId>,
+    idle_since: Option<std::time::Instant>,
+    idle_quiescence: std::time::Duration,
     copyout_resources: Option<CopyoutResources>,
     /// The checkpoint each served export pins, until its `ExportEnded`: the only
     /// place an export's pin is released.
@@ -1549,6 +1731,7 @@ struct Worker<'a> {
     image_preparation: Option<ImagePreparation>,
     preparing_image: Option<RequestHandle>,
     image_preparation_cursor: usize,
+    elastic: Option<ElasticRuntime>,
     can_toggle_grammar_in_place: bool,
 }
 
@@ -1579,6 +1762,7 @@ impl<'a> Worker<'a> {
         config: &'a ModelConfig,
         frontend: &'a crate::frontend::Frontend,
         stop: &'a AtomicBool,
+        frontend_preparing: &'a AtomicUsize,
         metrics: &'a super::metrics::Metrics,
         scheduler: RequestScheduler,
         receiver: mpsc::Receiver<Vec<Incoming>>,
@@ -1588,14 +1772,20 @@ impl<'a> Worker<'a> {
             config,
             frontend,
             stop,
+            frontend_preparing,
             metrics,
             scheduler,
             receiver,
             queue_capacity,
             store: None,
+            store_uses_copy_gate: false,
+            copy_gate: None,
             deferred_stores: Vec::new(),
             store_progress: 0,
             deferred_copyouts: Vec::new(),
+            deferred_idle_stores: Vec::new(),
+            idle_since: None,
+            idle_quiescence: IDLE_COPYOUT_QUIESCENCE,
             copyout_resources: None,
             exports: HashMap::new(),
             pending: VecDeque::with_capacity(queue_capacity),
@@ -1608,6 +1798,7 @@ impl<'a> Worker<'a> {
             image_preparation: None,
             preparing_image: None,
             image_preparation_cursor: 0,
+            elastic: None,
             can_toggle_grammar_in_place: config.speculative_widths.is_empty()
                 || sampling_graphs_bind_grammar_enabled(config),
         }
@@ -1627,10 +1818,14 @@ impl<'a> Worker<'a> {
             }
             progress |= self.publish()?;
             progress |= self.service_store()?;
-            let (step, planned) = self.plan()?;
-            progress |= planned;
-            if let Some(step) = step {
-                progress |= self.submit(executor, &step)?;
+            let (elastic_progress, pause_plan) = self.service_elastic(executor)?;
+            progress |= elastic_progress;
+            if !pause_plan {
+                let (step, planned) = self.plan()?;
+                progress |= planned;
+                if let Some(step) = step {
+                    progress |= self.submit(executor, &step)?;
+                }
             }
             if progress {
                 self.metrics.scheduler(self.scheduler.stats());
@@ -1671,7 +1866,23 @@ impl<'a> Worker<'a> {
                     self.scheduler.assert_idle()?;
                     let wait = self.idle_wait();
                     match self.receiver.recv_timeout(wait) {
-                        Ok(request) => self.enqueue(request),
+                        Ok(request) => {
+                            let idle_before = self.active.iter().all(Option::is_none)
+                                && self.parked.is_empty();
+                            self.enqueue(request);
+                            if idle_before {
+                                let mut coalesced = Vec::new();
+                                coalesce_idle_intake(
+                                    &self.receiver,
+                                    self.frontend_preparing,
+                                    IDLE_INTAKE_COALESCE,
+                                    |more| coalesced.push(more),
+                                );
+                                for more in coalesced {
+                                    self.enqueue(more);
+                                }
+                            }
+                        }
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                     }
@@ -1714,6 +1925,514 @@ impl<'a> Worker<'a> {
         self.store = store;
     }
 
+    fn set_copy_gate(&mut self, gate: Option<Arc<crate::offload::CopyEngineGate>>) {
+        self.store_uses_copy_gate = gate.is_some();
+        self.copy_gate = gate;
+    }
+
+    #[cfg(test)]
+    fn set_store_uses_copy_gate(&mut self, gated: bool) {
+        self.store_uses_copy_gate = gated;
+        if !gated {
+            if let Some(gate) = &self.copy_gate {
+                gate.set_outbound_paused(false);
+            }
+            self.copy_gate = None;
+        }
+    }
+
+    fn flush_deferred_idle_stores_for_shutdown(&mut self) -> Vec<crate::cache::CheckpointId> {
+        let Some(store) = self.store.as_mut() else {
+            self.deferred_idle_stores.clear();
+            return Vec::new();
+        };
+        let mut pinned = Vec::new();
+        let mut seen = HashSet::new();
+        let mut to_flush = Vec::new();
+        for publication in self.scheduler.take_publications() {
+            if seen.insert(publication.id) {
+                to_flush.push(publication);
+            }
+        }
+        for id in std::mem::take(&mut self.deferred_idle_stores) {
+            if seen.insert(id)
+                && let Some(publication) = self.scheduler.publication(id)
+            {
+                to_flush.push(publication);
+            }
+        }
+        for mut publication in to_flush {
+            let c = publication.key.consumed_tokens;
+            publication.prefill_saved_ns = estimated_prefill_saved_ns(
+                &self.scheduler,
+                c as usize,
+                0,
+                c,
+                false,
+                &[],
+                &[],
+                self.prefill_rate,
+            );
+            for evicted in self.scheduler.compacted_ancestors(publication.id) {
+                store.compacted(evicted, publication.key);
+            }
+            if self.scheduler.pin_checkpoint(publication.id).is_err() {
+                continue;
+            }
+            match store.store(&publication) {
+                Ok(outcome) => {
+                    self.metrics.host_store_outcome(outcome);
+                    if outcome == flare_selene::StoreOutcome::Queued {
+                        pinned.push(publication.id);
+                    } else {
+                        let _ = self.scheduler.unpin_checkpoint(publication.id);
+                    }
+                }
+                Err(_) => {
+                    let _ = self.scheduler.unpin_checkpoint(publication.id);
+                }
+            }
+        }
+        self.metrics.store(store.stats());
+        pinned
+    }
+
+    fn attach_elastic(
+        &mut self,
+        manifest: Option<&crate::execution::ElasticManifest>,
+        world_size: usize,
+        copy_gate: Option<Arc<crate::offload::CopyEngineGate>>,
+    ) {
+        let Some(manifest) = manifest else {
+            return;
+        };
+        let config = crate::scheduler::elastic::ElasticConfig::from_env();
+        let controller =
+            crate::scheduler::elastic::ElasticGoodputController::new(manifest, config);
+        let active = controller.current_slots();
+        let kv_bands = controller.kv_bands_active_for(active);
+        let target = controller.last_goodput_target_slots();
+        let band_quantum = manifest
+            .bands
+            .iter()
+            .map(|b| b.slot_end.saturating_sub(b.slot_start))
+            .filter(|&w| w > 0)
+            .min()
+            .unwrap_or(1);
+        let max_grow_slots_per_tick = resolve_elastic_max_grow_slots_per_tick(band_quantum);
+        self.metrics.elastic_state(active, kv_bands, target);
+        self.elastic = Some(ElasticRuntime {
+            controller,
+            world_size: world_size.max(1),
+            num_experts: manifest.num_experts,
+            max_grow_slots_per_tick,
+            copy_gate,
+            pending_transition: None,
+            last_eval_ns: 0,
+            last_store_bytes_in: 0,
+        });
+    }
+
+    fn clear_blocked_incoming(&mut self) {
+        for incoming in self.pending.iter_mut() {
+            incoming.blocked = None;
+        }
+        for (incoming, _) in self.parked.iter_mut() {
+            incoming.blocked = None;
+        }
+    }
+
+    fn execute_elastic_shrink(
+        &mut self,
+        executor: &mut RankExecutor,
+        elastic: &mut ElasticRuntime,
+        target_slots: u32,
+    ) -> Result<bool> {
+        let current = elastic.controller.current_slots();
+        if target_slots >= current {
+            return Ok(false);
+        }
+        executor.shrink_expert_slots(target_slots)?;
+        let band_count = self.scheduler.elastic_bands().len();
+        for idx in 0..band_count {
+            let band = &self.scheduler.elastic_bands()[idx];
+            if band.slot_start >= target_slots {
+                match band.state {
+                    crate::scheduler::elastic::BandState::ExpertsOwned => {
+                        self.scheduler.unlock_elastic_band(idx);
+                    }
+                    crate::scheduler::elastic::BandState::DrainingForExperts => {
+                        self.scheduler.cancel_drain_elastic_band(idx);
+                    }
+                    crate::scheduler::elastic::BandState::KvOwned => {}
+                }
+            }
+        }
+        elastic.controller.set_current_slots(target_slots);
+        self.clear_blocked_incoming();
+        let kv_bands = elastic.controller.kv_bands_active_for(target_slots);
+        self.metrics.elastic_transition(true);
+        if let Some(gate) = elastic.copy_gate.as_deref() {
+            let active_count = self.scheduler.active_kv_demand().0;
+            gate.set_elastic_cold_decode_pacing(should_enable_elastic_cold_decode_pacing(
+                target_slots,
+                elastic.num_experts,
+                active_count,
+            ));
+        }
+        self.metrics.elastic_state(
+            target_slots,
+            kv_bands,
+            elastic.controller.last_goodput_target_slots(),
+        );
+        Ok(true)
+    }
+
+    fn execute_elastic_grow(
+        &mut self,
+        executor: &mut RankExecutor,
+        elastic: &mut ElasticRuntime,
+        target_slots: u32,
+    ) -> Result<bool> {
+        let current = elastic.controller.current_slots();
+        if target_slots <= current {
+            return Ok(false);
+        }
+        // Re-verify maximal contiguous prefix of completely drained bands starting at `current`.
+        let mut ready_slots = current;
+        let mut ready_indices = Vec::new();
+        loop {
+            let next = self
+                .scheduler
+                .elastic_bands()
+                .iter()
+                .enumerate()
+                .find(|(_, band)| {
+                    band.slot_start == ready_slots
+                        && band.slot_end <= target_slots
+                        && band.state == crate::scheduler::elastic::BandState::DrainingForExperts
+                })
+                .map(|(idx, band)| (idx, band.slot_end));
+            let Some((idx, slot_end)) = next else {
+                break;
+            };
+            if self.scheduler.band_occupied_pages(idx) != 0 {
+                break;
+            }
+            ready_indices.push(idx);
+            ready_slots = slot_end;
+        }
+        if ready_slots <= current {
+            return Ok(false);
+        }
+        for idx in ready_indices {
+            self.scheduler.finish_drain_elastic_band(idx)?;
+        }
+        executor.grow_expert_slots(ready_slots)?;
+        elastic.controller.set_current_slots(ready_slots);
+        let kv_bands = elastic.controller.kv_bands_active_for(ready_slots);
+        self.metrics.elastic_transition(false);
+        if let Some(gate) = elastic.copy_gate.as_deref() {
+            let active_count = self.scheduler.active_kv_demand().0;
+            gate.set_elastic_cold_decode_pacing(should_enable_elastic_cold_decode_pacing(
+                ready_slots,
+                elastic.num_experts,
+                active_count,
+            ));
+        }
+        self.metrics.elastic_state(
+            ready_slots,
+            kv_bands,
+            elastic.controller.last_goodput_target_slots(),
+        );
+        Ok(true)
+    }
+
+    /// Service the online goodput crossover controller and elastic VMM band state machine.
+    /// Returns `(made_progress, pause_new_submissions)`.
+    fn service_elastic(&mut self, executor: &mut RankExecutor) -> Result<(bool, bool)> {
+        let Some(mut elastic) = self.elastic.take() else {
+            return Ok((false, false));
+        };
+        let outcome = self.service_elastic_inner(executor, &mut elastic);
+        self.elastic = Some(elastic);
+        outcome
+    }
+
+    fn service_elastic_inner(
+        &mut self,
+        executor: &mut RankExecutor,
+        elastic: &mut ElasticRuntime,
+    ) -> Result<(bool, bool)> {
+        use crate::scheduler::elastic::{BandState, ElasticDecision, ElasticDemand};
+
+        // 1. Complete any pending GPU slot transition once in-flight steps drain.
+        if let Some((is_shrink, target_slots)) = elastic.pending_transition {
+            if executor.outstanding() > 0 {
+                return Ok((false, true));
+            }
+            elastic.pending_transition = None;
+            let moved = if is_shrink {
+                self.execute_elastic_shrink(executor, elastic, target_slots)?
+            } else {
+                self.execute_elastic_grow(executor, elastic, target_slots)?
+            };
+            return Ok((moved, false));
+        }
+
+        let now_ns = super::observation::monotonic_ns();
+        let has_blocked = self.pending.iter().any(|inc| inc.blocked.is_some())
+            || self.parked.iter().any(|(inc, _)| inc.blocked.is_some());
+        let any_draining = self
+            .scheduler
+            .elastic_bands()
+            .iter()
+            .any(|band| band.state == BandState::DrainingForExperts);
+        const EVAL_INTERVAL_NS: u64 = 250_000_000; // 250 ms normal cadence; instant when blocked
+        if !has_blocked
+            && !any_draining
+            && elastic.last_eval_ns != 0
+            && now_ns.saturating_sub(elastic.last_eval_ns) < EVAL_INTERVAL_NS
+        {
+            return Ok((false, false));
+        }
+        elastic.last_eval_ns = now_ns;
+
+        // 2. Refresh live Selene per-GPU KV bandwidth when real transfers have completed.
+        if let Some(store) = self.store.as_ref() {
+            let stats = store.stats();
+            if stats.bytes_in > elastic.last_store_bytes_in {
+                elastic.last_store_bytes_in = stats.bytes_in;
+                elastic
+                    .controller
+                    .observe_selene_bandwidth(stats.inbound_rate / elastic.world_size as f64);
+            }
+        }
+
+        // 3. Build instantaneous demand snapshot across active + queued requests.
+        let (active_count, mut total_kv_tokens, mut max_request_kv_tokens, mut waiting_prefill_tokens) =
+            self.scheduler.active_kv_demand();
+        let mut total_concurrency = active_count;
+        let page_tokens = self.config.contract.cache.page_tokens as u64;
+        let max_seq = self.config.limits.max_sequence_tokens as u64;
+        for incoming in self
+            .pending
+            .iter()
+            .chain(self.parked.iter().map(|(inc, _)| inc))
+        {
+            total_concurrency += 1;
+            let prompt_len = incoming.prompt.tokens.len() as u64;
+            let req_kv = prompt_len.saturating_add(page_tokens).min(max_seq);
+            total_kv_tokens = total_kv_tokens.saturating_add(req_kv);
+            max_request_kv_tokens = max_request_kv_tokens.max(req_kv);
+            waiting_prefill_tokens = waiting_prefill_tokens.saturating_add(prompt_len);
+        }
+        let decode_width = self.config.speculative_widths.last().copied().unwrap_or(1) as u64;
+        let demand = ElasticDemand {
+            total_concurrency,
+            active_concurrency: active_count,
+            max_concurrency: self.config.limits.max_active,
+            total_kv_tokens,
+            max_request_kv_tokens,
+            waiting_prefill_tokens,
+            active_decode_budget_tokens: (active_count as u64).saturating_mul(decode_width),
+            mean_output_tokens_override: None,
+        };
+
+        let mut progress = false;
+        let current_slots = elastic.controller.current_slots();
+        if let Some(gate) = elastic.copy_gate.as_deref() {
+            let cold_decode_pacing = should_enable_elastic_cold_decode_pacing(
+                current_slots,
+                elastic.num_experts,
+                active_count,
+            );
+            gate.set_elastic_cold_decode_pacing(cold_decode_pacing);
+        }
+        let decision = elastic.controller.evaluate(&demand, now_ns);
+        let goodput_target = match decision {
+            ElasticDecision::Hold { goodput_target_slots }
+            | ElasticDecision::Shrink { goodput_target_slots, .. }
+            | ElasticDecision::Grow { goodput_target_slots, .. } => goodput_target_slots,
+        };
+        self.metrics.elastic_state(
+            current_slots,
+            elastic.controller.kv_bands_active_for(current_slots),
+            goodput_target,
+        );
+
+        match decision {
+            ElasticDecision::Shrink { target_slots, .. } => {
+                // Cancel any active drains first so those KV pages return immediately.
+                let band_count = self.scheduler.elastic_bands().len();
+                for idx in 0..band_count {
+                    if self.scheduler.elastic_bands()[idx].state == BandState::DrainingForExperts {
+                        self.scheduler.cancel_drain_elastic_band(idx);
+                        progress = true;
+                    }
+                }
+                if progress {
+                    self.clear_blocked_incoming();
+                }
+                if executor.outstanding() == 0 {
+                    progress |= self.execute_elastic_shrink(executor, elastic, target_slots)?;
+                    return Ok((progress, false));
+                }
+                elastic.pending_transition = Some((true, target_slots));
+                return Ok((progress, true));
+            }
+            ElasticDecision::Grow { target_slots, .. } => {
+                let band_count = self.scheduler.elastic_bands().len();
+                for idx in 0..band_count {
+                    let (slot_start, slot_end, state) = {
+                        let b = &self.scheduler.elastic_bands()[idx];
+                        (b.slot_start, b.slot_end, b.state)
+                    };
+                    if slot_start >= current_slots && slot_end <= target_slots {
+                        if state == BandState::KvOwned {
+                            self.scheduler.begin_drain_elastic_band(idx, now_ns)?;
+                            progress = true;
+                        }
+                    } else if slot_end > target_slots && state == BandState::DrainingForExperts {
+                        self.scheduler.cancel_drain_elastic_band(idx);
+                        self.clear_blocked_incoming();
+                        progress = true;
+                    }
+                }
+            }
+            ElasticDecision::Hold { goodput_target_slots } => {
+                // If demand rose above a draining band, abort its drain immediately so KV stays responsive.
+                let band_count = self.scheduler.elastic_bands().len();
+                for idx in 0..band_count {
+                    let (slot_end, state) = {
+                        let b = &self.scheduler.elastic_bands()[idx];
+                        (b.slot_end, b.state)
+                    };
+                    if state == BandState::DrainingForExperts && slot_end > goodput_target_slots {
+                        self.scheduler.cancel_drain_elastic_band(idx);
+                        self.clear_blocked_incoming();
+                        progress = true;
+                    }
+                }
+            }
+        }
+
+        // 4. Advance any active band drains in contiguous reclaim order (lowest `slot_start` /
+        // highest `kv_pages` first): relocate warm cached + active KV pages via GPU DtoD copy
+        // before falling back to cache eviction or straggler preemption.
+        let band_count = self.scheduler.elastic_bands().len();
+        for idx in (0..band_count).rev() {
+            if self.scheduler.elastic_bands()[idx].state != BandState::DrainingForExperts {
+                continue;
+            }
+            let plan = self.scheduler.plan_relocate_elastic_band(idx)?;
+            if !plan.is_empty() {
+                if executor.outstanding() > 0 {
+                    // Pause new submissions so in-flight GPU steps drain (~15 ms) before DtoD copy.
+                    return Ok((progress, true));
+                }
+                if !plan.copies.is_empty() {
+                    executor.relocate_kv_pages(&plan.copies)?;
+                }
+                let copied = plan.relocated_pages() as u64;
+                let affected_slots = self.scheduler.commit_relocate_elastic_band(plan)?;
+                if let Some(inputs) = self.inputs.as_mut() {
+                    for slot in affected_slots {
+                        inputs.invalidate_page_table_slot(slot);
+                    }
+                }
+                if copied > 0 {
+                    self.metrics.elastic_relocated_kv_pages(copied);
+                }
+                progress = true;
+            } else if executor.outstanding() > 0
+                && self.scheduler.band_has_inflight_relocatable(idx)
+            {
+                // Under 2-deep pipelining an actively decoding request may always have `pending > 0`;
+                // briefly pause new submissions so its in-flight frames finish and its pages can
+                // relocate without preemption.
+                return Ok((progress, true));
+            }
+            // Fall back to evicting unpinned cached checkpoints ONLY when the band still holds
+            // pages AND lower free pages are exhausted (cannot relocate without freeing space).
+            let band_start = self.scheduler.elastic_bands()[idx].kv_pages.start;
+            if self.scheduler.band_occupied_pages(idx) > 0
+                && !self.scheduler.has_free_page_below(band_start)
+            {
+                let (evicted, swapped_slots) = self.scheduler.evict_band_cache_pages(idx)?;
+                if let Some(inputs) = self.inputs.as_mut() {
+                    for slot in swapped_slots {
+                        inputs.invalidate_page_table_slot(slot);
+                    }
+                }
+                if evicted > 0 {
+                    progress = true;
+                }
+            }
+        }
+        // Reclaim contiguously upward starting from `current_slots` (Band 0 -> Band 1 -> ...).
+        let mut scan_slots = current_slots;
+        let mut drained_band_ends = Vec::new();
+        let mut blocking_band: Option<(usize, usize)> = None;
+        loop {
+            let next = self
+                .scheduler
+                .elastic_bands()
+                .iter()
+                .enumerate()
+                .find(|(_, band)| {
+                    band.slot_start == scan_slots
+                        && band.state == BandState::DrainingForExperts
+                })
+                .map(|(idx, band)| (idx, band.slot_end));
+            let Some((idx, slot_end)) = next else {
+                break;
+            };
+            let occupied = self.scheduler.band_occupied_pages(idx);
+            if occupied == 0 {
+                drained_band_ends.push(slot_end);
+                scan_slots = slot_end;
+            } else {
+                blocking_band = Some((idx, occupied));
+                break;
+            }
+        }
+        let is_busy = active_count > 0
+            || !self.pending.is_empty()
+            || !self.parked.is_empty()
+            || self.frontend_preparing.load(Ordering::Acquire) > 0;
+        let ready_slots = bounded_elastic_grow_slots(
+            current_slots,
+            &drained_band_ends,
+            elastic.max_grow_slots_per_tick,
+            is_busy,
+        );
+        if ready_slots > current_slots {
+            if executor.outstanding() == 0 {
+                progress |= self.execute_elastic_grow(executor, elastic, ready_slots)?;
+                return Ok((progress, false));
+            }
+            elastic.pending_transition = Some((false, ready_slots));
+            return Ok((progress, true));
+        }
+        if let Some((idx, occupied)) = blocking_band {
+            let total = self.scheduler.band_total_pages(idx);
+            let draining_since = self.scheduler.elastic_bands()[idx]
+                .draining_since_ns
+                .unwrap_or(now_ns);
+            let lower_free = self.scheduler.free_page_count();
+            if total > 0
+                && occupied.saturating_mul(20) < total
+                && lower_free >= occupied
+                && now_ns.saturating_sub(draining_since) >= elastic.controller.straggler_hold_ns()
+                && self.scheduler.evict_straggler_requests_in_band(idx)? > 0
+            {
+                progress = true;
+            }
+        }
+        Ok((progress, false))
+    }
+
     /// Queue arriving requests, starting each one's pool lookup so its answer is
     /// ready by admission.
     fn enqueue(&mut self, mut requests: Vec<Incoming>) {
@@ -1733,7 +2452,20 @@ impl<'a> Worker<'a> {
     }
 
     fn close_store(&mut self, shutdown: &mut Shutdown) {
+        if let Some(gate) = &self.copy_gate {
+            gate.set_outbound_paused(false);
+        }
+        let shutdown_pinned = if shutdown.drained && !self.deferred_idle_stores.is_empty() {
+            self.flush_deferred_idle_stores_for_shutdown()
+        } else {
+            Vec::new()
+        };
         close_store(self.store.take(), shutdown);
+        if shutdown.drained {
+            for id in shutdown_pinned {
+                let _ = self.scheduler.unpin_checkpoint(id);
+            }
+        }
     }
 
     fn clear_active_slot(&mut self, slot: usize) -> Option<Active<'a>> {
@@ -2259,6 +2991,24 @@ impl<'a> Worker<'a> {
         self.metrics
             .progress(prefill, generated.len(), accepted, draft_rounds,
                 verification_drafts, verification_rounds);
+        if let Some(elastic) = self.elastic.as_mut()
+            && let Some(step_ns) = crate::scheduler::observed_duration_ns(completion.timing)
+            && step_ns > 0
+        {
+            let secs = step_ns as f64 * 1e-9;
+            let active_slots = elastic.controller.current_slots();
+            if prefill > 0 && generated.is_empty() {
+                elastic
+                    .controller
+                    .observe_prefill(active_slots, prefill as f64 / secs);
+            } else if !generated.is_empty() && prefill == 0 {
+                elastic.controller.observe_decode(
+                    active_slots,
+                    measured_step.lanes.len(),
+                    generated.len() as f64 / secs,
+                );
+            }
+        }
         self.metrics.replay_completed(completed_at_ns, completion.timing, prefill);
         if prefill > 0 && self.store.is_some() {
             self.observe_prefill_rate(&measured_step, prefill, completion.timing);
@@ -2486,6 +3236,11 @@ impl<'a> Worker<'a> {
                 if stop {
                     let live = self.scheduler.request(token.request)?;
                     let skipped = burst_counts[slot].saturating_sub(positions[slot] as u32);
+                    let finished_generated = request.carried.generated_tokens
+                        + live.generated_tokens.saturating_sub(skipped);
+                    if let Some(elastic) = self.elastic.as_mut() {
+                        elastic.controller.observe_output_tokens(finished_generated);
+                    }
                     request
                         .incoming
                         .emit_finished(GenerationEvent::Finished {
@@ -2493,8 +3248,7 @@ impl<'a> Worker<'a> {
                                 .carried
                                 .prompt_tokens
                                 .unwrap_or(live.prompt_tokens),
-                            generated_tokens: request.carried.generated_tokens
-                                + live.generated_tokens.saturating_sub(skipped),
+                            generated_tokens: finished_generated,
                             reused_prompt_tokens: request
                                 .carried
                                 .reused_prompt_tokens
@@ -2928,6 +3682,11 @@ impl<'a> Worker<'a> {
                                 .last_token
                                 .is_some_and(|token| self.config.eos_token_ids.contains(&token));
                         let reason = if user_stop || eos { "stop" } else { "length" };
+                        if let Some(elastic) = self.elastic.as_mut() {
+                            elastic
+                                .controller
+                                .observe_output_tokens(request.carried.generated_tokens + generated);
+                        }
                         request
                             .incoming
                             .emit_finished(GenerationEvent::Finished {
@@ -3410,11 +4169,12 @@ impl<'a> Worker<'a> {
                     .fetch_add(1, Ordering::Relaxed);
             }
         }
+        let next_for_idle = next_admission(&self.scheduler, &self.parked, &self.pending);
         let resources = CopyoutResources {
             completed: self.scheduler.completed(),
             scheduler: self.scheduler.stats(),
             exports: self.exports.len(),
-            next: next_admission(&self.scheduler, &self.parked, &self.pending)
+            next: next_for_idle
                 .map(|next| (next.prompt_tokens, next.max_new_tokens, next.growable)),
         };
         let retry_copyouts = retry || progress || self.copyout_resources != Some(resources);
@@ -3435,6 +4195,94 @@ impl<'a> Worker<'a> {
                 }
             }
         }
+        let store_stats_now = store.stats();
+        let active_requests = resources.scheduler.active_requests;
+        if active_requests > 0 {
+            self.idle_since = None;
+        }
+        let mode = if !self.store_uses_copy_gate {
+            CopyoutDeferral::FlushAll
+        } else if pending.list.is_empty()
+            && self.deferred_idle_stores.is_empty()
+            && store_stats_now.outbound_in_flight == 0
+        {
+            self.idle_since = None;
+            CopyoutDeferral::Defer
+        } else {
+            let mut protected = Vec::with_capacity(
+                self.deferred_idle_stores
+                    .len()
+                    .saturating_add(pending.list.len()),
+            );
+            protected.extend_from_slice(&self.deferred_idle_stores);
+            for item in &pending.list {
+                if !protected.contains(&item.publication.id) {
+                    protected.push(item.publication.id);
+                }
+            }
+            copyout_deferral_mode(
+                &self.scheduler,
+                self.scheduler.active_kv_page_capacity(),
+                self.config.limits.snapshots as usize,
+                &self.parked,
+                &self.pending,
+                next_for_idle,
+                &protected,
+                &mut self.idle_since,
+                self.idle_quiescence,
+            )
+        };
+        let pause_outbound = mode == CopyoutDeferral::Defer
+            && active_requests > 0
+            && store_stats_now.inbound_in_flight == 0
+            && resources.scheduler.inbound_waiting == 0;
+        if let Some(gate) = &self.copy_gate {
+            gate.set_outbound_paused(pause_outbound);
+        }
+        match mode {
+            CopyoutDeferral::FlushAll => {
+                for id in std::mem::take(&mut self.deferred_idle_stores) {
+                    if !pending.at.contains_key(&id)
+                        && !seen_waiting.contains(&id)
+                        && let Some(publication) = self.scheduler.publication(id)
+                    {
+                        pending.claim(publication, None, true);
+                    }
+                }
+            }
+            CopyoutDeferral::Defer => {
+                self.deferred_idle_stores
+                    .retain(|id| self.scheduler.publication(*id).is_some());
+                for item in pending.list.drain(..) {
+                    if !self.deferred_idle_stores.contains(&item.publication.id) {
+                        self.deferred_idle_stores.push(item.publication.id);
+                    }
+                }
+                pending.at.clear();
+            }
+            CopyoutDeferral::DripIdleOne => {
+                self.deferred_idle_stores
+                    .retain(|id| self.scheduler.publication(*id).is_some());
+                for item in pending.list.drain(..) {
+                    if !self.deferred_idle_stores.contains(&item.publication.id) {
+                        self.deferred_idle_stores.push(item.publication.id);
+                    }
+                }
+                pending.at.clear();
+                if store_stats_now.outbound_in_flight == 0 {
+                    while !self.deferred_idle_stores.is_empty() {
+                        let id = self.deferred_idle_stores.remove(0);
+                        if seen_waiting.contains(&id) {
+                            continue;
+                        }
+                        if let Some(publication) = self.scheduler.publication(id) {
+                            pending.claim(publication, None, true);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         for PendingStore {
             mut publication,
             prior_retry,
@@ -3451,7 +4299,7 @@ impl<'a> Worker<'a> {
                 continue;
             }
             let next = next_admission(&self.scheduler, &self.parked, &self.pending);
-            if !self.scheduler.export_fits(publication.id, next) {
+            if !self.scheduler.export_allowed_for_offload(publication.id, next) {
                 if !prev_deferred_copyouts.contains(&publication.id) {
                     self.metrics
                         .copyout_headroom_deferrals
@@ -3660,6 +4508,78 @@ impl<'a> Worker<'a> {
                 request.fail(error.clone());
             }
         }
+    }
+}
+
+impl Drop for Worker<'_> {
+    fn drop(&mut self) {
+        if let Some(gate) = &self.copy_gate {
+            gate.set_outbound_paused(false);
+        }
+    }
+}
+
+/// Minimum continuous idle duration (`active_requests == 0`) on a copy-gated PCIe
+/// host before deferred checkpoints begin dripping out to host DRAM/Optane.
+/// Avoids dumping multi-GiB `Direction::Out` bursts across 1–20 ms inter-request
+/// gaps while still draining cleanly during idle windows and settle waits.
+const IDLE_COPYOUT_QUIESCENCE: std::time::Duration = std::time::Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyoutDeferral {
+    /// Submit all pending and deferred checkpoints immediately (non-copy-gated
+    /// host, real VRAM/snapshot pressure, or blocked/preempted admission).
+    FlushAll,
+    /// Defer `Direction::Out` write-through while VRAM/snapshot headroom stays
+    /// comfortable (`> 25%` free+exported-reclaimable) during active execution
+    /// or brief `< IDLE_COPYOUT_QUIESCENCE` idle gaps.
+    Defer,
+    /// Idle quiescence elapsed with comfortable headroom: drip at most 1 deferred
+    /// checkpoint at a time while `outbound_in_flight == 0`.
+    DripIdleOne,
+}
+
+/// Decides whether a copy-gated PCIe host should defer eager `Direction::Out`
+/// write-through, drip a single checkpoint during an idle window, or flush all
+/// deferred checkpoints immediately under genuine VRAM/snapshot pressure.
+#[allow(clippy::too_many_arguments)]
+fn copyout_deferral_mode(
+    scheduler: &RequestScheduler,
+    total_pages: usize,
+    total_snapshots: usize,
+    parked: &VecDeque<(Incoming, Parked<'_>)>,
+    pending: &VecDeque<Incoming>,
+    next: Option<crate::scheduler::NextAdmission>,
+    protected: &[crate::cache::CheckpointId],
+    idle_since: &mut Option<std::time::Instant>,
+    idle_quiescence: std::time::Duration,
+) -> CopyoutDeferral {
+    if !parked.is_empty() || pending.iter().any(|incoming| incoming.blocked.is_some()) {
+        *idle_since = None;
+        return CopyoutDeferral::FlushAll;
+    }
+    let (available_pages, available_snapshots) =
+        scheduler.available_headroom_protecting(protected);
+    let decode_growth = scheduler.decode_growth_pages();
+    let next_pages = next.map_or(0, |n| scheduler.next_admission_pages(n));
+    let next_snapshots = usize::from(next.is_some());
+    let pages_after = available_pages.saturating_sub(decode_growth.saturating_add(next_pages));
+    let snapshots_after = available_snapshots.saturating_sub(next_snapshots);
+    if pages_after.saturating_mul(4) <= total_pages
+        || (total_snapshots > 0 && snapshots_after.saturating_mul(4) <= total_snapshots)
+    {
+        *idle_since = None;
+        return CopyoutDeferral::FlushAll;
+    }
+    if scheduler.stats().active_requests > 0 {
+        *idle_since = None;
+        return CopyoutDeferral::Defer;
+    }
+    let started = *idle_since.get_or_insert_with(std::time::Instant::now);
+    if started.elapsed() < idle_quiescence {
+        CopyoutDeferral::Defer
+    } else {
+        CopyoutDeferral::DripIdleOne
     }
 }
 
@@ -5558,6 +6478,102 @@ mod tests {
         );
 
         peer_handle.join().unwrap();
+    }
+
+    #[test]
+    fn idle_intake_coalescing_zero_wait_solo_and_batches_concurrent_siblings() {
+        // 1. Solo request (`frontend_preparing == 0`) exits immediately with ~0 wait.
+        let (_tx0, rx0) = mpsc::sync_channel::<u32>(8);
+        let inflight0 = AtomicUsize::new(0);
+        let t0 = std::time::Instant::now();
+        let mut got0 = Vec::new();
+        coalesce_idle_intake(&rx0, &inflight0, std::time::Duration::from_millis(50), |v| {
+            got0.push(v);
+        });
+        assert!(got0.is_empty());
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(5),
+            "solo request must not wait in idle intake coalescing"
+        );
+
+        // 2. Concurrent sibling still preparing (`inflight == 1`) arrives 2 ms later ->
+        //    coalesced into the same batch and exits promptly before the 50 ms cap.
+        let (tx1, rx1) = mpsc::sync_channel::<u32>(8);
+        let inflight1 = Arc::new(AtomicUsize::new(1));
+        let inflight1_bg = Arc::clone(&inflight1);
+        let sibling = thread::spawn(move || {
+            thread::sleep(std::time::Duration::from_millis(2));
+            inflight1_bg.fetch_sub(1, Ordering::Release);
+            tx1.send(2).unwrap();
+        });
+        let t1 = std::time::Instant::now();
+        let mut got1 = vec![1u32];
+        coalesce_idle_intake(&rx1, &inflight1, std::time::Duration::from_millis(400), |v| {
+            got1.push(v);
+        });
+        sibling.join().unwrap();
+        assert_eq!(got1, vec![1, 2]);
+        assert!(
+            t1.elapsed() < std::time::Duration::from_millis(200),
+            "coalescing must exit immediately once sibling finishes preparing (took {:?})",
+            t1.elapsed()
+        );
+
+        // 3. Aborted sibling drops `inflight` to 0 without sending -> exits promptly on poll slice.
+        let (_tx2, rx2) = mpsc::sync_channel::<u32>(8);
+        let inflight2 = Arc::new(AtomicUsize::new(1));
+        let inflight2_bg = Arc::clone(&inflight2);
+        let aborted = thread::spawn(move || {
+            thread::sleep(std::time::Duration::from_millis(2));
+            inflight2_bg.fetch_sub(1, Ordering::Release);
+        });
+        let t2 = std::time::Instant::now();
+        let mut got2 = Vec::new();
+        coalesce_idle_intake(&rx2, &inflight2, std::time::Duration::from_millis(400), |v| {
+            got2.push(v);
+        });
+        aborted.join().unwrap();
+        assert!(got2.is_empty());
+        assert!(
+            t2.elapsed() < std::time::Duration::from_millis(200),
+            "aborted sibling must wake coalescing early (took {:?})",
+            t2.elapsed()
+        );
+
+        // 4. Slow sibling exceeding budget is bounded by `budget` (5 ms).
+        let (_tx3, rx3) = mpsc::sync_channel::<u32>(8);
+        let inflight3 = AtomicUsize::new(1);
+        let t3 = std::time::Instant::now();
+        coalesce_idle_intake(&rx3, &inflight3, IDLE_INTAKE_COALESCE, |_| {});
+        assert!(
+            t3.elapsed() >= std::time::Duration::from_millis(4)
+                && t3.elapsed() < std::time::Duration::from_millis(150),
+            "slow sibling wait must be bounded by IDLE_INTAKE_COALESCE ({:?})",
+            t3.elapsed()
+        );
+    }
+
+    #[test]
+    fn bounded_elastic_grow_caps_per_tick_under_load_and_jumps_full_when_idle() {
+        let ends: Vec<u32> = (25..=64).collect();
+        assert_eq!(bounded_elastic_grow_slots(24, &ends, 1, true), 25);
+        assert_eq!(bounded_elastic_grow_slots(24, &ends, 2, true), 26);
+        assert_eq!(bounded_elastic_grow_slots(24, &ends, 1, false), 64);
+        assert_eq!(bounded_elastic_grow_slots(24, &[], 1, true), 24);
+        let coarse_ends = [48, 64, 80, 96];
+        assert_eq!(bounded_elastic_grow_slots(32, &coarse_ends, 1, true), 48);
+        assert_eq!(bounded_elastic_grow_slots(32, &coarse_ends, 16, true), 48);
+        assert_eq!(bounded_elastic_grow_slots(32, &coarse_ends, 32, true), 64);
+        assert_eq!(bounded_elastic_grow_slots(32, &coarse_ends, 16, false), 96);
+    }
+
+    #[test]
+    fn elastic_cold_decode_pacing_fires_below_num_experts_including_s_max_and_mixed_prefill() {
+        assert!(should_enable_elastic_cold_decode_pacing(60, 64, 1));
+        assert!(should_enable_elastic_cold_decode_pacing(48, 64, 4));
+        assert!(should_enable_elastic_cold_decode_pacing(24, 64, 8));
+        assert!(!should_enable_elastic_cold_decode_pacing(48, 64, 0));
+        assert!(!should_enable_elastic_cold_decode_pacing(64, 64, 16));
     }
 }
 

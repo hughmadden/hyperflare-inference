@@ -214,7 +214,7 @@ impl RequestScheduler {
         })
     }
 
-    pub(super) fn decode_growth_pages(&self) -> usize {
+    pub(crate) fn decode_growth_pages(&self) -> usize {
         self.slots
             .iter()
             .filter_map(|slot| slot.request.as_ref())
@@ -233,6 +233,25 @@ impl RequestScheduler {
                 .saturating_sub(request.reserved_pages.len())
             })
             .fold(0usize, usize::saturating_add)
+    }
+
+    /// Pages needed to admit `next` without prefix reuse (upper bound for headroom checks).
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn next_admission_pages(&self, next: NextAdmission) -> usize {
+        self.admission_pages(next.prompt_tokens, next.max_new_tokens, next.growable, 0)
+    }
+
+    /// Returns `(available_pages, available_snapshots)` that remain free, already
+    /// retiring, or evictable from `PrefixCheckpointCache` without evicting any
+    /// checkpoint in `protected` (e.g. unexported deferred checkpoints). Read-only
+    /// and zero-allocation via `ProjectionScratch`.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn available_headroom_protecting(
+        &self,
+        protected: &[CheckpointId],
+    ) -> (usize, usize) {
+        let reclaimable = self.cache.reclaimable_protecting(protected);
+        self.pending_headroom(&reclaimable)
     }
 
     /// Whether pinning `id` for an export still leaves room for every running
@@ -257,6 +276,38 @@ impl RequestScheduler {
             return false;
         };
         self.projected_fits_after(&reclaimable, need_pages, snapshots)
+    }
+
+    /// Whether pinning `id` for local host copy-out is safe without blocking `next`.
+    ///
+    /// Returns `true` whenever `export_fits(id, next)` holds. When GPU KV is already
+    /// saturated by other active requests so `next` cannot fit even without pinning `id`,
+    /// allows copy-out when either `id` is already pinned by a live request (zero extra
+    /// GPU pages or snapshots locked) or `export_fits(id, None)` holds (active decoders
+    /// retain their growth headroom).
+    pub fn export_allowed_for_offload(
+        &self,
+        id: CheckpointId,
+        next: Option<NextAdmission>,
+    ) -> bool {
+        if self.export_fits(id, next) {
+            return true;
+        }
+        if self.cache.checkpoint(id).is_ok_and(|node| node.pin_count() > 0) {
+            return true;
+        }
+        let Some(next) = next else {
+            return false;
+        };
+        let decode = self.decode_growth_pages();
+        let pages =
+            self.admission_pages(next.prompt_tokens, next.max_new_tokens, next.growable, 0);
+        let unpinned = self.cache.reclaimable_all();
+        if self.projected_fits_after(&unpinned, decode + pages, 1) {
+            // Evicting `id` would immediately admit `next` — defer copy-out so we never block `next`.
+            return false;
+        }
+        self.export_fits(id, None)
     }
 }
 

@@ -424,6 +424,39 @@ impl PersistentWorkerDescriptor {
     }
 }
 
+/// One 2 MiB-aligned elastic expert-cache band double-mapped into upper KV pages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ElasticBandSpec {
+    /// Band identifier from `model_contract.elastic_expert_cache` (highest band yields first).
+    pub band_id: u32,
+    /// Inclusive lower expert slot bound `[slot_start, slot_end)`.
+    pub slot_start: u32,
+    /// Exclusive upper expert slot bound `[slot_start, slot_end)`.
+    pub slot_end: u32,
+    /// Contiguous KV page range `[start, end)` whose physical backing aliases this band.
+    pub kv_pages: std::ops::Range<u32>,
+}
+
+/// Runtime elastic expert-cache descriptor carried on [`ExecutionManifest`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ElasticManifest {
+    pub num_experts: u32,
+    pub min_slots: u32,
+    pub max_slots: u32,
+    /// Active expert slots seeded at startup (`max_slots`, or overridden via `FLARE_ELASTIC_FORCE_SLOTS`).
+    pub initial_active_slots: u32,
+    /// KV bytes per logical page per GPU (used by the goodput crossover controller).
+    pub kv_unit_bytes: u64,
+    /// Logical tokens per KV page.
+    pub page_tokens: u64,
+    /// Unaliased base KV pages available when all bands are expert-owned (`E = max_slots`).
+    pub base_kv_pages: u32,
+    /// Bands ordered in yield order (descending `band_id`, i.e. Band 5, 4, ..., 0).
+    pub bands: Vec<ElasticBandSpec>,
+    /// MoE layer indices owning `elastic.L{layer}.{field}` buffers.
+    pub layers: Vec<u32>,
+}
+
 #[derive(Clone, Debug)]
 pub struct ExecutionManifest {
     pub engram: Option<crate::engram::Binding>,
@@ -433,6 +466,8 @@ pub struct ExecutionManifest {
     pub cache: Option<flare_selene::CacheGeometry>,
     /// Host prefix store resources shared by every rank, present when configured.
     pub offload: Option<crate::offload::Binding>,
+    /// Optional elastic VMM-aliased expert cache bands, present when the core declares them.
+    pub elastic: Option<ElasticManifest>,
     pub abi_version: u32,
     pub completion_token_capacity: usize,
     pub context: usize,

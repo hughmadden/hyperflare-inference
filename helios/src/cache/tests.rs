@@ -1629,3 +1629,89 @@ fn compaction_pressure_ages_out_stale_protected_entry_without_page_evictions() {
     assert!(cache.checkpoint(fresh).is_ok());
     assert!(cache.checkpoint(chain_head).is_ok());
 }
+
+#[test]
+fn relocatable_pages_skips_unready_and_non_request_pinned_checkpoints() {
+    let mut cache = cache();
+    let h1 = history(3, 0);
+    let h2 = history(2, 500);
+    let h3 = history(1, 1000);
+    // Chain 1: ready root [20] -> ready child [21] -> unready leaf [22].
+    let root = created(&mut cache, &h1, &proposal(None, 64, &[20], 0, 0));
+    let child = created(&mut cache, &h1, &proposal(Some(root), 128, &[21], 1, 0));
+    let _unready = created(&mut cache, &h1, &proposal(Some(child), 192, &[22], 2, 5));
+    // Chain 2: ready unpinned checkpoint [23] -> ready request-pinned child [24].
+    let warm = created(&mut cache, &h2, &proposal(None, 64, &[23], 3, 0));
+    let req_child = created(&mut cache, &h2, &proposal(Some(warm), 128, &[24], 4, 0));
+    cache.pin_request(req_child).unwrap();
+    // Chain 3: ready checkpoint [25] that gets retired (pending fence 7).
+    let retiring = created(&mut cache, &h3, &proposal(None, 64, &[25], 5, 0));
+    cache.mark_used(retiring, Fence(7)).unwrap();
+    cache.evict_checkpoint(retiring).unwrap();
+
+    // Before non-request pin: 20, 21, 23, 24 are relocatable; 22 (unready) & 25 (retired) are not.
+    assert_eq!(
+        cache.relocatable_pages_in_range(20..30),
+        vec![PageId(20), PageId(21), PageId(23), PageId(24)]
+    );
+
+    // Non-request pin on `child` (e.g. Selene outbound copy-out) protects BOTH `child` (21)
+    // and its ancestor `root` (20)!
+    cache.pin(child).unwrap();
+    assert_eq!(
+        cache.relocatable_pages_in_range(20..30),
+        vec![PageId(23), PageId(24)]
+    );
+    // Even if `child` also gets a request pin, `pins > request_pins` still blocks relocation.
+    cache.pin_request(child).unwrap();
+    assert_eq!(
+        cache.relocatable_pages_in_range(20..30),
+        vec![PageId(23), PageId(24)]
+    );
+    // Releasing the non-request pin leaves only the request pin (`pins == request_pins`),
+    // making 20 & 21 relocatable again.
+    cache.unpin(child).unwrap();
+    assert_eq!(
+        cache.relocatable_pages_in_range(20..30),
+        vec![PageId(20), PageId(21), PageId(23), PageId(24)]
+    );
+}
+
+#[test]
+fn remap_pages_updates_chains_and_owned_pages_while_preserving_stats() {
+    let mut cache = cache();
+    let h = history(2, 0);
+    let root = created(&mut cache, &h, &proposal(None, 64, &[20], 0, 0));
+    let child = created(&mut cache, &h, &proposal(Some(root), 128, &[21], 1, 0));
+    cache.pin_request(child).unwrap();
+    let before_stats = cache.stats();
+
+    // Non-request pin rejects remap atomically without mutating state.
+    cache.pin(child).unwrap();
+    let mapping = HashMap::from([(PageId(20), PageId(0)), (PageId(21), PageId(1))]);
+    assert!(cache.remap_pages(&mapping).is_err());
+    assert_eq!(cache.page_chain(child).unwrap(), vec![PageId(20), PageId(21)]);
+    assert_eq!(cache.stats(), before_stats);
+    cache.unpin(child).unwrap();
+
+    // Invalid mappings (self-map, out-of-capacity, duplicate dst, already-owned dst) are rejected.
+    for bad in [
+        HashMap::from([(PageId(20), PageId(20))]),
+        HashMap::from([(PageId(20), PageId(32))]),
+        HashMap::from([(PageId(20), PageId(2)), (PageId(21), PageId(2))]),
+        HashMap::from([(PageId(20), PageId(21))]),
+        HashMap::from([(PageId(19), PageId(0))]),
+    ] {
+        assert!(cache.remap_pages(&bad).is_err(), "{bad:?}");
+        assert_eq!(cache.page_chain(child).unwrap(), vec![PageId(20), PageId(21)]);
+        assert_eq!(cache.stats(), before_stats);
+    }
+
+    // Valid remap updates chains, lookup, and owned_pages while preserving stats exactly.
+    cache.remap_pages(&mapping).unwrap();
+    assert_eq!(cache.page_chain(child).unwrap(), vec![PageId(0), PageId(1)]);
+    assert_eq!(cache.lookup(&h).unwrap().pages, vec![PageId(0), PageId(1)]);
+    assert!(cache.owned_pages_in_range(20..30).is_empty());
+    assert_eq!(sorted(cache.owned_pages_in_range(0..10)), vec![PageId(0), PageId(1)]);
+    assert_eq!(cache.stats(), before_stats);
+}

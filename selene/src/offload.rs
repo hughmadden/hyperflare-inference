@@ -913,6 +913,7 @@ pub fn open(prepared: Prepared, factory: &dyn CopierFactory) -> Result<Box<dyn H
             let mut store = memory::MemoryStore::open(
                 identity, pool.clone(), transfers, directory_lock.is_some(), capture,
             )?;
+            store.set_dram_min_rate(memory::configured_dram_min_rate_bytes_per_sec());
             store.index_mut().max_age = max_age;
             Ok::<_, crate::Error>(store)
         })

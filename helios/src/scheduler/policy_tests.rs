@@ -7985,7 +7985,8 @@ fn gb10_prefill_storm_unblocks_smaller_prefill_chunks_and_eliminates_one_second_
         steps += 1;
         let plan = s.plan().unwrap();
         // Every nonterminal prefill step must drain while active decoders exist.
-        if plan.kind == GraphKind::Prefill {
+        let decoders_active = decoders.iter().any(|&h| s.request(h).is_ok());
+        if plan.kind == GraphKind::Prefill && decoders_active {
             assert!(s.plan_requires_feedback(&plan));
         }
         // Deferred prefill invariant: Prefill(128) must never execute while deferred_prefill is set.
@@ -8000,7 +8001,7 @@ fn gb10_prefill_storm_unblocks_smaller_prefill_chunks_and_eliminates_one_second_
             GraphKind::Snapshot => 2 * MS,
             _ => MS,
         };
-        if plan.kind.is_prefill() {
+        if plan.kind.is_prefill() && decoders_active {
             post_warmup_prefill_caps.push((plan.kind, plan.token_capacity));
         }
         let fence = Fence(s.submitted.0 + 1);
@@ -9973,4 +9974,124 @@ fn cached_lane_pricing_matches_uncached_for_unit_and_fractional_alpha() {
             )
         );
     }
+}
+
+#[test]
+fn active_decode_caps_standalone_prefill_chunk_to_1024_while_solo_prefill_keeps_4096() {
+    let mut s = interactive_engine(4, false);
+    s.prefill_graphs(&[64, 128, 256, 512, 1024, 2048, 4096]).unwrap();
+    set_cost(&mut s, GraphKind::Prefill, 1, 64, 40 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 128, 60 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 256, 85 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 512, 120 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 1024, 145 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 2048, 260 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 4096, 480 * MS);
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 15 * MS);
+
+    // 1. Solo cold 32K prefill (0 active decode requests) MUST select 4096 for peak throughput.
+    let prefill = add(&mut s, 1, 32_768, 128);
+    initialize(&mut s, prefill);
+    let solo_plan = s.plan().unwrap();
+    assert_eq!(
+        (solo_plan.kind, solo_plan.token_capacity, solo_plan.lanes[0].tokens),
+        (GraphKind::Prefill, 4096, 4096),
+        "solo prefill with 0 active decoders must keep full 4096 chunk"
+    );
+
+    // 2. With an active decode request present under default interactive policy, standalone
+    //    prefill chunks MUST cap at <= 1024 (picking 1024, cutting stall ~3.4x vs 4096).
+    let decode = add(&mut s, 2, 64, 1024);
+    ready(&mut s, &[decode]);
+    let mut saw_prefill = false;
+    let mut saw_decode = false;
+    for _ in 0..20 {
+        let plan = step(&mut s, 0);
+        if plan.kind == GraphKind::Prefill {
+            assert!(
+                plan.token_capacity <= 1024,
+                "prefill chunk during active decode must cap at <= 1024, got {}",
+                plan.token_capacity
+            );
+            assert_eq!(plan.token_capacity, 1024);
+            assert_eq!(plan.lanes[0].tokens, 1024);
+            saw_prefill = true;
+        } else if plan.kind == GraphKind::Decode {
+            saw_decode = true;
+        }
+        if saw_prefill && saw_decode {
+            break;
+        }
+    }
+    assert!(saw_prefill, "expected capped prefill chunk alongside active decode");
+    assert!(saw_decode, "expected decode to interleave alongside capped prefill");
+
+    // 3. Once the active decode request finishes/cancels, prefill immediately returns to 4096!
+    s.cancel(decode).unwrap();
+    let restored_plan = s.plan().unwrap();
+    assert_eq!(
+        (restored_plan.kind, restored_plan.token_capacity, restored_plan.lanes[0].tokens),
+        (GraphKind::Prefill, 4096, 4096),
+        "prefill must return to 4096 once active decode count drops to 0"
+    );
+
+    // 4. Throughput-only policy (decode_age_price == 0.0) keeps 4096 uncapped.
+    let mut tp = interactive_engine(4, false);
+    tp.prefill_graphs(&[64, 128, 256, 512, 1024, 2048, 4096]).unwrap();
+    tp.configure_policy(PolicyConfig::throughput()).unwrap();
+    set_cost(&mut tp, GraphKind::Prefill, 1, 64, 40 * MS);
+    set_cost(&mut tp, GraphKind::Prefill, 1, 128, 60 * MS);
+    set_cost(&mut tp, GraphKind::Prefill, 1, 256, 85 * MS);
+    set_cost(&mut tp, GraphKind::Prefill, 1, 512, 120 * MS);
+    set_cost(&mut tp, GraphKind::Prefill, 1, 1024, 145 * MS);
+    set_cost(&mut tp, GraphKind::Prefill, 1, 2048, 260 * MS);
+    set_cost(&mut tp, GraphKind::Prefill, 1, 4096, 480 * MS);
+    set_cost(&mut tp, GraphKind::Decode, 1, 1, 15 * MS);
+    let tp_prefill = add(&mut tp, 1, 32_768, 128);
+    initialize(&mut tp, tp_prefill);
+    let tp_decode = add(&mut tp, 2, 64, 1024);
+    ready(&mut tp, &[tp_decode]);
+    let mut saw_tp_4096 = false;
+    for _ in 0..20 {
+        let plan = step(&mut tp, 0);
+        if plan.kind == GraphKind::Prefill {
+            assert_eq!(plan.token_capacity, 4096);
+            saw_tp_4096 = true;
+            break;
+        }
+    }
+    assert!(saw_tp_4096, "throughput-only policy must leave 4096 uncapped");
+}
+
+#[test]
+fn warm_short_tail_preempts_long_non_terminal_cold_prefill_chunk() {
+    let mut s = engine(4, false);
+    // `engine()` uses prefill_chunk_size = 512, page_tokens = 64, max_sequence_tokens = 8192.
+    s.prefill_graphs(&[128, 512]).unwrap();
+    // 512-token cold chunk takes 1,000 ms vs 64-token warm tail in 128-cap graph taking 300 ms:
+    // Without warm-tail bonus: cold rate ~512/1.0s=512 > warm rate ~(64+64)/0.3s=426 -> cold wins.
+    // With warm-tail bonus (+512 tokens): warm rate ~(64+512+64)/0.3s=2133 >> 512 -> warm wins!
+    set_cost(&mut s, GraphKind::Prefill, 1, 512, 1_000 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 128, 300 * MS);
+
+    let cold = add(&mut s, 1, 4096, 64);
+    let warm = add(&mut s, 2, 4096, 64);
+    initialize(&mut s, cold);
+    initialize(&mut s, warm);
+    {
+        let r = s.request_mut(warm).unwrap();
+        r.prefix_tokens = 4032;
+        r.admission_reused_tokens = 4032;
+        r.consumed_tokens = 4032;
+        r.scheduled_consumed = 4032;
+    }
+
+    let plan = s.plan().unwrap();
+    assert_eq!(plan.kind, GraphKind::Prefill);
+    assert_eq!(plan.lanes.len(), 1);
+    assert_eq!(
+        plan.lanes[0].request, warm,
+        "warm 64-token tail must preempt non-terminal 512-token cold chunk"
+    );
+    assert_eq!(plan.lanes[0].tokens, 64);
 }

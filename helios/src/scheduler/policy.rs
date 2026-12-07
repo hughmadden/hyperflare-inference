@@ -11,6 +11,12 @@ use super::{
     *,
 };
 
+/// Maximum standalone prefill chunk token capacity while an active age-priced
+/// decode/resume stream is concurrently running (`decode_age_price > 0.0`).
+/// Keeps interactive decode stall gaps bounded while leaving solo/batch prefill
+/// untouched at full chunk capacity (`prefill_chunk_size`).
+pub(super) const ACTIVE_DECODE_PREFILL_CHUNK_CAP: usize = 1024;
+
 #[derive(Clone, Copy, Debug)]
 pub struct PolicyConfig {
     pub output_token_value: f64,
@@ -1476,13 +1482,25 @@ impl RequestScheduler {
                 }
             }
         };
+        let prefill_cap = self.decode_capped_prefill_limit(GraphKind::Prefill);
         for &width in &self.prefill_catalog {
+            if prefill_cap.is_some_and(|limit| width > limit) {
+                continue;
+            }
             consider(GraphKind::Prefill, 1, width, 0);
         }
+        let terminal_cap = self.decode_capped_prefill_limit(GraphKind::TerminalPrefill);
         for &width in &self.terminal_prefill_catalog {
+            if terminal_cap.is_some_and(|limit| width > limit) {
+                continue;
+            }
             consider(GraphKind::TerminalPrefill, 1, width, 0);
         }
+        let scored_cap = self.decode_capped_prefill_limit(GraphKind::ScoredPrefill);
         for &width in &self.scored_prefill_catalog {
+            if scored_cap.is_some_and(|limit| width > limit) {
+                continue;
+            }
             consider(GraphKind::ScoredPrefill, 1, width, 0);
         }
         for &batch in self.costs.batches(GraphKind::Resume) {
@@ -1566,6 +1584,28 @@ impl RequestScheduler {
         let first_output = end == r.prompt_tokens;
         let initial = r.initial_prefill_tokens();
         let mut val = value.prefill_within(tokens, initial, first_output);
+        // Short warm-cache tails (`<= 1024` uncached tokens with `>= 1024` cached prefix)
+        // finish prefill and unlock a decode stream in ~0.25-0.35 s, but `prefill_within`
+        // alone values them at only `tokens + 64`, causing them to wait behind a full
+        // non-terminal cold chunk. Credit bounded completion urgency up to one full prefill
+        // chunk while still scaling by proportional-fair `value.prefill_token` so warm
+        // bursts cannot starve cold requests.
+        if first_output && !r.prompt_logprobs && tokens > 0 {
+            let cached_prefix = (r.prefix_tokens as usize)
+                .max(r.admission_reused_tokens as usize)
+                .max(r.inbound_reused_tokens as usize);
+            let remaining_uncached = r.prompt_tokens.saturating_sub(r.scheduled_consumed as usize);
+            if remaining_uncached <= 1024 && cached_prefix >= 1024 {
+                let max_chunk = self
+                    .prefill_catalog
+                    .last()
+                    .copied()
+                    .or_else(|| self.terminal_prefill_catalog.last().copied())
+                    .unwrap_or(0);
+                let bonus_tokens = cached_prefix.min(max_chunk);
+                val += value.prefill_token * bonus_tokens as f64;
+            }
+        }
         if !first_output
             && kind == GraphKind::TerminalPrefill
             && r.deferred_prefill
@@ -1788,6 +1828,7 @@ impl RequestScheduler {
         self.mixed_candidates_with_curves(output, values, age_price, false, &mut curves);
         self.packed_round_candidates_with_curves(output, values, age_price, false, &mut curves);
         let mut prefill_plans = [PrefillSlotPlan::default(); REQUEST_LANES];
+        let mut prefill_covered = 0u64;
         for kind in [
             GraphKind::Prefill,
             GraphKind::TerminalPrefill,
@@ -1820,10 +1861,51 @@ impl RequestScheduler {
                 continue;
             }
             if kind.is_prefill() {
+                let cap = self.decode_capped_prefill_limit(kind);
+                let before = output.len();
                 for &capacity in self.prefill_catalog(kind) {
+                    if cap.is_some_and(|limit| capacity > limit) {
+                        continue;
+                    }
                     self.add_prefill_candidate(
                         output, kind, capacity, mask, values, age_price, &mut prefill_plans,
                     );
+                }
+                let added_mask = output[before..]
+                    .iter()
+                    .fold(0u64, |acc, candidate| acc | candidate.mask);
+                if kind != GraphKind::ScoredPrefill {
+                    prefill_covered |= added_mask;
+                }
+                // Never strand a prefill slot whose smallest legal shape (e.g. a deferred
+                // TerminalPrefill tail or a ScoredPrefill prompt) exceeds the active-decode
+                // chunk cap. For non-scored prefills, wait until after TerminalPrefill has
+                // tried <= cap so slots already covered by Prefill(<= cap) never emit
+                // oversized TerminalPrefill candidates.
+                if let Some(limit) = cap {
+                    let uncovered = match kind {
+                        GraphKind::Prefill => 0,
+                        GraphKind::TerminalPrefill => mask & !prefill_covered,
+                        GraphKind::ScoredPrefill => mask & !added_mask,
+                        _ => 0,
+                    };
+                    if uncovered != 0 {
+                        for &capacity in self.prefill_catalog(kind) {
+                            if capacity <= limit {
+                                continue;
+                            }
+                            self.add_prefill_candidate(
+                                output, kind, capacity, uncovered, values, age_price,
+                                &mut prefill_plans,
+                            );
+                        }
+                        if kind == GraphKind::TerminalPrefill {
+                            let fallback_added = output[before..]
+                                .iter()
+                                .fold(0u64, |acc, candidate| acc | candidate.mask);
+                            prefill_covered |= fallback_added;
+                        }
+                    }
                 }
             } else if kind == GraphKind::Vision {
                 for &capacity in &self.capabilities.vision.patch_capacities {

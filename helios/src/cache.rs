@@ -79,7 +79,9 @@ pub struct Checkpoint {
     child_count: usize,
     only_child: Option<CheckpointId>,
     direct_pins: u64,
+    direct_request_pins: u64,
     pins: u64,
+    request_pins: u64,
     accessed: u64,
     role: RetentionRole,
     reused: bool,
@@ -538,7 +540,9 @@ impl PrefixCheckpointCache {
             child_count: 0,
             only_child: None,
             direct_pins: 0,
+            direct_request_pins: 0,
             pins: 0,
+            request_pins: 0,
             accessed: use_epoch,
             role,
             reused: inherited_reuse,
@@ -599,7 +603,7 @@ impl PrefixCheckpointCache {
         Ok(pages)
     }
 
-    pub fn pin(&mut self, id: CheckpointId) -> Result<()> {
+    fn pin_inner(&mut self, id: CheckpointId, request: bool) -> Result<()> {
         if !self.checkpoint(id)?.ready {
             return Err("cannot pin a checkpoint before GPU readiness".into());
         }
@@ -609,23 +613,57 @@ impl PrefixCheckpointCache {
         {
             return Err("checkpoint reference count exhausted".into());
         }
-        self.nodes.get_mut(&id).unwrap().direct_pins += 1;
+        let leaf = self.nodes.get_mut(&id).unwrap();
+        leaf.direct_pins += 1;
+        if request {
+            leaf.direct_request_pins += 1;
+        }
         for ancestor in chain {
-            self.nodes.get_mut(&ancestor).unwrap().pins += 1;
+            let node = self.nodes.get_mut(&ancestor).unwrap();
+            node.pins += 1;
+            if request {
+                node.request_pins += 1;
+            }
         }
         Ok(())
     }
 
-    pub fn unpin(&mut self, id: CheckpointId) -> Result<()> {
-        if self.checkpoint(id)?.direct_pins == 0 {
+    fn unpin_inner(&mut self, id: CheckpointId, request: bool) -> Result<()> {
+        let leaf = self.checkpoint(id)?;
+        if leaf.direct_pins == 0 || (request && leaf.direct_request_pins == 0) {
             return Err("checkpoint has no direct pin to release".into());
         }
         let chain = self.chain(id)?;
-        self.nodes.get_mut(&id).unwrap().direct_pins -= 1;
+        let leaf = self.nodes.get_mut(&id).unwrap();
+        leaf.direct_pins -= 1;
+        if request {
+            leaf.direct_request_pins -= 1;
+        }
         for ancestor in chain {
-            self.nodes.get_mut(&ancestor).unwrap().pins -= 1;
+            let node = self.nodes.get_mut(&ancestor).unwrap();
+            node.pins -= 1;
+            if request {
+                debug_assert!(node.request_pins > 0);
+                node.request_pins -= 1;
+            }
         }
         Ok(())
+    }
+
+    pub fn pin(&mut self, id: CheckpointId) -> Result<()> {
+        self.pin_inner(id, false)
+    }
+
+    pub fn unpin(&mut self, id: CheckpointId) -> Result<()> {
+        self.unpin_inner(id, false)
+    }
+
+    pub fn pin_request(&mut self, id: CheckpointId) -> Result<()> {
+        self.pin_inner(id, true)
+    }
+
+    pub fn unpin_request(&mut self, id: CheckpointId) -> Result<()> {
+        self.unpin_inner(id, true)
     }
 
     /// Record GPU reads before submission; pinning alone does not track GPU use.
@@ -905,6 +943,169 @@ impl PrefixCheckpointCache {
         report
     }
 
+    /// Retire every unpinned cached leaf checkpoint whose subtree owns any page in `pages`.
+    /// Callers must advance completed fences before reusing the retired storage.
+    pub fn evict_overlapping_pages(&mut self, pages: std::ops::Range<u32>) -> EvictionReport {
+        let mut report = EvictionReport::default();
+        if pages.is_empty() {
+            return report;
+        }
+        let overlaps = |tail: &[PageId]| tail.iter().any(|p| pages.contains(&p.0));
+        loop {
+            let mut dirty: HashSet<CheckpointId> = self
+                .nodes
+                .values()
+                .filter(|node| overlaps(&node.tail_pages))
+                .map(|node| node.id)
+                .collect();
+            if dirty.is_empty() {
+                break;
+            }
+            loop {
+                let mut grew = false;
+                for node in self.nodes.values() {
+                    if !dirty.contains(&node.id)
+                        && node.parent.is_some_and(|parent| dirty.contains(&parent))
+                    {
+                        dirty.insert(node.id);
+                        grew = true;
+                    }
+                }
+                if !grew {
+                    break;
+                }
+            }
+            let candidate = self
+                .nodes
+                .values()
+                .filter(|node| {
+                    dirty.contains(&node.id)
+                        && node.ready
+                        && node.pins == 0
+                        && node.child_count == 0
+                })
+                .min_by_key(|node| (node.retention_rank(), node.id))
+                .map(|node| node.id);
+            let Some(id) = candidate else {
+                break;
+            };
+            let retired = self.retire_leaf(id);
+            report.pages_scheduled += retired.pages.len();
+            report.snapshots_scheduled += 1;
+            report.retired.push(retired);
+        }
+        report
+    }
+
+    /// Pages in `pages` currently owned by live or pending-retirement checkpoints.
+    pub fn owned_pages_in_range(&self, pages: std::ops::Range<u32>) -> Vec<PageId> {
+        self.owned_pages
+            .iter()
+            .copied()
+            .filter(|page| pages.contains(&page.0))
+            .collect()
+    }
+
+    /// Sorted unique GPU-ready cached pages inside `pages` that can be safely relocated
+    /// via device-to-device copy.
+    ///
+    /// Skips unready checkpoints, pages pending retirement, and any checkpoint with a
+    /// non-request pin (`node.pins > node.request_pins`, e.g. Selene outbound copy-out or
+    /// host admission ticket parent, which may read the source GPU pages asynchronously).
+    pub fn relocatable_pages_in_range(&self, pages: std::ops::Range<u32>) -> Vec<PageId> {
+        if pages.is_empty() {
+            return Vec::new();
+        }
+        let retired: HashSet<PageId> = self
+            .retirement
+            .iter()
+            .flat_map(|record| record.pages.iter().copied())
+            .collect();
+        let mut out = Vec::new();
+        for node in self.nodes.values() {
+            if !node.ready || node.pins != node.request_pins {
+                continue;
+            }
+            for &page in &node.tail_pages {
+                if pages.contains(&page.0) && !retired.contains(&page) {
+                    out.push(page);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Atomically remap GPU-ready cached page IDs after device-to-device relocation.
+    ///
+    /// Rejects self-mappings, out-of-capacity or already-owned destinations, duplicate
+    /// destinations, pages pending retirement, and pages owned by unready or
+    /// non-request-pinned checkpoints without mutating cache state.
+    pub fn remap_pages(&mut self, mapping: &HashMap<PageId, PageId>) -> Result<()> {
+        if mapping.is_empty() {
+            return Ok(());
+        }
+        let retired: HashSet<PageId> = self
+            .retirement
+            .iter()
+            .flat_map(|record| record.pages.iter().copied())
+            .collect();
+        let mut seen_dst = HashSet::with_capacity(mapping.len());
+        for (&src, &dst) in mapping {
+            if src == dst {
+                return Err("cannot remap a cached page onto itself".into());
+            }
+            if dst.0 >= self.page_capacity {
+                return Err("remapped destination page exceeds cache page capacity".into());
+            }
+            if !self.owned_pages.contains(&src) {
+                return Err("cannot remap a page not owned by the prefix cache".into());
+            }
+            if self.owned_pages.contains(&dst) {
+                return Err("remapped destination page is already owned by the prefix cache".into());
+            }
+            if !seen_dst.insert(dst) {
+                return Err("remapped destination pages must be unique".into());
+            }
+            if retired.contains(&src) {
+                return Err("cannot remap a cached page pending retirement".into());
+            }
+        }
+        let mut matched = 0usize;
+        for node in self.nodes.values() {
+            let eligible = node.ready && node.pins == node.request_pins;
+            for page in &node.tail_pages {
+                if mapping.contains_key(page) {
+                    if !eligible {
+                        return Err(
+                            "cannot remap a page owned by an unready or non-request-pinned checkpoint"
+                                .into(),
+                        );
+                    }
+                    matched += 1;
+                }
+            }
+        }
+        if matched != mapping.len() {
+            return Err("remapped source page was not found in active checkpoints".into());
+        }
+        for node in self.nodes.values_mut() {
+            for page in &mut node.tail_pages {
+                if let Some(&dst) = mapping.get(page) {
+                    *page = dst;
+                }
+            }
+        }
+        for &src in mapping.keys() {
+            self.owned_pages.remove(&src);
+        }
+        for &dst in mapping.values() {
+            self.owned_pages.insert(dst);
+        }
+        Ok(())
+    }
+
     /// What `evict` could retire if `pin(id)` had happened: both of its rules
     /// run to a fixpoint on the pin-adjusted counts, read-only. A node's
     /// unready children count as live; compaction keeps a node's pages (they
@@ -913,10 +1114,44 @@ impl PrefixCheckpointCache {
         Ok(self.reclaimable(&self.chain(id)?))
     }
 
+    /// Storage reclaimable from the cache without pinning any additional checkpoint.
+    pub fn reclaimable_all(&self) -> Reclaimable {
+        self.reclaimable(&[])
+    }
+
+    /// Storage that eviction could retire while keeping every live checkpoint in
+    /// `protected` (and its ancestor chains) virtually pinned.
+    pub fn reclaimable_protecting(&self, protected: &[CheckpointId]) -> Reclaimable {
+        if protected.is_empty() {
+            return self.reclaimable_with_protected(&HashSet::new(), &HashSet::new());
+        }
+        let mut protected_chain = HashSet::new();
+        let mut protected_direct = HashSet::new();
+        for &id in protected {
+            if let Ok(chain) = self.chain(id) {
+                protected_direct.insert(id);
+                protected_chain.extend(chain);
+            }
+        }
+        self.reclaimable_with_protected(&protected_chain, &protected_direct)
+    }
+
     fn reclaimable(&self, chain: &[CheckpointId]) -> Reclaimable {
-        let pinned = |node: &Checkpoint| node.pins + u64::from(chain.contains(&node.id));
-        let direct =
-            |node: &Checkpoint| node.direct_pins + u64::from(chain.first() == Some(&node.id));
+        let protected_chain: HashSet<CheckpointId> = chain.iter().copied().collect();
+        let protected_direct: HashSet<CheckpointId> = chain.first().copied().into_iter().collect();
+        self.reclaimable_with_protected(&protected_chain, &protected_direct)
+    }
+
+    fn reclaimable_with_protected(
+        &self,
+        protected_chain: &HashSet<CheckpointId>,
+        protected_direct: &HashSet<CheckpointId>,
+    ) -> Reclaimable {
+        let pinned =
+            |node: &Checkpoint| node.pins + u64::from(protected_chain.contains(&node.id));
+        let direct = |node: &Checkpoint| {
+            node.direct_pins + u64::from(protected_direct.contains(&node.id))
+        };
         let mut live: HashMap<CheckpointId, usize> = HashMap::new();
         let mut kids: HashMap<CheckpointId, Vec<CheckpointId>> = HashMap::new();
         let mut parent: HashMap<CheckpointId, Option<CheckpointId>> = HashMap::new();

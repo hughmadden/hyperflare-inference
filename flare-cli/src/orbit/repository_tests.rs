@@ -659,7 +659,7 @@ fn relative_core_cache_normalizes_for_download_and_stat() {
     let agent = Agent::with_fakes(
         AgentDir::new(scratch.path().join("agent")),
         scratch.path().join("aux-cache"),
-        Box::new(|_, _, _, _, _| Ok(None)),
+        Box::new(|_, _, _, _, _, _| Ok(None)),
         Box::new(|| Ok(fake_gpus())),
     )
     .unwrap()
@@ -678,7 +678,7 @@ fn relative_core_cache_normalizes_for_download_and_stat() {
     let default_cache_agent = Agent::with_fakes(
         AgentDir::new(scratch.path().join("rel-agent")),
         rel_aux,
-        Box::new(|_, _, _, _, _| Ok(None)),
+        Box::new(|_, _, _, _, _, _| Ok(None)),
         Box::new(|| Ok(fake_gpus())),
     )
     .unwrap();

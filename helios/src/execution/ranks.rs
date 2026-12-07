@@ -87,6 +87,33 @@ impl RankExecutorInner {
         }
     }
 
+    #[cfg(feature = "server")]
+    fn shrink_expert_slots(&mut self, new_active_slots: u32) -> Result<()> {
+        match self {
+            Self::Local(executor) => executor.shrink_expert_slots(new_active_slots),
+            Self::Parallel(executor) => executor.shrink_expert_slots(new_active_slots),
+            Self::Threaded(executor) => executor.shrink_expert_slots(new_active_slots),
+        }
+    }
+
+    #[cfg(feature = "server")]
+    fn grow_expert_slots(&mut self, new_active_slots: u32) -> Result<()> {
+        match self {
+            Self::Local(executor) => executor.grow_expert_slots(new_active_slots),
+            Self::Parallel(executor) => executor.grow_expert_slots(new_active_slots),
+            Self::Threaded(executor) => executor.grow_expert_slots(new_active_slots),
+        }
+    }
+
+    #[cfg(feature = "server")]
+    fn relocate_kv_pages(&mut self, pairs: &[(u32, u32)]) -> Result<()> {
+        match self {
+            Self::Local(executor) => executor.relocate_kv_pages(pairs),
+            Self::Parallel(executor) => executor.relocate_kv_pages(pairs),
+            Self::Threaded(executor) => executor.relocate_kv_pages(pairs),
+        }
+    }
+
     fn close(&mut self) -> Shutdown {
         match self {
             Self::Local(executor) => executor.close(),
@@ -186,6 +213,21 @@ impl RankExecutor {
     #[cfg(feature = "server")]
     pub(crate) fn next_fence(&self) -> Result<Fence> {
         self.inner.next_fence()
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn shrink_expert_slots(&mut self, new_active_slots: u32) -> Result<()> {
+        self.inner.shrink_expert_slots(new_active_slots)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn grow_expert_slots(&mut self, new_active_slots: u32) -> Result<()> {
+        self.inner.grow_expert_slots(new_active_slots)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn relocate_kv_pages(&mut self, pairs: &[(u32, u32)]) -> Result<()> {
+        self.inner.relocate_kv_pages(pairs)
     }
 
     pub(crate) fn close(&mut self) -> Shutdown {

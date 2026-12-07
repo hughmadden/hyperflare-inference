@@ -302,6 +302,16 @@ impl Inputs {
         self.staging.uploads()
     }
 
+    /// Force full re-upload of a request slot's page-table rows on its next submission
+    /// (for example after GPU-to-GPU KV page relocation).
+    pub fn invalidate_page_table_slot(&mut self, slot: usize) {
+        if slot < REQUEST_LANES {
+            for view in &mut self.pages {
+                view[slot] = (0, 0);
+            }
+        }
+    }
+
     pub fn completion_contract(
         &self,
         step: &crate::scheduler::ScheduledStep,

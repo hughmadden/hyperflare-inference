@@ -99,7 +99,7 @@ def _parse_json(raw: bytes, source: str) -> dict:
 
 
 _DTYPE_BYTES = {"BF16": 2, "F16": 2, "F32": 4, "F8_E4M3": 1, "F8_E8M0": 1,
-                "I8": 1, "U8": 1, "I16": 2, "U16": 2, "I32": 4, "U32": 4, "I64": 8}
+                "I8": 1, "U8": 1, "I16": 2, "U16": 2, "I32": 4, "U32": 4, "I64": 8, "U64": 8}
 
 
 def _read_header(path: Path, shard: str) -> tuple[ShardMetadata, dict[str, TensorMetadata]]:
@@ -182,12 +182,64 @@ def inspect_indexed_checkpoint(snapshot: str | Path) -> IndexedCheckpoint:
 
             return inspect_mxfp4_csf(snapshot, description)
     single = snapshot / "model.safetensors"
-    if not (snapshot / "model.safetensors.index.json").exists() and _file_size_or_none(single, remote) is not None:
-        shard, tensors = _read_header(single, "model.safetensors")
-        return IndexedCheckpoint(snapshot, MappingProxyType(tensors), (shard,))
+    if not (snapshot / "model.safetensors.index.json").exists():
+        if _file_size_or_none(single, remote) is not None:
+            shard, tensors = _read_header(single, "model.safetensors")
+            return IndexedCheckpoint(snapshot, MappingProxyType(tensors), (shard,))
+        if _is_exlr8_checkpoint(snapshot):
+            return _inspect_exlr8_checkpoint(snapshot)
     index = _parse_json((snapshot / "model.safetensors.index.json").read_bytes(),
                         "model.safetensors.index.json")
     return _inspect_indexed_checkpoint(snapshot, index)
+
+
+def _is_exlr8_checkpoint(snapshot: Path) -> bool:
+    return (
+        (snapshot / "dense" / "exlr8-vocab.safetensors").is_file()
+        and (snapshot / "manifests").is_dir()
+        and any((snapshot / "manifests").glob("exlr8-manifest-*.json"))
+        and (snapshot / "experts").is_dir()
+    )
+
+
+def _read_safetensors_meta(path: Path) -> dict[str, str]:
+    with path.open("rb", buffering=0) as source:
+        prefix = source.read(8)
+        if len(prefix) != 8:
+            return {}
+        length = int.from_bytes(prefix, "little")
+        header = _parse_json(source.read(length), path.name)
+    meta = header.get("__metadata__")
+    return meta if isinstance(meta, dict) else {}
+
+
+def _inspect_exlr8_checkpoint(snapshot: Path) -> IndexedCheckpoint:
+    """Inspect an EXLR8 v4 directory (dense/*.safetensors + experts/*.safetensors + manifests/)."""
+    dense_dir = snapshot / "dense"
+    dense_files = sorted(dense_dir.glob("*.safetensors"))
+    if not dense_files:
+        raise CheckpointError(f"{snapshot}: EXLR8 checkpoint has no dense/*.safetensors files")
+    tensors: dict[str, TensorMetadata] = {}
+    shards: list[ShardMetadata] = []
+    for path in dense_files:
+        rel = f"dense/{path.name}"
+        record, entries = _read_header(path, rel)
+        meta = _read_safetensors_meta(path)
+        prefix = ""
+        if meta.get("contents") == "dense" and "layer" in meta:
+            tensor_prefix = meta.get("tensor_prefix", "layers.")
+            prefix = f"{tensor_prefix}{meta['layer']}."
+        for name, entry in entries.items():
+            if name.startswith("__pad."):
+                continue
+            full_name = f"{prefix}{name}"
+            if full_name in tensors:
+                raise CheckpointError(f"duplicate EXLR8 dense tensor {full_name!r} in {rel}")
+            tensors[full_name] = TensorMetadata(
+                full_name, entry.shard, entry.offset, entry.nbytes, entry.shape, entry.dtype
+            )
+        shards.append(record)
+    return IndexedCheckpoint(snapshot, MappingProxyType(tensors), tuple(shards))
 
 
 def _inspect_indexed_checkpoint(snapshot: Path, index: dict) -> IndexedCheckpoint:

@@ -876,20 +876,21 @@ fn partition_restore_pages_by(
     runs
 }
 
-/// Acquires `CopyEngineGate::enter_offload_batch` before locking the GPU codec mutex so
-/// background capture threads waiting on active peer-copy graphs never hold the codec mutex.
+/// Acquires `CopyEngineGate::enter_offload_batch_for(Direction::Out)` before locking the
+/// GPU codec mutex so background capture threads waiting on active peer-copy graphs never
+/// hold the codec mutex.
 fn with_gpu_codec_locked<T, R>(
     copy_gate: Option<&TimedGate<'_>>,
     codec: &Mutex<T>,
     f: impl FnOnce(&mut T) -> Result<R>,
 ) -> Result<R> {
-    let _ce = copy_gate.map(TimedGate::enter_offload_batch);
+    let _ce = copy_gate.map(|gate| gate.enter_offload_batch_for(Direction::Out));
     let mut guard = codec.lock().unwrap();
     f(&mut guard)
 }
 
-/// Non-blockingly acquires the GPU codec mutex and an immediate `CopyEngineGate` offload
-/// batch lease. Returns `None` without waiting or consuming a gate wave token when another
+/// Non-blockingly acquires the GPU codec mutex and an immediate `CopyEngineGate` inbound
+/// offload lease. Returns `None` without waiting or consuming a gate wave token when another
 /// thread holds the codec mutex or a peer-copy graph blocks the gate, allowing foreground
 /// restores to fall back immediately to CPU decoding without deadlock.
 fn try_with_gpu_codec_locked<T, R>(
@@ -899,7 +900,7 @@ fn try_with_gpu_codec_locked<T, R>(
 ) -> Option<Result<R>> {
     let mut guard = codec.try_lock().ok()?;
     let _ce = match copy_gate {
-        Some(gate) => Some(gate.try_enter_offload_batch()?),
+        Some(gate) => Some(gate.try_enter_offload_batch_for(Direction::In)?),
         None => None,
     };
     Some(f(&mut guard))
@@ -1067,7 +1068,7 @@ fn copy_spans_batch<S: AsRef<[DeviceSpan]>>(
     batch: &[(usize, S)],
     host: u64,
 ) -> Result<()> {
-    let mut copies = GatedCopies::new(stream, event, copy_gate);
+    let mut copies = GatedCopies::new(stream, event, copy_gate, direction);
     let mut dsts = Vec::new();
     let mut srcs = Vec::new();
     let mut lens = Vec::new();

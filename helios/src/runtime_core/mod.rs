@@ -21,6 +21,7 @@ pub use deployment_select::{
 mod device_memory;
 pub use device_memory::DeviceCapability;
 pub mod driver;
+mod elastic;
 mod engram;
 #[cfg(test)]
 mod event_tests;
@@ -149,6 +150,8 @@ pub struct NativeResources {
     host_vmm: bool,
     events: HashMap<String, Handle>,
     cache: Option<flare_selene::CacheGeometry>,
+    elastic_handles: Vec<elastic::ElasticPhysicalHandle>,
+    elastic: Option<crate::execution::ElasticManifest>,
     host_mappings: Vec<(u64, usize)>,
     green_partition: Option<persistent_worker::GreenContextPartition>,
     persistent_worker: Option<Arc<persistent_worker::PersistentWorkerRuntime>>,
@@ -661,6 +664,8 @@ impl NativeResources {
                 host_vmm,
                 events: HashMap::new(),
                 cache: None,
+                elastic_handles: Vec::new(),
+                elastic: None,
                 host_mappings: Vec::new(),
                 green_partition: None,
                 persistent_worker: None,
@@ -778,6 +783,18 @@ impl NativeResources {
     }
 
     unsafe fn allocate(&mut self, core: &Core, phase: &Phase) -> Result<()> {
+        unsafe { self.allocate_with_elastic(core, phase, None) }
+    }
+
+    unsafe fn allocate_with_elastic(
+        &mut self,
+        core: &Core,
+        phase: &Phase,
+        elastic: Option<(
+            &crate::model::contract::ElasticExpertCacheContract,
+            &[crate::model::contract::ElasticExpertBandContract],
+        )>,
+    ) -> Result<()> {
         if self.host_vmm && self.host_mappings.is_empty() {
             unsafe { self.allocate_host(core)? };
         }
@@ -828,6 +845,27 @@ impl NativeResources {
                     );
                     continue;
                 }
+                if let Some((spec, bands)) = elastic
+                    && allocation.address.is_some()
+                    && matches!(allocation.memory, Memory::Device)
+                    && let Some((layer, kind)) =
+                        elastic::parse_elastic_allocation_name(&allocation.name)
+                {
+                    let address = allocation.address.unwrap();
+                    self.allocate_elastic_allocation(allocation, layer, kind, spec, bands)?;
+                    self.grant_storage_access(&allocation.name)?;
+                    if allocation.stored_bytes().saturating_add(
+                        core.strided_destination_bytes(&allocation.name),
+                    ) < allocation.nbytes
+                    {
+                        driver.check(
+                            "cuMemsetD8_v2",
+                            (driver.zero)(address, 0, allocation.nbytes),
+                        )?;
+                    }
+                    phase.advance(allocation.nbytes as u64);
+                    continue;
+                }
                 let mut base = 0;
                 let size = allocation.nbytes + allocation.alignment - 1;
                 let address = if let Some(address) = allocation.address {
@@ -860,15 +898,62 @@ impl NativeResources {
                         Memory::MappedHost => {
                             #[cfg(unix)]
                             if !self.host_vmm {
-                                let mapped = libc::mmap(
-                                    address as Handle,
-                                    allocation.nbytes,
-                                    libc::PROT_READ | libc::PROT_WRITE,
-                                    libc::MAP_PRIVATE
-                                        | libc::MAP_ANONYMOUS
-                                        | libc::MAP_FIXED_NOREPLACE,
-                                    -1,
-                                    0,
+                                #[cfg(target_os = "linux")]
+                                let (mapped, used_hugetlb) = {
+                                    const HUGE_2M: usize = 2 << 20;
+                                    const MAP_HUGE_2MB: libc::c_int = 21 << 26;
+                                    let want_hugetlb = std::env::var("FLARE_MAPPED_HOST_HUGETLB")
+                                        .map(|v| v != "0")
+                                        .unwrap_or(true);
+                                    let aligned_2m = (address as usize) % HUGE_2M == 0
+                                        && allocation.nbytes >= HUGE_2M
+                                        && allocation.nbytes % HUGE_2M == 0;
+                                    let mut ptr = libc::MAP_FAILED;
+                                    let mut hugetlb = false;
+                                    if want_hugetlb && aligned_2m {
+                                        ptr = libc::mmap(
+                                            address as Handle,
+                                            allocation.nbytes,
+                                            libc::PROT_READ | libc::PROT_WRITE,
+                                            libc::MAP_PRIVATE
+                                                | libc::MAP_ANONYMOUS
+                                                | libc::MAP_FIXED_NOREPLACE
+                                                | libc::MAP_HUGETLB
+                                                | MAP_HUGE_2MB,
+                                            -1,
+                                            0,
+                                        );
+                                        if ptr == address as Handle {
+                                            hugetlb = true;
+                                        }
+                                    }
+                                    if !hugetlb {
+                                        ptr = libc::mmap(
+                                            address as Handle,
+                                            allocation.nbytes,
+                                            libc::PROT_READ | libc::PROT_WRITE,
+                                            libc::MAP_PRIVATE
+                                                | libc::MAP_ANONYMOUS
+                                                | libc::MAP_FIXED_NOREPLACE,
+                                            -1,
+                                            0,
+                                        );
+                                    }
+                                    (ptr, hugetlb)
+                                };
+                                #[cfg(not(target_os = "linux"))]
+                                let (mapped, used_hugetlb) = (
+                                    libc::mmap(
+                                        address as Handle,
+                                        allocation.nbytes,
+                                        libc::PROT_READ | libc::PROT_WRITE,
+                                        libc::MAP_PRIVATE
+                                            | libc::MAP_ANONYMOUS
+                                            | libc::MAP_FIXED_NOREPLACE,
+                                        -1,
+                                        0,
+                                    ),
+                                    false,
                                 );
                                 if mapped != address as Handle {
                                     return Err(invalid(format!(
@@ -876,6 +961,30 @@ impl NativeResources {
                                         std::io::Error::last_os_error()
                                     )));
                                 }
+                                #[cfg(target_os = "linux")]
+                                let _pin = {
+                                    let want_thp = std::env::var("FLARE_MAPPED_HOST_THP")
+                                        .map(|v| v == "1")
+                                        .unwrap_or(false);
+                                    if !used_hugetlb
+                                        && want_thp
+                                        && allocation.nbytes >= (2 << 20)
+                                    {
+                                        let _ = libc::madvise(
+                                            mapped,
+                                            allocation.nbytes,
+                                            libc::MADV_HUGEPAGE,
+                                        );
+                                    }
+                                    let numa = crate::numa::device_numa_node(self.device);
+                                    crate::numa::bind_memory_preferred(
+                                        mapped as usize,
+                                        allocation.nbytes,
+                                        numa,
+                                    );
+                                    crate::numa::pin_scope(numa, "flare-mapped-host-pin")
+                                };
+                                let _ = used_hugetlb;
                                 // Registration does not pin host memory for an integrated GPU, and a
                                 // swapped-out page turns each GPU access during replay into a fault.
                                 if self.integrated && libc::mlock(mapped, allocation.nbytes) != 0 {
@@ -2284,6 +2393,9 @@ impl NativeResources {
                     }
                     (Memory::Peer, _) => {}
                 }
+            }
+            for handle in self.elastic_handles.drain(..) {
+                (self.driver.physical_release)(handle.handle);
             }
             for (address, bytes) in self.host_mappings.drain(..).rev() {
                 (self.driver.unmap)(address, bytes);

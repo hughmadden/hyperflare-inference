@@ -363,6 +363,7 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
     context, _ = flare_heliopause.current_context()
     flare_heliopause.export_synchronize(context, (prepared, storage, images))
     dynamic = tuple(storage.dynamic_regions)
+    elastic = tuple(getattr(storage, "elastic_regions", ()))
     zero_ranges = [(address, size) for address, size in prepared.export_zero_ranges
         if not any(region.address <= address < region.address + region.extent for region in dynamic)]
     zero_ranges.extend((segment["address"], segment["total_size"])
@@ -375,6 +376,7 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
     for transport in transports:
         zero_ranges.extend((transport[part]["address"], transport[part]["nbytes"])
                            for part in ("region", "counters"))
+    zero_ranges.extend((region.address, region.nbytes) for region in elastic if region.nbytes)
     allocations = [Allocation(f"device-{index}", mapping.address, mapping.nbytes,
         alignment=storage.granularity, preserve_address=True)
         for index, mapping in enumerate(sorted(storage.mappings.values(), key=lambda m: m.address))]
@@ -389,6 +391,8 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
         initialize="zero", preserve_address=True, sizing=dict(capacity=region.group,
         unit_bytes=region.unit_bytes, maximum=region.maximum,
         minimum=getattr(region, "minimum", 0))) for region in dynamic)
+    allocations.extend(Allocation(region.name, region.address, region.nbytes, alignment=storage.granularity,
+        initialize="zero", preserve_address=True) for region in elastic)
     numeric_bounds = [*allocations, *(Allocation(f"recorded-{address}", address, size)
         for address, (size, kind) in images.allocations.items() if kind == "device")]
     numeric, parameter_layouts = live_metadata(

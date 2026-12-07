@@ -603,3 +603,30 @@ fn compaction_into_unready_or_deferred_heir_preserves_lineage_for_later_publicat
     assert_eq!(pub_d2.ancestors, [h.key_at(64).unwrap()]);
     assert_eq!(s2.compacted_ancestors(d2), [h.key_at(128).unwrap()]);
 }
+
+#[test]
+fn export_allowed_for_offload_permits_copyout_at_saturated_knee_without_blocking_next() {
+    // 8 pages total, 4 snapshots. Active request holds 5 pages -> 3 pages free; publishing `b`
+    // takes 1 page leaving 2 free + 1 reclaimable = 3 pages available if `b` is evicted, 2 if pinned.
+    let mut s = scheduler(4, 8, 4);
+    let _h_active = s.admit(spec(256, 64)).unwrap(); // reserves ceil(320/64) = 5 pages
+    assert_eq!(s.free_pages.len(), 3);
+    let h = history(1);
+    let b_page = s.free_pages.iter().next().copied().unwrap().0;
+    let b = publish(&mut s, &h, None, 64, &[b_page], 0);
+    assert_eq!(s.free_pages.len(), 2);
+
+    // Case 1: `next(5)` needs 5 pages -> cannot fit even WITHOUT pinning `b` (max 3 available):
+    // `export_fits` is false, yet `export_allowed_for_offload` allows copying `b` out to Selene!
+    assert!(!s.export_fits(b, Some(next(5))));
+    assert!(s.export_allowed_for_offload(b, Some(next(5))));
+
+    // Case 2: `next(3)` needs 3 pages -> WOULD fit if `b` is evicted (2+1=3), NOT if `b` is pinned (2):
+    // `export_allowed_for_offload` MUST still defer so it never blocks `next`!
+    assert!(!s.export_fits(b, Some(next(3))));
+    assert!(!s.export_allowed_for_offload(b, Some(next(3))));
+
+    // Case 3: if `b` is already pinned by a live request, export locks zero extra pages -> allowed!
+    s.cache.pin(b).unwrap();
+    assert!(s.export_allowed_for_offload(b, Some(next(3))));
+}

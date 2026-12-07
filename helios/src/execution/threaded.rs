@@ -176,9 +176,18 @@ impl StepSlot {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(not(any(feature = "server", test)), allow(dead_code))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ControlOp {
+    ShrinkSlots(u32),
+    GrowSlots(u32),
+    RelocateKv(Arc<[(u32, u32)]>),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum DispatchEvent {
     Step,
+    Control(ControlOp),
     Drain,
 }
 
@@ -221,6 +230,8 @@ struct DispatchRing {
     prepare_epoch: CacheAligned<AtomicU64>,
     peer_ack: [CacheAligned<AtomicU64>; MAX_RANKS],
     decision: CacheAligned<AtomicU64>,
+    control_seq: CacheAligned<AtomicU64>,
+    control_op: Mutex<Option<ControlOp>>,
     drain: CacheAligned<AtomicBool>,
     peer_exited: CacheAligned<AtomicBool>,
     parked: CacheAligned<AtomicUsize>,
@@ -250,6 +261,8 @@ impl DispatchRing {
             prepare_epoch: CacheAligned(AtomicU64::new(0)),
             peer_ack: std::array::from_fn(|_| CacheAligned(AtomicU64::new(0))),
             decision: CacheAligned(AtomicU64::new(0)),
+            control_seq: CacheAligned(AtomicU64::new(0)),
+            control_op: Mutex::new(None),
             drain: CacheAligned(AtomicBool::new(false)),
             peer_exited: CacheAligned(AtomicBool::new(false)),
             parked: CacheAligned(AtomicUsize::new(0)),
@@ -360,6 +373,25 @@ impl DispatchRing {
             .ok_or_else(|| invalid("rank step decision deadline expired"))
     }
 
+    #[cfg_attr(not(any(feature = "server", test)), allow(dead_code))]
+    fn publish_control(&self, control_seq: u64, op: ControlOp) {
+        {
+            let mut slot = self.control_op.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(op);
+        }
+        self.control_seq.0.store(control_seq, Ordering::SeqCst);
+        let _guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.idle_wake.notify_all();
+    }
+
+    fn read_control(&self) -> ControlOp {
+        self.control_op
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .expect("control_seq published without control_op")
+    }
+
     fn request_drain(&self) {
         self.drain.0.store(true, Ordering::SeqCst);
         let _guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -382,7 +414,12 @@ impl DispatchRing {
         self.prepare_epoch.0.load(Ordering::Acquire) >= next_epoch
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn poll_next(&self, next_epoch: u64) -> Option<DispatchEvent> {
+        self.poll_next_with_control(next_epoch, u64::MAX)
+    }
+
+    fn poll_next_with_control(&self, next_epoch: u64, next_control: u64) -> Option<DispatchEvent> {
         // Safe to check `drain` first here: rank zero cannot commit `next_epoch` until
         // every peer has already observed `prepare_epoch >= next_epoch` and signalled ready.
         if self.drain.0.load(Ordering::Acquire) {
@@ -391,11 +428,21 @@ impl DispatchRing {
         if self.prepare_epoch.0.load(Ordering::Acquire) >= next_epoch {
             return Some(DispatchEvent::Step);
         }
+        if self.control_seq.0.load(Ordering::Acquire) >= next_control {
+            return Some(DispatchEvent::Control(self.read_control()));
+        }
         None
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn wait_next(&self, next_epoch: u64) -> DispatchEvent {
-        if let Some(event) = spin_wait_until(HANDOFF_POLL, || self.poll_next(next_epoch)) {
+        self.wait_next_with_control(next_epoch, u64::MAX)
+    }
+
+    fn wait_next_with_control(&self, next_epoch: u64, next_control: u64) -> DispatchEvent {
+        if let Some(event) =
+            spin_wait_until(HANDOFF_POLL, || self.poll_next_with_control(next_epoch, next_control))
+        {
             return event;
         }
         let mut guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -408,6 +455,11 @@ impl DispatchRing {
             if self.prepare_epoch.0.load(Ordering::SeqCst) >= next_epoch {
                 self.parked.0.fetch_sub(1, Ordering::Release);
                 return DispatchEvent::Step;
+            }
+            if self.control_seq.0.load(Ordering::SeqCst) >= next_control {
+                self.parked.0.fetch_sub(1, Ordering::Release);
+                drop(guard);
+                return DispatchEvent::Control(self.read_control());
             }
             guard = self
                 .idle_wake
@@ -774,6 +826,7 @@ enum Reply {
     Tuned(usize, Result<()>),
     Started(Result<()>),
     Complete(FrameCompletion),
+    ElasticDone,
     Drained,
 }
 struct Peer {
@@ -850,6 +903,15 @@ trait ThreadedRankEngine {
     fn poll(&mut self) -> Result<Option<FrameCompletion>>;
     fn run_tuning_graph(&mut self, index: usize) -> Result<()>;
     fn finish_startup(&mut self) -> Result<()>;
+    fn shrink_expert_slots(&mut self, _new_active_slots: u32) -> Result<()> {
+        Err(invalid("rank engine does not support elastic expert slots"))
+    }
+    fn grow_expert_slots(&mut self, _new_active_slots: u32) -> Result<()> {
+        Err(invalid("rank engine does not support elastic expert slots"))
+    }
+    fn relocate_kv_pages(&mut self, _pairs: &[(u32, u32)]) -> Result<()> {
+        Err(invalid("rank engine does not support elastic KV page relocation"))
+    }
     fn close(&mut self) -> Shutdown;
     fn abandon(&mut self, error: Error) -> Shutdown;
 }
@@ -892,6 +954,15 @@ impl ThreadedRankEngine for GraphExecutor {
     fn finish_startup(&mut self) -> Result<()> {
         GraphExecutor::finish_startup(self)
     }
+    fn shrink_expert_slots(&mut self, new_active_slots: u32) -> Result<()> {
+        GraphExecutor::shrink_expert_slots(self, new_active_slots)
+    }
+    fn grow_expert_slots(&mut self, new_active_slots: u32) -> Result<()> {
+        GraphExecutor::grow_expert_slots(self, new_active_slots)
+    }
+    fn relocate_kv_pages(&mut self, pairs: &[(u32, u32)]) -> Result<()> {
+        GraphExecutor::relocate_kv_pages(self, pairs)
+    }
     fn close(&mut self) -> Shutdown {
         GraphExecutor::close(self)
     }
@@ -908,6 +979,7 @@ struct ThreadedCoordinator<E: ThreadedRankEngine> {
     watchdog: Option<RankWedgeWatchdog>,
     started: bool,
     next_epoch: u64,
+    next_control: u64,
     pending: VecDeque<InFlightFrame>,
     poison: Option<Error>,
     shutdown: Option<Shutdown>,
@@ -955,6 +1027,7 @@ impl ThreadedExecutor {
             watchdog: None,
             started: false,
             next_epoch: 1,
+            next_control: 1,
             pending: VecDeque::with_capacity(2),
             poison: None,
             shutdown: None,
@@ -1103,6 +1176,21 @@ impl ThreadedExecutor {
     }
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
     #[inline]
+    pub fn shrink_expert_slots(&mut self, new_active_slots: u32) -> Result<()> {
+        self.0.shrink_expert_slots(new_active_slots)
+    }
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    #[inline]
+    pub fn grow_expert_slots(&mut self, new_active_slots: u32) -> Result<()> {
+        self.0.grow_expert_slots(new_active_slots)
+    }
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    #[inline]
+    pub fn relocate_kv_pages(&mut self, pairs: &[(u32, u32)]) -> Result<()> {
+        self.0.relocate_kv_pages(pairs)
+    }
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    #[inline]
     pub fn can_submit(&self, grammar: bool) -> bool {
         self.0.can_submit(grammar)
     }
@@ -1137,6 +1225,71 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
     }
     fn outstanding(&self) -> usize {
         self.pending.len()
+    }
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    fn shrink_expert_slots(&mut self, new_active_slots: u32) -> Result<()> {
+        self.run_elastic_control(ControlOp::ShrinkSlots(new_active_slots))
+    }
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    fn grow_expert_slots(&mut self, new_active_slots: u32) -> Result<()> {
+        self.run_elastic_control(ControlOp::GrowSlots(new_active_slots))
+    }
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    fn relocate_kv_pages(&mut self, pairs: &[(u32, u32)]) -> Result<()> {
+        if pairs.is_empty() {
+            if let Some(error) = &self.poison {
+                return Err(error.clone());
+            }
+            if self.shutdown.is_some() {
+                return Err(invalid("rank executor is closed"));
+            }
+            return Ok(());
+        }
+        self.run_elastic_control(ControlOp::RelocateKv(Arc::from(pairs)))
+    }
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    fn run_elastic_control(&mut self, op: ControlOp) -> Result<()> {
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if self.shutdown.is_some() {
+            return Err(invalid("rank executor is closed"));
+        }
+        if !self.pending.is_empty() || self.local.outstanding() != 0 {
+            return Err(invalid("cannot run elastic control while frames are outstanding"));
+        }
+        if self.ring.peer_exited() {
+            let error = Self::surface_peer_error(&self.peers);
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
+        let seq = self.next_control;
+        self.next_control += 1;
+        self.ring.publish_control(seq, op.clone());
+        let mut first_error = match &op {
+            ControlOp::ShrinkSlots(new_active_slots) => {
+                self.local.shrink_expert_slots(*new_active_slots).err()
+            }
+            ControlOp::GrowSlots(new_active_slots) => {
+                self.local.grow_expert_slots(*new_active_slots).err()
+            }
+            ControlOp::RelocateKv(pairs) => self.local.relocate_kv_pages(pairs).err(),
+        };
+        for (index, peer) in self.peers.iter_mut().enumerate() {
+            let peer_result = match peer.receive() {
+                Ok(Reply::ElasticDone) => Ok(()),
+                Ok(_) => Err(invalid(format!("rank {}: unexpected elastic reply", index + 1))),
+                Err(error) => Err(error),
+            };
+            if first_error.is_none() {
+                first_error = peer_result.err();
+            }
+        }
+        if let Some(error) = first_error {
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
+        Ok(())
     }
     fn can_submit(&self, grammar: bool) -> bool {
         self.poison.is_none()
@@ -1658,11 +1811,12 @@ fn rank_loop<E: ThreadedRankEngine>(
     }
     // Serving phase: lock-free Prepare -> Ready -> Commit/Cancel step dispatch over DispatchRing.
     let mut next_epoch = 1u64;
+    let mut next_control = 1u64;
     loop {
         let event = if executor.outstanding() == 0 {
-            Some(ring.wait_next(next_epoch))
+            Some(ring.wait_next_with_control(next_epoch, next_control))
         } else {
-            ring.poll_next(next_epoch)
+            ring.poll_next_with_control(next_epoch, next_control)
         };
         match event {
             Some(DispatchEvent::Step) => {
@@ -1725,6 +1879,24 @@ fn rank_loop<E: ThreadedRankEngine>(
                     }
                 }
             }
+            Some(DispatchEvent::Control(op)) => {
+                if executor.outstanding() != 0 {
+                    return Err(invalid("elastic control arrived with outstanding frames"));
+                }
+                match op {
+                    ControlOp::ShrinkSlots(new_active_slots) => {
+                        executor.shrink_expert_slots(new_active_slots)?;
+                    }
+                    ControlOp::GrowSlots(new_active_slots) => {
+                        executor.grow_expert_slots(new_active_slots)?;
+                    }
+                    ControlOp::RelocateKv(pairs) => {
+                        executor.relocate_kv_pages(&pairs)?;
+                    }
+                }
+                next_control += 1;
+                send(Reply::ElasticDone)?;
+            }
             Some(DispatchEvent::Drain) => {
                 return drain_rank(executor, &mut started, timeout, &send);
             }
@@ -1775,6 +1947,7 @@ fn same_layout(a: &ExecutionManifest, b: &ExecutionManifest) -> bool {
         return false;
     }
     a.completion_token_capacity == b.completion_token_capacity
+        && a.elastic == b.elastic
         && a.max_active == b.max_active
         && a.input_frame_bytes == b.input_frame_bytes
         && a.buffers.len() == b.buffers.len()
@@ -2180,6 +2353,7 @@ mod tests {
                                 DecisionEvent::Drain => break,
                             }
                         }
+                        DispatchEvent::Control(_) => unreachable!(),
                         DispatchEvent::Drain => break,
                     }
                 }
@@ -2383,6 +2557,7 @@ mod tests {
                                 DecisionEvent::Drain => return,
                             }
                         }
+                        DispatchEvent::Control(_) => unreachable!(),
                         DispatchEvent::Drain => return,
                     }
                 }
@@ -2497,6 +2672,7 @@ mod tests {
                                 DecisionEvent::Drain => break,
                             }
                         }
+                        DispatchEvent::Control(_) => unreachable!(),
                         DispatchEvent::Drain => break,
                     }
                 }
@@ -2747,6 +2923,7 @@ mod tests {
                                 DecisionEvent::Drain => break,
                             }
                         }
+                        DispatchEvent::Control(_) => unreachable!(),
                         DispatchEvent::Drain => break,
                     }
                 }
@@ -3954,6 +4131,7 @@ mod tests {
                                 after.peer_phase[p] = ModelPeerPhase::ReadingPrepare;
                                 emit(after, [2, p, epoch as usize]);
                             }
+                            Some(DispatchEvent::Control(_)) => {}
                             Some(DispatchEvent::Drain) => {
                                 // 13. PeerObserveStepDrain
                                 let mut after = state.clone();
@@ -4486,6 +4664,47 @@ mod tests {
             cv.notify_all();
         }
         let _ = peers[0].thread.take().unwrap().join();
+    }
+
+    #[test]
+    fn dispatch_ring_publishes_relocate_kv_control_to_all_peers() {
+        const PEERS: usize = 3;
+        let ring = Arc::new(DispatchRing::new(256, 4));
+        let mut receivers = Vec::with_capacity(PEERS);
+        let mut workers = Vec::with_capacity(PEERS);
+        for _ in 0..PEERS {
+            let (tx, rx) = mpsc::channel();
+            let peer_ring = ring.clone();
+            workers.push(thread::spawn(move || {
+                let mut next_control = 1u64;
+                loop {
+                    match peer_ring.wait_next_with_control(1, next_control) {
+                        DispatchEvent::Control(op) => {
+                            tx.send(op).unwrap();
+                            next_control += 1;
+                        }
+                        DispatchEvent::Drain => break,
+                        DispatchEvent::Step => unreachable!(),
+                    }
+                }
+            }));
+            receivers.push(rx);
+        }
+        let expected: Arc<[(u32, u32)]> = Arc::from([(100u32, 0u32), (101, 1), (102, 2)].as_slice());
+        ring.publish_control(1, ControlOp::RelocateKv(expected.clone()));
+        for rx in &receivers {
+            let op = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(op, ControlOp::RelocateKv(expected.clone()));
+        }
+        ring.publish_control(2, ControlOp::GrowSlots(288));
+        for rx in &receivers {
+            let op = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(op, ControlOp::GrowSlots(288));
+        }
+        ring.request_drain();
+        for worker in workers {
+            worker.join().unwrap();
+        }
     }
 }
 

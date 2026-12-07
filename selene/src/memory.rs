@@ -53,9 +53,11 @@ use crate::{
     },
 };
 
+#[cfg(test)]
+use super::INITIAL_MEMORY_RATE;
 use super::{
-    HostHit, HostStore, INITIAL_MEMORY_RATE, InboundTicket, JobId, Layout, PublishedCheckpoint,
-    Retirement, Retiring, StoreEvent, StoreOutcome, StoreReason, StoreStats, Tier,
+    HostHit, HostStore, InboundTicket, JobId, Layout, PublishedCheckpoint, Retirement, Retiring,
+    StoreEvent, StoreOutcome, StoreReason, StoreStats, Tier,
     copier::{CLOSE_TIMEOUT, Direction, Job, Reply, SharedCopier},
     geometry::invalid,
     index::{Index, Match, Node},
@@ -64,6 +66,29 @@ use super::{
 
 /// Windows of one record submitted to the transfer threads at a time.
 pub const IN_FLIGHT_WINDOWS: usize = crate::shared::WINDOW_CREDITS as usize;
+
+/// Default minimum sanity floor for local pinned DRAM restore bandwidth (4.0 GB/s).
+/// Prevents transient CopyEngineGate / queue-wait stalls from hallucinating MB/s DRAM
+/// rates and rejecting valid local DRAM restores (`cost_rejected`). Overridable via
+/// `FLARE_SELENE_DRAM_MIN_RATE_GBS` (set `0` to disable).
+pub const DEFAULT_DRAM_MIN_RATE_BYTES_PER_SEC: f64 = 4.0e9;
+
+pub(crate) fn configured_dram_min_rate_bytes_per_sec() -> f64 {
+    if let Ok(raw) = std::env::var("FLARE_SELENE_DRAM_MIN_RATE_GBS")
+        && let Ok(gbs) = raw.trim().parse::<f64>()
+        && gbs.is_finite()
+        && gbs >= 0.0
+    {
+        return gbs * 1.0e9;
+    }
+    DEFAULT_DRAM_MIN_RATE_BYTES_PER_SEC
+}
+
+fn env_dram_min_rate_bytes_per_sec() -> Option<f64> {
+    let raw = std::env::var("FLARE_SELENE_DRAM_MIN_RATE_GBS").ok()?;
+    let gbs = raw.trim().parse::<f64>().ok()?;
+    (gbs.is_finite() && gbs >= 0.0).then_some(gbs * 1.0e9)
+}
 
 /// Compact packed unit directory stored tightly inside a [`MemoryRecord`]'s slabs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -385,6 +410,7 @@ struct Core {
     outbound_rate: Rate,
     inbound_rate: Rate,
     active_inbound_rate: Rate,
+    dram_min_rate: f64,
     next_job: u64,
     /// Eviction hands records to the pool's manager instead of dropping them.
     spill: bool,
@@ -434,6 +460,7 @@ impl Core {
 
     fn new(identity: [u8; 32], pool: SlabPool, layout: Layout, flat: bool) -> Self {
         let pack_shares = pool.rank_parts().is_none() && layout.ranks.len() > 1;
+        let initial_rate = crate::store::initial_memory_rate_for_ranks(layout.ranks.len());
         Self {
             index: Index::new(layout.page_tokens),
             pool,
@@ -454,9 +481,10 @@ impl Core {
             inbound: BTreeMap::new(),
             deferred: Vec::new(),
             stats: StoreStats::default(),
-            outbound_rate: Rate::new(INITIAL_MEMORY_RATE),
-            inbound_rate: Rate::new(INITIAL_MEMORY_RATE),
-            active_inbound_rate: Rate::new(INITIAL_MEMORY_RATE),
+            outbound_rate: Rate::new(initial_rate),
+            inbound_rate: Rate::new(initial_rate),
+            active_inbound_rate: Rate::new(initial_rate),
+            dram_min_rate: env_dram_min_rate_bytes_per_sec().unwrap_or(0.0),
             next_job: 1,
             spill: false,
             retiring: Vec::new(),
@@ -2195,7 +2223,7 @@ impl Core {
             bytes,
             tier: Tier::Dram,
             pooled: false,
-            estimated_seconds: bytes as f64 / self.inbound_rate.get().max(1.0),
+            estimated_seconds: bytes as f64 / self.effective_inbound_rate(),
             chain,
         })
     }
@@ -2477,6 +2505,11 @@ impl Core {
         Ok(())
     }
 
+    /// Effective DRAM inbound transfer rate (bytes/sec), clamped above `dram_min_rate`.
+    fn effective_inbound_rate(&self) -> f64 {
+        self.inbound_rate.get().max(self.dram_min_rate).max(1.0)
+    }
+
     /// Account for one completed window; a reply for a job this store did not
     /// submit is ignored.
     fn absorb(&mut self, reply: Reply) {
@@ -2508,6 +2541,17 @@ impl Core {
                 && let Some(inbound) = self.inbound.get_mut(&id)
             {
                 inbound.pending.fail(error);
+            }
+            // Drain inbound restores FIFO per request so a burst of concurrent
+            // restores completes one-by-one rather than interleaving round-robin
+            // behind CopyEngineGate stalls. Once the head restore has submitted
+            // its final queued window, the next restore pipelines seamlessly.
+            if self
+                .inbound
+                .get(&id)
+                .is_some_and(|inbound| !inbound.pending.queued.is_empty())
+            {
+                break;
             }
         }
         let ids: Vec<JobId> = self.outbound.keys().copied().collect();
@@ -2866,7 +2910,7 @@ impl Core {
             intake_slots: self.pool.intake_slots(),
             memory_bytes: self.resident_bytes(),
             outbound_rate: self.outbound_rate.get(),
-            inbound_rate: self.inbound_rate.get(),
+            inbound_rate: self.effective_inbound_rate(),
             ..self.stats
         }
     }
@@ -3341,6 +3385,14 @@ impl MemoryStore {
     /// disk index owns parent links.
     pub fn new_flat(identity: [u8; 32], pool: SlabPool, transfers: SharedCopier) -> Result<Self> {
         Self::open(identity, pool, transfers, true, false)
+    }
+
+    /// Configure the minimum DRAM inbound restore bandwidth floor (bytes/sec)
+    /// applied to online lookup estimates and reported `inbound_rate` stats.
+    pub fn set_dram_min_rate(&mut self, bytes_per_sec: f64) {
+        if bytes_per_sec.is_finite() && bytes_per_sec >= 0.0 {
+            self.core.dram_min_rate = bytes_per_sec;
+        }
     }
 
     pub(crate) fn open(
@@ -9274,5 +9326,108 @@ mod tests {
         drop(pin);
         assert_clean_slots(&store.core);
         store.close().unwrap();
+    }
+
+    #[test]
+    fn dram_inbound_rate_floor_prevents_sub_floor_cost_rejection() {
+        let mut core = store_core(16, 4, false);
+        core.dram_min_rate = configured_dram_min_rate_bytes_per_sec();
+        assert!(
+            core.dram_min_rate >= DEFAULT_DRAM_MIN_RATE_BYTES_PER_SEC
+                || std::env::var_os("FLARE_SELENE_DRAM_MIN_RATE_GBS").is_some()
+        );
+        core.dram_min_rate = DEFAULT_DRAM_MIN_RATE_BYTES_PER_SEC;
+        // Simulate 3 severely stalled 65 MB/s samples (e.g. CopyEngineGate contention).
+        for _ in 0..3 {
+            core.inbound_rate
+                .observe(436_207_616, Duration::from_millis(6_700));
+        }
+        assert!(
+            core.inbound_rate.get() < 1.0e8,
+            "raw median should reflect the 65 MB/s stall"
+        );
+        // Effective DRAM inbound rate must stay clamped at >= DEFAULT_DRAM_MIN_RATE_BYTES_PER_SEC (4 GB/s)
+        // so a 3.55 GB (65k-tok) local DRAM restore is estimated at <= 0.9 s vs ~25.7 s cold prefill.
+        assert!(
+            core.stats().inbound_rate >= DEFAULT_DRAM_MIN_RATE_BYTES_PER_SEC,
+            "effective DRAM inbound_rate ({}) fell below floor",
+            core.stats().inbound_rate
+        );
+        let est_65k = 3_547_070_464.0 / core.stats().inbound_rate;
+        assert!(
+            crate::store::worth_restore(est_65k, 25.7),
+            "65k DRAM hit ({est_65k:.3}s) must clear worth_restore vs 25.7s cold prefill"
+        );
+    }
+
+    #[test]
+    fn concurrent_multi_window_restores_drain_fifo_before_interleaving_next_request() {
+        let mut core = store_core(1024, 16, false);
+        // Publish two disjoint 256-page (= 4-window) checkpoints into DRAM.
+        let consumed = 256 * PT;
+        let h1 = history(consumed, 11);
+        let pub1 = published(&h1, consumed, None, 0, 1);
+        assert!(core.store(&pub1).unwrap());
+        finish(&mut core);
+
+        let h2 = history(consumed, 22);
+        let pub2 = published(&h2, consumed, None, 256, 2);
+        assert!(core.store(&pub2).unwrap());
+        finish(&mut core);
+
+        let hit1 = core.lookup(&h1, 0, u64::MAX).unwrap();
+        let hit2 = core.lookup(&h2, 0, u64::MAX).unwrap();
+        core.fetch_chain(
+            &hit1.chain,
+            InboundTicket {
+                key: hit1.key,
+                pages: (600..856).map(PageId).collect(),
+                slot: StateSlotId(3),
+            },
+        )
+        .unwrap();
+        core.fetch_chain(
+            &hit2.chain,
+            InboundTicket {
+                key: hit2.key,
+                pages: (900..1156).map(PageId).collect(),
+                slot: StateSlotId(4),
+            },
+        )
+        .unwrap();
+
+        let mut order: Vec<JobId> = Vec::new();
+        let mut in_flight: std::collections::VecDeque<Job> = std::collections::VecDeque::new();
+
+        // First pump submits only restore #1's first IN_FLIGHT_WINDOWS (2), NOT restore #2.
+        core.pump(&mut |job| {
+            order.push(job.id);
+            in_flight.push_back(job);
+            Ok(())
+        });
+        assert_eq!(order.len(), 2);
+        let id1 = order[0];
+        assert_eq!(order, vec![id1, id1]);
+
+        // Drain step-by-step: all 4 windows of restore #1 must be submitted before restore #2 starts.
+        while let Some(job) = in_flight.pop_front() {
+            core.absorb(reply(&job, Ok(())));
+            let mut events = Vec::new();
+            core.settle(&mut events);
+            core.pump(&mut |next| {
+                order.push(next.id);
+                in_flight.push_back(next);
+                Ok(())
+            });
+        }
+
+        assert_eq!(order.len(), 8);
+        let id2 = order[4];
+        assert_ne!(id1, id2);
+        assert_eq!(
+            order,
+            vec![id1, id1, id1, id1, id2, id2, id2, id2],
+            "all 4 windows of restore #1 must submit FIFO before restore #2 starts"
+        );
     }
 }

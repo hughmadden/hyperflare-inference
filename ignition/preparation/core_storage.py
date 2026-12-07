@@ -11,6 +11,7 @@ import math
 import json
 import mmap
 import os
+import sys
 
 from .runtime_core import _Cuda
 
@@ -84,6 +85,7 @@ class CoreStorage:
         self.host_regions = []
         self.dynamic_regions = []
         self.persistent_regions = []
+        self.elastic_regions = []
         self._persistent_arena = None
         self._persistent_closed = False
         self._persistent_model_owned = False
@@ -423,15 +425,19 @@ class CoreStorage:
         return persistent_constant_allocator(None, scope=scope)
 
     def close(self):
-        """Release persistent mappings after every referencing graph and tensor has drained."""
-        if not self._persistent_closed:
+        """Release persistent and elastic mappings after every referencing graph and tensor has drained."""
+        open_elastic = [region for region in self.elastic_regions if not region.closed]
+        if not self._persistent_closed or open_elastic:
             self.cuda.call("cuCtxSynchronize")
-            scope = getattr(self, "_device_constant_scope", None)
-            if scope is not None:
-                scope.clear()
-            if self._persistent_arena is not None:
-                self._persistent_arena.close()
-            self._persistent_closed = True
+            if not self._persistent_closed:
+                scope = getattr(self, "_device_constant_scope", None)
+                if scope is not None:
+                    scope.clear()
+                if self._persistent_arena is not None:
+                    self._persistent_arena.close()
+                self._persistent_closed = True
+            for region in reversed(open_elastic):
+                region.close()
 
     def host_allocate(self, name, shape, dtype):
         if self._host_error:
@@ -478,6 +484,34 @@ class CoreStorage:
         return _tensor_from_pointer(address, shape=shape, dtype=dtype,
                                     device=torch.device("cuda", self.device), nbytes=math.prod(shape) * dtype.itemsize)
 
+    def device_allocate_named(self, name: str, shape, dtype):
+        """Allocate a standalone granularity-aligned named device VMM region."""
+        import torch
+        from b12x.sequence import tensor_from_pointer as _tensor_from_pointer
+
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("elastic storage name must be a nonempty string")
+        if any(region.name == name for region in self.elastic_regions):
+            raise ValueError(f"duplicate elastic storage name {name!r}")
+        raw_bytes = math.prod(shape) * dtype.itemsize
+        if raw_bytes <= 0:
+            raise ValueError("elastic storage must be nonempty")
+        nbytes = (raw_bytes + self.granularity - 1) // self.granularity * self.granularity
+        address = self._device_cursor
+        if address + nbytes > self.DEVICE_BASE + self.RESERVATION_BYTES:
+            raise MemoryError("elastic storage address range exhausted")
+        region = DeviceRegion(self.cuda, address, nbytes, self.device, gpudirect=self.gpudirect)
+        region.name = name
+        self.elastic_regions.append(region)
+        self._device_cursor += nbytes
+        return _tensor_from_pointer(
+            address,
+            shape=shape,
+            dtype=dtype,
+            device=torch.device("cuda", self.device),
+            nbytes=raw_bytes,
+        )
+
     def grow(self, group, units):
         """Back additional units after compiler contexts have exited."""
         for region in self.dynamic_regions:
@@ -515,7 +549,8 @@ class CoreStorage:
         if stack is not None:
             stack.__exit__(kind, value, traceback)
         native_error = self.error if kind is None else None
-        if (self._persistent_arena is not None and not self._persistent_model_owned
+        if ((self._persistent_arena is not None or self.elastic_regions)
+                and not self._persistent_model_owned
                 and (kind is not None or native_error is not None)):
             try:
                 self.close()
@@ -528,6 +563,70 @@ class CoreStorage:
                     raise failure from native_error
         if native_error is not None:
             raise RuntimeError("native core allocator failed") from native_error
+
+_MADV_HUGEPAGE = 14
+_MPOL_PREFERRED = 1
+_SYS_MBIND = {"x86_64": 237, "aarch64": 235}
+
+
+def _device_numa_node(cuda, device):
+    """Best-effort Linux NUMA node for CUDA `device`, or None when unavailable."""
+    try:
+        numa = C.c_int(-1)
+        cuda.call("cuDeviceGetAttribute", C.byref(numa), C.c_int(134), C.c_int(device))
+        if numa.value >= 0:
+            return numa.value
+    except Exception:
+        pass
+    try:
+        bus_id = C.create_string_buffer(64)
+        cuda.call("cuDeviceGetPCIBusId", bus_id, C.c_int(len(bus_id)), C.c_int(device))
+        raw = bus_id.value.decode("ascii").strip().lower()
+        candidates = [raw] if raw else []
+        domain, sep, rest = raw.partition(":")
+        if sep and domain:
+            normalized = f"{int(domain, 16):04x}:{rest}"
+            if normalized != raw:
+                candidates.append(normalized)
+        for candidate in candidates:
+            path = f"/sys/bus/pci/devices/{candidate}/numa_node"
+            if os.path.exists(path):
+                with open(path, "r", encoding="ascii") as handle:
+                    node = int(handle.read().strip())
+                if node >= 0:
+                    return node
+                break
+    except Exception:
+        pass
+    return None
+
+
+def _hint_host_region(libc, cuda, device, address, extent):
+    """Fail-soft Linux THP and NUMA MPOL_PREFERRED hints before first-touch host pinning."""
+    if os.name != "posix" or sys.platform != "linux":
+        return
+    if extent >= (2 << 20):
+        try:
+            libc.madvise(C.c_void_p(address), C.c_size_t(extent), C.c_int(_MADV_HUGEPAGE))
+        except Exception:
+            pass
+    try:
+        sys_mbind = _SYS_MBIND.get(os.uname().machine)
+        node = _device_numa_node(cuda, device) if sys_mbind is not None else None
+        if node is not None and 0 <= node < C.sizeof(C.c_ulong) * 8 and address and extent:
+            mask = C.c_ulong(1 << node)
+            libc.syscall(
+                C.c_long(sys_mbind),
+                C.c_void_p(address),
+                C.c_ulong(extent),
+                C.c_ulong(_MPOL_PREFERRED),
+                C.byref(mask),
+                C.c_ulong(node + 2),
+                C.c_ulong(0),
+            )
+    except Exception:
+        pass
+
 
 class HostRegion:
     """Registered storage with identical CPU and device addresses."""
@@ -543,11 +642,46 @@ class HostRegion:
         self.closed = True
         self.libc = C.CDLL(None, use_errno=True)
         self.libc.mmap.restype = C.c_void_p
-        pointer = self.libc.mmap(C.c_void_p(address), C.c_size_t(extent), C.c_int(3),
-                                 C.c_int(0x100022), C.c_int(-1), C.c_long(0))
+        want_hugetlb = os.environ.get("FLARE_MAPPED_HOST_HUGETLB", "1") != "0"
+        aligned_2m = (
+            (address & ((2 << 20) - 1)) == 0
+            and extent >= (2 << 20)
+            and (extent & ((2 << 20) - 1)) == 0
+        )
+        used_hugetlb = False
+        pointer = -1
+        if want_hugetlb and aligned_2m:
+            # MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE|MAP_HUGETLB|MAP_HUGE_2MB
+            pointer = self.libc.mmap(
+                C.c_void_p(address), C.c_size_t(extent), C.c_int(3),
+                C.c_int(0x100022 | 0x40000 | (21 << 26)), C.c_int(-1), C.c_long(0),
+            )
+            if pointer == address:
+                used_hugetlb = True
+        if not used_hugetlb:
+            pointer = self.libc.mmap(
+                C.c_void_p(address), C.c_size_t(extent), C.c_int(3),
+                C.c_int(0x100022), C.c_int(-1), C.c_long(0),
+            )
         if pointer != address:
             raise OSError(C.get_errno(), f"cannot reserve native core host address {address:#x}")
         try:
+            if used_hugetlb:
+                # Bind NUMA preference without MADV_HUGEPAGE (already backed by 2 MiB hugetlb).
+                try:
+                    sys_mbind = _SYS_MBIND.get(os.uname().machine)
+                    node = _device_numa_node(cuda, device) if sys_mbind is not None else None
+                    if node is not None and 0 <= node < C.sizeof(C.c_ulong) * 8 and address and extent:
+                        mask = C.c_ulong(1 << node)
+                        self.libc.syscall(
+                            C.c_long(sys_mbind), C.c_void_p(address), C.c_ulong(extent),
+                            C.c_ulong(_MPOL_PREFERRED), C.byref(mask),
+                            C.c_ulong(node + 2), C.c_ulong(0),
+                        )
+                except Exception:
+                    pass
+            else:
+                _hint_host_region(self.libc, cuda, device, address, extent)
             if lock and self.libc.mlock(C.c_void_p(address), C.c_size_t(extent)):
                 raise OSError(C.get_errno(), f"cannot lock {extent} bytes of mapped host storage; raise RLIMIT_MEMLOCK")
             cuda.call("cuMemHostRegister_v2", C.c_void_p(address), C.c_size_t(extent), C.c_uint(2))

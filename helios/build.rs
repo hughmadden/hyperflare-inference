@@ -64,6 +64,10 @@ fn main() {
                 "#[serde(default)]",
             )
             .field_attribute(".flare.runtime.Sizing.minimum", "#[serde(default)]")
+            .field_attribute(
+                ".flare.runtime.ModelContract.elastic_expert_cache",
+                "#[serde(default)]",
+            )
             .field_attribute(".flare.runtime.ToolParser.open", "#[serde(default)]")
             .field_attribute(".flare.runtime.ToolParser.close", "#[serde(default)]")
             .compile_protos(&["proto/runtime_core.proto"], &["proto"])
