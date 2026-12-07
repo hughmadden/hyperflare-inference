@@ -293,6 +293,181 @@ pub(crate) fn pin_scope(node: Option<u32>, label: &str) -> PinGuard {
     }
 }
 
+/// Parse available reclaimable + free RAM (`MemFree + Active(file) + Inactive(file)`)
+/// in bytes from Linux `/sys/devices/system/node/node{N}/meminfo` contents.
+///
+/// Pinned `MappedHost` slabs (`AnonPages`/`Unevictable`) are excluded by construction.
+/// Returns `None` if `MemFree` cannot be parsed.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_node_meminfo_available_bytes(text: &str) -> Option<u64> {
+    let mut mem_free: Option<u64> = None;
+    let mut active_file = 0u64;
+    let mut inactive_file = 0u64;
+    for line in text.lines() {
+        let Some((lhs, rhs)) = line.split_once(':') else {
+            continue;
+        };
+        // Linux per-node meminfo lines look like: `Node 0 MemFree:   8373736 kB`
+        let key = lhs.trim();
+        let field = key
+            .strip_prefix("Node ")
+            .and_then(|rest| rest.trim_start().split_once(char::is_whitespace))
+            .map(|(_, f)| f.trim())
+            .unwrap_or(key);
+        let mut parts = rhs.split_whitespace();
+        let Some(raw_val) = parts.next() else {
+            continue;
+        };
+        let Ok(val) = raw_val.parse::<u64>() else {
+            continue;
+        };
+        let bytes = match parts.next() {
+            Some("kB") | Some("KB") => val.saturating_mul(1024),
+            Some("MB") | Some("mB") => val.saturating_mul(1024 * 1024),
+            _ => val,
+        };
+        match field {
+            "MemFree" => mem_free = Some(bytes),
+            "Active(file)" => active_file = bytes,
+            "Inactive(file)" => inactive_file = bytes,
+            _ => {}
+        }
+    }
+    Some(
+        mem_free?
+            .saturating_add(active_file)
+            .saturating_add(inactive_file),
+    )
+}
+
+/// Available host RAM (`MemFree + Active(file) + Inactive(file)`) on Linux NUMA `node`,
+/// or `None` when sysfs node meminfo is unavailable.
+#[cfg(target_os = "linux")]
+pub(crate) fn node_available_bytes(node: u32) -> Option<u64> {
+    let path = format!("/sys/devices/system/node/node{node}/meminfo");
+    let text = std::fs::read_to_string(&path).ok()?;
+    parse_node_meminfo_available_bytes(&text)
+}
+
+#[cfg(target_os = "linux")]
+fn discover_node_available_bytes() -> Vec<(u32, u64)> {
+    let Ok(entries) = std::fs::read_dir("/sys/devices/system/node") else {
+        return Vec::new();
+    };
+    let mut nodes = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        let Some(raw_id) = s.strip_prefix("node") else {
+            continue;
+        };
+        let Ok(node_id) = raw_id.parse::<u32>() else {
+            continue;
+        };
+        if let Some(avail) = node_available_bytes(node_id) {
+            nodes.push((node_id, avail));
+        }
+    }
+    nodes.sort_unstable_by_key(|&(id, _)| id);
+    nodes
+}
+
+/// Pure NUMA placement choice for a large host slab (e.g. Selene prefix cache).
+///
+/// Prefers `preferred` when its available RAM covers `requested_bytes + headroom_bytes`.
+/// Otherwise picks the sibling NUMA node with the most available RAM that fits
+/// `requested_bytes + headroom_bytes`, or returns `None` (unpinned / OS-interleaved)
+/// when no single NUMA node can hold the slab safely.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn choose_slab_numa_node(
+    preferred: u32,
+    node_available: &[(u32, u64)],
+    requested_bytes: u64,
+    headroom_bytes: u64,
+) -> Option<u32> {
+    let needed = requested_bytes.saturating_add(headroom_bytes);
+    let Some(&(_, pref_avail)) = node_available.iter().find(|&&(id, _)| id == preferred) else {
+        return Some(preferred);
+    };
+    if pref_avail >= needed {
+        return Some(preferred);
+    }
+    let best_sibling = node_available
+        .iter()
+        .copied()
+        .filter(|&(id, _)| id != preferred)
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)));
+    match best_sibling {
+        Some((sibling, avail)) if avail >= needed => Some(sibling),
+        _ => None,
+    }
+}
+
+/// Select the NUMA node to pin a large host slab (`requested_bytes`) with `headroom_bytes`
+/// safety margin. Spills from `preferred` (e.g. Socket 0 holding MappedHost experts) to the
+/// sibling node with the most available RAM (e.g. Socket 1 on dual-socket hosts), or returns
+/// `None` (unpinned) when no single node has enough room.
+pub(crate) fn select_numa_node_for_slab(
+    preferred: Option<u32>,
+    requested_bytes: u64,
+    headroom_bytes: u64,
+) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        let pref = preferred?;
+        let nodes = discover_node_available_bytes();
+        let Some(&(_, pref_avail)) = nodes.iter().find(|&&(id, _)| id == pref) else {
+            return Some(pref);
+        };
+        let chosen = choose_slab_numa_node(pref, &nodes, requested_bytes, headroom_bytes);
+        const GIB: f64 = (1u64 << 30) as f64;
+        match chosen {
+            Some(node) if node == pref => Some(pref),
+            Some(sibling) => {
+                let sib_avail = nodes
+                    .iter()
+                    .find(|&&(id, _)| id == sibling)
+                    .map_or(0, |&(_, a)| a);
+                eprintln!(
+                    "[flare] info: Selene host slab ({:.1} GiB + {:.0} GiB headroom) exceeds NUMA node {pref} \
+                     available RAM ({:.1} GiB); spilling slab placement to sibling NUMA node {sibling} ({:.1} GiB available)",
+                    requested_bytes as f64 / GIB,
+                    headroom_bytes as f64 / GIB,
+                    pref_avail as f64 / GIB,
+                    sib_avail as f64 / GIB,
+                );
+                Some(sibling)
+            }
+            None => {
+                let best_sib = nodes
+                    .iter()
+                    .copied()
+                    .filter(|&(id, _)| id != pref)
+                    .max_by_key(|&(_, a)| a);
+                eprintln!(
+                    "[flare] info: Selene host slab ({:.1} GiB + {:.0} GiB headroom) exceeds every single NUMA node \
+                     (node {pref}: {:.1} GiB, best sibling: {}); leaving slab placement unpinned across NUMA nodes",
+                    requested_bytes as f64 / GIB,
+                    headroom_bytes as f64 / GIB,
+                    pref_avail as f64 / GIB,
+                    best_sib.map_or_else(
+                        || "none".to_string(),
+                        |(id, a)| format!("node {id}: {:.1} GiB", a as f64 / GIB)
+                    ),
+                );
+                None
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (requested_bytes, headroom_bytes);
+        preferred
+    }
+}
+
 /// Request `MPOL_PREFERRED` NUMA placement on a freshly mapped anonymous/memfd
 /// region before first touch. Strictly fail-soft: logs at most one warning if
 /// `mbind` is unavailable or disallowed by container seccomp policy.
@@ -386,5 +561,61 @@ mod tests {
     fn nonexistent_linux_numa_node_fails_soft() {
         assert!(node_affinity(u32::MAX).is_none());
         assert!(!pin_current_thread(Some(u32::MAX), "test"));
+    }
+
+    #[test]
+    fn parse_node_meminfo_sums_free_and_file_cache_excluding_pinned_anon() {
+        let sample = "\
+Node 0 MemTotal:       527978928 kB
+Node 0 MemFree:          8373736 kB
+Node 0 MemUsed:        519605192 kB
+Node 0 Active(anon):   332500000 kB
+Node 0 Inactive(anon):   1084764 kB
+Node 0 Active(file):   120227916 kB
+Node 0 Inactive(file):  50000000 kB
+Node 0 Unevictable:    332400000 kB
+Node 0 Mlocked:        332400000 kB
+";
+        let avail = parse_node_meminfo_available_bytes(sample).unwrap();
+        let expected = (8_373_736u64 + 120_227_916 + 50_000_000) * 1024;
+        assert_eq!(avail, expected);
+        assert!(parse_node_meminfo_available_bytes("").is_none());
+        assert!(parse_node_meminfo_available_bytes("Node 0 Active(file): 100 kB\n").is_none());
+    }
+
+    #[test]
+    fn choose_slab_numa_node_spills_to_sibling_or_unpins_when_socket0_is_tight() {
+        const GIB: u64 = 1 << 30;
+        let headroom = 32 * GIB;
+        // Dual-socket gpu12 scenario: Node 0 already holds 317 GiB MappedHost (~180 GiB left),
+        // Node 1 has ~495 GiB available.
+        let dual_socket = [(0u32, 180 * GIB), (1u32, 495 * GIB)];
+
+        // Small slab (64 GiB + 32 GiB headroom = 96 GiB <= 180 GiB) stays on preferred Node 0.
+        assert_eq!(
+            choose_slab_numa_node(0, &dual_socket, 64 * GIB, headroom),
+            Some(0)
+        );
+        // 256 GiB slab (288 GiB needed > 180 GiB on Node 0, <= 495 GiB on Node 1) spills to Node 1.
+        assert_eq!(
+            choose_slab_numa_node(0, &dual_socket, 256 * GIB, headroom),
+            Some(1)
+        );
+        // 512 GiB slab (544 GiB needed > every single socket) returns None (unpinned across sockets).
+        assert_eq!(
+            choose_slab_numa_node(0, &dual_socket, 512 * GIB, headroom),
+            None
+        );
+        // Single-node host where Node 0 is tight returns None instead of forcing an OOM pin.
+        assert_eq!(
+            choose_slab_numa_node(0, &[(0, 180 * GIB)], 256 * GIB, headroom),
+            None
+        );
+        // Multi-sibling host picks the sibling with the most available RAM.
+        let quad = [(0, 100 * GIB), (1, 300 * GIB), (2, 450 * GIB), (3, 450 * GIB)];
+        assert_eq!(
+            choose_slab_numa_node(0, &quad, 256 * GIB, headroom),
+            Some(2)
+        );
     }
 }

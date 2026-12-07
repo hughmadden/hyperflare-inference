@@ -570,12 +570,135 @@ impl InputCopyBatches {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ElasticCopyPair {
+    vram: usize,
+    source: usize,
+    bytes_per_slot: usize,
+}
+
 struct ElasticLayerHandles {
+    w13: ElasticCopyPair,
+    w2: Option<ElasticCopyPair>,
+    w13_gscale: Option<ElasticCopyPair>,
+    w2_gscale: Option<ElasticCopyPair>,
     expert_to_slot: usize,
     slot_to_expert: usize,
     slot_last_used: usize,
     slot_last_used_is_i64: bool,
     active_slots: usize,
+}
+
+fn resolve_elastic_copy_pair(
+    manifest: &ExecutionManifest,
+    layer: u32,
+    vram_name: &str,
+    src_name: &str,
+    max_slots: usize,
+    num_experts: usize,
+    required: bool,
+) -> Result<Option<ElasticCopyPair>> {
+    let vram = manifest.buffers.iter().find(|b| b.name == vram_name);
+    let src = manifest.buffers.iter().find(|b| b.name == src_name);
+    let (vram, src) = match (vram, src) {
+        (Some(v), Some(s)) => (v, s),
+        (None, None) if !required => return Ok(None),
+        (None, None) => {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                format!("elastic layer {layer} missing required buffers {vram_name:?} and {src_name:?}"),
+            ));
+        }
+        _ => {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                format!(
+                    "elastic layer {layer} must declare both {vram_name:?} and {src_name:?} or neither"
+                ),
+            ));
+        }
+    };
+    if max_slots == 0 || vram.nbytes == 0 || vram.nbytes % max_slots != 0 {
+        return Err(Error::execution(
+            ExecutionError::Manifest,
+            format!(
+                "elastic layer {layer} buffer {vram_name:?} size {} is not a positive multiple of max_slots {max_slots}",
+                vram.nbytes
+            ),
+        ));
+    }
+    let bytes_per_slot = vram.nbytes / max_slots;
+    let required_src_bytes = num_experts.checked_mul(bytes_per_slot).ok_or_else(|| {
+        Error::execution(
+            ExecutionError::Manifest,
+            format!("elastic layer {layer} source extent overflow for {src_name:?}"),
+        )
+    })?;
+    if src.nbytes < required_src_bytes {
+        return Err(Error::execution(
+            ExecutionError::Manifest,
+            format!(
+                "elastic layer {layer} source buffer {src_name:?} ({} bytes) smaller than required {required_src_bytes} bytes",
+                src.nbytes
+            ),
+        ));
+    }
+    Ok(Some(ElasticCopyPair {
+        vram: vram.address,
+        source: src.address,
+        bytes_per_slot,
+    }))
+}
+
+/// Select the lowest unmapped local experts (`expert_to_slot[le] < 0`) to eagerly seed
+/// freshly activated slots `[old_active..new_active)`, updating `expert_to_slot` and
+/// `slot_to_expert` in place. Returns `(dst_slot, src_expert)` pairs in ascending slot order.
+fn plan_eager_grow_seed(
+    old_active: usize,
+    new_active: usize,
+    expert_to_slot: &mut [i32],
+    slot_to_expert: &mut [i32],
+) -> Vec<(usize, usize)> {
+    let num_experts = expert_to_slot.len();
+    for s in old_active..new_active {
+        let prev = slot_to_expert[s];
+        if prev >= 0 && (prev as usize) < num_experts && expert_to_slot[prev as usize] == s as i32 {
+            expert_to_slot[prev as usize] = -1;
+        }
+        slot_to_expert[s] = -1;
+    }
+    let mut assignments = Vec::with_capacity(new_active.saturating_sub(old_active));
+    let mut next_le = 0usize;
+    for slot in old_active..new_active {
+        while next_le < num_experts && expert_to_slot[next_le] >= 0 {
+            next_le += 1;
+        }
+        if next_le >= num_experts {
+            break;
+        }
+        expert_to_slot[next_le] = slot as i32;
+        slot_to_expert[slot] = next_le as i32;
+        assignments.push((slot, next_le));
+        next_le += 1;
+    }
+    assignments
+}
+
+/// Coalesce adjacent `(dst_slot, src_expert)` assignments into contiguous
+/// `(dst_slot_start, src_expert_start, count)` DMA runs.
+fn coalesce_seed_runs(assignments: &[(usize, usize)]) -> Vec<(usize, usize, usize)> {
+    let mut runs: Vec<(usize, usize, usize)> = Vec::with_capacity(assignments.len());
+    for &(slot, expert) in assignments {
+        if let Some(last) = runs.last_mut()
+            && last.0 + last.2 == slot
+            && last.1 + last.2 == expert
+        {
+            last.2 += 1;
+        } else {
+            runs.push((slot, expert, 1));
+        }
+    }
+    runs
 }
 
 struct ElasticState {
@@ -602,6 +725,43 @@ impl ElasticState {
         let mut max_slu_elem = 4usize;
         for &layer in &elastic.layers {
             let prefix = format!("elastic.L{layer}");
+            let w13 = resolve_elastic_copy_pair(
+                manifest,
+                layer,
+                &format!("{prefix}.vram_w13"),
+                &format!("{prefix}.host_w13"),
+                max_slots,
+                num_experts,
+                true,
+            )?
+            .unwrap();
+            let w2 = resolve_elastic_copy_pair(
+                manifest,
+                layer,
+                &format!("{prefix}.vram_w2"),
+                &format!("{prefix}.host_w2"),
+                max_slots,
+                num_experts,
+                false,
+            )?;
+            let w13_gscale = resolve_elastic_copy_pair(
+                manifest,
+                layer,
+                &format!("{prefix}.vram_w13_gscale"),
+                &format!("{prefix}.all_w13_gscale"),
+                max_slots,
+                num_experts,
+                false,
+            )?;
+            let w2_gscale = resolve_elastic_copy_pair(
+                manifest,
+                layer,
+                &format!("{prefix}.vram_w2_gscale"),
+                &format!("{prefix}.all_w2_gscale"),
+                max_slots,
+                num_experts,
+                false,
+            )?;
             let e2s = manifest.buffer(&format!("{prefix}.expert_to_slot"))?;
             let s2e = manifest.buffer(&format!("{prefix}.slot_to_expert"))?;
             let slu = manifest.buffer(&format!("{prefix}.slot_last_used"))?;
@@ -646,6 +806,10 @@ impl ElasticState {
                 }
             };
             layers.push(ElasticLayerHandles {
+                w13,
+                w2,
+                w13_gscale,
+                w2_gscale,
                 expert_to_slot: e2s.address,
                 slot_to_expert: s2e.address,
                 slot_last_used: slu.address,
@@ -1216,8 +1380,11 @@ impl GraphExecutor {
 
     /// Grow active elastic expert slots from `old_active` up to `new_active_slots`.
     /// Caller must ensure `self.outstanding() == 0` and all KV pages in the reclaimed bands
-    /// have drained and fenced. Evicted slots already hold `slot_to_expert == -1` and
-    /// `slot_last_used == 0`, so updating `active_slots` lets kernels self-warm them cleanly.
+    /// have drained and fenced. Eagerly seeds `[old_active..new_active_slots)` from canonical
+    /// mapped-host expert storage onto the model stream (selecting the lowest unmapped local
+    /// experts `le` with `expert_to_slot[le] < 0`) and updates `expert_to_slot`,
+    /// `slot_to_expert`, `slot_last_used`, and `active_slots` before synchronizing so freshly
+    /// grown slots are immediately hot in VRAM with zero H2D stall on the next request.
     pub fn grow_expert_slots(&mut self, new_active_slots: u32) -> Result<()> {
         if let Some(error) = &self.poison {
             return Err(ExecutionError::Poisoned(Failure::caused_by(
@@ -1261,18 +1428,149 @@ impl GraphExecutor {
         if new_active_slots == elastic.active_slots {
             return Ok(());
         }
+        let old_active = elastic.active_slots as usize;
+        let new_active = new_active_slots as usize;
+        let grown = new_active - old_active;
+        let num_experts = elastic.num_experts as usize;
+        let max_slots = elastic.max_slots as usize;
+        let layer_stride = elastic.layer_stride;
+        let s2e_offset = elastic.s2e_offset;
+        let slu_offset = elastic.slu_offset;
         let active_offset = elastic.active_offset;
+
         let result = (|| -> Result<()> {
-            let active_bytes = (new_active_slots as i32).to_ne_bytes();
-            elastic.staging.bytes_mut()[active_offset..active_offset + 4]
-                .copy_from_slice(&active_bytes);
-            for layer in &elastic.layers {
-                // SAFETY: `elastic.staging` stays pinned and immutable past `synchronize`.
+            model.synchronize()?;
+            for (i, layer) in elastic.layers.iter().enumerate() {
+                let base = i * layer_stride;
+                // SAFETY: `elastic.staging` stays pinned and exclusively borrowed past `synchronize`.
                 unsafe {
+                    model.download_at(
+                        &elastic.staging,
+                        base,
+                        layer.expert_to_slot,
+                        num_experts * 4,
+                    )?;
+                    model.download_at(
+                        &elastic.staging,
+                        base + s2e_offset,
+                        layer.slot_to_expert,
+                        max_slots * 4,
+                    )?;
+                }
+            }
+            model.synchronize()?;
+
+            let active_bytes = (new_active_slots as i32).to_ne_bytes();
+            let one_i32 = 1i32.to_ne_bytes();
+            let zero_i32 = 0i32.to_ne_bytes();
+            let one_i64 = 1i64.to_ne_bytes();
+            let zero_i64 = 0i64.to_ne_bytes();
+            let mut e2s_buf = vec![0i32; num_experts];
+            let mut s2e_buf = vec![0i32; max_slots];
+            let mut layer_runs: Vec<Vec<(usize, usize, usize)>> =
+                Vec::with_capacity(elastic.layers.len());
+
+            {
+                let bytes = elastic.staging.bytes_mut();
+                for (i, layer) in elastic.layers.iter().enumerate() {
+                    let base = i * layer_stride;
+                    for (e, dst) in e2s_buf.iter_mut().enumerate() {
+                        let pos = base + e * 4;
+                        *dst = i32::from_ne_bytes(bytes[pos..pos + 4].try_into().unwrap());
+                    }
+                    for (s, dst) in s2e_buf.iter_mut().enumerate() {
+                        let pos = base + s2e_offset + s * 4;
+                        *dst = i32::from_ne_bytes(bytes[pos..pos + 4].try_into().unwrap());
+                    }
+                    let assignments =
+                        plan_eager_grow_seed(old_active, new_active, &mut e2s_buf, &mut s2e_buf);
+                    for (e, &slot) in e2s_buf.iter().enumerate() {
+                        let pos = base + e * 4;
+                        bytes[pos..pos + 4].copy_from_slice(&slot.to_ne_bytes());
+                    }
+                    for (s, &expert) in s2e_buf.iter().enumerate().skip(old_active).take(grown) {
+                        let pos = base + s2e_offset + s * 4;
+                        bytes[pos..pos + 4].copy_from_slice(&expert.to_ne_bytes());
+                        if layer.slot_last_used_is_i64 {
+                            let slu_pos = base + slu_offset + s * 8;
+                            bytes[slu_pos..slu_pos + 8]
+                                .copy_from_slice(if expert >= 0 { &one_i64 } else { &zero_i64 });
+                        } else {
+                            let slu_pos = base + slu_offset + s * 4;
+                            bytes[slu_pos..slu_pos + 4]
+                                .copy_from_slice(if expert >= 0 { &one_i32 } else { &zero_i32 });
+                        }
+                    }
+                    bytes[base + active_offset..base + active_offset + 4]
+                        .copy_from_slice(&active_bytes);
+                    layer_runs.push(coalesce_seed_runs(&assignments));
+                }
+            }
+
+            let enqueue_pair =
+                |pair: ElasticCopyPair, runs: &[(usize, usize, usize)]| -> Result<()> {
+                    for &(dst_slot, src_expert, count) in runs {
+                        let dst = pair
+                            .vram
+                            .checked_add(dst_slot * pair.bytes_per_slot)
+                            .ok_or_else(|| {
+                                Error::execution(ExecutionError::State, "elastic dst overflow")
+                            })?;
+                        let src = pair
+                            .source
+                            .checked_add(src_expert * pair.bytes_per_slot)
+                            .ok_or_else(|| {
+                                Error::execution(ExecutionError::State, "elastic src overflow")
+                            })?;
+                        let nbytes = count * pair.bytes_per_slot;
+                        // SAFETY: `vram` and `source` extents were validated against `max_slots`
+                        // and `num_experts` in `ElasticState::new`; `model.synchronize()` below
+                        // completes all transfers before returning.
+                        unsafe {
+                            model.copy_async(dst, src, nbytes)?;
+                        }
+                    }
+                    Ok(())
+                };
+
+            for ((i, layer), runs) in elastic.layers.iter().enumerate().zip(&layer_runs) {
+                enqueue_pair(layer.w13, runs)?;
+                if let Some(w2) = layer.w2 {
+                    enqueue_pair(w2, runs)?;
+                }
+                if let Some(w13_gs) = layer.w13_gscale {
+                    enqueue_pair(w13_gs, runs)?;
+                }
+                if let Some(w2_gs) = layer.w2_gscale {
+                    enqueue_pair(w2_gs, runs)?;
+                }
+                let base = i * layer_stride;
+                let elem = if layer.slot_last_used_is_i64 { 8 } else { 4 };
+                // SAFETY: `elastic.staging` stays pinned and immutable until `synchronize` completes.
+                // Metadata uploads are stream-ordered strictly after the weight copies above.
+                unsafe {
+                    model.upload(
+                        layer.expert_to_slot,
+                        &elastic.staging,
+                        base,
+                        num_experts * 4,
+                    )?;
+                    model.upload(
+                        layer.slot_to_expert + old_active * 4,
+                        &elastic.staging,
+                        base + s2e_offset + old_active * 4,
+                        grown * 4,
+                    )?;
+                    model.upload(
+                        layer.slot_last_used + old_active * elem,
+                        &elastic.staging,
+                        base + slu_offset + old_active * elem,
+                        grown * elem,
+                    )?;
                     model.upload(
                         layer.active_slots,
                         &elastic.staging,
-                        active_offset,
+                        base + active_offset,
                         4,
                     )?;
                 }
@@ -2507,6 +2805,81 @@ mod confidence_tests {
         assert_eq!(
             decide_park(121_001, 120_000),
             ParkAction::Sleep(std::time::Duration::from_micros(PARK_FALLBACK_SLEEP_US))
+        );
+    }
+
+    #[test]
+    fn eager_grow_seed_populates_lowest_unmapped_experts_and_converges_to_all_vram() {
+        // Simulate 64-expert SM120 EP4 table shrunk to S=24 after LRU churn (arbitrary permutation
+        // of 24 hot experts in slots 0..24, evicted slots 24..64 set to -1).
+        let num_experts = 64usize;
+        let max_slots = 64usize;
+        let mut e2s = vec![-1i32; num_experts];
+        let mut s2e = vec![-1i32; max_slots];
+        let hot: [usize; 24] = [
+            0, 2, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 3, 9, 15, 21, 27,
+            63,
+        ];
+        for (slot, &expert) in hot.iter().enumerate() {
+            e2s[expert] = slot as i32;
+            s2e[slot] = expert as i32;
+        }
+
+        // First 2-slot grow (24 -> 26) must pick the lowest two unmapped experts: 1 and 4.
+        let first = plan_eager_grow_seed(24, 26, &mut e2s, &mut s2e);
+        assert_eq!(first, vec![(24, 1), (25, 4)]);
+        assert_eq!(coalesce_seed_runs(&first), vec![(24, 1, 1), (25, 4, 1)]);
+        assert_eq!(e2s[1], 24);
+        assert_eq!(e2s[4], 25);
+        assert_eq!(s2e[24], 1);
+        assert_eq!(s2e[25], 4);
+
+        // Continue growing 2 slots per tick all the way to S=64/64 All-VRAM.
+        let mut active = 26usize;
+        while active < max_slots {
+            let next = (active + 2).min(max_slots);
+            let assigned = plan_eager_grow_seed(active, next, &mut e2s, &mut s2e);
+            assert_eq!(assigned.len(), next - active);
+            active = next;
+        }
+
+        // Verify a 100% bijective All-VRAM mapping: every expert 0..64 is resident in a unique slot.
+        let mut seen_slots = vec![false; max_slots];
+        for e in 0..num_experts {
+            let s = e2s[e];
+            assert!(
+                s >= 0 && (s as usize) < max_slots,
+                "expert {e} unmapped after grow to 64/64"
+            );
+            assert_eq!(s2e[s as usize], e as i32);
+            assert!(!seen_slots[s as usize], "duplicate slot {s}");
+            seen_slots[s as usize] = true;
+        }
+        // Existing hot slots 0..24 must remain completely untouched.
+        for (slot, &expert) in hot.iter().enumerate() {
+            assert_eq!(s2e[slot], expert as i32);
+            assert_eq!(e2s[expert], slot as i32);
+        }
+    }
+
+    #[test]
+    fn coalesce_seed_runs_merges_contiguous_slot_and_expert_ranges() {
+        assert_eq!(coalesce_seed_runs(&[]), vec![]);
+        // Common case after shrinking from 64 without LRU permutation: slots 24..28 <- experts 24..28.
+        let mut e2s = vec![-1i32; 64];
+        let mut s2e = vec![-1i32; 64];
+        for i in 0..24 {
+            e2s[i] = i as i32;
+            s2e[i] = i as i32;
+        }
+        let assigned = plan_eager_grow_seed(24, 28, &mut e2s, &mut s2e);
+        assert_eq!(assigned, vec![(24, 24), (25, 25), (26, 26), (27, 27)]);
+        assert_eq!(coalesce_seed_runs(&assigned), vec![(24, 24, 4)]);
+
+        // Mixed contiguous + non-contiguous assignments coalesce only adjacent (slot, expert) runs.
+        assert_eq!(
+            coalesce_seed_runs(&[(24, 1), (25, 2), (26, 8), (27, 9), (28, 10)]),
+            vec![(24, 1, 2), (26, 8, 3)]
         );
     }
 }

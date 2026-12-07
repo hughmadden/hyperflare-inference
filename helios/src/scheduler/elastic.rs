@@ -92,13 +92,19 @@ pub struct ElasticConfig {
     pub shrink_gain: f64,
     /// Hold duration before evicting `< 5%` straggler requests from a draining band (seconds).
     pub straggler_hold_s: f64,
-    /// Initial Selene host KV transfer bandwidth per GPU (bytes/sec, default 18 GB/s).
-    pub initial_selene_bw_bytes_per_sec: f64,
+    /// Optional explicit initial Selene host KV transfer bandwidth per GPU (bytes/sec).
+    /// When `None`, defaults to `6.25 GB/s` for `num_experts == 64` (4x RTX PRO 6000 SM120
+    /// EP4 behind a shared PCIe Gen4 x16 host uplink) and `18.0 GB/s` otherwise.
+    /// Overridable via `FLARE_ELASTIC_INITIAL_SELENE_BW_GBS`.
+    pub initial_selene_bw_bytes_per_sec: Option<f64>,
     /// Initial rolling mean output tokens per turn (default 500).
     pub initial_mean_output_tokens: f64,
     /// EWMA smoothing factor for live decode/prefill/bandwidth observations.
     pub ewma_alpha: f64,
 }
+
+const DEFAULT_INITIAL_SELENE_BW_BYTES_PER_SEC: f64 = 18.0e9;
+const SM120_EP4_INITIAL_SELENE_BW_BYTES_PER_SEC: f64 = 6.25e9;
 
 impl Default for ElasticConfig {
     fn default() -> Self {
@@ -111,7 +117,7 @@ impl Default for ElasticConfig {
             grow_hold_s: 30.0,
             shrink_gain: 1.10,
             straggler_hold_s: 30.0,
-            initial_selene_bw_bytes_per_sec: 18.0e9,
+            initial_selene_bw_bytes_per_sec: None,
             initial_mean_output_tokens: 500.0,
             ewma_alpha: 0.15,
         }
@@ -145,8 +151,35 @@ impl ElasticConfig {
         if let Some(v) = parse_env_f64("FLARE_ELASTIC_STRAGGLER_HOLD_S") {
             cfg.straggler_hold_s = v.max(0.0);
         }
+        if let Some(bw) = parse_initial_selene_bw_gbs(
+            std::env::var("FLARE_ELASTIC_INITIAL_SELENE_BW_GBS")
+                .ok()
+                .as_deref(),
+        ) {
+            cfg.initial_selene_bw_bytes_per_sec = Some(bw);
+        }
         cfg
     }
+}
+
+fn parse_initial_selene_bw_gbs(raw: Option<&str>) -> Option<f64> {
+    let gbs = raw?.trim().parse::<f64>().ok()?;
+    (gbs.is_finite() && gbs > 0.0).then_some(gbs * 1.0e9)
+}
+
+fn resolve_initial_selene_bw_bytes_per_sec(
+    manifest: &ElasticManifest,
+    configured: Option<f64>,
+) -> f64 {
+    configured
+        .unwrap_or_else(|| {
+            if manifest.num_experts == 64 && manifest.max_slots <= manifest.num_experts {
+                SM120_EP4_INITIAL_SELENE_BW_BYTES_PER_SEC
+            } else {
+                DEFAULT_INITIAL_SELENE_BW_BYTES_PER_SEC
+            }
+        })
+        .clamp(2.0e9, 40.0e9)
 }
 
 fn parse_env_u32(name: &str) -> Option<u32> {
@@ -542,8 +575,11 @@ impl ElasticGoodputController {
             .max(effective_min_slots);
         let current_slots = snap(manifest.initial_active_slots);
 
+        let selene_bw_bytes_per_sec =
+            resolve_initial_selene_bw_bytes_per_sec(manifest, config.initial_selene_bw_bytes_per_sec);
+
         Self {
-            selene_bw_bytes_per_sec: config.initial_selene_bw_bytes_per_sec.clamp(2.0e9, 40.0e9),
+            selene_bw_bytes_per_sec,
             mean_output_tokens: config.initial_mean_output_tokens.clamp(16.0, 16384.0),
             config,
             num_experts: manifest.num_experts,
@@ -1957,9 +1993,28 @@ mod tests {
         let mut ctrl = ElasticGoodputController::new(&manifest, ElasticConfig::default());
         assert_eq!(ctrl.current_slots(), 64);
         assert_eq!(ctrl.num_experts(), 64);
+        assert_eq!(ctrl.selene_bw_bytes_per_sec, 6.25e9);
         assert_eq!(ctrl.prior_decode_high, PRIOR_ERGO_SM120_EP4_DECODE_HIGH);
         assert_eq!(ctrl.prior_prefill_high, PRIOR_ERGO_SM120_EP4_PREFILL_HIGH);
         assert_eq!(ctrl.levels.len(), 41); // [64, 63, ..., 24]
+
+        // Non-64-expert manifests keep the 18.0 GB/s default, and env parsing handles overrides.
+        let non_ep4 = ElasticGoodputController::new(&step5_manifest(352), ElasticConfig::default());
+        assert_eq!(non_ep4.selene_bw_bytes_per_sec, 18.0e9);
+        assert_eq!(parse_initial_selene_bw_gbs(Some("12.5")), Some(12.5e9));
+        assert_eq!(parse_initial_selene_bw_gbs(Some(" 6.25 ")), Some(6.25e9));
+        assert_eq!(parse_initial_selene_bw_gbs(Some("0")), None);
+        assert_eq!(parse_initial_selene_bw_gbs(Some("-4")), None);
+        assert_eq!(parse_initial_selene_bw_gbs(Some("nan")), None);
+        assert_eq!(parse_initial_selene_bw_gbs(None), None);
+        let overridden = ElasticGoodputController::new(
+            &manifest,
+            ElasticConfig {
+                initial_selene_bw_bytes_per_sec: parse_initial_selene_bw_gbs(Some("12.5")),
+                ..ElasticConfig::default()
+            },
+        );
+        assert_eq!(overridden.selene_bw_bytes_per_sec, 12.5e9);
 
         // Verify knee at S=48 (knee_ratio = 0.60 across [24..64]) matches PRIOR_ERGO_SM120_EP4_DECODE_MID.
         let level_48 = ctrl.levels.iter().find(|l| l.slots == 48).unwrap();
@@ -2047,7 +2102,7 @@ mod tests {
             let mut c = ElasticGoodputController::new(
                 &manifest,
                 ElasticConfig {
-                    initial_selene_bw_bytes_per_sec: selene_bw,
+                    initial_selene_bw_bytes_per_sec: Some(selene_bw),
                     ..ElasticConfig::default()
                 },
             );

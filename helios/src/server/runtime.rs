@@ -1638,26 +1638,46 @@ fn resolve_elastic_max_grow_slots_per_tick(band_quantum: u32) -> u32 {
         .map_or(min_step, |v| v.max(min_step))
 }
 
+/// Resolve maximum expert slots to refill per `execute_elastic_grow` tick while idle
+/// (`FLARE_ELASTIC_MAX_IDLE_GROW_SLOTS_PER_TICK`).
+/// Defaults to `2 * band_quantum.max(1)` (`2` bands = ~422 ms background burst on shared
+/// Gen4 uplinks instead of an 8+ second full-table lockup) so arriving requests interleave
+/// cleanly after at most one short burst while idle ticks smoothly refill back to `max_slots`.
+fn resolve_elastic_max_idle_grow_slots_per_tick(band_quantum: u32) -> u32 {
+    let min_step = band_quantum.max(1);
+    let default_step = min_step.saturating_mul(2);
+    std::env::var("FLARE_ELASTIC_MAX_IDLE_GROW_SLOTS_PER_TICK")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        .filter(|&v| v >= 1)
+        .map_or(default_step, |v| v.max(min_step))
+}
+
 /// Bound contiguous drained band grow target per tick.
 ///
-/// When completely idle (`!is_busy`), allows a full contiguous jump across all drained bands.
-/// Under active or inflight traffic (`is_busy`), caps each tick to
-/// `min(ready_slots, current_slots + max_grow_slots_per_tick)` (always admitting at least
-/// the first drained band for forward progress) so decode/intake steps interleave between
-/// single-band H2D refills instead of freezing all GPUs for 1.0-1.5 s.
+/// Caps each grow tick to `min(ready_slots, current_slots + step_cap)` (always admitting at
+/// least the first drained band for forward progress):
+/// - Under active or inflight traffic (`is_busy`): `step_cap = max_grow_slots_per_tick`
+///   (default `1` band/tick) so decode/intake steps interleave between single-band refills.
+/// - While idle (`!is_busy`): `step_cap = max_idle_grow_slots_per_tick` (default `2` bands/tick)
+///   so eager H2D seeding avoids multi-second full-table lockups when a new request arrives
+///   mid-grow, while still refilling smoothly back to `max_slots` across consecutive ticks.
 fn bounded_elastic_grow_slots(
     current_slots: u32,
     drained_band_ends: &[u32],
     max_grow_slots_per_tick: u32,
+    max_idle_grow_slots_per_tick: u32,
     is_busy: bool,
 ) -> u32 {
-    let Some(&full_ready) = drained_band_ends.last() else {
+    if drained_band_ends.is_empty() {
         return current_slots;
-    };
-    if !is_busy {
-        return full_ready;
     }
-    let cap = current_slots.saturating_add(max_grow_slots_per_tick.max(1));
+    let step_budget = if is_busy {
+        max_grow_slots_per_tick.max(1)
+    } else {
+        max_idle_grow_slots_per_tick.max(1)
+    };
+    let cap = current_slots.saturating_add(step_budget);
     let mut chosen = drained_band_ends[0];
     for &end in drained_band_ends.iter().skip(1) {
         if end <= cap {
@@ -1688,6 +1708,7 @@ struct ElasticRuntime {
     world_size: usize,
     num_experts: u32,
     max_grow_slots_per_tick: u32,
+    max_idle_grow_slots_per_tick: u32,
     copy_gate: Option<Arc<crate::offload::CopyEngineGate>>,
     /// Pending GPU slot adjustment waiting for `executor.outstanding() == 0`: `(is_shrink, target_slots)`.
     pending_transition: Option<(bool, u32)>,
@@ -2020,12 +2041,15 @@ impl<'a> Worker<'a> {
             .min()
             .unwrap_or(1);
         let max_grow_slots_per_tick = resolve_elastic_max_grow_slots_per_tick(band_quantum);
+        let max_idle_grow_slots_per_tick =
+            resolve_elastic_max_idle_grow_slots_per_tick(band_quantum);
         self.metrics.elastic_state(active, kv_bands, target);
         self.elastic = Some(ElasticRuntime {
             controller,
             world_size: world_size.max(1),
             num_experts: manifest.num_experts,
             max_grow_slots_per_tick,
+            max_idle_grow_slots_per_tick,
             copy_gate,
             pending_transition: None,
             last_eval_ns: 0,
@@ -2405,6 +2429,7 @@ impl<'a> Worker<'a> {
             current_slots,
             &drained_band_ends,
             elastic.max_grow_slots_per_tick,
+            elastic.max_idle_grow_slots_per_tick,
             is_busy,
         );
         if ready_slots > current_slots {
@@ -6554,17 +6579,36 @@ mod tests {
     }
 
     #[test]
-    fn bounded_elastic_grow_caps_per_tick_under_load_and_jumps_full_when_idle() {
+    fn bounded_elastic_grow_caps_per_tick_under_load_and_when_idle() {
         let ends: Vec<u32> = (25..=64).collect();
-        assert_eq!(bounded_elastic_grow_slots(24, &ends, 1, true), 25);
-        assert_eq!(bounded_elastic_grow_slots(24, &ends, 2, true), 26);
-        assert_eq!(bounded_elastic_grow_slots(24, &ends, 1, false), 64);
-        assert_eq!(bounded_elastic_grow_slots(24, &[], 1, true), 24);
+        // Busy defaults to 1 band/tick; idle defaults to 2 bands/tick (never jumping all 40 bands).
+        assert_eq!(bounded_elastic_grow_slots(24, &ends, 1, 2, true), 25);
+        assert_eq!(bounded_elastic_grow_slots(24, &ends, 2, 4, true), 26);
+        assert_eq!(bounded_elastic_grow_slots(24, &ends, 1, 2, false), 26);
+        assert_eq!(bounded_elastic_grow_slots(24, &ends, 1, 4, false), 28);
+        assert_eq!(bounded_elastic_grow_slots(24, &[], 1, 2, true), 24);
+        assert_eq!(bounded_elastic_grow_slots(24, &[], 1, 2, false), 24);
+
+        // Multi-tick idle grow walks smoothly from S=24 to S=64 in 20 bounded 2-band ticks.
+        let mut current = 24u32;
+        let mut ticks = 0u32;
+        while current < 64 {
+            let remaining: Vec<u32> = ((current + 1)..=64).collect();
+            let next = bounded_elastic_grow_slots(current, &remaining, 1, 2, false);
+            assert!(next > current && next - current <= 2);
+            current = next;
+            ticks += 1;
+        }
+        assert_eq!(current, 64);
+        assert_eq!(ticks, 20);
+
+        // Coarse 16-slot bands: idle default 2 * 16 = 32 slots/tick (2 bands), busy 1 band.
         let coarse_ends = [48, 64, 80, 96];
-        assert_eq!(bounded_elastic_grow_slots(32, &coarse_ends, 1, true), 48);
-        assert_eq!(bounded_elastic_grow_slots(32, &coarse_ends, 16, true), 48);
-        assert_eq!(bounded_elastic_grow_slots(32, &coarse_ends, 32, true), 64);
-        assert_eq!(bounded_elastic_grow_slots(32, &coarse_ends, 16, false), 96);
+        assert_eq!(bounded_elastic_grow_slots(32, &coarse_ends, 1, 32, true), 48);
+        assert_eq!(bounded_elastic_grow_slots(32, &coarse_ends, 16, 32, true), 48);
+        assert_eq!(bounded_elastic_grow_slots(32, &coarse_ends, 32, 32, true), 64);
+        assert_eq!(bounded_elastic_grow_slots(32, &coarse_ends, 16, 32, false), 64);
+        assert_eq!(bounded_elastic_grow_slots(32, &coarse_ends, 16, 64, false), 96);
     }
 
     #[test]

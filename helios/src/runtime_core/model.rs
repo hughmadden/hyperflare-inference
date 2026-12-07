@@ -1265,11 +1265,21 @@ impl NativeModel {
         }
         let reporter = phase.reporter();
         let scan_observer = std::sync::Arc::new(PhaseScanObserver(reporter.clone()));
-        let numa = self
+        let preferred_numa = self
             .ranks
             .first()
             .and_then(|rank| crate::numa::device_numa_node(rank.device));
-        let _numa_pin = crate::numa::pin_scope(numa, "flare-selene-slab-numa");
+        let requested_slab_bytes = options
+            .prefix_cache
+            .memory_bytes
+            .unwrap_or(0)
+            .max(planned_host_budget.unwrap_or(0));
+        let slab_numa = crate::numa::select_numa_node_for_slab(
+            preferred_numa,
+            requested_slab_bytes,
+            32u64 << 30,
+        );
+        let _numa_pin = crate::numa::pin_scope(slab_numa, "flare-selene-slab-numa");
         let prepared = crate::offload::prepare_with_inputs_budget_with_scan_progress(
             &options.prefix_cache,
             identity,

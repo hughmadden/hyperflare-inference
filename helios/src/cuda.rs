@@ -580,6 +580,13 @@ fn is_host_numa_unsupported(status: c_int) -> bool {
     matches!(status, 1 | 801)
 }
 
+/// `CUDA_ERROR_OUT_OF_MEMORY` (2), returned by `cuMemCreate` on strict single-node
+/// `LOCATION_HOST_NUMA` when the GPU's local NUMA node already holds large pinned
+/// weight slabs and cannot fit the entire Selene host pool on one socket.
+fn is_host_numa_oom(status: c_int) -> bool {
+    status == 2
+}
+
 /// Reserve one range and back it with one pinned host part per `(context,
 /// device, bytes)` request, in request order. Each part is created on the host
 /// NUMA node closest to its device, rounded up to the allocation granularity,
@@ -588,7 +595,9 @@ fn is_host_numa_unsupported(status: c_int) -> bool {
 /// and created.
 ///
 /// Returns `Ok(None)` when the driver reports `HOST_NUMA` VMM allocation is
-/// unsupported on this platform; real failures (such as out-of-memory) return `Err`.
+/// unsupported on this platform or when single-node `LOCATION_HOST_NUMA`
+/// `cuMemCreate` returns `CUDA_ERROR_OUT_OF_MEMORY` (allowing callers to fall
+/// back to a portable multi-NUMA host slab); other failures return `Err`.
 pub(crate) fn try_map_device_host_parts(
     requests: &[(usize, i32, usize)],
 ) -> Result<Option<DeviceHostParts>> {
@@ -684,6 +693,14 @@ pub(crate) fn try_map_device_host_parts(
             driver.check("cuCtxSetCurrent", (driver.set_context)(context as Handle))?;
             let create_status = (driver.memory_create)(&mut handle, nbytes, &properties, 0);
             if is_host_numa_unsupported(create_status) {
+                return Ok(None);
+            }
+            if is_host_numa_oom(create_status) {
+                eprintln!(
+                    "[flare] info: single-node HOST_NUMA VMM allocation ({nbytes} bytes on NUMA node {}) \
+                     returned CUDA_ERROR_OUT_OF_MEMORY; falling back to portable host slab",
+                    properties.location.id
+                );
                 return Ok(None);
             }
             driver.check("cuMemCreate", create_status)?;
@@ -1073,6 +1090,31 @@ impl Stream {
     pub(crate) fn wait(&self, event: &Event) -> Result<()> {
         self.driver.check("cuStreamWaitEvent", unsafe {
             (self.driver.stream_wait)(self.handle as Handle, event.handle as Handle, 0)
+        })
+    }
+
+    /// Issue one UVA stream-ordered asynchronous copy (`cuMemcpyAsync`) between
+    /// device memory and/or registered mapped host memory.
+    ///
+    /// # Safety
+    /// Both ranges must remain valid and immutable (source) / unaliased (destination)
+    /// until this stream passes the transfer.
+    pub(crate) unsafe fn copy_async(
+        &self,
+        destination: usize,
+        source: usize,
+        nbytes: usize,
+    ) -> Result<()> {
+        if nbytes == 0 {
+            return Ok(());
+        }
+        self.driver.check("cuMemcpyAsync", unsafe {
+            (self.driver.copy_async)(
+                destination as u64,
+                source as u64,
+                nbytes,
+                self.handle as Handle,
+            )
         })
     }
 
@@ -1839,6 +1881,18 @@ mod tests {
             direct || std::env::var_os("FLARE_OFFLOAD_TEST_DIR").is_none(),
             "the configured test directory refused direct I/O"
         );
+    }
+
+    #[test]
+    fn host_numa_fallback_recognizes_unsupported_and_oom_statuses() {
+        assert!(is_host_numa_unsupported(1));
+        assert!(is_host_numa_unsupported(801));
+        assert!(!is_host_numa_unsupported(0));
+        assert!(!is_host_numa_unsupported(2));
+        assert!(is_host_numa_oom(2));
+        assert!(!is_host_numa_oom(0));
+        assert!(!is_host_numa_oom(1));
+        assert!(!is_host_numa_oom(801));
     }
 
     #[cfg(feature = "runtime-core")]
