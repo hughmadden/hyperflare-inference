@@ -2068,11 +2068,11 @@ mod tests {
         const GIB_U64: u64 = 1 << 30;
         let headroom = crate::numa::SLAB_NUMA_HEADROOM_BYTES;
 
-        // 1. gpu12 topology: 4 GPUs on NUMA 0 (150 GiB left after 317 GiB MappedHost),
+        // 1. Single-root 4-GPU topology: 4 GPUs on NUMA 0 (150 GiB left after 317 GiB MappedHost),
         //    NUMA 1 has 500 GiB available; 4 x 65 GiB = 260 GiB total spills cleanly to NUMA 1.
-        let gpu12_reqs = [(0u32, 65 * GIB); 4];
-        let gpu12_avail = [(0u32, 150 * GIB_U64), (1u32, 500 * GIB_U64)];
-        let plan = choose_vmm_node_placements(&gpu12_reqs, &gpu12_avail, headroom);
+        let single_root_reqs = [(0u32, 65 * GIB); 4];
+        let single_root_avail = [(0u32, 150 * GIB_U64), (1u32, 500 * GIB_U64)];
+        let plan = choose_vmm_node_placements(&single_root_reqs, &single_root_avail, headroom);
         assert_eq!(plan.len(), 1);
         assert_eq!(
             plan[&0],
@@ -2085,18 +2085,18 @@ mod tests {
             )
         );
 
-        // 2. gpu12 small slab (4 x 24 GiB = 96 GiB + 32 GiB headroom = 128 <= 150 GiB) stays on NUMA 0.
+        // 2. Small slab (4 x 24 GiB = 96 GiB + 32 GiB headroom = 128 <= 150 GiB) stays on NUMA 0.
         let small_reqs = [(0u32, 24 * GIB); 4];
-        let small_plan = choose_vmm_node_placements(&small_reqs, &gpu12_avail, headroom);
+        let small_plan = choose_vmm_node_placements(&small_reqs, &single_root_avail, headroom);
         assert_eq!(
             small_plan[&0],
             (HostVmmPlacement::DeviceNuma(0), 4, 96 * GIB_U64)
         );
 
-        // 3. gpu12 oversized 512 GiB slab (4 x 128 GiB = 512 + 32 > 500 GiB on every socket)
+        // 3. Oversized 512 GiB slab (4 x 128 GiB = 512 + 32 > 500 GiB on every socket)
         //    spills unpinned across both sockets via LOCATION_HOST(0) while preserving 4-way split.
         let huge_reqs = [(0u32, 128 * GIB); 4];
-        let huge_plan = choose_vmm_node_placements(&huge_reqs, &gpu12_avail, headroom);
+        let huge_plan = choose_vmm_node_placements(&huge_reqs, &single_root_avail, headroom);
         assert_eq!(
             huge_plan[&0],
             (
@@ -2147,7 +2147,7 @@ mod tests {
         );
 
         // 6. Empty sysfs availability defaults cleanly to device-local NUMA.
-        let fallback_plan = choose_vmm_node_placements(&gpu12_reqs, &[], headroom);
+        let fallback_plan = choose_vmm_node_placements(&single_root_reqs, &[], headroom);
         assert_eq!(
             fallback_plan[&0],
             (HostVmmPlacement::DeviceNuma(0), 4, 260 * GIB_U64)

@@ -627,7 +627,7 @@ Node 0 Mlocked:        332400000 kB
     fn choose_slab_numa_node_spills_to_sibling_or_unpins_when_socket0_is_tight() {
         const GIB: u64 = 1 << 30;
         let headroom = 32 * GIB;
-        // Dual-socket gpu12 scenario: Node 0 already holds 317 GiB MappedHost (~180 GiB left),
+        // Dual-socket single-root 4-GPU scenario: Node 0 already holds 317 GiB MappedHost (~180 GiB left),
         // Node 1 has ~495 GiB available.
         let dual_socket = [(0u32, 180 * GIB), (1u32, 495 * GIB)];
 
