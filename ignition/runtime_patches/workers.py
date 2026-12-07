@@ -3,6 +3,8 @@
 
 """Install compiler fixes in fresh dependency worker processes."""
 
+import inspect
+
 from torch._inductor.compile_worker.subproc_pool import SubprocPickler
 from torch._inductor.compile_worker.utils import _async_compile_initializer
 
@@ -18,8 +20,8 @@ class CompilerPickler(SubprocPickler):
         return super().loads(data)
 
 
-def initialize_inductor_worker(orig_ppid, close_fds=()):
-    _async_compile_initializer(orig_ppid, close_fds)
+def initialize_inductor_worker(*args, **kwargs):
+    _async_compile_initializer(*args, **kwargs)
     apply()
 
 
@@ -39,11 +41,21 @@ def replacements():
     from torch._inductor import async_compile, autotune_process, cpu_vec_isa, utils as inductor_utils
     from torch._inductor.compile_worker import subproc_pool, utils
 
-    patched_env = _replace(
-        inductor_utils.python_subprocess_env,
-        (("os.pathsep.join((torch_package_root, *sys.path))",
-          "os.pathsep.join((*sys.path, torch_package_root))"),),
-    )
+    env_source = inspect.getsource(inductor_utils.python_subprocess_env)
+    if "os.pathsep.join((torch_package_root, *sys.path))" in env_source:
+        env_edits = (
+            ("os.pathsep.join((torch_package_root, *sys.path))",
+             "os.pathsep.join((*sys.path, torch_package_root))"),
+        )
+    else:
+        env_edits = (
+            ('"PYTHONPATH": os.environ.get(\n            "TORCH_CUSTOM_PYTHONPATH", os.pathsep.join(sys.path)\n        ),',
+             '"PYTHONPATH": os.environ.get(\n'
+             '            "TORCH_CUSTOM_PYTHONPATH",\n'
+             '            os.pathsep.join((*sys.path, os.path.dirname(os.path.dirname(os.path.abspath(torch.__file__))))),\n'
+             '        ),'),
+        )
+    patched_env = _replace(inductor_utils.python_subprocess_env, env_edits)
     return (
         (subproc_pool, "SubprocPickler", CompilerPickler),
         (inductor_utils, "python_subprocess_env", patched_env),

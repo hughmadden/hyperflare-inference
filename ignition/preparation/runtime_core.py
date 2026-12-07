@@ -254,6 +254,10 @@ def record_export_graph(
         raise ValueError("export graph uses a CUDA pool without an external owner")
     # Device pointers in captured nodes do not retain their Python resource owners.
     # Release these references only when the graph is reset or collected.
+    if not hasattr(graph, "retain_object"):
+        from ignition.runtime_patches.cuda_graphs import ensure_installed
+
+        ensure_installed()
     graph.retain_object((pools, tuple(owners)), synchronize_before_release=True)
     instantiate_graph(graph)
     if hasattr(graph, "_flare_instantiation_flags"):
@@ -273,8 +277,10 @@ def record_export_graph(
 def capture_graph(*, retain_graphs=False):
     """Copy export metadata before releasing a graph's CUDA template."""
     import torch
+    from ignition.runtime_patches.cuda_graphs import ensure_installed
     from .module_images import ModuleImages
 
+    ensure_installed()
     if not retain_graphs:
         return torch.cuda.CUDAGraph()
     images = ModuleImages.current()

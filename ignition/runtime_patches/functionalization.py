@@ -47,9 +47,14 @@ def _apply_auto_functionalized_patterns(graph_pass, graph):
                 if not pm.guard_or_false(entry.extra_check(match)):
                     continue
                 # Single-node matches cannot cross mutation or stream boundaries.
-                with pm._track_graph_mutation_ops(
-                    graph, pm._common_custom_context(match.nodes)
-                ):
+                track_mutation = (
+                    pm._track_graph_mutation_ops(
+                        graph, pm._common_custom_context(match.nodes)
+                    )
+                    if hasattr(pm, "_common_custom_context")
+                    else pm._track_graph_mutation_ops(graph)
+                )
+                with track_mutation:
                     entry.apply(match, graph, node)
                 count += 1
                 pm.counters[pm.backend]["pattern_matcher_count"] += 1
@@ -146,7 +151,8 @@ def _auto_functionalized_v2_no_clone_trace(
         from torch._dispatch.python import enable_python_dispatcher
         from torch.compiler import config as compiler_config
         from torch.fx.traceback import preserve_node_meta
-        from torch._subclasses.fake_tensor import is_fake_tensor
+        from torch._subclasses import fake_tensor as _fake_tensor
+        is_fake_tensor = getattr(_fake_tensor, "is_fake_tensor", _fake_tensor.is_fake)
         from torch.fx.experimental.proxy_tensor import (
             _should_save_eager_input_vals,
             extract_val,

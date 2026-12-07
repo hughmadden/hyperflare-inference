@@ -19,7 +19,9 @@ from types import CodeType, FunctionType
 from ignition.errors import PreparationError
 
 _TORCH_VERSION = "2.14.1+cu132"
+_SUPPORTED_TORCH_VERSIONS = (_TORCH_VERSION, "2.14.0a0+4fdf77b940.nv26.08")
 _TRITON_VERSION = "3.8.0"
+_SUPPORTED_TRITON_VERSIONS = (_TRITON_VERSION, "3.8.0+git4c7e62b7.nv26.8")
 _LOCK = RLock()
 _APPLIED = False
 _TRITON_APPLIED = False
@@ -78,8 +80,11 @@ def apply_triton() -> None:
             if sys.platform == "win32":
                 return
             raise PreparationError("Ignition runtime patches require the preparation dependencies") from error
-        if installed != _TRITON_VERSION:
-            raise PreparationError(f"Ignition runtime patches require triton=={_TRITON_VERSION}; found {installed}")
+        if installed not in _SUPPORTED_TRITON_VERSIONS:
+            raise PreparationError(
+                f"Ignition runtime patches require triton=={_TRITON_VERSION} "
+                f"(or {', '.join(_SUPPORTED_TRITON_VERSIONS[1:])}); found {installed}"
+            )
         from . import triton
 
         for owner, name, replacement in triton.replacements():
@@ -100,14 +105,25 @@ def apply() -> None:
         prior = torch.compiler.config.cache_key_tag
         cache_tag = prior if prior.endswith(tag) else (f"{prior};{tag}" if prior else tag)
         if not _APPLIED:
-            if torch.__version__ != _TORCH_VERSION:
-                raise PreparationError(f"Ignition runtime patches require torch=={_TORCH_VERSION}; "
-                                       f"found {torch.__version__}")
-            from . import dynamo, functionalization, memory_planning, operator_layouts, scheduler, static_triton, workers
+            if torch.__version__ not in _SUPPORTED_TORCH_VERSIONS:
+                raise PreparationError(
+                    f"Ignition runtime patches require torch=={_TORCH_VERSION} "
+                    f"(or {', '.join(_SUPPORTED_TORCH_VERSIONS[1:])}); found {torch.__version__}"
+                )
+            from . import (
+                cuda_graphs,
+                dynamo,
+                functionalization,
+                memory_planning,
+                operator_layouts,
+                scheduler,
+                static_triton,
+                workers,
+            )
 
-            replacements = (*dynamo.replacements(), *functionalization.replacements(), *scheduler.replacements(),
-                            *memory_planning.replacements(), *operator_layouts.replacements(),
-                            *static_triton.replacements(), *workers.replacements())
+            replacements = (*cuda_graphs.replacements(), *dynamo.replacements(), *functionalization.replacements(),
+                            *scheduler.replacements(), *memory_planning.replacements(),
+                            *operator_layouts.replacements(), *static_triton.replacements(), *workers.replacements())
             originals = [(owner, name, vars(owner).get(name, _MISSING)) for owner, name, _ in replacements]
             # Build and check every replacement before publishing any of them.
             for owner, name, replacement in replacements:
