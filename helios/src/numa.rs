@@ -265,6 +265,46 @@ impl Drop for PinGuard {
     }
 }
 
+/// Safety headroom reserved on a NUMA node before pinning a large Selene / VMM host slab
+/// to that socket (`32 GiB`).
+pub(crate) const SLAB_NUMA_HEADROOM_BYTES: u64 = 32 << 30;
+
+/// Temporarily pin the calling thread to `node` when `Some(node)`, or temporarily restore
+/// the initial unpinned process CPU affinity when `None`, restoring the thread's previous
+/// affinity on drop.
+pub(crate) fn pin_or_unpin_scope(node: Option<u32>, label: &str) -> PinGuard {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(target) = node {
+            return pin_scope(Some(target), label);
+        }
+        let Some(initial) = initial_process_affinity() else {
+            return PinGuard { previous: None };
+        };
+        let mut previous: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `pid = 0` queries the calling thread into a valid `cpu_set_t`.
+        let got_previous = unsafe {
+            libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut previous)
+        } == 0;
+        // SAFETY: `initial` was captured from `sched_getaffinity(0, ...)`.
+        let rc = unsafe {
+            libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &initial)
+        };
+        if rc == 0 && got_previous {
+            PinGuard {
+                previous: Some(previous),
+            }
+        } else {
+            PinGuard { previous: None }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (node, label);
+        PinGuard {}
+    }
+}
+
 /// Temporarily pin the calling thread to `node` until the returned guard drops.
 pub(crate) fn pin_scope(node: Option<u32>, label: &str) -> PinGuard {
     #[cfg(target_os = "linux")]
@@ -350,7 +390,7 @@ pub(crate) fn node_available_bytes(node: u32) -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-fn discover_node_available_bytes() -> Vec<(u32, u64)> {
+pub(crate) fn discover_node_available_bytes() -> Vec<(u32, u64)> {
     let Ok(entries) = std::fs::read_dir("/sys/devices/system/node") else {
         return Vec::new();
     };

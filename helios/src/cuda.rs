@@ -153,6 +153,8 @@ const ATTRIBUTE_HOST_NUMA_ID: c_int = 134;
 const ALLOCATION_PINNED: c_int = 1;
 /// `CU_MEM_LOCATION_TYPE_DEVICE`.
 const LOCATION_DEVICE: c_int = 1;
+/// `CU_MEM_LOCATION_TYPE_HOST`: host memory (id ignored; honors thread NUMA policy).
+const LOCATION_HOST: c_int = 2;
 /// `CU_MEM_LOCATION_TYPE_HOST_NUMA`: host memory on the NUMA node named by the id.
 const LOCATION_HOST_NUMA: c_int = 3;
 /// `CU_MEM_ACCESS_FLAGS_PROT_READWRITE`.
@@ -587,17 +589,115 @@ fn is_host_numa_oom(status: c_int) -> bool {
     status == 2
 }
 
-/// Reserve one range and back it with one pinned host part per `(context,
-/// device, bytes)` request, in request order. Each part is created on the host
-/// NUMA node closest to its device, rounded up to the allocation granularity,
-/// and made accessible to that device and the host only. Each request's
-/// context is made current on the calling thread while its part is planned
-/// and created.
+/// Per-device-NUMA VMM backing strategy chosen for [`try_map_device_host_parts`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostVmmPlacement {
+    /// Stay on the device's local NUMA node via `CU_MEM_LOCATION_TYPE_HOST_NUMA(node)`.
+    DeviceNuma(u32),
+    /// Spill to a sibling NUMA node (`Some(sibling)`) or leave unpinned across sockets (`None`)
+    /// via `CU_MEM_LOCATION_TYPE_HOST(0)` under `numa::pin_or_unpin_scope(target_node)`.
+    ///
+    /// On Linux x86_64 PCIe hosts (verified on dual-socket EPYC + RTX PRO 6000), `cuMemCreate`
+    /// with `CU_MEM_LOCATION_TYPE_HOST_NUMA(id != device_numa)` returns `CUDA_ERROR_INVALID_VALUE`,
+    /// whereas `CU_MEM_LOCATION_TYPE_HOST(0)` succeeds, honors calling-thread NUMA affinity
+    /// (`100%` physical pages on the target socket), preserves per-rank `1/N` GPU page tables,
+    /// and grants full cross-socket CPU + GPU read/write access.
+    HostGeneric { target_node: Option<u32> },
+}
+
+/// Group split VMM requests by their device's local NUMA node and select either local
+/// `LOCATION_HOST_NUMA(device_numa)` or spilled `LOCATION_HOST(0)` placement based on
+/// per-socket available RAM and `headroom_bytes`.
 ///
-/// Returns `Ok(None)` when the driver reports `HOST_NUMA` VMM allocation is
-/// unsupported on this platform or when single-node `LOCATION_HOST_NUMA`
-/// `cuMemCreate` returns `CUDA_ERROR_OUT_OF_MEMORY` (allowing callers to fall
-/// back to a portable multi-NUMA host slab); other failures return `Err`.
+/// Pass 1 commits every device NUMA node whose summed request fits locally (deducting its
+/// bytes from that node's remaining budget so balanced multi-socket hosts stay local and
+/// never double-spend a sibling's RAM). Pass 2 spills remaining nodes to the sibling with the
+/// most remaining RAM that fits `node_total + headroom_bytes`, or falls back to unpinned
+/// `HostGeneric { target_node: None }` when no single socket fits.
+fn choose_vmm_node_placements(
+    device_requests: &[(u32, usize)],
+    node_available: &[(u32, u64)],
+    headroom_bytes: u64,
+) -> std::collections::BTreeMap<u32, (HostVmmPlacement, usize, u64)> {
+    use std::collections::BTreeMap;
+
+    let mut grouped: BTreeMap<u32, (usize, u64)> = BTreeMap::new();
+    for &(device_numa, bytes) in device_requests {
+        let entry = grouped.entry(device_numa).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 = entry.1.saturating_add(bytes as u64);
+    }
+
+    let mut remaining: BTreeMap<u32, u64> = node_available.iter().copied().collect();
+    let mut placements: BTreeMap<u32, (HostVmmPlacement, usize, u64)> = BTreeMap::new();
+    let mut deferred: Vec<(u32, usize, u64)> = Vec::new();
+
+    // Pass 1: commit device-local NUMA nodes that fit with headroom (or when sysfs data is absent).
+    for (&device_numa, &(count, node_total)) in &grouped {
+        let needed = node_total.saturating_add(headroom_bytes);
+        match remaining.get_mut(&device_numa) {
+            None => {
+                placements.insert(
+                    device_numa,
+                    (HostVmmPlacement::DeviceNuma(device_numa), count, node_total),
+                );
+            }
+            Some(avail) if *avail >= needed => {
+                *avail = avail.saturating_sub(node_total);
+                placements.insert(
+                    device_numa,
+                    (HostVmmPlacement::DeviceNuma(device_numa), count, node_total),
+                );
+            }
+            Some(_) => {
+                deferred.push((device_numa, count, node_total));
+            }
+        }
+    }
+
+    // Pass 2: spill nodes that did not fit locally to the sibling with the most remaining RAM.
+    for (device_numa, count, node_total) in deferred {
+        let needed = node_total.saturating_add(headroom_bytes);
+        let best_sibling = remaining
+            .iter()
+            .filter(|&(&id, _)| id != device_numa)
+            .map(|(&id, &avail)| (id, avail))
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)));
+        let target_node = match best_sibling {
+            Some((sibling, avail)) if avail >= needed => {
+                if let Some(rem) = remaining.get_mut(&sibling) {
+                    *rem = rem.saturating_sub(node_total);
+                }
+                Some(sibling)
+            }
+            _ => None,
+        };
+        placements.insert(
+            device_numa,
+            (
+                HostVmmPlacement::HostGeneric { target_node },
+                count,
+                node_total,
+            ),
+        );
+    }
+
+    placements
+}
+
+/// Reserve one range and back it with one pinned host part per `(context,
+/// device, bytes)` request, in request order. Each part is placed on the host
+/// NUMA node closest to its device when that socket has enough available RAM
+/// plus headroom (`CU_MEM_LOCATION_TYPE_HOST_NUMA`), or spilled to a sibling
+/// NUMA node / unpinned across sockets (`CU_MEM_LOCATION_TYPE_HOST`) when the
+/// device's local socket is already saturated (e.g. by pinned `MappedHost`
+/// expert weights). Each part is rounded up to the allocation granularity and
+/// made accessible to its own device and the host only.
+///
+/// Returns `Ok(None)` when the driver reports host VMM allocation is
+/// unsupported on this platform or when `cuMemCreate` returns
+/// `CUDA_ERROR_OUT_OF_MEMORY` (allowing callers to fall back to a portable
+/// registered host slab); other failures return `Err`.
 pub(crate) fn try_map_device_host_parts(
     requests: &[(usize, i32, usize)],
 ) -> Result<Option<DeviceHostParts>> {
@@ -608,23 +708,13 @@ pub(crate) fn try_map_device_host_parts(
         ));
     }
     let driver = Driver::load()?;
-    let mut planned = Vec::with_capacity(requests.len());
-    let (mut total, mut alignment) = (0usize, 1usize);
+
+    // Pass 1: query each device's local NUMA node before choosing per-node VMM placement.
+    let mut queried = Vec::with_capacity(requests.len());
+    let mut device_requests = Vec::with_capacity(requests.len());
     for &(context, device, bytes) in requests {
         let mut node = -1;
-        let mut granularity = 0;
-        let mut properties = AllocationProperties {
-            kind: ALLOCATION_PINNED,
-            handle_types: 0,
-            location: MemoryLocation {
-                kind: LOCATION_HOST_NUMA,
-                id: 0,
-            },
-            windows_metadata: std::ptr::null_mut(),
-            flags: [0; 8],
-        };
-        // SAFETY: The context handle was produced by the driver and outlives
-        // this call; every output pointer is valid for its call.
+        // SAFETY: The context handle was produced by the driver and outlives this call.
         unsafe {
             driver.check("cuCtxSetCurrent", (driver.set_context)(context as Handle))?;
             let node_status =
@@ -633,8 +723,70 @@ pub(crate) fn try_map_device_host_parts(
                 return Ok(None);
             }
             driver.check("cuDeviceGetAttribute", node_status)?;
-            // A host without NUMA reports -1 and takes node 0.
-            properties.location.id = node.max(0);
+        }
+        // A host without NUMA reports -1 and takes node 0.
+        let device_numa = node.max(0) as u32;
+        queried.push((context, device, bytes, device_numa));
+        device_requests.push((device_numa, bytes));
+    }
+
+    #[cfg(target_os = "linux")]
+    let node_available = crate::numa::discover_node_available_bytes();
+    #[cfg(not(target_os = "linux"))]
+    let node_available: Vec<(u32, u64)> = Vec::new();
+
+    let placements = choose_vmm_node_placements(
+        &device_requests,
+        &node_available,
+        crate::numa::SLAB_NUMA_HEADROOM_BYTES,
+    );
+
+    const GIB: f64 = (1u64 << 30) as f64;
+    for (&device_numa, &(placement, count, node_total)) in &placements {
+        if let HostVmmPlacement::HostGeneric { target_node } = placement {
+            match target_node {
+                Some(target) => eprintln!(
+                    "[flare] info: split HOST_NUMA VMM allocation ({:.1} GiB across {count} part(s)) \
+                     spilled from device NUMA {device_numa} -> NUMA {target} \
+                     (CU_MEM_LOCATION_TYPE_HOST pinned to node {target})",
+                    node_total as f64 / GIB,
+                ),
+                None => eprintln!(
+                    "[flare] info: split HOST_NUMA VMM allocation ({:.1} GiB across {count} part(s)) \
+                     from device NUMA {device_numa} exceeds every single NUMA node; \
+                     allocating unpinned across sockets via CU_MEM_LOCATION_TYPE_HOST",
+                    node_total as f64 / GIB,
+                ),
+            }
+        }
+    }
+
+    // Pass 2: query allocation granularity and compute aligned sub-range offsets.
+    let mut planned = Vec::with_capacity(queried.len());
+    let (mut total, mut alignment) = (0usize, 1usize);
+    for (context, device, bytes, device_numa) in queried {
+        let (placement, _, _) = placements[&device_numa];
+        let location = match placement {
+            HostVmmPlacement::DeviceNuma(id) => MemoryLocation {
+                kind: LOCATION_HOST_NUMA,
+                id: id as c_int,
+            },
+            HostVmmPlacement::HostGeneric { .. } => MemoryLocation {
+                kind: LOCATION_HOST,
+                id: 0,
+            },
+        };
+        let properties = AllocationProperties {
+            kind: ALLOCATION_PINNED,
+            handle_types: 0,
+            location,
+            windows_metadata: std::ptr::null_mut(),
+            flags: [0; 8],
+        };
+        let mut granularity = 0;
+        // SAFETY: The context handle was produced by the driver and outlives this call.
+        unsafe {
+            driver.check("cuCtxSetCurrent", (driver.set_context)(context as Handle))?;
             let gran_status =
                 (driver.granularity)(&mut granularity, &properties, GRANULARITY_MINIMUM);
             if is_host_numa_unsupported(gran_status) {
@@ -655,8 +807,9 @@ pub(crate) fn try_map_device_host_parts(
         };
         total = end;
         alignment = alignment.max(granularity);
-        planned.push((context, device, properties, offset, rounded));
+        planned.push((context, device, properties, placement, offset, rounded));
     }
+
     let mut address = 0;
     // SAFETY: `address` is a valid output pointer; the range is released on drop.
     driver.check("cuMemAddressReserve", unsafe {
@@ -668,8 +821,20 @@ pub(crate) fn try_map_device_host_parts(
         nbytes: total,
         parts: Vec::with_capacity(planned.len()),
     };
-    for (context, device, properties, offset, nbytes) in planned {
+
+    // Pass 3: create, map, and grant device + host read/write access per part.
+    for (context, device, properties, placement, offset, nbytes) in planned {
         let mut handle = 0;
+        let host_access_location = match placement {
+            HostVmmPlacement::DeviceNuma(id) => MemoryLocation {
+                kind: LOCATION_HOST_NUMA,
+                id: id as c_int,
+            },
+            HostVmmPlacement::HostGeneric { .. } => MemoryLocation {
+                kind: LOCATION_HOST,
+                id: 0,
+            },
+        };
         let access = [
             AccessDescriptor {
                 location: MemoryLocation {
@@ -679,14 +844,17 @@ pub(crate) fn try_map_device_host_parts(
                 flags: ACCESS_READ_WRITE,
             },
             AccessDescriptor {
-                location: MemoryLocation {
-                    kind: LOCATION_HOST_NUMA,
-                    id: properties.location.id,
-                },
+                location: host_access_location,
                 flags: ACCESS_READ_WRITE,
             },
         ];
         let start = address + offset as u64;
+        let _numa_pin = match placement {
+            HostVmmPlacement::DeviceNuma(_) => None,
+            HostVmmPlacement::HostGeneric { target_node } => Some(
+                crate::numa::pin_or_unpin_scope(target_node, "flare-vmm-host-numa"),
+            ),
+        };
         // SAFETY: The context outlives this call, the part lies inside the
         // reservation, and `memory` records each step so its drop undoes it.
         unsafe {
@@ -697,9 +865,8 @@ pub(crate) fn try_map_device_host_parts(
             }
             if is_host_numa_oom(create_status) {
                 eprintln!(
-                    "[flare] info: single-node HOST_NUMA VMM allocation ({nbytes} bytes on NUMA node {}) \
-                     returned CUDA_ERROR_OUT_OF_MEMORY; falling back to portable host slab",
-                    properties.location.id
+                    "[flare] info: split host VMM allocation ({nbytes} bytes, placement={placement:?}) \
+                     returned CUDA_ERROR_OUT_OF_MEMORY; falling back to portable host slab"
                 );
                 return Ok(None);
             }
@@ -1893,6 +2060,98 @@ mod tests {
         assert!(!is_host_numa_oom(0));
         assert!(!is_host_numa_oom(1));
         assert!(!is_host_numa_oom(801));
+    }
+
+    #[test]
+    fn split_vmm_node_placement_spills_saturated_socket0_and_preserves_balanced_hosts() {
+        const GIB: usize = 1 << 30;
+        const GIB_U64: u64 = 1 << 30;
+        let headroom = crate::numa::SLAB_NUMA_HEADROOM_BYTES;
+
+        // 1. gpu12 topology: 4 GPUs on NUMA 0 (150 GiB left after 317 GiB MappedHost),
+        //    NUMA 1 has 500 GiB available; 4 x 65 GiB = 260 GiB total spills cleanly to NUMA 1.
+        let gpu12_reqs = [(0u32, 65 * GIB); 4];
+        let gpu12_avail = [(0u32, 150 * GIB_U64), (1u32, 500 * GIB_U64)];
+        let plan = choose_vmm_node_placements(&gpu12_reqs, &gpu12_avail, headroom);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(
+            plan[&0],
+            (
+                HostVmmPlacement::HostGeneric {
+                    target_node: Some(1)
+                },
+                4,
+                260 * GIB_U64
+            )
+        );
+
+        // 2. gpu12 small slab (4 x 24 GiB = 96 GiB + 32 GiB headroom = 128 <= 150 GiB) stays on NUMA 0.
+        let small_reqs = [(0u32, 24 * GIB); 4];
+        let small_plan = choose_vmm_node_placements(&small_reqs, &gpu12_avail, headroom);
+        assert_eq!(
+            small_plan[&0],
+            (HostVmmPlacement::DeviceNuma(0), 4, 96 * GIB_U64)
+        );
+
+        // 3. gpu12 oversized 512 GiB slab (4 x 128 GiB = 512 + 32 > 500 GiB on every socket)
+        //    spills unpinned across both sockets via LOCATION_HOST(0) while preserving 4-way split.
+        let huge_reqs = [(0u32, 128 * GIB); 4];
+        let huge_plan = choose_vmm_node_placements(&huge_reqs, &gpu12_avail, headroom);
+        assert_eq!(
+            huge_plan[&0],
+            (
+                HostVmmPlacement::HostGeneric { target_node: None },
+                4,
+                512 * GIB_U64
+            )
+        );
+
+        // 4. Balanced dual-socket 4+4 host (4 GPUs on Node 0, 4 GPUs on Node 1):
+        //    each socket fits its own 4 x 40 GiB = 160 GiB + 32 GiB <= 250 GiB -> both stay local!
+        let balanced_reqs = [
+            (0, 40 * GIB),
+            (0, 40 * GIB),
+            (0, 40 * GIB),
+            (0, 40 * GIB),
+            (1, 40 * GIB),
+            (1, 40 * GIB),
+            (1, 40 * GIB),
+            (1, 40 * GIB),
+        ];
+        let balanced_avail = [(0u32, 250 * GIB_U64), (1u32, 250 * GIB_U64)];
+        let balanced_plan = choose_vmm_node_placements(&balanced_reqs, &balanced_avail, headroom);
+        assert_eq!(
+            balanced_plan[&0],
+            (HostVmmPlacement::DeviceNuma(0), 4, 160 * GIB_U64)
+        );
+        assert_eq!(
+            balanced_plan[&1],
+            (HostVmmPlacement::DeviceNuma(1), 4, 160 * GIB_U64)
+        );
+
+        // 5. Asymmetric 4+4 host: Node 1 fits its own 160 GiB (leaving 90 GiB), so tight Node 0
+        //    (100 GiB) does NOT double-spend Node 1's RAM and falls back to unpinned HostGeneric(None).
+        let asym_avail = [(0u32, 100 * GIB_U64), (1u32, 250 * GIB_U64)];
+        let asym_plan = choose_vmm_node_placements(&balanced_reqs, &asym_avail, headroom);
+        assert_eq!(
+            asym_plan[&1],
+            (HostVmmPlacement::DeviceNuma(1), 4, 160 * GIB_U64)
+        );
+        assert_eq!(
+            asym_plan[&0],
+            (
+                HostVmmPlacement::HostGeneric { target_node: None },
+                4,
+                160 * GIB_U64
+            )
+        );
+
+        // 6. Empty sysfs availability defaults cleanly to device-local NUMA.
+        let fallback_plan = choose_vmm_node_placements(&gpu12_reqs, &[], headroom);
+        assert_eq!(
+            fallback_plan[&0],
+            (HostVmmPlacement::DeviceNuma(0), 4, 260 * GIB_U64)
+        );
     }
 
     #[cfg(feature = "runtime-core")]

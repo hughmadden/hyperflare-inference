@@ -1277,7 +1277,7 @@ impl NativeModel {
         let slab_numa = crate::numa::select_numa_node_for_slab(
             preferred_numa,
             requested_slab_bytes,
-            32u64 << 30,
+            crate::numa::SLAB_NUMA_HEADROOM_BYTES,
         );
         let _numa_pin = crate::numa::pin_scope(slab_numa, "flare-selene-slab-numa");
         let prepared = crate::offload::prepare_with_inputs_budget_with_scan_progress(
