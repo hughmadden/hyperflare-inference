@@ -59,6 +59,9 @@ pub fn validate_sampling_defaults(value: &wire::DefaultSamplingParameters) -> cr
 pub fn validate_core_parameter_declarations(value: &wire::ModelContract) -> crate::Result<()> {
     protobuf::validate_core_parameter_declarations(value)
 }
+pub fn validate_model_variants(value: &wire::ServingContract) -> crate::Result<()> {
+    protobuf::validate_model_variants(value)
+}
 pub const WIRE_DESCRIPTOR: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/runtime_core_descriptor.bin"));
 mod publishers;

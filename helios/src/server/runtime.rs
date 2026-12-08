@@ -50,6 +50,10 @@ pub struct Prompt {
     /// Retain the last eligible interior message boundary as the conversation anchor
     /// under nonzero `checkpoint_extra_work_fraction`.
     pub preserve_message_anchor: bool,
+    /// Scheduler graph variant index (`0` for the default/unscoped variant).
+    pub variant: u16,
+    /// Model variant index into `ModelConfig.variants` (`0` for legacy single-model cores).
+    pub model_variant: usize,
 }
 
 #[derive(Clone)]
@@ -1052,6 +1056,7 @@ impl ModelRuntime {
                 config.decode_weight_bytes,
                 config.completion_token_capacity,
             );
+        metrics.configure_variants(&config.variants);
         metrics.engram = collect_engram_stats(&manifest, peers.as_ref());
         metrics.persistent_worker = manifest
             .persistent_workers
@@ -1136,9 +1141,9 @@ impl ModelRuntime {
                         return shutdown;
                     }
                 };
+                let variant_names = worker_config.graph_variants();
                 if let Err(error) = scheduler
-                    .graph_durations(&executor.manifest().graphs)
-                    .and_then(|()| scheduler.configure_policy(policy))
+                    .configure_policy(policy)
                     .and_then(|()| match &executor.manifest().cache {
                         Some(cache) if !cache.snapshot_pages.is_empty() => {
                             scheduler.share_snapshot_pages(&cache.snapshot_pages)
@@ -1150,59 +1155,7 @@ impl ModelRuntime {
                         scheduler.fixed_speculative_width(worker_config.speculative_fixed_width)
                     })
                     .and_then(|()| {
-                        scheduler.mixed_graphs(
-                            &executor
-                                .manifest()
-                                .graphs
-                                .iter()
-                                .filter(|g| g.kind == GraphKind::Mixed)
-                                .map(|g| (g.batch_capacity, g.token_capacity, g.prefill_capacity))
-                                .collect::<Vec<_>>(),
-                        )
-                    })
-                    .and_then(|()| {
-                        let mut scored = Vec::new();
-                        let mut terminal = Vec::new();
-                        let mut prefill = Vec::new();
-                        let mut packed = Vec::new();
-                        for graph in &executor.manifest().graphs {
-                            match (graph.kind, graph.batch_capacity) {
-                                (GraphKind::ScoredPrefill, 1) => scored.push(graph.token_capacity),
-                                (GraphKind::TerminalPrefill, 1) => {
-                                    terminal.push(graph.token_capacity)
-                                }
-                                (GraphKind::Prefill, 1) => prefill.push(graph.token_capacity),
-                                (GraphKind::Prefill | GraphKind::TerminalPrefill, 2..) => packed
-                                    .push((
-                                        graph.kind,
-                                        graph.batch_capacity,
-                                        graph.token_capacity,
-                                        graph.packed_token_capacity,
-                                    )),
-                                _ => {}
-                            }
-                        }
-                        scheduler.scored_prefill_graphs(&scored)?;
-                        scheduler.terminal_prefill_graphs(&terminal)?;
-                        scheduler.prefill_graphs(&prefill)?;
-                        scheduler.packed_prefill_graphs(&packed)
-                    })
-                    .and_then(|()| {
-                        scheduler.speculative_graphs(
-                            &executor
-                                .manifest()
-                                .graphs
-                                .iter()
-                                .filter(|graph| {
-                                    matches!(
-                                        graph.kind,
-                                        GraphKind::Speculative
-                                    )
-                                })
-                                .map(|graph| (graph.batch_capacity, graph.token_capacity))
-                                .collect::<std::collections::BTreeSet<_>>()
-                                .into_iter().collect::<Vec<_>>(),
-                        )
+                        scheduler.configure_variants(&variant_names, &executor.manifest().graphs)
                     })
                 {
                     let mut shutdown = executor.close();
@@ -1405,6 +1358,15 @@ impl ModelRuntime {
             )?;
             crate::model::admission::validate_prompt(&self.config, &prompt)
                 .map_err(|error| error.admission_context(AdmissionError::Invalid))?;
+            if (prompt.variant as usize) >= self.config.graph_variants().len()
+                || (!self.config.variants.is_empty()
+                    && prompt.model_variant >= self.config.variants.len())
+            {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "requested model variant is out of range for this core",
+                ));
+            }
             // Tokio allocates queue blocks as events arrive, not at this capacity.
             let event_capacity =
                 prompt.output_event_capacity(self.event_capacity, observation.is_some())?;
@@ -1612,7 +1574,7 @@ struct Worker<'a> {
     image_preparation: Option<ImagePreparation>,
     preparing_image: Option<RequestHandle>,
     image_preparation_cursor: usize,
-    can_toggle_grammar_in_place: bool,
+    sampling_binds_grammar: bool,
 }
 
 fn close_store(store: Option<Box<dyn flare_selene::HostStore>>, shutdown: &mut Shutdown) {
@@ -1671,8 +1633,7 @@ impl<'a> Worker<'a> {
             image_preparation: None,
             preparing_image: None,
             image_preparation_cursor: 0,
-            can_toggle_grammar_in_place: config.speculative_widths.is_empty()
-                || sampling_graphs_bind_grammar_enabled(config),
+            sampling_binds_grammar: sampling_graphs_bind_grammar_enabled(config),
         }
     }
 
@@ -1976,7 +1937,7 @@ impl<'a> Worker<'a> {
                 matches!(ticket.state(), flare_selene::pool::LookupState::Pending)
             });
             let checkpoint_accounting = parked.as_ref().map(|parked| parked.checkpoint_accounting.clone());
-            let speculative = !self.config.speculative_widths.is_empty();
+            let speculative = self.scheduler.variant_speculative(incoming.prompt.variant);
             let spec = incoming.spec(speculative);
             let unmasked_reasoning = incoming.speculative_grammar_reasoning();
             let grammar_mask_active = incoming.prompt.grammar.is_some() && !unmasked_reasoning;
@@ -1995,6 +1956,7 @@ impl<'a> Worker<'a> {
                     store.as_mut(),
                     HostAdmissionProbe {
                         spec,
+                        variant: incoming.prompt.variant,
                         prefill_spans: &incoming.prompt.data.spans,
                         conditioned_images: &incoming.prompt.conditioned_inputs,
                         core_parameters: &incoming.prompt.core_parameters,
@@ -2012,6 +1974,7 @@ impl<'a> Worker<'a> {
                 admit_with_checkpoint_accounting(
                     &mut self.scheduler,
                     spec,
+                    incoming.prompt.variant,
                     &incoming.prompt.core_parameters,
                     checkpoint_accounting,
                 )
@@ -2183,6 +2146,12 @@ impl<'a> Worker<'a> {
             self.admissions[slot] = Some(request_admission);
             if !incoming.readmitted {
                 self.metrics.admitted.fetch_add(1, Ordering::Relaxed);
+                let gpu_reused = self
+                    .scheduler
+                    .request(handle)?
+                    .gpu_reused_prompt_tokens();
+                self.metrics
+                    .variant_admitted(incoming.prompt.model_variant, true, gpu_reused);
             }
             if !pending_pool_answer {
                 incoming.clear_pool_lookup();
@@ -2300,10 +2269,20 @@ impl<'a> Worker<'a> {
                 if !matches!(record.status, 1 | 2) {
                     continue;
                 }
+                let model_variant = self.active[lane.request.slot as usize]
+                    .as_ref()
+                    .filter(|active| active.request == lane.request)
+                    .map(|active| active.incoming.prompt.model_variant);
                 if kind.is_prefill() {
-                    prefill += (record.consumed_tokens.max(0) as u64)
+                    let lane_prefill = (record.consumed_tokens.max(0) as u64)
                         .saturating_sub(live.consumed_tokens)
                         .min(lane.tokens as u64);
+                    prefill += lane_prefill;
+                    if let Some(mv) = model_variant
+                        && lane_prefill > 0
+                    {
+                        self.metrics.variant_prefill(mv, lane_prefill);
+                    }
                 } else if record.generated_tokens > live.generated_tokens as i64 {
                     verification_rounds += 1;
                     if let Some(vector) = record.vector.as_ref() {
@@ -2311,8 +2290,20 @@ impl<'a> Worker<'a> {
                             (vector.offered_drafts as usize).min(lane.tokens.saturating_sub(1));
                         verification_drafts += offered as u64;
                         if offered > 0 {
-                            accepted += (vector.accepted_drafts as usize).min(offered) as u64;
+                            let lane_accepted = (vector.accepted_drafts as usize).min(offered) as u64;
+                            accepted += lane_accepted;
                             draft_rounds += 1;
+                            if let Some(mv) = model_variant
+                                && kind == GraphKind::Speculative
+                            {
+                                self.metrics.variant_speculative_lane(
+                                    mv,
+                                    1,
+                                    vector.emitted_count as u64,
+                                    offered as u64,
+                                    lane_accepted,
+                                );
+                            }
                         }
                     }
                 }
@@ -2388,13 +2379,20 @@ impl<'a> Worker<'a> {
         }
         let mut burst_counts = [0u32; crate::execution::REQUEST_LANES];
         for token in &generated {
-            burst_counts[token.request.slot as usize] += 1;
+            let slot = token.request.slot as usize;
+            burst_counts[slot] += 1;
+            if let Some(active) = self.active[slot]
+                .as_ref()
+                .filter(|active| active.request == token.request)
+            {
+                self.metrics
+                    .variant_generated(active.incoming.prompt.model_variant, 1);
+            }
         }
         let mut stopped = Vec::new();
         let mut transitions: Vec<(usize, RequestHandle, GrammarPark)> = Vec::new();
         let mut checkpoint_parks: Vec<(usize, RequestHandle, GrammarPark, bool)> = Vec::new();
-        let speculative = !self.config.speculative_widths.is_empty();
-        let can_toggle_in_place = self.can_toggle_grammar_in_place;
+        let sampling_binds_grammar = self.sampling_binds_grammar;
         let mut positions = [0usize; crate::execution::REQUEST_LANES];
         for token in generated {
             let slot = token.request.slot as usize;
@@ -2413,6 +2411,8 @@ impl<'a> Worker<'a> {
                 if request.pending_grammar_park.is_some() {
                     continue;
                 }
+                let speculative = self.scheduler.variant_speculative(request.incoming.prompt.variant);
+                let can_toggle_in_place = !speculative || sampling_binds_grammar;
                 let speculative_grammar = request.incoming.speculative_grammar_reasoning();
                 if speculative_grammar {
                     let allowed = match request
@@ -2944,6 +2944,10 @@ impl<'a> Worker<'a> {
                                     .reasoning_budget_cuts
                                     .fetch_add(1, Ordering::Relaxed);
                                 self.metrics.progress(0, injected.len(), 0, 0, 0, 0);
+                                self.metrics.variant_generated(
+                                    request.incoming.prompt.model_variant,
+                                    injected.len() as u64,
+                                );
                             }
                             if !abandon && request.incoming.cancelled.load(Ordering::Acquire) {
                                 continue;
@@ -3238,7 +3242,11 @@ impl<'a> Worker<'a> {
     fn submit(&mut self, executor: &mut RankExecutor, step: &ScheduledPlan) -> Result<bool> {
         self.scheduler
             .advance_to(super::observation::monotonic_ns())?;
-        let graph = crate::model::catalog::select_shape_with_drafts(
+        let variant_name = step
+            .variant
+            .and_then(|variant| self.config.graph_variant_name(variant))
+            .unwrap_or("");
+        let graph = crate::model::catalog::select_shape_with_drafts_variant(
             self.config,
             executor.manifest(),
             step.kind,
@@ -3248,6 +3256,7 @@ impl<'a> Worker<'a> {
             step.packed_token_capacity,
             step.draft_tokens,
             SamplingMode::General,
+            variant_name,
         )?;
         let empty_queue = self.scheduler.plan_requires_empty_queue(step);
         let feedback = self.scheduler.plan_requires_feedback(step);
@@ -3327,6 +3336,26 @@ impl<'a> Worker<'a> {
             return Err("executor refused a reserved scheduler submission".into());
         }
         observe_submission(self.metrics, &self.scheduler, step, executor.outstanding())?;
+        let mut launched_variants = [false; crate::execution::REQUEST_LANES];
+        let mut launched_extra: Vec<usize> = Vec::new();
+        for lane in &step.lanes {
+            let slot = lane.request.slot as usize;
+            if let Some(active) = self.active[slot]
+                .as_ref()
+                .filter(|active| active.request == lane.request)
+            {
+                let mv = active.incoming.prompt.model_variant;
+                if mv < launched_variants.len() {
+                    if !launched_variants[mv] {
+                        launched_variants[mv] = true;
+                        self.metrics.variant_launched(mv, step.kind);
+                    }
+                } else if !launched_extra.contains(&mv) {
+                    launched_extra.push(mv);
+                    self.metrics.variant_launched(mv, step.kind);
+                }
+            }
+        }
         self.metrics
             .scheduler_trace
             .submitted(super::observation::monotonic_ns(), graph, step, feedback);
@@ -3373,7 +3402,32 @@ impl<'a> Worker<'a> {
                 }
                 StoreEvent::Fetched { key, result } => {
                     self.row_restore_latency.finish(&key, result.is_ok());
-                    requeued.extend(self.scheduler.finish_inbound(key, result.is_ok())?);
+                    let inbound_waiters: Vec<(RequestHandle, usize)> = if result.is_ok() {
+                        self.active
+                            .iter()
+                            .flatten()
+                            .filter(|active| {
+                                self.scheduler
+                                    .request(active.request)
+                                    .is_ok_and(|live| live.phase == RequestPhase::Inbound)
+                            })
+                            .map(|active| (active.request, active.incoming.prompt.model_variant))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let failed = self.scheduler.finish_inbound(key, result.is_ok())?;
+                    if result.is_ok() && failed.is_empty() {
+                        for (handle, mv) in inbound_waiters {
+                            if let Ok(live) = self.scheduler.request(handle)
+                                && live.phase != RequestPhase::Inbound
+                            {
+                                self.metrics
+                                    .variant_host_reused(mv, live.inbound_reused_tokens());
+                            }
+                        }
+                    }
+                    requeued.extend(failed);
                     // A ticket without waiters can become an evictable checkpoint without
                     // changing free counts. Its completion must still wake admissions.
                     released = true;
@@ -3558,6 +3612,7 @@ impl<'a> Worker<'a> {
             let c = publication.key.consumed_tokens;
             publication.prefill_saved_ns = estimated_prefill_saved_ns(
                 &self.scheduler,
+                0,
                 c as usize,
                 0,
                 c,
@@ -3893,8 +3948,9 @@ fn begin_pool_lookup(
             return false;
         }
     } else {
-        let Ok(plan) = scheduler.plan_admission_with_core_parameters(
+        let Ok(plan) = scheduler.plan_admission_with_variant_and_core_parameters(
             &incoming.spec(false),
+            incoming.prompt.variant,
             &incoming.prompt.core_parameters,
         ) else {
             return false;
@@ -3911,10 +3967,15 @@ fn begin_pool_lookup(
 fn admit_with_checkpoint_accounting(
     scheduler: &mut RequestScheduler,
     spec: RequestSpec,
+    variant: u16,
     core_parameters: &crate::model::CoreParameters,
     accounting: Option<crate::scheduler::CheckpointAccounting>,
 ) -> Result<RequestHandle> {
-    let plan = scheduler.plan_admission_with_core_parameters(&spec, core_parameters)?;
+    let plan = scheduler.plan_admission_with_variant_and_core_parameters(
+        &spec,
+        variant,
+        core_parameters,
+    )?;
     Ok(scheduler.admit_planned_with_checkpoint_accounting(spec, plan, None, accounting)?.handle)
 }
 
@@ -3924,6 +3985,7 @@ fn admit_with_checkpoint_accounting(
 #[allow(clippy::too_many_arguments)]
 fn estimated_prefill_saved_ns(
     scheduler: &RequestScheduler,
+    variant: u16,
     prompt_len: usize,
     resident_tokens: u64,
     candidate_tokens: u64,
@@ -3933,7 +3995,8 @@ fn estimated_prefill_saved_ns(
     fallback_prefill_rate: f64,
 ) -> u64 {
     scheduler
-        .estimate_prefill_delta_ns(
+        .estimate_prefill_delta_ns_for_variant(
+            variant,
             prompt_len,
             resident_tokens as usize,
             candidate_tokens as usize,
@@ -3949,9 +4012,11 @@ fn estimated_prefill_saved_ns(
 
 /// Estimated GPU prefill seconds saved by starting at `candidate_tokens` instead of
 /// `resident_tokens`.
+#[allow(clippy::too_many_arguments)]
 fn estimated_prefill_saved_seconds(
     scheduler: &RequestScheduler,
     spec: &RequestSpec,
+    variant: u16,
     prefill_spans: &[std::ops::Range<usize>],
     conditioned_inputs: &[crate::scheduler::ConditionedInput],
     resident_tokens: u64,
@@ -3960,6 +4025,7 @@ fn estimated_prefill_saved_seconds(
 ) -> f64 {
     estimated_prefill_saved_ns(
         scheduler,
+        variant,
         spec.prompt.len(),
         resident_tokens,
         candidate_tokens,
@@ -3982,6 +4048,7 @@ fn conditioned_inputs_from_images(
 
 struct HostAdmissionProbe<'a> {
     spec: RequestSpec,
+    variant: u16,
     prefill_spans: &'a [std::ops::Range<usize>],
     conditioned_images: &'a [crate::frontend::images::PreparedImageInput],
     core_parameters: &'a crate::model::CoreParameters,
@@ -4004,6 +4071,7 @@ fn admit_with_host_store(
 ) -> Result<HostAdmission> {
     let HostAdmissionProbe {
         spec,
+        variant,
         prefill_spans,
         conditioned_images,
         core_parameters,
@@ -4019,7 +4087,11 @@ fn admit_with_host_store(
             scheduler.refresh_admission_plan_in_place(&mut plan)?;
             plan
         }
-        (None, _) => scheduler.plan_admission_with_core_parameters(&spec, core_parameters)?,
+        (None, _) => scheduler.plan_admission_with_variant_and_core_parameters(
+            &spec,
+            variant,
+            core_parameters,
+        )?,
     };
     let reused = (plan.resident_tokens() != 0)
         .then(|| plan.history().key_at(plan.resident_tokens()))
@@ -4048,6 +4120,7 @@ fn admit_with_host_store(
             let prefill_saved_seconds = estimated_prefill_saved_seconds(
                 scheduler,
                 &spec,
+                variant,
                 prefill_spans,
                 &conditioned_inputs,
                 plan.resident_tokens(),
@@ -4147,6 +4220,7 @@ fn admit_with_host_store(
                 let handle = admit_with_checkpoint_accounting(
                     scheduler,
                     spec,
+                    variant,
                     core_parameters,
                     accounting.clone(),
                 )?;
@@ -4183,6 +4257,7 @@ fn admit_with_host_store(
             return admit_with_checkpoint_accounting(
                 scheduler,
                 spec,
+                variant,
                 core_parameters,
                 Some(admitted_accounting),
             )
@@ -4329,6 +4404,7 @@ mod tests {
         ] {
             let mut step = ScheduledStep { draft_tokens: 0, packed_token_capacity: 0,
                 kind,
+                variant: None,
                 batch_capacity: 4,
                 token_capacity: 1,
                 mixed: None,
@@ -4351,6 +4427,7 @@ mod tests {
         }
         let mut step = ScheduledStep { draft_tokens: 0, packed_token_capacity: 0,
             kind: GraphKind::Decode,
+            variant: None,
             batch_capacity: 1,
             token_capacity: 1,
             mixed: None,
@@ -4560,6 +4637,8 @@ mod tests {
                 grammar: None,
                 grammar_reasoning: None,
                 preserve_message_anchor: false,
+                variant: 0,
+                model_variant: 0,
             },
             events,
             admission: Mutex::new(Some(admission)),

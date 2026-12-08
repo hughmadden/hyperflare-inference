@@ -171,7 +171,7 @@ struct HttpState {
     thinking_token_budget: Option<u32>,
     context_hint: String,
     capacity_hint: String,
-    response_model: String,
+    catalog: Arc<models::ModelCatalog>,
     started: Instant,
     generated: Mutex<VecDeque<(Instant, u64)>>,
     accepting: Mutex<bool>,
@@ -311,6 +311,11 @@ impl Server {
                 config.log_to_stderr,
             )?
         });
+        let catalog = Arc::new(models::ModelCatalog::new(
+            model.config(),
+            &config.served_names,
+            config.thinking_token_budget,
+        ));
         let state = Arc::new(HttpState {
             first_response: Arc::new(latency::FirstResponseSamples::default()),
             log_to_stderr: config.log_to_stderr,
@@ -329,7 +334,7 @@ impl Server {
             thinking_token_budget: config.thinking_token_budget,
             context_hint: config.context_hint.clone(),
             capacity_hint: config.capacity_hint.clone(),
-            response_model: models::response_name(model.config(), &config.served_names).to_owned(),
+            catalog,
             started: Instant::now(),
             generated: Mutex::new(VecDeque::new()),
             accepting: Mutex::new(true),
@@ -359,7 +364,7 @@ impl Server {
                             sampler.sample_generated();
                         }
                     });
-                    let router = router(state, &config.served_names, config.max_body_bytes);
+                    let router = router(state, config.max_body_bytes);
                     let listener = match tokio::net::TcpListener::bind(config.bind).await {
                         Ok(listener) => listener,
                         Err(error) => {
@@ -585,13 +590,9 @@ impl Drop for Server {
 
 /// Routes generation and model discovery behind API-key authentication; health
 /// and metrics expose no request content and stay unauthenticated.
-fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize) -> Router {
+fn router(state: Arc<HttpState>, max_body_bytes: usize) -> Router {
     Router::new()
-        .merge(models::router(
-            state.model.config(),
-            served_names,
-            state.thinking_token_budget,
-        ))
+        .merge(models::router_with_catalog(state.catalog.clone()))
         .route("/v1/chat/completions", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/completions", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/messages", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
@@ -667,6 +668,9 @@ async fn metrics(State(state): State<Arc<HttpState>>, uri: Uri, headers: HeaderM
             }
             if let Some(worker) = state.model.persistent_worker_snapshot() {
                 object.insert("persistent_worker".into(), serde_json::to_value(worker).unwrap());
+            }
+            if let Some(variants) = state.model.metrics().variant_snapshots_json() {
+                object.insert("variants".into(), variants);
             }
         }
         return ([(header::VARY, "accept")], Json(value)).into_response();

@@ -252,6 +252,33 @@ impl LoadOptions {
         }
         let selected_token_capacity = verification_token_limit.map_or(token_capacity, |budget| token_capacity.min(budget as u64));
         let widths: Vec<_> = widths.into_iter().filter(|_| enabled).collect();
+        let declared_variants: Vec<String> = match config.get("model_variants") {
+            None | Some(Value::Null) => vec![String::new()],
+            Some(value) => {
+                let entries = value
+                    .as_array()
+                    .ok_or_else(|| invalid("model_variants must be an array"))?;
+                if entries.is_empty() {
+                    vec![String::new()]
+                } else {
+                    let mut seen = Vec::with_capacity(entries.len());
+                    for entry in entries {
+                        let variant = entry
+                            .get("graph_variant")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        if variant.trim() != variant {
+                            return Err(invalid("model_variants graph_variant must be trimmed"));
+                        }
+                        if !seen.contains(&variant) {
+                            seen.push(variant);
+                        }
+                    }
+                    seen
+                }
+            }
+        };
         let multi_rank = cores.len() > 1;
         let mut rank_catalog = None;
         let mut rank_tuning_catalog = None;
@@ -270,6 +297,9 @@ impl LoadOptions {
                 use crate::execution::GraphKind;
                 let kind = GraphKind::try_from(graph.kind.as_str())?;
                 crate::execution::SamplingMode::try_from(graph.sampling_mode.as_str())?;
+                if graph.variant.trim() != graph.variant || !declared_variants.contains(&graph.variant) {
+                    return Err(invalid("graph references undeclared model variant"));
+                }
                 let speculative = kind == GraphKind::Speculative || (kind == GraphKind::Mixed && graph.speculation_enabled == Some(true));
                 let valid = match kind {
                     GraphKind::Mixed => (2..=REQUEST_LANES as u64).contains(&graph.batch_capacity)
@@ -324,9 +354,14 @@ impl LoadOptions {
                     }
                     || (kind == GraphKind::Speculative && graph.token_capacity > 1 && graph.packed_token_capacity > token_capacity)
                     || !names.insert(graph.name.clone())
-                    || !variants.insert((graph.kind.clone(), graph.sampling_mode.clone(), graph.batch_capacity,
+                    || !variants.insert((graph.variant.clone(), graph.kind.clone(), graph.sampling_mode.clone(), graph.batch_capacity,
                         graph.token_capacity, graph.prefill_capacity, graph.packed_token_capacity, graph.draft_tokens, graph.draft_source, graph.speculation_enabled)) {
                     return Err(invalid("invalid or duplicate serving graph variant"));
+                }
+            }
+            for declared in &declared_variants {
+                if !declared.is_empty() && !execution.graphs.iter().any(|g| g.variant == *declared) {
+                    return Err(invalid(format!("rank {rank} lacks graphs for declared variant {declared:?}")));
                 }
             }
             for graph in &execution.tuning_graphs {
@@ -351,19 +386,63 @@ impl LoadOptions {
             if names != resources || resources.len() != core.graphs.len() {
                 return Err(invalid("execution catalog must describe every captured graph exactly once"));
             }
-            let generation_kind = if enabled { "speculative" } else { "decode" };
-            let max_batch = execution
-                .graphs
+            let spec_scoped = execution.graphs.iter().any(|g| g.kind == "speculative" && !g.variant.is_empty());
+            let decode_scoped = execution.graphs.iter().any(|g| g.kind == "decode" && !g.variant.is_empty());
+            let mixed_scoped = execution.graphs.iter().any(|g| g.kind == "mixed" && !g.variant.is_empty());
+            let variant_spec_enabled: std::collections::HashMap<&str, bool> = declared_variants
                 .iter()
-                .filter(|g| {
-                    g.kind == generation_kind
-                        && (!enabled || g.draft_source == 1)
-                        && g.batch_capacity >= active as u64
+                .map(|variant| {
+                    let target = if spec_scoped { variant.as_str() } else { "" };
+                    let has_spec = enabled
+                        && execution.graphs.iter().any(|g| {
+                            g.kind == "speculative"
+                                && g.draft_source == 1
+                                && g.variant == target
+                                && g.token_capacity > 1
+                        });
+                    (variant.as_str(), has_spec)
                 })
-                .map(|g| g.batch_capacity)
-                .min()
+                .collect();
+            let variant_mode_enabled = |graph: &crate::runtime_core::protobuf::wire::ExecutionGraph| -> bool {
+                let scoped = (graph.kind == "speculative" && spec_scoped)
+                    || (graph.kind == "decode" && decode_scoped)
+                    || (graph.kind == "mixed" && mixed_scoped);
+                if scoped {
+                    variant_spec_enabled
+                        .get(graph.variant.as_str())
+                        .copied()
+                        .unwrap_or(enabled)
+                } else {
+                    enabled
+                }
+            };
+            let max_batch = declared_variants
+                .iter()
+                .map(|variant| {
+                    let v_enabled = variant_spec_enabled[variant.as_str()];
+                    let gen_kind = if v_enabled { "speculative" } else { "decode" };
+                    let gen_variant = if (v_enabled && spec_scoped) || (!v_enabled && decode_scoped) {
+                        variant.as_str()
+                    } else {
+                        ""
+                    };
+                    execution
+                        .graphs
+                        .iter()
+                        .filter(|g| {
+                            g.kind == gen_kind
+                                && g.variant == gen_variant
+                                && (!v_enabled || g.draft_source == 1)
+                                && g.batch_capacity >= active as u64
+                        })
+                        .map(|g| g.batch_capacity)
+                        .min()
+                        .unwrap_or(active as u64)
+                })
+                .max()
                 .unwrap_or(active as u64);
             execution.graphs.retain(|graph| {
+                let g_enabled = variant_mode_enabled(graph);
                 let packed_prefill =
                     matches!(graph.kind.as_str(), "prefill" | "terminal_prefill")
                         && graph.batch_capacity >= 2;
@@ -373,10 +452,10 @@ impl LoadOptions {
                     max_batch
                 };
                 graph.batch_capacity <= limit
-                    && graph.speculation_enabled.is_none_or(|value| value == enabled)
-                    && (graph.kind != "decode" || !enabled)
-                    && (!(graph.kind == "speculative" || graph.kind == "mixed" && enabled)
-                        || enabled && graph.draft_source == 1
+                    && graph.speculation_enabled.is_none_or(|value| value == g_enabled)
+                    && (graph.kind != "decode" || !g_enabled)
+                    && (!(graph.kind == "speculative" || graph.kind == "mixed" && g_enabled)
+                        || g_enabled && graph.draft_source == 1
                             && graph.draft_tokens.is_some_and(|depth| depth <= drafts as u32)
                             && widths.contains(&(graph.token_capacity as usize))
                             && (graph.token_capacity == 1 || fixed.is_none_or(|width| graph.token_capacity == width as u64)))
@@ -388,51 +467,63 @@ impl LoadOptions {
             let mut depths = std::collections::HashMap::new();
             for graph in &execution.graphs {
                 if let Some(depth) = graph.draft_tokens {
-                    let key = (graph.kind.clone(), graph.batch_capacity, graph.token_capacity,
+                    let key = (graph.variant.clone(), graph.kind.clone(), graph.batch_capacity, graph.token_capacity,
                         graph.packed_token_capacity, graph.prefill_capacity, graph.sampling_mode.clone());
                     let selected = depths.entry(key).or_insert(depth);
                     *selected = (*selected).max(depth);
                 }
             }
             execution.graphs.retain(|graph| graph.draft_tokens.is_none_or(|depth|
-                depths[&(graph.kind.clone(), graph.batch_capacity, graph.token_capacity,
+                depths[&(graph.variant.clone(), graph.kind.clone(), graph.batch_capacity, graph.token_capacity,
                     graph.packed_token_capacity, graph.prefill_capacity, graph.sampling_mode.clone())] == depth));
-            for kind in ["init", "restore", "snapshot", "resume", if enabled { "speculative" } else { "decode" }] {
-                if !execution.graphs.iter().any(|g| g.kind == kind && (kind != "speculative" || g.token_capacity == 1)) {
-                    return Err(invalid(format!("rank {rank} lacks {kind} graph within selected generation geometry")));
-                }
-            }
-            let lifecycle_batches: BTreeSet<u64> = execution
-                .graphs
-                .iter()
-                .filter(|g| matches!(g.kind.as_str(), "init" | "restore" | "snapshot" | "resume"))
-                .map(|g| g.batch_capacity)
-                .collect();
-            for batch in &lifecycle_batches {
-                for kind in ["init", "restore", "snapshot", "resume", if enabled { "speculative" } else { "decode" }] {
-                    if !execution.graphs.iter().any(|g| g.kind == kind && g.batch_capacity == *batch
-                        && (kind != "speculative" || g.token_capacity == 1)) {
-                        return Err(invalid(format!("rank {rank} lacks {kind} graph for batch {batch} within selected generation geometry")));
+            let kind_scoped = |kind: &str| execution.graphs.iter().any(|g| g.kind == kind && !g.variant.is_empty());
+            for variant in &declared_variants {
+                let v_enabled = variant_spec_enabled[variant.as_str()];
+                let gen_kind = if v_enabled { "speculative" } else { "decode" };
+                let target_for = |kind: &str| if kind_scoped(kind) { variant.as_str() } else { "" };
+                for kind in ["init", "restore", "snapshot", "resume", gen_kind] {
+                    let target = target_for(kind);
+                    if !execution.graphs.iter().any(|g| g.kind == kind && g.variant == target && (kind != "speculative" || g.token_capacity == 1)) {
+                        return Err(invalid(format!("rank {rank} lacks {kind} graph within selected generation geometry")));
                     }
                 }
-            }
-            if enabled {
-                let speculative_batches: BTreeSet<u64> = lifecycle_batches
+                let lifecycle_batches: BTreeSet<u64> = execution
+                    .graphs
                     .iter()
-                    .copied()
-                    .chain(
-                        execution
-                            .graphs
-                            .iter()
-                            .filter(|g| g.kind == "speculative" && g.token_capacity == 1)
-                            .map(|g| g.batch_capacity),
-                    )
+                    .filter(|g| {
+                        matches!(g.kind.as_str(), "init" | "restore" | "snapshot" | "resume")
+                            && g.variant == target_for(g.kind.as_str())
+                    })
+                    .map(|g| g.batch_capacity)
                     .collect();
-                for batch in speculative_batches {
-                    if batch * 2 <= selected_token_capacity
-                        && !execution.graphs.iter().any(|g| g.kind == "speculative" && g.batch_capacity == batch && g.token_capacity > 1)
-                    {
-                        return Err(invalid(format!("rank {rank} lacks speculative graph for batch {batch} within selected generation geometry")));
+                for batch in &lifecycle_batches {
+                    for kind in ["init", "restore", "snapshot", "resume", gen_kind] {
+                        let target = target_for(kind);
+                        if !execution.graphs.iter().any(|g| g.kind == kind && g.variant == target && g.batch_capacity == *batch
+                            && (kind != "speculative" || g.token_capacity == 1)) {
+                            return Err(invalid(format!("rank {rank} lacks {kind} graph for batch {batch} within selected generation geometry")));
+                        }
+                    }
+                }
+                if v_enabled {
+                    let spec_target = target_for("speculative");
+                    let speculative_batches: BTreeSet<u64> = lifecycle_batches
+                        .iter()
+                        .copied()
+                        .chain(
+                            execution
+                                .graphs
+                                .iter()
+                                .filter(|g| g.kind == "speculative" && g.variant == spec_target && g.token_capacity == 1)
+                                .map(|g| g.batch_capacity),
+                        )
+                        .collect();
+                    for batch in speculative_batches {
+                        if batch * 2 <= selected_token_capacity
+                            && !execution.graphs.iter().any(|g| g.kind == "speculative" && g.variant == spec_target && g.batch_capacity == batch && g.token_capacity > 1)
+                        {
+                            return Err(invalid(format!("rank {rank} lacks speculative graph for batch {batch} within selected generation geometry")));
+                        }
                     }
                 }
             }
@@ -476,7 +567,7 @@ impl LoadOptions {
             }
             rank_tuning_catalog = Some(tuning_catalog);
             let catalog: BTreeSet<_> = execution.graphs.iter().map(|g|
-                (g.name.clone(), g.kind.clone(), g.sampling_mode.clone(), g.batch_capacity,
+                ((g.name.clone(), g.variant.clone()), g.kind.clone(), g.sampling_mode.clone(), g.batch_capacity,
                     g.token_capacity, g.prefill_capacity, g.packed_token_capacity, g.draft_tokens,
                     g.verify_tokens, g.draft_source, g.confidence_width,
                     g.tuned_bindings.iter().map(|binding| (binding.buffer.clone(), binding.tuning_graph.clone())).collect::<Vec<_>>())).collect();

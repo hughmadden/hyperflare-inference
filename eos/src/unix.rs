@@ -197,6 +197,11 @@ struct MappingGuard {
 }
 
 impl MappingGuard {
+    #[cfg(test)]
+    fn map(bytes: usize) -> io::Result<Self> {
+        Self::map_with_hugetlb(bytes, false)
+    }
+
     fn map_with_hugetlb(bytes: usize, use_hugetlb: bool) -> io::Result<Self> {
         #[cfg(target_os = "linux")]
         if use_hugetlb {

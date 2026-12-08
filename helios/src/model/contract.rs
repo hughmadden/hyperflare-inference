@@ -111,6 +111,39 @@ pub struct PreparedContract {
     pub core_parameters: Vec<CoreParameter>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core", feature = "server"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core", feature = "server"),
+    serde(deny_unknown_fields)
+)]
+pub struct ModelVariant {
+    pub model_name: String,
+    #[cfg_attr(
+        any(feature = "frontend", feature = "runtime-core", feature = "server"),
+        serde(default)
+    )]
+    pub graph_variant: String,
+    #[cfg_attr(
+        any(feature = "frontend", feature = "runtime-core", feature = "server"),
+        serde(default)
+    )]
+    pub aliases: Vec<String>,
+    #[cfg_attr(
+        any(feature = "frontend", feature = "runtime-core", feature = "server"),
+        serde(default)
+    )]
+    pub decode_weight_bytes: Option<u64>,
+    #[cfg_attr(
+        any(feature = "frontend", feature = "runtime-core", feature = "server"),
+        serde(default)
+    )]
+    pub default_core_parameters: crate::model::CoreParameters,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(
     any(feature = "frontend", feature = "runtime-core"),
@@ -298,6 +331,8 @@ pub struct GraphContract {
     pub embedding_tables: Vec<u32>,
     pub pending_token: Option<StateView>,
     pub tuned_bindings: Vec<TunedBinding>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub variant: String,
 }
 
 #[derive(Clone, Debug)]
@@ -461,6 +496,58 @@ impl CoreParameter {
     }
 }
 
+pub fn validate_model_variants(
+    variants: &[ModelVariant],
+    core_parameters: &[CoreParameter],
+) -> Result<()> {
+    if variants.is_empty() {
+        return Ok(());
+    }
+    let mut seen_names = std::collections::HashSet::new();
+    for variant in variants {
+        if variant.model_name.is_empty() || variant.model_name.trim() != variant.model_name {
+            return Err("model variant model_name must be a nonempty trimmed string".into());
+        }
+        if variant.graph_variant.trim() != variant.graph_variant {
+            return Err(
+                "model variant graph_variant must not contain surrounding whitespace".into(),
+            );
+        }
+        if !seen_names.insert(variant.model_name.as_str()) {
+            return Err(format!("duplicate model variant name {:?}", variant.model_name).into());
+        }
+        for alias in &variant.aliases {
+            if alias.is_empty() || alias.trim() != alias {
+                return Err("model variant aliases must be nonempty trimmed strings".into());
+            }
+            if !seen_names.insert(alias.as_str()) {
+                return Err(format!("duplicate model variant alias {alias:?}").into());
+            }
+        }
+        if variant.decode_weight_bytes == Some(0) {
+            return Err("model variant decode_weight_bytes must be positive".into());
+        }
+        for (name, &value) in &variant.default_core_parameters {
+            let Some(declared) = core_parameters.iter().find(|p| p.name == *name) else {
+                return Err(format!(
+                    "model variant {:?} references undeclared core parameter {name:?}",
+                    variant.model_name
+                )
+                .into());
+            };
+            let canonical = canonical_core_parameter(value);
+            if !declared.validate_value(canonical) {
+                return Err(format!(
+                    "model variant {:?} has out-of-range or non-finite default_core_parameters.{name}",
+                    variant.model_name
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_core_parameter_declarations(parameters: &[CoreParameter]) -> Result<()> {
     let mut names = std::collections::HashSet::new();
     for parameter in parameters {
@@ -613,6 +700,9 @@ impl PreparedContract {
             let graph = self.graph(&descriptor.name)?;
             if graph.kind != descriptor.kind.try_into()? {
                 return Err("semantic graph operation differs from its execution catalog".into());
+            }
+            if graph.variant.trim() != graph.variant || graph.variant != descriptor.variant {
+                return Err("semantic graph variant differs from its execution catalog".into());
             }
             let semantic: std::collections::BTreeMap<_, _> = graph.tuned_bindings.iter()
                 .map(|binding| (&binding.buffer, &binding.tuning_graph)).collect();

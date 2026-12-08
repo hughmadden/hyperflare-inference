@@ -493,13 +493,14 @@ impl RequestScheduler {
 
     pub(super) fn speculative_curve(&self, request: &LiveRequest, optimistic: bool) -> Vec<f64> {
         if self.gpu_confidence() {
-            let forecast = self.forecasts.requests[request.handle.slot as usize].as_ref()
+            let forecasts = self.forecasts_for(request.variant);
+            let forecast = forecasts.requests[request.handle.slot as usize].as_ref()
                 .filter(|forecast| forecast.request == request.handle)
-                .cloned().unwrap_or_else(|| Forecast::new(request.handle, &self.forecasts.population, request.generated_tokens));
+                .cloned().unwrap_or_else(|| Forecast::new(request.handle, &forecasts.population, request.generated_tokens));
             let mut cumulative_factor = 1.0f64;
             let mut bound = 1.0f64;
             forecast.prefixes.iter().enumerate().map(|(depth, estimate)| {
-                cumulative_factor *= forecast.calibration_factor(depth, &self.forecasts.calibration);
+                cumulative_factor *= forecast.calibration_factor(depth, &forecasts.calibration);
                 let calibrated = estimate.mean() * cumulative_factor;
                 let value = if optimistic {
                     let info = estimate.weight_at(request.generated_tokens)
@@ -618,7 +619,7 @@ impl RequestScheduler {
     }
 
     pub(super) fn speculative_information(&self, request: &LiveRequest, depth: usize) -> f64 {
-        self.forecasts.requests[request.handle.slot as usize].as_ref().filter(|forecast| forecast.request == request.handle)
+        self.forecasts_for(request.variant).requests[request.handle.slot as usize].as_ref().filter(|forecast| forecast.request == request.handle)
             .map_or_else(|| request.acceptance.information(depth, request.generated_tokens),
                 |forecast| {
                     let info = forecast.prefixes[depth].weight_at(request.generated_tokens);
@@ -656,12 +657,13 @@ impl RequestScheduler {
     }
 
     pub(super) fn speculative_duration(&self, request: &LiveRequest, batch: usize, width: usize) -> Option<u64> {
+        let variant = self.step_variant_for(GraphKind::Speculative, request.variant);
         if self.speculative_fixed_width.is_none() {
             // The full B x W graph is among the rounds this table minimizes over.
-            return self.costs.packed_round_duration(batch, width);
+            return self.costs.packed_round_duration(variant, batch, width);
         }
         let length = self.speculative_tokens(request, width);
-        self.costs.packed_round_shapes().filter(|shape| shape.batch == batch && shape.width == width
+        self.costs.packed_round_shapes().filter(|shape| shape.variant == variant && shape.batch == batch && shape.width == width
             && shape.drafts + 1 >= length && shape.tokens >= length)
             .fold(None, |best, shape| cost::min_measured_duration(best, shape.nanos))
     }
@@ -670,9 +672,11 @@ impl RequestScheduler {
         records: &[CompletionRecord], confidence: &[Vec<f32>],
         observed_realized: &[(usize, usize, f64)]) {
         // A model that does not report GPU confidence feeds the population from host estimates instead.
+        let variant = step.variant.unwrap_or(0);
         let gpu_confidence = self.gpu_confidence();
+        let cal_len = self.forecasts_for(variant).calibration.len();
         let mut round_cal = if gpu_confidence {
-            vec![(0.0f64, 0.0f64, 0.0f64, 0usize); self.forecasts.calibration.len()]
+            vec![(0.0f64, 0.0f64, 0.0f64, 0usize); cal_len]
         } else {
             Vec::new()
         };
@@ -691,15 +695,16 @@ impl RequestScheduler {
             if !matches!(record.status, 1 | 2) || vector.emitted_count == 0
                 || self.request(lane.request).is_err() { continue; }
             let generated = (record.generated_tokens - vector.emitted_count) as u32;
-            let mut forecast = self.forecasts.requests[lane.request.slot as usize].take()
+            let forecasts = self.forecasts_for_mut(variant);
+            let mut forecast = forecasts.requests[lane.request.slot as usize].take()
                 .filter(|forecast| forecast.request == lane.request)
-                .unwrap_or_else(|| Forecast::new(lane.request, &self.forecasts.population, generated));
+                .unwrap_or_else(|| Forecast::new(lane.request, &forecasts.population, generated));
             let depth_limit = lane.tokens.saturating_sub(1).min(step.draft_tokens);
             let cal_factors = if gpu_confidence && depth_limit >= 1 {
                 let mut cumulative_factor = 1.0f64;
                 (0..depth_limit)
                     .map(|depth| {
-                        cumulative_factor *= forecast.calibration_factor(depth, &self.forecasts.calibration);
+                        cumulative_factor *= forecast.calibration_factor(depth, &forecasts.calibration);
                         cumulative_factor
                     })
                     .collect::<Vec<_>>()
@@ -734,10 +739,10 @@ impl RequestScheduler {
                     actual_cal.push(actual_bound as f32);
                 }
                 forecast.prefixes[depth].observe(f64::from(prefix), generated);
-                if gpu_confidence { self.forecasts.observe_population(depth, prefix); }
+                if gpu_confidence { forecasts.observe_population(depth, prefix); }
             }
             if !host_pred.is_empty() {
-                self.forecasts.observe_surplus(actual_cal, std::mem::take(&mut host_pred));
+                forecasts.observe_surplus(actual_cal, std::mem::take(&mut host_pred));
             }
             if gpu_confidence {
                 let mut prev_realized = 1.0f64;
@@ -748,7 +753,7 @@ impl RequestScheduler {
                             let cond_realized = (realized / sample_weight).clamp(0.0, 1.0);
                             let cond_pred = f64::from(step_c).clamp(0.0, 1.0);
                             forecast.observe_calibration(
-                                depth, cond_realized, cond_pred, sample_weight, generated, &self.forecasts.calibration,
+                                depth, cond_realized, cond_pred, sample_weight, generated, &forecasts.calibration,
                             );
                             if let Some(acc) = round_cal.get_mut(depth) {
                                 acc.0 += sample_weight * cond_realized;
@@ -761,16 +766,17 @@ impl RequestScheduler {
                     }
                 }
             }
-            self.forecasts.requests[lane.request.slot as usize] = Some(forecast);
+            forecasts.requests[lane.request.slot as usize] = Some(forecast);
         }
         // Update the global calibration prior once per completed round using the round's
         // survival-weighted conditional realized and predicted probabilities across contributing
         // lanes, so a single correlated large-batch dip cannot overwrite the prior in one step.
         if gpu_confidence {
+            let forecasts = self.forecasts_for_mut(variant);
             for (depth, (sum_real, sum_pred, sum_w, count)) in round_cal.into_iter().enumerate() {
                 if count > 0 && sum_w > 1e-6 {
                     let round_w = (sum_w / count as f64).clamp(0.0, 1.0);
-                    self.forecasts.observe_calibration_weighted(
+                    forecasts.observe_calibration_weighted(
                         depth,
                         (sum_real / sum_w).clamp(0.0, 1.0),
                         (sum_pred / sum_w).clamp(0.0, 1.0),
@@ -844,7 +850,7 @@ impl RequestScheduler {
         for &(slot, length, _) in &offers {
             if mask & (1 << slot) != 0 { host_lengths[slot] = length; }
         }
-        Some(Candidate { host_lengths: Some(host_lengths), draft_tokens: shape.drafts, kind: GraphKind::Speculative,
+        Some(Candidate { variant: shape.variant, host_lengths: Some(host_lengths), draft_tokens: shape.drafts, kind: GraphKind::Speculative,
             mask, batch: shape.batch, capacity: shape.width, packed_token_capacity: shape.tokens,
             prefill_capacity: 0, prefill_slot: None, work: 0, duration_ns: shape.nanos,
             rate: ValueRate::new(shape.nanos, value, age), feedback: false, cold_seed_prefill: false })
@@ -862,20 +868,29 @@ impl RequestScheduler {
         values: &[LaneValue; REQUEST_LANES], age: f64, optimistic: bool, curves: &mut CurveCache) {
         let available: Vec<_> = self.slots.iter().enumerate().filter_map(|(slot, entry)| {
             let request = entry.request.as_ref()?;
-            (request.phase == RequestPhase::Decode && self.eligible(request)).then_some(slot)
+            (request.phase == RequestPhase::Decode && self.eligible(request) && self.variant_speculative(request.variant)).then_some(slot)
         }).collect();
         let mut forecasts = HashMap::new();
         let mut fixed_prefixes = HashMap::new();
         let mut host_rankings = HashMap::new();
+        let mut shape_available = Vec::with_capacity(available.len());
         let mut order = Vec::with_capacity(available.len());
         let mut frontier = std::collections::BinaryHeap::new();
         for shape in self.costs.packed_round_shapes() {
+            let v_idx = shape.variant.unwrap_or(0);
             if shape.batch > self.limits.request_slots
-                || !self.speculative_widths_for(shape.batch).contains(&shape.width) { continue; }
+                || !self.speculative_widths_for_variant(v_idx, shape.batch).contains(&shape.width) { continue; }
+            shape_available.clear();
+            shape_available.extend(available.iter().copied().filter(|&slot| {
+                shape.variant.is_none_or(|v| self.slots[slot].request.as_ref().unwrap().variant == v)
+            }));
+            if shape_available.is_empty() {
+                continue;
+            }
             if self.speculative_fixed_width.is_some()
                 && !self.gpu_prefix_allocation(shape.batch, shape.drafts, shape.width, shape.tokens) {
-                let prefixes = fixed_prefixes.entry((shape.drafts, shape.width)).or_insert_with(|| {
-                    available.iter().map(|&slot| {
+                let prefixes = fixed_prefixes.entry((shape.variant, shape.drafts, shape.width)).or_insert_with(|| {
+                    shape_available.iter().map(|&slot| {
                         let request = self.slots[slot].request.as_ref().unwrap();
                         let length = self.speculative_tokens(request, shape.width.min(shape.drafts + 1));
                         let expected = f64::from(length != 0) + request.acceptance.curve(
@@ -893,12 +908,12 @@ impl RequestScheduler {
                 continue;
             }
             // Speculative positions ranked by marginal forecast tokens; shapes with equal
-            // draft and width bounds share the ranking.
+            // variant, draft and width bounds share the ranking.
             let gpu_alloc = self.gpu_prefix_allocation(shape.batch, shape.drafts, shape.width, shape.tokens);
             let depth_cap = shape.drafts.min(shape.width.saturating_sub(1));
-            let forecast = forecasts.entry((shape.drafts, shape.width)).or_insert_with(|| {
+            let forecast = forecasts.entry((shape.variant, shape.drafts, shape.width)).or_insert_with(|| {
                 let mut scores = Vec::new();
-                for &slot in &available {
+                for &slot in &shape_available {
                     let request = self.slots[slot].request.as_ref().unwrap();
                     let limit = self.speculative_tokens(request, (shape.drafts + 1).min(shape.width));
                     if limit <= 1 {
@@ -921,7 +936,7 @@ impl RequestScheduler {
                 let mut ranks: [Vec<usize>; REQUEST_LANES] = std::array::from_fn(|_| Vec::new());
                 for (rank, &(_, _, slot)) in scores.iter().enumerate() { ranks[slot].push(rank); }
                 let surplus = if self.gpu_confidence() {
-                    self.forecasts.surplus_table(depth_cap)
+                    self.forecasts_for(v_idx).surplus_table(depth_cap)
                 } else {
                     None
                 };
@@ -931,14 +946,14 @@ impl RequestScheduler {
             let host_ranking = if gpu_alloc {
                 None
             } else {
-                Some(host_rankings.entry((shape.drafts, shape.width)).or_insert_with(||
-                    self.host_prefix_ranking(&available, shape.drafts, shape.width, values, optimistic)))
+                Some(host_rankings.entry((shape.variant, shape.drafts, shape.width)).or_insert_with(||
+                    self.host_prefix_ranking(&shape_available, shape.drafts, shape.width, values, optimistic)))
             };
             let nanos = shape.nanos;
             let mut base = [0.0; REQUEST_LANES];
             let mut full = [0.0; REQUEST_LANES];
             let mut limits = [0; REQUEST_LANES];
-            for &slot in &available {
+            for &slot in &shape_available {
                 let request = self.slots[slot].request.as_ref().unwrap();
                 base[slot] = values[slot].decode(1.0, nanos as f64 / 1e6);
                 full[slot] = base[slot] + ranks[slot].iter().take(shape.tokens - 1)
@@ -951,7 +966,7 @@ impl RequestScheduler {
             // prefix allocation and the full measured physical B/D/W/P round.
             for ordering in 0..3 {
                 order.clear();
-                order.extend(available.iter().map(|&slot| (slot, match ordering {
+                order.extend(shape_available.iter().map(|&slot| (slot, match ordering {
                     0 => full[slot], 1 => base[slot], _ => full[slot] / limits[slot] as f64 })));
                 // Only the leading cohort-size entries of the total order are used.
                 let rank = |a: &(usize, f64), b: &(usize, f64)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
@@ -1015,7 +1030,7 @@ impl RequestScheduler {
                 }
             }
             if let Some((mask, value, host_lengths)) = best {
-                output.push(Candidate { host_lengths, draft_tokens: shape.drafts, kind: GraphKind::Speculative,
+                output.push(Candidate { variant: shape.variant, host_lengths, draft_tokens: shape.drafts, kind: GraphKind::Speculative,
                     mask, batch: shape.batch, capacity: shape.width, packed_token_capacity: shape.tokens,
                     prefill_capacity: 0, prefill_slot: None, work: 0, duration_ns: nanos,
                     rate: ValueRate::new(nanos, value, age), feedback: false, cold_seed_prefill: false,

@@ -1,0 +1,858 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+use super::*;
+use crate::execution::{ExecutionTiming, GraphDescriptor, GraphKind, SamplingMode, TokenVector};
+use crate::model::{
+    CoreParameters,
+    contract::{CoreParameter, CoreParameterRange},
+};
+use std::collections::BTreeMap;
+
+fn core_param_defs() -> Vec<CoreParameter> {
+    vec![CoreParameter {
+        name: "loop_cd_omega".into(),
+        default_value: 0.0,
+        range: Some(CoreParameterRange { min: 0.0, max: 1.0 }),
+    }]
+}
+
+fn omega(value: f32) -> CoreParameters {
+    BTreeMap::from([("loop_cd_omega".into(), value)])
+}
+
+fn variant_graphs(max_batch: usize, t2_speculative: bool) -> Vec<GraphDescriptor> {
+    let mut graphs = Vec::new();
+    let make = |name: String,
+                variant: &str,
+                kind: GraphKind,
+                batch: usize,
+                tokens: usize,
+                drafts: usize,
+                packed: usize,
+                ns: u64| GraphDescriptor {
+        name,
+        variant: variant.to_owned(),
+        kind,
+        sampling_mode: SamplingMode::General,
+        handle: 1,
+        batch_capacity: batch,
+        token_capacity: tokens,
+        prefill_capacity: 0,
+        packed_token_capacity: packed,
+        draft_tokens: drafts,
+        confidence_width: 0,
+        estimated_duration_ns: ns,
+        input_bindings: vec![],
+        tuned_bindings: vec![],
+    };
+
+    // Shared maintenance graphs (variant = "")
+    for kind in [GraphKind::Init, GraphKind::Restore, GraphKind::Snapshot] {
+        for batch in 1..=max_batch {
+            graphs.push(make(format!("{kind:?}-{batch}"), "", kind, batch, 1, 0, 0, 100_000));
+        }
+    }
+
+    // Per-variant Prefill, Decode, and optional Speculative graphs with distinct durations
+    for (variant, mult) in [("", 1u64), ("t2", 2u64), ("t3", 3u64)] {
+        let suffix = if variant.is_empty() {
+            String::new()
+        } else {
+            format!("-{variant}")
+        };
+        for cap in [64usize, 128, 256, 512] {
+            graphs.push(make(
+                format!("Prefill-{cap}{suffix}"),
+                variant,
+                GraphKind::Prefill,
+                1,
+                cap,
+                0,
+                0,
+                cap as u64 * 10_000 * mult,
+            ));
+        }
+        for batch in 1..=max_batch {
+            graphs.push(make(
+                format!("Decode-{batch}{suffix}"),
+                variant,
+                GraphKind::Decode,
+                batch,
+                1,
+                0,
+                0,
+                1_000_000 * mult,
+            ));
+            if variant != "t2" || t2_speculative {
+                for width in [1usize, 4] {
+                    graphs.push(make(
+                        format!("Speculative-{batch}-{width}{suffix}"),
+                        variant,
+                        GraphKind::Speculative,
+                        batch,
+                        width,
+                        width - 1,
+                        batch * width,
+                        (1_100_000 + width as u64 * 50_000) * mult,
+                    ));
+                }
+            }
+        }
+    }
+    graphs
+}
+
+fn multi_variant_scheduler(max_batch: usize, t2_speculative: bool, with_spec: bool) -> RequestScheduler {
+    let limits = SchedulerLimits {
+        request_slots: max_batch,
+        max_active: max_batch,
+        max_sequence_tokens: 1024,
+        prefill_chunk_size: 512,
+        pages: 64,
+        snapshots: 32,
+    };
+    let caps = SchedulerCapabilities {
+        completion_token_capacity: 8,
+        speculative_allocations: vec![],
+        vocabulary: 32_000,
+        page_tokens: 64,
+        vision: crate::model::VisionCapabilities::disabled(),
+        draft_pages_per_request: 1,
+        completion_inputs: vec![],
+        state_rows_per_request: None,
+        core_parameters: core_param_defs(),
+    };
+    let mut scheduler = RequestScheduler::new([0x42; 32], limits, caps).unwrap();
+    if with_spec {
+        scheduler.enable_speculation(&[1, 4]).unwrap();
+    }
+    let mut graphs = variant_graphs(max_batch, t2_speculative);
+    if !with_spec {
+        graphs.retain(|g| g.kind != GraphKind::Speculative);
+    }
+    scheduler.configure_variants(&["", "t2", "t3"], &graphs).unwrap();
+    // Mark all graphs measured so policy picks deterministically without cold refresh noise.
+    for g in &graphs {
+        let variant = match g.variant.as_str() {
+            "" => scheduler.step_variant_for(g.kind, 0),
+            "t2" => scheduler.step_variant_for(g.kind, 1),
+            "t3" => scheduler.step_variant_for(g.kind, 2),
+            _ => unreachable!(),
+        };
+        scheduler.costs.set_measured(
+            &ScheduledStep {
+                kind: g.kind,
+                variant,
+                batch_capacity: g.batch_capacity,
+                token_capacity: g.token_capacity,
+                packed_token_capacity: g.packed_token_capacity,
+                draft_tokens: g.draft_tokens,
+                mixed: None,
+                lanes: vec![],
+                requires_feedback: false,
+            },
+            g.estimated_duration_ns,
+        );
+    }
+    scheduler
+}
+
+fn admit_variant(
+    scheduler: &mut RequestScheduler,
+    tokens: Vec<u32>,
+    max_new_tokens: u32,
+    variant: u16,
+    params: &CoreParameters,
+) -> RequestHandle {
+    let spec = RequestSpec {
+        message_boundaries: vec![],
+        prompt: tokens,
+        conditioning: vec![],
+        max_new_tokens,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        growable_output: true,
+        preserve_message_anchor: false,
+    };
+    let plan = scheduler
+        .plan_admission_with_variant_and_core_parameters(&spec, variant, params)
+        .unwrap();
+    scheduler.admit_planned(spec, plan, None).unwrap().handle
+}
+
+fn execute_step(scheduler: &mut RequestScheduler, plan: &ScheduledPlan, fence: u64, duration_ns: u64) {
+    let step = &plan.step;
+    scheduler.commit(plan, Fence(fence)).unwrap();
+    let mut records = vec![CompletionRecord::default(); scheduler.limits.request_capacity()];
+    for lane in &step.lanes {
+        let live = scheduler.request(lane.request).unwrap();
+        let slot = lane.request.slot as usize;
+        let is_prefill = step.kind.is_prefill();
+        let is_decode = matches!(step.kind, GraphKind::Decode | GraphKind::Speculative);
+        let generated = if is_prefill {
+            let end = lane.start_position + lane.tokens as u64;
+            live.generated_tokens as i64 + i64::from(end == live.prompt_tokens as u64)
+        } else if step.kind == GraphKind::Speculative && lane.tokens > 1 {
+            // Variant 0 accepts 1 draft (2 tokens), variant 2 accepts 3 drafts (4 tokens)
+            let emit = if live.variant == 2 { 4 } else { 2 }
+                .min(lane.tokens)
+                .min((live.max_new_tokens - live.generated_tokens).max(1) as usize);
+            live.generated_tokens as i64 + emit as i64
+        } else if is_decode {
+            live.generated_tokens as i64 + 1
+        } else {
+            live.generated_tokens as i64
+        };
+        let emitted = (generated - live.generated_tokens as i64).max(0) as usize;
+        let vector = (step.kind == GraphKind::Speculative).then(|| {
+            let mut tokens = vec![-1i64; scheduler.capabilities.completion_token_capacity];
+            for item in &mut tokens[..emitted] {
+                *item = 99;
+            }
+            TokenVector {
+                verification_width: step.token_capacity as i64,
+                emitted_count: emitted as i64,
+                offered_drafts: lane.tokens.saturating_sub(1) as i64,
+                accepted_drafts: emitted.saturating_sub(1) as i64,
+                tokens,
+                ..Default::default()
+            }
+        });
+        let consumed = if is_prefill {
+            (lane.start_position + lane.tokens as u64) as i64
+        } else if is_decode {
+            (live.consumed_tokens + emitted as u64) as i64
+        } else {
+            live.consumed_tokens as i64
+        };
+        let status = if generated >= live.max_new_tokens as i64 && (is_prefill || is_decode) {
+            2
+        } else {
+            1
+        };
+        records[slot] = CompletionRecord {
+            generation: lane.request.generation as i64,
+            submission_sequence: fence as i64,
+            consumed_tokens: consumed,
+            generated_tokens: generated,
+            token_id: if emitted > 0 { 99 } else { -1 },
+            status,
+            vector,
+            ..CompletionRecord::default()
+        };
+    }
+    let mut gpu_ns = [None; 16];
+    gpu_ns[0] = Some(duration_ns);
+    scheduler
+        .complete(
+            Fence(fence),
+            &records,
+            ExecutionTiming {
+                gpu_ns,
+                wall_ns: duration_ns,
+                queued: false,
+                readiness: None,
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn scheduler_cohorts_separate_variants_share_maintenance_and_batch_same_variant_cd() {
+    let mut scheduler = multi_variant_scheduler(4, true, false);
+    let h_t1 = admit_variant(&mut scheduler, vec![10; 64], 4, 0, &omega(0.0));
+    let h_t2 = admit_variant(&mut scheduler, vec![20; 64], 4, 1, &omega(0.0));
+    let h_t3 = admit_variant(&mut scheduler, vec![30; 64], 4, 2, &omega(0.0));
+    let h_t3_cd = admit_variant(&mut scheduler, vec![40; 64], 4, 2, &omega(0.15));
+
+    let mut saw_shared_multi_variant_init = false;
+    let mut saw_batched_t3_and_t3_cd = false;
+    let mut decode_variants_seen = [false; 3];
+    let mut fence = 1u64;
+
+    for _ in 0..100 {
+        let Some(plan) = scheduler.plan() else {
+            break;
+        };
+        let step = &plan.step;
+        let lane_variants: Vec<u16> = step
+            .lanes
+            .iter()
+            .map(|l| scheduler.request(l.request).unwrap().variant)
+            .collect();
+
+        if matches!(step.kind, GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot) {
+            assert_eq!(step.variant, None, "maintenance step must be shared");
+            if step.kind == GraphKind::Init
+                && lane_variants.contains(&0)
+                && lane_variants.contains(&2)
+            {
+                saw_shared_multi_variant_init = true;
+            }
+        } else {
+            let v = step
+                .variant
+                .expect("variant-scoped step must carry Some(variant)");
+            assert!(
+                lane_variants.iter().all(|&lv| lv == v),
+                "step {:?} mixed variants {:?}",
+                step.kind,
+                lane_variants
+            );
+            if step.kind == GraphKind::Decode {
+                decode_variants_seen[v as usize] = true;
+                if v == 2
+                    && step.lanes.iter().any(|l| l.request == h_t3)
+                    && step.lanes.iter().any(|l| l.request == h_t3_cd)
+                {
+                    saw_batched_t3_and_t3_cd = true;
+                }
+            }
+        }
+
+        let ns = plan.estimated_duration_ns().max(1_000_000);
+        execute_step(&mut scheduler, &plan, fence, ns);
+        fence += 1;
+
+        for handle in [h_t1, h_t2, h_t3, h_t3_cd] {
+            if scheduler
+                .request(handle)
+                .is_ok_and(|live| live.phase == RequestPhase::Finishing)
+            {
+                scheduler.finish(handle).unwrap();
+            }
+        }
+    }
+
+    assert!(saw_shared_multi_variant_init, "Init should batch across variants");
+    assert!(
+        saw_batched_t3_and_t3_cd,
+        "T=3 and T=3-CD share graph_variant='t3' and should batch together"
+    );
+    assert_eq!(decode_variants_seen, [true, true, true]);
+    scheduler.assert_idle().unwrap();
+}
+
+#[test]
+fn scheduler_commit_rejects_cross_variant_step_fail_closed() {
+    let mut scheduler = multi_variant_scheduler(4, true, false);
+    let h_t1 = admit_variant(&mut scheduler, vec![1; 64], 4, 0, &omega(0.0));
+    let h_t3 = admit_variant(&mut scheduler, vec![2; 64], 4, 2, &omega(0.0));
+    // Move both through Init + Prefill to Decode
+    let mut fence = 1u64;
+    while scheduler.request(h_t1).unwrap().phase != RequestPhase::Decode
+        || scheduler.request(h_t3).unwrap().phase != RequestPhase::Decode
+    {
+        let plan = scheduler.plan().unwrap();
+        execute_step(&mut scheduler, &plan, fence, 1_000_000);
+        fence += 1;
+    }
+
+    let mut bad_plan = scheduler.plan().unwrap();
+    assert_eq!(bad_plan.step.kind, GraphKind::Decode);
+    let other = if bad_plan.step.variant == Some(0) { h_t3 } else { h_t1 };
+    let other_live = scheduler.request(other).unwrap();
+    let other_epoch = other_live.epoch;
+    bad_plan.step.batch_capacity = 2;
+    bad_plan.step.lanes.push(ScheduledLane {
+        request: other,
+        start_position: other_live.consumed_tokens,
+        tokens: 1,
+    });
+    bad_plan.epochs.push(other_epoch);
+    let err = scheduler.commit(&bad_plan, Fence(fence)).unwrap_err();
+    assert!(
+        err.to_string().contains("variant"),
+        "expected variant mismatch error, got: {err}"
+    );
+}
+
+#[test]
+fn scheduler_tracks_independent_costs_and_forecasts_and_mixed_speculation() {
+    // T=1 and T=3 have speculative graphs; T=2 is decode-only.
+    let mut scheduler = multi_variant_scheduler(4, false, true);
+    assert!(scheduler.variant_speculative(0));
+    assert!(!scheduler.variant_speculative(1));
+    assert!(scheduler.variant_speculative(2));
+
+    let h_t1 = admit_variant(&mut scheduler, vec![11; 64], 6, 0, &omega(0.0));
+    let h_t2 = admit_variant(&mut scheduler, vec![22; 64], 4, 1, &omega(0.0));
+    let h_t3 = admit_variant(&mut scheduler, vec![33; 64], 6, 2, &omega(0.0));
+
+    let mut saw_t1_spec = false;
+    let mut saw_t2_decode_only = false;
+    let mut saw_t3_spec = false;
+    let mut fence = 1u64;
+
+    for _ in 0..100 {
+        let Some(plan) = scheduler.plan() else {
+            break;
+        };
+        let step = &plan.step;
+        if step.variant == Some(1) {
+            assert_ne!(
+                step.kind,
+                GraphKind::Speculative,
+                "decode-only variant t2 must never schedule Speculative"
+            );
+            if step.kind == GraphKind::Decode {
+                saw_t2_decode_only = true;
+            }
+        }
+        if step.kind == GraphKind::Speculative {
+            if step.variant == Some(0) {
+                saw_t1_spec = true;
+            }
+            if step.variant == Some(2) {
+                saw_t3_spec = true;
+            }
+        }
+        // Feed distinct observed GPU timings per variant: T=1 ~ 1ms, T=3 ~ 9ms
+        let observed_ns = match step.variant {
+            Some(0) => 1_000_000,
+            Some(1) => 4_000_000,
+            Some(2) => 9_000_000,
+            None => 100_000,
+            _ => unreachable!(),
+        };
+        execute_step(&mut scheduler, &plan, fence, observed_ns);
+        fence += 1;
+        for handle in [h_t1, h_t2, h_t3] {
+            if scheduler
+                .request(handle)
+                .is_ok_and(|live| live.phase == RequestPhase::Finishing)
+            {
+                scheduler.finish(handle).unwrap();
+            }
+        }
+    }
+
+    assert!(saw_t1_spec && saw_t2_decode_only && saw_t3_spec);
+
+    // Feed distinct observed GPU timings per variant and verify independent cost & forecast tables:
+    // T=1 Speculative observed at 1ms, T=3 Speculative observed at 9ms.
+    let spec_t1_ns = scheduler
+        .costs
+        .duration(Some(0), GraphKind::Speculative, 1, 4)
+        .unwrap();
+    let spec_t3_ns = scheduler
+        .costs
+        .duration(Some(2), GraphKind::Speculative, 1, 4)
+        .unwrap();
+    assert!(
+        spec_t3_ns > spec_t1_ns * 3,
+        "T=3 speculative duration ({spec_t3_ns}) must track independently from T=1 ({spec_t1_ns})"
+    );
+
+    // Independent prefill delta estimation across 2x 512-token chunks:
+    // T=3 512-token prefill (15.36ms) is 3x slower than T=1 (5.12ms).
+    let delta_t1 = scheduler
+        .estimate_prefill_delta_ns_for_variant(0, 1024, 0, 512, false, &[], &[])
+        .unwrap();
+    let delta_t3 = scheduler
+        .estimate_prefill_delta_ns_for_variant(2, 1024, 0, 512, false, &[], &[])
+        .unwrap();
+    assert!(
+        delta_t3 > delta_t1 * 2,
+        "T=3 prefill estimate ({delta_t3}) must stay independent from T=1 ({delta_t1})"
+    );
+}
+
+#[test]
+fn prefix_cache_isolation_across_vram_and_selene_ram() {
+    use flare_selene::{
+        HostStore, InboundTicket, Layout, StoreEvent, StoreOutcome,
+        memory::MemoryStore,
+        slab::SlabPool,
+        testing::{SimulatedGpu, geometry, poll_until},
+    };
+    use std::time::{Duration, Instant};
+
+    let mut scheduler = multi_variant_scheduler(4, true, false);
+    scheduler.enable_publications();
+
+    let prompt: Vec<u32> = (100..228).collect(); // 128 tokens = 2 pages
+    let mut fence = 1u64;
+
+    // 1. Run identical prompt on T=1 (variant=0, omega=0.0) and publish VRAM checkpoint.
+    let h_t1 = admit_variant(&mut scheduler, prompt.clone(), 1, 0, &omega(0.0));
+    assert_eq!(scheduler.request(h_t1).unwrap().reused_prompt_tokens(), 0);
+    while scheduler.request(h_t1).unwrap().phase != RequestPhase::Finishing {
+        let plan = scheduler.plan().unwrap();
+        execute_step(&mut scheduler, &plan, fence, 1_000_000);
+        fence += 1;
+    }
+    let cp_t1 = scheduler.finish(h_t1).unwrap().expect("T=1 checkpoint");
+    let pubs_t1 = scheduler.take_publications();
+    assert!(!pubs_t1.is_empty());
+
+    // 2. Verify VRAM isolation:
+    //    - Repeat T=1 hits 128 tokens in VRAM.
+    //    - T=2 (variant=1), T=3 (variant=2), and T=3-CD (variant=2, omega=0.15) hit 0 tokens!
+    let h_t1_hit = admit_variant(&mut scheduler, prompt.clone(), 1, 0, &omega(0.0));
+    assert_eq!(scheduler.request(h_t1_hit).unwrap().reused_prompt_tokens(), 128);
+    assert_eq!(scheduler.request(h_t1_hit).unwrap().prefix, Some(cp_t1));
+    scheduler.cancel(h_t1_hit).unwrap();
+
+    let h_t2_miss = admit_variant(&mut scheduler, prompt.clone(), 1, 1, &omega(0.0));
+    assert_eq!(scheduler.request(h_t2_miss).unwrap().reused_prompt_tokens(), 0);
+    scheduler.cancel(h_t2_miss).unwrap();
+
+    let h_t3 = admit_variant(&mut scheduler, prompt.clone(), 1, 2, &omega(0.0));
+    assert_eq!(scheduler.request(h_t3).unwrap().reused_prompt_tokens(), 0);
+    while scheduler.request(h_t3).unwrap().phase != RequestPhase::Finishing {
+        let plan = scheduler.plan().unwrap();
+        execute_step(&mut scheduler, &plan, fence, 3_000_000);
+        fence += 1;
+    }
+    let cp_t3 = scheduler.finish(h_t3).unwrap().expect("T=3 checkpoint");
+    assert_ne!(cp_t1, cp_t3);
+    let pubs_t3 = scheduler.take_publications();
+    assert!(!pubs_t3.is_empty());
+
+    // T=3 repeats hit T=3's own checkpoint, while T=3-CD (omega=0.15) gets ZERO cross-hit!
+    let h_t3_hit = admit_variant(&mut scheduler, prompt.clone(), 1, 2, &omega(0.0));
+    assert_eq!(scheduler.request(h_t3_hit).unwrap().reused_prompt_tokens(), 128);
+    assert_eq!(scheduler.request(h_t3_hit).unwrap().prefix, Some(cp_t3));
+    scheduler.cancel(h_t3_hit).unwrap();
+
+    let h_t3_cd = admit_variant(&mut scheduler, prompt.clone(), 1, 2, &omega(0.15));
+    assert_eq!(scheduler.request(h_t3_cd).unwrap().reused_prompt_tokens(), 0);
+    while scheduler.request(h_t3_cd).unwrap().phase != RequestPhase::Finishing {
+        let plan = scheduler.plan().unwrap();
+        execute_step(&mut scheduler, &plan, fence, 3_000_000);
+        fence += 1;
+    }
+    let cp_t3_cd = scheduler.finish(h_t3_cd).unwrap().expect("T=3-CD checkpoint");
+    assert_ne!(cp_t3_cd, cp_t1);
+    assert_ne!(cp_t3_cd, cp_t3);
+    let pubs_t3_cd = scheduler.take_publications();
+    assert!(!pubs_t3_cd.is_empty());
+
+    // 3. Verify Selene RAM (MemoryStore) isolation + distinct restored payload bytes!
+    let geom = [geometry(64, &[("kv", 4096)], 4096)];
+    let layout = Layout::new(&geom).unwrap();
+    let (copier, gpu) = SimulatedGpu::shared_mapped(&geom).unwrap();
+    for (buffers, bytes) in [
+        (&gpu.pages, layout.page_record_bytes),
+        (&gpu.rows, layout.row_record_bytes),
+    ] {
+        buffers
+            .lock()
+            .unwrap()
+            .extend((0..128).map(|id| (id, vec![0u8; bytes as usize])));
+    }
+    let pool = SlabPool::new(layout.page_record_bytes, 32, 0).unwrap();
+    let mut mem = MemoryStore::new([0x42; 32], pool, copier).unwrap();
+
+    let history_for = |variant: &str, w: f32| {
+        let mut h = PrefixHistory::with_variant_and_core_parameters(
+            [0x42; 32],
+            variant,
+            [("loop_cd_omega", w)],
+        );
+        h.append(&prompt, &[]).unwrap();
+        h
+    };
+    let hist_t1 = history_for("", 0.0);
+    let hist_t3 = history_for("t3", 0.0);
+    let hist_t3_cd = history_for("t3", 0.15);
+
+    // Stamp distinct bytes on the published GPU pages & snapshot row for T=1 (0x11)
+    let pub_t1 = pubs_t1.last().unwrap().clone();
+    for p in &pub_t1.chain_pages {
+        gpu.pages.lock().unwrap().get_mut(&p.0).unwrap().fill(0x11);
+    }
+    gpu.rows
+        .lock()
+        .unwrap()
+        .get_mut(&pub_t1.slot.0)
+        .unwrap()
+        .fill(0x11);
+    assert_eq!(mem.store(&pub_t1).unwrap(), StoreOutcome::Queued);
+    poll_until(&mut mem, Instant::now() + Duration::from_secs(5), |e| {
+        matches!(e, StoreEvent::Stored { checkpoint, result: Ok(_), .. } if *checkpoint == pub_t1.id)
+    });
+
+    // While only T=1 is in RAM, T=3 and T=3-CD MUST NOT cross-hit!
+    assert!(mem.lookup(&hist_t1, 0, u64::MAX).is_some());
+    assert!(mem.lookup(&hist_t3, 0, u64::MAX).is_none());
+    assert!(mem.lookup(&hist_t3_cd, 0, u64::MAX).is_none());
+
+    // Now store T=3 (0x33) and T=3-CD (0xCD) with identical prompt tokens.
+    let pub_t3 = pubs_t3.last().unwrap().clone();
+    for p in &pub_t3.chain_pages {
+        gpu.pages.lock().unwrap().get_mut(&p.0).unwrap().fill(0x33);
+    }
+    gpu.rows
+        .lock()
+        .unwrap()
+        .get_mut(&pub_t3.slot.0)
+        .unwrap()
+        .fill(0x33);
+    assert_eq!(mem.store(&pub_t3).unwrap(), StoreOutcome::Queued);
+    poll_until(&mut mem, Instant::now() + Duration::from_secs(5), |e| {
+        matches!(e, StoreEvent::Stored { checkpoint, result: Ok(_), .. } if *checkpoint == pub_t3.id)
+    });
+
+    let pub_t3_cd = pubs_t3_cd.last().unwrap().clone();
+    for p in &pub_t3_cd.chain_pages {
+        gpu.pages.lock().unwrap().get_mut(&p.0).unwrap().fill(0xCD);
+    }
+    gpu.rows
+        .lock()
+        .unwrap()
+        .get_mut(&pub_t3_cd.slot.0)
+        .unwrap()
+        .fill(0xCD);
+    assert_eq!(mem.store(&pub_t3_cd).unwrap(), StoreOutcome::Queued);
+    poll_until(&mut mem, Instant::now() + Duration::from_secs(5), |e| {
+        matches!(e, StoreEvent::Stored { checkpoint, result: Ok(_), .. } if *checkpoint == pub_t3_cd.id)
+    });
+
+    // Restore each variant into fresh destination pages/rows and verify exact payload bytes!
+    for (idx, (hist, expected_byte)) in [
+        (&hist_t1, 0x11u8),
+        (&hist_t3, 0x33u8),
+        (&hist_t3_cd, 0xCDu8),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let hit = mem.lookup(hist, 0, u64::MAX).expect("expected RAM hit");
+        assert_eq!(hit.consumed_tokens, 128);
+        let dst_pages: Vec<PageId> = (0..hit.pages)
+            .map(|p| PageId(80 + idx as u32 * 8 + p as u32))
+            .collect();
+        let dst_row = StateSlotId(80 + idx as u32);
+        let key = hit.key;
+        mem.fetch(
+            hit,
+            InboundTicket {
+                key,
+                pages: dst_pages.clone(),
+                slot: dst_row,
+            },
+        )
+        .unwrap();
+        poll_until(&mut mem, Instant::now() + Duration::from_secs(5), |e| {
+            matches!(e, StoreEvent::Fetched { key: k, result: Ok(_) } if *k == key)
+        });
+        for p in &dst_pages {
+            assert!(
+                gpu.pages.lock().unwrap()[&p.0]
+                    .iter()
+                    .all(|&b| b == expected_byte),
+                "RAM restore corrupted or cross-contaminated page payload for byte 0x{expected_byte:02x}"
+            );
+        }
+        assert!(
+            gpu.rows.lock().unwrap()[&dst_row.0]
+                .iter()
+                .all(|&b| b == expected_byte),
+            "RAM restore corrupted or cross-contaminated row payload for byte 0x{expected_byte:02x}"
+        );
+    }
+    mem.close().unwrap();
+}
+
+#[test]
+fn prefix_cache_isolation_across_selene_disk_and_cold_restart() {
+    use flare_selene::{
+        CaptureRole, HostStore, InboundTicket, Layout, StoreEvent, StoreOutcome,
+        disk::DiskThread,
+        disk_store::{DiskStore, Staged},
+        record,
+        slab::SlabPool,
+        testing::{SimulatedGpu, directory_lock, geometry, poll_until},
+    };
+    use std::time::{Duration, Instant};
+
+    // Start disk I/O thread; skip cleanly only when running inside a container whose
+    // seccomp profile blocks io_uring_setup (PermissionDenied), matching host-verified DiskStore tests.
+    let disk_thread = match DiskThread::start("variant-disk-test") {
+        Ok(thread) => thread,
+        Err(err)
+            if err.cause().is_some_and(|c| {
+                c.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
+            }) =>
+        {
+            return;
+        }
+        Err(err) => panic!("failed to start DiskThread: {err}"),
+    };
+
+    let identity = [0x77u8; 32];
+    let fingerprint = [0x33u8; 16];
+    let geom = vec![geometry(64, &[("kv", 4096)], 4096)];
+    let layout = Layout::new(&geom).unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "flare-variant-disk-isolation-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let (copier, gpu) = SimulatedGpu::shared_mapped(&geom).unwrap();
+    for (buffers, bytes) in [
+        (&gpu.pages, layout.page_record_bytes),
+        (&gpu.rows, layout.row_record_bytes),
+    ] {
+        buffers
+            .lock()
+            .unwrap()
+            .extend((0..64).map(|id| (id, vec![0u8; bytes as usize])));
+    }
+
+    let prompt: Vec<u32> = (500..628).collect();
+    let make_history = |variant: &str, w: f32| {
+        let mut h = PrefixHistory::with_variant_and_core_parameters(
+            identity,
+            variant,
+            [("loop_cd_omega", w)],
+        );
+        h.append(&prompt, &[]).unwrap();
+        h
+    };
+    let h_t1 = make_history("", 0.0);
+    let h_t3 = make_history("t3", 0.0);
+    let h_t3_cd = make_history("t3", 0.15);
+
+    let make_pub = |id: u64, h: &PrefixHistory, base: u32, byte: u8| {
+        let pages = vec![PageId(base), PageId(base + 1)];
+        let slot = StateSlotId(base);
+        for p in &pages {
+            gpu.pages.lock().unwrap().get_mut(&p.0).unwrap().fill(byte);
+        }
+        gpu.rows.lock().unwrap().get_mut(&slot.0).unwrap().fill(byte);
+        PublishedCheckpoint {
+            capture_role: CaptureRole::Endpoint,
+            id: CheckpointId::new(id),
+            key: h.key_at(128).unwrap(),
+            ancestors: Vec::new(),
+            bucket: h.bucket_at(128).unwrap(),
+            chain_pages: pages,
+            tail_pages: 2,
+            slot,
+            prefill_saved_ns: 500_000_000,
+        }
+    };
+
+    // Phase 1: store T=1 (0x11) and T=3 (0x33) onto real disk files.
+    {
+        let pool = SlabPool::new(layout.page_record_bytes, 32, 0).unwrap();
+        let transport = Box::new(Staged::new(Some(pool), copier.clone(), disk_thread));
+        let mut disk = DiskStore::new(
+            directory_lock(&dir).unwrap(),
+            identity,
+            fingerprint,
+            1 << 30,
+            geom.clone(),
+            Vec::new(),
+            transport,
+        )
+        .unwrap();
+
+        let pub_t1 = make_pub(1, &h_t1, 1, 0x11);
+        assert_eq!(disk.store(&pub_t1).unwrap(), StoreOutcome::Queued);
+        poll_until(&mut disk, Instant::now() + Duration::from_secs(5), |e| {
+            matches!(e, StoreEvent::Stored { checkpoint, result: Ok(_), .. } if *checkpoint == CheckpointId::new(1))
+        });
+
+        // T=3 and T=3-CD MUST NOT hit T=1 on disk!
+        assert!(disk.lookup(&h_t1, 0, u64::MAX).is_some());
+        assert!(disk.lookup(&h_t3, 0, u64::MAX).is_none());
+        assert!(disk.lookup(&h_t3_cd, 0, u64::MAX).is_none());
+
+        let pub_t3 = make_pub(2, &h_t3, 10, 0x33);
+        assert_eq!(disk.store(&pub_t3).unwrap(), StoreOutcome::Queued);
+        poll_until(&mut disk, Instant::now() + Duration::from_secs(5), |e| {
+            matches!(e, StoreEvent::Stored { checkpoint, result: Ok(_), .. } if *checkpoint == CheckpointId::new(2))
+        });
+
+        disk.close().unwrap();
+    }
+
+    // Phase 2: Cold restart — scan directory & reopen a fresh DiskStore!
+    {
+        let lock = directory_lock(&dir).unwrap();
+        let rank_sizes: Vec<_> = layout
+            .ranks
+            .iter()
+            .map(|r| record::RankSizes {
+                planes: r.plane_bytes.clone(),
+                row_bytes: r.row_bytes,
+            })
+            .collect();
+        let scanned = record::scan(&lock, &identity, &fingerprint, layout.page_tokens, &rank_sizes)
+            .unwrap();
+        assert_eq!(scanned.len(), 2, "expected 2 isolated variant records on disk");
+
+        let pool = SlabPool::new(layout.page_record_bytes, 32, 0).unwrap();
+        let transport = Box::new(Staged::new(
+            Some(pool),
+            copier.clone(),
+            DiskThread::start("variant-disk-reopen").unwrap(),
+        ));
+        let mut reopened = DiskStore::new(
+            lock,
+            identity,
+            fingerprint,
+            1 << 30,
+            geom,
+            scanned,
+            transport,
+        )
+        .unwrap();
+
+        // T=3-CD still misses after reopen; T=1 and T=3 each restore their own exact payload!
+        assert!(reopened.lookup(&h_t3_cd, 0, u64::MAX).is_none());
+
+        for (base, (hist, expected_byte)) in [(30u32, (&h_t1, 0x11u8)), (40u32, (&h_t3, 0x33u8))] {
+            let hit = reopened
+                .lookup(hist, 0, u64::MAX)
+                .expect("expected disk hit after cold restart");
+            assert_eq!(hit.consumed_tokens, 128);
+            let dst_pages = vec![PageId(base), PageId(base + 1)];
+            let dst_row = StateSlotId(base);
+            let key = hit.key;
+            reopened
+                .fetch(
+                    hit,
+                    InboundTicket {
+                        key,
+                        pages: dst_pages.clone(),
+                        slot: dst_row,
+                    },
+                )
+                .unwrap();
+            poll_until(&mut reopened, Instant::now() + Duration::from_secs(5), |e| {
+                matches!(e, StoreEvent::Fetched { key: k, result: Ok(_) } if *k == key)
+            });
+            for p in &dst_pages {
+                assert!(
+                    gpu.pages.lock().unwrap()[&p.0]
+                        .iter()
+                        .all(|&b| b == expected_byte),
+                    "Disk restore mismatch for byte 0x{expected_byte:02x}"
+                );
+            }
+            assert!(
+                gpu.rows.lock().unwrap()[&dst_row.0]
+                    .iter()
+                    .all(|&b| b == expected_byte),
+                "Disk row restore mismatch for byte 0x{expected_byte:02x}"
+            );
+        }
+        reopened.close().unwrap();
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

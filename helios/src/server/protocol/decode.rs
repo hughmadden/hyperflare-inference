@@ -1027,7 +1027,13 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
             "token observation extensions require /v1/chat/completions",
         ));
     }
+    let model = match body.get("model") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) => Some(name.clone()),
+        Some(_) => return Err("model must be a string".into()),
+    };
     Ok(Decoded {
+        model,
         request,
         stream: flag(&body, "stream", false)?,
         echo: flag(&body, "echo", false)?,
@@ -1777,7 +1783,7 @@ mod native_prompt_tests {
     fn prompt_only_completions_and_chat_zero_limit_follow_endpoint_rules() {
         let (frontend, compiler, mut config) = native(PromptEncoder::DeepseekV41);
         config.contract.graphs.push(crate::model::contract::GraphContract { tuned_bindings: vec![],
-            graph: "score".into(), kind: crate::model::contract::GraphOperation::ScoredPrefill,
+            graph: "score".into(), variant: String::new(), kind: crate::model::contract::GraphOperation::ScoredPrefill,
             inputs: vec![], state: vec![], state_rows_per_request: 1,
             draft_cursor: None, embedding_tables: vec![], pending_token: None,
         });

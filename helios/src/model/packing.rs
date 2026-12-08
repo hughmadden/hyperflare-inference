@@ -30,6 +30,7 @@ struct BoundGraph {
     semantics: GraphContract,
     inputs: Vec<BoundInput>,
     kind: GraphKind,
+    variant: String,
     batch: usize,
     tokens: usize,
     packed_tokens: usize,
@@ -38,6 +39,7 @@ struct BoundGraph {
 
 pub struct BoundContract {
     graphs: Vec<BoundGraph>,
+    graph_variants: Vec<String>,
 }
 
 pub struct Inputs {
@@ -270,6 +272,7 @@ impl Inputs {
                     semantics: semantics.clone(),
                     inputs,
                     kind: graph.kind,
+                    variant: graph.variant.clone(),
                     drafts: graph.draft_tokens,
                     batch: graph.batch_capacity,
                     tokens: graph.token_capacity,
@@ -293,8 +296,16 @@ impl Inputs {
             .map(|b| b.elements)
             .max()
             .unwrap_or(0);
+        let graph_variants = config
+            .graph_variants()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
         Ok(Self {
-            contract: BoundContract { graphs },
+            contract: BoundContract {
+                graphs,
+                graph_variants,
+            },
             staging: UploadBatch::default(),
             pages: vec![[(0, 0); REQUEST_LANES]; config.contract.cache.page_tables.len()],
             unconstrained_masks: Vec::new(),
@@ -308,15 +319,24 @@ impl Inputs {
         self.staging.uploads()
     }
 
+    fn step_variant(&self, variant: Option<u16>) -> &str {
+        variant
+            .and_then(|idx| self.contract.graph_variants.get(idx as usize))
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
     pub fn completion_contract(
         &self,
         step: &crate::scheduler::ScheduledStep,
     ) -> Result<&GraphContract> {
+        let expected_variant = self.step_variant(step.variant);
         self.contract
             .graphs
             .iter()
             .find(|g| {
                 g.kind == step.kind
+                    && g.variant == expected_variant
                     && g.drafts == step.draft_tokens
                     && g.batch == step.batch_capacity
                     && g.tokens == step.token_capacity
@@ -338,11 +358,16 @@ impl Inputs {
         image: usize,
         destination_feature_offset: usize,
     ) -> Result<()> {
+        let expected_variant = self.step_variant(step.variant);
         let graph = self
             .contract
             .graphs
             .iter()
-            .find(|g| g.kind == GraphKind::Vision && g.tokens == step.token_capacity)
+            .find(|g| {
+                g.kind == GraphKind::Vision
+                    && g.variant == expected_variant
+                    && g.tokens == step.token_capacity
+            })
             .ok_or("vision submission lacks a prepared packing plan")?;
         let tensors = crate::frontend::images::packing::prepare(
             config,
@@ -406,12 +431,14 @@ impl Inputs {
     }
 
     fn pack_step(&mut self, frame: &InputStep<'_>) -> Result<()> {
+        let expected_variant = self.step_variant(frame.step.variant);
         let graph = self
             .contract
             .graphs
             .iter()
             .find(|g| {
                 g.kind == frame.step.kind
+                    && g.variant == expected_variant
                     && g.drafts == frame.step.draft_tokens
                     && g.batch == frame.step.batch_capacity
                     && g.tokens == frame.step.token_capacity

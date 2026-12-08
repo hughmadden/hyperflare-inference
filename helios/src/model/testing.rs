@@ -191,6 +191,7 @@ pub fn metadata() -> PreparedContract {
                 }
                 graphs.push(GraphContract { tuned_bindings: vec![],
                     graph: format!("{kind:?}-{batch}-{width}"),
+                    variant: String::new(),
                     kind: kind.try_into().unwrap(),
                     inputs,
                     state: vec![
@@ -374,6 +375,7 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
             };
             GraphDescriptor { tuned_bindings: vec![], confidence_width: 0, draft_tokens: if kind == GraphKind::Speculative { width - 1 } else { 0 }, packed_token_capacity,
                 name: g.graph.clone(),
+                variant: g.variant.clone(),
                 kind,
                 sampling_mode: SamplingMode::General,
                 handle: 1,

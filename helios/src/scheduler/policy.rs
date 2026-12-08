@@ -154,6 +154,7 @@ impl CurveCache {
 
 #[derive(Clone, Copy)]
 pub(super) struct Candidate {
+    pub variant: Option<u16>,
     pub draft_tokens: usize,
     pub kind: GraphKind,
     pub mask: u64,
@@ -172,7 +173,9 @@ pub(super) struct Candidate {
 
 impl Candidate {
     pub(super) fn cost_key(self) -> cost::Key {
-        cost::Key { drafts: self.draft_tokens,
+        cost::Key {
+            variant: self.variant,
+            drafts: self.draft_tokens,
             kind: self.kind,
             batch: self.batch,
             tokens: self.capacity,
@@ -210,7 +213,8 @@ impl RequestScheduler {
             candidate.prefill_capacity, rows(candidate), candidate.draft_tokens];
         let left = physical(smaller);
         let right = physical(larger);
-        if smaller.kind != larger.kind || smaller.mask != larger.mask
+        if smaller.variant != larger.variant
+            || smaller.kind != larger.kind || smaller.mask != larger.mask
             || smaller.prefill_slot != larger.prefill_slot
             || left == right || left.iter().zip(right).any(|(a, b)| *a > b) {
             return false;
@@ -237,7 +241,7 @@ impl RequestScheduler {
                     == self.prefill_work(request, larger.prefill_capacity)
             } else {
                 let kind = if smaller.kind == GraphKind::Mixed {
-                    if self.speculative_widths.is_empty() { GraphKind::Decode } else { GraphKind::Speculative }
+                    if !self.variant_speculative(request.variant) { GraphKind::Decode } else { GraphKind::Speculative }
                 } else { smaller.kind };
                 self.lane_tokens(request, kind, smaller.capacity)
                     == self.lane_tokens(request, kind, larger.capacity)
@@ -253,7 +257,7 @@ impl RequestScheduler {
             let candidates = &*candidates;
             let group = |index: &usize| {
                 let candidate = &candidates[*index];
-                (candidate.kind as u8, candidate.mask, candidate.prefill_slot)
+                (candidate.variant, candidate.kind as u8, candidate.mask, candidate.prefill_slot)
             };
             let mut order: Vec<_> = (0..candidates.len()).collect();
             order.sort_unstable_by_key(group);
@@ -382,7 +386,7 @@ impl RequestScheduler {
             RequestPhase::Vision => GraphKind::Vision,
             RequestPhase::Prefill => request.prefill_kind(),
             RequestPhase::Resume => GraphKind::Resume,
-            RequestPhase::Decode if self.speculative_widths.is_empty() => GraphKind::Decode,
+            RequestPhase::Decode if !self.variant_speculative(request.variant) => GraphKind::Decode,
             RequestPhase::Decode => GraphKind::Speculative,
             RequestPhase::Snapshot => GraphKind::Snapshot,
             _ => return None,
@@ -419,17 +423,12 @@ impl RequestScheduler {
         }
     }
 
-    fn prefill_catalog(&self, kind: GraphKind) -> &[usize] {
-        match kind {
-            GraphKind::ScoredPrefill => &self.scored_prefill_catalog,
-            GraphKind::TerminalPrefill => &self.terminal_prefill_catalog,
-            _ => &self.prefill_catalog,
-        }
-    }
-
-    fn prefill_catalog_for_terminal(&self, kind: GraphKind, terminal_only: bool) -> &[usize] {
-        self.prefill_catalog(if kind == GraphKind::ScoredPrefill { kind }
-            else if terminal_only { GraphKind::TerminalPrefill } else { GraphKind::Prefill })
+    fn prefill_catalog_for_terminal(&self, variant: u16, kind: GraphKind, terminal_only: bool) -> &[usize] {
+        self.prefill_catalog_for(
+            variant,
+            if kind == GraphKind::ScoredPrefill { kind }
+            else if terminal_only { GraphKind::TerminalPrefill } else { GraphKind::Prefill },
+        )
     }
 
     pub(super) fn prefill_work(&self, request: &LiveRequest, capacity: usize) -> usize {
@@ -483,7 +482,7 @@ impl RequestScheduler {
             if terminal_only && resolved == GraphKind::Prefill {
                 continue;
             }
-            if self.costs.duration(resolved, 1, capacity).is_none() {
+            if self.costs.duration(self.step_variant_for(resolved, request.variant), resolved, 1, capacity).is_none() {
                 continue;
             }
             match best {
@@ -505,13 +504,16 @@ impl RequestScheduler {
         }
         let remaining = request.prompt_tokens - start;
         let terminal_only = self.prefill_requires_terminal_completion_from(request, start, None);
-        let catalog = self.prefill_catalog(if request.prompt_logprobs {
-            GraphKind::ScoredPrefill
-        } else if terminal_only {
-            GraphKind::TerminalPrefill
-        } else {
-            GraphKind::Prefill
-        });
+        let catalog = self.prefill_catalog_for(
+            request.variant,
+            if request.prompt_logprobs {
+                GraphKind::ScoredPrefill
+            } else if terminal_only {
+                GraphKind::TerminalPrefill
+            } else {
+                GraphKind::Prefill
+            },
+        );
         catalog.iter().copied().any(|capacity| {
             let work = self.prefill_work_from(request, start, capacity, None);
             if work != remaining {
@@ -519,7 +521,7 @@ impl RequestScheduler {
             }
             let resolved = self.resolve_prefill_kind_from(request, start, capacity, work, None);
             !(terminal_only && resolved == GraphKind::Prefill)
-                && self.costs.prefill_entry(resolved, capacity).is_some()
+                && self.costs.prefill_entry(self.step_variant_for(resolved, request.variant), resolved, capacity).is_some()
         })
     }
 
@@ -590,6 +592,7 @@ impl RequestScheduler {
         }
         let fit = *plan.fit.get_or_insert_with(|| {
             let catalog = self.prefill_catalog_for_terminal(
+                request.variant,
                 kind,
                 plan.terminal_only || request.deferred_prefill,
             );
@@ -611,7 +614,13 @@ impl RequestScheduler {
                 let interp = match *last_interp {
                     Some((w, pos, res)) if w == work && pos == request.scheduled_consumed => res,
                     _ => {
-                        let res = self.costs.interpolated_prefill_duration(kind, capacity, work, request.scheduled_consumed);
+                        let res = self.costs.interpolated_prefill_duration(
+                            self.step_variant_for(kind, request.variant),
+                            kind,
+                            capacity,
+                            work,
+                            request.scheduled_consumed,
+                        );
                         *last_interp = Some((work, request.scheduled_consumed, res));
                         res
                     }
@@ -660,154 +669,167 @@ impl RequestScheduler {
         if self.policy.coalescing_horizon_tokens <= 0.0 {
             return bonus_log;
         }
-        let mut decoder_slots = [0usize; REQUEST_LANES];
-        let mut decoder_rems = [0usize; REQUEST_LANES];
-        let mut decoder_count = 0usize;
-        let mut prefillers = [(0usize, 0usize, 0usize); REQUEST_LANES];
-        let mut prefiller_count = 0usize;
-        for (slot, entry) in self.slots.iter().enumerate() {
-            let Some(r) = entry
-                .request
-                .as_ref()
-                .filter(|r| !terminal_cleanup(r) && self.request_kind(r).is_some())
-            else {
-                continue;
-            };
-            if r.consumed_tokens >= r.prompt_tokens as u64 {
-                if r.generated_tokens > 0
-                    && r.generated_tokens < r.max_new_tokens
-                    && r.scheduled_consumed < self.limits.max_sequence_tokens as u64
-                {
-                    let rem = ((r.max_new_tokens - r.generated_tokens) as usize)
-                        .min(self.limits.max_sequence_tokens.saturating_sub(r.scheduled_consumed as usize));
-                    if rem > 0 {
-                        decoder_slots[decoder_count] = slot;
-                        decoder_rems[decoder_count] = rem;
-                        decoder_count += 1;
-                    }
-                }
-            } else if !r.prompt_logprobs && r.scheduled_consumed < r.prompt_tokens as u64 {
-                let initial_prefill = r.initial_prefill_tokens();
-                let post_prefill = (r.max_new_tokens as usize)
-                    .min(self.limits.max_sequence_tokens.saturating_sub(r.prompt_tokens))
-                    .saturating_sub(1);
-                if post_prefill > 0 {
-                    prefillers[prefiller_count] = (slot, initial_prefill, post_prefill);
-                    prefiller_count += 1;
-                }
-            }
-        }
-        if decoder_count == 0 || prefiller_count == 0 {
-            return bonus_log;
-        }
-        let max_drafts = self.capabilities.completion_token_capacity.saturating_sub(1);
-        let mut mean_curve = Vec::new();
-        if !self.speculative_widths.is_empty() && max_drafts > 0 {
-            mean_curve.resize(max_drafts, 0.0f64);
-            for &slot in &decoder_slots[..decoder_count] {
-                let r = self.slots[slot].request.as_ref().unwrap();
-                let curve = self.powered_curve(r, false);
-                for (dst, src) in mean_curve.iter_mut().zip(curve.iter()) {
-                    *dst += *src;
-                }
-            }
-            let inv = 1.0 / decoder_count as f64;
-            for value in &mut mean_curve {
-                *value *= inv;
-            }
-        }
-        let expected_at = |eff_width: f64| -> f64 {
-            if eff_width <= 1.0 || mean_curve.is_empty() {
-                return 1.0;
-            }
-            let drafts = eff_width - 1.0;
-            let full = (drafts.floor() as usize).min(mean_curve.len());
-            let frac = (drafts - full as f64).clamp(0.0, 1.0);
-            let mut sum = 1.0 + mean_curve[..full].iter().sum::<f64>();
-            if full < mean_curve.len() {
-                sum += frac * mean_curve[full];
-            }
-            sum
+        let generation_scoped = self.is_kind_variant_scoped(GraphKind::Decode)
+            || self.is_kind_variant_scoped(GraphKind::Speculative);
+        let variant_count = if generation_scoped {
+            self.graph_variant_count() as u16
+        } else {
+            1
         };
+        let max_drafts = self.capabilities.completion_token_capacity.saturating_sub(1);
         fn mean_capped(rems: &[usize], cap: f64) -> f64 {
             rems.iter().map(|&rem| (rem as f64).min(cap)).sum::<f64>() / rems.len() as f64
         }
-        let best_decode_rate = |n_streams: usize| -> f64 {
-            let mut best = 0.0f64;
-            if self.speculative_widths.is_empty() {
-                for &batch in self.costs.batches(GraphKind::Decode) {
-                    if let Some(ns) = self.costs.duration(GraphKind::Decode, batch, 1).filter(|&n| n > 0) {
-                        let served = n_streams.min(batch) as f64;
-                        let ms = ns as f64 / 1e6;
-                        best = best.max(served / ms);
-                    }
-                }
-            } else {
-                let mut saw_packed = false;
-                for shape in self.costs.packed_round_shapes() {
-                    saw_packed = true;
-                    if shape.nanos == 0
-                        || shape.batch > self.limits.request_slots
-                        || !self.speculative_widths_for(shape.batch).contains(&shape.width)
+        for v in 0..variant_count {
+            let mut decoder_slots = [0usize; REQUEST_LANES];
+            let mut decoder_rems = [0usize; REQUEST_LANES];
+            let mut decoder_count = 0usize;
+            let mut prefillers = [(0usize, 0usize, 0usize); REQUEST_LANES];
+            let mut prefiller_count = 0usize;
+            for (slot, entry) in self.slots.iter().enumerate() {
+                let Some(r) = entry
+                    .request
+                    .as_ref()
+                    .filter(|r| {
+                        !terminal_cleanup(r)
+                            && self.request_kind(r).is_some()
+                            && (!generation_scoped || r.variant == v)
+                    })
+                else {
+                    continue;
+                };
+                if r.consumed_tokens >= r.prompt_tokens as u64 {
+                    if r.generated_tokens > 0
+                        && r.generated_tokens < r.max_new_tokens
+                        && r.scheduled_consumed < self.limits.max_sequence_tokens as u64
                     {
-                        continue;
+                        let rem = ((r.max_new_tokens - r.generated_tokens) as usize)
+                            .min(self.limits.max_sequence_tokens.saturating_sub(r.scheduled_consumed as usize));
+                        if rem > 0 {
+                            decoder_slots[decoder_count] = slot;
+                            decoder_rems[decoder_count] = rem;
+                            decoder_count += 1;
+                        }
                     }
-                    let served = n_streams.min(shape.batch);
-                    let max_per_lane = (shape.drafts + 1).min(shape.width) as f64;
-                    let packed_per_lane = if shape.tokens > 0 {
-                        shape.tokens as f64 / served as f64
-                    } else {
-                        max_per_lane
-                    };
-                    let eff_width = max_per_lane.min(packed_per_lane).max(1.0);
-                    let mean_out = mean_capped(&decoder_rems[..decoder_count], expected_at(eff_width));
-                    let ms = shape.nanos as f64 / 1e6;
-                    best = best.max(served as f64 * mean_out / ms);
+                } else if !r.prompt_logprobs && r.scheduled_consumed < r.prompt_tokens as u64 {
+                    let initial_prefill = r.initial_prefill_tokens();
+                    let post_prefill = (r.max_new_tokens as usize)
+                        .min(self.limits.max_sequence_tokens.saturating_sub(r.prompt_tokens))
+                        .saturating_sub(1);
+                    if post_prefill > 0 {
+                        prefillers[prefiller_count] = (slot, initial_prefill, post_prefill);
+                        prefiller_count += 1;
+                    }
                 }
-                if !saw_packed {
-                    for &(batch, ref widths) in &self.speculative_catalog {
-                        for &width in widths {
-                            if let Some(ns) = self.costs.duration(GraphKind::Speculative, batch, width).filter(|&n| n > 0) {
-                                let served = n_streams.min(batch);
-                                let mean_out = mean_capped(&decoder_rems[..decoder_count], expected_at(width as f64));
-                                let ms = ns as f64 / 1e6;
-                                best = best.max(served as f64 * mean_out / ms);
+            }
+            if decoder_count == 0 || prefiller_count == 0 {
+                continue;
+            }
+            let v_spec = self.variant_speculative(v);
+            let mut mean_curve = Vec::new();
+            if v_spec && max_drafts > 0 {
+                mean_curve.resize(max_drafts, 0.0f64);
+                for &slot in &decoder_slots[..decoder_count] {
+                    let r = self.slots[slot].request.as_ref().unwrap();
+                    let curve = self.powered_curve(r, false);
+                    for (dst, src) in mean_curve.iter_mut().zip(curve.iter()) {
+                        *dst += *src;
+                    }
+                }
+                let inv = 1.0 / decoder_count as f64;
+                for value in &mut mean_curve {
+                    *value *= inv;
+                }
+            }
+            let expected_at = |eff_width: f64| -> f64 {
+                if eff_width <= 1.0 || mean_curve.is_empty() {
+                    return 1.0;
+                }
+                let drafts = eff_width - 1.0;
+                let full = (drafts.floor() as usize).min(mean_curve.len());
+                let frac = (drafts - full as f64).clamp(0.0, 1.0);
+                let mut sum = 1.0 + mean_curve[..full].iter().sum::<f64>();
+                if full < mean_curve.len() {
+                    sum += frac * mean_curve[full];
+                }
+                sum
+            };
+            let best_decode_rate = |n_streams: usize| -> f64 {
+                let mut best = 0.0f64;
+                if !v_spec {
+                    let dec_var = self.step_variant_for(GraphKind::Decode, v);
+                    for &batch in self.costs.batches(dec_var, GraphKind::Decode) {
+                        if let Some(ns) = self.costs.duration(dec_var, GraphKind::Decode, batch, 1).filter(|&n| n > 0) {
+                            let served = n_streams.min(batch) as f64;
+                            let ms = ns as f64 / 1e6;
+                            best = best.max(served / ms);
+                        }
+                    }
+                } else {
+                    let spec_var = self.step_variant_for(GraphKind::Speculative, v);
+                    let mut saw_packed = false;
+                    for shape in self.costs.packed_round_shapes() {
+                        if shape.variant != spec_var {
+                            continue;
+                        }
+                        saw_packed = true;
+                        if shape.nanos == 0
+                            || shape.batch > self.limits.request_slots
+                            || !self.speculative_widths_for_variant(v, shape.batch).contains(&shape.width)
+                        {
+                            continue;
+                        }
+                        let served = n_streams.min(shape.batch);
+                        let max_per_lane = (shape.drafts + 1).min(shape.width) as f64;
+                        let packed_per_lane = if shape.tokens > 0 {
+                            shape.tokens as f64 / served as f64
+                        } else {
+                            max_per_lane
+                        };
+                        let eff_width = max_per_lane.min(packed_per_lane).max(1.0);
+                        let mean_out = mean_capped(&decoder_rems[..decoder_count], expected_at(eff_width));
+                        let ms = shape.nanos as f64 / 1e6;
+                        best = best.max(served as f64 * mean_out / ms);
+                    }
+                    if !saw_packed {
+                        for &(batch, ref widths) in self.speculative_catalog_for(v) {
+                            for &width in widths {
+                                if let Some(ns) = self.costs.duration(spec_var, GraphKind::Speculative, batch, width).filter(|&n| n > 0) {
+                                    let served = n_streams.min(batch);
+                                    let mean_out = mean_capped(&decoder_rems[..decoder_count], expected_at(width as f64));
+                                    let ms = ns as f64 / 1e6;
+                                    best = best.max(served as f64 * mean_out / ms);
+                                }
                             }
                         }
                     }
                 }
+                best
+            };
+            let base_rate = best_decode_rate(decoder_count);
+            if base_rate <= 0.0 {
+                continue;
             }
-            best
-        };
-        let base_rate = best_decode_rate(decoder_count);
-        if base_rate <= 0.0 {
-            return bonus_log;
-        }
-        let mut best_surplus_per_horizon = 0.0f64;
-        for added in 1..=prefiller_count {
-            let next_rate = best_decode_rate(decoder_count + added);
-            if next_rate > base_rate {
-                let total = (decoder_count + added) as f64;
-                let multiplier = (total / added as f64) * (1.0 - base_rate / next_rate);
-                // Value the unlocked batch-efficiency throughput surplus at intrinsic
-                // `output_token_value` so coalescing never amplifies low-rate fairness
-                // prices into starving active decoders during long prefills.
-                best_surplus_per_horizon =
-                    best_surplus_per_horizon.max(self.policy.output_token_value * multiplier);
+            let mut best_surplus_per_horizon = 0.0f64;
+            for added in 1..=prefiller_count {
+                let next_rate = best_decode_rate(decoder_count + added);
+                if next_rate > base_rate {
+                    let total = (decoder_count + added) as f64;
+                    let multiplier = (total / added as f64) * (1.0 - base_rate / next_rate);
+                    best_surplus_per_horizon =
+                        best_surplus_per_horizon.max(self.policy.output_token_value * multiplier);
+                }
             }
-        }
-        if best_surplus_per_horizon <= 0.0 {
-            return bonus_log;
-        }
-        for &(slot, initial_prefill, post_prefill) in &prefillers[..prefiller_count] {
-            let ph = self.policy.coalescing_horizon_tokens.min(post_prefill as f64);
-            let horizon = mean_capped(&decoder_rems[..decoder_count], ph);
-            // Amortize the unlocked coalescing surplus uniformly across the prefiller's
-            // uncached prompt tokens so total credit sums to 1x regardless of chunking
-            // and chunk sizing stays smooth under active decode waiting age.
-            let per_token = (best_surplus_per_horizon * horizon) / initial_prefill as f64;
-            if per_token.is_finite() && per_token > 0.0 {
-                bonus_log[slot] = per_token.ln();
+            if best_surplus_per_horizon <= 0.0 {
+                continue;
+            }
+            for &(slot, initial_prefill, post_prefill) in &prefillers[..prefiller_count] {
+                let ph = self.policy.coalescing_horizon_tokens.min(post_prefill as f64);
+                let horizon = mean_capped(&decoder_rems[..decoder_count], ph);
+                let per_token = (best_surplus_per_horizon * horizon) / initial_prefill as f64;
+                if per_token.is_finite() && per_token > 0.0 {
+                    bonus_log[slot] = per_token.ln();
+                }
             }
         }
         bonus_log
@@ -955,8 +977,11 @@ impl RequestScheduler {
         if r.consumed_tokens < r.prompt_tokens as u64 {
             let cut = self.estimated_checkpoint_cut(r);
             let terminal_only = self.prefill_requires_terminal_completion(r, cut);
-            let catalog = self
-                .prefill_catalog_for_terminal(r.prefill_kind(), terminal_only || r.deferred_prefill);
+            let catalog = self.prefill_catalog_for_terminal(
+                r.variant,
+                r.prefill_kind(),
+                terminal_only || r.deferred_prefill,
+            );
             let mut natural_fit = None;
             for &capacity in catalog {
                 let work = self.prefill_work_through(r, capacity, cut);
@@ -967,7 +992,8 @@ impl RequestScheduler {
                 if terminal_only && kind == GraphKind::Prefill {
                     continue;
                 }
-                if let Some(ns) = self.costs.prefill_duration(kind, capacity, work, r.scheduled_consumed) {
+                let step_variant = self.step_variant_for(kind, r.variant);
+                if let Some(ns) = self.costs.prefill_duration(step_variant, kind, capacity, work, r.scheduled_consumed) {
                     if ns == 0
                         && *natural_fit.get_or_insert_with(|| {
                             self.prefill_discovery_capacities_for_terminal(
@@ -992,19 +1018,20 @@ impl RequestScheduler {
                 }
             }
         } else {
-            if r.generated_tokens == 0 || self.speculative_widths.is_empty() {
+            if r.generated_tokens == 0 || !self.variant_speculative(r.variant) {
                 let kind = if r.generated_tokens == 0 {
                     GraphKind::Resume
                 } else {
                     GraphKind::Decode
                 };
-                for &batch in self.costs.batches(kind) {
-                    if let Some(ns) = self.costs.duration(kind, batch, 1) {
+                let step_variant = self.step_variant_for(kind, r.variant);
+                for &batch in self.costs.batches(step_variant, kind) {
+                    if let Some(ns) = self.costs.duration(step_variant, kind, batch, 1) {
                         consider(ns, value.decode(1.0, ns as f64 / 1e6));
                     }
                 }
             } else {
-                for &(batch, ref widths) in &self.speculative_catalog {
+                for &(batch, ref widths) in self.speculative_catalog_for(r.variant) {
                     for &width in widths {
                         if let Some(ns) = self.speculative_duration(r, batch, width) {
                             let expected = self.cached_expected_tokens(
@@ -1019,8 +1046,9 @@ impl RequestScheduler {
                 }
             }
         }
-        for &(batch, width, prefill) in &self.mixed_catalog {
-            let Some(predictor) = self.costs.mixed_entry(batch, width, prefill) else {
+        let mixed_variant = self.step_variant_for(GraphKind::Mixed, r.variant);
+        for &(batch, width, prefill) in self.mixed_catalog_for(r.variant) {
+            let Some(predictor) = self.costs.mixed_entry(mixed_variant, batch, width, prefill) else {
                 continue;
             };
             if r.consumed_tokens < r.prompt_tokens as u64
@@ -1045,7 +1073,7 @@ impl RequestScheduler {
                 }
             } else if r.consumed_tokens >= r.prompt_tokens as u64 && r.generated_tokens > 0 {
                 let ns = predictor.map_or(0, |p| p.predict(0, 0));
-                let expected = if self.speculative_widths.is_empty() {
+                let expected = if !self.variant_speculative(r.variant) {
                     1.0
                 } else {
                     self.cached_expected_tokens(
@@ -1081,12 +1109,13 @@ impl RequestScheduler {
         }
         let next_window = r.following_conditioned_window();
         if next_window.is_some() {
+            let restore_variant = self.step_variant_for(GraphKind::Restore, r.variant);
             let restore = self
                 .costs
-                .batches(GraphKind::Restore)
+                .batches(restore_variant, GraphKind::Restore)
                 .iter()
                 .copied()
-                .filter_map(|batch| self.costs.duration(GraphKind::Restore, batch, 1))
+                .filter_map(|batch| self.costs.duration(restore_variant, GraphKind::Restore, batch, 1))
                 .min()
                 .unwrap_or(0);
             if restore == 0 {
@@ -1096,6 +1125,7 @@ impl RequestScheduler {
         }
         let patches = next_window.map_or(&r.vision_patches, |window| &window.patches);
         let skip = usize::from(kind == GraphKind::Vision);
+        let vision_variant = self.step_variant_for(GraphKind::Vision, r.variant);
         for patches in patches.iter().skip(skip) {
             let cost = self
                 .capabilities
@@ -1103,7 +1133,7 @@ impl RequestScheduler {
                 .patch_capacities
                 .iter()
                 .filter(|n| *n >= patches)
-                .filter_map(|n| self.costs.duration(GraphKind::Vision, 1, *n))
+                .filter_map(|n| self.costs.duration(vision_variant, GraphKind::Vision, 1, *n))
                 .min()
                 .unwrap_or(0);
             if cost == 0 {
@@ -1132,7 +1162,7 @@ impl RequestScheduler {
         match phase {
             RequestPhase::Prefill => Some(r.prefill_kind()),
             RequestPhase::Resume => Some(GraphKind::Resume),
-            RequestPhase::Decode if self.speculative_widths.is_empty() => Some(GraphKind::Decode),
+            RequestPhase::Decode if !self.variant_speculative(r.variant) => Some(GraphKind::Decode),
             RequestPhase::Decode => Some(GraphKind::Speculative),
             _ => None,
         }
@@ -1177,16 +1207,23 @@ impl RequestScheduler {
             selected | best_cohort::<REQUEST_LANES>(&remaining[..n], capacity - count)
         };
         let mut best: Option<(u64, ValueRate)> = None;
-        let mut consider = |following: GraphKind, batch, width, prefill| {
+        let mut consider = |following_variant: Option<u16>, following: GraphKind, batch, width, prefill| {
+            let v_idx = following_variant.unwrap_or(0);
+            let variant_matches = |request: &LiveRequest| following_variant.is_none_or(|v| request.variant == v);
+            let decode_for_v = if !self.variant_speculative(v_idx) {
+                GraphKind::Decode
+            } else {
+                GraphKind::Speculative
+            };
             if following.is_prefill() {
-                let Some(predictor) = self.costs.prefill_entry(following, width) else {
+                let Some(predictor) = self.costs.prefill_entry(following_variant, following, width) else {
                     return;
                 };
                 let first_ms = duration_ns as f64 / 1e6;
                 let mut last_interp: Option<(usize, u64, Option<u64>)> = None;
                 for slot in bits(mask) {
                     let request = self.slots[slot].request.as_ref().unwrap();
-                    if terminal_cleanup(request) {
+                    if terminal_cleanup(request) || !variant_matches(request) {
                         continue;
                     }
                     let Some(promoted_kind) = self.following_kind(request, kind) else {
@@ -1245,7 +1282,7 @@ impl RequestScheduler {
                 return;
             }
             let mixed_predictor = if following == GraphKind::Mixed {
-                let Some(predictor) = self.costs.mixed_entry(batch, width, prefill) else {
+                let Some(predictor) = self.costs.mixed_entry(following_variant, batch, width, prefill) else {
                     return;
                 };
                 predictor
@@ -1257,17 +1294,16 @@ impl RequestScheduler {
                 && !pred.is_constant()
             {
                 let first_ms = duration_ns as f64 / 1e6;
-                let decode = if self.speculative_widths.is_empty() {
-                    GraphKind::Decode
-                } else {
-                    GraphKind::Speculative
-                };
+                let decode = decode_for_v;
                 let mut prompt_offers = [(0usize, 0usize, 0u64, false); REQUEST_LANES];
                 let mut prompt_count = 0usize;
                 for (slot, entry) in self.slots.iter().enumerate() {
                     let Some(request) = entry.request.as_ref() else {
                         continue;
                     };
+                    if !variant_matches(request) {
+                        continue;
+                    }
                     let offered = mask & (1 << slot) != 0;
                     if offered && terminal_cleanup(request) {
                         continue;
@@ -1317,6 +1353,9 @@ impl RequestScheduler {
                         if offered && terminal_cleanup(request) {
                             finishing[f] = (slot, values[slot].finish(first_ms, total_ms));
                             f += 1;
+                            continue;
+                        }
+                        if !variant_matches(request) {
                             continue;
                         }
                         let promoted_kind = offered
@@ -1394,11 +1433,11 @@ impl RequestScheduler {
             }
             let ns = if following == GraphKind::Speculative {
                 // The full B x W graph is already included in the packed round aggregate.
-                self.costs.packed_round_duration(batch, width)
+                self.costs.packed_round_duration(following_variant, batch, width)
             } else if following == GraphKind::Mixed {
                 Some(mixed_predictor.map_or(0, |p| p.predict(0, 0)))
             } else {
-                self.costs.shape_duration(following, batch, width, prefill)
+                self.costs.shape_duration(following_variant, following, batch, width, prefill)
             };
             let Some(ns) = ns else {
                 return;
@@ -1416,11 +1455,7 @@ impl RequestScheduler {
             let mut prompts: [Option<(usize, f64)>; 2] = [None, None];
             let (mut p, mut r, mut f) = (0, 0, 0);
             let mixed = following == GraphKind::Mixed;
-            let decode = if self.speculative_widths.is_empty() {
-                GraphKind::Decode
-            } else {
-                GraphKind::Speculative
-            };
+            let decode = decode_for_v;
             for (slot, entry) in self.slots.iter().enumerate() {
                 let Some(request) = entry.request.as_ref() else {
                     continue;
@@ -1429,6 +1464,9 @@ impl RequestScheduler {
                 if offered && terminal_cleanup(request) {
                     finishing[f] = (slot, values[slot].finish(first_ms, total_ms));
                     f += 1;
+                    continue;
+                }
+                if !variant_matches(request) {
                     continue;
                 }
                 let promoted_kind = offered
@@ -1518,110 +1556,157 @@ impl RequestScheduler {
                 }
             }
         };
-        for &width in &self.prefill_catalog {
-            consider(GraphKind::Prefill, 1, width, 0);
-        }
-        for &width in &self.terminal_prefill_catalog {
-            consider(GraphKind::TerminalPrefill, 1, width, 0);
-        }
-        for &width in &self.scored_prefill_catalog {
-            consider(GraphKind::ScoredPrefill, 1, width, 0);
-        }
-        for &batch in self.costs.batches(GraphKind::Resume) {
-            consider(GraphKind::Resume, batch, 1, 0);
-        }
-        if self.speculative_widths.is_empty() {
-            for &batch in self.costs.batches(GraphKind::Decode) {
-                consider(GraphKind::Decode, batch, 1, 0);
+        let variants_for = |k: GraphKind| -> std::ops::Range<u16> {
+            if self.is_kind_variant_scoped(k) {
+                0..self.graph_variant_count() as u16
+            } else {
+                0..1
             }
+        };
+        for v in variants_for(GraphKind::Prefill) {
+            let sv = self.step_variant_for(GraphKind::Prefill, v);
+            for &width in self.prefill_catalog_for(v, GraphKind::Prefill) {
+                consider(sv, GraphKind::Prefill, 1, width, 0);
+            }
+        }
+        for v in variants_for(GraphKind::TerminalPrefill) {
+            let sv = self.step_variant_for(GraphKind::TerminalPrefill, v);
+            for &width in self.prefill_catalog_for(v, GraphKind::TerminalPrefill) {
+                consider(sv, GraphKind::TerminalPrefill, 1, width, 0);
+            }
+        }
+        for v in variants_for(GraphKind::ScoredPrefill) {
+            let sv = self.step_variant_for(GraphKind::ScoredPrefill, v);
+            for &width in self.prefill_catalog_for(v, GraphKind::ScoredPrefill) {
+                consider(sv, GraphKind::ScoredPrefill, 1, width, 0);
+            }
+        }
+        for v in variants_for(GraphKind::Resume) {
+            let sv = self.step_variant_for(GraphKind::Resume, v);
+            for &batch in self.costs.batches(sv, GraphKind::Resume) {
+                consider(sv, GraphKind::Resume, batch, 1, 0);
+            }
+        }
+        let gen_scoped = self.is_kind_variant_scoped(GraphKind::Decode)
+            || self.is_kind_variant_scoped(GraphKind::Speculative);
+        let gen_variants = if gen_scoped {
+            0..self.graph_variant_count() as u16
         } else {
-            for &(batch, ref widths) in &self.speculative_catalog {
-                for &width in widths {
-                    consider(GraphKind::Speculative, batch, width, 0);
+            0..1
+        };
+        for v in gen_variants {
+            if !self.variant_speculative(v) {
+                let sv = self.step_variant_for(GraphKind::Decode, v);
+                for &batch in self.costs.batches(sv, GraphKind::Decode) {
+                    consider(sv, GraphKind::Decode, batch, 1, 0);
+                }
+            } else {
+                let sv = self.step_variant_for(GraphKind::Speculative, v);
+                for &(batch, ref widths) in self.speculative_catalog_for(v) {
+                    for &width in widths {
+                        consider(sv, GraphKind::Speculative, batch, width, 0);
+                    }
                 }
             }
         }
-        for &(batch, width, prefill) in &self.mixed_catalog {
-            consider(GraphKind::Mixed, batch, width, prefill);
+        for v in variants_for(GraphKind::Mixed) {
+            let sv = self.step_variant_for(GraphKind::Mixed, v);
+            for &(batch, width, prefill) in self.mixed_catalog_for(v) {
+                consider(sv, GraphKind::Mixed, batch, width, prefill);
+            }
         }
         drop(consider);
         let cold_seed_packed = age_price > 0.0
             && discovery.has_measured_decode
             && !discovery.has_measured_ordinary_prefill;
         let mut smallest_packed_seed: Option<(usize, usize, usize, u8, PackedCohort)> = None;
-        for &(following, batch, width, packed) in &self.packed_prefill_catalog {
-            let Some(raw_ns) = self.costs.packed_prefill_duration(following, batch, width, packed) else {
-                continue;
-            };
-            if raw_ns == 0 && cold_seed_packed {
-                if discovery.yield_backed_off_cold_seed && discovery.ordinary_cold_seed_backed_off {
+        let packed_scoped = self.is_kind_variant_scoped(GraphKind::Prefill)
+            || self.is_kind_variant_scoped(GraphKind::TerminalPrefill);
+        let packed_variants = if packed_scoped {
+            0..self.graph_variant_count() as u16
+        } else {
+            0..1
+        };
+        for v in packed_variants {
+            for &(following, batch, width, packed) in self.packed_prefill_catalog_for(v) {
+                let sv = self.step_variant_for(following, v);
+                let Some(raw_ns) =
+                    self.costs.packed_prefill_duration(sv, following, batch, width, packed)
+                else {
+                    continue;
+                };
+                if raw_ns == 0 && cold_seed_packed {
+                    if discovery.yield_backed_off_cold_seed && discovery.ordinary_cold_seed_backed_off {
+                        continue;
+                    }
+                    if !discovery.ordinary_cold_seed_exhausted
+                        && min_solo_ordinary_seed.is_some_and(|solo| packed >= solo)
+                    {
+                        continue;
+                    }
+                }
+                let non_terminal =
+                    self.is_non_terminal_prefill_step_for(v, following, batch, width, packed);
+                let (offers, n) = self.packed_prefill_offers(
+                    sv,
+                    following,
+                    width,
+                    non_terminal,
+                    values,
+                    age_price,
+                    &mut prefill_plans,
+                    Some((mask, kind)),
+                );
+                let Some(choice) =
+                    Self::select_packed_prefill_cohort(&offers[..n], batch, packed, Some(capacity))
+                else {
+                    continue;
+                };
+                if raw_ns == 0 && cold_seed_packed && !discovery.ordinary_cold_seed_exhausted {
+                    let shape_key = (packed, batch, width, following as u8);
+                    if smallest_packed_seed
+                        .as_ref()
+                        .is_none_or(|&(p, b, w, k, _)| shape_key < (p, b, w, k))
+                    {
+                        smallest_packed_seed = Some((packed, batch, width, following as u8, choice));
+                    }
                     continue;
                 }
-                if !discovery.ordinary_cold_seed_exhausted
-                    && min_solo_ordinary_seed.is_some_and(|solo| packed >= solo)
-                {
-                    continue;
+                let ns = if raw_ns > 0 {
+                    raw_ns
+                } else if age_price > 0.0 {
+                    let max_pos = bits(choice.mask)
+                        .map(|s| self.slots[s].request.as_ref().unwrap().scheduled_consumed)
+                        .max()
+                        .unwrap_or(0);
+                    self.costs
+                        .interpolated_packed_prefill_duration(sv, following, packed, max_pos)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let horizon = if ns == 0 || duration_ns == 0 {
+                    0
+                } else {
+                    ns.saturating_add(duration_ns)
+                };
+                let total_ms = horizon as f64 / 1e6;
+                let first_ms = duration_ns as f64 / 1e6;
+                let mut selected = choice.promoted_mask;
+                let mut value = choice.total_value;
+                self.fill_finishing_lanes(
+                    mask,
+                    &mut selected,
+                    &mut value,
+                    capacity.saturating_sub(choice.promoted_count()),
+                    first_ms,
+                    total_ms,
+                    values,
+                );
+                let rate = ValueRate::new(horizon, value, age_price);
+                if best.is_none_or(|(_, old)| rate.compare(old).is_gt()) {
+                    best = Some((fill(selected), rate));
                 }
-            }
-            let non_terminal = self.is_non_terminal_prefill_step(following, batch, width, packed);
-            let (offers, n) = self.packed_prefill_offers(
-                following,
-                width,
-                non_terminal,
-                values,
-                age_price,
-                &mut prefill_plans,
-                Some((mask, kind)),
-            );
-            let Some(choice) =
-                Self::select_packed_prefill_cohort(&offers[..n], batch, packed, Some(capacity))
-            else {
-                continue;
-            };
-            if raw_ns == 0 && cold_seed_packed && !discovery.ordinary_cold_seed_exhausted {
-                let shape_key = (packed, batch, width, following as u8);
-                if smallest_packed_seed
-                    .as_ref()
-                    .is_none_or(|&(p, b, w, k, _)| shape_key < (p, b, w, k))
-                {
-                    smallest_packed_seed = Some((packed, batch, width, following as u8, choice));
-                }
-                continue;
-            }
-            let ns = if raw_ns > 0 {
-                raw_ns
-            } else if age_price > 0.0 {
-                let max_pos = bits(choice.mask)
-                    .map(|s| self.slots[s].request.as_ref().unwrap().scheduled_consumed)
-                    .max()
-                    .unwrap_or(0);
-                self.costs
-                    .interpolated_packed_prefill_duration(following, packed, max_pos)
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            let horizon = if ns == 0 || duration_ns == 0 {
-                0
-            } else {
-                ns.saturating_add(duration_ns)
-            };
-            let total_ms = horizon as f64 / 1e6;
-            let first_ms = duration_ns as f64 / 1e6;
-            let mut selected = choice.promoted_mask;
-            let mut value = choice.total_value;
-            self.fill_finishing_lanes(
-                mask,
-                &mut selected,
-                &mut value,
-                capacity.saturating_sub(choice.promoted_count()),
-                first_ms,
-                total_ms,
-                values,
-            );
-            let rate = ValueRate::new(horizon, value, age_price);
-            if best.is_none_or(|(_, old)| rate.compare(old).is_gt()) {
-                best = Some((fill(selected), rate));
             }
         }
         if let Some((_, _, _, _, choice)) = smallest_packed_seed {
@@ -1809,12 +1894,12 @@ impl RequestScheduler {
 
     #[allow(clippy::too_many_arguments)]
     fn add_prefill_candidate(
-        &self, output: &mut Vec<Candidate>, kind: GraphKind, capacity: usize, mask: u64,
+        &self, output: &mut Vec<Candidate>, variant: Option<u16>, kind: GraphKind, capacity: usize, mask: u64,
         values: &[LaneValue; REQUEST_LANES], age_price: f64,
         discovery: cost::PrefillDiscoveryAvailability,
         prefill_plans: &mut [PrefillSlotPlan; REQUEST_LANES],
     ) {
-        let Some(predictor) = self.costs.prefill_entry(kind, capacity) else { return; };
+        let Some(predictor) = self.costs.prefill_entry(variant, kind, capacity) else { return; };
         let mut winner: Option<(usize, usize, u64, ValueRate, bool)> = None;
         let mut last_interp: Option<(usize, u64, Option<u64>)> = None;
         for slot in bits(mask) {
@@ -1841,7 +1926,7 @@ impl RequestScheduler {
         // `materialize` computes the authoritative `plan_requires_feedback` after
         // checkpoint cuts and any prefill resizing are resolved.
         output.push(Candidate {
-            host_lengths: None, draft_tokens: 0, packed_token_capacity: 0, kind, mask: 1u64 << slot,
+            variant, host_lengths: None, draft_tokens: 0, packed_token_capacity: 0, kind, mask: 1u64 << slot,
             batch: 1, capacity, prefill_capacity: 0, prefill_slot: None, work, duration_ns, rate,
             feedback: !kind.pipelines(),
             cold_seed_prefill,
@@ -2027,8 +2112,10 @@ impl RequestScheduler {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn packed_prefill_offers(
         &self,
+        variant: Option<u16>,
         kind: GraphKind,
         width: usize,
         non_terminal: bool,
@@ -2043,6 +2130,9 @@ impl RequestScheduler {
             let Some(request) = entry.request.as_ref() else {
                 continue;
             };
+            if variant.is_some_and(|v| request.variant != v) {
+                continue;
+            }
             if !Self::is_text_only_prefill_request(request) {
                 continue;
             }
@@ -2118,7 +2208,7 @@ impl RequestScheduler {
             .min(r.prefill_limit())
             .min(r.prompt_tokens);
         let end = start.saturating_add(work);
-        let window = self.terminal_prefill_window();
+        let window = self.terminal_prefill_window_for(r.variant);
         !(end >= next_stop || (window > 0 && next_stop.saturating_sub(end) <= window))
     }
 
@@ -2135,97 +2225,113 @@ impl RequestScheduler {
         let cold_seed_mode = age_price > 0.0
             && discovery.has_measured_decode
             && !discovery.has_measured_ordinary_prefill;
+        let scoped = self.is_kind_variant_scoped(GraphKind::Prefill)
+            || self.is_kind_variant_scoped(GraphKind::TerminalPrefill);
+        let variant_range = if scoped {
+            0..self.graph_variant_count() as u16
+        } else {
+            0..1
+        };
         let mut smallest_cold_seed: Option<(usize, usize, usize, u8, Candidate)> = None;
-        for &(kind, batch, width, packed) in &self.packed_prefill_catalog {
-            let Some(raw_duration_ns) = self.costs.packed_prefill_duration(kind, batch, width, packed)
-            else {
-                continue;
-            };
-            if raw_duration_ns == 0 && cold_seed_mode {
-                if discovery.yield_backed_off_cold_seed && discovery.ordinary_cold_seed_backed_off {
+        for v in variant_range {
+            for &(kind, batch, width, packed) in self.packed_prefill_catalog_for(v) {
+                let step_variant = self.step_variant_for(kind, v);
+                let Some(raw_duration_ns) = self
+                    .costs
+                    .packed_prefill_duration(step_variant, kind, batch, width, packed)
+                else {
                     continue;
+                };
+                if raw_duration_ns == 0 && cold_seed_mode {
+                    if discovery.yield_backed_off_cold_seed && discovery.ordinary_cold_seed_backed_off {
+                        continue;
+                    }
+                    if !discovery.ordinary_cold_seed_exhausted
+                        && min_solo_ordinary_seed.is_some_and(|solo| packed >= solo)
+                    {
+                        continue;
+                    }
                 }
-                if !discovery.ordinary_cold_seed_exhausted
-                    && min_solo_ordinary_seed.is_some_and(|solo| packed >= solo)
-                {
+                let non_terminal =
+                    self.is_non_terminal_prefill_step_for(v, kind, batch, width, packed);
+                let (offers, count) = self.packed_prefill_offers(
+                    step_variant,
+                    kind,
+                    width,
+                    non_terminal,
+                    values,
+                    age_price,
+                    prefill_plans,
+                    None,
+                );
+                let Some(choice) =
+                    Self::select_packed_prefill_cohort(&offers[..count], batch, packed, None)
+                else {
                     continue;
-                }
-            }
-            let non_terminal = self.is_non_terminal_prefill_step(kind, batch, width, packed);
-            let (offers, count) = self.packed_prefill_offers(
-                kind,
-                width,
-                non_terminal,
-                values,
-                age_price,
-                prefill_plans,
-                None,
-            );
-            let Some(choice) =
-                Self::select_packed_prefill_cohort(&offers[..count], batch, packed, None)
-            else {
-                continue;
-            };
-            if raw_duration_ns == 0 && cold_seed_mode && !discovery.ordinary_cold_seed_exhausted {
-                let shape_key = (packed, batch, width, kind as u8);
-                if smallest_cold_seed
-                    .as_ref()
-                    .is_none_or(|&(p, b, w, k, _)| shape_key < (p, b, w, k))
-                {
-                    smallest_cold_seed = Some((
-                        packed,
-                        batch,
-                        width,
-                        kind as u8,
-                        Candidate {
-                            host_lengths: Some(choice.lengths),
-                            draft_tokens: 0,
-                            packed_token_capacity: packed,
-                            kind,
-                            mask: choice.mask,
+                };
+                if raw_duration_ns == 0 && cold_seed_mode && !discovery.ordinary_cold_seed_exhausted {
+                    let shape_key = (packed, batch, width, kind as u8);
+                    if smallest_cold_seed
+                        .as_ref()
+                        .is_none_or(|&(p, b, w, k, _)| shape_key < (p, b, w, k))
+                    {
+                        smallest_cold_seed = Some((
+                            packed,
                             batch,
-                            capacity: width,
-                            prefill_capacity: 0,
-                            prefill_slot: None,
-                            work: choice.total_work,
-                            duration_ns: 0,
-                            rate: ValueRate::new(0, choice.total_value, age_price),
-                            feedback: !kind.pipelines(),
-                            cold_seed_prefill: true,
-                        },
-                    ));
+                            width,
+                            kind as u8,
+                            Candidate {
+                                variant: step_variant,
+                                host_lengths: Some(choice.lengths),
+                                draft_tokens: 0,
+                                packed_token_capacity: packed,
+                                kind,
+                                mask: choice.mask,
+                                batch,
+                                capacity: width,
+                                prefill_capacity: 0,
+                                prefill_slot: None,
+                                work: choice.total_work,
+                                duration_ns: 0,
+                                rate: ValueRate::new(0, choice.total_value, age_price),
+                                feedback: !kind.pipelines(),
+                                cold_seed_prefill: true,
+                            },
+                        ));
+                    }
+                    continue;
                 }
-                continue;
+                let duration_ns = if raw_duration_ns > 0 {
+                    raw_duration_ns
+                } else if age_price > 0.0 {
+                    let max_pos = bits(choice.mask)
+                        .map(|s| self.slots[s].request.as_ref().unwrap().scheduled_consumed)
+                        .max()
+                        .unwrap_or(0);
+                    self.costs
+                        .interpolated_packed_prefill_duration(step_variant, kind, packed, max_pos)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                output.push(Candidate {
+                    variant: step_variant,
+                    host_lengths: Some(choice.lengths),
+                    draft_tokens: 0,
+                    packed_token_capacity: packed,
+                    kind,
+                    mask: choice.mask,
+                    batch,
+                    capacity: width,
+                    prefill_capacity: 0,
+                    prefill_slot: None,
+                    work: choice.total_work,
+                    duration_ns,
+                    rate: ValueRate::new(duration_ns, choice.total_value, age_price),
+                    feedback: !kind.pipelines(),
+                    cold_seed_prefill: false,
+                });
             }
-            let duration_ns = if raw_duration_ns > 0 {
-                raw_duration_ns
-            } else if age_price > 0.0 {
-                let max_pos = bits(choice.mask)
-                    .map(|s| self.slots[s].request.as_ref().unwrap().scheduled_consumed)
-                    .max()
-                    .unwrap_or(0);
-                self.costs
-                    .interpolated_packed_prefill_duration(kind, packed, max_pos)
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            output.push(Candidate {
-                host_lengths: Some(choice.lengths),
-                draft_tokens: 0,
-                packed_token_capacity: packed,
-                kind,
-                mask: choice.mask,
-                batch,
-                capacity: width,
-                prefill_capacity: 0,
-                prefill_slot: None,
-                work: choice.total_work,
-                duration_ns,
-                rate: ValueRate::new(duration_ns, choice.total_value, age_price),
-                feedback: !kind.pipelines(),
-                cold_seed_prefill: false,
-            });
         }
         if let Some((packed_seed, _, _, _, seed_candidate)) = smallest_cold_seed {
             output.retain(|c| {
@@ -2242,6 +2348,7 @@ impl RequestScheduler {
     fn add_candidate(
         &self,
         output: &mut Vec<Candidate>,
+        variant: Option<u16>,
         kind: GraphKind,
         batch: usize,
         capacity: usize,
@@ -2251,7 +2358,7 @@ impl RequestScheduler {
         discovery: cost::PrefillDiscoveryAvailability,
         curves: &mut CurveCache,
     ) {
-        let Some(duration_ns) = self.costs.duration(kind, batch, capacity) else {
+        let Some(duration_ns) = self.costs.duration(variant, kind, batch, capacity) else {
             return;
         };
         let mut offers = [(0usize, 0.0); REQUEST_LANES];
@@ -2278,7 +2385,7 @@ impl RequestScheduler {
             .sum();
         let drafts = if kind == GraphKind::Speculative { capacity - 1 } else { 0 };
         let packed = if kind == GraphKind::Speculative { batch * capacity } else { 0 };
-        let feedback = !self.costs.is_fresh(cost::Key { drafts,
+        let feedback = !self.costs.is_fresh(cost::Key { variant, drafts,
             kind, batch, tokens: capacity, prefill: 0, packed,
         })
             || !kind.pipelines()
@@ -2297,7 +2404,7 @@ impl RequestScheduler {
                 curves,
             )
             .unwrap_or_else(|| (selected, ValueRate::new(duration_ns, expected, age_price)));
-        output.push(Candidate { host_lengths: None, draft_tokens: drafts, packed_token_capacity: packed,
+        output.push(Candidate { variant, host_lengths: None, draft_tokens: drafts, packed_token_capacity: packed,
             kind,
             mask: selected,
             batch,
@@ -2367,14 +2474,38 @@ impl RequestScheduler {
             // cold-seed backoff is armed, so we inspect actual emitted service candidates
             // without changing candidate emission order on normal passes.
             for kind in [GraphKind::Resume, GraphKind::Decode] {
-                let mask = self.eligible_mask(kind);
-                if mask == 0 {
-                    continue;
-                }
-                for &batch in self.costs.batches(kind) {
-                    self.add_candidate(
-                        output, kind, batch, 1, mask, values, age_price, discovery, &mut curves,
-                    );
+                let scoped = self.is_kind_variant_scoped(kind);
+                let variant_range = if scoped {
+                    0..self.graph_variant_count() as u16
+                } else {
+                    0..1
+                };
+                for v in variant_range {
+                    let step_variant = scoped.then_some(v);
+                    let mask = self
+                        .slots
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(slot, entry)| {
+                            entry
+                                .request
+                                .as_ref()
+                                .filter(|r| {
+                                    self.eligible(r)
+                                        && self.request_kind(r) == Some(kind)
+                                        && (!scoped || r.variant == v)
+                                })
+                                .map(|_| 1u64 << slot)
+                        })
+                        .fold(0, |a, b| a | b);
+                    if mask == 0 {
+                        continue;
+                    }
+                    for &batch in self.costs.batches(step_variant, kind) {
+                        self.add_candidate(
+                            output, step_variant, kind, batch, 1, mask, values, age_price, discovery, &mut curves,
+                        );
+                    }
                 }
             }
             let has_terminal_cleanup_snapshot = {
@@ -2388,9 +2519,9 @@ impl RequestScheduler {
                     })
                     && self
                         .costs
-                        .batches(GraphKind::Snapshot)
+                        .batches(None, GraphKind::Snapshot)
                         .iter()
-                        .any(|&batch| self.costs.duration(GraphKind::Snapshot, batch, 1).is_some())
+                        .any(|&batch| self.costs.duration(None, GraphKind::Snapshot, batch, 1).is_some())
             };
             discovery.yield_backed_off_cold_seed = has_terminal_cleanup_snapshot
                 || output
@@ -2412,35 +2543,64 @@ impl RequestScheduler {
             if backoff_armed && matches!(kind, GraphKind::Resume | GraphKind::Decode) {
                 continue;
             }
-            let mask = self.eligible_mask(kind);
-            if mask == 0 {
-                continue;
-            }
-            if kind.is_prefill() {
-                for &capacity in self.prefill_catalog(kind) {
-                    self.add_prefill_candidate(
-                        output, kind, capacity, mask, values, age_price, discovery, &mut prefill_plans,
-                    );
+            let expected = if kind == GraphKind::TerminalPrefill {
+                GraphKind::Prefill
+            } else {
+                kind
+            };
+            let scoped = self.is_kind_variant_scoped(kind);
+            let variant_range = if scoped {
+                0..self.graph_variant_count() as u16
+            } else {
+                0..1
+            };
+            for v in variant_range {
+                let step_variant = scoped.then_some(v);
+                let mask = self
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(slot, entry)| {
+                        entry
+                            .request
+                            .as_ref()
+                            .filter(|r| {
+                                self.eligible(r)
+                                    && self.request_kind(r) == Some(expected)
+                                    && (!scoped || r.variant == v)
+                            })
+                            .map(|_| 1u64 << slot)
+                    })
+                    .fold(0, |a, b| a | b);
+                if mask == 0 {
+                    continue;
                 }
-            } else if kind == GraphKind::Vision {
-                for &capacity in &self.capabilities.vision.patch_capacities {
-                    self.add_candidate(
-                        output, kind, 1, capacity, mask, values, age_price, discovery, &mut curves,
-                    );
-                }
-            } else if kind == GraphKind::Speculative {
-                for &(batch, ref widths) in &self.speculative_catalog {
-                    for &capacity in widths {
-                        self.add_candidate(
-                            output, kind, batch, capacity, mask, values, age_price, discovery, &mut curves,
+                if kind.is_prefill() {
+                    for &capacity in self.prefill_catalog_for(v, kind) {
+                        self.add_prefill_candidate(
+                            output, step_variant, kind, capacity, mask, values, age_price, discovery, &mut prefill_plans,
                         );
                     }
-                }
-            } else {
-                for &batch in self.costs.batches(kind) {
-                    self.add_candidate(
-                        output, kind, batch, 1, mask, values, age_price, discovery, &mut curves,
-                    );
+                } else if kind == GraphKind::Vision {
+                    for &capacity in &self.capabilities.vision.patch_capacities {
+                        self.add_candidate(
+                            output, step_variant, kind, 1, capacity, mask, values, age_price, discovery, &mut curves,
+                        );
+                    }
+                } else if kind == GraphKind::Speculative {
+                    for &(batch, ref widths) in self.speculative_catalog_for(v) {
+                        for &capacity in widths {
+                            self.add_candidate(
+                                output, step_variant, kind, batch, capacity, mask, values, age_price, discovery, &mut curves,
+                            );
+                        }
+                    }
+                } else {
+                    for &batch in self.costs.batches(step_variant, kind) {
+                        self.add_candidate(
+                            output, step_variant, kind, batch, 1, mask, values, age_price, discovery, &mut curves,
+                        );
+                    }
                 }
             }
         }
@@ -2477,14 +2637,43 @@ impl RequestScheduler {
                 if !discovery.cold_seed_backed_off(kind) || discovery.has_measured_prefill_peer(kind) {
                     continue;
                 }
-                let mask = self.eligible_mask(kind);
-                if mask == 0 {
-                    continue;
-                }
-                for &capacity in self.prefill_catalog(kind) {
-                    self.add_prefill_candidate(
-                        output, kind, capacity, mask, values, age_price, discovery, &mut prefill_plans,
-                    );
+                let expected = if kind == GraphKind::TerminalPrefill {
+                    GraphKind::Prefill
+                } else {
+                    kind
+                };
+                let scoped = self.is_kind_variant_scoped(kind);
+                let variant_range = if scoped {
+                    0..self.graph_variant_count() as u16
+                } else {
+                    0..1
+                };
+                for v in variant_range {
+                    let step_variant = scoped.then_some(v);
+                    let mask = self
+                        .slots
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(slot, entry)| {
+                            entry
+                                .request
+                                .as_ref()
+                                .filter(|r| {
+                                    self.eligible(r)
+                                        && self.request_kind(r) == Some(expected)
+                                        && (!scoped || r.variant == v)
+                                })
+                                .map(|_| 1u64 << slot)
+                        })
+                        .fold(0, |a, b| a | b);
+                    if mask == 0 {
+                        continue;
+                    }
+                    for &capacity in self.prefill_catalog_for(v, kind) {
+                        self.add_prefill_candidate(
+                            output, step_variant, kind, capacity, mask, values, age_price, discovery, &mut prefill_plans,
+                        );
+                    }
                 }
             }
             if discovery.ordinary_cold_seed_backed_off && !discovery.has_measured_ordinary_prefill {
@@ -2529,177 +2718,188 @@ impl RequestScheduler {
         optimistic: bool,
         curves: &mut CurveCache,
     ) {
-        let decode = if self.speculative_widths.is_empty() {
-            GraphKind::Decode
+        let scoped = self.is_kind_variant_scoped(GraphKind::Mixed);
+        let variant_range = if scoped {
+            0..self.graph_variant_count() as u16
         } else {
-            GraphKind::Speculative
+            0..1
         };
-        for &(batch, width, prefill) in &self.mixed_catalog {
-            let Some(predictor) = self.costs.mixed_entry(batch, width, prefill) else {
-                continue;
+        for v in variant_range {
+            let step_variant = scoped.then_some(v);
+            let decode = if !self.variant_speculative(v) {
+                GraphKind::Decode
+            } else {
+                GraphKind::Speculative
             };
-            let decode_ns = predictor.map_or(0, |p| p.predict(0, 0));
-            let prefill_unmeasured = predictor.is_none_or(|p| !p.has_positive_fill());
-            let variable_cost = predictor.is_some_and(|p| !p.is_constant());
-            let mut decoder_slots = [0usize; REQUEST_LANES];
-            let mut decoder_count = 0usize;
-            let mut prefill_slots = [(0usize, 0usize, 0u64); REQUEST_LANES];
-            let mut prefill_count = 0usize;
-            for (slot, entry) in self.slots.iter().enumerate() {
-                let Some(r) = entry.request.as_ref().filter(|r| self.eligible(r)) else {
+            let mixed_catalog = self.mixed_catalog_for(v);
+            for &(batch, width, prefill) in mixed_catalog {
+                let Some(predictor) = self.costs.mixed_entry(step_variant, batch, width, prefill) else {
                     continue;
                 };
-                match self.request_kind(r) {
-                    Some(GraphKind::Prefill) if !r.deferred_prefill => {
-                        let work = self.prefill_work(r, prefill);
-                        if work == 0 {
-                            continue;
-                        }
-                        if prefill_unmeasured
-                            && self.mixed_catalog.iter().any(|&(b, w, smaller)| {
-                                b == batch
-                                    && w == width
-                                    && smaller < prefill
-                                    && self.prefill_work(r, smaller) == work
-                            })
-                        {
-                            continue;
-                        }
-                        prefill_slots[prefill_count] = (slot, work, r.scheduled_consumed);
-                        prefill_count += 1;
-                    }
-                    Some(kind) if kind == decode => {
-                        decoder_slots[decoder_count] = slot;
-                        decoder_count += 1;
-                    }
-                    _ => {}
-                }
-            }
-            let mut score_decoders = |duration_ns: u64, limit: usize| -> (u64, f64) {
-                if decoder_count == 0 || limit == 0 {
-                    return (0, 0.0);
-                }
-                let mut decoders = [(0usize, 0.0); REQUEST_LANES];
-                for (idx, &slot) in decoder_slots[..decoder_count].iter().enumerate() {
-                    let r = self.slots[slot].request.as_ref().unwrap();
-                    let val = if optimistic {
-                        let tokens = self.speculative_tokens(r, width);
-                        values[slot].decode(
-                            self.cached_expected_tokens(r, tokens, true, curves),
-                            duration_ns as f64 / 1e6,
-                        )
-                    } else {
-                        self.cached_lane_value(r, decode, width, duration_ns, values[slot], curves)
+                let decode_ns = predictor.map_or(0, |p| p.predict(0, 0));
+                let prefill_unmeasured = predictor.is_none_or(|p| !p.has_positive_fill());
+                let variable_cost = predictor.is_some_and(|p| !p.is_constant());
+                let mut decoder_slots = [0usize; REQUEST_LANES];
+                let mut decoder_count = 0usize;
+                let mut prefill_slots = [(0usize, 0usize, 0u64); REQUEST_LANES];
+                let mut prefill_count = 0usize;
+                for (slot, entry) in self.slots.iter().enumerate() {
+                    let Some(r) = entry.request.as_ref().filter(|r| self.eligible(r) && (!scoped || r.variant == v)) else {
+                        continue;
                     };
-                    decoders[idx] = (slot, val);
+                    match self.request_kind(r) {
+                        Some(GraphKind::Prefill) if !r.deferred_prefill => {
+                            let work = self.prefill_work(r, prefill);
+                            if work == 0 {
+                                continue;
+                            }
+                            if prefill_unmeasured
+                                && mixed_catalog.iter().any(|&(b, w, smaller)| {
+                                    b == batch
+                                        && w == width
+                                        && smaller < prefill
+                                        && self.prefill_work(r, smaller) == work
+                                })
+                            {
+                                continue;
+                            }
+                            prefill_slots[prefill_count] = (slot, work, r.scheduled_consumed);
+                            prefill_count += 1;
+                        }
+                        Some(kind) if kind == decode => {
+                            decoder_slots[decoder_count] = slot;
+                            decoder_count += 1;
+                        }
+                        _ => {}
+                    }
                 }
-                let mask = best_cohort::<REQUEST_LANES>(&decoders[..decoder_count], limit);
-                let expected = decoders[..decoder_count]
-                    .iter()
-                    .filter(|(s, _)| mask & (1 << s) != 0)
-                    .map(|(_, v)| *v)
-                    .sum::<f64>();
-                (mask, expected)
-            };
-            let skip_unmeasured_decode = decode_ns == 0
-                && self
-                    .mixed_catalog
-                    .iter()
-                    .any(|&(b, w, smaller)| b == batch && w == width && smaller < prefill);
-            if !skip_unmeasured_decode {
-                let (decode_mask, decode_expected) = score_decoders(decode_ns, batch);
-                if decode_mask != 0 {
+                let mut score_decoders = |duration_ns: u64, limit: usize| -> (u64, f64) {
+                    if decoder_count == 0 || limit == 0 {
+                        return (0, 0.0);
+                    }
+                    let mut decoders = [(0usize, 0.0); REQUEST_LANES];
+                    for (idx, &slot) in decoder_slots[..decoder_count].iter().enumerate() {
+                        let r = self.slots[slot].request.as_ref().unwrap();
+                        let val = if optimistic {
+                            let tokens = self.speculative_tokens(r, width);
+                            values[slot].decode(
+                                self.cached_expected_tokens(r, tokens, true, curves),
+                                duration_ns as f64 / 1e6,
+                            )
+                        } else {
+                            self.cached_lane_value(r, decode, width, duration_ns, values[slot], curves)
+                        };
+                        decoders[idx] = (slot, val);
+                    }
+                    let mask = best_cohort::<REQUEST_LANES>(&decoders[..decoder_count], limit);
+                    let expected = decoders[..decoder_count]
+                        .iter()
+                        .filter(|(s, _)| mask & (1 << s) != 0)
+                        .map(|(_, v)| *v)
+                        .sum::<f64>();
+                    (mask, expected)
+                };
+                let skip_unmeasured_decode = decode_ns == 0
+                    && mixed_catalog
+                        .iter()
+                        .any(|&(b, w, smaller)| b == batch && w == width && smaller < prefill);
+                if !skip_unmeasured_decode {
+                    let (decode_mask, decode_expected) = score_decoders(decode_ns, batch);
+                    if decode_mask != 0 {
+                        output.push(Candidate {
+                            variant: step_variant,
+                            host_lengths: None,
+                            draft_tokens: 0,
+                            packed_token_capacity: 0,
+                            kind: GraphKind::Mixed,
+                            mask: decode_mask,
+                            batch,
+                            capacity: width,
+                            prefill_capacity: prefill,
+                            prefill_slot: None,
+                            work: 0,
+                            duration_ns: decode_ns,
+                            rate: ValueRate::new(decode_ns, decode_expected, age_price),
+                            feedback: true,
+                            cold_seed_prefill: false,
+                        });
+                    }
+                }
+                if prefill_count == 0 {
+                    continue;
+                }
+                let best_prompt = if variable_cost {
+                    let pred = predictor.unwrap();
+                    let mut best: Option<(usize, u64, u64, ValueRate)> = None;
+                    for &(slot, work, start_pos) in &prefill_slots[..prefill_count] {
+                        let slot_ns = pred.predict(work, start_pos);
+                        let r = self.slots[slot].request.as_ref().unwrap();
+                        let prompt_value = self.prefill_lane_value(
+                            r,
+                            GraphKind::Prefill,
+                            work,
+                            values[slot],
+                        );
+                        let (mut mask, mut expected) = score_decoders(slot_ns, batch - 1);
+                        mask |= 1 << slot;
+                        expected += prompt_value;
+                        let rate = ValueRate::new(slot_ns, expected, age_price);
+                        if best.is_none_or(|(best_slot, _, _, best_rate)| {
+                            match rate.compare(best_rate) {
+                                std::cmp::Ordering::Greater => true,
+                                std::cmp::Ordering::Equal => slot < best_slot,
+                                std::cmp::Ordering::Less => false,
+                            }
+                        }) {
+                            best = Some((slot, mask, slot_ns, rate));
+                        }
+                    }
+                    best
+                } else {
+                    let mut best_value: Option<(usize, f64)> = None;
+                    for &(slot, work, _) in &prefill_slots[..prefill_count] {
+                        let r = self.slots[slot].request.as_ref().unwrap();
+                        let value = self.prefill_lane_value(
+                            r,
+                            GraphKind::Prefill,
+                            work,
+                            values[slot],
+                        );
+                        if best_value.is_none_or(|(_, best)| value > best) {
+                            best_value = Some((slot, value));
+                        }
+                    }
+                    best_value.map(|(slot, value)| {
+                        let (mut mask, mut expected) = score_decoders(decode_ns, batch - 1);
+                        mask |= 1 << slot;
+                        expected += value;
+                        (
+                            slot,
+                            mask,
+                            decode_ns,
+                            ValueRate::new(decode_ns, expected, age_price),
+                        )
+                    })
+                };
+                if let Some((slot, mask, duration_ns, rate)) = best_prompt {
                     output.push(Candidate {
+                        variant: step_variant,
                         host_lengths: None,
                         draft_tokens: 0,
                         packed_token_capacity: 0,
                         kind: GraphKind::Mixed,
-                        mask: decode_mask,
+                        mask,
                         batch,
                         capacity: width,
                         prefill_capacity: prefill,
-                        prefill_slot: None,
+                        prefill_slot: Some(slot),
                         work: 0,
-                        duration_ns: decode_ns,
-                        rate: ValueRate::new(decode_ns, decode_expected, age_price),
+                        duration_ns,
+                        rate,
                         feedback: true,
                         cold_seed_prefill: false,
                     });
                 }
-            }
-            if prefill_count == 0 {
-                continue;
-            }
-            let best_prompt = if variable_cost {
-                let pred = predictor.unwrap();
-                let mut best: Option<(usize, u64, u64, ValueRate)> = None;
-                for &(slot, work, start_pos) in &prefill_slots[..prefill_count] {
-                    let slot_ns = pred.predict(work, start_pos);
-                    let r = self.slots[slot].request.as_ref().unwrap();
-                    let prompt_value = self.prefill_lane_value(
-                        r,
-                        GraphKind::Prefill,
-                        work,
-                        values[slot],
-                    );
-                    let (mut mask, mut expected) = score_decoders(slot_ns, batch - 1);
-                    mask |= 1 << slot;
-                    expected += prompt_value;
-                    let rate = ValueRate::new(slot_ns, expected, age_price);
-                    if best.is_none_or(|(best_slot, _, _, best_rate)| {
-                        match rate.compare(best_rate) {
-                            std::cmp::Ordering::Greater => true,
-                            std::cmp::Ordering::Equal => slot < best_slot,
-                            std::cmp::Ordering::Less => false,
-                        }
-                    }) {
-                        best = Some((slot, mask, slot_ns, rate));
-                    }
-                }
-                best
-            } else {
-                let mut best_value: Option<(usize, f64)> = None;
-                for &(slot, work, _) in &prefill_slots[..prefill_count] {
-                    let r = self.slots[slot].request.as_ref().unwrap();
-                    let value = self.prefill_lane_value(
-                        r,
-                        GraphKind::Prefill,
-                        work,
-                        values[slot],
-                    );
-                    if best_value.is_none_or(|(_, best)| value > best) {
-                        best_value = Some((slot, value));
-                    }
-                }
-                best_value.map(|(slot, value)| {
-                    let (mut mask, mut expected) = score_decoders(decode_ns, batch - 1);
-                    mask |= 1 << slot;
-                    expected += value;
-                    (
-                        slot,
-                        mask,
-                        decode_ns,
-                        ValueRate::new(decode_ns, expected, age_price),
-                    )
-                })
-            };
-            if let Some((slot, mask, duration_ns, rate)) = best_prompt {
-                output.push(Candidate {
-                    host_lengths: None,
-                    draft_tokens: 0,
-                    packed_token_capacity: 0,
-                    kind: GraphKind::Mixed,
-                    mask,
-                    batch,
-                    capacity: width,
-                    prefill_capacity: prefill,
-                    prefill_slot: Some(slot),
-                    work: 0,
-                    duration_ns,
-                    rate,
-                    feedback: true,
-                    cold_seed_prefill: false,
-                });
             }
         }
     }
@@ -2746,7 +2946,8 @@ impl RequestScheduler {
                             return false;
                         }
                     } else if candidate.kind.is_prefill() && candidate.batch >= 2 {
-                        let non_terminal = self.is_non_terminal_prefill_step(
+                        let non_terminal = self.is_non_terminal_prefill_step_for(
+                            candidate.variant.unwrap_or(0),
                             candidate.kind,
                             candidate.batch,
                             candidate.capacity,
@@ -2820,6 +3021,7 @@ impl RequestScheduler {
                 }
             })
             .then(b.prefill_capacity.cmp(&a.prefill_capacity))
+            .then(b.variant.cmp(&a.variant))
             .then(b.mask.cmp(&a.mask))
     }
 
@@ -2863,7 +3065,8 @@ impl RequestScheduler {
                 }
             }
         } else if candidate.kind.is_prefill() && candidate.batch >= 2 {
-            let non_terminal = self.is_non_terminal_prefill_step(
+            let non_terminal = self.is_non_terminal_prefill_step_for(
+                candidate.variant.unwrap_or(0),
                 candidate.kind,
                 candidate.batch,
                 candidate.capacity,
@@ -2963,11 +3166,14 @@ impl RequestScheduler {
             };
         }
         let discovery = self.costs.prefill_discovery_availability();
+        let v_idx = candidate.variant.unwrap_or(0);
         let mut solo = Vec::new();
         for kind in [GraphKind::Prefill, GraphKind::TerminalPrefill] {
-            for &capacity in self.prefill_catalog(kind) {
+            let step_variant = self.step_variant_for(kind, v_idx);
+            for &capacity in self.prefill_catalog_for(v_idx, kind) {
                 self.add_prefill_candidate(
                     &mut solo,
+                    step_variant,
                     kind,
                     capacity,
                     candidate.mask,
@@ -3021,7 +3227,7 @@ impl RequestScheduler {
     ) -> Option<Candidate> {
         let mixed = candidate.kind == GraphKind::Mixed;
         let (kind, capacity, prefill, work) = if mixed {
-            let catalog = self.mixed_catalog.iter()
+            let catalog = self.mixed_catalog_for(request.variant).iter()
                 .filter(|&&(batch, width, _)| batch == candidate.batch && width == candidate.capacity)
                 .map(|&(_, _, prefill)| prefill);
             let work = self.prefill_work_through(request, catalog.clone().max()?, cut);
@@ -3031,6 +3237,7 @@ impl RequestScheduler {
             let terminal_only =
                 self.prefill_requires_terminal_completion_for_age(request, cut, age_price);
             let catalog = self.prefill_catalog_for_terminal(
+                request.variant,
                 request.prefill_kind(),
                 terminal_only || request.deferred_prefill,
             );
@@ -3044,8 +3251,10 @@ impl RequestScheduler {
             let kind = self.resolve_prefill_kind(request, capacity, work, cut);
             (kind, capacity, 0, work)
         };
+        let step_variant = self.step_variant_for(kind, request.variant);
         let duration_ns = if mixed {
             self.costs.mixed_duration(
+                step_variant,
                 candidate.batch,
                 capacity,
                 prefill,
@@ -3053,8 +3262,9 @@ impl RequestScheduler {
                 request.scheduled_consumed,
             )?
         } else {
-            self.costs.prefill_duration(kind, capacity, work, request.scheduled_consumed)?
+            self.costs.prefill_duration(step_variant, kind, capacity, work, request.scheduled_consumed)?
         };
+        candidate.variant = step_variant;
         candidate.kind = kind;
         candidate.capacity = capacity;
         candidate.prefill_capacity = prefill;
@@ -3066,7 +3276,7 @@ impl RequestScheduler {
         let kind = if mixed { GraphKind::Prefill } else { candidate.kind };
         let mut expected = self.prefill_lane_value(request, kind, work, values[slot]);
         if mixed {
-            let decode = if self.speculative_widths.is_empty() { GraphKind::Decode } else { GraphKind::Speculative };
+            let decode = if !self.variant_speculative(request.variant) { GraphKind::Decode } else { GraphKind::Speculative };
             expected += bits(candidate.mask & !(1 << slot)).map(|slot| {
                 let r = self.slots[slot].request.as_ref().unwrap();
                 let tokens = self.lane_tokens(r, decode, candidate.capacity);
@@ -3102,7 +3312,7 @@ impl RequestScheduler {
                 candidate.kind
             } else if candidate.prefill_slot == Some(slot) {
                 GraphKind::Prefill
-            } else if self.speculative_widths.is_empty() {
+            } else if !self.variant_speculative(r.variant) {
                 GraphKind::Decode
             } else {
                 GraphKind::Speculative
@@ -3136,7 +3346,9 @@ impl RequestScheduler {
             estimated_duration_ns: candidate.duration_ns,
             selection_value_rate: candidate.rate.score,
             selection_log_scale: log_scale,
-            step: ScheduledStep { draft_tokens: candidate.draft_tokens, packed_token_capacity: candidate.packed_token_capacity,
+            step: ScheduledStep {
+                variant: candidate.variant,
+                draft_tokens: candidate.draft_tokens, packed_token_capacity: candidate.packed_token_capacity,
                 kind: candidate.kind,
                 batch_capacity: candidate.batch,
                 token_capacity: candidate.capacity,
@@ -3145,7 +3357,7 @@ impl RequestScheduler {
                     prefill_row: candidate
                         .prefill_slot
                         .map(|s| (candidate.mask & ((1u64 << s) - 1)).count_ones() as usize),
-                    speculative: !self.speculative_widths.is_empty(),
+                    speculative: self.variant_speculative(candidate.variant.unwrap_or(0)),
                 }),
                 lanes,
                 requires_feedback: candidate.feedback,
@@ -3169,37 +3381,50 @@ impl RequestScheduler {
         } else {
             kind
         };
-        let mask = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, entry)| {
-                entry
-                    .request
-                    .as_ref()
-                    .filter(|r| {
-                        self.eligible(r)
-                            && self.request_kind(r) == Some(expected)
-                            && request.is_none_or(|h| h == r.handle)
-                    })
-                    .map(|_| 1u64 << slot)
-            })
-            .fold(0, |a, b| a | b);
+        let scoped = self.is_kind_variant_scoped(kind);
+        let variant_range = if scoped {
+            0..self.graph_variant_count() as u16
+        } else {
+            0..1
+        };
         let mut candidates = Vec::new();
         let discovery = cost::PrefillDiscoveryAvailability::default();
-        if kind.is_prefill() {
-            let mut prefill_plans = [PrefillSlotPlan::default(); REQUEST_LANES];
-            for &capacity in self.prefill_catalog(kind) {
-                self.add_prefill_candidate(
-                    &mut candidates, kind, capacity, mask, &values, age_price, discovery, &mut prefill_plans,
-                );
+        let mut curves = CurveCache::new(false);
+        for v in variant_range {
+            let step_variant = scoped.then_some(v);
+            let mask = self
+                .slots
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, entry)| {
+                    entry
+                        .request
+                        .as_ref()
+                        .filter(|r| {
+                            self.eligible(r)
+                                && self.request_kind(r) == Some(expected)
+                                && (!scoped || r.variant == v)
+                                && request.is_none_or(|h| h == r.handle)
+                        })
+                        .map(|_| 1u64 << slot)
+                })
+                .fold(0, |a, b| a | b);
+            if mask == 0 {
+                continue;
             }
-        } else {
-            let mut curves = CurveCache::new(false);
-            for &batch in self.costs.batches(kind) {
-                self.add_candidate(
-                    &mut candidates, kind, batch, 1, mask, &values, age_price, discovery, &mut curves,
-                );
+            if kind.is_prefill() {
+                let mut prefill_plans = [PrefillSlotPlan::default(); REQUEST_LANES];
+                for &capacity in self.prefill_catalog_for(v, kind) {
+                    self.add_prefill_candidate(
+                        &mut candidates, step_variant, kind, capacity, mask, &values, age_price, discovery, &mut prefill_plans,
+                    );
+                }
+            } else {
+                for &batch in self.costs.batches(step_variant, kind) {
+                    self.add_candidate(
+                        &mut candidates, step_variant, kind, batch, 1, mask, &values, age_price, discovery, &mut curves,
+                    );
+                }
             }
         }
         let candidate = *candidates

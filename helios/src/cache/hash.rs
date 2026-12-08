@@ -42,9 +42,24 @@ impl PrefixHistory {
         identity: [u8; 32],
         parameters: impl IntoIterator<Item = (&'a str, f32)>,
     ) -> Self {
+        Self::with_variant_and_core_parameters(identity, "", parameters)
+    }
+
+    pub fn with_variant_and_core_parameters<'a>(
+        identity: [u8; 32],
+        graph_variant: &str,
+        parameters: impl IntoIterator<Item = (&'a str, f32)>,
+    ) -> Self {
         let mut hash = Blake2b::<U16>::new();
-        hash.update(b"flare-prefix-root-v1\0");
-        hash.update(identity);
+        if graph_variant.is_empty() {
+            hash.update(b"flare-prefix-root-v1\0");
+            hash.update(identity);
+        } else {
+            hash.update(b"flare-prefix-root-variant-v1\0");
+            hash.update(identity);
+            hash.update((graph_variant.len() as u64).to_le_bytes());
+            hash.update(graph_variant.as_bytes());
+        }
         for (name, value) in parameters {
             let value = crate::model::contract::canonical_core_parameter(value);
             hash.update((name.len() as u64).to_le_bytes());
@@ -180,5 +195,63 @@ impl flare_selene::History for PrefixHistory {
 
     fn aligned_boundaries(&self) -> &[PrefixKey] {
         PrefixHistory::aligned_boundaries(self)
+    }
+}
+
+#[cfg(test)]
+mod variant_hash_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn empty_variant_matches_legacy_root_and_variants_never_collide() {
+        let id = [0x5Au8; 32];
+        let prompt: Vec<u32> = (1..=160).collect();
+
+        let mut legacy = PrefixHistory::with_core_parameters(id, [("loop_cd_omega", 0.0)]);
+        legacy.append(&prompt, &[]).unwrap();
+
+        let mut t1 = PrefixHistory::with_variant_and_core_parameters(id, "", [("loop_cd_omega", 0.0)]);
+        t1.append(&prompt, &[]).unwrap();
+        assert_eq!(t1.key_at(0), legacy.key_at(0));
+        assert_eq!(t1.key_at(64), legacy.key_at(64));
+        assert_eq!(t1.key_at(128), legacy.key_at(128));
+        assert_eq!(t1.key_at(160), legacy.key_at(160));
+
+        let configs = [
+            ("", 0.0f32),
+            ("t2", 0.0),
+            ("t2", 0.20),
+            ("t3", 0.0),
+            ("t3", 0.15),
+        ];
+        let mut histories = Vec::new();
+        for (variant, omega) in configs {
+            let mut h = PrefixHistory::with_variant_and_core_parameters(
+                id,
+                variant,
+                [("loop_cd_omega", omega)],
+            );
+            h.append(&prompt, &[]).unwrap();
+            histories.push(h);
+        }
+
+        for pos in [0u64, 64, 128, 160] {
+            let keys: HashSet<[u8; 16]> = histories
+                .iter()
+                .map(|h| h.key_at(pos).unwrap().digest)
+                .collect();
+            assert_eq!(
+                keys.len(),
+                configs.len(),
+                "prefix keys collided across variants/core_parameters at pos={pos}"
+            );
+        }
+
+        // Canonical zero (-0.0 vs +0.0) stays identical within the same variant.
+        let mut neg_zero =
+            PrefixHistory::with_variant_and_core_parameters(id, "t3", [("loop_cd_omega", -0.0)]);
+        neg_zero.append(&prompt, &[]).unwrap();
+        assert_eq!(neg_zero.key_at(128), histories[3].key_at(128));
     }
 }

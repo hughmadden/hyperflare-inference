@@ -3216,6 +3216,7 @@ mod tests {
                     embedding_tables: vec![],
                     pending_token: None,
                     tuned_bindings: vec![],
+                    variant: String::new(),
                 }
             } else {
                 GraphContract {
@@ -3236,6 +3237,7 @@ mod tests {
                     embedding_tables: vec![],
                     pending_token: None,
                     tuned_bindings: vec![],
+                    variant: String::new(),
                 }
             }],
             frontend: FrontendContract {

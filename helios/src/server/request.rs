@@ -43,11 +43,42 @@ fn prepare_inner(
     config: &ModelConfig,
     body: Value,
 ) -> Result<PreparedRequest> {
-    if body.get("model").and_then(Value::as_str) != Some(config.model_id.as_str()) {
-        return Err("requested model is not loaded".into());
+    let requested = body.get("model").and_then(Value::as_str);
+    let (variant_index, model_variant_index, default_core_parameters) = if config.variants.is_empty() {
+        if requested != Some(config.model_id.as_str()) {
+            return Err("requested model is not loaded".into());
+        }
+        (0u16, 0usize, None)
+    } else {
+        let Some(name) = requested else {
+            return Err("requested model is not loaded".into());
+        };
+        let found = config
+            .variants
+            .iter()
+            .enumerate()
+            .find(|(_, v)| v.model_name == name || v.aliases.iter().any(|a| a == name))
+            .or_else(|| (name == config.model_id).then(|| (0, &config.variants[0])));
+        let Some((mv_idx, variant)) = found else {
+            return Err("requested model is not loaded".into());
+        };
+        let gv_idx = config
+            .graph_variant_index(&variant.graph_variant)
+            .unwrap_or(0);
+        (gv_idx, mv_idx, Some(&variant.default_core_parameters))
+    };
+    let mut decoded = super::protocol::decode(super::protocol::Protocol::Chat, body, false)?;
+    if let Some(defaults) = default_core_parameters {
+        for (name, &value) in defaults {
+            decoded
+                .request
+                .options
+                .core_parameters
+                .entry(name.clone())
+                .or_insert(value);
+        }
     }
-    let decoded = super::protocol::decode(super::protocol::Protocol::Chat, body, false)?;
-    let prepared = prepare_inference(
+    let mut prepared = prepare_inference(
         frontend,
         processor,
         compiler,
@@ -56,6 +87,8 @@ fn prepare_inner(
         0,
         false,
     )?;
+    prepared.prompt.variant = variant_index;
+    prepared.prompt.model_variant = model_variant_index;
     Ok(PreparedRequest {
         prompt: prepared.prompt,
         output: prepared.output.ok_or("chat requires parsed output")?,
@@ -483,6 +516,8 @@ pub(super) fn prepare_validated_inference(
                 .map_or_else(Vec::new, |options| options.ids.clone()),
             prompt_logprobs: opts.prompt_logprobs.is_some(),
             preserve_message_anchor,
+            variant: 0,
+            model_variant: 0,
         },
         output,
         rendered_prompt: rendered.text,

@@ -21,6 +21,25 @@ pub fn validate(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<()
     })
 }
 
+pub fn is_kind_variant_scoped(manifest: &ExecutionManifest, kind: GraphKind) -> bool {
+    manifest
+        .graphs
+        .iter()
+        .any(|graph| graph.kind == kind && !graph.variant.is_empty())
+}
+
+pub fn effective_graph_variant<'a>(
+    manifest: &ExecutionManifest,
+    kind: GraphKind,
+    variant: &'a str,
+) -> &'a str {
+    if is_kind_variant_scoped(manifest, kind) {
+        variant
+    } else {
+        ""
+    }
+}
+
 fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<()> {
     manifest.validate()?;
     if config.max_top_logprobs != manifest.max_top_logprobs()?
@@ -29,6 +48,10 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
         return Err("model logprob capacity differs from its declared output buffers".into());
     }
     config.contract.validate(manifest)?;
+    crate::model::contract::validate_model_variants(
+        &config.variants,
+        &config.contract.core_parameters,
+    )?;
     config.sampling_ranges.validate(&config.sampling_defaults)?;
     if config
         .sampling_ranges
@@ -83,8 +106,23 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
             "speculative_fixed_width must belong to the prepared speculative_widths".into(),
         );
     }
+    let declared_variants = config.graph_variants();
     for graph in &manifest.graphs {
-        select_shape_with_drafts(
+        if !declared_variants.contains(&graph.variant.as_str()) {
+            return Err(format!(
+                "prepared graph {:?} references undeclared graph variant {:?}",
+                graph.name, graph.variant
+            )
+            .into());
+        }
+    }
+    for &gv in &declared_variants {
+        if !gv.is_empty() && !manifest.graphs.iter().any(|graph| graph.variant == gv) {
+            return Err(format!("declared graph variant {gv:?} has no prepared graphs").into());
+        }
+    }
+    for graph in &manifest.graphs {
+        select_shape_with_drafts_variant(
             config,
             manifest,
             graph.kind,
@@ -94,116 +132,134 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
             graph.packed_token_capacity,
             graph.draft_tokens,
             graph.sampling_mode,
+            &graph.variant,
         )?;
     }
-    let lifecycle_batches: std::collections::BTreeSet<usize> = manifest
-        .graphs
-        .iter()
-        .filter(|graph| {
-            matches!(
-                graph.kind,
-                GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot | GraphKind::Resume
-            ) && graph.token_capacity == 1
-                && graph.prefill_capacity == 0
-                && graph.sampling_mode == SamplingMode::General
-        })
-        .map(|graph| graph.batch_capacity)
-        .collect();
-    if lifecycle_batches.is_empty() {
-        return Err("prepared model lacks lifecycle graphs".into());
-    }
-    let generation_batches: std::collections::BTreeSet<usize> = manifest
-        .graphs
-        .iter()
-        .filter(|graph| {
-            if config.speculative_widths.is_empty() {
-                graph.kind == GraphKind::Decode
+    let has_wider_width = config.speculative_widths.iter().any(|&width| width > 1);
+    let mut any_spec = false;
+    for &gv in &declared_variants {
+        let gv_spec_variant = effective_graph_variant(manifest, GraphKind::Speculative, gv);
+        let gv_decode_variant = effective_graph_variant(manifest, GraphKind::Decode, gv);
+        let gv_has_spec = !config.speculative_widths.is_empty()
+            && manifest
+                .graphs
+                .iter()
+                .any(|graph| graph.kind == GraphKind::Speculative && graph.variant == gv_spec_variant);
+        any_spec |= gv_has_spec;
+        let lifecycle_batches: std::collections::BTreeSet<usize> = manifest
+            .graphs
+            .iter()
+            .filter(|graph| {
+                matches!(
+                    graph.kind,
+                    GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot | GraphKind::Resume
+                ) && graph.variant == effective_graph_variant(manifest, graph.kind, gv)
                     && graph.token_capacity == 1
                     && graph.prefill_capacity == 0
                     && graph.sampling_mode == SamplingMode::General
-            } else {
-                graph.kind == GraphKind::Speculative
+            })
+            .map(|graph| graph.batch_capacity)
+            .collect();
+        if lifecycle_batches.is_empty() {
+            return Err("prepared model lacks lifecycle graphs".into());
+        }
+        let generation_batches: std::collections::BTreeSet<usize> = manifest
+            .graphs
+            .iter()
+            .filter(|graph| {
+                if !gv_has_spec {
+                    graph.kind == GraphKind::Decode
+                        && graph.variant == gv_decode_variant
+                        && graph.token_capacity == 1
+                        && graph.prefill_capacity == 0
+                        && graph.sampling_mode == SamplingMode::General
+                } else {
+                    graph.kind == GraphKind::Speculative && graph.variant == gv_spec_variant
+                }
+            })
+            .map(|graph| graph.batch_capacity)
+            .collect();
+        if generation_batches.is_empty() {
+            let missing = if !gv_has_spec { "Decode" } else { "speculative" };
+            return Err(format!("prepared model lacks {missing} graph").into());
+        }
+        let required_batches: std::collections::BTreeSet<usize> =
+            lifecycle_batches.union(&generation_batches).copied().collect();
+        for &batch in &required_batches {
+            for kind in [
+                GraphKind::Init,
+                GraphKind::Restore,
+                GraphKind::Snapshot,
+                GraphKind::Resume,
+            ] {
+                select_variant(config, manifest, kind, batch, 1, 0, SamplingMode::General, gv)?;
             }
-        })
-        .map(|graph| graph.batch_capacity)
-        .collect();
-    if generation_batches.is_empty() {
-        let missing = if config.speculative_widths.is_empty() {
-            "Decode"
-        } else {
-            "speculative"
-        };
-        return Err(format!("prepared model lacks {missing} graph").into());
-    }
-    let required_batches: std::collections::BTreeSet<usize> =
-        lifecycle_batches.union(&generation_batches).copied().collect();
-    for &batch in &required_batches {
-        for kind in [
-            GraphKind::Init,
-            GraphKind::Restore,
-            GraphKind::Snapshot,
-            GraphKind::Resume,
-        ] {
-            select(config, manifest, kind, batch, 1, 0, SamplingMode::General)?;
+            if !gv_has_spec {
+                select_variant(
+                    config,
+                    manifest,
+                    GraphKind::Decode,
+                    batch,
+                    1,
+                    0,
+                    SamplingMode::General,
+                    gv,
+                )?;
+            }
         }
-        if config.speculative_widths.is_empty() {
-            select(
-                config,
-                manifest,
-                GraphKind::Decode,
-                batch,
-                1,
-                0,
-                SamplingMode::General,
-            )?;
-        }
-    }
-    select(
-        config,
-        manifest,
-        GraphKind::Prefill,
-        1,
-        config.limits.prefill_chunk_size,
-        0,
-        SamplingMode::General,
-    )?;
-    for &tokens in &config.contract.vision.patch_capacities {
-        select(
+        select_variant(
             config,
             manifest,
-            GraphKind::Vision,
+            GraphKind::Prefill,
             1,
-            tokens,
+            config.limits.prefill_chunk_size,
             0,
             SamplingMode::General,
+            gv,
         )?;
-    }
-    if !config.speculative_widths.is_empty() {
-        let has_wider_width = config.speculative_widths.iter().any(|&width| width > 1);
-        for &batch in &required_batches {
-            if !manifest.graphs.iter().any(|graph| {
-                graph.kind == GraphKind::Speculative
-                    && graph.batch_capacity == batch
-                    && graph.token_capacity == 1
-            }) {
-                return Err(format!(
-                    "prepared model lacks width-one speculative graph for batch {batch}"
-                )
-                .into());
-            }
-            if has_wider_width
-                && batch * 2 <= config.speculative_token_capacity
-                && !manifest.graphs.iter().any(|graph| {
+        for &tokens in &config.contract.vision.patch_capacities {
+            select_variant(
+                config,
+                manifest,
+                GraphKind::Vision,
+                1,
+                tokens,
+                0,
+                SamplingMode::General,
+                gv,
+            )?;
+        }
+        if gv_has_spec {
+            for &batch in &required_batches {
+                if !manifest.graphs.iter().any(|graph| {
                     graph.kind == GraphKind::Speculative
+                        && graph.variant == gv_spec_variant
                         && graph.batch_capacity == batch
-                        && graph.token_capacity > 1
-                })
-            {
-                return Err(
-                    format!("prepared model lacks speculative graph for batch {batch}").into(),
-                );
+                        && graph.token_capacity == 1
+                }) {
+                    return Err(format!(
+                        "prepared model lacks width-one speculative graph for batch {batch}"
+                    )
+                    .into());
+                }
+                if has_wider_width
+                    && batch * 2 <= config.speculative_token_capacity
+                    && !manifest.graphs.iter().any(|graph| {
+                        graph.kind == GraphKind::Speculative
+                            && graph.variant == gv_spec_variant
+                            && graph.batch_capacity == batch
+                            && graph.token_capacity > 1
+                    })
+                {
+                    return Err(
+                        format!("prepared model lacks speculative graph for batch {batch}").into(),
+                    );
+                }
             }
         }
+    }
+    if !config.speculative_widths.is_empty() && !any_spec {
+        return Err("prepared model lacks speculative graph".into());
     }
     Ok(())
 }
@@ -225,9 +281,25 @@ pub fn select(
     prefill: usize,
     mode: SamplingMode,
 ) -> Result<usize> {
+    select_variant(config, manifest, kind, batch, tokens, prefill, mode, "")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn select_variant(
+    config: &ModelConfig,
+    manifest: &ExecutionManifest,
+    kind: GraphKind,
+    batch: usize,
+    tokens: usize,
+    prefill: usize,
+    mode: SamplingMode,
+    variant: &str,
+) -> Result<usize> {
     if kind == GraphKind::Speculative {
+        let target_variant = effective_graph_variant(manifest, kind, variant);
         let mut matching = manifest.graphs.iter().enumerate().filter(|(_, graph)|
-            graph.kind == kind && graph.batch_capacity == batch && graph.token_capacity == tokens
+            graph.kind == kind && graph.variant == target_variant
+                && graph.batch_capacity == batch && graph.token_capacity == tokens
                 && graph.prefill_capacity == prefill && graph.sampling_mode == mode);
         let (index, _) = matching.next().ok_or_else(|| format!("prepared model lacks speculative graph for batch {batch}, width {tokens}"))?;
         if matching.next().is_some() {
@@ -236,20 +308,46 @@ pub fn select(
         return Ok(index);
     }
 
-    select_shape(config, manifest, kind, batch, tokens, prefill, 0, mode)
+    select_shape_variant(config, manifest, kind, batch, tokens, prefill, 0, mode, variant)
 }
 
 pub fn select_shape(
     config: &ModelConfig, manifest: &ExecutionManifest, kind: GraphKind,
     batch: usize, tokens: usize, prefill: usize, packed: usize, mode: SamplingMode,
 ) -> Result<usize> {
-    select_shape_with_drafts(config, manifest, kind, batch, tokens, prefill, packed, 0, mode)
+    select_shape_with_drafts_variant(config, manifest, kind, batch, tokens, prefill, packed, 0, mode, "")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn select_shape_variant(
+    config: &ModelConfig, manifest: &ExecutionManifest, kind: GraphKind,
+    batch: usize, tokens: usize, prefill: usize, packed: usize, mode: SamplingMode,
+    variant: &str,
+) -> Result<usize> {
+    select_shape_with_drafts_variant(config, manifest, kind, batch, tokens, prefill, packed, 0, mode, variant)
 }
 
 pub fn select_shape_with_drafts(
     config: &ModelConfig, manifest: &ExecutionManifest, kind: GraphKind,
     batch: usize, tokens: usize, prefill: usize, packed: usize, drafts: usize, mode: SamplingMode,
 ) -> Result<usize> {
+    select_shape_with_drafts_variant(
+        config, manifest, kind, batch, tokens, prefill, packed, drafts, mode, "",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn select_shape_with_drafts_variant(
+    config: &ModelConfig, manifest: &ExecutionManifest, kind: GraphKind,
+    batch: usize, tokens: usize, prefill: usize, packed: usize, drafts: usize, mode: SamplingMode,
+    variant: &str,
+) -> Result<usize> {
+    let target_variant = effective_graph_variant(manifest, kind, variant);
+    let variant_speculative = !config.speculative_widths.is_empty()
+        && manifest.graphs.iter().any(|graph| {
+            graph.kind == GraphKind::Speculative
+                && graph.variant == effective_graph_variant(manifest, GraphKind::Speculative, variant)
+        });
     let declared = (1..=config.limits.request_slots).contains(&batch)
         && match kind {
             GraphKind::Mixed => {
@@ -257,7 +355,7 @@ pub fn select_shape_with_drafts(
                     && prefill > 0
                     && prefill.is_multiple_of(64)
                     && prefill <= config.limits.prefill_chunk_size
-                    && if config.speculative_widths.is_empty() {
+                    && if !variant_speculative {
                         tokens == 1
                     } else {
                         speculative_shape(config, batch, tokens)
@@ -305,6 +403,7 @@ pub fn select_shape_with_drafts(
     }
     let mut matches = manifest.graphs.iter().enumerate().filter(|(_, graph)| {
         graph.kind == kind
+            && graph.variant == target_variant
             && graph.batch_capacity == batch
             && graph.token_capacity == tokens
             && graph.prefill_capacity == prefill

@@ -603,6 +603,7 @@ fn budgeted_anchor_interior_drift_and_mixed_shift_match_lifecycle_model() {
         draft_tokens: 0,
         packed_token_capacity: 0,
         name: "mixed_b2_p256".into(),
+        variant: String::new(),
         kind: GraphKind::Mixed,
         sampling_mode: crate::execution::SamplingMode::General,
         handle: 1,
@@ -956,6 +957,7 @@ fn deferred_prefill_reservations_match_lifecycle_model() {
             tuned_bindings: vec![],
             confidence_width: 0,
             name: format!("prefill-{capacity}"),
+            variant: String::new(),
             kind: GraphKind::Prefill,
             sampling_mode: SamplingMode::General,
             draft_tokens: 0,
@@ -972,6 +974,7 @@ fn deferred_prefill_reservations_match_lifecycle_model() {
         tuned_bindings: vec![],
         confidence_width: 0,
         name: "terminal-prefill-512".into(),
+        variant: String::new(),
         kind: GraphKind::TerminalPrefill,
         sampling_mode: SamplingMode::General,
         draft_tokens: 0,
@@ -1108,6 +1111,7 @@ fn chained_deferred_prefill_tail_reservations_match_lifecycle_model() {
     let mut graphs = tests::duration_graphs(2);
     graphs.retain(|g| g.kind != GraphKind::Prefill);
     graphs.push(GraphDescriptor {
+        variant: String::new(),
         tuned_bindings: vec![],
         confidence_width: 0,
         name: "prefill-512".into(),
@@ -1123,6 +1127,7 @@ fn chained_deferred_prefill_tail_reservations_match_lifecycle_model() {
         input_bindings: vec![],
     });
     graphs.push(GraphDescriptor {
+        variant: String::new(),
         tuned_bindings: vec![],
         confidence_width: 0,
         name: "terminal-prefill-512".into(),

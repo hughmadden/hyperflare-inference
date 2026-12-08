@@ -85,6 +85,7 @@ impl Fixture {
                         && g.packed_token_capacity == 0
                 }) {
                     graphs.push(GraphDescriptor {
+                        variant: String::new(),
                         name: format!("{kind:?}-1-{cap}"),
                         kind,
                         sampling_mode: SamplingMode::General,
@@ -102,6 +103,7 @@ impl Fixture {
                 }
             }
             graphs.push(GraphDescriptor {
+                variant: String::new(),
                 name: format!("{kind:?}-2-256-512"),
                 kind,
                 sampling_mode: SamplingMode::General,
@@ -121,6 +123,7 @@ impl Fixture {
         for kind in [GraphKind::Prefill, GraphKind::TerminalPrefill] {
             for cap in [64usize, 128, 256, 512] {
                 let solo = ScheduledStep {
+                    variant: None,
                     draft_tokens: 0,
                     kind,
                     batch_capacity: 1,
@@ -135,6 +138,7 @@ impl Fixture {
                     .set_measured(&solo, (cap as u64 / 64) * 5_000_000);
             }
             let packed = ScheduledStep {
+                variant: None,
                 draft_tokens: 0,
                 kind,
                 batch_capacity: 2,
@@ -1120,6 +1124,7 @@ fn prefill_tail_chaining_requires_prefill_predecessor() {
     let mut graphs = tests::duration_graphs(2);
     for cap in [64usize, 512] {
         graphs.push(GraphDescriptor {
+            variant: String::new(),
             name: format!("terminal-prefill-1-{cap}"),
             kind: GraphKind::TerminalPrefill,
             sampling_mode: SamplingMode::General,
@@ -1142,6 +1147,7 @@ fn prefill_tail_chaining_requires_prefill_predecessor() {
         (GraphKind::TerminalPrefill, 1, 64),
     ] {
         let step = ScheduledStep {
+            variant: None,
             draft_tokens: 0,
             kind,
             batch_capacity: batch,
