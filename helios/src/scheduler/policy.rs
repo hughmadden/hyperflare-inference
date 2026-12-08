@@ -30,6 +30,12 @@ pub struct PolicyConfig {
     pub adaptive_verification_alpha: f64,
     pub checkpoint_extra_work_fraction: f64,
     pub coalescing_horizon_tokens: f64,
+    /// Hold full speculative draft width (e.g. W=8) when active decode concurrency on
+    /// this replica is at or below `mtp_low_c_max_active` (default `true`, threshold `2`),
+    /// preventing low-C throttling while preserving adaptive verification at `C >= 3`.
+    pub mtp_low_c_full_draft: bool,
+    /// Maximum per-replica active decode requests that trigger `mtp_low_c_full_draft`.
+    pub mtp_low_c_max_active: usize,
 }
 
 impl Default for PolicyConfig {
@@ -46,6 +52,8 @@ impl Default for PolicyConfig {
             checkpoint_extra_work_fraction: 0.05,
             adaptive_verification_alpha: 1.0,
             coalescing_horizon_tokens: 64.0,
+            mtp_low_c_full_draft: false,
+            mtp_low_c_max_active: speculation::DEFAULT_LOW_C_MAX_ACTIVE,
         }
     }
 }
@@ -55,6 +63,14 @@ impl PolicyConfig {
     /// the frequency of output bursts or their age separately.
     pub fn throughput() -> Self {
         Self { delivery_fairness: 0.0, decode_age_price: 0.0, ..Self::default() }
+    }
+
+    /// Server-serving default policy: enables optimistic full-width speculative
+    /// drafting at low per-replica concurrency (`active_decode <= 2`) while keeping
+    /// full adaptive verification at `C >= 3`.
+    pub fn with_low_c_full_draft(mut self, enabled: bool) -> Self {
+        self.mtp_low_c_full_draft = enabled;
+        self
     }
 }
 
@@ -242,6 +258,9 @@ impl RequestScheduler {
         }
         if !policy.adaptive_verification_alpha.is_finite() || policy.adaptive_verification_alpha <= 0.0 {
             return Err("adaptive verification alpha must be finite and greater than zero".into());
+        }
+        if policy.mtp_low_c_full_draft && policy.mtp_low_c_max_active == 0 {
+            return Err("mtp low-concurrency max active must be at least 1 when full draft is enabled".into());
         }
         if !policy.output_token_value.is_finite()
             || policy.output_token_value <= 0.0
@@ -2173,7 +2192,10 @@ impl RequestScheduler {
                 return self.available_plan(candidate, &values, age_price, log_scale, PlanOrigin::RefreshStart(target));
             }
         }
-        if self.refresh.acceptance_ready() && self.speculative_fixed_width.is_none() {
+        if self.refresh.acceptance_ready()
+            && self.speculative_fixed_width.is_none()
+            && !self.low_c_full_draft_active()
+        {
             if let Some(candidate) = self.acceptance_probe(ordinary, &values, age_price) {
                 return self.available_plan(candidate, &values, age_price, log_scale, PlanOrigin::AcceptanceStart(ordinary.duration_ns));
             }

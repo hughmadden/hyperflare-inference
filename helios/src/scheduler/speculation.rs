@@ -8,6 +8,28 @@
 
 use crate::Result;
 
+/// Default policy for optimistic full-width drafting at low active decode concurrency.
+pub const DEFAULT_LOW_C_FULL_DRAFT: bool = true;
+/// Maximum concurrent active decode streams per replica that hold full speculative width.
+pub const DEFAULT_LOW_C_MAX_ACTIVE: usize = 2;
+/// Floor on cross-request seeded per-step conditional probability so a low-acceptance
+/// workload (e.g. a Prose burst) never poisons a newly admitted request below neutral.
+pub(super) const SEEDED_NEUTRAL_CONDITIONAL_FLOOR: f64 = 0.5;
+/// Lightweight initial evidence weight for cross-request population seeds so the
+/// request's own first 1-2 observed rounds rapidly override any prior workload shift.
+pub(super) const SEEDED_PRIOR_WEIGHT: f64 = 0.5;
+
+/// Whether low-concurrency full-width drafting should hold full speculative width
+/// for `active_decode` concurrent decoding requests on this replica.
+pub fn use_low_c_full_draft(
+    enabled: bool,
+    max_active: usize,
+    active_decode: usize,
+    fixed_width: Option<usize>,
+) -> bool {
+    enabled && fixed_width.is_none() && active_decode >= 1 && active_decode <= max_active
+}
+
 pub fn graph_catalog(
     batches: &[usize],
     widths: &[usize],
@@ -52,7 +74,13 @@ pub(super) struct PrefixEstimate {
 }
 impl PrefixEstimate {
     pub fn new(mean: f64, generated: u32) -> Self {
-        Self { mean, weight: 2.0, observed_at: generated }
+        Self::with_weight(mean, 2.0, generated)
+    }
+
+    pub fn with_weight(mean: f64, weight: f64, generated: u32) -> Self {
+        debug_assert!(mean.is_finite() && (0.0..=1.0).contains(&mean));
+        debug_assert!(weight.is_finite() && weight > 0.0);
+        Self { mean, weight, observed_at: generated }
     }
 
     pub fn weight_at(&self, generated: u32) -> f64 {
@@ -107,6 +135,7 @@ impl AcceptanceProfile {
     }
 
     /// Starts the acceptance estimates from the cumulative prefix survival that earlier requests observed.
+    #[cfg(test)]
     pub(super) fn seeded(token_capacity: usize, population: &[f32]) -> Self {
         debug_assert_eq!(population.len(), token_capacity - 1);
         let mut profile = Self::new(token_capacity);
@@ -115,6 +144,24 @@ impl AcceptanceProfile {
             let target = f64::from(mean).clamp(0.0, prev);
             let conditional = if prev > 1e-6 { (target / prev).clamp(0.0, 1.0) } else { 0.0 };
             *estimate = PrefixEstimate::new(conditional, 0);
+            prev = target;
+        }
+        profile
+    }
+
+    /// Seeds a newly admitted request from the population curve without allowing a prior
+    /// low-acceptance workload (such as a Prose sweep) to poison its conditional steps below
+    /// the neutral geometric baseline, and uses a lightweight prior weight (`SEEDED_PRIOR_WEIGHT`)
+    /// so the request's own early rounds adapt immediately.
+    pub(super) fn seeded_for_request(token_capacity: usize, population: &[f32]) -> Self {
+        debug_assert_eq!(population.len(), token_capacity - 1);
+        let mut profile = Self::new(token_capacity);
+        let mut prev = 1.0f64;
+        for (estimate, &mean) in profile.steps.iter_mut().zip(population) {
+            let target = f64::from(mean).clamp(0.0, prev);
+            let raw_conditional = if prev > 1e-6 { (target / prev).clamp(0.0, 1.0) } else { 0.0 };
+            let conditional = raw_conditional.max(SEEDED_NEUTRAL_CONDITIONAL_FLOOR);
+            *estimate = PrefixEstimate::with_weight(conditional, SEEDED_PRIOR_WEIGHT, 0);
             prev = target;
         }
         profile
@@ -290,5 +337,410 @@ fn acceptance_profiles_follow_core_capacity() {
         profile.observe(0, capacity - 1, capacity - 1, false, None);
         assert_eq!(profile.rounds(), u64::from(capacity > 1));
         assert!(profile.prefix_probability(capacity - 1).is_none());
+    }
+}
+
+#[cfg(test)]
+mod low_c_and_poisoning_tests {
+    use super::*;
+    use crate::execution::{ExecutionTiming, GraphDescriptor, PrefixAllocation, SamplingMode, TokenVector};
+    use crate::scheduler::{
+        CompletionRecord, Fence, GraphKind, PolicyConfig, RequestHandle, RequestScheduler,
+        RequestSpec, SchedulerCapabilities, SchedulerLimits,
+    };
+
+    const MS: u64 = 1_000_000;
+
+    fn gpu_time(ns: u64) -> ExecutionTiming {
+        let mut gpu_ns = [None; 16];
+        gpu_ns[0] = Some(ns);
+        ExecutionTiming { gpu_ns, wall_ns: ns, ..Default::default() }
+    }
+
+    fn build_scheduler(max_active: usize, gpu_confidence: bool) -> RequestScheduler {
+        let slots = max_active.next_power_of_two();
+        let mut s = RequestScheduler::new(
+            [9; 32],
+            SchedulerLimits {
+                max_active,
+                request_slots: slots,
+                max_sequence_tokens: 8192,
+                prefill_chunk_size: 512,
+                pages: (max_active * 16).max(256) as u32,
+                snapshots: (max_active * 4).max(32) as u32,
+            },
+            SchedulerCapabilities {
+                completion_token_capacity: 8,
+                vocabulary: 1024,
+                page_tokens: 64,
+                vision: crate::model::VisionCapabilities::disabled(),
+                draft_pages_per_request: 0,
+                completion_inputs: vec![],
+                speculative_allocations: vec![],
+                state_rows_per_request: None,
+            },
+        )
+        .unwrap();
+        s.configure_policy(PolicyConfig::default().with_low_c_full_draft(true))
+            .unwrap();
+        let widths: Vec<usize> = (1..=8).collect();
+        s.enable_speculation(&widths).unwrap();
+
+        let mut graphs = Vec::new();
+        let mut handle = 1usize;
+        let mut batches = vec![1usize];
+        let mut b = 2usize;
+        while b <= slots {
+            batches.push(b);
+            b *= 2;
+        }
+        for &batch in &batches {
+            for kind in [GraphKind::Init, GraphKind::Restore, GraphKind::Snapshot, GraphKind::Resume, GraphKind::Decode] {
+                graphs.push(GraphDescriptor {
+                    variant: String::new(),
+                    name: format!("{kind:?}-b{batch}"),
+                    kind,
+                    sampling_mode: SamplingMode::General,
+                    confidence_width: 0,
+                    draft_tokens: 0,
+                    handle,
+                    batch_capacity: batch,
+                    token_capacity: 1,
+                    packed_token_capacity: 0,
+                    prefill_capacity: 0,
+                    estimated_duration_ns: if kind == GraphKind::Decode { 7 * MS } else { MS / 10 },
+                    input_bindings: vec![],
+                    tuned_bindings: vec![],
+                });
+                handle += 1;
+            }
+        }
+        for cap in [64usize, 128, 256, 512] {
+            graphs.push(GraphDescriptor {
+                variant: String::new(),
+                name: format!("prefill-{cap}"),
+                kind: GraphKind::Prefill,
+                sampling_mode: SamplingMode::General,
+                confidence_width: 0,
+                draft_tokens: 0,
+                handle,
+                batch_capacity: 1,
+                token_capacity: cap,
+                packed_token_capacity: 0,
+                prefill_capacity: 0,
+                estimated_duration_ns: MS,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+            });
+            handle += 1;
+        }
+
+        // Realistic SM89 2x/8x 4090 D Qwen4 HX6/HX8 speculative round timings:
+        // B=1: 6.8 ms (W=1) .. 9.6 ms (W=8); higher batches scale with active rows so
+        // at C=16..64 adaptive verification cleanly prefers W=1..2 on low acceptance.
+        let mut allocs = Vec::new();
+        for &batch in &batches {
+            for &width in &widths {
+                let ns = match batch {
+                    1 => 6_800_000 + (width as u64 - 1) * 400_000,
+                    2 => 7_400_000 + (width as u64 - 1) * 550_000,
+                    4 => 8_500_000 + (width as u64 - 1) * 900_000,
+                    8 => 10_000_000 + (width as u64 - 1) * 1_600_000,
+                    16 => 12_000_000 + (width as u64 - 1) * 3_200_000,
+                    32 => 16_000_000 + (width as u64 - 1) * 6_000_000,
+                    _ => 22_000_000 + (width as u64 - 1) * 11_000_000,
+                };
+                let drafts = width - 1;
+                let packed = batch * width;
+                let conf_w = if gpu_confidence && drafts > 0 { drafts } else { 0 };
+                graphs.push(GraphDescriptor {
+                    variant: String::new(),
+                    name: format!("spec-b{batch}-w{width}"),
+                    kind: GraphKind::Speculative,
+                    sampling_mode: SamplingMode::General,
+                    confidence_width: conf_w,
+                    draft_tokens: drafts,
+                    handle,
+                    batch_capacity: batch,
+                    token_capacity: width,
+                    packed_token_capacity: packed,
+                    prefill_capacity: 0,
+                    estimated_duration_ns: ns,
+                    input_bindings: vec![],
+                    tuned_bindings: vec![],
+                });
+                handle += 1;
+                if drafts > 0 {
+                    allocs.push((
+                        batch,
+                        drafts,
+                        width,
+                        packed,
+                        if gpu_confidence {
+                            PrefixAllocation::Gpu
+                        } else {
+                            PrefixAllocation::Host
+                        },
+                    ));
+                }
+            }
+        }
+        s.measured_graph_durations(&graphs).unwrap();
+        s.capabilities.speculative_allocations = allocs;
+        s
+    }
+
+    fn admit_ready(s: &mut RequestScheduler, id: u32, max_new_tokens: u32) -> RequestHandle {
+        let h = s
+            .admit(RequestSpec {
+                prompt: vec![id; 64],
+                message_boundaries: vec![],
+                conditioning: vec![],
+                max_new_tokens,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+            })
+            .unwrap();
+        let req = s.request_mut(h).unwrap();
+        req.phase = crate::scheduler::RequestPhase::Decode;
+        req.consumed_tokens = 64;
+        req.scheduled_consumed = 64;
+        req.generated_tokens = 1;
+        h
+    }
+
+    fn run_spec_round(
+        s: &mut RequestScheduler,
+        p_step: f64,
+        gpu_confidence: bool,
+    ) -> (usize, usize) {
+        let plan = s.plan().unwrap();
+        assert_eq!(plan.kind, GraphKind::Speculative);
+        let fence = Fence(s.submitted.0 + 1);
+        s.commit(&plan, fence).unwrap();
+        let dur = plan.estimated_duration_ns();
+        s.advance_to(s.now_ns + dur).unwrap();
+
+        let slots = s.limits.request_capacity();
+        let mut records = vec![CompletionRecord::default(); slots];
+        let mut survival = vec![vec![-1.0f32; 7]; slots];
+        let mut confidence = vec![vec![0.0f32; 7]; plan.batch_capacity];
+
+        let mut total_width = 0usize;
+        let lane_count = plan.lanes.len();
+        for (row, lane) in plan.lanes.iter().enumerate() {
+            let req = s.request(lane.request).unwrap();
+            let offered = lane.tokens.saturating_sub(1);
+            total_width += lane.tokens;
+
+            // Expected accepted count for deterministic p_step geometric chain.
+            let mut expected_acc = 0.0f64;
+            let mut surv = 1.0f64;
+            for d in 0..offered {
+                surv *= p_step;
+                expected_acc += surv;
+                survival[lane.request.slot as usize][d] = surv as f32;
+                confidence[row][d] = p_step as f32;
+            }
+            let remaining_budget = (req.max_new_tokens - req.generated_tokens) as usize;
+            let accepted = (expected_acc.round() as usize).min(offered).min(remaining_budget.saturating_sub(1));
+            let rejected = accepted < offered && (accepted + 1) <= remaining_budget;
+            let emitted = (accepted + usize::from(rejected || accepted == offered)).min(remaining_budget).max(1);
+            let new_generated = req.generated_tokens as i64 + emitted as i64;
+            let finished = new_generated >= req.max_new_tokens as i64;
+
+            let mut tokens = vec![-1i64; 8];
+            for item in tokens.iter_mut().take(emitted) {
+                *item = 42;
+            }
+            records[lane.request.slot as usize] = CompletionRecord {
+                generation: lane.request.generation as i64,
+                submission_sequence: fence.0 as i64,
+                consumed_tokens: req.consumed_tokens as i64 + emitted as i64,
+                generated_tokens: new_generated,
+                token_id: tokens[0],
+                status: if finished { 2 } else { 1 },
+                error_code: 0,
+                vector: Some(TokenVector {
+                    verification_width: lane.tokens as i64,
+                    offered_drafts: offered as i64,
+                    accepted_drafts: accepted as i64,
+                    emitted_count: emitted as i64,
+                    draft_cache_consumed: -1,
+                    tokens,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+        }
+
+        let output = if gpu_confidence && plan.draft_tokens > 0 {
+            s.complete_packed_round_with_survival(
+                fence,
+                &records,
+                gpu_time(dur),
+                &confidence,
+                Some(&survival),
+            )
+            .unwrap()
+        } else {
+            s.complete_with_survival(fence, &records, gpu_time(dur), Some(&survival))
+                .unwrap()
+        };
+        for tok in output {
+            let _ = s.published_output(tok.request, fence);
+        }
+        (plan.token_capacity, total_width / lane_count.max(1))
+    }
+
+    #[test]
+    fn seeded_for_request_blocks_prose_poisoning_and_adapts_quickly() {
+        // Prose burst with tau ~ 1.72 (conditional steps well below 0.5).
+        let prose_pop = [0.42f32, 0.15, 0.05, 0.015, 0.004, 0.001, 0.0003];
+        let mut profile = AcceptanceProfile::seeded_for_request(8, &prose_pop);
+        // Must never poison below neutral 0.5^k baseline.
+        for depth in 0..7 {
+            let neutral = 0.5f64.powi(depth as i32 + 1);
+            assert!(
+                (profile.prefix_probability(depth).unwrap() - neutral).abs() < 1e-12,
+                "depth {depth}: poisoned below neutral"
+            );
+        }
+        // Lightweight prior adapts immediately on Code rounds (p_accept = 0.85),
+        // dramatically outpacing the poisoned heavy-weight prior.
+        let mut legacy_poisoned = AcceptanceProfile::seeded(8, &prose_pop);
+        let code_survival: [f32; 7] = std::array::from_fn(|d| 0.85f32.powi(d as i32 + 1));
+        for r in 1..=2u32 {
+            profile.observe(r * 6, 7, 5, true, Some(&code_survival));
+            legacy_poisoned.observe(r * 6, 7, 5, true, Some(&code_survival));
+        }
+        assert!(
+            profile.expected_tokens(8) > 3.7
+                && profile.expected_tokens(8) > legacy_poisoned.expected_tokens(8) + 0.9,
+            "expected fast convergence to Code acceptance (>3.7 and >+0.9 vs poisoned {}), got {}",
+            legacy_poisoned.expected_tokens(8),
+            profile.expected_tokens(8)
+        );
+        for r in 3..=4u32 {
+            profile.observe(r * 6, 7, 5, true, Some(&code_survival));
+        }
+        assert!(
+            profile.expected_tokens(8) > 4.2,
+            "expected >4.2 after 4 Code rounds, got {}",
+            profile.expected_tokens(8)
+        );
+
+        // High-acceptance warm prior (> 0.5 conditional) is still preserved cleanly.
+        let high_pop: [f32; 7] = std::array::from_fn(|d| 0.90f32.powi(d as i32 + 1));
+        let warm = AcceptanceProfile::seeded_for_request(8, &high_pop);
+        for depth in 0..7 {
+            assert!(
+                (warm.prefix_probability(depth).unwrap() - f64::from(high_pop[depth])).abs() < 1e-6,
+                "depth {depth}: high warm prior should be preserved"
+            );
+        }
+    }
+
+    #[test]
+    fn prose_sweep_followed_by_code_c1_starts_full_w8_and_achieves_high_w_eff() {
+        for gpu_confidence in [false, true] {
+            let mut s = build_scheduler(16, gpu_confidence);
+            // Phase 1: Prose C=16 sweep (tau ~ 2.0, p_step = 0.50 -> sum 0.5^k = 1.0 -> tau=2.0,
+            // plus lower-acceptance Prose p_step = 0.42) poisoning population prior.
+            let prose_handles: Vec<_> = (0..16).map(|i| admit_ready(&mut s, i + 1, 256)).collect();
+            for _ in 0..24 {
+                run_spec_round(&mut s, 0.42, gpu_confidence);
+            }
+            for h in prose_handles {
+                s.cancel(h).unwrap();
+            }
+
+            // Phase 2: Immediately admit Code C=1 request (p_accept = 0.85, 256 tokens).
+            let code = admit_ready(&mut s, 100, 256);
+            let mut widths = Vec::new();
+            while s.request(code).is_ok_and(|r| r.phase == crate::scheduler::RequestPhase::Decode) {
+                let (w_cap, w_lane) = run_spec_round(&mut s, 0.85, gpu_confidence);
+                widths.push((w_cap, w_lane));
+                if widths.len() > 100 {
+                    break;
+                }
+            }
+            assert!(!widths.is_empty());
+            assert_eq!(
+                widths[0].0, 8,
+                "gpu_confidence={gpu_confidence}: Code C=1 round 1 must start at full W=8, got {}",
+                widths[0].0
+            );
+            let mean_w_eff =
+                widths.iter().map(|&(_, wl)| wl as f64).sum::<f64>() / widths.len() as f64;
+            assert!(
+                mean_w_eff >= 7.0,
+                "gpu_confidence={gpu_confidence}: Code C=1 W_eff must be >= 7.0 (not throttled to 2.25), got {mean_w_eff:.2}"
+            );
+            let _ = s.cancel(code);
+
+            // Phase 3: C=2 (applies identically to 2x4090D TP2 and 8x4090D DP2xTP4 per-replica C<=2)
+            // also holds full W=8 for both active decoders.
+            let c2_a = admit_ready(&mut s, 201, 256);
+            let c2_b = admit_ready(&mut s, 202, 256);
+            let plan = s.plan().unwrap();
+            assert_eq!(plan.kind, GraphKind::Speculative);
+            assert_eq!(
+                (plan.batch_capacity, plan.token_capacity, plan.lanes.len()),
+                (2, 8, 2),
+                "gpu_confidence={gpu_confidence}: per-replica C=2 must hold full W=8"
+            );
+            assert!(plan.lanes.iter().all(|l| l.tokens == 8));
+            s.cancel(c2_a).unwrap();
+            s.cancel(c2_b).unwrap();
+        }
+    }
+
+    #[test]
+    fn high_concurrency_c16_to_c64_adapts_cleanly_without_low_c_override() {
+        for concurrency in [16usize, 64usize] {
+            let mut s = build_scheduler(concurrency, false);
+            let handles: Vec<_> = (0..concurrency)
+                .map(|i| admit_ready(&mut s, i as u32 + 1, 256))
+                .collect();
+
+            // At C >= 3 (here C=16 and C=64), low-C full draft MUST be inactive so
+            // adaptive verification picks optimal narrow widths under low acceptance.
+            assert!(!s.low_c_full_draft_active());
+
+            // Feed low-acceptance Prose rounds (p_step = 0.25 -> tau ~ 1.33).
+            for _ in 0..8 {
+                run_spec_round(&mut s, 0.25, false);
+            }
+            let low_plan = s.plan().unwrap();
+            assert_eq!(low_plan.kind, GraphKind::Speculative);
+            assert!(
+                low_plan.token_capacity <= 2,
+                "C={concurrency}: low-acceptance high-C should adapt down to W<=2, got W={}",
+                low_plan.token_capacity
+            );
+
+            // When high-acceptance Code arrives at high concurrency, adaptive verification
+            // scales back up cleanly.
+            for &h in &handles {
+                let surv: [f32; 7] = std::array::from_fn(|d| 0.92f32.powi(d as i32 + 1));
+                for _ in 0..16 {
+                    s.request_mut(h)
+                        .unwrap()
+                        .acceptance
+                        .observe(64, 7, 6, true, Some(&surv));
+                }
+            }
+            let high_plan = s.plan().unwrap();
+            assert_eq!(high_plan.kind, GraphKind::Speculative);
+            assert!(
+                high_plan.token_capacity > low_plan.token_capacity,
+                "C={concurrency}: high-acceptance high-C must scale width above low-acceptance ({} vs {})",
+                high_plan.token_capacity,
+                low_plan.token_capacity
+            );
+        }
     }
 }

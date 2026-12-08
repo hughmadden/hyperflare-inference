@@ -2315,7 +2315,7 @@ impl RequestScheduler {
             acceptance: if self.gpu_confidence() {
                 speculation::AcceptanceProfile::new(self.capabilities.completion_token_capacity)
             } else {
-                speculation::AcceptanceProfile::seeded(
+                speculation::AcceptanceProfile::seeded_for_request(
                     self.capabilities.completion_token_capacity,
                     &self.forecasts_for(variant).population,
                 )

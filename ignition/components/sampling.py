@@ -25,6 +25,7 @@ from .flashinfer_sampling import (
     filter_probabilities_out,
     probability_filter_workspace,
     sample_probabilities_out,
+    top_k_row_states_workspace_size,
 )
 from ignition.preparation.persistent import persistent_copy, persistent_empty
 from ignition.preparation.scratch import bind_scratch
@@ -558,7 +559,8 @@ class PreparedSampling:
              self.packed_min_p, self.state.vocab_size, 1024), self._grid,
             num_warps=4, enable_fp_fusion=False)
         self.scratch_tensors["flashinfer_top_k_row_states"] = torch.zeros(
-            1024 * 1024, dtype=torch.uint8, device=self.logits.device)
+            top_k_row_states_workspace_size(self._rows, self.state.vocab_size, self.logits.device),
+            dtype=torch.uint8, device=self.logits.device)
         self.scratch_tensors["flashinfer_softmax_workspace"] = torch.empty(
             1024 * 1024, dtype=torch.uint8, device=self.logits.device)
         self.scratch_tensors["flashinfer_top_p_workspace"] = probability_filter_workspace(

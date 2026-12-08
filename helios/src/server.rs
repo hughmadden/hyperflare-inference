@@ -144,7 +144,8 @@ impl Default for ServerConfig {
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
-            scheduling_policy: crate::scheduler::PolicyConfig::default(),
+            scheduling_policy: crate::scheduler::PolicyConfig::default()
+                .with_low_c_full_draft(crate::scheduler::speculation::DEFAULT_LOW_C_FULL_DRAFT),
         }
     }
 }

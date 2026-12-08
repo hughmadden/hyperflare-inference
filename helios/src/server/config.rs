@@ -317,7 +317,8 @@ impl Bootstrap {
             Some(Value::String(value)) if value == "balanced" => crate::scheduler::PolicyConfig::default(),
             Some(Value::String(value)) if value == "throughput" => crate::scheduler::PolicyConfig::throughput(),
             Some(_) => return Err("scheduler_policy must be balanced or throughput".into()),
-        };
+        }
+        .with_low_c_full_draft(crate::scheduler::speculation::DEFAULT_LOW_C_FULL_DRAFT);
         for (name, coefficient) in [
             ("scheduler_terminal_value", &mut scheduling_policy.terminal_value),
             ("scheduler_terminal_age_price", &mut scheduling_policy.terminal_age_price),
@@ -337,6 +338,37 @@ impl Bootstrap {
             scheduling_policy.adaptive_verification_alpha = value.as_f64()
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .ok_or("adaptive verification alpha must be finite and greater than zero")?;
+        }
+        if let Some(value) = object.get("mtp_low_c_full_draft") {
+            scheduling_policy.mtp_low_c_full_draft = value
+                .as_bool()
+                .ok_or("mtp_low_c_full_draft must be a boolean")?;
+        } else if let Ok(raw) = std::env::var("FLARE_MTP_LOW_C_FULL_DRAFT") {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => scheduling_policy.mtp_low_c_full_draft = true,
+                "0" | "false" | "no" | "off" => scheduling_policy.mtp_low_c_full_draft = false,
+                _ => {
+                    return Err(
+                        "FLARE_MTP_LOW_C_FULL_DRAFT must be a boolean (true/false/1/0)".into(),
+                    );
+                }
+            }
+        }
+        if let Some(value) = object.get("mtp_low_c_max_active") {
+            let max_active = value
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|&v| v >= 1)
+                .ok_or("mtp_low_c_max_active must be a positive integer")?;
+            scheduling_policy.mtp_low_c_max_active = max_active;
+        } else if let Ok(raw) = std::env::var("FLARE_MTP_LOW_C_MAX_ACTIVE") {
+            let max_active = raw
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|&v| v >= 1)
+                .ok_or("FLARE_MTP_LOW_C_MAX_ACTIVE must be a positive integer")?;
+            scheduling_policy.mtp_low_c_max_active = max_active;
         }
         let server = ServerConfig {
             log_to_stderr: true,
@@ -737,10 +769,38 @@ mod tests {
         let loaded = Bootstrap::load(&legacy.to_string(), &manifest).unwrap();
         assert_eq!(loaded.frontend.prompt_encoder(), PromptEncoder::Jinja);
         assert_eq!(loaded.server.scheduling_policy.adaptive_verification_alpha, 1.0);
+        assert!(loaded.server.scheduling_policy.mtp_low_c_full_draft);
+        assert_eq!(loaded.server.scheduling_policy.mtp_low_c_max_active, 2);
         for preference in ["balanced", "throughput"] {
             let mut configured = legacy.clone();
             configured["scheduler_policy"] = preference.into();
             let defaults = Bootstrap::load(&configured.to_string(), &manifest).unwrap();
+            assert!(defaults.server.scheduling_policy.mtp_low_c_full_draft);
+            assert_eq!(defaults.server.scheduling_policy.mtp_low_c_max_active, 2);
+            for flag in [false, true] {
+                let mut overrides = configured.clone();
+                overrides["mtp_low_c_full_draft"] = flag.into();
+                let loaded = Bootstrap::load(&overrides.to_string(), &manifest).unwrap();
+                assert_eq!(loaded.server.scheduling_policy.mtp_low_c_full_draft, flag);
+            }
+            for invalid in [json!(1), json!("true"), json!(null)] {
+                let mut overrides = configured.clone();
+                overrides["mtp_low_c_full_draft"] = invalid;
+                assert!(Bootstrap::load(&overrides.to_string(), &manifest).err().unwrap()
+                    .to_string().contains("mtp_low_c_full_draft"));
+            }
+            for max_active in [1usize, 2, 4] {
+                let mut overrides = configured.clone();
+                overrides["mtp_low_c_max_active"] = max_active.into();
+                let loaded = Bootstrap::load(&overrides.to_string(), &manifest).unwrap();
+                assert_eq!(loaded.server.scheduling_policy.mtp_low_c_max_active, max_active);
+            }
+            for invalid in [json!(0), json!(-1), json!("2"), json!(null)] {
+                let mut overrides = configured.clone();
+                overrides["mtp_low_c_max_active"] = invalid;
+                assert!(Bootstrap::load(&overrides.to_string(), &manifest).err().unwrap()
+                    .to_string().contains("mtp_low_c_max_active"));
+            }
             assert_eq!(defaults.server.scheduling_policy.terminal_value, 256.0);
             assert_eq!(defaults.server.scheduling_policy.terminal_age_price, 1.0);
             assert_eq!(defaults.server.scheduling_policy.checkpoint_extra_work_fraction, 0.05);

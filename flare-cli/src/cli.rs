@@ -1051,6 +1051,26 @@ pub struct ServingOptions {
         help_heading = "Advanced speculation options")]
     pub mtp_adaptive_verification_alpha: Option<f64>,
 
+    /// Hold full captured draft width at low active concurrency (per-replica C <= max-active) [default: true].
+    #[arg(
+        long,
+        overrides_with = "no_mtp_low_c_full_draft",
+        help_heading = "Advanced speculation options"
+    )]
+    pub mtp_low_c_full_draft: bool,
+
+    /// Disable low-concurrency full-draft width policy and always adapt from C=1.
+    #[arg(
+        long,
+        overrides_with = "mtp_low_c_full_draft",
+        help_heading = "Advanced speculation options"
+    )]
+    pub no_mtp_low_c_full_draft: bool,
+
+    /// Maximum per-replica active decode requests that hold full draft width when low-C full draft is enabled [default: 2].
+    #[arg(long, value_name = "N", help_heading = "Advanced speculation options")]
+    pub mtp_low_c_max_active: Option<NonZeroUsize>,
+
     /// Compress prefix checkpoints at the VRAM <-> DRAM boundary on CPU (`ZKV1`) or GPU (`GKV1`) [default: prefix_cache.compression, else off].
     #[arg(
         long,
@@ -1224,6 +1244,15 @@ impl ServingOptions {
                 "--mtp-adaptive-verification-alpha".into(),
                 alpha.to_string(),
             ]);
+        }
+        if self.mtp_low_c_full_draft {
+            options.push("--mtp-low-c-full-draft".into());
+        }
+        if self.no_mtp_low_c_full_draft {
+            options.push("--no-mtp-low-c-full-draft".into());
+        }
+        if let Some(n) = self.mtp_low_c_max_active {
+            options.extend(["--mtp-low-c-max-active".into(), n.to_string()]);
         }
         if let Some(storage) = self.embedding_table_storage {
             options.extend([

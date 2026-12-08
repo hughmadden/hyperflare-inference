@@ -283,7 +283,18 @@ impl Forecast {
     fn new(request: RequestHandle, prior: &[f32], generated: u32) -> Self {
         Self {
             request,
-            prefixes: prior.iter().map(|&p| speculation::PrefixEstimate::new(f64::from(p), generated)).collect(),
+            prefixes: prior
+                .iter()
+                .enumerate()
+                .map(|(depth, &p)| {
+                    let neutral = 0.5f64.powi(depth as i32 + 1);
+                    speculation::PrefixEstimate::with_weight(
+                        f64::from(p).max(neutral).clamp(0.0, 1.0),
+                        speculation::SEEDED_PRIOR_WEIGHT,
+                        generated,
+                    )
+                })
+                .collect(),
             calibration: vec![RequestCalibration::new(generated); prior.len()],
         }
     }
@@ -827,12 +838,74 @@ impl RequestScheduler {
             rate: ValueRate::new(shape.nanos, value, age), feedback: false })
     }
 
+    /// Number of live requests on this replica currently in active decode/resume phases.
+    pub(super) fn active_decode_count(&self) -> usize {
+        self.slots
+            .iter()
+            .filter_map(|entry| entry.request.as_ref())
+            .filter(|r| matches!(r.phase, RequestPhase::Decode | RequestPhase::Resume))
+            .count()
+    }
+
+    /// Whether optimistic low-concurrency full-width drafting is active on this replica.
+    /// Applies identically on single-replica TP2 (2x 4090 D) and per-replica DP2xTP4 (8x 4090 D).
+    pub(super) fn low_c_full_draft_active(&self) -> bool {
+        speculation::use_low_c_full_draft(
+            self.policy.mtp_low_c_full_draft,
+            self.policy.mtp_low_c_max_active,
+            self.active_decode_count(),
+            self.speculative_fixed_width,
+        )
+    }
+
     pub(super) fn packed_round_candidates(&self, output: &mut Vec<Candidate>,
         values: &[LaneValue; REQUEST_LANES], age: f64, optimistic: bool) {
         let available: Vec<_> = self.slots.iter().enumerate().filter_map(|(slot, entry)| {
             let request = entry.request.as_ref()?;
             (request.phase == RequestPhase::Decode && self.eligible(request) && self.variant_speculative(request.variant)).then_some(slot)
         }).collect();
+        let low_c_full = !optimistic && self.low_c_full_draft_active();
+        // Keyed by (variant, served_lanes) so low-C full-draft never drops a multi-lane
+        // batch shape in favor of a smaller-batch shape serving fewer active decoders.
+        let mut low_c_target: HashMap<(Option<u16>, usize), usize> = HashMap::new();
+        if low_c_full {
+            for shape in self.costs.packed_round_shapes() {
+                let v_idx = shape.variant.unwrap_or(0);
+                if shape.batch > self.limits.request_slots
+                    || !self.speculative_widths_for_variant(v_idx, shape.batch).contains(&shape.width)
+                {
+                    continue;
+                }
+                let mut lane_caps: Vec<usize> = available
+                    .iter()
+                    .copied()
+                    .filter(|&slot| {
+                        shape
+                            .variant
+                            .is_none_or(|v| self.slots[slot].request.as_ref().unwrap().variant == v)
+                    })
+                    .map(|slot| {
+                        let req = self.slots[slot].request.as_ref().unwrap();
+                        self.speculative_tokens(req, shape.width.min(shape.drafts + 1))
+                    })
+                    .filter(|&len| len > 0)
+                    .collect();
+                if lane_caps.is_empty() {
+                    continue;
+                }
+                lane_caps.sort_unstable_by(|a, b| b.cmp(a));
+                let served = shape.batch.min(lane_caps.len());
+                let achievable = lane_caps
+                    .into_iter()
+                    .take(served)
+                    .sum::<usize>()
+                    .min(shape.tokens);
+                low_c_target
+                    .entry((shape.variant, served))
+                    .and_modify(|best| *best = (*best).max(achievable))
+                    .or_insert(achievable);
+            }
+        }
         let mut forecasts = HashMap::new();
         let mut fixed_prefixes = HashMap::new();
         let mut host_rankings = HashMap::new();
@@ -851,6 +924,29 @@ impl RequestScheduler {
             }));
             if shape_available.is_empty() {
                 continue;
+            }
+            if low_c_full {
+                let mut lane_caps: Vec<usize> = shape_available
+                    .iter()
+                    .copied()
+                    .map(|slot| {
+                        let req = self.slots[slot].request.as_ref().unwrap();
+                        self.speculative_tokens(req, shape.width.min(shape.drafts + 1))
+                    })
+                    .filter(|&len| len > 0)
+                    .collect();
+                lane_caps.sort_unstable_by(|a, b| b.cmp(a));
+                let served = shape.batch.min(lane_caps.len());
+                if let Some(&target_tokens) = low_c_target.get(&(shape.variant, served)) {
+                    let achievable = lane_caps
+                        .into_iter()
+                        .take(served)
+                        .sum::<usize>()
+                        .min(shape.tokens);
+                    if achievable < target_tokens {
+                        continue;
+                    }
+                }
             }
             if self.speculative_fixed_width.is_some()
                 && !self.gpu_prefix_allocation(shape.batch, shape.drafts, shape.width, shape.tokens) {

@@ -347,6 +347,14 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if let Some(alpha) = args.serving.mtp_adaptive_verification_alpha {
         config["mtp_adaptive_verification_alpha"] = alpha.into();
     }
+    if args.serving.mtp_low_c_full_draft {
+        config["mtp_low_c_full_draft"] = true.into();
+    } else if args.serving.no_mtp_low_c_full_draft {
+        config["mtp_low_c_full_draft"] = false.into();
+    }
+    if let Some(max_active) = args.serving.mtp_low_c_max_active {
+        config["mtp_low_c_max_active"] = max_active.get().into();
+    }
     config["scheduler_policy"] = args.scheduler_policy.into();
     if let Some(value) = args.scheduler_terminal_value {
         config["scheduler_terminal_value"] = value.into();

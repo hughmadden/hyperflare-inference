@@ -37,6 +37,15 @@ def linear_format(layers, prefix):
         return algo.lower()
     if algo == "FP8" and entry.get("group_size") is None and entry.get("weight_scale_encoding") is None:
         return "tensor_fp8"
+    if algo == "PLAIN8":
+        block = entry.get("weight_block_size")
+        gs = entry.get("group_size")
+        if (gs not in (128, -1)
+                or entry.get("rht_block_size", 1) != 1
+                or (block is not None and ((gs == 128 and block != [1, 128]) or (gs == -1 and block != [1, -1])))
+                or entry.get("weight_scale_encoding") is not None):
+            raise ValueError(f"{prefix}: unsupported PLAIN8 quantization {entry!r}")
+        return "plain8"
     if algo == "HEXINT8":
         block = entry.get("weight_block_size")
         if (entry.get("group_size") != 128
