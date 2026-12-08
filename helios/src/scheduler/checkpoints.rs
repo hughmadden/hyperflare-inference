@@ -655,7 +655,7 @@ impl RequestScheduler {
         let terminal_window = if request.prompt_logprobs {
             0
         } else {
-            self.terminal_prefill_window()
+            self.terminal_prefill_window_for(request.variant)
         };
         let fraction = self.policy.checkpoint_extra_work_fraction;
         let keep_raw = match Self::anchor_split_ns(
@@ -723,7 +723,7 @@ impl RequestScheduler {
         let terminal_window = if request.prompt_logprobs {
             0
         } else {
-            self.terminal_prefill_window()
+            self.terminal_prefill_window_for(request.variant)
         };
         if accounting.initial_prefill_ns.is_none() {
             accounting.initial_prefill_ns = Self::interval_prefill_ns(

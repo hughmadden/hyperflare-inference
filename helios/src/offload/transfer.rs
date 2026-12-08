@@ -31,10 +31,10 @@
 
 use std::{
     cell::Cell,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{
-        Arc,
-        mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError},
+        Arc, Condvar, Mutex,
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, TrySendError},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -68,8 +68,125 @@ pub struct Transfers {
     pending: HashMap<(JobId, u32), Pending>,
 }
 
+struct RankQueueState {
+    in_queue: VecDeque<Job>,
+    out_queue: VecDeque<Job>,
+    senders_closed: bool,
+    receiver_closed: bool,
+}
+
+struct RankQueue {
+    capacity: usize,
+    state: Mutex<RankQueueState>,
+    changed: Condvar,
+}
+
+/// Bounded per-rank job sender that prioritizes foreground [`Direction::In`]
+/// restores strictly ahead of background [`Direction::Out`] evictions while
+/// preserving FIFO order within each direction and [`QUEUE_DEPTH`] backpressure.
+struct RankJobSender {
+    queue: Arc<RankQueue>,
+}
+
+struct RankJobReceiver {
+    queue: Arc<RankQueue>,
+}
+
+fn rank_job_channel(capacity: usize) -> (RankJobSender, RankJobReceiver) {
+    let queue = Arc::new(RankQueue {
+        capacity,
+        state: Mutex::new(RankQueueState {
+            in_queue: VecDeque::new(),
+            out_queue: VecDeque::new(),
+            senders_closed: false,
+            receiver_closed: false,
+        }),
+        changed: Condvar::new(),
+    });
+    (
+        RankJobSender {
+            queue: Arc::clone(&queue),
+        },
+        RankJobReceiver { queue },
+    )
+}
+
+impl RankJobSender {
+    fn try_send(&self, job: Job) -> std::result::Result<(), TrySendError<Job>> {
+        let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.receiver_closed {
+            return Err(TrySendError::Disconnected(job));
+        }
+        if state.in_queue.len() + state.out_queue.len() >= self.queue.capacity {
+            return Err(TrySendError::Full(job));
+        }
+        match job.direction {
+            Direction::In => state.in_queue.push_back(job),
+            Direction::Out => state.out_queue.push_back(job),
+        }
+        self.queue.changed.notify_one();
+        Ok(())
+    }
+}
+
+impl Drop for RankJobSender {
+    fn drop(&mut self) {
+        let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.senders_closed = true;
+        self.queue.changed.notify_all();
+    }
+}
+
+impl RankJobReceiver {
+    fn recv(&self) -> Option<Job> {
+        let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(job) = state.in_queue.pop_front() {
+                return Some(job);
+            }
+            if let Some(job) = state.out_queue.pop_front() {
+                return Some(job);
+            }
+            if state.senders_closed {
+                return None;
+            }
+            state = self
+                .queue
+                .changed
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    #[cfg(test)]
+    fn try_recv(&self) -> std::result::Result<Job, mpsc::TryRecvError> {
+        let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(job) = state.in_queue.pop_front() {
+            return Ok(job);
+        }
+        if let Some(job) = state.out_queue.pop_front() {
+            return Ok(job);
+        }
+        if state.senders_closed {
+            Err(mpsc::TryRecvError::Disconnected)
+        } else {
+            Err(mpsc::TryRecvError::Empty)
+        }
+    }
+}
+
+impl Drop for RankJobReceiver {
+    fn drop(&mut self) {
+        let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.receiver_closed = true;
+        state.in_queue.clear();
+        state.out_queue.clear();
+        self.queue.changed.notify_all();
+    }
+}
+
 struct RankThread {
-    sender: Option<SyncSender<Job>>,
+    sender: Option<RankJobSender>,
     thread: Option<JoinHandle<()>>,
     /// Jobs sent to this rank whose replies have not been received.
     outstanding: usize,
@@ -318,17 +435,25 @@ impl<'a> TimedGate<'a> {
     }
 
     pub(super) fn enter_offload_batch(&self) -> super::copy_gate::OffloadBatchGuard<'a> {
+        self.enter_offload_batch_for(Direction::Out)
+    }
+
+    pub(super) fn enter_offload_batch_for(
+        &self,
+        direction: Direction,
+    ) -> super::copy_gate::OffloadBatchGuard<'a> {
         let wait_started = Instant::now();
-        let guard = self.gate.enter_offload_batch();
+        let guard = self.gate.enter_offload_batch_for(direction);
         self.wait
             .set(self.wait.get().saturating_add(wait_started.elapsed()));
         guard
     }
 
-    pub(super) fn try_enter_offload_batch(
+    pub(super) fn try_enter_offload_batch_for(
         &self,
+        direction: Direction,
     ) -> Option<super::copy_gate::OffloadBatchGuard<'a>> {
-        self.gate.try_enter_offload_batch()
+        self.gate.try_enter_offload_batch_for(direction)
     }
 
     pub(super) fn wait(&self) -> Duration {
@@ -336,17 +461,37 @@ impl<'a> TimedGate<'a> {
     }
 }
 
+/// Maximum bytes copied under one `CopyEngineGate` turn for foreground
+/// [`Direction::In`] restores before synchronizing the stream and yielding back
+/// to peer-copy graphs (`4 × 16 MiB = 64 MiB`, ~2.5 ms at PCIe Gen4 H2D).
+/// Background [`Direction::Out`] evictions remain capped at one [`BATCH_BYTES`]
+/// (`16 MiB`) turn so they never add decode ITL jitter.
+pub(crate) const INBOUND_GATE_TURN_BYTES: usize = 4 * BATCH_BYTES;
+
+pub(crate) const fn gated_turn_limit(direction: Direction) -> usize {
+    match direction {
+        Direction::In => INBOUND_GATE_TURN_BYTES,
+        Direction::Out => BATCH_BYTES,
+    }
+}
+
 /// Sequences one or more batched Copy Engine transfers with optional [`TimedGate`]
 /// coordination and automatic stream drain on error.
 ///
-/// When `copy_gate` is `Some`, each [`Self::batch`] call acquires an offload lease and
-/// synchronizes before releasing it (including on error). When `None`, batches enqueue
-/// without intermediate syncs and [`Self::finish`] performs one sync at window end;
+/// When `copy_gate` is `Some`, [`Direction::Out`] acquires a lease and synchronizes on
+/// every `BATCH_BYTES` (16 MiB) batch, while [`Direction::In`] holds one lease across
+/// back-to-back batches up to [`INBOUND_GATE_TURN_BYTES`] (64 MiB) before synchronizing
+/// once and releasing the lease. In all cases the stream is drained before the lease
+/// drops so Copy Engine transfers never overlap peer-copy graphs. When `None`, batches
+/// enqueue without intermediate syncs and [`Self::finish`] performs one sync at window end;
 /// dropping before `finish` drains any already-enqueued ungated batches.
 pub(super) struct GatedCopies<'a> {
     stream: &'a Stream,
     event: &'a Event,
     copy_gate: Option<&'a TimedGate<'a>>,
+    direction: Direction,
+    active_guard: Option<super::copy_gate::OffloadBatchGuard<'a>>,
+    turn_bytes: usize,
     needs_drain: bool,
 }
 
@@ -355,13 +500,37 @@ impl<'a> GatedCopies<'a> {
         stream: &'a Stream,
         event: &'a Event,
         copy_gate: Option<&'a TimedGate<'a>>,
+        direction: Direction,
     ) -> Self {
         Self {
             stream,
             event,
             copy_gate,
+            direction,
+            active_guard: None,
+            turn_bytes: 0,
             needs_drain: false,
         }
+    }
+
+    fn flush_turn(&mut self) -> Result<()> {
+        if self.active_guard.is_none() {
+            return Ok(());
+        }
+        let result = if self.needs_drain {
+            self.stream
+                .record(self.event)
+                .and_then(|()| self.event.synchronize())
+        } else {
+            Ok(())
+        };
+        if result.is_err() {
+            drain_stream(self.stream, self.event);
+        }
+        self.needs_drain = false;
+        self.turn_bytes = 0;
+        self.active_guard = None;
+        result.map_err(Into::into)
     }
 
     /// # Safety
@@ -374,19 +543,31 @@ impl<'a> GatedCopies<'a> {
         sizes: &[usize],
     ) -> Result<()> {
         if let Some(gate) = self.copy_gate {
-            let _ce = gate.enter_offload_batch();
-            let result = (|| -> Result<()> {
-                unsafe {
-                    self.stream.copy_batch(destinations, sources, sizes)?;
-                }
-                self.stream.record(self.event)?;
-                self.event.synchronize()?;
-                Ok(())
-            })();
-            if result.is_err() {
-                drain_stream(self.stream, self.event);
+            let batch_bytes: usize = sizes.iter().copied().sum();
+            let turn_limit = gated_turn_limit(self.direction);
+            if self.active_guard.is_some()
+                && self.turn_bytes.saturating_add(batch_bytes) > turn_limit
+            {
+                self.flush_turn()?;
             }
-            result
+            if self.active_guard.is_none() {
+                self.active_guard = Some(gate.enter_offload_batch_for(self.direction));
+                self.turn_bytes = 0;
+            }
+            self.needs_drain = true;
+            let result = unsafe { self.stream.copy_batch(destinations, sources, sizes) };
+            if let Err(error) = result {
+                drain_stream(self.stream, self.event);
+                self.needs_drain = false;
+                self.turn_bytes = 0;
+                self.active_guard = None;
+                return Err(error.into());
+            }
+            self.turn_bytes = self.turn_bytes.saturating_add(batch_bytes);
+            if self.direction == Direction::Out || self.turn_bytes >= turn_limit {
+                self.flush_turn()?;
+            }
+            Ok(())
         } else {
             self.needs_drain = true;
             unsafe {
@@ -397,11 +578,13 @@ impl<'a> GatedCopies<'a> {
     }
 
     pub(super) fn finish(mut self) -> Result<()> {
-        if self.copy_gate.is_none() {
+        if self.copy_gate.is_some() {
+            self.flush_turn()?;
+        } else if self.needs_drain {
             self.stream.record(self.event)?;
             self.event.synchronize()?;
+            self.needs_drain = false;
         }
-        self.needs_drain = false;
         Ok(())
     }
 }
@@ -410,7 +593,9 @@ impl Drop for GatedCopies<'_> {
     fn drop(&mut self) {
         if self.needs_drain {
             drain_stream(self.stream, self.event);
+            self.needs_drain = false;
         }
+        self.active_guard = None;
     }
 }
 
@@ -511,7 +696,7 @@ impl RankWorker {
             job,
             &mut self.descriptors,
         )?;
-        let mut copies = GatedCopies::new(&self.stream, &self.event, copy_gate);
+        let mut copies = GatedCopies::new(&self.stream, &self.event, copy_gate, job.direction);
         let mut start = 0;
         let mut bytes = 0u64;
         while start < self.descriptors.len() {
@@ -546,7 +731,7 @@ impl RankWorker {
         drain_stream(&self.stream, &self.event);
     }
 
-    fn serve(mut self, jobs: Receiver<Job>, replies: Sender<RankReply>) {
+    fn serve(mut self, jobs: RankJobReceiver, replies: Sender<RankReply>) {
         let rank = self.rank;
         let copy_gate = self.copy_gate.take();
         serve_jobs(rank, copy_gate, jobs, replies, |job, gate| {
@@ -572,13 +757,13 @@ impl RankWorker {
 fn serve_jobs<F>(
     rank: usize,
     copy_gate: Option<Arc<super::CopyEngineGate>>,
-    jobs: Receiver<Job>,
+    jobs: RankJobReceiver,
     replies: Sender<RankReply>,
     mut execute: F,
 ) where
     F: FnMut(&Job, Option<&TimedGate<'_>>) -> (Result<()>, u64),
 {
-    for job in jobs {
+    while let Some(job) = jobs.recv() {
         let timed_gate = copy_gate.as_deref().map(TimedGate::new);
         let started = Instant::now();
         let (result, bytes) = execute(&job, timed_gate.as_ref());
@@ -658,7 +843,7 @@ impl Transfers {
             if transfers.profile.is_none() {
                 geometry.codec_fields.clear();
             }
-            let (sender, jobs) = mpsc::sync_channel(QUEUE_DEPTH);
+            let (sender, jobs) = rank_job_channel(QUEUE_DEPTH);
             let (ready_sender, ready) = mpsc::channel();
             let decode = transfers.decode.clone();
             let gpu_cubin = gpu_cubins
@@ -1510,10 +1695,10 @@ mod tests {
                 let _ = parked.recv();
             })
         };
-        let (accepting, accepted) = mpsc::sync_channel(QUEUE_DEPTH);
-        let (full, _full_receiver) = mpsc::sync_channel(1);
+        let (accepting, accepted) = rank_job_channel(QUEUE_DEPTH);
+        let (full, _full_receiver) = rank_job_channel(1);
         full.try_send(job(Direction::In)).unwrap();
-        let (disconnected, gone) = mpsc::sync_channel(1);
+        let (disconnected, gone) = rank_job_channel(1);
         drop(gone);
         let mut rank = |sender| RankThread {
             sender: Some(sender),
@@ -1582,8 +1767,8 @@ mod tests {
         drop(transfers);
     }
 
-    fn disconnected_sender() -> SyncSender<Job> {
-        let (sender, receiver) = mpsc::sync_channel(1);
+    fn disconnected_sender() -> RankJobSender {
+        let (sender, receiver) = rank_job_channel(1);
         drop(receiver);
         sender
     }
@@ -1604,7 +1789,7 @@ mod tests {
         let work = Arc::new(work);
         let mut ranks = Vec::with_capacity(geom.len());
         for (rank, rank_geometry) in geom.iter().enumerate() {
-            let (sender, jobs) = mpsc::sync_channel::<Job>(QUEUE_DEPTH);
+            let (sender, jobs) = rank_job_channel(QUEUE_DEPTH);
             let replies = reply_sender.clone();
             let gate_rank = copy_gate.clone();
             let work_rank = Arc::clone(&work);
@@ -2843,6 +3028,70 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rank_job_queue_prioritizes_inbound_restores_over_queued_outbound_evictions() {
+        let (sender, receiver) = rank_job_channel(QUEUE_DEPTH);
+        let make = |id: u64, direction: Direction| Job {
+            codec: None,
+            replication: Default::default(),
+            id: JobId(id),
+            window: 0,
+            direction,
+            pages: vec![],
+            row: None,
+        };
+
+        // Fill queue with queued background Direction::Out evictions first, then
+        // enqueue foreground Direction::In restores, then fill remaining slots
+        // with more Direction::Out jobs up to QUEUE_DEPTH.
+        for id in 1..=6 {
+            sender.try_send(make(id, Direction::Out)).unwrap();
+        }
+        for id in 101..=103 {
+            sender.try_send(make(id, Direction::In)).unwrap();
+        }
+        for id in 7..=(QUEUE_DEPTH as u64 - 3) {
+            sender.try_send(make(id, Direction::Out)).unwrap();
+        }
+        assert!(matches!(
+            sender.try_send(make(999, Direction::In)),
+            Err(TrySendError::Full(_))
+        ));
+        assert!(matches!(
+            sender.try_send(make(1000, Direction::Out)),
+            Err(TrySendError::Full(_))
+        ));
+
+        // Dropping the sender must drain all queued jobs in strict priority order:
+        // every Direction::In FIFO, then every Direction::Out FIFO, then None.
+        drop(sender);
+        let mut drained = Vec::new();
+        while let Some(job) = receiver.recv() {
+            drained.push((job.id.0, job.direction));
+        }
+        let expected: Vec<(u64, Direction)> = (101..=103)
+            .map(|id| (id, Direction::In))
+            .chain((1..=(QUEUE_DEPTH as u64 - 3)).map(|id| (id, Direction::Out)))
+            .collect();
+        assert_eq!(drained, expected);
+        assert!(receiver.recv().is_none());
+
+        // Dropping the receiver reports Disconnected to senders.
+        let (sender2, receiver2) = rank_job_channel(2);
+        drop(receiver2);
+        assert!(matches!(
+            sender2.try_send(make(1, Direction::In)),
+            Err(TrySendError::Disconnected(_))
+        ));
+    }
+
+    #[test]
+    fn gated_turn_limit_expands_inbound_restores_while_keeping_outbound_conservative() {
+        assert_eq!(gated_turn_limit(Direction::Out), BATCH_BYTES);
+        assert_eq!(gated_turn_limit(Direction::In), INBOUND_GATE_TURN_BYTES);
+        assert_eq!(INBOUND_GATE_TURN_BYTES, 4 * BATCH_BYTES);
     }
 }
 

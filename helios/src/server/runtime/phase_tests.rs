@@ -13052,3 +13052,355 @@ async fn http_chat_routes_model_variants_merges_default_core_parameters_and_reje
 
     server.abort();
 }
+
+#[test]
+fn multi_variant_checkpoint_publication_prices_prefill_saved_ns_by_actual_variant() {
+    use crate::model::ModelVariant;
+    use std::collections::BTreeMap;
+
+    let mut fixture = Fixture::new();
+    fixture.config.variants = vec![
+        ModelVariant {
+            model_name: "Qwen4-T1".into(),
+            graph_variant: String::new(),
+            aliases: vec![],
+            decode_weight_bytes: None,
+            default_core_parameters: BTreeMap::new(),
+        },
+        ModelVariant {
+            model_name: "Qwen4-T2".into(),
+            graph_variant: "t2".into(),
+            aliases: vec![],
+            decode_weight_bytes: None,
+            default_core_parameters: BTreeMap::new(),
+        },
+        ModelVariant {
+            model_name: "Qwen4-T3".into(),
+            graph_variant: "t3".into(),
+            aliases: vec![],
+            decode_weight_bytes: None,
+            default_core_parameters: BTreeMap::new(),
+        },
+    ];
+
+    let base_contract_graphs: Vec<_> = fixture
+        .config
+        .contract
+        .graphs
+        .iter()
+        .filter(|g| {
+            g.kind != crate::model::contract::GraphOperation::Speculative
+                && (g.kind != crate::model::contract::GraphOperation::Prefill
+                    || g.graph.starts_with("Prefill-1-"))
+        })
+        .cloned()
+        .collect();
+    let mut expanded_contract_graphs = Vec::new();
+    for variant_name in ["", "t2", "t3"] {
+        for mut graph in base_contract_graphs.clone() {
+            graph.variant = variant_name.into();
+            if !variant_name.is_empty() {
+                graph.graph = format!("{}-{variant_name}", graph.graph);
+            }
+            expanded_contract_graphs.push(graph);
+        }
+    }
+    fixture.config.contract.graphs = expanded_contract_graphs;
+
+    let mut manifest = crate::model::testing::manifest(&fixture.config);
+    for graph in &mut manifest.graphs {
+        let prefill_ns = match graph.variant.as_str() {
+            "" => 10_000_000u64,
+            "t2" => 18_000_000,
+            "t3" => 26_000_000,
+            _ => unreachable!(),
+        };
+        graph.estimated_duration_ns = if graph.kind.is_prefill() {
+            prefill_ns
+        } else {
+            1_000
+        };
+    }
+
+    let mut scheduler = RequestScheduler::new(
+        fixture.config.identity,
+        fixture.config.limits,
+        crate::model::scheduler_capabilities_with_manifest(&fixture.config, &manifest).unwrap(),
+    )
+    .unwrap();
+    scheduler
+        .configure_variants(&["", "t2", "t3"], &manifest.graphs)
+        .unwrap();
+    for (variant_idx, variant_name) in ["", "t2", "t3"].into_iter().enumerate() {
+        for graph in manifest
+            .graphs
+            .iter()
+            .filter(|g| g.variant == variant_name && g.kind.is_prefill())
+        {
+            let mut gpu_ns = [None; 16];
+            gpu_ns[0] = Some(graph.estimated_duration_ns);
+            scheduler.observe_execution(
+                &ScheduledStep {
+                    kind: graph.kind,
+                    variant: Some(variant_idx as u16),
+                    batch_capacity: graph.batch_capacity,
+                    token_capacity: graph.token_capacity,
+                    packed_token_capacity: graph.packed_token_capacity,
+                    mixed: None,
+                    draft_tokens: graph.draft_tokens,
+                    lanes: vec![],
+                    requires_feedback: false,
+                },
+                crate::execution::ExecutionTiming {
+                    gpu_ns,
+                    wall_ns: graph.estimated_duration_ns,
+                    queued: false,
+                    readiness: None,
+                },
+            );
+        }
+    }
+
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = Worker::new(
+        &fixture.config,
+        &fixture.frontend,
+        &fixture.stop,
+        &fixture.metrics,
+        scheduler,
+        receiver,
+        4,
+    );
+    worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
+    // Poison variant-0 fallback EMA to prove publication pricing uses each variant's own cost.
+    worker.prefill_rate = 1_000_000.0;
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.push_back(flare_selene::StoreOutcome::Queued);
+    store.store_outcomes.push_back(flare_selene::StoreOutcome::Queued);
+    store.store_outcomes.push_back(flare_selene::StoreOutcome::Queued);
+    worker.attach_store(Some(Box::new(store)));
+
+    // Publish one 64-token checkpoint for each variant (0=T1, 1=T2, 2=T3).
+    let mut ids = Vec::new();
+    for (variant, token) in [(0u16, 1u32), (1u16, 2u32), (2u16, 3u32)] {
+        let spec = RequestSpec {
+            prompt: vec![token; 65],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: true,
+            preserve_message_anchor: false,
+        };
+        let plan = worker
+            .scheduler
+            .plan_admission_with_variant_and_core_parameters(
+                &spec,
+                variant,
+                &[],
+                &Default::default(),
+            )
+            .unwrap();
+        let key = plan.history().key_at(64).unwrap();
+        let admitted = worker
+            .scheduler
+            .admit_planned(
+                spec,
+                plan,
+                Some(crate::scheduler::InboundRequest {
+                    key,
+                    consumed_tokens: 64,
+                    pages: 1,
+                }),
+            )
+            .unwrap();
+        worker.scheduler.finish_inbound(key, true).unwrap();
+        let id = worker
+            .scheduler
+            .request(admitted.handle)
+            .unwrap()
+            .prefix()
+            .unwrap();
+        assert_eq!(worker.scheduler.checkpoint_variant(id), variant);
+        worker.scheduler.cancel(admitted.handle).unwrap();
+        ids.push((variant, id));
+    }
+
+    worker.service_store().unwrap();
+    let stored = fake_store(&mut worker).stored.clone();
+    assert_eq!(stored.len(), 3);
+    let saved_by_id: HashMap<_, _> = stored.iter().map(|p| (p.id, p.prefill_saved_ns)).collect();
+    assert_eq!(saved_by_id[&ids[0].1], 10_000_000, "T=1 variant=0 pricing");
+    assert_eq!(saved_by_id[&ids[1].1], 18_000_000, "T=2 variant=1 pricing");
+    assert_eq!(saved_by_id[&ids[2].1], 26_000_000, "T=3 variant=2 pricing");
+
+    // Verify cold fallback rates stay isolated per variant so fast T=1 prefills do not
+    // overwrite slower T=2/T=3 fallback rates before those variants are measured.
+    let mut cold_step = ScheduledStep {
+        kind: GraphKind::Prefill,
+        variant: Some(0),
+        batch_capacity: 1,
+        token_capacity: 64,
+        packed_token_capacity: 0,
+        mixed: None,
+        draft_tokens: 0,
+        lanes: vec![crate::scheduler::ScheduledLane {
+            request: RequestHandle { slot: 0, generation: 1 },
+            start_position: 0,
+            tokens: 64,
+        }],
+        requires_feedback: false,
+    };
+    let mut fast_gpu_ns = [None; 16];
+    fast_gpu_ns[0] = Some(2_000_000); // 32,000 tok/s
+    let fast_timing = crate::execution::ExecutionTiming {
+        gpu_ns: fast_gpu_ns,
+        wall_ns: 2_000_000,
+        queued: false,
+        readiness: None,
+    };
+    worker.prefill_rate = flare_selene::INITIAL_PREFILL_RATE;
+    worker.observe_prefill_rate(&cold_step, 64, fast_timing);
+    assert!(worker.prefill_rate > flare_selene::INITIAL_PREFILL_RATE);
+    assert_eq!(
+        prefill_rate_for(worker.prefill_rate, &worker.variant_prefill_rates, 2),
+        flare_selene::INITIAL_PREFILL_RATE
+    );
+    cold_step.variant = Some(2);
+    let mut slow_gpu_ns = [None; 16];
+    slow_gpu_ns[0] = Some(16_000_000); // 4,000 tok/s
+    let slow_timing = crate::execution::ExecutionTiming {
+        gpu_ns: slow_gpu_ns,
+        wall_ns: 16_000_000,
+        queued: false,
+        readiness: None,
+    };
+    worker.observe_prefill_rate(&cold_step, 64, slow_timing);
+    assert!(
+        prefill_rate_for(worker.prefill_rate, &worker.variant_prefill_rates, 2)
+            < flare_selene::INITIAL_PREFILL_RATE
+    );
+}
+
+#[test]
+fn multimodal_image_turn2_restores_from_host_store_when_worth_restore_passes() {
+    use crate::frontend::images::{
+        ImageDescription, ImageGeometry, ImageInput, ImageLimits, ImageProcessor, ImageSettings,
+        ImageSource, PreparedImageInput, RgbImage,
+    };
+
+    let mut fixture = Fixture::new();
+    fixture.config.contract.vision = crate::model::VisionCapabilities {
+        feature_slots: 1,
+        features_per_request: 64,
+        max_images: 1,
+        patches_per_feature: 4,
+        patch_capacities: vec![64, 256],
+    };
+    let vision_contract: crate::model::contract::PreparedContract =
+        serde_json::from_str(include_str!("../../../tests/support/contracts/qwen38.json")).unwrap();
+    fixture.config.contract.frontend = vision_contract.frontend;
+
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    // 10 ms per 64-token chunk => restoring 64 tokens saves 10 ms (worth_restore < 5 ms).
+    set_measured_prefill_ns(&fixture, &mut worker, 10_000_000);
+
+    let image_identity = [0x42u8; 32];
+    let make_turn2 = |fixture: &Fixture| {
+        let (mut incoming, generation) = fixture.incoming(vec![7; 80], 4);
+        let geometry = ImageGeometry {
+            height: 32,
+            width: 32,
+            grid_thw: [1, 8, 8],
+            patches: 64,
+            tokens: 16,
+        };
+        incoming.prompt.conditioning = vec![ConditioningEvent {
+            position: 10,
+            identity: image_identity,
+        }];
+        incoming.prompt.conditioned_inputs = vec![PreparedImageInput::new(
+            ImageInput {
+                description: ImageDescription {
+                    identity: image_identity,
+                    width: 32,
+                    height: 32,
+                    geometry,
+                },
+                source: ImageSource::Decoded(Arc::new(
+                    RgbImage::new(32, 32, vec![0; 32 * 32 * 3]).unwrap(),
+                )),
+            },
+            10..26,
+            0..16,
+            Arc::new(
+                ImageProcessor::load(ImageSettings::Moonvit {}, ImageLimits::default()).unwrap(),
+            ),
+        )];
+        (incoming, generation)
+    };
+
+    // Build Turn-1 PrefixHistory (64 tokens with the identical image ConditioningEvent at pos 10).
+    let mut turn1_history = crate::cache::PrefixHistory::new(fixture.config.identity);
+    turn1_history
+        .append(
+            &vec![7u32; 64],
+            &[ConditioningEvent {
+                position: 10,
+                identity: image_identity,
+            }],
+        )
+        .unwrap();
+
+    // 1. Poisoned/slow transfer estimate (>= 5 ms) reproduces CostRejected (0 host reuse).
+    let mut slow_hit = host_hit(&turn1_history, 64);
+    slow_hit.estimated_seconds = 0.008;
+    worker.attach_store(Some(Box::new(FakeStore::new(Some(slow_hit)))));
+    let (rejected_turn2, _g_rej) = make_turn2(&fixture);
+    sender.send(vec![rejected_turn2]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(fake_store(&mut worker).fetched.is_empty());
+    let active0 = worker.active[0].as_ref().unwrap();
+    assert_eq!(
+        active0.incoming.host_lookup_outcome,
+        Some(crate::offload::LookupOutcome::CostRejected)
+    );
+    let h0 = active0.request;
+    worker.retire(&[h0]).unwrap();
+
+    // 2. Healthy transfer estimate (< 5 ms) hits the exact multimodal Turn-1 PrefixKey,
+    //    admits Inbound, skips covered image preparation, and completes host restore.
+    let mut fast_hit = host_hit(&turn1_history, 64);
+    fast_hit.estimated_seconds = 0.002;
+    fake_store(&mut worker).hit = Some(fast_hit.clone());
+    let (admitted_turn2, _g_adm) = make_turn2(&fixture);
+    sender.send(vec![admitted_turn2]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(fake_store(&mut worker).fetched.len(), 1);
+    let active1 = worker.active.iter().flatten().next().unwrap();
+    assert_eq!(
+        active1.incoming.host_lookup_outcome,
+        Some(crate::offload::LookupOutcome::Admitted)
+    );
+    assert!(
+        active1.selected_images.is_empty(),
+        "covered Turn-1 image must not re-run vision preparation on host restore"
+    );
+    let h1 = active1.request;
+    assert_eq!(worker.scheduler.request(h1).unwrap().phase, RequestPhase::Inbound);
+
+    // Complete host fetch and confirm transition to Restore with 64 host-reused tokens.
+    fake_store(&mut worker)
+        .events
+        .push_back(flare_selene::StoreEvent::Fetched {
+            key: fast_hit.key,
+            result: Ok(4096),
+        });
+    worker.service_store().unwrap();
+    let live = worker.scheduler.request(h1).unwrap();
+    assert_eq!(live.phase, RequestPhase::Restore);
+    assert_eq!(live.reused_prompt_tokens(), 64);
+    assert_eq!(worker.scheduler.stats().host_hits, 1);
+}
