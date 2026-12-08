@@ -66,6 +66,12 @@ fn main() {
             .field_attribute(".flare.runtime.Sizing.minimum", "#[serde(default)]")
             .field_attribute(".flare.runtime.ToolParser.open", "#[serde(default)]")
             .field_attribute(".flare.runtime.ToolParser.close", "#[serde(default)]")
+            .field_attribute(".flare.runtime.ServingContract.model_variants", "#[serde(default)]")
+            .field_attribute(".flare.runtime.ModelVariant.aliases", "#[serde(default)]")
+            .field_attribute(".flare.runtime.ModelVariant.decode_weight_bytes", "#[serde(default)]")
+            .field_attribute(".flare.runtime.ModelVariant.default_core_parameters", "#[serde(default)]")
+            .field_attribute(".flare.runtime.GraphContract.variant", "#[serde(default)]")
+            .field_attribute(".flare.runtime.ExecutionGraph.variant", "#[serde(default)]")
             .compile_protos(&["proto/runtime_core.proto"], &["proto"])
             .expect("compile runtime core protobuf schema");
         // The payload schema imports the execution schema and refers to the generated types
