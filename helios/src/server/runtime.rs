@@ -1081,6 +1081,10 @@ impl ModelRuntime {
                 // persistent worker graph: GPU codec initialization calls
                 // cuModuleLoadData, which can deadlock in the CUDA driver while
                 // a persistent worker kernel is resident.
+                let store_uses_copy_gate = manifest
+                    .offload
+                    .as_ref()
+                    .is_some_and(|binding| binding.copy_gate().is_some());
                 let store = match manifest
                     .offload
                     .as_ref()
@@ -1179,6 +1183,7 @@ impl ModelRuntime {
                     queue_capacity,
                 );
                 worker.attach_store(store);
+                worker.set_store_uses_copy_gate(store_uses_copy_gate);
                 if worker.config.contract.vision.enabled() {
                     worker.image_preparation = Some(ImagePreparation::new(worker_input_store));
                 }
@@ -1564,9 +1569,11 @@ struct Worker<'a> {
     inputs: Option<crate::model::Inputs>,
     queue_capacity: usize,
     store: Option<Box<dyn flare_selene::HostStore>>,
+    store_uses_copy_gate: bool,
     deferred_stores: Vec<(crate::cache::CheckpointId, flare_selene::StoreReason)>,
     store_progress: u64,
     deferred_copyouts: Vec<crate::cache::CheckpointId>,
+    deferred_idle_stores: Vec<crate::cache::CheckpointId>,
     copyout_resources: Option<CopyoutResources>,
     /// The checkpoint each served export pins, until its `ExportEnded`: the only
     /// place an export's pin is released.
@@ -1626,9 +1633,11 @@ impl<'a> Worker<'a> {
             receiver,
             queue_capacity,
             store: None,
+            store_uses_copy_gate: false,
             deferred_stores: Vec::new(),
             store_progress: 0,
             deferred_copyouts: Vec::new(),
+            deferred_idle_stores: Vec::new(),
             copyout_resources: None,
             exports: HashMap::new(),
             pending: VecDeque::with_capacity(queue_capacity),
@@ -1747,6 +1756,73 @@ impl<'a> Worker<'a> {
         self.store = store;
     }
 
+    fn set_store_uses_copy_gate(&mut self, gated: bool) {
+        self.store_uses_copy_gate = gated;
+    }
+
+    fn flush_deferred_idle_stores_for_shutdown(&mut self) -> Vec<crate::cache::CheckpointId> {
+        let mut pinned = Vec::new();
+        let Some(store) = self.store.as_mut() else {
+            self.deferred_idle_stores.clear();
+            return pinned;
+        };
+        let mut seen = HashSet::new();
+        let mut to_flush = Vec::new();
+        for publication in self.scheduler.take_publications() {
+            if seen.insert(publication.id) {
+                to_flush.push(publication);
+            }
+        }
+        for id in std::mem::take(&mut self.deferred_idle_stores) {
+            if seen.insert(id)
+                && let Some(publication) = self.scheduler.publication(id)
+            {
+                to_flush.push(publication);
+            }
+        }
+        for mut publication in to_flush {
+            let c = publication.key.consumed_tokens;
+            let variant = self.scheduler.checkpoint_variant(publication.id);
+            let fallback_prefill_rate = prefill_rate_for(
+                self.prefill_rate,
+                &self.variant_prefill_rates,
+                variant,
+            );
+            publication.prefill_saved_ns = estimated_prefill_saved_ns(
+                &self.scheduler,
+                variant,
+                c as usize,
+                0,
+                c,
+                false,
+                &[],
+                &[],
+                fallback_prefill_rate,
+            );
+            for evicted in self.scheduler.compacted_ancestors(publication.id) {
+                store.compacted(evicted, publication.key);
+            }
+            if self.scheduler.pin_checkpoint(publication.id).is_err() {
+                continue;
+            }
+            match store.store(&publication) {
+                Ok(outcome) => {
+                    self.metrics.host_store_outcome(outcome);
+                    if outcome == flare_selene::StoreOutcome::Queued {
+                        pinned.push(publication.id);
+                    } else {
+                        let _ = self.scheduler.unpin_checkpoint(publication.id);
+                    }
+                }
+                Err(_) => {
+                    let _ = self.scheduler.unpin_checkpoint(publication.id);
+                }
+            }
+        }
+        self.metrics.store(store.stats());
+        pinned
+    }
+
     /// Queue arriving requests, starting each one's pool lookup so its answer is
     /// ready by admission.
     fn enqueue(&mut self, mut requests: Vec<Incoming>) {
@@ -1766,7 +1842,17 @@ impl<'a> Worker<'a> {
     }
 
     fn close_store(&mut self, shutdown: &mut Shutdown) {
+        let shutdown_pinned = if shutdown.drained && !self.deferred_idle_stores.is_empty() {
+            self.flush_deferred_idle_stores_for_shutdown()
+        } else {
+            Vec::new()
+        };
         close_store(self.store.take(), shutdown);
+        if shutdown.drained {
+            for id in shutdown_pinned {
+                let _ = self.scheduler.unpin_checkpoint(id);
+            }
+        }
     }
 
     fn clear_active_slot(&mut self, slot: usize) -> Option<Active<'a>> {
@@ -3570,11 +3656,20 @@ impl<'a> Worker<'a> {
                     .fetch_add(1, Ordering::Relaxed);
             }
         }
+        let next_for_idle = next_admission(&self.scheduler, &self.parked, &self.pending);
+        let defer_idle = should_defer_eager_copyout(
+            self.store_uses_copy_gate,
+            &self.scheduler,
+            self.config.limits.pages as usize,
+            &self.parked,
+            &self.pending,
+            next_for_idle,
+        );
         let resources = CopyoutResources {
             completed: self.scheduler.completed(),
             scheduler: self.scheduler.stats(),
             exports: self.exports.len(),
-            next: next_admission(&self.scheduler, &self.parked, &self.pending)
+            next: next_for_idle
                 .map(|next| (next.prompt_tokens, next.max_new_tokens, next.growable)),
         };
         let retry_copyouts = retry || progress || self.copyout_resources != Some(resources);
@@ -3595,12 +3690,31 @@ impl<'a> Worker<'a> {
                 }
             }
         }
+        if !defer_idle {
+            for id in std::mem::take(&mut self.deferred_idle_stores) {
+                if !pending.at.contains_key(&id)
+                    && !seen_waiting.contains(&id)
+                    && let Some(publication) = self.scheduler.publication(id)
+                {
+                    pending.claim(publication, None, false);
+                }
+            }
+        } else {
+            self.deferred_idle_stores
+                .retain(|id| self.scheduler.publication(*id).is_some());
+        }
         for PendingStore {
             mut publication,
             prior_retry,
             fresh,
         } in pending.list
         {
+            if defer_idle {
+                if !self.deferred_idle_stores.contains(&publication.id) {
+                    self.deferred_idle_stores.push(publication.id);
+                }
+                continue;
+            }
             if !fresh
                 && prior_retry == Some(StoreReason::Slabs)
                 && !store.can_retry_slabs(&publication)
@@ -3838,6 +3952,30 @@ impl<'a> Worker<'a> {
             }
         }
     }
+}
+
+/// On PCIe copy-gated deployments, defer background `Direction::Out` write-through
+/// while requests are actively executing and VRAM KV cache is comfortably unpressured
+/// (`> 25%` free pages and no waiting admissions), avoiding Copy Engine stalls and
+/// 2-frame pipeline drains during active decode.
+fn should_defer_eager_copyout(
+    store_uses_copy_gate: bool,
+    scheduler: &RequestScheduler,
+    total_pages: usize,
+    parked: &VecDeque<(Incoming, Parked<'_>)>,
+    pending: &VecDeque<Incoming>,
+    next: Option<crate::scheduler::NextAdmission>,
+) -> bool {
+    if !store_uses_copy_gate {
+        return false;
+    }
+    if scheduler.stats().active_requests == 0 {
+        return false;
+    }
+    if next.is_some() || !parked.is_empty() || !pending.is_empty() {
+        return false;
+    }
+    scheduler.free_page_count().saturating_mul(4) > total_pages
 }
 
 /// The request admission would take next, as the export headroom check sees it:

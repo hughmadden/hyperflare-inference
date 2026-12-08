@@ -2079,6 +2079,7 @@ struct FakeStore {
     poll_error: Option<Error>,
     close_panics: bool,
     close_calls: Arc<AtomicUsize>,
+    stored_ids: Arc<std::sync::Mutex<Vec<crate::cache::CheckpointId>>>,
     drops: Arc<AtomicUsize>,
     /// Shares prefixes through a pool: lookups begin at arrival and evictions are reported.
     pooled: bool,
@@ -2131,6 +2132,7 @@ impl FakeStore {
             poll_error: None,
             close_panics: false,
             close_calls: Arc::new(AtomicUsize::new(0)),
+            stored_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
             drops: Arc::new(AtomicUsize::new(0)),
             pooled: false,
             begun: Vec::new(),
@@ -2262,6 +2264,7 @@ impl flare_selene::HostStore for FakeStore {
         checkpoint: &flare_selene::PublishedCheckpoint,
     ) -> flare_selene::Result<flare_selene::StoreOutcome> {
         self.stored.push(checkpoint.clone());
+        self.stored_ids.lock().unwrap().push(checkpoint.id);
         let outcome = self
             .store_outcomes
             .pop_front()
@@ -13403,4 +13406,177 @@ fn multimodal_image_turn2_restores_from_host_store_when_worth_restore_passes() {
     assert_eq!(live.phase, RequestPhase::Restore);
     assert_eq!(live.reused_prompt_tokens(), 64);
     assert_eq!(worker.scheduler.stats().host_hits, 1);
+}
+
+#[test]
+fn copy_gated_host_defers_eager_outbound_while_active_and_unpressured_then_flushes_on_idle_pressure_or_shutdown()
+{
+    // 1. Copy-gated host with >25% free VRAM and an active request defers Direction::Out,
+    //    then flushes immediately once active_requests drops to 0.
+    {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.pages = 16;
+        fixture.config.limits.max_sequence_tokens = 256;
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let mut store = FakeStore::new(None);
+        store
+            .store_outcomes
+            .push_back(flare_selene::StoreOutcome::Queued);
+        worker.attach_store(Some(Box::new(store)));
+        worker.set_store_uses_copy_gate(true);
+
+        // Publish one 64-token (1-page) checkpoint, leaving 15/16 free pages.
+        let cp_id = unpinned_checkpoint(&mut worker, 0, 64);
+
+        // Admit an active 64-token request (consumes 2 pages -> 13/16 = 81% free > 25%).
+        let (req, _gen) = fixture.incoming(vec![5; 64], 4);
+        sender.send(vec![req]).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        assert_eq!(worker.scheduler.stats().active_requests, 1);
+        assert!(worker.scheduler.free_page_count() * 4 > fixture.config.limits.pages as usize);
+
+        // service_store MUST defer eager Direction::Out during active execution when unpressured!
+        worker.service_store().unwrap();
+        assert!(
+            fake_store(&mut worker).stored.is_empty(),
+            "copy-gated host must defer Direction::Out while active & >25% free VRAM"
+        );
+        assert_eq!(worker.deferred_idle_stores, [cp_id]);
+        assert_eq!(pins(&worker, cp_id), 0);
+        assert_eq!(
+            fixture
+                .metrics
+                .copyout_headroom_deferrals
+                .load(Ordering::Relaxed),
+            0
+        );
+
+        // As soon as active requests drop to 0 (server goes idle), flush immediately!
+        let active_handle = worker.active[0].as_ref().unwrap().request;
+        worker.scheduler.cancel(active_handle).unwrap();
+        worker.clear_active_slot(0);
+        assert_eq!(worker.scheduler.stats().active_requests, 0);
+
+        worker.service_store().unwrap();
+        assert_eq!(
+            fake_store(&mut worker).stored.len(),
+            1,
+            "deferred Direction::Out must flush immediately when active_requests drops to 0"
+        );
+        assert_eq!(fake_store(&mut worker).stored[0].id, cp_id);
+        assert!(worker.deferred_idle_stores.is_empty());
+        assert_eq!(pins(&worker, cp_id), 1);
+        complete_store(&mut worker, cp_id, true);
+        worker.service_store().unwrap();
+        assert_eq!(pins(&worker, cp_id), 0);
+    }
+
+    // 2. Copy-gated host flushes immediately when free VRAM drops <= 25%, even while active!
+    {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.pages = 8;
+        fixture.config.limits.max_sequence_tokens = 384;
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let mut store = FakeStore::new(None);
+        store
+            .store_outcomes
+            .push_back(flare_selene::StoreOutcome::Queued);
+        worker.attach_store(Some(Box::new(store)));
+        worker.set_store_uses_copy_gate(true);
+
+        // 1-page checkpoint (7/8 free) + 1 small 64-token active request (2 pages -> 5/8 = 62.5% free).
+        let cp_id = unpinned_checkpoint(&mut worker, 0, 64);
+        let (req1, _gen1) = fixture.incoming(vec![5; 64], 4);
+        sender.send(vec![req1]).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        worker.service_store().unwrap();
+        assert!(fake_store(&mut worker).stored.is_empty());
+        assert_eq!(worker.deferred_idle_stores, [cp_id]);
+
+        // Admit a second active request taking 3 pages -> free_pages drops to 2/8 = 25% (<= 25%)!
+        let (req2, _gen2) = fixture.incoming(vec![6; 128], 4);
+        sender.send(vec![req2]).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        assert_eq!(worker.scheduler.stats().active_requests, 2);
+        assert!(
+            worker.scheduler.free_page_count() * 4 <= fixture.config.limits.pages as usize,
+            "expected <=25% free pages, got {}/{}",
+            worker.scheduler.free_page_count(),
+            fixture.config.limits.pages
+        );
+
+        // Even with 2 active requests, <=25% free VRAM MUST flush deferred Direction::Out immediately!
+        worker.service_store().unwrap();
+        assert_eq!(
+            fake_store(&mut worker).stored.len(),
+            1,
+            "deferred Direction::Out must flush immediately once free VRAM drops <= 25%"
+        );
+        assert_eq!(fake_store(&mut worker).stored[0].id, cp_id);
+        assert!(worker.deferred_idle_stores.is_empty());
+        assert_eq!(pins(&worker, cp_id), 1);
+    }
+
+    // 3. Graceful shutdown drains deferred_idle_stores into store.store() before store.close().
+    {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.pages = 16;
+        fixture.config.limits.max_sequence_tokens = 256;
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let mut store = FakeStore::new(None);
+        store
+            .store_outcomes
+            .push_back(flare_selene::StoreOutcome::Queued);
+        let close_calls = store.close_calls.clone();
+        let stored_ids = store.stored_ids.clone();
+        worker.attach_store(Some(Box::new(store)));
+        worker.set_store_uses_copy_gate(true);
+
+        let cp_id = unpinned_checkpoint(&mut worker, 0, 64);
+        let (req, _gen) = fixture.incoming(vec![5; 64], 4);
+        sender.send(vec![req]).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        worker.service_store().unwrap();
+        assert!(fake_store(&mut worker).stored.is_empty());
+        assert!(stored_ids.lock().unwrap().is_empty());
+        assert_eq!(worker.deferred_idle_stores, [cp_id]);
+
+        let mut shutdown = Shutdown {
+            drained: true,
+            error: None,
+        };
+        worker.close_store(&mut shutdown);
+        assert!(shutdown.drained);
+        assert_eq!(close_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(*stored_ids.lock().unwrap(), vec![cp_id]);
+        assert!(worker.deferred_idle_stores.is_empty());
+        assert_eq!(pins(&worker, cp_id), 0);
+    }
+
+    // 4. Non-copy-gated host (e.g. NVLink / single GPU) keeps immediate eager Direction::Out.
+    {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.pages = 16;
+        fixture.config.limits.max_sequence_tokens = 256;
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let mut store = FakeStore::new(None);
+        store
+            .store_outcomes
+            .push_back(flare_selene::StoreOutcome::Queued);
+        worker.attach_store(Some(Box::new(store)));
+        // Default: store_uses_copy_gate == false.
+
+        let cp_id = unpinned_checkpoint(&mut worker, 0, 64);
+        let (req, _gen) = fixture.incoming(vec![5; 64], 4);
+        sender.send(vec![req]).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        worker.service_store().unwrap();
+        assert_eq!(fake_store(&mut worker).stored.len(), 1);
+        assert_eq!(fake_store(&mut worker).stored[0].id, cp_id);
+        assert!(worker.deferred_idle_stores.is_empty());
+    }
 }
