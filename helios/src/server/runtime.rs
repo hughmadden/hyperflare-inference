@@ -1157,6 +1157,11 @@ impl ModelRuntime {
                     .and_then(|()| {
                         scheduler.configure_variants(&variant_names, &executor.manifest().graphs)
                     })
+                    .and_then(|()| {
+                        scheduler.configure_variant_core_parameters(
+                            worker_config.contract.variant_core_parameters(&variant_names),
+                        )
+                    })
                 {
                     let mut shutdown = executor.close();
                     close_store(store, &mut shutdown);

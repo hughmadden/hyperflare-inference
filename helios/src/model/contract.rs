@@ -613,6 +613,84 @@ impl PreparedContract {
         validate_resolved_core_parameters(&self.core_parameters, values)
     }
 
+    /// Returns the declared core-parameter names bound by at least one text-forward
+    /// execution graph of `graph_variant`, or `None` when the contract has no
+    /// core-parameter bindings or lacks text-forward graphs for `graph_variant`
+    /// (for example in synthetic test fixtures).
+    pub fn bound_core_parameters_for_variant(
+        &self,
+        graph_variant: &str,
+    ) -> Option<std::collections::BTreeSet<String>> {
+        let has_any_binding = self.graphs.iter().any(|graph| {
+            graph
+                .inputs
+                .iter()
+                .any(|input| input.source == ValueSource::CoreParameter)
+        });
+        if !has_any_binding {
+            return None;
+        }
+        let mut saw_text_forward = false;
+        let mut bound = std::collections::BTreeSet::new();
+        for graph in &self.graphs {
+            let is_text_forward = matches!(
+                graph.kind,
+                GraphOperation::Prefill
+                    | GraphOperation::TerminalPrefill
+                    | GraphOperation::ScoredPrefill
+                    | GraphOperation::Resume
+                    | GraphOperation::Decode
+                    | GraphOperation::Speculative
+                    | GraphOperation::Mixed
+            );
+            if !is_text_forward || graph.variant != graph_variant {
+                continue;
+            }
+            saw_text_forward = true;
+            for input in &graph.inputs {
+                if input.source == ValueSource::CoreParameter {
+                    bound.insert(input.parameter.clone());
+                }
+            }
+        }
+        saw_text_forward.then_some(bound)
+    }
+
+    /// Collects per-variant bound core-parameter sets for `variants`.
+    pub fn variant_core_parameters(
+        &self,
+        variants: &[&str],
+    ) -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
+        let mut map = std::collections::BTreeMap::new();
+        for &variant in variants {
+            if let Some(bound) = self.bound_core_parameters_for_variant(variant) {
+                map.insert(variant.to_owned(), bound);
+            }
+        }
+        map
+    }
+
+    /// Resets any declared core parameter that is not bound by any text-forward graph
+    /// of `graph_variant` back to its canonical default so client overrides on unbound
+    /// parameters do not fragment prefix caches.
+    pub fn normalize_unbound_core_parameters_for_variant(
+        &self,
+        graph_variant: &str,
+        values: &mut crate::model::CoreParameters,
+    ) {
+        let Some(bound) = self.bound_core_parameters_for_variant(graph_variant) else {
+            return;
+        };
+        for parameter in &self.core_parameters {
+            if bound.contains(&parameter.name) {
+                continue;
+            }
+            if let Some(slot) = values.get_mut(&parameter.name) {
+                *slot = canonical_core_parameter(parameter.default_value);
+            }
+        }
+    }
+
     pub fn validate(&self, manifest: &ExecutionManifest) -> Result<()> {
         if !(1..=3).contains(&self.version) {
             return Err("unsupported prepared model contract version; re-export the model core".into());

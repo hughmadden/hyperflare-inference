@@ -44,11 +44,11 @@ fn prepare_inner(
     body: Value,
 ) -> Result<PreparedRequest> {
     let requested = body.get("model").and_then(Value::as_str);
-    let (variant_index, model_variant_index, default_core_parameters) = if config.variants.is_empty() {
+    let (variant_index, model_variant_index, graph_variant_name, default_core_parameters) = if config.variants.is_empty() {
         if requested != Some(config.model_id.as_str()) {
             return Err("requested model is not loaded".into());
         }
-        (0u16, 0usize, None)
+        (0u16, 0usize, "", None)
     } else {
         let Some(name) = requested else {
             return Err("requested model is not loaded".into());
@@ -65,7 +65,12 @@ fn prepare_inner(
         let gv_idx = config
             .graph_variant_index(&variant.graph_variant)
             .unwrap_or(0);
-        (gv_idx, mv_idx, Some(&variant.default_core_parameters))
+        (
+            gv_idx,
+            mv_idx,
+            variant.graph_variant.as_str(),
+            Some(&variant.default_core_parameters),
+        )
     };
     let mut decoded = super::protocol::decode(super::protocol::Protocol::Chat, body, false)?;
     if let Some(defaults) = default_core_parameters {
@@ -87,6 +92,12 @@ fn prepare_inner(
         0,
         false,
     )?;
+    config
+        .contract
+        .normalize_unbound_core_parameters_for_variant(
+            graph_variant_name,
+            &mut prepared.prompt.core_parameters,
+        );
     prepared.prompt.variant = variant_index;
     prepared.prompt.model_variant = model_variant_index;
     Ok(PreparedRequest {
@@ -1186,6 +1197,251 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn prepare_normalizes_unbound_core_parameters_on_t1_while_preserving_bound_steering_and_t3_omega() {
+        use crate::frontend::{Asset, FrontendAssets};
+        use crate::model::contract::{
+            CoreParameter, CoreParameterRange, GraphOperation, InputIndexing, ModelVariant,
+            ValueBinding, ValueSource,
+        };
+        use sha2::{Digest, Sha256};
+
+        let dir = std::env::temp_dir().join(format!(
+            "flare-request-d03-norm-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vocab: tokenizers::models::bpe::Vocab = ["a", "b", "c", "d", "x"]
+            .into_iter()
+            .enumerate()
+            .map(|(id, tok)| (tok.to_owned(), id as u32))
+            .collect();
+        let mut tokenizer = tokenizers::Tokenizer::new(
+            tokenizers::models::bpe::BPE::builder()
+                .vocab_and_merges(vocab, vec![])
+                .build()
+                .unwrap(),
+        );
+        tokenizer.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
+        let _ = tokenizer.add_special_tokens([tokenizers::AddedToken::from("<eos>", true)]);
+        let eos = tokenizer.token_to_id("<eos>").unwrap();
+        let write_asset = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            Asset {
+                range: None,
+                path,
+                sha256: format!("{:x}", Sha256::digest(bytes)),
+            }
+        };
+        let frontend = Frontend::load(
+            FrontendAssets {
+                tokenizer: write_asset(
+                    "tokenizer.json",
+                    tokenizer.to_string(false).unwrap().as_bytes(),
+                ),
+                tokens: Default::default(),
+                chat_template: Some(write_asset(
+                    "chat.jinja",
+                    b"{% mark %}{{ messages[0].content }}",
+                )),
+            },
+            Default::default(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut config = crate::model::ModelConfig {
+            completion_token_capacity: 16,
+            max_top_logprobs: 0,
+            logprob_token_id_capacity: 0,
+            prepared_sequence_tokens: 128,
+            contract: crate::model::testing::metadata(),
+            identity: [9; 32],
+            model_id: "Qwen4-35B-A3B".into(),
+            variants: vec![
+                ModelVariant {
+                    model_name: "Qwen4-35B-A3B".into(),
+                    graph_variant: String::new(),
+                    aliases: vec![],
+                    decode_weight_bytes: None,
+                    default_core_parameters: std::collections::BTreeMap::from([(
+                        "steering_scale".into(),
+                        0.0,
+                    )]),
+                },
+                ModelVariant {
+                    model_name: "Qwen4-35B-A3B-WARMIND".into(),
+                    graph_variant: String::new(),
+                    aliases: vec![],
+                    decode_weight_bytes: None,
+                    default_core_parameters: std::collections::BTreeMap::from([(
+                        "steering_scale".into(),
+                        1.0,
+                    )]),
+                },
+                ModelVariant {
+                    model_name: "Qwen4-35B-A3B-Looped".into(),
+                    graph_variant: "t3".into(),
+                    aliases: vec![],
+                    decode_weight_bytes: None,
+                    default_core_parameters: std::collections::BTreeMap::from([
+                        ("steering_scale".into(), 0.0),
+                        ("loop_cd_omega".into(), 0.0),
+                    ]),
+                },
+            ],
+            limits: crate::scheduler::SchedulerLimits {
+                request_slots: 4,
+                max_active: 4,
+                max_sequence_tokens: 128,
+                prefill_chunk_size: 64,
+                pages: 16,
+                snapshots: 8,
+            },
+            eos_token_ids: vec![eos],
+            sampling_ranges: Default::default(),
+            sampling_defaults: SamplingParameters::default(),
+            max_new_tokens: 16,
+            speculative_widths: vec![],
+            speculative_fixed_width: None,
+            speculative_token_capacity: 64,
+            decode_weight_bytes: 0,
+        };
+        config.contract.vision.max_images = 0;
+        config.contract.frontend.image_layout = None;
+        config.contract.frontend.image_preparation = None;
+        config.contract.frontend.image_tokens = None;
+        config.contract.frontend.position_dimensions = 0;
+        config.contract.core_parameters = vec![
+            CoreParameter {
+                name: "steering_scale".into(),
+                default_value: 0.0,
+                range: Some(CoreParameterRange { min: 0.0, max: 2.0 }),
+            },
+            CoreParameter {
+                name: "loop_cd_omega".into(),
+                default_value: 0.0,
+                range: Some(CoreParameterRange { min: 0.0, max: 0.5 }),
+            },
+        ];
+        // Bind steering_scale on T=1 ("") text-forward graphs and both steering_scale +
+        // loop_cd_omega on T=3 ("t3") text-forward graphs.
+        let steering_binding = ValueBinding {
+            buffer: "steering_scales".into(),
+            source: ValueSource::CoreParameter,
+            indexing: InputIndexing::RequestRow,
+            value_offset: 0,
+            padding: 0,
+            tensor: String::new(),
+            parameter: "steering_scale".into(),
+        };
+        let omega_binding = ValueBinding {
+            buffer: "loop_cd_omega".into(),
+            source: ValueSource::CoreParameter,
+            indexing: InputIndexing::RequestRow,
+            value_offset: 0,
+            padding: 0,
+            tensor: String::new(),
+            parameter: "loop_cd_omega".into(),
+        };
+        let mut t3_graphs = Vec::new();
+        for graph in &mut config.contract.graphs {
+            let is_text = matches!(
+                graph.kind,
+                GraphOperation::Prefill
+                    | GraphOperation::TerminalPrefill
+                    | GraphOperation::ScoredPrefill
+                    | GraphOperation::Resume
+                    | GraphOperation::Decode
+                    | GraphOperation::Speculative
+                    | GraphOperation::Mixed
+            );
+            if is_text {
+                graph.inputs.push(steering_binding.clone());
+                let mut t3 = graph.clone();
+                t3.variant = "t3".into();
+                t3.graph = format!("{}-t3", t3.graph);
+                t3.inputs.push(omega_binding.clone());
+                t3_graphs.push(t3);
+            }
+        }
+        config.contract.graphs.extend(t3_graphs);
+
+        let bound_t1 = config.contract.bound_core_parameters_for_variant("").unwrap();
+        assert!(bound_t1.contains("steering_scale"));
+        assert!(!bound_t1.contains("loop_cd_omega"));
+        let bound_t3 = config.contract.bound_core_parameters_for_variant("t3").unwrap();
+        assert!(bound_t3.contains("steering_scale"));
+        assert!(bound_t3.contains("loop_cd_omega"));
+
+        let compiler = crate::grammar::GrammarCompiler::new(
+            frontend.tokenizer(),
+            config.contract.vocabulary,
+            &config.eos_token_ids,
+            &[],
+        )
+        .unwrap();
+
+        // T=1 Official with client-supplied unbound loop_cd_omega=0.35 normalizes to 0.0.
+        let t1_official = prepare(
+            &frontend,
+            None,
+            &compiler,
+            &config,
+            serde_json::json!({
+                "model": "Qwen4-35B-A3B",
+                "messages": [{"role": "user", "content": "a"}],
+                "max_tokens": 1,
+                "core_parameters": {"loop_cd_omega": 0.35}
+            }),
+        )
+        .unwrap();
+        assert_eq!(t1_official.prompt.variant, 0);
+        assert_eq!(t1_official.prompt.core_parameters["steering_scale"], 0.0);
+        assert_eq!(t1_official.prompt.core_parameters["loop_cd_omega"], 0.0);
+
+        // T=1 WARMIND preserves steering_scale=1.0 while normalizing unbound loop_cd_omega to 0.0.
+        let t1_warmind = prepare(
+            &frontend,
+            None,
+            &compiler,
+            &config,
+            serde_json::json!({
+                "model": "Qwen4-35B-A3B-WARMIND",
+                "messages": [{"role": "user", "content": "a"}],
+                "max_tokens": 1,
+                "core_parameters": {"loop_cd_omega": 0.35}
+            }),
+        )
+        .unwrap();
+        assert_eq!(t1_warmind.prompt.variant, 0);
+        assert_eq!(t1_warmind.prompt.core_parameters["steering_scale"], 1.0);
+        assert_eq!(t1_warmind.prompt.core_parameters["loop_cd_omega"], 0.0);
+
+        // T=3 Looped binds loop_cd_omega, so 0.25 is preserved intact.
+        let t3_looped = prepare(
+            &frontend,
+            None,
+            &compiler,
+            &config,
+            serde_json::json!({
+                "model": "Qwen4-35B-A3B-Looped",
+                "messages": [{"role": "user", "content": "a"}],
+                "max_tokens": 1,
+                "core_parameters": {"loop_cd_omega": 0.25}
+            }),
+        )
+        .unwrap();
+        assert_eq!(t3_looped.prompt.variant, 1);
+        assert_eq!(t3_looped.prompt.core_parameters["steering_scale"], 0.0);
+        assert!((t3_looped.prompt.core_parameters["loop_cd_omega"] - 0.25).abs() < 1e-6);
     }
 }
 

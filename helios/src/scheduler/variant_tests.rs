@@ -106,6 +106,15 @@ fn variant_graphs(max_batch: usize, t2_speculative: bool) -> Vec<GraphDescriptor
 }
 
 fn multi_variant_scheduler(max_batch: usize, t2_speculative: bool, with_spec: bool) -> RequestScheduler {
+    multi_variant_scheduler_with_params(max_batch, t2_speculative, with_spec, core_param_defs())
+}
+
+fn multi_variant_scheduler_with_params(
+    max_batch: usize,
+    t2_speculative: bool,
+    with_spec: bool,
+    core_parameters: Vec<CoreParameter>,
+) -> RequestScheduler {
     let limits = SchedulerLimits {
         request_slots: max_batch,
         max_active: max_batch,
@@ -123,7 +132,7 @@ fn multi_variant_scheduler(max_batch: usize, t2_speculative: bool, with_spec: bo
         draft_pages_per_request: 1,
         completion_inputs: vec![],
         state_rows_per_request: None,
-        core_parameters: core_param_defs(),
+        core_parameters,
     };
     let mut scheduler = RequestScheduler::new([0x42; 32], limits, caps).unwrap();
     if with_spec {
@@ -855,4 +864,147 @@ fn prefix_cache_isolation_across_selene_disk_and_cold_restart() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unbound_core_parameters_do_not_fragment_t1_prefix_cache_while_preserving_steering_and_t3_omega()
+{
+    let defs = vec![
+        CoreParameter {
+            name: "steering_scale".into(),
+            default_value: 0.0,
+            range: Some(CoreParameterRange { min: 0.0, max: 2.0 }),
+        },
+        CoreParameter {
+            name: "loop_cd_omega".into(),
+            default_value: 0.0,
+            range: Some(CoreParameterRange { min: 0.0, max: 0.5 }),
+        },
+    ];
+    let mut scheduler = multi_variant_scheduler_with_params(4, false, false, defs);
+    let params = |steering_scale: f32, loop_cd_omega: f32| -> CoreParameters {
+        BTreeMap::from([
+            ("steering_scale".to_owned(), steering_scale),
+            ("loop_cd_omega".to_owned(), loop_cd_omega),
+        ])
+    };
+    // T=1 ("") binds only steering_scale (not loop_cd_omega); T=3 ("t3") binds both.
+    scheduler
+        .configure_variant_core_parameters(BTreeMap::from([
+            (
+                String::new(),
+                BTreeSet::from(["steering_scale".to_owned()]),
+            ),
+            (
+                "t3".to_owned(),
+                BTreeSet::from(["steering_scale".to_owned(), "loop_cd_omega".to_owned()]),
+            ),
+        ]))
+        .unwrap();
+
+    let prompt: Vec<u32> = (100..228).collect();
+    let spec = RequestSpec {
+        message_boundaries: vec![],
+        prompt: prompt.clone(),
+        conditioning: vec![],
+        max_new_tokens: 2,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        growable_output: true,
+        preserve_message_anchor: false,
+    };
+
+    // Official (variant=0, "", steering_scale=0.0): unbound loop_cd_omega=0.5 MUST produce the
+    // EXACT SAME PrefixHistory hash as loop_cd_omega=0.0.
+    let official_default = scheduler
+        .plan_admission_with_variant_and_core_parameters(&spec, 0, &params(0.0, 0.0))
+        .unwrap();
+    let official_override = scheduler
+        .plan_admission_with_variant_and_core_parameters(&spec, 0, &params(0.0, 0.5))
+        .unwrap();
+    assert_eq!(
+        official_default.history().key_at(0),
+        official_override.history().key_at(0),
+        "unbound loop_cd_omega must not fragment T=1 Official root prefix hash"
+    );
+    assert_eq!(
+        official_default.history().key_at(128),
+        official_override.history().key_at(128),
+        "unbound loop_cd_omega must not fragment T=1 Official prompt prefix hash"
+    );
+
+    // WARMIND (variant=0, "", steering_scale=1.0): unbound loop_cd_omega=0.5 MUST produce the
+    // EXACT SAME PrefixHistory hash as loop_cd_omega=0.0, while staying isolated from Official!
+    let warmind_default = scheduler
+        .plan_admission_with_variant_and_core_parameters(&spec, 0, &params(1.0, 0.0))
+        .unwrap();
+    let warmind_override = scheduler
+        .plan_admission_with_variant_and_core_parameters(&spec, 0, &params(1.0, 0.5))
+        .unwrap();
+    assert_eq!(
+        warmind_default.history().key_at(128),
+        warmind_override.history().key_at(128),
+        "unbound loop_cd_omega must not fragment T=1 WARMIND prefix hash"
+    );
+    assert_ne!(
+        warmind_default.history().key_at(128),
+        official_default.history().key_at(128),
+        "bound steering_scale isolation between Official and WARMIND must stay intact"
+    );
+
+    // Looped T=3 (variant=2, "t3"): BOTH steering_scale and loop_cd_omega ARE bound, so varying
+    // either MUST produce distinct PrefixHistory hashes!
+    let t3_0 = scheduler
+        .plan_admission_with_variant_and_core_parameters(&spec, 2, &params(0.0, 0.0))
+        .unwrap();
+    let t3_cd = scheduler
+        .plan_admission_with_variant_and_core_parameters(&spec, 2, &params(0.0, 0.15))
+        .unwrap();
+    let t3_warmind = scheduler
+        .plan_admission_with_variant_and_core_parameters(&spec, 2, &params(1.0, 0.0))
+        .unwrap();
+    assert_ne!(
+        t3_0.history().key_at(0),
+        t3_cd.history().key_at(0),
+        "bound loop_cd_omega=0.0 vs 0.15 on T=3 must produce distinct root hashes"
+    );
+    assert_ne!(
+        t3_0.history().key_at(128),
+        t3_cd.history().key_at(128),
+        "bound loop_cd_omega=0.0 vs 0.15 on T=3 must produce distinct prompt hashes"
+    );
+    assert_ne!(
+        t3_0.history().key_at(128),
+        t3_warmind.history().key_at(128),
+        "bound steering_scale=0.0 vs 1.0 on T=3 must produce distinct prompt hashes"
+    );
+
+    // End-to-end VRAM cache reuse check: publish Official default -> Official with omega=0.5 hits 128!
+    let h = scheduler
+        .admit_planned(spec.clone(), official_default, None)
+        .unwrap()
+        .handle;
+    let mut fence = 1u64;
+    while scheduler.request(h).unwrap().phase != RequestPhase::Finishing {
+        let plan = scheduler.plan().unwrap();
+        execute_step(&mut scheduler, &plan, fence, 1_000_000);
+        fence += 1;
+    }
+    scheduler.finish(h).unwrap();
+    let hit = scheduler
+        .plan_admission_with_variant_and_core_parameters(&spec, 0, &params(0.0, 0.5))
+        .unwrap();
+    assert_eq!(
+        hit.resident_tokens(),
+        128,
+        "Official with unbound loop_cd_omega=0.5 must hit 100% of default Official VRAM prefix"
+    );
+    let miss_warmind = scheduler
+        .plan_admission_with_variant_and_core_parameters(&spec, 0, &params(1.0, 0.0))
+        .unwrap();
+    assert_eq!(
+        miss_warmind.resident_tokens(),
+        0,
+        "WARMIND (steering_scale=1.0) must never reuse Official (steering_scale=0.0) VRAM prefix"
+    );
 }
