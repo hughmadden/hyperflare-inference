@@ -137,6 +137,7 @@ pub fn capability_revision(major: i32, minor: i32) -> String {
         (12, 1) => "gb10".into(),
         (12, 0) => "gb202".into(),
         (10, 3) => "gb300".into(),
+        (8, 9) => "ad102".into(),
         _ => format!("sm{major}{minor}"),
     }
 }

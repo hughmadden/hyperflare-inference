@@ -298,8 +298,10 @@ class _ForwardPickler(pickle.Pickler):
             # metadata; collective runtimes keep peer storage for teardown. CuTe runtime tensors describe
             # device pointers, and their __class__ is not their type, so default pickling rejects them.
             return _Unavailable, (f'{type(value).__module__}.{type(value).__qualname__}',)
-        if not isinstance(value, type) and (hasattr(type(value), '__del__')
-                or type(value).__module__.startswith('cutlass._mlir.')):
+        if not isinstance(value, type) and (
+                hasattr(type(value), '__del__')
+                or type(value).__module__.startswith('cutlass._mlir.')
+                or (type(value).__module__.startswith('cuda.bindings.') and not isinstance(value, int))):
             return _Unavailable, (f'{type(value).__module__}.{type(value).__qualname__}',)
         if isinstance(value, types.BuiltinMethodType) and (
                 isinstance(value.__self__, (*_LOCK_TYPES, local))

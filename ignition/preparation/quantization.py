@@ -37,6 +37,41 @@ def linear_format(layers, prefix):
         return algo.lower()
     if algo == "FP8" and entry.get("group_size") is None and entry.get("weight_scale_encoding") is None:
         return "tensor_fp8"
+    if algo == "PLAIN8":
+        block = entry.get("weight_block_size")
+        gs = entry.get("group_size")
+        if (gs not in (128, -1)
+                or entry.get("rht_block_size", 1) != 1
+                or (block is not None and ((gs == 128 and block != [1, 128]) or (gs == -1 and block != [1, -1])))
+                or entry.get("weight_scale_encoding") is not None):
+            raise ValueError(f"{prefix}: unsupported PLAIN8 quantization {entry!r}")
+        return "plain8"
+    if algo == "HEXINT8":
+        block = entry.get("weight_block_size")
+        if (entry.get("group_size") != 128
+                or entry.get("rht_block_size") != 128
+                or type(entry.get("rht_seed")) is not int
+                or (block is not None and block != [1, 128])
+                or entry.get("weight_scale_encoding") is not None):
+            raise ValueError(f"{prefix}: unsupported HEXINT8 quantization {entry!r}")
+        return "hx8"
+    if algo == "HEXINT6":
+        block = entry.get("weight_block_size")
+        has_pair = "rht_seed_gu" in entry or "rht_seed_dn" in entry
+        seeds_ok = (
+            (type(entry.get("rht_seed_gu")) is int and type(entry.get("rht_seed_dn")) is int)
+            if has_pair
+            else type(entry.get("rht_seed")) is int
+        )
+        if "rht_seed" in entry and type(entry.get("rht_seed")) is not int:
+            seeds_ok = False
+        if (entry.get("group_size") != 128
+                or entry.get("rht_block_size") != 128
+                or not seeds_ok
+                or (block is not None and block != [1, 128])
+                or entry.get("weight_scale_encoding") is not None):
+            raise ValueError(f"{prefix}: unsupported HEXINT6 quantization {entry!r}")
+        return "hx6"
     group = {"MXFP8": 32, "MXFP4": 32, "NVFP4": 16, "W4A16_NVFP4": 16}.get(algo)
     declared_group = entry.get("group_size")
     block = entry.get("weight_block_size")
@@ -56,7 +91,12 @@ def projection_group_format(layers, prefixes):
     formats = [linear_format(layers, prefix) for prefix in prefixes]
     if len(set(formats)) != 1:
         raise ValueError("fused projections must use the same quantization format")
-    return formats[0]
+    fmt = formats[0]
+    if fmt == "hx8":
+        seeds = {layers[prefix]["rht_seed"] for prefix in prefixes}
+        if len(seeds) != 1:
+            raise ValueError("fused HEXINT8 projections must share the same rht_seed")
+    return fmt
 
 
 def expert_format(layers, prefix):
@@ -68,6 +108,8 @@ def expert_format(layers, prefix):
             return "nvfp4_csf", "a4"
         raise ValueError(f"{prefix}: unsupported compressed expert scales")
     fmt = linear_format(layers, prefix)
+    if fmt == "hx6":
+        return "hx6", "a16"
     if fmt in ("iq2_xxs", "q8_0"):
         return fmt, "a16"
     if fmt == "mxfp8":

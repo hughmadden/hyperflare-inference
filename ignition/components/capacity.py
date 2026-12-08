@@ -10,7 +10,7 @@ from math import isqrt
 
 MAX_CONCURRENCY = 64
 DEFAULT_COMPLETION_TOKEN_CAPACITY = 8
-BATCH_CAPACITIES = (1, 2, 4, 6, 8, 16, 32, 64)
+BATCH_CAPACITIES = (1, 2, 4, 6, 8, 16, 32, 48, 64)
 
 
 def sparse_speculative_widths(draft_tokens: int) -> tuple[int, ...]:
