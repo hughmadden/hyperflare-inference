@@ -146,7 +146,10 @@ impl Default for ServerConfig {
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
-            scheduling_policy: crate::scheduler::PolicyConfig::default(),
+            scheduling_policy: crate::scheduler::PolicyConfig::default()
+                .with_active_decode_prefill_chunk_cap(Some(
+                    crate::scheduler::ACTIVE_DECODE_PREFILL_CHUNK_CAP,
+                )),
         }
     }
 }

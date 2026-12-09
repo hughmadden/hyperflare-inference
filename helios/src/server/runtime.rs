@@ -1081,10 +1081,10 @@ impl ModelRuntime {
                 // persistent worker graph: GPU codec initialization calls
                 // cuModuleLoadData, which can deadlock in the CUDA driver while
                 // a persistent worker kernel is resident.
-                let store_uses_copy_gate = manifest
+                let worker_copy_gate = manifest
                     .offload
                     .as_ref()
-                    .is_some_and(|binding| binding.copy_gate().is_some());
+                    .and_then(|binding| binding.copy_gate());
                 let store = match manifest
                     .offload
                     .as_ref()
@@ -1183,7 +1183,7 @@ impl ModelRuntime {
                     queue_capacity,
                 );
                 worker.attach_store(store);
-                worker.set_store_uses_copy_gate(store_uses_copy_gate);
+                worker.set_copy_gate(worker_copy_gate);
                 if worker.config.contract.vision.enabled() {
                     worker.image_preparation = Some(ImagePreparation::new(worker_input_store));
                 }
@@ -1570,10 +1570,13 @@ struct Worker<'a> {
     queue_capacity: usize,
     store: Option<Box<dyn flare_selene::HostStore>>,
     store_uses_copy_gate: bool,
+    copy_gate: Option<Arc<crate::offload::CopyEngineGate>>,
     deferred_stores: Vec<(crate::cache::CheckpointId, flare_selene::StoreReason)>,
     store_progress: u64,
     deferred_copyouts: Vec<crate::cache::CheckpointId>,
     deferred_idle_stores: Vec<crate::cache::CheckpointId>,
+    idle_since: Option<std::time::Instant>,
+    idle_quiescence: std::time::Duration,
     copyout_resources: Option<CopyoutResources>,
     /// The checkpoint each served export pins, until its `ExportEnded`: the only
     /// place an export's pin is released.
@@ -1634,10 +1637,13 @@ impl<'a> Worker<'a> {
             queue_capacity,
             store: None,
             store_uses_copy_gate: false,
+            copy_gate: None,
             deferred_stores: Vec::new(),
             store_progress: 0,
             deferred_copyouts: Vec::new(),
             deferred_idle_stores: Vec::new(),
+            idle_since: None,
+            idle_quiescence: IDLE_COPYOUT_QUIESCENCE,
             copyout_resources: None,
             exports: HashMap::new(),
             pending: VecDeque::with_capacity(queue_capacity),
@@ -1756,8 +1762,20 @@ impl<'a> Worker<'a> {
         self.store = store;
     }
 
+    fn set_copy_gate(&mut self, gate: Option<Arc<crate::offload::CopyEngineGate>>) {
+        self.store_uses_copy_gate = gate.is_some();
+        self.copy_gate = gate;
+    }
+
+    #[cfg(test)]
     fn set_store_uses_copy_gate(&mut self, gated: bool) {
         self.store_uses_copy_gate = gated;
+        if !gated {
+            if let Some(gate) = &self.copy_gate {
+                gate.set_outbound_paused(false);
+            }
+            self.copy_gate = None;
+        }
     }
 
     fn flush_deferred_idle_stores_for_shutdown(&mut self) -> Vec<crate::cache::CheckpointId> {
@@ -1842,6 +1860,9 @@ impl<'a> Worker<'a> {
     }
 
     fn close_store(&mut self, shutdown: &mut Shutdown) {
+        if let Some(gate) = &self.copy_gate {
+            gate.set_outbound_paused(false);
+        }
         let shutdown_pinned = if shutdown.drained && !self.deferred_idle_stores.is_empty() {
             self.flush_deferred_idle_stores_for_shutdown()
         } else {
@@ -3657,14 +3678,6 @@ impl<'a> Worker<'a> {
             }
         }
         let next_for_idle = next_admission(&self.scheduler, &self.parked, &self.pending);
-        let defer_idle = should_defer_eager_copyout(
-            self.store_uses_copy_gate,
-            &self.scheduler,
-            self.config.limits.pages as usize,
-            &self.parked,
-            &self.pending,
-            next_for_idle,
-        );
         let resources = CopyoutResources {
             completed: self.scheduler.completed(),
             scheduler: self.scheduler.stats(),
@@ -3690,18 +3703,93 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        if !defer_idle {
-            for id in std::mem::take(&mut self.deferred_idle_stores) {
-                if !pending.at.contains_key(&id)
-                    && !seen_waiting.contains(&id)
-                    && let Some(publication) = self.scheduler.publication(id)
-                {
-                    pending.claim(publication, None, false);
+        let store_stats_now = store.stats();
+        let active_requests = resources.scheduler.active_requests;
+        if active_requests > 0 {
+            self.idle_since = None;
+        }
+        let mode = if !self.store_uses_copy_gate {
+            CopyoutDeferral::FlushAll
+        } else if pending.list.is_empty()
+            && self.deferred_idle_stores.is_empty()
+            && store_stats_now.outbound_in_flight == 0
+        {
+            self.idle_since = None;
+            CopyoutDeferral::Defer
+        } else {
+            let mut protected = Vec::with_capacity(
+                self.deferred_idle_stores
+                    .len()
+                    .saturating_add(pending.list.len()),
+            );
+            protected.extend_from_slice(&self.deferred_idle_stores);
+            for item in &pending.list {
+                if !protected.contains(&item.publication.id) {
+                    protected.push(item.publication.id);
                 }
             }
-        } else {
-            self.deferred_idle_stores
-                .retain(|id| self.scheduler.publication(*id).is_some());
+            copyout_deferral_mode(
+                &self.scheduler,
+                self.config.limits.pages as usize,
+                self.config.limits.snapshots as usize,
+                &self.parked,
+                &self.pending,
+                next_for_idle,
+                &protected,
+                &mut self.idle_since,
+                self.idle_quiescence,
+            )
+        };
+        let pause_outbound = mode == CopyoutDeferral::Defer
+            && active_requests > 0
+            && store_stats_now.inbound_in_flight == 0
+            && resources.scheduler.inbound_waiting == 0;
+        if let Some(gate) = &self.copy_gate {
+            gate.set_outbound_paused(pause_outbound);
+        }
+        match mode {
+            CopyoutDeferral::FlushAll => {
+                for id in std::mem::take(&mut self.deferred_idle_stores) {
+                    if !pending.at.contains_key(&id)
+                        && !seen_waiting.contains(&id)
+                        && let Some(publication) = self.scheduler.publication(id)
+                    {
+                        pending.claim(publication, None, false);
+                    }
+                }
+            }
+            CopyoutDeferral::Defer => {
+                self.deferred_idle_stores
+                    .retain(|id| self.scheduler.publication(*id).is_some());
+                for item in pending.list.drain(..) {
+                    if !self.deferred_idle_stores.contains(&item.publication.id) {
+                        self.deferred_idle_stores.push(item.publication.id);
+                    }
+                }
+                pending.at.clear();
+            }
+            CopyoutDeferral::DripIdleOne => {
+                self.deferred_idle_stores
+                    .retain(|id| self.scheduler.publication(*id).is_some());
+                for item in pending.list.drain(..) {
+                    if !self.deferred_idle_stores.contains(&item.publication.id) {
+                        self.deferred_idle_stores.push(item.publication.id);
+                    }
+                }
+                pending.at.clear();
+                if store_stats_now.outbound_in_flight == 0 {
+                    while !self.deferred_idle_stores.is_empty() {
+                        let id = self.deferred_idle_stores.remove(0);
+                        if seen_waiting.contains(&id) {
+                            continue;
+                        }
+                        if let Some(publication) = self.scheduler.publication(id) {
+                            pending.claim(publication, None, false);
+                            break;
+                        }
+                    }
+                }
+            }
         }
         for PendingStore {
             mut publication,
@@ -3709,12 +3797,6 @@ impl<'a> Worker<'a> {
             fresh,
         } in pending.list
         {
-            if defer_idle {
-                if !self.deferred_idle_stores.contains(&publication.id) {
-                    self.deferred_idle_stores.push(publication.id);
-                }
-                continue;
-            }
             if !fresh
                 && prior_retry == Some(StoreReason::Slabs)
                 && !store.can_retry_slabs(&publication)
@@ -3954,28 +4036,76 @@ impl<'a> Worker<'a> {
     }
 }
 
-/// On PCIe copy-gated deployments, defer background `Direction::Out` write-through
-/// while requests are actively executing and VRAM KV cache is comfortably unpressured
-/// (`> 25%` free pages and no waiting admissions), avoiding Copy Engine stalls and
-/// 2-frame pipeline drains during active decode.
-fn should_defer_eager_copyout(
-    store_uses_copy_gate: bool,
+impl Drop for Worker<'_> {
+    fn drop(&mut self) {
+        if let Some(gate) = &self.copy_gate {
+            gate.set_outbound_paused(false);
+        }
+    }
+}
+
+/// Minimum continuous idle duration (`active_requests == 0`) on a copy-gated PCIe
+/// host before deferred checkpoints begin dripping out to host DRAM/Optane.
+/// Avoids dumping multi-GiB `Direction::Out` bursts across 1–20 ms inter-request
+/// gaps while still draining cleanly during idle windows and settle waits.
+const IDLE_COPYOUT_QUIESCENCE: std::time::Duration = std::time::Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyoutDeferral {
+    /// Submit all pending and deferred checkpoints immediately (non-copy-gated
+    /// host, real VRAM/snapshot pressure, or blocked/preempted admission).
+    FlushAll,
+    /// Defer `Direction::Out` write-through while VRAM/snapshot headroom stays
+    /// comfortable (`> 25%` free+exported-reclaimable) during active execution
+    /// or brief `< IDLE_COPYOUT_QUIESCENCE` idle gaps.
+    Defer,
+    /// Idle quiescence elapsed with comfortable headroom: drip at most 1 deferred
+    /// checkpoint at a time while `outbound_in_flight == 0`.
+    DripIdleOne,
+}
+
+/// Decides whether a copy-gated PCIe host should defer eager `Direction::Out`
+/// write-through, drip a single checkpoint during an idle window, or flush all
+/// deferred checkpoints immediately under genuine VRAM/snapshot pressure.
+#[allow(clippy::too_many_arguments)]
+fn copyout_deferral_mode(
     scheduler: &RequestScheduler,
     total_pages: usize,
+    total_snapshots: usize,
     parked: &VecDeque<(Incoming, Parked<'_>)>,
     pending: &VecDeque<Incoming>,
     next: Option<crate::scheduler::NextAdmission>,
-) -> bool {
-    if !store_uses_copy_gate {
-        return false;
+    protected: &[crate::cache::CheckpointId],
+    idle_since: &mut Option<std::time::Instant>,
+    idle_quiescence: std::time::Duration,
+) -> CopyoutDeferral {
+    if !parked.is_empty() || pending.iter().any(|incoming| incoming.blocked.is_some()) {
+        *idle_since = None;
+        return CopyoutDeferral::FlushAll;
     }
-    if scheduler.stats().active_requests == 0 {
-        return false;
+    let (available_pages, available_snapshots) =
+        scheduler.available_headroom_protecting(protected);
+    let decode_growth = scheduler.decode_growth_pages();
+    let next_pages = next.map_or(0, |n| scheduler.next_admission_pages(n));
+    let next_snapshots = usize::from(next.is_some());
+    let pages_after = available_pages.saturating_sub(decode_growth.saturating_add(next_pages));
+    let snapshots_after = available_snapshots.saturating_sub(next_snapshots);
+    if pages_after.saturating_mul(4) <= total_pages
+        || (total_snapshots > 0 && snapshots_after.saturating_mul(4) <= total_snapshots)
+    {
+        *idle_since = None;
+        return CopyoutDeferral::FlushAll;
     }
-    if next.is_some() || !parked.is_empty() || !pending.is_empty() {
-        return false;
+    if scheduler.stats().active_requests > 0 {
+        *idle_since = None;
+        return CopyoutDeferral::Defer;
     }
-    scheduler.free_page_count().saturating_mul(4) > total_pages
+    let started = *idle_since.get_or_insert_with(std::time::Instant::now);
+    if started.elapsed() < idle_quiescence {
+        CopyoutDeferral::Defer
+    } else {
+        CopyoutDeferral::DripIdleOne
+    }
 }
 
 /// The request admission would take next, as the export headroom check sees it:

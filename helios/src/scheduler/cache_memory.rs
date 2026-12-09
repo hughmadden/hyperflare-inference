@@ -968,6 +968,15 @@ impl RequestScheduler {
         self.fill_pending_backing(&Reclaimable::default(), &mut scratch)
     }
 
+    /// Project `(available_pages, available_snapshots)` once every already-retired
+    /// owner and `extra` reaches its fence, reusing `projection_scratch` without cloning.
+    pub(super) fn pending_headroom_after(&self, extra: &Reclaimable) -> (usize, usize) {
+        let mut scratch = self.projection_scratch.borrow_mut();
+        let available_pages = self.fill_pending_backing(extra, &mut scratch);
+        let available_snapshots = self.free_snapshots.len() + scratch.retiring_snapshots.len();
+        (available_pages, available_snapshots)
+    }
+
     pub(super) fn pending_resources(&self, pages: usize, snapshots: usize) -> bool {
         if self.cache.pending_retirement().is_empty() && self.retired.is_empty() {
             return false;

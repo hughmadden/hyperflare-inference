@@ -931,16 +931,46 @@ impl PrefixCheckpointCache {
 
     /// What `evict` could retire if `pin(id)` had happened: both of its rules
     /// run to a fixpoint on the pin-adjusted counts, read-only. A node's
+    /// Storage that eviction could retire, as projected by `reclaimable_if_pinned`.
     /// unready children count as live; compaction keeps a node's pages (they
     /// move to its child and are reclaimed with it) and reclaims its snapshot.
     pub fn reclaimable_if_pinned(&self, id: CheckpointId) -> Result<Reclaimable> {
         Ok(self.reclaimable(&self.chain(id)?))
     }
 
+    /// Storage that eviction could retire while keeping every live checkpoint in
+    /// `protected` (and its ancestor chains) virtually pinned.
+    pub fn reclaimable_protecting(&self, protected: &[CheckpointId]) -> Reclaimable {
+        if protected.is_empty() {
+            return self.reclaimable_with_protected(&HashSet::new(), &HashSet::new());
+        }
+        let mut protected_chain = HashSet::new();
+        let mut protected_direct = HashSet::new();
+        for &id in protected {
+            if let Ok(chain) = self.chain(id) {
+                protected_direct.insert(id);
+                protected_chain.extend(chain);
+            }
+        }
+        self.reclaimable_with_protected(&protected_chain, &protected_direct)
+    }
+
     fn reclaimable(&self, chain: &[CheckpointId]) -> Reclaimable {
-        let pinned = |node: &Checkpoint| node.pins + u64::from(chain.contains(&node.id));
-        let direct =
-            |node: &Checkpoint| node.direct_pins + u64::from(chain.first() == Some(&node.id));
+        let protected_chain: HashSet<CheckpointId> = chain.iter().copied().collect();
+        let protected_direct: HashSet<CheckpointId> = chain.first().copied().into_iter().collect();
+        self.reclaimable_with_protected(&protected_chain, &protected_direct)
+    }
+
+    fn reclaimable_with_protected(
+        &self,
+        protected_chain: &HashSet<CheckpointId>,
+        protected_direct: &HashSet<CheckpointId>,
+    ) -> Reclaimable {
+        let pinned =
+            |node: &Checkpoint| node.pins + u64::from(protected_chain.contains(&node.id));
+        let direct = |node: &Checkpoint| {
+            node.direct_pins + u64::from(protected_direct.contains(&node.id))
+        };
         let mut live: HashMap<CheckpointId, usize> = HashMap::new();
         let mut kids: HashMap<CheckpointId, Vec<CheckpointId>> = HashMap::new();
         let mut parent: HashMap<CheckpointId, Option<CheckpointId>> = HashMap::new();

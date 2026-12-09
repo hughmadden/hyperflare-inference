@@ -407,9 +407,18 @@ impl Bootstrap {
             Some(_) => return Err("served_names must be an array".into()),
         };
         let mut scheduling_policy = match object.get("scheduler_policy") {
-            None => crate::scheduler::PolicyConfig::default(),
-            Some(Value::String(value)) if value == "balanced" => crate::scheduler::PolicyConfig::default(),
-            Some(Value::String(value)) if value == "throughput" => crate::scheduler::PolicyConfig::throughput(),
+            None => crate::scheduler::PolicyConfig::default()
+                .with_active_decode_prefill_chunk_cap(Some(
+                    crate::scheduler::ACTIVE_DECODE_PREFILL_CHUNK_CAP,
+                )),
+            Some(Value::String(value)) if value == "balanced" => {
+                crate::scheduler::PolicyConfig::default().with_active_decode_prefill_chunk_cap(
+                    Some(crate::scheduler::ACTIVE_DECODE_PREFILL_CHUNK_CAP),
+                )
+            }
+            Some(Value::String(value)) if value == "throughput" => {
+                crate::scheduler::PolicyConfig::throughput()
+            }
             Some(_) => return Err("scheduler_policy must be balanced or throughput".into()),
         };
         for (name, coefficient) in [

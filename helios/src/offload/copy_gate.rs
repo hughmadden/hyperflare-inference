@@ -54,6 +54,7 @@ struct State {
     offload_batches_active: usize,
     inbound_batches_waiting: usize,
     outbound_batches_waiting: usize,
+    outbound_paused: bool,
     peer_entries_while_offload_waiting: usize,
     turn: Turn,
     offload_wave_remaining: usize,
@@ -62,6 +63,15 @@ struct State {
 impl State {
     fn offload_batches_waiting(&self) -> usize {
         self.inbound_batches_waiting + self.outbound_batches_waiting
+    }
+
+    fn active_offload_waiters(&self) -> usize {
+        self.inbound_batches_waiting
+            + if self.outbound_paused {
+                0
+            } else {
+                self.outbound_batches_waiting
+            }
     }
 
     fn peer_streak_limit(&self) -> usize {
@@ -73,7 +83,7 @@ impl State {
     }
 
     fn maybe_arm_offload_wave(&mut self) -> bool {
-        let waiting = self.offload_batches_waiting();
+        let waiting = self.active_offload_waiters();
         if self.peer_graphs_active == 0
             && self.turn == Turn::Peer
             && waiting > 0
@@ -103,7 +113,7 @@ impl State {
 
     fn enter_peer(&mut self) {
         self.turn = Turn::Peer;
-        if self.offload_batches_waiting() > 0 {
+        if self.active_offload_waiters() > 0 {
             self.peer_entries_while_offload_waiting += 1;
         } else {
             self.peer_entries_while_offload_waiting = 0;
@@ -114,7 +124,7 @@ impl State {
     fn exit_peer(&mut self) -> bool {
         self.peer_graphs_active = self.peer_graphs_active.saturating_sub(1);
         if self.peer_graphs_active == 0 {
-            if !self.maybe_arm_offload_wave() && self.offload_batches_waiting() == 0 {
+            if !self.maybe_arm_offload_wave() && self.active_offload_waiters() == 0 {
                 self.peer_entries_while_offload_waiting = 0;
                 if self.offload_wave_remaining == 0 {
                     self.turn = Turn::Peer;
@@ -154,13 +164,49 @@ impl CopyEngineGate {
         Self::default()
     }
 
+    /// Pause or resume background `Direction::Out` Copy Engine batches between
+    /// `BATCH_BYTES` windows while foreground `Direction::In` restores remain unaffected.
+    ///
+    /// Used on copy-gated PCIe hosts while active decode runs with comfortable VRAM
+    /// headroom so any previously-started idle outbound checkpoint pauses cleanly
+    /// without draining 2-frame peer-copy decode pipelines, then resumes immediately
+    /// on idle, VRAM pressure, foreground inbound restore, or shutdown.
+    pub fn set_outbound_paused(&self, paused: bool) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.outbound_paused == paused {
+            return;
+        }
+        state.outbound_paused = paused;
+        if paused {
+            if state.turn == Turn::Offload {
+                state.offload_wave_remaining =
+                    state.offload_wave_remaining.min(state.inbound_batches_waiting);
+                if state.offload_wave_remaining == 0 {
+                    state.turn = Turn::Peer;
+                }
+            }
+            if state.inbound_batches_waiting == 0 {
+                state.peer_entries_while_offload_waiting = 0;
+            }
+        }
+        self.changed.notify_all();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_outbound_paused(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .outbound_paused
+    }
+
     /// True when waiting offload batches have earned the next Copy Engine turn so
     /// a pipelined executor should pause submitting additional frames until active
     /// peer-copy frames drain to zero.
     pub fn should_yield_to_offload(&self) -> bool {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.turn == Turn::Offload
-            || (state.offload_batches_waiting() > 0
+            || (state.active_offload_waiters() > 0
                 && state.peer_entries_while_offload_waiting >= state.peer_streak_limit())
     }
 
@@ -196,11 +242,12 @@ impl CopyEngineGate {
                         ExecutionError::Drain,
                         format!(
                             "timed out after {timeout:?} waiting for offload Copy Engine batches to drain \
-                             (offload_active={}, offload_waiting={}, inbound_waiting={}, outbound_waiting={}, turn={:?}, wave_remaining={})",
+                             (offload_active={}, offload_waiting={}, inbound_waiting={}, outbound_waiting={}, outbound_paused={}, turn={:?}, wave_remaining={})",
                             state.offload_batches_active,
-                            state.offload_batches_waiting(),
+                            state.active_offload_waiters(),
                             state.inbound_batches_waiting,
                             state.outbound_batches_waiting,
+                            state.outbound_paused,
                             state.turn,
                             state.offload_wave_remaining,
                         ),
@@ -225,7 +272,8 @@ impl CopyEngineGate {
 
     fn offload_must_wait_for(s: &State, direction: Direction) -> bool {
         s.peer_graphs_active > 0
-            || (direction == Direction::Out && s.inbound_batches_waiting > 0)
+            || (direction == Direction::Out
+                && (s.outbound_paused || s.inbound_batches_waiting > 0))
             || (s.peer_graphs_waiting > 0
                 && !(s.turn == Turn::Offload && s.offload_wave_remaining > 0))
     }
@@ -270,6 +318,7 @@ impl CopyEngineGate {
                     state.inbound_batches_waiting =
                         state.inbound_batches_waiting.saturating_sub(1);
                     if state.inbound_batches_waiting == 0
+                        && !state.outbound_paused
                         && state.outbound_batches_waiting > 0
                         && state.peer_graphs_waiting == 0
                     {
@@ -1131,5 +1180,91 @@ mod tests {
         );
         stop.store(true, Ordering::Release);
         pipeline.join().unwrap();
+    }
+
+    #[test]
+    fn outbound_pause_holds_evictions_during_active_decode_without_blocking_inbound_or_peer_graphs()
+    {
+        let gate = Arc::new(CopyEngineGate::new());
+        gate.set_outbound_paused(true);
+
+        // 1. Waiting Direction::Out stays paused and NEVER triggers should_yield_to_offload()
+        //    or blocks peer graphs even across 64 consecutive peer entries.
+        let out_done = Arc::new(AtomicBool::new(false));
+        let g_out = Arc::clone(&gate);
+        let out_done_t = Arc::clone(&out_done);
+        let out_worker = thread::spawn(move || {
+            let _guard = g_out.enter_offload_batch_for(Direction::Out);
+            out_done_t.store(true, Ordering::Release);
+        });
+        while gate.state.lock().unwrap().outbound_batches_waiting == 0 {
+            thread::yield_now();
+        }
+        for _ in 0..64 {
+            let peer = gate.enter_peer_graph_timeout(Duration::from_millis(200)).unwrap();
+            assert!(
+                !gate.should_yield_to_offload(),
+                "paused outbound worker must never trigger peer-graph pipeline drain"
+            );
+            drop(peer);
+        }
+        assert!(!out_done.load(Ordering::Acquire));
+
+        // 2. Foreground Direction::In still earns yield after 1 peer entry and completes
+        //    promptly even while outbound_paused == true.
+        let peer1 = gate.enter_peer_graph().unwrap();
+        let g_in = Arc::clone(&gate);
+        let in_done = Arc::new(AtomicBool::new(false));
+        let in_done_t = Arc::clone(&in_done);
+        let in_worker = thread::spawn(move || {
+            let _guard = g_in.enter_offload_batch_for(Direction::In);
+            in_done_t.store(true, Ordering::Release);
+        });
+        while gate.state.lock().unwrap().inbound_batches_waiting == 0 {
+            thread::yield_now();
+        }
+        let peer2 = gate.enter_peer_graph().unwrap();
+        assert!(gate.should_yield_to_offload());
+        drop(peer1);
+        drop(peer2);
+        in_worker.join().unwrap();
+        assert!(in_done.load(Ordering::Acquire));
+        assert!(
+            !out_done.load(Ordering::Acquire),
+            "outbound worker must stay paused while outbound_paused == true"
+        );
+
+        // 3. Unpausing immediately wakes and completes the paused outbound worker.
+        gate.set_outbound_paused(false);
+        out_worker.join().unwrap();
+        assert!(out_done.load(Ordering::Acquire));
+
+        // 4. Disarming an already-armed outbound wave via set_outbound_paused(true) unblocks
+        //    a waiting peer graph immediately without deadlock or timeout.
+        let peer_hold = gate.enter_peer_graph().unwrap();
+        let g_out2 = Arc::clone(&gate);
+        let out2_done = Arc::new(AtomicBool::new(false));
+        let out2_done_t = Arc::clone(&out2_done);
+        let out2_worker = thread::spawn(move || {
+            let _guard = g_out2.enter_offload_batch_for(Direction::Out);
+            out2_done_t.store(true, Ordering::Release);
+        });
+        while gate.state.lock().unwrap().outbound_batches_waiting == 0 {
+            thread::yield_now();
+        }
+        {
+            let mut s = gate.state.lock().unwrap();
+            s.peer_entries_while_offload_waiting = MAX_PEER_STREAK_WHILE_OUTBOUND_WAITING;
+        }
+        gate.set_outbound_paused(true);
+        drop(peer_hold);
+        let peer_after = gate
+            .enter_peer_graph_timeout(Duration::from_millis(200))
+            .expect("peer graph must not hang when outbound is paused");
+        drop(peer_after);
+        assert!(!out2_done.load(Ordering::Acquire));
+        gate.set_outbound_paused(false);
+        out2_worker.join().unwrap();
+        assert!(out2_done.load(Ordering::Acquire));
     }
 }
