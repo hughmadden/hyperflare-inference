@@ -149,7 +149,8 @@ impl Default for ServerConfig {
             scheduling_policy: crate::scheduler::PolicyConfig::default()
                 .with_active_decode_prefill_chunk_cap(Some(
                     crate::scheduler::ACTIVE_DECODE_PREFILL_CHUNK_CAP,
-                )),
+                ))
+                .with_low_c_full_draft(crate::scheduler::speculation::DEFAULT_LOW_C_FULL_DRAFT),
         }
     }
 }

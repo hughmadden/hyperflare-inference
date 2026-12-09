@@ -289,7 +289,18 @@ impl Forecast {
     fn new(request: RequestHandle, prior: &[f32], generated: u32) -> Self {
         Self {
             request,
-            prefixes: prior.iter().map(|&p| speculation::PrefixEstimate::new(f64::from(p), generated)).collect(),
+            prefixes: prior
+                .iter()
+                .enumerate()
+                .map(|(depth, &p)| {
+                    let neutral = 0.5f64.powi(depth as i32 + 1);
+                    speculation::PrefixEstimate::with_weight(
+                        f64::from(p).max(neutral).clamp(0.0, 1.0),
+                        speculation::SEEDED_PRIOR_WEIGHT,
+                        generated,
+                    )
+                })
+                .collect(),
             calibration: vec![RequestCalibration::new(generated); prior.len()],
         }
     }
@@ -352,6 +363,20 @@ impl Forecasts {
             calibration,
             surplus: SurplusHistory::new(),
         }
+    }
+
+    /// True once cross-request population observations exist (or a non-neutral population
+    /// curve has been populated), so fresh servers retain the exact neutral `AcceptanceProfile::new`
+    /// prior while active servers apply neutral-floored lightweight seeding (`seeded_for_request`).
+    pub(super) fn has_observed_population(&self) -> bool {
+        self.population_weight
+            .iter()
+            .any(|&w| w > POPULATION_PRIOR_WEIGHT)
+            || self
+                .population
+                .iter()
+                .enumerate()
+                .any(|(i, &p)| (p - 0.5f32.powi(i as i32 + 1)).abs() > 1e-6)
     }
 
     /// Moves the mean survival of the prefix at `depth` toward one observed value,
@@ -493,7 +518,7 @@ impl RequestScheduler {
 
     pub(super) fn speculative_curve(&self, request: &LiveRequest, optimistic: bool) -> Vec<f64> {
         if self.gpu_confidence() {
-            let forecasts = self.forecasts_for(request.variant);
+            let forecasts = self.forecasts_for_key(request.forecast_key());
             let forecast = forecasts.requests[request.handle.slot as usize].as_ref()
                 .filter(|forecast| forecast.request == request.handle)
                 .cloned().unwrap_or_else(|| Forecast::new(request.handle, &forecasts.population, request.generated_tokens));
@@ -619,7 +644,7 @@ impl RequestScheduler {
     }
 
     pub(super) fn speculative_information(&self, request: &LiveRequest, depth: usize) -> f64 {
-        self.forecasts_for(request.variant).requests[request.handle.slot as usize].as_ref().filter(|forecast| forecast.request == request.handle)
+        self.forecasts_for_key(request.forecast_key()).requests[request.handle.slot as usize].as_ref().filter(|forecast| forecast.request == request.handle)
             .map_or_else(|| request.acceptance.information(depth, request.generated_tokens),
                 |forecast| {
                     let info = forecast.prefixes[depth].weight_at(request.generated_tokens);
@@ -672,14 +697,12 @@ impl RequestScheduler {
         records: &[CompletionRecord], confidence: &[Vec<f32>],
         observed_realized: &[(usize, usize, f64)]) {
         // A model that does not report GPU confidence feeds the population from host estimates instead.
-        let variant = step.variant.unwrap_or(0);
+        // Route every lane's population, surplus, and calibration by its own `(variant, core_parameters_hash)`
+        // ForecastKey so co-batched steering/parameter variants (e.g. Official s=0.0 and WARMIND s=1.0)
+        // never cross-contaminate one another.
         let gpu_confidence = self.gpu_confidence();
-        let cal_len = self.forecasts_for(variant).calibration.len();
-        let mut round_cal = if gpu_confidence {
-            vec![(0.0f64, 0.0f64, 0.0f64, 0usize); cal_len]
-        } else {
-            Vec::new()
-        };
+        let cal_len = self.forecasts.calibration.len();
+        let mut round_cal: HashMap<ForecastKey, Vec<(f64, f64, f64, usize)>> = HashMap::new();
         let mut cursor = 0usize;
         for (row, lane) in step.lanes.iter().enumerate() {
             while cursor < observed_realized.len() && observed_realized[cursor].0 < row {
@@ -692,10 +715,13 @@ impl RequestScheduler {
             let row_realized = &observed_realized[row_start..cursor];
             let record = &records[lane.request.slot as usize];
             let Some(vector) = record.vector.as_ref() else { continue; };
-            if !matches!(record.status, 1 | 2) || vector.emitted_count == 0
-                || self.request(lane.request).is_err() { continue; }
+            if !matches!(record.status, 1 | 2) || vector.emitted_count == 0 {
+                continue;
+            }
+            let Ok(req) = self.request(lane.request) else { continue; };
+            let forecast_key = req.forecast_key();
             let generated = (record.generated_tokens - vector.emitted_count) as u32;
-            let forecasts = self.forecasts_for_mut(variant);
+            let forecasts = self.forecasts_for_key_mut(forecast_key);
             let mut forecast = forecasts.requests[lane.request.slot as usize].take()
                 .filter(|forecast| forecast.request == lane.request)
                 .unwrap_or_else(|| Forecast::new(lane.request, &forecasts.population, generated));
@@ -745,6 +771,9 @@ impl RequestScheduler {
                 forecasts.observe_surplus(actual_cal, std::mem::take(&mut host_pred));
             }
             if gpu_confidence {
+                let key_cal = round_cal
+                    .entry(forecast_key)
+                    .or_insert_with(|| vec![(0.0f64, 0.0f64, 0.0f64, 0usize); cal_len]);
                 let mut prev_realized = 1.0f64;
                 for &(_, depth, realized) in row_realized {
                     if let Some(&step_c) = step_confidences.get(depth) {
@@ -755,7 +784,7 @@ impl RequestScheduler {
                             forecast.observe_calibration(
                                 depth, cond_realized, cond_pred, sample_weight, generated, &forecasts.calibration,
                             );
-                            if let Some(acc) = round_cal.get_mut(depth) {
+                            if let Some(acc) = key_cal.get_mut(depth) {
                                 acc.0 += sample_weight * cond_realized;
                                 acc.1 += sample_weight * cond_pred;
                                 acc.2 += sample_weight;
@@ -768,20 +797,22 @@ impl RequestScheduler {
             }
             forecasts.requests[lane.request.slot as usize] = Some(forecast);
         }
-        // Update the global calibration prior once per completed round using the round's
-        // survival-weighted conditional realized and predicted probabilities across contributing
-        // lanes, so a single correlated large-batch dip cannot overwrite the prior in one step.
+        // Update each forecast key's global calibration prior once per completed round using the
+        // round's survival-weighted conditional realized and predicted probabilities across its
+        // contributing lanes, so a single correlated large-batch dip cannot overwrite the prior.
         if gpu_confidence {
-            let forecasts = self.forecasts_for_mut(variant);
-            for (depth, (sum_real, sum_pred, sum_w, count)) in round_cal.into_iter().enumerate() {
-                if count > 0 && sum_w > 1e-6 {
-                    let round_w = (sum_w / count as f64).clamp(0.0, 1.0);
-                    forecasts.observe_calibration_weighted(
-                        depth,
-                        (sum_real / sum_w).clamp(0.0, 1.0),
-                        (sum_pred / sum_w).clamp(0.0, 1.0),
-                        round_w,
-                    );
+            for (forecast_key, key_cal) in round_cal {
+                let forecasts = self.forecasts_for_key_mut(forecast_key);
+                for (depth, (sum_real, sum_pred, sum_w, count)) in key_cal.into_iter().enumerate() {
+                    if count > 0 && sum_w > 1e-6 {
+                        let round_w = (sum_w / count as f64).clamp(0.0, 1.0);
+                        forecasts.observe_calibration_weighted(
+                            depth,
+                            (sum_real / sum_w).clamp(0.0, 1.0),
+                            (sum_pred / sum_w).clamp(0.0, 1.0),
+                            round_w,
+                        );
+                    }
                 }
             }
         }
@@ -856,6 +887,26 @@ impl RequestScheduler {
             rate: ValueRate::new(shape.nanos, value, age), feedback: false, cold_seed_prefill: false })
     }
 
+    /// Number of live non-preempted requests on this replica currently in active decode/resume phases.
+    pub(super) fn active_decode_count(&self) -> usize {
+        self.slots
+            .iter()
+            .filter_map(|entry| entry.request.as_ref())
+            .filter(|r| !r.preempted && matches!(r.phase, RequestPhase::Decode | RequestPhase::Resume))
+            .count()
+    }
+
+    /// Whether optimistic low-concurrency full-width drafting is active on this replica.
+    /// Applies identically on single-replica TP2 (2x 4090 D) and per-replica DP2xTP4 (8x 4090 D).
+    pub(super) fn low_c_full_draft_active(&self) -> bool {
+        speculation::use_low_c_full_draft(
+            self.policy.mtp_low_c_full_draft,
+            self.policy.mtp_low_c_max_active,
+            self.active_decode_count(),
+            self.speculative_fixed_width,
+        )
+    }
+
     #[cfg(test)]
     pub(super) fn packed_round_candidates(&self, output: &mut Vec<Candidate>,
         values: &[LaneValue; REQUEST_LANES], age: f64, optimistic: bool) {
@@ -870,6 +921,53 @@ impl RequestScheduler {
             let request = entry.request.as_ref()?;
             (request.phase == RequestPhase::Decode && self.eligible(request) && self.variant_speculative(request.variant)).then_some(slot)
         }).collect();
+        let low_c_full = !optimistic && self.low_c_full_draft_active();
+        // Keyed by (variant, served_lanes) so low-C full-draft never drops a multi-lane
+        // batch shape in favor of a smaller-batch shape serving fewer active decoders.
+        // Wave 4 F-06a: per-lane floor uses `low_c_target_width` (full W=8 during warmup
+        // rounds < 8 or Code p(2) >= 0.22; relaxes to W=4 = 3 drafts for post-warmup
+        // low-tau Prose p(2) < 0.22 so ValueRate can step down without losing depth-2 signal).
+        let mut low_c_target: HashMap<(Option<u16>, usize), usize> = HashMap::new();
+        if low_c_full {
+            for shape in self.costs.packed_round_shapes() {
+                let v_idx = shape.variant.unwrap_or(0);
+                if shape.batch > self.limits.request_slots
+                    || !self.speculative_widths_for_variant(v_idx, shape.batch).contains(&shape.width)
+                {
+                    continue;
+                }
+                let mut lane_caps: Vec<usize> = available
+                    .iter()
+                    .copied()
+                    .filter(|&slot| {
+                        shape
+                            .variant
+                            .is_none_or(|v| self.slots[slot].request.as_ref().unwrap().variant == v)
+                    })
+                    .map(|slot| {
+                        let req = self.slots[slot].request.as_ref().unwrap();
+                        let raw_width =
+                            self.speculative_tokens(req, shape.width.min(shape.drafts + 1));
+                        speculation::low_c_target_width(&req.acceptance, raw_width)
+                    })
+                    .filter(|&len| len > 0)
+                    .collect();
+                if lane_caps.is_empty() {
+                    continue;
+                }
+                lane_caps.sort_unstable_by(|a, b| b.cmp(a));
+                let served = shape.batch.min(lane_caps.len());
+                let achievable = lane_caps
+                    .into_iter()
+                    .take(served)
+                    .sum::<usize>()
+                    .min(shape.tokens);
+                low_c_target
+                    .entry((shape.variant, served))
+                    .and_modify(|best| *best = (*best).max(achievable))
+                    .or_insert(achievable);
+            }
+        }
         let mut forecasts = HashMap::new();
         let mut fixed_prefixes = HashMap::new();
         let mut host_rankings = HashMap::new();
@@ -886,6 +984,29 @@ impl RequestScheduler {
             }));
             if shape_available.is_empty() {
                 continue;
+            }
+            if low_c_full {
+                let mut lane_caps: Vec<usize> = shape_available
+                    .iter()
+                    .copied()
+                    .map(|slot| {
+                        let req = self.slots[slot].request.as_ref().unwrap();
+                        self.speculative_tokens(req, shape.width.min(shape.drafts + 1))
+                    })
+                    .filter(|&len| len > 0)
+                    .collect();
+                lane_caps.sort_unstable_by(|a, b| b.cmp(a));
+                let served = shape.batch.min(lane_caps.len());
+                if let Some(&target_tokens) = low_c_target.get(&(shape.variant, served)) {
+                    let achievable = lane_caps
+                        .into_iter()
+                        .take(served)
+                        .sum::<usize>()
+                        .min(shape.tokens);
+                    if achievable < target_tokens {
+                        continue;
+                    }
+                }
             }
             if self.speculative_fixed_width.is_some()
                 && !self.gpu_prefix_allocation(shape.batch, shape.drafts, shape.width, shape.tokens) {
@@ -936,7 +1057,24 @@ impl RequestScheduler {
                 let mut ranks: [Vec<usize>; REQUEST_LANES] = std::array::from_fn(|_| Vec::new());
                 for (rank, &(_, _, slot)) in scores.iter().enumerate() { ranks[slot].push(rank); }
                 let surplus = if self.gpu_confidence() {
-                    self.forecasts_for(v_idx).surplus_table(depth_cap)
+                    let first_key = self.slots[shape_available[0]]
+                        .request
+                        .as_ref()
+                        .unwrap()
+                        .forecast_key();
+                    let uniform_key = shape_available[1..].iter().all(|&slot| {
+                        self.slots[slot]
+                            .request
+                            .as_ref()
+                            .unwrap()
+                            .forecast_key()
+                            == first_key
+                    });
+                    if uniform_key {
+                        self.forecasts_for_key(first_key).surplus_table(depth_cap)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };

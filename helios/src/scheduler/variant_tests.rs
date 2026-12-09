@@ -1008,3 +1008,263 @@ fn unbound_core_parameters_do_not_fragment_t1_prefix_cache_while_preserving_stee
         "WARMIND (steering_scale=1.0) must never reuse Official (steering_scale=0.0) VRAM prefix"
     );
 }
+
+#[test]
+fn warmind_and_official_sharing_variant_maintain_independent_forecasts() {
+    use crate::execution::{
+        ExecutionTiming, GraphDescriptor, PrefixAllocation, SamplingMode, TokenVector,
+    };
+
+    // Wave 4 F-06b: Official (variant=0, steering_scale=0.0) and WARMIND (variant=0,
+    // steering_scale=1.0) share graph_variant="" (variant 0) and can be co-batched in the
+    // exact same Speculative round. Keying Forecasts by `(variant, core_parameters_hash)`
+    // guarantees independent DepthCalibration, population, and SurplusHistory across
+    // steering values while unbound parameters (loop_cd_omega) stay coalesced.
+    let mut scheduler = RequestScheduler::new(
+        [13; 32],
+        SchedulerLimits {
+            request_slots: 4,
+            max_active: 4,
+            max_sequence_tokens: 2048,
+            prefill_chunk_size: 256,
+            pages: 128,
+            snapshots: 16,
+        },
+        SchedulerCapabilities {
+            completion_token_capacity: 8,
+            vocabulary: 1024,
+            page_tokens: 64,
+            vision: crate::model::VisionCapabilities::disabled(),
+            draft_pages_per_request: 0,
+            completion_inputs: vec![],
+            speculative_allocations: vec![],
+            state_rows_per_request: None,
+            core_parameters: vec![
+                CoreParameter {
+                    name: "steering_scale".into(),
+                    default_value: 0.0,
+                    range: Some(CoreParameterRange { min: 0.0, max: 1.0 }),
+                },
+                CoreParameter {
+                    name: "loop_cd_omega".into(),
+                    default_value: 0.0,
+                    range: Some(CoreParameterRange { min: 0.0, max: 1.0 }),
+                },
+            ],
+        },
+    )
+    .unwrap();
+    scheduler
+        .configure_variant_core_parameters(BTreeMap::from([(
+            String::new(),
+            BTreeSet::from(["steering_scale".to_string()]),
+        )]))
+        .unwrap();
+    scheduler.enable_speculation(&[1, 4, 8]).unwrap();
+
+    let mut graphs = Vec::new();
+    let mut handle = 1usize;
+    for batch in [1usize, 2, 4] {
+        for kind in [
+            GraphKind::Init,
+            GraphKind::Restore,
+            GraphKind::Snapshot,
+            GraphKind::Resume,
+            GraphKind::Decode,
+        ] {
+            graphs.push(GraphDescriptor {
+                variant: String::new(),
+                name: format!("{kind:?}-b{batch}"),
+                kind,
+                sampling_mode: SamplingMode::General,
+                confidence_width: 0,
+                draft_tokens: 0,
+                handle,
+                batch_capacity: batch,
+                token_capacity: 1,
+                packed_token_capacity: 0,
+                prefill_capacity: 0,
+                estimated_duration_ns: 1_000_000,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+            });
+            handle += 1;
+        }
+    }
+    let mut allocs = Vec::new();
+    for batch in [1usize, 2] {
+        for width in [1usize, 4, 8] {
+            let drafts = width - 1;
+            let packed = batch * width;
+            graphs.push(GraphDescriptor {
+                variant: String::new(),
+                name: format!("spec-b{batch}-w{width}"),
+                kind: GraphKind::Speculative,
+                sampling_mode: SamplingMode::General,
+                confidence_width: drafts,
+                draft_tokens: drafts,
+                handle,
+                batch_capacity: batch,
+                token_capacity: width,
+                packed_token_capacity: packed,
+                prefill_capacity: 0,
+                estimated_duration_ns: 7_000_000,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+            });
+            handle += 1;
+            if drafts > 0 {
+                allocs.push((batch, drafts, width, packed, PrefixAllocation::Gpu));
+            }
+        }
+    }
+    scheduler.measured_graph_durations(&graphs).unwrap();
+    scheduler.capabilities.speculative_allocations = allocs;
+
+    let params = |steering: f32, omega: f32| {
+        BTreeMap::from([
+            ("steering_scale".to_string(), steering),
+            ("loop_cd_omega".to_string(), omega),
+        ])
+    };
+    let admit = |s: &mut RequestScheduler, token: u32, steering: f32, omega: f32| {
+        let spec = RequestSpec {
+            prompt: vec![token; 64],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 256,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        };
+        let plan = s
+            .plan_admission_with_variant_and_core_parameters(&spec, 0, &params(steering, omega))
+            .unwrap();
+        let h = s.admit_planned(spec, plan, None).unwrap().handle;
+        let req = s.request_mut(h).unwrap();
+        req.phase = RequestPhase::Decode;
+        req.consumed_tokens = 64;
+        req.scheduled_consumed = 64;
+        req.generated_tokens = 1;
+        h
+    };
+
+    let h_official = admit(&mut scheduler, 10, 0.0, 0.0);
+    let h_official_unbound = admit(&mut scheduler, 11, 0.0, 0.5);
+    let h_warmind = admit(&mut scheduler, 20, 1.0, 0.0);
+
+    let key_official = scheduler.request(h_official).unwrap().forecast_key();
+    let key_official_unbound = scheduler.request(h_official_unbound).unwrap().forecast_key();
+    let key_warmind = scheduler.request(h_warmind).unwrap().forecast_key();
+    assert_eq!(
+        key_official, key_official_unbound,
+        "unbound loop_cd_omega must not fragment Official forecast key"
+    );
+    assert_ne!(
+        key_official, key_warmind,
+        "WARMIND (steering_scale=1.0) and Official (steering_scale=0.0) must have distinct forecast keys"
+    );
+    // Cancel the unbound duplicate so Official and WARMIND co-batch cleanly at B=2.
+    scheduler.cancel(h_official_unbound).unwrap();
+
+    // Run 12 co-batched B=2 speculative rounds where BOTH Official and WARMIND execute in the
+    // exact same variant=0 step, with sharply different acceptance/calibration profiles:
+    // - Official: high confidence (0.90) AND high realized acceptance (0.90) -> factor ~ 1.0, high pop.
+    // - WARMIND: overconfident draft head (0.90) with lower realized acceptance (0.30) -> factor << 0.6, low pop.
+    let mut fence = 1u64;
+    for _ in 0..12 {
+        let plan = scheduler.plan().unwrap();
+        assert_eq!(plan.kind, GraphKind::Speculative);
+        assert_eq!(plan.lanes.len(), 2, "Official and WARMIND should co-batch in B=2");
+        let f = Fence(fence);
+        fence += 1;
+        scheduler.commit(&plan, f).unwrap();
+        scheduler.advance_to(scheduler.now_ns + 7_000_000).unwrap();
+
+        let slots = scheduler.limits.request_capacity();
+        let mut records = vec![CompletionRecord::default(); slots];
+        let mut survival = vec![vec![-1.0f32; 7]; slots];
+        let mut confidence = vec![vec![0.0f32; 7]; plan.batch_capacity];
+
+        for (row, lane) in plan.lanes.iter().enumerate() {
+            let req = scheduler.request(lane.request).unwrap();
+            let is_warmind = lane.request == h_warmind;
+            let offered = lane.tokens.saturating_sub(1);
+            let conf_p = if is_warmind { 0.85f32 } else { 0.90f32 };
+            let real_p = if is_warmind { 0.30f64 } else { 0.90f64 };
+            let mut surv = 1.0f64;
+            for d in 0..offered {
+                surv *= real_p;
+                survival[lane.request.slot as usize][d] = surv as f32;
+                confidence[row][d] = conf_p;
+            }
+            let accepted = if is_warmind { 1 } else { offered.min(5) };
+            let emitted = (accepted + 1).min(offered + 1);
+            let mut tokens = vec![-1i64; 8];
+            for item in tokens.iter_mut().take(emitted) {
+                *item = 7;
+            }
+            records[lane.request.slot as usize] = CompletionRecord {
+                generation: lane.request.generation as i64,
+                submission_sequence: f.0 as i64,
+                consumed_tokens: req.consumed_tokens as i64 + emitted as i64,
+                generated_tokens: req.generated_tokens as i64 + emitted as i64,
+                token_id: 7,
+                status: 1,
+                error_code: 0,
+                vector: Some(TokenVector {
+                    verification_width: lane.tokens as i64,
+                    offered_drafts: offered as i64,
+                    accepted_drafts: accepted as i64,
+                    emitted_count: emitted as i64,
+                    draft_cache_consumed: -1,
+                    tokens,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+        }
+
+        let mut gpu_ns = [None; 16];
+        gpu_ns[0] = Some(7_000_000);
+        let timing = ExecutionTiming {
+            gpu_ns,
+            wall_ns: 7_000_000,
+            ..Default::default()
+        };
+        let output = scheduler
+            .complete_packed_round_with_survival(f, &records, timing, &confidence, Some(&survival))
+            .unwrap();
+        for tok in output {
+            let _ = scheduler.published_output(tok.request, f);
+        }
+    }
+
+    let official_fc = scheduler.forecasts_for_key(key_official);
+    let warmind_fc = scheduler.forecasts_for_key(key_warmind);
+
+    // 1. Independent DepthCalibration: Official stays calibrated near 1.0; WARMIND drops sharply.
+    let official_cal = official_fc.calibration_factor(0);
+    let warmind_cal = warmind_fc.calibration_factor(0);
+    assert!(
+        official_cal > 0.90,
+        "Official calibration_factor(0) should stay near 1.0, got {official_cal:.3}"
+    );
+    assert!(
+        warmind_cal < 0.65,
+        "WARMIND calibration_factor(0) should adapt downward independently, got {warmind_cal:.3}"
+    );
+
+    // 2. Independent population & SurplusHistory: both populated independently (12 entries each),
+    //    and default `(0, 0)` forecast state remains completely untouched!
+    assert_eq!(official_fc.surplus_deep_entries(), 12);
+    assert_eq!(warmind_fc.surplus_deep_entries(), 12);
+    assert_eq!(scheduler.forecasts.surplus_deep_entries(), 0);
+    assert!(
+        official_fc.population[0] > warmind_fc.population[0],
+        "Official population[0] ({}) should exceed WARMIND ({})",
+        official_fc.population[0],
+        warmind_fc.population[0]
+    );
+}

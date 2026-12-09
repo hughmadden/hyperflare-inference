@@ -61,6 +61,7 @@ struct State {
 }
 
 impl State {
+    #[cfg(test)]
     fn offload_batches_waiting(&self) -> usize {
         self.inbound_batches_waiting + self.outbound_batches_waiting
     }

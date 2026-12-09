@@ -270,11 +270,16 @@ pub struct LiveRequest {
     paused_for_park: bool,
     admission_order: u64,
     core_parameters: crate::model::CoreParameters,
+    core_parameters_hash: u64,
 }
 
 impl LiveRequest {
     pub fn core_parameters(&self) -> &crate::model::CoreParameters {
         &self.core_parameters
+    }
+
+    pub(in crate::scheduler) fn forecast_key(&self) -> ForecastKey {
+        (self.variant, self.core_parameters_hash)
     }
 
     pub fn pending(&self) -> usize {
@@ -646,6 +651,51 @@ struct Slot {
     retiring: bool,
 }
 
+/// Key for independent speculative forecast state (`DepthCalibration`, `population`,
+/// `SurplusHistory`), pairing `(graph_variant_index, bound_core_parameters_hash)` so
+/// variants sharing a graph variant (e.g. `Official` `steering_scale=0.0` vs `WARMIND`
+/// `steering_scale=1.0`) calibrate and learn independently.
+pub(in crate::scheduler) type ForecastKey = (u16, u64);
+
+const MAX_EXTRA_FORECAST_BUCKETS: usize = 64;
+
+/// Deterministic 64-bit hash over sorted bound `(name, f32)` core parameter pairs.
+/// Returns `0` when empty (mapping single-model / parameter-free requests to `(variant, 0)`),
+/// canonicalizes `-0.0` to `+0.0`, and guarantees a non-zero hash for non-empty sets.
+pub(in crate::scheduler) fn core_parameters_hash<'a>(
+    parameters: impl IntoIterator<Item = (&'a str, f32)>,
+) -> u64 {
+    let mut pairs: Vec<(&'a str, u32)> = parameters
+        .into_iter()
+        .map(|(name, value)| {
+            let bits = if value == 0.0 {
+                0.0f32.to_bits()
+            } else {
+                value.to_bits()
+            };
+            (name, bits)
+        })
+        .collect();
+    if pairs.is_empty() {
+        return 0;
+    }
+    pairs.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    let mut hash = 0xcbf29ce484222325u64;
+    for (name, bits) in pairs {
+        for &byte in name.as_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x100000001b3);
+        for byte in bits.to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    if hash == 0 { 1 } else { hash }
+}
+
 /// A validated request with its prefix history and GPU cache lookup, before any
 /// reservation. The worker consults the host store between `plan_admission` and
 /// `admit_planned`.
@@ -654,6 +704,7 @@ pub struct AdmissionPlan {
     history: PrefixHistory,
     lookup: Lookup,
     core_parameters: crate::model::CoreParameters,
+    core_parameters_hash: u64,
     variant: u16,
 }
 
@@ -721,7 +772,8 @@ pub struct RequestScheduler {
     variant_scoped_kinds: [bool; 11],
     variant_core_parameters: BTreeMap<String, BTreeSet<String>>,
     extra_variant_catalogs: Vec<VariantCatalog>,
-    extra_forecasts: Vec<rounds::Forecasts>,
+    extra_forecasts: HashMap<ForecastKey, rounds::Forecasts>,
+    neutral_forecasts: rounds::Forecasts,
     cache: PrefixCheckpointCache,
     slots: Vec<Slot>,
     free_pages: BTreeSet<PageId>,
@@ -815,6 +867,7 @@ impl RequestScheduler {
             capabilities.page_tokens,
         )?;
         let forecasts = rounds::Forecasts::new(capabilities.completion_token_capacity);
+        let neutral_forecasts = rounds::Forecasts::new(capabilities.completion_token_capacity);
         Ok(Self {
             plan_owner: Arc::new(()),
             limits,
@@ -825,7 +878,8 @@ impl RequestScheduler {
             variant_scoped_kinds: [false; 11],
             variant_core_parameters: BTreeMap::new(),
             extra_variant_catalogs: Vec::new(),
-            extra_forecasts: Vec::new(),
+            extra_forecasts: HashMap::new(),
+            neutral_forecasts,
             cache,
             slots: (0..limits.max_active)
                 .map(|_| Slot {
@@ -903,24 +957,43 @@ impl RequestScheduler {
         Ok(())
     }
 
-    pub(in crate::scheduler) fn forecasts_for(&self, variant: u16) -> &rounds::Forecasts {
-        if variant == 0 {
+    pub(in crate::scheduler) fn forecasts_for_key(&self, key: ForecastKey) -> &rounds::Forecasts {
+        if key == (0, 0) {
             &self.forecasts
         } else {
             self.extra_forecasts
-                .get(variant as usize - 1)
-                .unwrap_or(&self.forecasts)
+                .get(&key)
+                .unwrap_or(&self.neutral_forecasts)
         }
     }
 
-    pub(in crate::scheduler) fn forecasts_for_mut(&mut self, variant: u16) -> &mut rounds::Forecasts {
-        if variant == 0 {
-            &mut self.forecasts
-        } else {
-            self.extra_forecasts
-                .get_mut(variant as usize - 1)
-                .unwrap_or(&mut self.forecasts)
+    pub(in crate::scheduler) fn forecasts_for_key_mut(
+        &mut self,
+        key: ForecastKey,
+    ) -> &mut rounds::Forecasts {
+        if key == (0, 0) {
+            return &mut self.forecasts;
         }
+        if !self.extra_forecasts.contains_key(&key)
+            && self.extra_forecasts.len() >= MAX_EXTRA_FORECAST_BUCKETS
+        {
+            let active_keys: BTreeSet<ForecastKey> = self
+                .slots
+                .iter()
+                .filter_map(|slot| slot.request.as_ref().map(LiveRequest::forecast_key))
+                .collect();
+            if let Some(&evict_key) = self
+                .extra_forecasts
+                .keys()
+                .find(|k| !active_keys.contains(k))
+            {
+                self.extra_forecasts.remove(&evict_key);
+            }
+        }
+        let cap = self.capabilities.completion_token_capacity;
+        self.extra_forecasts
+            .entry(key)
+            .or_insert_with(|| rounds::Forecasts::new(cap))
     }
 
     pub(super) fn prefill_catalog_for(&self, variant: u16, kind: GraphKind) -> &[usize] {
@@ -1514,9 +1587,7 @@ impl RequestScheduler {
         }
         self.graph_variants = ordered;
         self.variant_scoped_kinds = scoped;
-        self.extra_forecasts = (1..self.graph_variants.len())
-            .map(|_| rounds::Forecasts::new(self.capabilities.completion_token_capacity))
-            .collect();
+        self.extra_forecasts.clear();
         self.costs = cost::ActionCosts::prepared_with_variants(
             &self.graph_variants,
             &self.variant_scoped_kinds,
@@ -2265,7 +2336,7 @@ impl RequestScheduler {
         }
         self.free_slot()?;
         let bound_parameters = self.variant_core_parameters.get(graph_variant.as_str());
-        let parameter_values = parameters
+        let parameter_values: Vec<(&str, f32)> = parameters
             .iter()
             .filter(|parameter| {
                 bound_parameters.is_none_or(|names| names.contains(parameter.name.as_str()))
@@ -2275,7 +2346,9 @@ impl RequestScheduler {
                     parameter.name.as_str(),
                     core_parameters[parameter.name.as_str()],
                 )
-            });
+            })
+            .collect();
+        let params_hash = core_parameters_hash(parameter_values.iter().copied());
         let mut history = PrefixHistory::with_variant_and_core_parameters(
             self.identity,
             graph_variant,
@@ -2297,6 +2370,7 @@ impl RequestScheduler {
             history,
             lookup,
             core_parameters: core_parameters.clone(),
+            core_parameters_hash: params_hash,
             variant,
         })
     }
@@ -2352,6 +2426,7 @@ impl RequestScheduler {
             history,
             lookup,
             core_parameters,
+            core_parameters_hash,
             variant,
         } = plan;
         // Lookups count once per admitted request, not per attempt of a waiting one.
@@ -2424,7 +2499,7 @@ impl RequestScheduler {
                     && matches!(error, crate::Error::Admission(crate::AdmissionError::Capacity(_)))
                     && !self.resources_in_flight()
                 {
-                    let cold = AdmissionPlan { variant, history, lookup: Lookup::default(), core_parameters };
+                    let cold = AdmissionPlan { variant, history, lookup: Lookup::default(), core_parameters, core_parameters_hash };
                     return self.admit_planned_with_checkpoint_accounting(spec, cold, None, accounting);
                 }
             }
@@ -2511,12 +2586,16 @@ impl RequestScheduler {
             window_snapshot_ready: false,
             window_restore: false,
             epoch: 0,
-            acceptance: if self.gpu_confidence() {
+            acceptance: if self.gpu_confidence()
+                || !self
+                    .forecasts_for_key((variant, core_parameters_hash))
+                    .has_observed_population()
+            {
                 speculation::AcceptanceProfile::new(self.capabilities.completion_token_capacity)
             } else {
-                speculation::AcceptanceProfile::seeded(
+                speculation::AcceptanceProfile::seeded_for_request(
                     self.capabilities.completion_token_capacity,
-                    &self.forecasts_for(variant).population,
+                    &self.forecasts_for_key((variant, core_parameters_hash)).population,
                 )
             },
             accounting: self.accounting(),
@@ -2564,6 +2643,7 @@ impl RequestScheduler {
             paused_for_park: false,
             admission_order: self.admissions,
             core_parameters,
+            core_parameters_hash,
         });
         self.admissions += 1;
         if let Some(inbound) = &inbound {
@@ -3638,7 +3718,7 @@ impl RequestScheduler {
                         }
                     }
                     if !row_population.is_empty() {
-                        population.push(row_population);
+                        population.push((request.forecast_key(), row_population));
                     }
                 }
             }
@@ -3727,9 +3807,8 @@ impl RequestScheduler {
                 request.scheduled_consumed = request.consumed_tokens;
             }
         }
-        let forecast_variant = step.variant.unwrap_or(0);
-        for row_population in population {
-            self.forecasts_for_mut(forecast_variant)
+        for (forecast_key, row_population) in population {
+            self.forecasts_for_key_mut(forecast_key)
                 .observe_population_row(&row_population);
         }
         if let Some(confidence) = confidence {

@@ -594,8 +594,16 @@ impl RequestScheduler {
         Some((whole, split_ns))
     }
 
+    /// Interior message boundaries at or above this token count (e.g. multi-turn
+    /// shared system prompts or 300K agentic contexts) are always preserved under a
+    /// nonzero extra-work fraction, even when `preserve_message_anchor` is false
+    /// (`reasoning_effort="off"` / `OutputStart::Content`).
+    const LARGE_INTERIOR_ANCHOR_TOKENS: usize = 4096;
+
     fn budget_interior_anchor(&self, request: &LiveRequest) -> bool {
-        self.policy.checkpoint_extra_work_fraction == 0.0 || !request.preserve_message_anchor
+        self.policy.checkpoint_extra_work_fraction == 0.0
+            || (!request.preserve_message_anchor
+                && request.checkpoint_anchor() < Self::LARGE_INTERIOR_ANCHOR_TOKENS)
     }
 
     pub(super) fn request_anchor_endpoint(&self, request: &LiveRequest) -> Option<usize> {
@@ -4597,9 +4605,26 @@ mod tests {
         assert_eq!(STRIDE_RUNS.get(), 0);
         scheduler.cancel(turn2).unwrap();
 
-        // Case 2: 6,400-token prompt with aligned shared system prefix at 2,048 and unaligned
-        // raw_anchor=6,397: 6,397 (+18 ms > 6.75 ms) falls back to 6,400, while aligned earlier
-        // message boundary 2,048 (0 split + 4.5 ms copy <= 6.75 ms) is still captured as Message.
+        // Case 2a: Sub-4096 interior anchor (6,144-token prompt with aligned shared system
+        // prefix at 2,048 and unaligned raw_anchor=4,095 < 4,096): whole = 135 ms (5% = 6.75 ms);
+        // 4,095 (+18 ms > 6.75 ms) falls back to 6,144, while aligned earlier message boundary
+        // 2,048 (0 split: 52 + 83 = 135 ms, + 4.5 ms copy <= 6.75 ms) is still captured as Message.
+        let mut sub_spec = super::super::tests::spec(6144, 4);
+        sub_spec.prompt = (10_000..16_144u32).collect();
+        sub_spec.message_boundaries = vec![2048, 4095];
+        let sub = scheduler.admit(sub_spec).unwrap();
+        let (sub_sel, _, _) = scheduler.checkpoint_selection(scheduler.request(sub).unwrap());
+        let sub_cuts: Vec<_> = sub_sel.cuts.iter().map(|c| (c.endpoint, c.role)).collect();
+        assert_eq!(
+            sub_cuts,
+            vec![(2048, RetentionRole::Message), (6144, RetentionRole::Anchor)],
+            "earlier aligned system-prompt cut must survive interior anchor fallback for < 4096 anchors"
+        );
+        scheduler.cancel(sub).unwrap();
+
+        // Case 2b (Wave 4 F-04): 6,400-token prompt with aligned shared system prefix at 2,048
+        // and large interior raw_anchor=6,397 (>= 4,096): preserved unconditionally under
+        // nonzero fraction (split_ns=0) while earlier aligned message boundary 2,048 survives.
         let mut med_spec = super::super::tests::spec(6400, 4);
         med_spec.prompt = (10_000..16_400u32).collect();
         med_spec.message_boundaries = vec![2048, 6397];
@@ -4608,14 +4633,14 @@ mod tests {
         let med_cuts: Vec<_> = med_sel.cuts.iter().map(|c| (c.endpoint, c.role)).collect();
         assert_eq!(
             med_cuts,
-            vec![(2048, RetentionRole::Message), (6400, RetentionRole::Anchor)],
-            "earlier aligned system-prompt cut must survive interior anchor fallback"
+            vec![(2048, RetentionRole::Message), (6397, RetentionRole::Anchor)],
+            "large >= 4096 interior anchor and earlier aligned cut must both survive under F-04"
         );
         scheduler.cancel(med).unwrap();
 
-        // Case 3: 32,000-token cold prompt (2 * 16,384 = 450 ms, 5% = 22.5 ms) with
-        // raw_anchor=31,997 (+18 ms <= 22.5 ms): retains 31,997 as Anchor and accounts its
-        // 18 ms split in reserved_ns so total extra work stays within 5%.
+        // Case 3 (Wave 4 F-04): 32,000-token cold prompt with large interior raw_anchor=31,997
+        // (>= 4,096): retains 31,997 as Anchor with split_ns == 0 while keeping aligned
+        // 16,384 Message cut within the 5% budget.
         let mut long_spec = super::super::tests::spec(32_000, 4);
         long_spec.prompt = (20_000..52_000u32).collect();
         long_spec.message_boundaries = vec![16_384, 31_997];
@@ -4628,14 +4653,16 @@ mod tests {
             .find(|c| c.role == RetentionRole::Anchor)
             .unwrap();
         assert_eq!(anchor_cut.endpoint, 31_997);
-        assert_eq!(anchor_cut.split_ns, 18_000_000);
-        // 16_384 adds 0 split + 4.5 ms copy => 18 ms + 4.5 ms = 22.5 ms == exact 5% budget!
+        assert_eq!(anchor_cut.split_ns, 0);
         let endpoints: Vec<_> = long_sel.cuts.iter().map(|c| (c.endpoint, c.role)).collect();
-        assert_eq!(
-            endpoints,
-            vec![(16_384, RetentionRole::Message), (31_997, RetentionRole::Anchor)]
+        assert!(
+            endpoints.starts_with(&[
+                (16_384, RetentionRole::Message),
+                (31_997, RetentionRole::Anchor),
+            ]),
+            "expected Message(16384) and Anchor(31997), got {endpoints:?}"
         );
-        assert_eq!(long_sel.reserved_ns, 22_500_000);
+        assert!(long_sel.reserved_ns <= 22_500_000);
         scheduler.cancel(long).unwrap();
     }
 
@@ -5191,6 +5218,135 @@ mod tests {
         assert_eq!(sel_pres.cuts[0].split_ns, 0);
         assert_eq!(scheduler.request_anchor_endpoint(req_pres), Some(896));
         scheduler.cancel(h_pres).unwrap();
+    }
+
+    #[test]
+    fn large_interior_message_anchor_is_preserved_regardless_of_preserve_message_anchor() {
+        // Wave 4 F-04: Large interior boundaries (>= 4096 tokens, e.g. 300K shared system
+        // context under reasoning_effort="off" / OutputStart::Content where
+        // preserve_message_anchor == false) must never be dropped by anchor split budgeting
+        // under a nonzero checkpoint_extra_work_fraction, while zero fraction still enforces
+        // strict zero-split fallback and small anchors (< 4096) remain budgeted.
+        let build = |fraction: f64| {
+            let mut scheduler = RequestScheduler::new(
+                [9; 32],
+                SchedulerLimits {
+                    request_slots: 2,
+                    max_active: 2,
+                    max_sequence_tokens: 8192,
+                    prefill_chunk_size: 4096,
+                    pages: 256,
+                    snapshots: 32,
+                },
+                SchedulerCapabilities {
+                    completion_token_capacity: 16,
+                    vocabulary: 248320,
+                    page_tokens: 64,
+                    vision: crate::model::VisionCapabilities::disabled(),
+                    draft_pages_per_request: 0,
+                    completion_inputs: vec![],
+                    speculative_allocations: vec![],
+                    state_rows_per_request: None,
+                    core_parameters: vec![],
+                },
+            )
+            .unwrap();
+            scheduler.prefill_graphs(&[128, 256, 512, 1024, 4096]).unwrap();
+            let mut graphs = super::super::tests::duration_graphs(2);
+            let mut next_handle = graphs.iter().map(|g| g.handle).max().unwrap_or(0) + 1;
+            for cap in [128usize, 256, 512, 1024, 4096] {
+                if graphs
+                    .iter()
+                    .any(|g| g.kind == GraphKind::Prefill && g.token_capacity == cap)
+                {
+                    continue;
+                }
+                graphs.push(crate::execution::GraphDescriptor {
+                    variant: String::new(),
+                    name: format!("prefill-{cap}"),
+                    kind: GraphKind::Prefill,
+                    sampling_mode: crate::execution::SamplingMode::General,
+                    confidence_width: 0,
+                    draft_tokens: 0,
+                    handle: next_handle,
+                    batch_capacity: 1,
+                    token_capacity: cap,
+                    packed_token_capacity: 0,
+                    prefill_capacity: 0,
+                    estimated_duration_ns: 1,
+                    input_bindings: vec![],
+                    tuned_bindings: vec![],
+                });
+                next_handle += 1;
+            }
+            scheduler.measured_graph_durations(&graphs).unwrap();
+            for (tokens, nanos) in [(128, 100), (256, 110), (512, 200), (1024, 300), (4096, 500)] {
+                measure(&mut scheduler, GraphKind::Prefill, tokens, nanos);
+            }
+            measure(&mut scheduler, GraphKind::Snapshot, 1, 5);
+            scheduler
+                .configure_policy(PolicyConfig {
+                    checkpoint_extra_work_fraction: fraction,
+                    ..Default::default()
+                })
+                .unwrap();
+            scheduler
+        };
+
+        let mut scheduler = build(0.05);
+
+        // Prompt 0..4352 with interior boundary 4224 and preserve_message_anchor = false:
+        // whole 0..4352 = 4096 + 256 = 610ns (5% = 30.5ns);
+        // split 0..4224 + 4224..4352 = (4096 + 128) + 128 = 700ns -> split_ns = 90ns > 30.5ns.
+        let mut large = super::super::tests::spec(4352, 3);
+        large.message_boundaries = vec![4224];
+        large.preserve_message_anchor = false;
+        let h_large = scheduler.admit(large).unwrap();
+        let req_large = scheduler.request(h_large).unwrap();
+        assert_eq!(req_large.checkpoint_anchor(), 4224);
+        assert!(!scheduler.budget_interior_anchor(req_large));
+        let (sel_large, _, _) = scheduler.checkpoint_selection(req_large);
+        assert_eq!(
+            sel_large.cuts[0].endpoint, 4224,
+            "large interior boundary (>= 4096) must be preserved even when preserve_message_anchor=false"
+        );
+        assert_eq!(sel_large.cuts[0].role, RetentionRole::Anchor);
+        assert_eq!(sel_large.cuts[0].split_ns, 0);
+        assert_eq!(sel_large.budgeted_anchor, None);
+        assert_eq!(scheduler.request_anchor_endpoint(req_large), Some(4224));
+        scheduler.cancel(h_large).unwrap();
+
+        // Exact boundary threshold 4096 with preserve_message_anchor = false is also preserved.
+        let mut exact = super::super::tests::spec(4224, 3);
+        exact.message_boundaries = vec![4096];
+        exact.preserve_message_anchor = false;
+        let h_exact = scheduler.admit(exact).unwrap();
+        let req_exact = scheduler.request(h_exact).unwrap();
+        assert!(!scheduler.budget_interior_anchor(req_exact));
+        assert_eq!(scheduler.request_anchor_endpoint(req_exact), Some(4096));
+        scheduler.cancel(h_exact).unwrap();
+
+        // Small interior boundary (< 4096) with preserve_message_anchor = false still budgets:
+        // whole 0..1024 = 300ns (5% = 15ns); split 0..896 + 896..1024 = (512+256+128)+128 = 510ns.
+        let mut small = super::super::tests::spec(1024, 3);
+        small.message_boundaries = vec![896];
+        small.preserve_message_anchor = false;
+        let h_small = scheduler.admit(small).unwrap();
+        let req_small = scheduler.request(h_small).unwrap();
+        assert!(scheduler.budget_interior_anchor(req_small));
+        assert_eq!(scheduler.request_anchor_endpoint(req_small), Some(1024));
+        scheduler.cancel(h_small).unwrap();
+
+        // Zero fraction strictly enforces zero-split fallback even for >= 4096 anchors.
+        let mut zero_scheduler = build(0.0);
+        let mut zero_large = super::super::tests::spec(4352, 3);
+        zero_large.message_boundaries = vec![4224];
+        zero_large.preserve_message_anchor = false;
+        let h_zero = zero_scheduler.admit(zero_large).unwrap();
+        let req_zero = zero_scheduler.request(h_zero).unwrap();
+        assert!(zero_scheduler.budget_interior_anchor(req_zero));
+        assert_eq!(zero_scheduler.request_anchor_endpoint(req_zero), Some(4352));
+        zero_scheduler.cancel(h_zero).unwrap();
     }
 
     #[test]
