@@ -62,6 +62,12 @@ impl PrefixHistory {
         }
         for (name, value) in parameters {
             let value = crate::model::contract::canonical_core_parameter(value);
+            // F-12: Elide canonical photon_mode == Off (0.0) so stock T=1/T=3 root digests stay
+            // byte-identical to pre-PHOTON Optane cold-cache checkpoints while non-zero PHOTON
+            // modes {1.0, 2.0, 3.0} append an extra length-prefixed tuple (zero cross-variant leaks).
+            if name == crate::cache::PHOTON_MODE_PARAMETER && value == 0.0 {
+                continue;
+            }
             hash.update((name.len() as u64).to_le_bytes());
             hash.update(name.as_bytes());
             hash.update(value.to_bits().to_le_bytes());

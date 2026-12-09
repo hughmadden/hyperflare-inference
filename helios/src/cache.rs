@@ -7,12 +7,17 @@
 //! Immutable terminal prefix metadata with explicit GPU readiness and retirement.
 
 mod hash;
+pub mod photon;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::Result;
 pub use flare_selene::{CheckpointId, PageId};
 pub use hash::{ConditioningEvent, PrefixHistory, PrefixKey, HASH_BLOCK_TOKENS};
+pub use photon::{
+    PhotonMode, PhotonPageBudget, PHOTON_BVH_SUMMARY_BYTES_PER_PAGE,
+    PHOTON_BVH_TWO_STAGE_BYTES_PER_PAGE, PHOTON_MODE_PARAMETER,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SnapshotId(pub u32);

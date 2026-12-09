@@ -473,6 +473,9 @@ impl CoreParameter {
         {
             return Err("invalid core-parameter declaration".into());
         }
+        if self.name == crate::cache::PHOTON_MODE_PARAMETER {
+            crate::cache::PhotonMode::from_core_parameter(self.default_value)?;
+        }
         Ok(())
     }
 
@@ -480,6 +483,20 @@ impl CoreParameter {
         let mut value = requested.unwrap_or(self.default_value);
         if !value.is_finite() {
             return Err("core_parameters values must be finite FP32 numbers".into());
+        }
+        if self.name == crate::cache::PHOTON_MODE_PARAMETER {
+            let mode = crate::cache::PhotonMode::from_core_parameter(value)?;
+            let canonical = canonical_core_parameter(mode.as_f32());
+            if let Some(range) = self.range {
+                if canonical < range.min || canonical > range.max {
+                    return Err(format!(
+                        "photon_mode {canonical} is outside declared range [{}, {}]",
+                        range.min, range.max
+                    )
+                    .into());
+                }
+            }
+            return Ok(canonical);
         }
         if let Some(range) = self.range {
             value = value.clamp(range.min, range.max);
@@ -493,6 +510,8 @@ impl CoreParameter {
             && self
                 .range
                 .is_none_or(|range| value >= range.min && value <= range.max)
+            && (self.name != crate::cache::PHOTON_MODE_PARAMETER
+                || crate::cache::PhotonMode::from_core_parameter(value).is_ok())
     }
 }
 
@@ -1521,5 +1540,222 @@ mod tests {
         let mut xtml_reason_without_tool = xtml_valid.clone();
         xtml_reason_without_tool.tools = None;
         assert!(xtml_reason_without_tool.validate().is_err());
+    }
+
+    #[test]
+    fn photon_mixed_history_regions_and_core_parameters_validate() {
+        let config = crate::model::tests::config();
+        let mut contract = config.contract.clone();
+        let mut manifest = crate::model::testing::manifest(&config);
+        contract.cache.page_tokens = 64;
+        let storage = contract.graphs[0].state[0].view.clone();
+
+        // Exact 1:1 KV, HybridDiag 4:1 far-KV, and BVH L2 page summary all divide page_tokens=64.
+        for tpr in [1usize, 4, 64] {
+            contract.cache.regions.push(HistoryRegion {
+                kind: if tpr == 64 {
+                    HistoryKind::PagedLatent
+                } else {
+                    HistoryKind::PagedKeyValue
+                },
+                storage: storage.clone(),
+                tokens_per_record: tpr,
+                window_tokens: 0,
+            });
+        }
+        contract.core_parameters = vec![
+            CoreParameter {
+                name: "steering_scale".into(),
+                default_value: 0.0,
+                range: Some(CoreParameterRange { min: 0.0, max: 1.0 }),
+            },
+            CoreParameter {
+                name: crate::cache::PHOTON_MODE_PARAMETER.into(),
+                default_value: 0.0,
+                range: Some(CoreParameterRange { min: 0.0, max: 3.0 }),
+            },
+            CoreParameter {
+                name: "loop_cd_omega".into(),
+                default_value: 0.0,
+                range: Some(CoreParameterRange { min: 0.0, max: 0.5 }),
+            },
+        ];
+
+        // Bind steering_scale and photon_mode on stock T=1 ("") graphs; omit loop_cd_omega.
+        manifest.buffers.push(crate::execution::BufferDescriptor {
+            name: "steering_scales".into(),
+            address: 0x1000_0000,
+            nbytes: 16,
+            dtype: crate::execution::Dtype::Float32,
+            shape: vec![4],
+            strides: vec![1],
+        });
+        manifest.buffers.push(crate::execution::BufferDescriptor {
+            name: "photon_modes".into(),
+            address: 0x1000_1000,
+            nbytes: 16,
+            dtype: crate::execution::Dtype::Float32,
+            shape: vec![4],
+            strides: vec![1],
+        });
+        manifest.buffers.push(crate::execution::BufferDescriptor {
+            name: "loop_cd_omegas".into(),
+            address: 0x1000_2000,
+            nbytes: 16,
+            dtype: crate::execution::Dtype::Float32,
+            shape: vec![4],
+            strides: vec![1],
+        });
+        let mut t3_graphs = Vec::new();
+        let mut t3_descs = Vec::new();
+        for graph in &mut contract.graphs {
+            if matches!(
+                graph.kind,
+                GraphOperation::Prefill
+                    | GraphOperation::TerminalPrefill
+                    | GraphOperation::ScoredPrefill
+                    | GraphOperation::Resume
+                    | GraphOperation::Decode
+                    | GraphOperation::Speculative
+                    | GraphOperation::Mixed
+            ) {
+                let desc = manifest
+                    .graphs
+                    .iter_mut()
+                    .find(|d| d.name == graph.graph)
+                    .unwrap();
+                let steer_off = desc
+                    .input_bindings
+                    .iter()
+                    .map(|b| b.host_offset + b.nbytes)
+                    .max()
+                    .unwrap_or(0);
+                let photon_off = steer_off + 16;
+                desc.input_bindings.push(crate::execution::InputBinding {
+                    buffer_name: "steering_scales".into(),
+                    host_offset: steer_off,
+                    nbytes: 16,
+                });
+                desc.input_bindings.push(crate::execution::InputBinding {
+                    buffer_name: "photon_modes".into(),
+                    host_offset: photon_off,
+                    nbytes: 16,
+                });
+                graph.inputs.push(ValueBinding {
+                    buffer: "steering_scales".into(),
+                    source: ValueSource::CoreParameter,
+                    indexing: InputIndexing::SubmissionRow,
+                    value_offset: 0,
+                    padding: 0,
+                    tensor: String::new(),
+                    parameter: "steering_scale".into(),
+                });
+                graph.inputs.push(ValueBinding {
+                    buffer: "photon_modes".into(),
+                    source: ValueSource::CoreParameter,
+                    indexing: InputIndexing::SubmissionRow,
+                    value_offset: 0,
+                    padding: 0,
+                    tensor: String::new(),
+                    parameter: crate::cache::PHOTON_MODE_PARAMETER.into(),
+                });
+
+                // Clone into a "t3" looped graph variant that binds all three core parameters.
+                let mut g3 = graph.clone();
+                g3.variant = "t3".into();
+                g3.graph = format!("{}_t3", graph.graph);
+                g3.inputs.push(ValueBinding {
+                    buffer: "loop_cd_omegas".into(),
+                    source: ValueSource::CoreParameter,
+                    indexing: InputIndexing::SubmissionRow,
+                    value_offset: 0,
+                    padding: 0,
+                    tensor: String::new(),
+                    parameter: "loop_cd_omega".into(),
+                });
+                let mut d3 = desc.clone();
+                d3.name = g3.graph.clone();
+                d3.variant = "t3".into();
+                d3.input_bindings.push(crate::execution::InputBinding {
+                    buffer_name: "loop_cd_omegas".into(),
+                    host_offset: photon_off + 16,
+                    nbytes: 16,
+                });
+                t3_graphs.push(g3);
+                t3_descs.push(d3);
+            }
+        }
+        contract.graphs.extend(t3_graphs);
+        manifest.graphs.extend(t3_descs);
+        contract.validate(&manifest).unwrap();
+
+        // D-03: unbound loop_cd_omega resets to 0.0 on T=1 while bound photon_mode & steering_scale survive.
+        let mut resolved = crate::model::CoreParameters::from([
+            ("steering_scale".into(), 1.0_f32),
+            (crate::cache::PHOTON_MODE_PARAMETER.into(), 3.0_f32),
+            ("loop_cd_omega".into(), 0.15_f32),
+        ]);
+        contract.normalize_unbound_core_parameters_for_variant("", &mut resolved);
+        assert_eq!(resolved.get("steering_scale"), Some(&1.0));
+        assert_eq!(resolved.get(crate::cache::PHOTON_MODE_PARAMETER), Some(&3.0));
+        assert_eq!(resolved.get("loop_cd_omega"), Some(&0.0));
+
+        // Fail-closed: non-divisor tokens_per_record=3 is rejected.
+        let mut invalid = contract.clone();
+        invalid.cache.regions.push(HistoryRegion {
+            kind: HistoryKind::PagedKeyValue,
+            storage,
+            tokens_per_record: 3,
+            window_tokens: 0,
+        });
+        assert!(invalid.validate(&manifest).is_err());
+
+        // F-01: Live admission for core_parameters.photon_mode is strictly discrete & fail-closed
+        // (rejects fractional values and out-of-range modes rather than silently clamping).
+        for valid in [0.0_f32, -0.0, 1.0, 2.0, 3.0] {
+            let req = crate::model::CoreParameters::from([(
+                crate::cache::PHOTON_MODE_PARAMETER.into(),
+                valid,
+            )]);
+            let out = contract.resolve_core_parameters(&req).unwrap();
+            assert!(contract.validate_core_parameters(&out).is_ok());
+            assert_eq!(
+                out.get(crate::cache::PHOTON_MODE_PARAMETER).unwrap().to_bits(),
+                canonical_core_parameter(valid).to_bits()
+            );
+        }
+        for invalid_val in [0.5_f32, 1.7, -1.0, 4.0, 99.0, f32::NAN, f32::INFINITY] {
+            let req = crate::model::CoreParameters::from([(
+                crate::cache::PHOTON_MODE_PARAMETER.into(),
+                invalid_val,
+            )]);
+            assert!(
+                contract.resolve_core_parameters(&req).is_err(),
+                "expected photon_mode={invalid_val} to be rejected fail-closed"
+            );
+        }
+        // Narrow max_mode=Index (1.0) rejects 2.0 and 3.0 instead of clamping them to 1.0.
+        let index_only = CoreParameter {
+            name: crate::cache::PHOTON_MODE_PARAMETER.into(),
+            default_value: 0.0,
+            range: Some(CoreParameterRange { min: 0.0, max: 1.0 }),
+        };
+        assert_eq!(index_only.resolve_value(Some(1.0)).unwrap(), 1.0);
+        assert!(index_only.resolve_value(Some(2.0)).is_err());
+        assert!(index_only.resolve_value(Some(3.0)).is_err());
+        assert!(index_only.resolve_value(Some(0.5)).is_err());
+        assert!(!index_only.validate_value(0.5));
+        // Variant validation also rejects fractional photon_mode defaults.
+        let bad_variant = ModelVariant {
+            model_name: "Bad-Photon".into(),
+            graph_variant: "".into(),
+            aliases: vec![],
+            decode_weight_bytes: None,
+            default_core_parameters: crate::model::CoreParameters::from([(
+                crate::cache::PHOTON_MODE_PARAMETER.into(),
+                0.5_f32,
+            )]),
+        };
+        assert!(validate_model_variants(&[bad_variant], &contract.core_parameters).is_err());
     }
 }
