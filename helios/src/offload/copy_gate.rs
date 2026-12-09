@@ -168,10 +168,11 @@ impl CopyEngineGate {
     /// Pause or resume background `Direction::Out` Copy Engine batches between
     /// `BATCH_BYTES` windows while foreground `Direction::In` restores remain unaffected.
     ///
-    /// Used on copy-gated PCIe hosts while active decode runs with comfortable VRAM
+    /// Used on copy-gated hosts while active decode runs with comfortable VRAM
     /// headroom so any previously-started idle outbound checkpoint pauses cleanly
-    /// without draining 2-frame peer-copy decode pipelines, then resumes immediately
-    /// on idle, VRAM pressure, foreground inbound restore, or shutdown.
+    /// without contending with active decode or draining peer-copy pipelines, then
+    /// resumes immediately on idle, VRAM pressure, foreground inbound restore, or
+    /// shutdown.
     pub fn set_outbound_paused(&self, paused: bool) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.outbound_paused == paused {
@@ -199,6 +200,14 @@ impl CopyEngineGate {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .outbound_paused
+    }
+
+    #[cfg(test)]
+    pub(crate) fn outbound_batches_waiting(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .outbound_batches_waiting
     }
 
     /// True when waiting offload batches have earned the next Copy Engine turn so

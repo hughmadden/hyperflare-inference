@@ -4044,16 +4044,16 @@ impl Drop for Worker<'_> {
     }
 }
 
-/// Minimum continuous idle duration (`active_requests == 0`) on a copy-gated PCIe
-/// host before deferred checkpoints begin dripping out to host DRAM/Optane.
+/// Minimum continuous idle duration (`active_requests == 0`) on a copy-gated
+/// host before deferred checkpoints begin dripping out to host RAM/disk.
 /// Avoids dumping multi-GiB `Direction::Out` bursts across 1–20 ms inter-request
 /// gaps while still draining cleanly during idle windows and settle waits.
 const IDLE_COPYOUT_QUIESCENCE: std::time::Duration = std::time::Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CopyoutDeferral {
-    /// Submit all pending and deferred checkpoints immediately (non-copy-gated
-    /// host, real VRAM/snapshot pressure, or blocked/preempted admission).
+    /// Submit all pending and deferred checkpoints immediately (unattached copy
+    /// gate, real VRAM/snapshot pressure, or blocked/preempted admission).
     FlushAll,
     /// Defer `Direction::Out` write-through while VRAM/snapshot headroom stays
     /// comfortable (`> 25%` free+exported-reclaimable) during active execution
@@ -4064,7 +4064,7 @@ enum CopyoutDeferral {
     DripIdleOne,
 }
 
-/// Decides whether a copy-gated PCIe host should defer eager `Direction::Out`
+/// Decides whether a copy-gated host should defer eager `Direction::Out`
 /// write-through, drip a single checkpoint during an idle window, or flush all
 /// deferred checkpoints immediately under genuine VRAM/snapshot pressure.
 #[allow(clippy::too_many_arguments)]

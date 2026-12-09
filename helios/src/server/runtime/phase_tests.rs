@@ -13679,7 +13679,7 @@ fn copy_gated_host_defers_eager_outbound_while_active_and_unpressured_then_flush
         assert_eq!(pins(&worker, cp_id), 0);
     }
 
-    // 5. Non-copy-gated host (e.g. NVLink / single GPU) keeps immediate eager Direction::Out.
+    // 5. Unattached copy gate keeps immediate eager Direction::Out.
     {
         let mut fixture = Fixture::new();
         fixture.config.limits.pages = 16;
@@ -13702,4 +13702,111 @@ fn copy_gated_host_defers_eager_outbound_while_active_and_unpressured_then_flush
         assert_eq!(fake_store(&mut worker).stored[0].id, cp_id);
         assert!(worker.deferred_idle_stores.is_empty());
     }
+}
+
+#[test]
+fn single_rank_offload_copy_gate_defers_and_pauses_outbound_without_peer_graph_locks() {
+    use crate::offload::{CopyEngineGate, PeerGraphLeases};
+    use flare_selene::Direction;
+
+    // Single-rank (TP=1) with host offload enabled: gate_peer_access is false, so
+    // manifest.peer_copy_graphs contains all false entries while CopyEngineGate is attached
+    // to both PeerGraphLeases and Worker.
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 8;
+    fixture.config.limits.max_sequence_tokens = 384;
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store
+        .store_outcomes
+        .push_back(flare_selene::StoreOutcome::Queued);
+    store
+        .store_outcomes
+        .push_back(flare_selene::StoreOutcome::Queued);
+    let gate = Arc::new(CopyEngineGate::new());
+    let mut leases = PeerGraphLeases::new(Some(Arc::clone(&gate)), vec![false, false]);
+    worker.attach_store(Some(Box::new(store)));
+    worker.set_copy_gate(Some(Arc::clone(&gate)));
+
+    // 1. Active unpressured load (>25% free headroom): Worker defers eager Direction::Out
+    //    and pauses outbound on CopyEngineGate, while TP=1 PeerGraphLeases takes zero locks
+    //    and foreground Direction::In restores pass without blocking.
+    let cp1 = unpinned_checkpoint(&mut worker, 0, 64);
+    let cp2 = unpinned_checkpoint(&mut worker, 1, 64);
+    let (req1, _gen1) = fixture.incoming(vec![5; 64], 4);
+    sender.send(vec![req1]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    worker.service_store().unwrap();
+
+    assert!(fake_store(&mut worker).stored.is_empty());
+    assert_eq!(worker.deferred_idle_stores, [cp1, cp2]);
+    assert!(gate.is_outbound_paused());
+    assert!(leases.enter(0).unwrap().is_none());
+    assert!(leases.enter(1).unwrap().is_none());
+    assert!(!leases.should_drain_for_offload());
+
+    // Spawn a background Direction::Out batch: it must block while outbound is paused.
+    let out_done = Arc::new(AtomicBool::new(false));
+    let gate_out = Arc::clone(&gate);
+    let out_done_t = Arc::clone(&out_done);
+    let out_worker = std::thread::spawn(move || {
+        let _guard = gate_out.enter_offload_batch_for(Direction::Out);
+        out_done_t.store(true, Ordering::Release);
+    });
+    while gate.outbound_batches_waiting() == 0 {
+        std::thread::yield_now();
+    }
+    assert!(!out_done.load(Ordering::Acquire));
+
+    // Foreground Direction::In enters immediately while Direction::Out stays paused, and
+    // TP=1 graph submission still takes no peer lease.
+    {
+        let _in_guard = gate.enter_offload_batch_for(Direction::In);
+        assert!(leases.enter(0).unwrap().is_none());
+        leases.track(Some(Fence(1)), None);
+        assert!(!leases.should_drain_for_offload());
+    }
+    assert!(!out_done.load(Ordering::Acquire));
+
+    // 2. Idle transition (<250 ms): still defers new publications, unpauses CopyEngineGate so
+    //    the paused Direction::Out worker wakes and finishes cleanly without deadlock.
+    let h1 = worker.active[0].as_ref().unwrap().request;
+    worker.scheduler.cancel(h1).unwrap();
+    worker.clear_active_slot(0);
+    worker.service_store().unwrap();
+
+    assert!(fake_store(&mut worker).stored.is_empty());
+    assert!(!gate.is_outbound_paused());
+    out_worker.join().unwrap();
+    assert!(out_done.load(Ordering::Acquire));
+
+    // 3. After >=250 ms idle quiescence: drips exactly one deferred checkpoint (cp1).
+    worker.idle_since =
+        Some(std::time::Instant::now() - std::time::Duration::from_millis(300));
+    worker.service_store().unwrap();
+    assert_eq!(fake_store(&mut worker).stored.len(), 1);
+    assert_eq!(fake_store(&mut worker).stored[0].id, cp1);
+    assert_eq!(worker.deferred_idle_stores, [cp2]);
+    complete_store(&mut worker, cp1, true);
+
+    // 4. Resuming active execution with >25% headroom keeps cp2 deferred and re-pauses
+    //    outbound; once real headroom drops <=25%, flushes cp2 immediately and unpauses.
+    let (req_a, _gen_a) = fixture.incoming(vec![6; 64], 4);
+    sender.send(vec![req_a]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    worker.service_store().unwrap();
+    assert_eq!(fake_store(&mut worker).stored.len(), 1);
+    assert_eq!(worker.deferred_idle_stores, [cp2]);
+    assert!(gate.is_outbound_paused());
+
+    let (req_b, _gen_b) = fixture.incoming(vec![7; 192], 4);
+    sender.send(vec![req_b]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    worker.service_store().unwrap();
+    assert_eq!(fake_store(&mut worker).stored.len(), 2);
+    assert_eq!(fake_store(&mut worker).stored[1].id, cp2);
+    assert!(worker.deferred_idle_stores.is_empty());
+    assert!(!gate.is_outbound_paused());
+    leases.release_through(Fence(1));
 }

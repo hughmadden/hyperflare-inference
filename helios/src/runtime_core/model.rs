@@ -209,14 +209,21 @@ fn all_nvlink_p2p(pci_bus_ids: &[String]) -> bool {
 
 /// Decides whether `CopyEngineGate` is required and whether single-host PCIe multi-rank
 /// kernel peer-access graphs must be gated alongside Copy Engine `Node::Copy(Memory::Peer)` graphs.
+///
+/// Enabling host prefix-cache offload always requires `CopyEngineGate` even on single-rank
+/// or NVLink hosts so `Worker` defers eager `Direction::Out` write-through during active
+/// execution and pauses background offload between batches, while `gate_peer_access` stays
+/// `false` so GPU graph launches take no peer-graph lock.
 fn copy_gate_policy(
     local_ranks: usize,
     all_nvlink: bool,
     has_peer_copy_nodes: bool,
     has_peer_access_graphs: bool,
+    has_offload: bool,
 ) -> (bool, bool) {
     let gate_peer_access = local_ranks > 1 && !all_nvlink;
-    let enable_gate = has_peer_copy_nodes || (gate_peer_access && has_peer_access_graphs);
+    let enable_gate =
+        has_peer_copy_nodes || (gate_peer_access && has_peer_access_graphs) || has_offload;
     (gate_peer_access, enable_gate)
 }
 
@@ -1126,6 +1133,7 @@ impl NativeModel {
                     all_nvlink_p2p(&pci_bus_ids),
                     has_peer_copy_nodes,
                     has_peer_access_graphs,
+                    options.prefix_cache.enabled(),
                 );
                 if gate_peer_access {
                     for rank in &mut model.ranks {
@@ -2398,27 +2406,36 @@ mod tests {
             "unexpected error: {err}"
         );
 
-        // Non-peer-copy graphs (single-GPU, NVLink SM P2P, or RoCE) + async_transfers succeed.
+        // Non-peer-copy graphs (single-GPU, NVLink SM P2P, or RoCE) + async_transfers succeed
+        // even when CopyEngineGate is enabled for host prefix-cache offload.
+        assert_eq!(copy_gate_policy(1, false, false, false, true), (false, true));
         validate_async_transfer_peer_copy_compatibility(false, &[make_core(true)]).unwrap();
         // Peer-copy graphs without async_transfers succeed.
         validate_async_transfer_peer_copy_compatibility(true, &[make_core(false)]).unwrap();
     }
 
     #[test]
-    fn copy_gate_policy_gates_pcie_kernel_peer_access_without_blocking_nvlink_or_single_rank() {
+    fn copy_gate_policy_gates_pcie_kernel_peer_access_and_offload_without_blocking_nvlink_or_single_rank_graphs() {
         // Single-host PCIe TP>=2 with kernel-only Memory::Peer access (no Node::Copy(Peer))
         // must enable CopyEngineGate and gate all peer-access graphs.
-        assert_eq!(copy_gate_policy(4, false, false, true), (true, true));
+        assert_eq!(copy_gate_policy(4, false, false, true, false), (true, true));
         // Single-host PCIe TP>=2 with both Node::Copy(Peer) and kernel peer access.
-        assert_eq!(copy_gate_policy(4, false, true, true), (true, true));
-        // Single-host PCIe TP>=2 with no peer-touching graphs does not enable the gate.
-        assert_eq!(copy_gate_policy(4, false, false, false), (true, false));
-        // All-NVLink TP>=2 with SM kernel P2P (no Node::Copy(Peer)) skips PCIe gating.
-        assert_eq!(copy_gate_policy(4, true, false, true), (false, false));
+        assert_eq!(copy_gate_policy(4, false, true, true, false), (true, true));
+        // Single-host PCIe TP>=2 with no peer-touching graphs and no offload skips the gate.
+        assert_eq!(copy_gate_policy(4, false, false, false, false), (true, false));
+        // Single-host PCIe TP>=2 with offload enables the gate even without peer-touching graphs.
+        assert_eq!(copy_gate_policy(4, false, false, false, true), (true, true));
+        // All-NVLink TP>=2 with SM kernel P2P and no offload skips the gate.
+        assert_eq!(copy_gate_policy(4, true, false, true, false), (false, false));
         // All-NVLink TP>=2 with explicit Node::Copy(Peer) still gates those copy graphs.
-        assert_eq!(copy_gate_policy(4, true, true, true), (false, true));
-        // Single-rank / multi-host RoCE rank does not enable PCIe peer-access gating.
-        assert_eq!(copy_gate_policy(1, false, false, false), (false, false));
+        assert_eq!(copy_gate_policy(4, true, true, true, false), (false, true));
+        // All-NVLink TP>=2 with offload enables the gate for outbound deferral without peer-graph locks.
+        assert_eq!(copy_gate_policy(4, true, false, true, true), (false, true));
+        // Single-rank / multi-host RoCE rank without offload does not enable the gate.
+        assert_eq!(copy_gate_policy(1, false, false, false, false), (false, false));
+        // Single-rank / multi-host RoCE rank with offload enables CopyEngineGate for outbound
+        // deferral while keeping gate_peer_access == false (zero peer-graph locking).
+        assert_eq!(copy_gate_policy(1, false, false, false, true), (false, true));
     }
 
     #[test]
