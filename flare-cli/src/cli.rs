@@ -1599,6 +1599,7 @@ impl ServingOptions {
                 None
             },
             device_labels: (!self.gpus.is_empty()).then(|| self.gpus.clone()),
+            stage_peer_identity: None,
             prefix_cache: PrefixCacheOffload {
                 compression: self.lossless_kv_compression.unwrap_or_default(),
                 memory_bytes: self.prefix_cache_memory,

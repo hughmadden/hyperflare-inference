@@ -333,7 +333,13 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if membership.is_some() {
         cluster::require_transport()?;
     }
-    let options = args.load_options();
+    let mut options = args.load_options();
+    options
+        .stage_peer_identity
+        .clone_from(&stage.stage_peer_identity);
+    if paired && options.prefix_cache.pool.is_some() {
+        return Err("a pipeline stage requires local prefix tiers".into());
+    }
     let local_devices: Vec<i32> = (0..args.gpus.len() as i32).collect();
     let bypass_performance_check = args.bypass_performance_check;
     let routing = cluster::Routing {

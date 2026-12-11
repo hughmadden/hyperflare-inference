@@ -1400,6 +1400,21 @@ impl ModelRuntime {
                         crate::offload::open(prepared, gpu_cubins, copy_gate)
                     })
                     .transpose()?;
+                if stage.is_some()
+                    && (manifest.offload.is_some() != store.is_some()
+                        || store.as_ref().is_some_and(|s| s.pooled()))
+                {
+                    let error = Error::execution(
+                        ExecutionError::Manifest,
+                        "a paired prefix store must be local and available",
+                    );
+                    let mut shutdown = Shutdown {
+                        drained: true,
+                        error: None,
+                    };
+                    close_store(store, &mut shutdown);
+                    return Err(error);
+                }
                 // SAFETY: start's caller retains all prepared resources through
                 // confirmed drain. This thread exclusively owns the executor;
                 // construction binds both streams to the manifest's context.
@@ -1414,6 +1429,7 @@ impl ModelRuntime {
                         return Err(error);
                     }
                 };
+                let store = store.map(|s| executor.bind_prefix_store(s));
                 Ok((executor, store))
             },
         )

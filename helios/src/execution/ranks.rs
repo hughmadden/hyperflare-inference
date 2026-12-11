@@ -265,21 +265,20 @@ impl RankExecutor {
                         ));
                     }
                 };
-                if manifest.offload.is_some()
-                    || peer_manifests.iter().any(|peer| peer.offload.is_some())
-                {
-                    return Err(crate::Error::execution(
-                        crate::ExecutionError::Manifest,
-                        "paired pipeline cores cannot enable out-of-band prefix-cache offload without a mirrored KV copier",
-                    ));
-                }
+                super::pipeline::validate_offload(&manifest, &peer_manifests)?;
+                let gate = manifest
+                    .offload
+                    .as_ref()
+                    .and_then(|binding| binding.copy_gate());
                 let connected = super::pipeline::connect_downstream(&manifest, &config)?;
                 let local =
                     unsafe { super::pipeline::LocalRankBackend::new(manifest, peer_manifests)? };
                 let client = super::pipeline::StageClient::from_connected(local, connected);
                 return Ok(Self {
                     inner: RankExecutorInner::Pipeline(Box::new(client)),
-                    leases: PeerGraphLeases::new(None, Vec::new()),
+                    // The local backend holds the graph lease only during local
+                    // execution. Keep the gate here for scheduler urgency updates.
+                    leases: PeerGraphLeases::new(gate, Vec::new()),
                 });
             }
             None => {
@@ -466,6 +465,17 @@ impl RankExecutor {
             RankExecutorInner::Threaded(executor) => executor.migrate_kv_pages(pairs),
             RankExecutorInner::Parallel(executor) => executor.migrate_kv_pages(pairs),
             RankExecutorInner::Pipeline(executor) => executor.migrate_kv_pages(pairs),
+        }
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn bind_prefix_store(
+        &self,
+        store: Box<dyn flare_selene::HostStore>,
+    ) -> Box<dyn flare_selene::HostStore> {
+        match &self.inner {
+            RankExecutorInner::Pipeline(client) => client.mirror(store),
+            _ => store,
         }
     }
 

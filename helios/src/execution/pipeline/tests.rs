@@ -711,6 +711,17 @@ fn manifest_validation_enforces_stage_contracts_and_rejects_unsupported_kinds() 
     let down_sum = StageSummary::from_manifest(&down, StageRole::Downstream, &down_meta).unwrap();
     StageSummary::verify_pair(&up_sum, &down_sum).unwrap();
 
+    let mut paired = up_sum.clone();
+    paired.offload = true;
+    assert!(StageSummary::verify_pair(&paired, &down_sum).is_err());
+    let mut other = down_sum.clone();
+    other.offload = true;
+    StageSummary::verify_pair(&paired, &other).unwrap();
+    assert_eq!(
+        StageSummary::decode(&paired.encode().unwrap()).unwrap(),
+        paired
+    );
+
     // Inverted roles must fail closed.
     assert!(StageSummary::from_manifest(&up, StageRole::Downstream, &up_meta).is_err());
     assert!(StageSummary::from_manifest(&down, StageRole::Upstream, &down_meta).is_err());
@@ -895,7 +906,7 @@ fn handshake_rejects_secret_mismatch_replay_and_schema_or_tier_mismatches() {
     let mut raw = TcpStream::connect(addr).unwrap();
     let down_bytes = down_sum.encode().unwrap();
     let client_nonce = [0x11u8; 32];
-    let version = 1u32.to_le_bytes();
+    let version = super::protocol::PROTOCOL_VERSION.to_le_bytes();
     let client_mac = test_secret().mac(
         b"flare-stage-client-hello-v1",
         &[&version, &client_nonce, &down_bytes],

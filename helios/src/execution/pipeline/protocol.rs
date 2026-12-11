@@ -34,7 +34,7 @@ pub const PIPELINE_IN_PREFIX: &str = "pipeline_in_";
 pub const PIPELINE_PENDING_BUFFER: &str = "pipeline_pending";
 
 const MAGIC: [u8; 8] = *b"FLRPIPE1";
-const PROTOCOL_VERSION: u32 = 1;
+pub(super) const PROTOCOL_VERSION: u32 = 2;
 
 pub(super) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const STEP_TIMEOUT: Duration = Duration::from_secs(120);
@@ -69,6 +69,8 @@ pub(super) const TAG_MIGRATE_KV_OK: u8 = 7;
 pub(super) const TAG_DRAIN_REQ: u8 = 8;
 pub(super) const TAG_DRAIN_OK: u8 = 9;
 pub(super) const TAG_ERROR: u8 = 10;
+pub(super) const TAG_PREFIX_REQ: u8 = 11;
+pub(super) const TAG_PREFIX_OK: u8 = 12;
 
 pub(super) fn stage_err(message: impl Into<String>) -> Error {
     Error::execution(ExecutionError::Worker, message)
@@ -511,6 +513,7 @@ pub(super) struct StageSummary {
     pub max_sequence_tokens: Option<u64>,
     pub max_active: usize,
     pub completion_token_capacity: usize,
+    pub offload: bool,
     pub cache: Option<CacheSummary>,
     pub graphs: Vec<GraphSummary>,
 }
@@ -523,10 +526,9 @@ impl StageSummary {
         metadata: &StageMetadata,
     ) -> Result<Self> {
         manifest.validate()?;
-        if manifest.offload.is_some() {
-            return Err(Error::execution(
-                ExecutionError::Manifest,
-                "paired pipeline cores cannot enable out-of-band prefix-cache offload without a mirrored KV copier",
+        if manifest.offload.is_some() && (!cfg!(feature = "server") || manifest.cache.is_none()) {
+            return Err(stage_err(
+                "paired prefix tiers require a server with KV cache geometry",
             ));
         }
         if manifest.graphs.is_empty() || manifest.graphs.len() > MAX_GRAPHS {
@@ -894,6 +896,7 @@ impl StageSummary {
             max_sequence_tokens: metadata.max_sequence_tokens,
             max_active: manifest.max_active,
             completion_token_capacity: manifest.completion_token_capacity,
+            offload: manifest.offload.is_some(),
             cache,
             graphs,
         })
@@ -932,6 +935,9 @@ impl StageSummary {
             return Err(stage_err(format!(
                 "stage max_sequence_tokens mismatch: upstream {up_seq} vs downstream {down_seq}"
             )));
+        }
+        if upstream.offload != downstream.offload {
+            return Err(stage_err("both stages must enable prefix offload together"));
         }
         match (&upstream.cache, &downstream.cache) {
             (None, None) => {}
@@ -1066,6 +1072,7 @@ impl StageSummary {
         }
         write_u64(&mut buf, self.max_active as u64);
         write_u64(&mut buf, self.completion_token_capacity as u64);
+        buf.push(u8::from(self.offload));
         match &self.cache {
             Some(cache) => {
                 buf.push(1);
@@ -1141,6 +1148,11 @@ impl StageSummary {
         };
         let max_active = reader.read_usize()?;
         let completion_token_capacity = reader.read_usize()?;
+        let offload = match reader.read_u8()? {
+            0 => false,
+            1 => true,
+            _ => return Err(stage_err("invalid prefix offload flag")),
+        };
         let cache = match reader.read_u8()? {
             0 => None,
             1 => {
@@ -1220,6 +1232,7 @@ impl StageSummary {
             max_sequence_tokens,
             max_active,
             completion_token_capacity,
+            offload,
             cache,
             graphs,
         })
@@ -2127,6 +2140,25 @@ impl StageChannel {
         read_exact_retry(&mut self.stream, dst).map_err(io_err)
     }
 
+    #[cfg(feature = "server")]
+    pub(super) fn prefix_request(&mut self, request: &[u8]) -> Result<Vec<u8>> {
+        if request.len() > MAX_STEP_HEADER_BYTES {
+            return Err(stage_err(
+                "prefix metadata exceeds the stage control frame limit",
+            ));
+        }
+        self.send_control(TAG_PREFIX_REQ, request)?;
+        let (tag, body) = self.recv_control(STEP_TIMEOUT)?;
+        match tag {
+            TAG_PREFIX_OK => Ok(body),
+            TAG_ERROR => Err(stage_err(format!(
+                "upstream prefix store failed: {}",
+                decode_error_body(&body)
+            ))),
+            _ => Err(stage_err("unexpected prefix store reply")),
+        }
+    }
+
     fn recv_control(&mut self, timeout: Duration) -> Result<(u8, Vec<u8>)> {
         self.recv_frame_header(timeout)
     }
@@ -2372,6 +2404,7 @@ fn max_header_len_for_tag(tag: u8) -> Result<usize> {
         TAG_HELLO_CONFIRM => Ok(32),
         TAG_STEP_REQ | TAG_STEP_OK => Ok(MAX_STEP_HEADER_BYTES),
         TAG_MIGRATE_KV_REQ => Ok(MAX_MIGRATE_HEADER_BYTES),
+        TAG_PREFIX_REQ | TAG_PREFIX_OK => Ok(MAX_STEP_HEADER_BYTES),
         TAG_MIGRATE_KV_OK | TAG_DRAIN_REQ | TAG_DRAIN_OK => Ok(8),
         TAG_ERROR => Ok(MAX_ERROR_MESSAGE_BYTES),
         _ => Err(stage_err(format!("unknown pipeline protocol tag {tag}"))),

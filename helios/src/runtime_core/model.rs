@@ -2415,7 +2415,8 @@ impl NativeModel {
         let max_sequence_pages = max_sequence_pages
             .ok_or_else(|| invalid("prefix cache offload requires a KV cache"))?;
         let phase = progress.phase("Prepare host prefix cache", None);
-        let identity = offload_identity(&self.server_config)?;
+        let identity =
+            stage_offload_identity(&self.server_config, options.stage_peer_identity.as_deref())?;
         let geometry = self
             .ranks
             .iter()
@@ -2943,6 +2944,44 @@ pub(super) fn offload_identity(config: &serde_json::Value) -> Result<[u8; 32]> {
     hash.update(digest);
     hash.update([state]);
     Ok(hash.finalize().into())
+}
+
+/// Each stage stores different bytes. Both halves affect a continuation, so
+/// changing either digest must invalidate both stages' records. Keep the
+/// local digest first to keep front and back records in distinct namespaces.
+fn stage_offload_identity(config: &serde_json::Value, peer: Option<&str>) -> Result<[u8; 32]> {
+    let local = offload_identity(config)?;
+    let Some(peer) = peer else { return Ok(local) };
+    if peer.len() != 64 || !peer.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(invalid(
+            "peer model identity must be 64 hexadecimal characters",
+        ));
+    }
+    let mut hash = Blake2b::<U32>::new();
+    hash.update(b"flare-prefix-pair-v1\0");
+    hash.update(local);
+    hash.update(peer.to_ascii_lowercase().as_bytes());
+    Ok(hash.finalize().into())
+}
+
+#[test]
+fn paired_prefix_binds_both_models_and_preserves_standalone_identity() {
+    let a = "a3".repeat(32);
+    let b = "b4".repeat(32);
+    let config = |id: &str| serde_json::json!({"identity":id,"speculative_widths":[]});
+    let front = config(&a);
+    let base = offload_identity(&front).unwrap();
+    assert_eq!(stage_offload_identity(&front, None).unwrap(), base);
+    let pair = stage_offload_identity(&front, Some(&b)).unwrap();
+    assert_ne!(pair, base);
+    assert_eq!(
+        pair,
+        stage_offload_identity(&front, Some(&b.to_uppercase())).unwrap()
+    );
+    assert_ne!(pair, stage_offload_identity(&front, Some(&a)).unwrap());
+    assert_ne!(pair, stage_offload_identity(&config(&b), Some(&b)).unwrap());
+    assert_ne!(pair, stage_offload_identity(&config(&b), Some(&a)).unwrap());
+    assert!(stage_offload_identity(&front, Some("xyz")).is_err());
 }
 
 /// Validated imports determine access; reader declarations may include unused ranks.

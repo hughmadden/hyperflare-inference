@@ -43,6 +43,25 @@ invalidate discarded samples. Both groups complete a page migration before
 either receives the next frame. A disagreement halts both stages. The link
 supports plain prefill, terminal prefill, decode, vision and checkpoint
 operations. Speculative and mixed graphs, sleep, nested distributed ranks
-and independent prefix stores require additional coordination and are
-rejected. Test a repeated prefix, a branched prefix, cancellation and slot
-reuse before running a new pair on real traffic.
+and pooled prefix stores require additional coordination and are rejected.
+
+## Retain prefixes on both stages
+
+Enable local prefix storage on both commands together. Give each stage its
+own directory and budget. For example, add `--prefix-cache-memory 16G`
+for host memory and `--prefix-cache-disk /cache/first` on the first host
+and `--prefix-cache-disk /cache/final` on the second for disk storage.
+Set an explicit `--prefix-cache-disk-limit` for each directory. Keep the
+directory and both model identities unchanged across restarts.
+
+The final stage sends checkpoint keys, page numbers and state slots over
+the existing connection. Each stage copies its own cache locally. Both
+copies must finish before the scheduler releases the GPU pages. A lookup
+can use a shorter common prefix when one stage has lost its longest match.
+If a record disappears during admission, the scheduler recomputes the
+missing prefix after outstanding copies finish. A transport failure stops
+the pair with any unfinished transfers pinned. The HTTP counters describe
+the final stage's local tier.
+
+Use the same protocol version on both hosts. Check a repeated prefix, a
+branched prefix, cancellation and slot reuse before serving other traffic.

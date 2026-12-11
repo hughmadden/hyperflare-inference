@@ -12,13 +12,18 @@
 //! distributed frame in flight so each `Decode` step observes the previous step's sampled tokens
 //! in `pipeline_pending` before launching upstream stage A.
 
+#[cfg(feature = "server")]
+mod mirror;
 pub(crate) mod protocol;
 
 #[cfg(test)]
 mod tests;
 
+use crate::offload::PeerGraphLeases;
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -85,6 +90,10 @@ pub(crate) trait StageBackend {
     fn is_poisoned(&self) -> bool;
     fn synchronize_idle(&self) -> Result<()>;
     fn migrate_kv_pages(&mut self, pairs: &[(PageId, PageId)]) -> Result<()>;
+    #[cfg(feature = "server")]
+    fn prefix_store(&mut self) -> Option<&mut mirror::Service> {
+        None
+    }
     fn close(&mut self) -> Shutdown;
 }
 
@@ -97,6 +106,10 @@ enum LocalRankInner {
 pub(crate) struct LocalRankBackend {
     manifest: ExecutionManifest,
     inner: LocalRankInner,
+    leases: PeerGraphLeases,
+    #[cfg(feature = "server")]
+    store: Option<mirror::Service>,
+    shutdown: Option<Shutdown>,
 }
 
 impl LocalRankBackend {
@@ -108,6 +121,19 @@ impl LocalRankBackend {
         peers: Vec<ExecutionManifest>,
     ) -> Result<Self> {
         let copy = manifest.clone();
+        let mut graphs = manifest.peer_copy_graphs.clone();
+        for peer in &peers {
+            if peer.peer_copy_graphs.len() > graphs.len() {
+                graphs.resize(peer.peer_copy_graphs.len(), false);
+            }
+            for (local, &flag) in graphs.iter_mut().zip(&peer.peer_copy_graphs) {
+                *local |= flag;
+            }
+        }
+        let gate = manifest
+            .offload
+            .as_ref()
+            .and_then(|binding| binding.copy_gate());
         let inner = if peers.is_empty() {
             LocalRankInner::Local(Box::new(unsafe { GraphExecutor::new(manifest)? }))
         } else {
@@ -118,6 +144,10 @@ impl LocalRankBackend {
         Ok(Self {
             manifest: copy,
             inner,
+            leases: PeerGraphLeases::new(gate, graphs),
+            #[cfg(feature = "server")]
+            store: None,
+            shutdown: None,
         })
     }
 }
@@ -157,21 +187,37 @@ impl StageBackend for LocalRankBackend {
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
-        match &mut self.inner {
-            LocalRankInner::Local(executor) => {
-                executor.submit_step(graph, uploads, requires_empty_queue, blocks_following)
-            }
-            LocalRankInner::Threaded(executor) => {
-                executor.submit_step(graph, uploads, requires_empty_queue, blocks_following)
-            }
-        }
+        self.leases.with_submit_lease(
+            graph,
+            &mut self.inner,
+            |inner| match inner {
+                LocalRankInner::Local(exec) => {
+                    exec.submit_step(graph, uploads, requires_empty_queue, blocks_following)
+                }
+                LocalRankInner::Threaded(exec) => {
+                    exec.submit_step(graph, uploads, requires_empty_queue, blocks_following)
+                }
+            },
+            |inner| match inner {
+                LocalRankInner::Local(exec) => exec.is_poisoned(),
+                LocalRankInner::Threaded(exec) => exec.is_poisoned(),
+            },
+        )
     }
 
     fn poll(&mut self) -> Result<Option<FrameCompletion>> {
-        match &mut self.inner {
+        let result = match &mut self.inner {
             LocalRankInner::Local(executor) => executor.poll(),
             LocalRankInner::Threaded(executor) => executor.poll(),
+        };
+        match &result {
+            Ok(Some(frame)) => self.leases.release_through(frame.fence),
+            Err(error) if self.is_poisoned() && !self.leases.is_empty() => {
+                self.leases.poison(error.to_string())
+            }
+            _ => {}
         }
+        result
     }
 
     fn park(&self) -> bool {
@@ -222,12 +268,49 @@ impl StageBackend for LocalRankBackend {
         }
     }
 
+    #[cfg(feature = "server")]
+    fn prefix_store(&mut self) -> Option<&mut mirror::Service> {
+        self.store.as_mut()
+    }
+
     fn close(&mut self) -> Shutdown {
-        match &mut self.inner {
+        if let Some(shutdown) = &self.shutdown {
+            return shutdown.clone();
+        }
+        let shutdown = match &mut self.inner {
             LocalRankInner::Local(executor) => executor.close(),
             LocalRankInner::Threaded(executor) => executor.close(),
+        };
+        self.leases.finish_shutdown(&shutdown);
+        #[cfg(feature = "server")]
+        let shutdown = mirror::drain(self.store.take(), shutdown);
+        self.shutdown = Some(shutdown.clone());
+        shutdown
+    }
+}
+
+/// All ranks on a stage must belong to the same local offload group.
+pub(super) fn validate_offload(
+    root: &ExecutionManifest,
+    peers: &[ExecutionManifest],
+) -> Result<()> {
+    if root
+        .offload
+        .as_ref()
+        .is_some_and(|b| b.rank() != 0 || b.sharded())
+    {
+        return Err(stage_err(
+            "a pipeline stage needs a local prefix store on rank zero",
+        ));
+    }
+    for (index, peer) in peers.iter().enumerate() {
+        match (&root.offload, &peer.offload) {
+            (None, None) => {}
+            (Some(first), Some(other)) if first.shares(other) && other.rank() == index + 1 => {}
+            _ => return Err(stage_err("stage ranks must share one local prefix store")),
         }
     }
+    Ok(())
 }
 
 /// Pre-validated downstream TCP connection established before constructing local CUDA executors.
@@ -275,7 +358,9 @@ pub(crate) fn connect_downstream(
 /// Downstream stage B coordinator extending a local rank executor with synchronous stage A pairing.
 pub(crate) struct StageClient<B: StageBackend> {
     local: B,
-    channel: StageChannel,
+    // Both users run on the sole model worker. Neither holds the borrow
+    // across a GPU wait or another call into the scheduler.
+    channel: Rc<RefCell<StageChannel>>,
     downstream_summary: StageSummary,
     upstream_summary: StageSummary,
     next_seq: u64,
@@ -294,7 +379,7 @@ impl<B: StageBackend> StageClient<B> {
         let max_active = connected.downstream_summary.max_active;
         Self {
             local,
-            channel: connected.channel,
+            channel: Rc::new(RefCell::new(connected.channel)),
             downstream_summary: connected.downstream_summary,
             upstream_summary: connected.upstream_summary,
             next_seq: 1,
@@ -307,6 +392,14 @@ impl<B: StageBackend> StageClient<B> {
             closed: false,
             shutdown: None,
         }
+    }
+
+    #[cfg(feature = "server")]
+    pub(super) fn mirror(
+        &self,
+        store: Box<dyn flare_selene::HostStore>,
+    ) -> Box<dyn flare_selene::HostStore> {
+        mirror::paired(store, self.channel.clone())
     }
 
     #[cfg(test)]
@@ -405,16 +498,12 @@ impl<B: StageBackend> StageClient<B> {
                     bytes: &self.pending_bytes,
                 });
             }
-            match self
-                .channel
+            let mut channel = self.channel.borrow_mut();
+            channel
                 .send_step_request(seq, graph, graph_name, &upstream_uploads)
-            {
-                Ok(()) => {
-                    self.channel
-                        .recv_step_ok(seq, graph, expected_boundary, &mut self.boundary_buf)
-                }
-                Err(error) => Err(error),
-            }
+                .and_then(|()| {
+                    channel.recv_step_ok(seq, graph, expected_boundary, &mut self.boundary_buf)
+                })
         };
         if let Err(error) = upstream_result {
             self.poison(error.clone());
@@ -565,8 +654,10 @@ impl<B: StageBackend> StageClient<B> {
 
         let seq = self.allocate_seq()?;
         let upstream_result = (|| -> Result<()> {
-            self.channel.send_migrate_kv_request(seq, pairs)?;
-            self.channel.recv_migrate_kv_ok(seq)
+            self.channel
+                .borrow_mut()
+                .send_migrate_kv_request(seq, pairs)?;
+            self.channel.borrow_mut().recv_migrate_kv_ok(seq)
         })();
         if let Err(error) = upstream_result {
             self.poison(error.clone());
@@ -589,8 +680,8 @@ impl<B: StageBackend> StageClient<B> {
         if self.poison.is_none() && shutdown.drained {
             let drain_result = (|| -> Result<()> {
                 let seq = self.allocate_seq()?;
-                self.channel.send_drain_request(seq)?;
-                self.channel.recv_drain_ok(seq)
+                self.channel.borrow_mut().send_drain_request(seq)?;
+                self.channel.borrow_mut().recv_drain_ok(seq)
             })();
             if let Err(error) = drain_result
                 && shutdown.error.is_none()
@@ -600,7 +691,7 @@ impl<B: StageBackend> StageClient<B> {
         } else if shutdown.error.is_none() {
             shutdown.error = self.poison.clone();
         }
-        self.channel.shutdown();
+        self.channel.borrow_mut().shutdown();
         self.shutdown = Some(shutdown.clone());
         shutdown
     }
@@ -633,7 +724,7 @@ impl<B: StageBackend> StageClient<B> {
 
     fn poison(&mut self, error: Error) {
         self.poison.get_or_insert(error);
-        self.channel.shutdown();
+        self.channel.borrow_mut().shutdown();
     }
 }
 
@@ -749,19 +840,13 @@ pub unsafe fn serve_upstream(
             };
         }
     };
-    for (index, peer) in manifests.iter().enumerate() {
-        if peer.offload.is_some() {
-            return Shutdown {
-                drained: true,
-                error: Some(Error::execution(
-                    ExecutionError::Manifest,
-                    format!(
-                        "upstream peer rank {} cannot enable out-of-band prefix-cache offload",
-                        index + 1
-                    ),
-                )),
-            };
-        }
+    if let Err(error) = validate_offload(&root, &manifests) {
+        return Shutdown {
+            drained: true,
+            error: Some(error),
+        };
+    }
+    for peer in &manifests {
         if let Err(error) = peer.validate() {
             return Shutdown {
                 drained: true,
@@ -770,8 +855,10 @@ pub unsafe fn serve_upstream(
         }
     }
 
-    let mut backend = match unsafe { LocalRankBackend::new(root, manifests) } {
-        Ok(backend) => backend,
+    // Codec module loading must precede persistent worker graph startup.
+    #[cfg(feature = "server")]
+    let store = match mirror::open(&root) {
+        Ok(store) => store,
         Err(error) => {
             return Shutdown {
                 drained: true,
@@ -779,6 +866,22 @@ pub unsafe fn serve_upstream(
             };
         }
     };
+    let mut backend = match unsafe { LocalRankBackend::new(root, manifests) } {
+        Ok(backend) => backend,
+        Err(error) => {
+            let shutdown = Shutdown {
+                drained: true,
+                error: Some(error),
+            };
+            #[cfg(feature = "server")]
+            let shutdown = mirror::drain(store, shutdown);
+            return shutdown;
+        }
+    };
+    #[cfg(feature = "server")]
+    {
+        backend.store = store;
+    }
 
     let listener = match TcpListener::bind(config.listen_addr) {
         Ok(listener) => listener,
@@ -982,6 +1085,18 @@ fn serve_upstream_session<B: StageBackend>(
                     channel.send_migrate_kv_ok(seq)
                 })();
                 if let Err(error) = migrate_result {
+                    let _ = channel.send_error(&error.to_string());
+                    return Err(error);
+                }
+            }
+            #[cfg(feature = "server")]
+            protocol::TAG_PREFIX_REQ if summary.offload => {
+                let result = backend
+                    .prefix_store()
+                    .ok_or_else(|| stage_err("upstream prefix store is unavailable"))
+                    .and_then(|store| store.handle(&header))
+                    .and_then(|reply| channel.send_control(protocol::TAG_PREFIX_OK, &reply));
+                if let Err(error) = result {
                     let _ = channel.send_error(&error.to_string());
                     return Err(error);
                 }
