@@ -5413,7 +5413,7 @@ impl<'a> Worker<'a> {
             store.evictions_lost();
         }
         for key in self.scheduler.take_reused() {
-            store.reused(key);
+            store.touched(key);
         }
         if released || fetched {
             for incoming in self

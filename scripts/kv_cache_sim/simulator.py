@@ -2,23 +2,45 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Discrete-event simulator coupling PrefixCache eviction and HostStore D2H/H2D."""
+"""Discrete-event simulator coupling PrefixCache eviction and HostStore D2H/H2D.
+
+Models Selene's prefix-tree HostStore (shared ancestor pages per session,
+marginal tail bytes per turn, single-child interior row compaction, and exact
+demonstrated-reuse signaling on profitable restores) under both `host_lru` and
+`host_gdsf` (`SELENE-GDSF-CLOCK`).
+"""
 
 from __future__ import annotations
 
-from collections import OrderedDict
 from dataclasses import dataclass
+from enum import Enum
 from typing import Optional
 
 from .cache import CheckpointNode, EvictionPolicy, PrefixCache, RetentionRole
-from .workloads import RequestSpec, Scenario, generate_requests
+from .workloads import Scenario, generate_requests
+
+HOST_GDSF_REUSE_MULTIPLIER = 4
+
+
+class HostPolicy(str, Enum):
+    HOST_LRU = "host_lru"
+    HOST_GDSF = "host_gdsf"
 
 
 @dataclass
 class HostEntry:
     key: tuple[int, int]
+    session_id: int
     consumed_tokens: int
-    total_bytes: int
+    parent_key: Optional[tuple[int, int]]
+    tail_bytes: int
+    row_bytes: int
+    prefill_saved_ns: int
+    has_row: bool = True
+    child_count: int = 0
+    accessed: int = 0
+    clock_base_l: int = 0
+    reused: bool = False
 
 
 @dataclass
@@ -28,6 +50,7 @@ class InflightCopyout:
     consumed_tokens: int
     tail_pages: int
     total_bytes: int
+    prefill_saved_ns: int
     finish_s: float
 
 
@@ -48,6 +71,10 @@ class SimulationResult:
     abandoned_copyouts: int
     leaf_evictions: int
     compactions: int
+    host_policy: str = HostPolicy.HOST_LRU.value
+    host_evictions: int = 0
+    host_evicted_bytes: int = 0
+    host_restores: int = 0
 
 
 def _percentile(values: list[float], p: float) -> float:
@@ -58,15 +85,25 @@ def _percentile(values: list[float], p: float) -> float:
     return s[idx]
 
 
-def run_simulation(scenario: Scenario, policy: EvictionPolicy, seed: int = 1) -> SimulationResult:
+def run_simulation(
+    scenario: Scenario,
+    policy: EvictionPolicy,
+    seed: int = 1,
+    host_policy: HostPolicy = HostPolicy.HOST_LRU,
+) -> SimulationResult:
     reqs = generate_requests(scenario, seed)
     geom = scenario.geometry
     offload = scenario.offload
     cache = PrefixCache(geom, policy)
 
-    # Host RAM LRU store: key -> HostEntry.
-    host_ram: OrderedDict[tuple[int, int], HostEntry] = OrderedDict()
+    # Prefix-tree Host RAM store mirroring Selene `Index<L>`.
+    host_ram: dict[tuple[int, int], HostEntry] = {}
     host_bytes_used = 0
+    host_clock = 0
+    host_inflation_l = 0
+    host_evictions = 0
+    host_evicted_bytes = 0
+    host_restores = 0
 
     # Serialized D2H offload pipe + deferred unpinned copy-out queue.
     inflight: list[InflightCopyout] = []
@@ -90,32 +127,240 @@ def run_simulation(scenario: Scenario, policy: EvictionPolicy, seed: int = 1) ->
     def pinned_copyout_pages() -> int:
         return sum(c.tail_pages for c in inflight)
 
-    def host_insert(entry: HostEntry) -> None:
-        nonlocal host_bytes_used
-        if entry.key in host_ram:
-            host_ram.move_to_end(entry.key)
-            return
-        while host_ram and host_bytes_used + entry.total_bytes > offload.ram_bytes:
-            _, oldest = host_ram.popitem(last=False)
-            host_bytes_used -= oldest.total_bytes
-        if entry.total_bytes <= offload.ram_bytes:
-            host_ram[entry.key] = entry
-            host_bytes_used += entry.total_bytes
+    def invalidate_vram_host_hint(key: tuple[int, int]) -> None:
+        nid = cache.by_key.get(key)
+        if nid is not None and nid in cache.nodes:
+            cache.nodes[nid].host_restore_ns = None
+
+    def host_deepest_ancestor(session_id: int, consumed_tokens: int) -> Optional[HostEntry]:
+        best: Optional[HostEntry] = None
+        for entry in host_ram.values():
+            if entry.session_id == session_id and entry.consumed_tokens < consumed_tokens:
+                if best is None or entry.consumed_tokens > best.consumed_tokens:
+                    best = entry
+        return best
+
+    def host_cascade(
+        leaf: HostEntry,
+        pinned_key: Optional[tuple[int, int]] = None,
+    ) -> tuple[list[tuple[int, int]], int, Optional[HostEntry]]:
+        keys = [leaf.key]
+        reclaimed = leaf.tail_bytes + (leaf.row_bytes if leaf.has_row else 0)
+        cur_key = leaf.parent_key
+        while cur_key is not None and cur_key in host_ram:
+            parent = host_ram[cur_key]
+            if parent.key != pinned_key and parent.child_count == 1 and not parent.has_row:
+                keys.append(parent.key)
+                reclaimed += parent.tail_bytes
+                cur_key = parent.parent_key
+            else:
+                break
+        # Find deepest surviving usable fallback endpoint (`has_row`).
+        fb: Optional[HostEntry] = None
+        scan = cur_key
+        while scan is not None and scan in host_ram:
+            anc = host_ram[scan]
+            if anc.has_row:
+                fb = anc
+                break
+            scan = anc.parent_key
+        return keys, reclaimed, fb
+
+    def host_leaf_priority(
+        leaf: HostEntry,
+        pinned_key: Optional[tuple[int, int]] = None,
+    ) -> tuple[Optional[int], int]:
+        _, reclaimed, fb = host_cascade(leaf, pinned_key)
+        if not leaf.has_row:
+            return 0, reclaimed
+        if reclaimed <= 0 or leaf.prefill_saved_ns <= 0:
+            return None, reclaimed
+        if fb is not None and fb.prefill_saved_ns <= 0:
+            return None, reclaimed
+        fb_ns = fb.prefill_saved_ns if fb is not None else 0
+        if leaf.prefill_saved_ns < fb_ns:
+            return None, reclaimed
+        marginal_ns = leaf.prefill_saved_ns - fb_ns
+        mult = HOST_GDSF_REUSE_MULTIPLIER if leaf.reused else 1
+        return leaf.clock_base_l + (mult * marginal_ns) // reclaimed, reclaimed
+
+    def host_has_ready_row_below(entry: HostEntry) -> bool:
+        cur = entry
+        while cur.child_count == 1:
+            child = next((e for e in host_ram.values() if e.parent_key == cur.key), None)
+            if child is None:
+                return False
+            if child.has_row:
+                return True
+            cur = child
+        return False
+
+    def host_evict_lru(pinned_key: Optional[tuple[int, int]] = None) -> bool:
+        nonlocal host_bytes_used, host_evictions, host_evicted_bytes
+        candidates: list[tuple[tuple[int, tuple[int, int]], HostEntry, bool]] = []
+        for entry in host_ram.values():
+            if entry.key == pinned_key:
+                continue
+            if entry.child_count == 0:
+                candidates.append(((entry.accessed, entry.key), entry, False))
+            elif (
+                entry.parent_key is not None
+                and entry.child_count == 1
+                and entry.has_row
+                and entry.row_bytes > 0
+                and host_has_ready_row_below(entry)
+            ):
+                candidates.append(((entry.accessed, entry.key), entry, True))
+        if not candidates:
+            return False
+        _, victim, is_compact = min(candidates, key=lambda item: item[0])
+        if is_compact:
+            victim.has_row = False
+            host_bytes_used -= victim.row_bytes
+            host_evicted_bytes += victim.row_bytes
+            invalidate_vram_host_hint(victim.key)
+            return True
+        rem_keys, reclaimed, _ = host_cascade(victim, pinned_key)
+        for k in rem_keys:
+            ev = host_ram.pop(k)
+            if ev.parent_key is not None and ev.parent_key in host_ram:
+                host_ram[ev.parent_key].child_count -= 1
+            invalidate_vram_host_hint(k)
+        host_bytes_used -= reclaimed
+        host_evictions += len(rem_keys)
+        host_evicted_bytes += reclaimed
+        return True
+
+    def host_evict_one(pinned_key: Optional[tuple[int, int]] = None) -> bool:
+        nonlocal host_bytes_used, host_inflation_l, host_evictions, host_evicted_bytes
+        if not host_ram:
+            return False
+        if host_policy == HostPolicy.HOST_LRU:
+            return host_evict_lru(pinned_key)
+
+        best_rank: Optional[tuple[int, int, tuple[int, int]]] = None
+        best_entry: Optional[HostEntry] = None
+        best_is_compact = False
+        best_prio = 0
+        saw_priced = any(e.prefill_saved_ns > 0 for e in host_ram.values())
+        if not saw_priced:
+            return host_evict_lru(pinned_key)
+        for entry in host_ram.values():
+            if entry.key == pinned_key:
+                continue
+            if entry.child_count == 0:
+                prio, _ = host_leaf_priority(entry, pinned_key)
+                if prio is None:
+                    return host_evict_lru(pinned_key)
+                rank = (prio, entry.accessed, entry.key)
+                if best_rank is None or rank < best_rank:
+                    best_rank = rank
+                    best_entry = entry
+                    best_is_compact = False
+                    best_prio = prio
+            elif entry.parent_key is not None and entry.child_count == 1 and entry.has_row and host_has_ready_row_below(entry):
+                if entry.row_bytes <= 0:
+                    return host_evict_lru(pinned_key)
+                # Single-child redundant interior row compaction: priority 0, non-aging.
+                rank = (0, entry.accessed, entry.key)
+                if best_rank is None or rank < best_rank:
+                    best_rank = rank
+                    best_entry = entry
+                    best_is_compact = True
+                    best_prio = 0
+        if best_entry is None:
+            return False
+        if best_is_compact:
+            best_entry.has_row = False
+            host_bytes_used -= best_entry.row_bytes
+            host_evicted_bytes += best_entry.row_bytes
+            invalidate_vram_host_hint(best_entry.key)
+            return True
+        rem_keys, reclaimed, _ = host_cascade(best_entry, pinned_key)
+        for k in rem_keys:
+            ev = host_ram.pop(k)
+            if ev.parent_key is not None and ev.parent_key in host_ram:
+                host_ram[ev.parent_key].child_count -= 1
+            invalidate_vram_host_hint(k)
+        host_bytes_used -= reclaimed
+        host_evictions += len(rem_keys)
+        host_evicted_bytes += reclaimed
+        if reclaimed > 0 and best_prio > 0:
+            host_inflation_l = max(host_inflation_l, best_prio)
+        return True
+
+    def host_insert(item: InflightCopyout) -> bool:
+        nonlocal host_bytes_used, host_clock
+        if item.key in host_ram:
+            host_clock += 1
+            host_ram[item.key].accessed = host_clock
+            return True
+        parent = host_deepest_ancestor(item.key[0], item.consumed_tokens)
+        parent_tokens = parent.consumed_tokens if parent is not None else 0
+        delta_pages = geom.pages_for_tokens(parent_tokens, item.consumed_tokens)
+        tail_bytes = delta_pages * geom.bytes_per_page
+        row_bytes = geom.bytes_per_snapshot
+        needed = tail_bytes + row_bytes
+        # Reject oversized admissions BEFORE evicting residents.
+        if needed > offload.ram_bytes:
+            invalidate_vram_host_hint(item.key)
+            return False
+        # Pin prospective parent during eviction without mutating child_count so it is
+        # neither evicted nor prematurely compacted if admission fails.
+        pinned_key = parent.key if parent is not None else None
+        while host_ram and host_bytes_used + needed > offload.ram_bytes:
+            if not host_evict_one(pinned_key):
+                break
+        if host_bytes_used + needed > offload.ram_bytes:
+            invalidate_vram_host_hint(item.key)
+            return False
+        if parent is not None:
+            parent.child_count += 1
+        host_clock += 1
+        inherited_reuse = False
+        host_ram[item.key] = HostEntry(
+            key=item.key,
+            session_id=item.key[0],
+            consumed_tokens=item.consumed_tokens,
+            parent_key=parent.key if parent is not None else None,
+            tail_bytes=tail_bytes,
+            row_bytes=row_bytes,
+            prefill_saved_ns=item.prefill_saved_ns,
+            has_row=True,
+            child_count=0,
+            accessed=host_clock,
+            clock_base_l=host_inflation_l,
+            reused=inherited_reuse,
+        )
+        host_bytes_used += needed
+        return True
 
     def host_lookup(session_id: int, prompt_tokens: int, vram_tokens: int) -> Optional[HostEntry]:
+        nonlocal host_clock
         if not offload.enabled:
             return None
         best: Optional[HostEntry] = None
         for entry in host_ram.values():
             if (
-                entry.key[0] == session_id
+                entry.has_row
+                and entry.session_id == session_id
                 and vram_tokens < entry.consumed_tokens <= prompt_tokens
             ):
                 if best is None or entry.consumed_tokens > best.consumed_tokens:
                     best = entry
         if best is not None:
-            host_ram.move_to_end(best.key)
+            host_clock += 1
+            best.accessed = host_clock
         return best
+
+    def host_record_reuse(key: tuple[int, int]) -> None:
+        nonlocal host_clock
+        entry = host_ram.get(key)
+        if entry is not None:
+            host_clock += 1
+            entry.accessed = host_clock
+            entry.reused = True
+            entry.clock_base_l = host_inflation_l
 
     def advance_copyouts(now_s: float) -> None:
         nonlocal abandoned_copyouts, d2h_free_at_s
@@ -124,22 +369,18 @@ def run_simulation(scenario: Scenario, policy: EvictionPolicy, seed: int = 1) ->
         still_inflight: list[InflightCopyout] = []
         for item in inflight:
             if item.finish_s <= now_s:
+                admitted = host_insert(item)
                 if item.node_id in cache.nodes:
                     cache.unpin(item.node_id)
-                    restore_ns = offload.restore_ns(item.total_bytes)
-                    cache.mark_host_resident(item.node_id, restore_ns)
-                host_insert(
-                    HostEntry(
-                        key=item.key,
-                        consumed_tokens=item.consumed_tokens,
-                        total_bytes=item.total_bytes,
-                    )
-                )
+                    if admitted:
+                        restore_ns = offload.restore_ns(item.total_bytes)
+                        cache.mark_host_resident(item.node_id, restore_ns)
+                    else:
+                        invalidate_vram_host_hint(item.key)
             else:
                 still_inflight.append(item)
         inflight[:] = still_inflight
 
-        # Retry deferred copy-outs that are still resident in VRAM.
         remaining_deferred: list[int] = []
         for nid in deferred_copyouts:
             node = cache.nodes.get(nid)
@@ -170,6 +411,7 @@ def run_simulation(scenario: Scenario, policy: EvictionPolicy, seed: int = 1) ->
                 consumed_tokens=node.consumed_tokens,
                 tail_pages=node.tail_pages,
                 total_bytes=total_bytes,
+                prefill_saved_ns=geom.prefill_ns(0, node.consumed_tokens),
                 finish_s=finish_s,
             )
         )
@@ -208,7 +450,8 @@ def run_simulation(scenario: Scenario, policy: EvictionPolicy, seed: int = 1) ->
             cand_restore_ns = offload.restore_ns(restore_bytes)
             saved_prefill_ns = geom.prefill_ns(vram_tokens, host_hit.consumed_tokens)
             if cand_restore_ns * 2 < saved_prefill_ns:
-                # Evict to make room for host restore.
+                host_record_reuse(host_hit.key)
+                host_restores += 1
                 cache.evict_until(
                     missing_pages + geom.snapshot_backing_pages,
                     1,
@@ -244,12 +487,9 @@ def run_simulation(scenario: Scenario, policy: EvictionPolicy, seed: int = 1) ->
                 if effective_tokens == 0:
                     target_full_prefill_misses += 1
 
-        # Pin reused prefix during execution.
         if parent_id is not None and parent_id in cache.nodes:
             cache.pin(parent_id)
 
-        # Allocate pages for prompt suffix + output and publish Anchor (prompt end)
-        # and Endpoint (terminal), matching Helios multi-turn capture behavior.
         prompt_suffix_pages = geom.pages_for_tokens(effective_tokens, req.prompt_tokens)
         cache.evict_until(prompt_suffix_pages + geom.snapshot_backing_pages, 1)
         anchor_node = cache.publish(
@@ -293,4 +533,8 @@ def run_simulation(scenario: Scenario, policy: EvictionPolicy, seed: int = 1) ->
         abandoned_copyouts=abandoned_copyouts,
         leaf_evictions=cache.leaf_evictions,
         compactions=cache.compactions,
+        host_policy=host_policy.value,
+        host_evictions=host_evictions,
+        host_evicted_bytes=host_evicted_bytes,
+        host_restores=host_restores,
     )

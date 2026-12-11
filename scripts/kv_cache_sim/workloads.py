@@ -14,6 +14,7 @@ from .model import (
     HYBRID_RECURRENT_GEOMETRY,
     HostOffloadConfig,
     ModelGeometry,
+    GIB,
     MIB,
 )
 
@@ -205,6 +206,33 @@ def generate_requests(scenario: Scenario, seed: int) -> list[RequestSpec]:
                     think_range=(12.0, 28.0),
                 )
                 t += rng.uniform(2.0, 6.0)
+    elif scenario.name == "host_scan_vs_reused_coding":
+        # 10 long multi-turn coding sessions (28k-64k tokens, 35-70s think time)
+        # whose active working set (~2.4 GiB) exceeds VRAM but fits comfortably in
+        # a 3.5 GiB Host RAM tier, bombarded by one-shot 8k-16k batch scans whose
+        # aggregate volume exceeds Host RAM.
+        for i in range(10):
+            add_session(
+                start_s=i * 2.5,
+                session_class="long_coding",
+                turns=10,
+                init_prompt=rng.randint(28_672, 57_344),
+                delta_range=(1_024, 3_072),
+                output_range=(400, 800),
+                think_range=(35.0, 65.0),
+            )
+        t = 15.0
+        while t < scenario.duration_s:
+            add_session(
+                start_s=t,
+                session_class="cold_scan",
+                turns=1,
+                init_prompt=rng.randint(8_192, 16_384),
+                delta_range=(0, 0),
+                output_range=(128, 256),
+                think_range=(1.0, 1.0),
+            )
+            t += rng.uniform(1.2, 2.4)
     else:
         raise ValueError(f"unknown scenario: {scenario.name}")
 
@@ -221,6 +249,13 @@ CONGESTED_TP2_OFFLOAD = HostOffloadConfig(
 THROTTLED_TP2_OFFLOAD = HostOffloadConfig(
     enabled=True,
     d2h_bytes_per_sec=300.0 * MIB,
+    fresh_first_copyout=True,
+)
+HOST_PRESSURED_OFFLOAD = HostOffloadConfig(
+    enabled=True,
+    ram_bytes=int(3.5 * GIB),
+    d2h_bytes_per_sec=1024.0 * MIB,
+    h2d_bytes_per_sec=16.0 * GIB,
     fresh_first_copyout=True,
 )
 NO_OFFLOAD = HostOffloadConfig(enabled=False)
@@ -298,5 +333,13 @@ SCENARIOS: list[Scenario] = [
         offload=NO_OFFLOAD,
         duration_s=600.0,
         target_class="active_chat",
+    ),
+    Scenario(
+        name="host_scan_vs_reused_coding",
+        description="10 long coding sessions (28k-64k) in 3.5 GiB Host RAM vs one-shot 8k-16k batch scans",
+        geometry=FULL_ATTN_GEOMETRY,
+        offload=HOST_PRESSURED_OFFLOAD,
+        duration_s=600.0,
+        target_class="long_coding",
     ),
 ]

@@ -925,6 +925,42 @@ impl CompositeStore {
         }
     }
 
+    fn marginal_prefill_saved_ns(
+        key: PrefixKey,
+        parent: Option<PrefixKey>,
+        prefill_saved_ns: u64,
+    ) -> u64 {
+        crate::shared::index::marginal_prefill_saved_ns(key, parent, prefill_saved_ns)
+    }
+
+    fn mark_memory_chain_reused(&mut self, key: PrefixKey) {
+        let mut chain = Vec::new();
+        let mut cursor = Some(key);
+        while let Some(curr) = cursor {
+            chain.push(curr);
+            cursor = self.disk.index().node(&curr).and_then(|node| node.parent);
+        }
+        for curr in chain {
+            if self.memory.index().contains(&curr) {
+                self.memory.reused(curr);
+            }
+        }
+    }
+
+    fn touch_memory_chain(&mut self, key: PrefixKey) {
+        let mut chain = Vec::new();
+        let mut cursor = Some(key);
+        while let Some(curr) = cursor {
+            chain.push(curr);
+            cursor = self.disk.index().node(&curr).and_then(|node| node.parent);
+        }
+        for curr in chain {
+            if self.memory.index().contains(&curr) {
+                self.memory.touched(curr);
+            }
+        }
+    }
+
     fn backfill_prefill_saved_ns(&mut self, key: &PrefixKey, prefill_saved_ns: u64) {
         if prefill_saved_ns == 0 {
             return;
@@ -939,7 +975,9 @@ impl CompositeStore {
         {
             outbound.prefill_saved_ns = prefill_saved_ns;
         }
-        self.memory.backfill_prefill_saved_ns(key, prefill_saved_ns);
+        let disk_parent = self.disk.index().node(key).and_then(|node| node.parent);
+        let mem_ns = Self::marginal_prefill_saved_ns(*key, disk_parent, prefill_saved_ns);
+        self.memory.backfill_prefill_saved_ns(key, mem_ns);
     }
 
     /// Consumed tokens of the nearest durable (non-`dram_only`) disk ancestor of `key`,
@@ -1131,8 +1169,10 @@ impl CompositeStore {
             }
             if let Some(node) = self.disk.index_mut().node_mut(&key) {
                 node.published_ancestors = kept.clone();
-                node.prefill_saved_ns = outbound.prefill_saved_ns;
             }
+            self.disk
+                .index_mut()
+                .set_prefill_saved_ns(&key, outbound.prefill_saved_ns);
             self.release_parent(&mut outbound);
             self.dram_only.insert(key);
             let _ = self.memory.mark_durable(&key);
@@ -1195,8 +1235,10 @@ impl CompositeStore {
         self.stats.held[0] += u64::from(!reserved_file);
         if let Some(node) = self.disk.index_mut().node_mut(&key) {
             node.published_ancestors = kept.clone();
-            node.prefill_saved_ns = outbound.prefill_saved_ns;
         }
+        self.disk
+            .index_mut()
+            .set_prefill_saved_ns(&key, outbound.prefill_saved_ns);
         if vote_allowed {
             self.record_dram_only_descendant(key, parent, &kept);
         }
@@ -1896,12 +1938,17 @@ impl CompositeStore {
         if self.memory.fits(needed) && self.memory.free_retention_slots() < needed {
             self.thin_rows_for(needed);
         }
-        let source = self
+        let disk_node = self
             .disk
-            .record(&key)
+            .index()
+            .node(&key)
             .ok_or_else(|| invalid("host chain names a record that is not indexed on disk"))?;
-        let path = source.path.clone();
-        let header = source.header.clone();
+        let path = disk_node.location.path.clone();
+        let header = disk_node.location.header.clone();
+        let disk_parent = disk_node.parent;
+        let disk_prefill_saved_ns = disk_node.prefill_saved_ns;
+        let disk_reused = disk_node.reused();
+        let disk_role = header.capture_role();
         if needed > 0 {
             if !self.memory.fits(needed) {
                 return Err(invalid("no host memory slots could be freed for the record"));
@@ -1919,6 +1966,14 @@ impl CompositeStore {
         let pool = self.memory.pool();
         let pages = pool.addresses(&record.pages);
         let row = record.row.as_ref().map(|slots| pool.addresses(slots));
+        self.memory.set_capture_role(&key, disk_role);
+        let mem_ns = Self::marginal_prefill_saved_ns(key, disk_parent, disk_prefill_saved_ns);
+        if mem_ns > 0 {
+            self.memory.set_prefill_saved_ns(&key, mem_ns);
+        }
+        if disk_reused {
+            self.memory.reused(key);
+        }
         let id = self.disk.next_job();
         let submitted = if header.packed.is_some() {
             self.staged()
@@ -2199,6 +2254,9 @@ impl CompositeStore {
             Ok(bytes) => {
                 for node in inbound.chain.nodes.iter().rev().skip(1).rev() {
                     self.disk.index_mut().access(node);
+                    if self.memory.index().contains(node) {
+                        self.memory.reused(*node);
+                    }
                 }
                 self.disk.reused(key);
                 self.stats.fetched += 1;
@@ -2223,8 +2281,13 @@ impl CompositeStore {
 
 impl HostStore for CompositeStore {
     fn reused(&mut self, key: PrefixKey) {
-        self.memory.reused(key);
+        self.mark_memory_chain_reused(key);
         self.disk.reused(key);
+    }
+
+    fn touched(&mut self, key: PrefixKey) {
+        self.touch_memory_chain(key);
+        self.disk.touched(key);
     }
 
     fn lookup(&mut self, history: &dyn History, resident: u64, before: u64) -> Option<HostHit> {
@@ -2268,6 +2331,7 @@ impl HostStore for CompositeStore {
                         return Ok(StoreOutcome::Retry(StoreReason::Inflight));
                     }
                     *header = header.clone().with_capture_role(role);
+                    self.disk.sync_index_units(&key);
                     self.memory.promote_role(key, role);
                 }
                 self.backfill_prefill_saved_ns(&key, checkpoint.prefill_saved_ns);
@@ -2321,11 +2385,12 @@ impl HostStore for CompositeStore {
                 let role = header.capture_role().merge(checkpoint.capture_role);
                 if role != header.capture_role() {
                     *header = header.clone().with_capture_role(role);
+                    self.disk.sync_index_units(&key);
                     self.memory.promote_role(key, role);
                 }
                 self.backfill_prefill_saved_ns(&key, checkpoint.prefill_saved_ns);
                 self.disk.index_mut().touch_ancestors(&key);
-                self.memory.reused(key);
+                self.mark_memory_chain_reused(key);
                 return Ok(StoreOutcome::Present);
             }
             if self.disk.remove_uncharged(&key)? {
@@ -12570,6 +12635,165 @@ mod tests {
     }
 
     #[test]
+    fn composite_flat_dram_gdsf_protects_shared_root_and_disk_restored_ancestors() {
+        // Regression test for B1 + B2:
+        // 1. Flat DRAM must scale delta tails by marginal prefill_saved_ns rather than
+        //    dividing cumulative chain prefill time by 1 delta slot (avoiding root-vs-tail inversion).
+        // 2. Disk-to-DRAM restore promotions (`start_read`) must propagate marginal
+        //    `prefill_saved_ns`, `capture_role`, and `reused`, and flat DRAM must price
+        //    rowless shared ancestors (`row == false`) by density rather than 0 or LRU fallback.
+        let Some(directory) = test_directory("composite", "flat-dram-gdsf-b1-b2") else {
+            return;
+        };
+        // DRAM holds 5 pages + 2 rows (enough for 4-page root + 1-page child, tight on 2nd child).
+        let mut store = composite(&directory, 5, 2, 1 << 24);
+        let (copier, _) = crate::testing::SimulatedGpu::shared_mapped(&geometry()).unwrap();
+        store.memory =
+            MemoryStore::new_flat(IDENTITY, store.memory.pool().clone(), copier).unwrap();
+        let mut events = Vec::new();
+        let mut ids = Ids::new();
+
+        // Shared 4-page root (256 tokens, 400 ms -> 100 ms/page).
+        let h_a = history(320);
+        let mut h_b = history(256);
+        h_b.append(&vec![777u32; 64], &[]).unwrap();
+        let mut h_c = PrefixHistory::new(IDENTITY);
+        h_c.append(&vec![999u32; 128], &[]).unwrap();
+
+        let mut cp_root = checkpoint(
+            &mut ids,
+            &h_a,
+            256,
+            None,
+            pages(0..4),
+            4,
+            StateSlotId(1),
+        );
+        cp_root.prefill_saved_ns = 400_000_000;
+        assert_eq!(store.store(&cp_root).unwrap(), StoreOutcome::Queued);
+        poll_until(&mut store, &mut events, |s| s.parked.contains_key(&cp_root.key));
+        // Spill root to disk so it is durable and eligible for DRAM eviction tests.
+        let _ = store.spill(cp_root.key);
+        poll_until(&mut store, &mut events, |s| s.disk.index().complete(&cp_root.key));
+
+        // Mark root reused (4x multiplier -> ~400ms / 5 slots * 4 = 320 ms/slot).
+        store.reused(cp_root.key);
+
+        // Append 1-page delta child A (320 tokens, cumulative 420 ms -> marginal = 420 * 64/320 = 84 ms!).
+        // Without B2 marginal scaling, child A would score 420ms / 2 slots = 210ms/slot vs
+        // un-reused root's 80ms/slot (inverting priority!). With marginal scaling + reuse,
+        // root strongly dominates un-reused delta tail A.
+        let mut cp_child_a = checkpoint(
+            &mut ids,
+            &h_a,
+            320,
+            Some(256),
+            pages(0..5),
+            1,
+            StateSlotId(2),
+        );
+        cp_child_a.prefill_saved_ns = 420_000_000;
+        assert_eq!(store.store(&cp_child_a).unwrap(), StoreOutcome::Queued);
+        poll_until(&mut store, &mut events, |s| s.parked.contains_key(&cp_child_a.key));
+        let _ = store.spill(cp_child_a.key);
+        poll_until(&mut store, &mut events, |s| s.disk.index().complete(&cp_child_a.key));
+
+        // Verify marginal scaling stamped on flat DRAM copy of child A (84 ms, NOT 420 ms!).
+        assert_eq!(
+            store.memory.index().prefill_saved_ns(&cp_child_a.key),
+            84_000_000,
+            "B2: flat DRAM child must receive marginal prefill_saved_ns"
+        );
+        assert_eq!(
+            store.memory.index().prefill_saved_ns(&cp_root.key),
+            400_000_000
+        );
+
+        // Store an un-reused 1-page sibling child B (320 tokens, cumulative 420 ms -> marginal 84 ms):
+        // DRAM must evict un-reused delta child A rather than the reused shared root!
+        let mut cp_child_b = checkpoint(
+            &mut ids,
+            &h_b,
+            320,
+            Some(256),
+            pages(10..15),
+            1,
+            StateSlotId(3),
+        );
+        cp_child_b.prefill_saved_ns = 420_000_000;
+        assert_eq!(store.store(&cp_child_b).unwrap(), StoreOutcome::Queued);
+        poll_until(&mut store, &mut events, |s| s.parked.contains_key(&cp_child_b.key));
+        assert!(
+            store.memory.index().contains(&cp_root.key),
+            "B2: reused shared root must survive in flat DRAM ahead of un-reused delta tail"
+        );
+        assert!(
+            !store.memory.index().contains(&cp_child_a.key),
+            "un-reused delta tail A should be evicted before reused shared root"
+        );
+        assert_eq!(store.memory.index().gdsf_lru_fallbacks(), 0);
+
+        // Spill child B so it becomes durable/evictable before restoring [root, child A].
+        let _ = store.spill(cp_child_b.key);
+        poll_until(&mut store, &mut events, |s| s.disk.index().complete(&cp_child_b.key));
+
+        // Now evict root from DRAM manually and fetch child A from disk so `start_read`
+        // promotes the rowless shared root (`row == false`) from disk back into flat DRAM!
+        store.memory.remove_record(&cp_root.key).unwrap();
+        assert!(!store.memory.index().contains(&cp_root.key));
+        let hit = store.lookup(&h_a, 0, u64::MAX).unwrap();
+        assert_eq!(hit.key, cp_child_a.key);
+        store
+            .fetch(
+                hit,
+                InboundTicket {
+                    key: cp_child_a.key,
+                    pages: pages(20..25),
+                    slot: StateSlotId(4),
+                },
+            )
+            .unwrap();
+        poll_until(&mut store, &mut events, |s| s.stats().fetched >= 1);
+
+        // B1 + B2: Disk-restored rowless shared root in flat DRAM must carry full root
+        // prefill_saved_ns, reused == true, row == false, and NEVER trigger LRU fallback!
+        let restored_root = store.memory.index().node(&cp_root.key).unwrap();
+        assert!(!restored_root.row, "ancestor restored for child fetch is rowless");
+        assert_eq!(restored_root.prefill_saved_ns, 400_000_000);
+        assert!(restored_root.reused());
+        assert_eq!(store.memory.index().gdsf_lru_fallbacks(), 0);
+
+        // Force one more DRAM eviction with a cheap un-reused root C (2 pages, 10 ms):
+        // flat DRAM must keep the rowless restored shared root (400ms * 4 / 4 slots)
+        // and evict child A (or cheap tail) with ZERO LRU fallbacks!
+        let mut cp_c = checkpoint(
+            &mut ids,
+            &h_c,
+            128,
+            None,
+            pages(30..32),
+            2,
+            StateSlotId(5),
+        );
+        cp_c.prefill_saved_ns = 10_000_000;
+        assert_eq!(store.store(&cp_c).unwrap(), StoreOutcome::Queued);
+        poll_until(&mut store, &mut events, |s| s.memory.index().complete(&cp_c.key));
+        assert!(
+            store.memory.index().contains(&cp_root.key),
+            "B2: disk-restored rowless shared ancestor must survive in flat DRAM under GDSF"
+        );
+        assert_eq!(
+            store.memory.index().gdsf_lru_fallbacks(),
+            0,
+            "B1: disk-to-DRAM restore promotion must never poison DRAM GDSF to LRU"
+        );
+
+        store.close().unwrap();
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     #[ignore = "component store-API benchmark comparing ungated vs can_retry_slabs gated polling"]
     fn bench_retry_slabs_storm_suppression() {
         let Some(directory_a) = test_directory("composite", "bench-retry-storm-a") else {
@@ -12747,5 +12971,116 @@ mod tests {
         store_b.close().unwrap();
         drop(store_b);
         fs::remove_dir_all(directory_b).unwrap();
+    }
+
+    #[test]
+    fn composite_nvme_spill_gdsf_evicts_cheap_over_expensive_with_consistent_heaps() {
+        // P0 regression test: CompositeStore::memory_stored MUST route disk price
+        // stamping through `Index::set_prefill_saved_ns` so `priced_nodes` stays
+        // consistent and NVMe capacity eviction actually runs GDSF instead of
+        // silently falling back to LRU.
+        let Some(directory) = test_directory("composite", "nvme-spill-gdsf-p0") else {
+            return;
+        };
+        let mut ids = Ids::new();
+        let h_exp = history(128);
+        let mut h_cheap = PrefixHistory::new(IDENTITY);
+        h_cheap.append(&vec![701u32; 128], &[]).unwrap();
+        let mut h_new = PrefixHistory::new(IDENTITY);
+        h_new.append(&vec![901u32; 128], &[]).unwrap();
+
+        let mut cp_exp = checkpoint(&mut ids, &h_exp, 128, None, pages(0..2), 2, StateSlotId(1));
+        cp_exp.prefill_saved_ns = 500_000_000; // older, expensive (500 ms)
+        let mut cp_cheap = checkpoint(&mut ids, &h_cheap, 128, None, pages(2..4), 2, StateSlotId(2));
+        cp_cheap.prefill_saved_ns = 20_000_000; // newer, cheap (20 ms)
+        let mut cp_new = checkpoint(&mut ids, &h_new, 128, None, pages(4..6), 2, StateSlotId(3));
+        cp_new.prefill_saved_ns = 200_000_000; // triggers NVMe eviction
+
+        let rec_bytes = Header::new(
+            &geometry(),
+            IDENTITY,
+            FINGERPRINT,
+            cp_exp.key,
+            None,
+            cp_exp.bucket,
+            2,
+            std::time::SystemTime::now(),
+        )
+        .unwrap()
+        .length_with_row();
+        // Tight NVMe budget: fits exactly 2 records -> spilling the 3rd forces NVMe eviction.
+        let mut store = composite(&directory, 12, 4, rec_bytes * 2);
+        let (copier, _) = crate::testing::SimulatedGpu::shared_mapped(&geometry()).unwrap();
+        store.memory =
+            MemoryStore::new_flat(IDENTITY, store.memory.pool().clone(), copier).unwrap();
+        let mut events = Vec::new();
+
+        for cp in [&cp_exp, &cp_cheap] {
+            assert_eq!(store.store(cp).unwrap(), StoreOutcome::Queued);
+            poll_until(&mut store, &mut events, |s| s.parked.contains_key(&cp.key));
+            let _ = store.spill(cp.key);
+            poll_until(&mut store, &mut events, |s| s.disk.index().complete(&cp.key));
+        }
+        assert!(store.disk.index().contains(&cp_exp.key));
+        assert!(store.disk.index().contains(&cp_cheap.key));
+        store.disk.index().assert_evict_heaps_consistent();
+        store.memory.index().assert_evict_heaps_consistent();
+
+        // Spill 3rd record -> forces real NVMe capacity eviction on CompositeStore's disk tier!
+        assert_eq!(store.store(&cp_new).unwrap(), StoreOutcome::Queued);
+        poll_until(&mut store, &mut events, |s| s.parked.contains_key(&cp_new.key));
+        let _ = store.spill(cp_new.key);
+        poll_until(&mut store, &mut events, |s| s.disk.index().complete(&cp_new.key));
+
+        assert!(
+            store.disk.index().contains(&cp_exp.key),
+            "NVMe GDSF must keep older expensive record"
+        );
+        assert!(
+            !store.disk.index().contains(&cp_cheap.key),
+            "NVMe GDSF must evict newer cheap record"
+        );
+        assert!(store.disk.index().contains(&cp_new.key));
+        assert!(store.disk.index().gdsf_decisions() >= 1);
+        assert_eq!(store.disk.index().gdsf_lru_fallbacks(), 0);
+        store.disk.index().assert_evict_heaps_consistent();
+        store.memory.index().assert_evict_heaps_consistent();
+
+        store.close().unwrap();
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn composite_gdsf_completion_touch_does_not_award_reuse_multiplier() {
+        let Some(directory) = test_directory("composite", "touch-no-reuse") else {
+            return;
+        };
+        let mut ids = Ids::new();
+        let h_scan = history(128);
+        let mut cp_scan = checkpoint(&mut ids, &h_scan, 128, None, pages(0..2), 2, StateSlotId(1));
+        cp_scan.prefill_saved_ns = 150_000_000;
+        let mut store = composite(&directory, 12, 4, 1024 * 1024);
+        let (copier, _) = crate::testing::SimulatedGpu::shared_mapped(&geometry()).unwrap();
+        store.memory =
+            MemoryStore::new_flat(IDENTITY, store.memory.pool().clone(), copier).unwrap();
+        let mut events = Vec::new();
+
+        assert_eq!(store.store(&cp_scan).unwrap(), StoreOutcome::Queued);
+        poll_until(&mut store, &mut events, |s| s.parked.contains_key(&cp_scan.key));
+        let _ = store.spill(cp_scan.key);
+        poll_until(&mut store, &mut events, |s| s.disk.index().complete(&cp_scan.key));
+
+        store.touched(cp_scan.key);
+        assert!(!store.memory.index()[&cp_scan.key].reused());
+        assert!(!store.disk.index()[&cp_scan.key].reused());
+
+        store.reused(cp_scan.key);
+        assert!(store.memory.index()[&cp_scan.key].reused());
+        assert!(store.disk.index()[&cp_scan.key].reused());
+
+        store.close().unwrap();
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
     }
 }
