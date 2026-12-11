@@ -6506,7 +6506,7 @@ fn observe_submission(
     step: &ScheduledStep,
     outstanding: usize,
 ) -> Result<()> {
-    metrics.launched(step.kind);
+    metrics.launched_text(step.kind, outstanding);
     let (mut constrained, mut unconstrained) = (false, false);
     for lane in &step.lanes {
         if scheduler.request(lane.request)?.grammar_constrained {

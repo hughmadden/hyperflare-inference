@@ -223,6 +223,7 @@ pub(super) struct Metrics {
     pub async_transfers:
         std::sync::OnceLock<Vec<std::sync::Arc<crate::async_transfer::AsyncTransferRuntime>>>,
     prefill_tokens: AtomicU64,
+    queued_prefill_frames: AtomicU64,
     generated_tokens: AtomicU64,
     accepted_drafts: AtomicU64,
     draft_rounds: AtomicU64,
@@ -427,6 +428,15 @@ impl Metrics {
 
     pub const HTTP_REQUEST_IMAGES_GENERATIONS: usize = 5;
     pub const HTTP_REQUEST_IMAGES_EDITS: usize = 6;
+
+    /// Count admission to a second executor slot. The first frame may already have finished
+    /// on the device while the host has yet to collect its completion.
+    pub fn launched_text(&self, kind: GraphKind, outstanding: usize) {
+        self.launched(kind);
+        if outstanding > 1 && matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill) {
+            self.queued_prefill_frames.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 
     pub fn launched(&self, kind: GraphKind) {
         let index = match kind {
@@ -1138,6 +1148,11 @@ impl Metrics {
             }
         }
         for (name, help, value) in [
+            (
+                "queued_prefill_frames_total",
+                "Prefill and terminal prefill frames submitted with a previous completion still outstanding.",
+                &self.queued_prefill_frames,
+            ),
             (
                 "prefill_tokens_total",
                 "Prompt tokens consumed by successful completed prefill work, excluding padding and prefix reuse.",
@@ -1864,6 +1879,16 @@ mod tests {
         assert_eq!(metrics.host_lookups.load(Ordering::Relaxed), 1);
         assert_eq!(metrics.host_hits.load(Ordering::Relaxed), 1);
         assert_eq!(metrics.host_reused_tokens.load(Ordering::Relaxed), 64);
+    }
+
+    #[test]
+    fn prefill_submission_depth_counts_only_queued_prompt_frames() {
+        let metrics = Metrics::new(0, 0, 0, 16);
+        metrics.launched_text(GraphKind::Prefill, 1);
+        metrics.launched_text(GraphKind::Prefill, 2);
+        metrics.launched_text(GraphKind::TerminalPrefill, 2);
+        metrics.launched_text(GraphKind::Decode, 2);
+        assert!(metrics.render().lines().any(|line| line == "flare_queued_prefill_frames_total 2"));
     }
 
     #[test]
