@@ -823,3 +823,91 @@ def test_closed_ring_ring2_bf16_tolerance_256k_to_640k_cuda(rows, hidden):
     assert cos > 0.99999, f"ring2 cos={cos}"
     assert rel_l2 < 0.003, f"ring2 rel_l2={rel_l2}"
     assert diff.max().item() <= 0.0625, f"ring2 max_abs={diff.max().item()}"
+
+
+def test_prepared_roce_b12x_dependencies_exposes_launchers_only():
+    import torch
+    from ignition.components.roce._preparation import _PreparedRoce
+
+    runtime = object()
+    reduce_launchers = {torch.bfloat16: object()}
+    gather_launcher = object()
+    twoshot_launchers = {torch.bfloat16: object()}
+    varlen_launcher = object()
+    scatter_gather_launchers = {("reduce_scatter", torch.bfloat16): object()}
+    ring2_launchers = {torch.bfloat16: object()}
+    ring_sg_launchers = {("ring_reduce_scatter", torch.bfloat16): object()}
+
+    prepared = _PreparedRoce(
+        runtime=runtime,
+        reduce_launchers=reduce_launchers,
+        gather_launcher=gather_launcher,
+        twoshot_launchers=twoshot_launchers,
+        varlen_launcher=varlen_launcher,
+        scatter_gather_launchers=scatter_gather_launchers,
+        ring2_launchers=ring2_launchers,
+        ring_sg_launchers=ring_sg_launchers,
+    )
+    deps = prepared.__b12x_dependencies__
+    assert deps == (
+        reduce_launchers,
+        gather_launcher,
+        twoshot_launchers,
+        varlen_launcher,
+        scatter_gather_launchers,
+        ring2_launchers,
+        ring_sg_launchers,
+    )
+    assert runtime not in deps
+
+
+def test_roce_plan_materialize_calls_load_programs(monkeypatch):
+    import torch
+    from b12x.preparation import FrozenMapping
+    from ignition.components.roce import _preparation
+    from ignition.components.roce._tuning import RoceQuery
+    from ignition.components.roce.roce_oneshot import RoceOneshotAllReduce
+
+    fake_programs = {
+        torch.bfloat16: object(),
+        "gather": object(),
+        ("twoshot", torch.bfloat16): object(),
+        "varlen": object(),
+        ("reduce_scatter", torch.bfloat16): object(),
+    }
+    loaded = []
+    prepared_dtypes = []
+
+    monkeypatch.setattr(_preparation, "compile_roce", lambda payload, ordinal: fake_programs)
+    monkeypatch.setattr(_preparation, "load_programs", lambda programs: loaded.append(programs))
+
+    fake_runtime = object.__new__(RoceOneshotAllReduce)
+    fake_runtime.world_size = 2
+    fake_runtime.rank = 0
+    fake_runtime.hca_names = ("mlx5_0", "mlx5_1")
+    fake_runtime.device = torch.device("cuda:0")
+    fake_runtime._prepare_resources = lambda dtypes, padded_gather=True: prepared_dtypes.append(
+        (tuple(dtypes), padded_gather)
+    )
+    query = RoceQuery(
+        surface="AllReduce.all_reduce",
+        world_size=2,
+        rank=0,
+        topology="roce_rdma",
+        peer_hosts=("node0", "node1"),
+        hca_names=("mlx5_0", "mlx5_1"),
+        call=FrozenMapping({"dtypes": ("bfloat16",)}),
+        setup=FrozenMapping({"threads": 256, "slots": 2, "flag_stride": 128, "hca_count": 2}),
+    )
+    plan = _preparation.plan(query, runtime=fake_runtime)
+    state = plan._materialize(
+        SimpleNamespace(config=plan.contract.default_config(plan.query, None)),
+        SimpleNamespace(ordinal=0),
+    )
+    assert loaded == [fake_programs]
+    assert prepared_dtypes == [((torch.bfloat16,), True)]
+    assert state.gather_launcher is fake_programs["gather"]
+    assert state.reduce_launchers == {torch.bfloat16: fake_programs[torch.bfloat16]}
+    assert state.scatter_gather_launchers == {
+        ("reduce_scatter", torch.bfloat16): fake_programs[("reduce_scatter", torch.bfloat16)]
+    }
