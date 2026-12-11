@@ -7665,6 +7665,31 @@ fn anchor_wait_preservation_at_bucket_capacity_and_reset_on_message_cut() {
 }
 
 #[test]
+fn upstream_handoff_preserves_the_local_prefill_window_and_queue_limit() {
+    let mut s = interactive_engine(4, false);
+    s.prefill_graphs(&[64, 128, 256, 512, 1024, 2048, 4096]).unwrap();
+    set_cost(&mut s, GraphKind::Prefill, 1, 4096, 20 * MS);
+    let p = add(&mut s, 1, 16384, 64);
+    initialize(&mut s, p);
+    let chunk = s.phase_plan(GraphKind::Prefill, Some(p));
+    let fence = Fence(s.submitted.0 + 1);
+    let start = s.now_ns;
+    s.commit(&chunk, fence).unwrap();
+    s.advance_to(start + 31 * MS).unwrap();
+    assert!(s.window_remaining().is_none());
+    assert!(s.local_dispatch_after_handoff(Fence(999), s.now_ns).is_err());
+    s.local_dispatch_after_handoff(fence, s.now_ns).unwrap();
+    assert_eq!(s.window_remaining(), Some(20 * MS));
+    assert!(s.submission_window_available(20 * MS));
+    let next = s.phase_plan(GraphKind::Prefill, Some(p));
+    let f2 = Fence(fence.0 + 1);
+    s.commit(&next, f2).unwrap();
+    s.local_dispatch_after_handoff(f2, s.now_ns + 5 * MS).unwrap();
+    assert_eq!(s.window_remaining(), Some(40 * MS));
+    assert!(!s.submission_window_available(20 * MS));
+}
+
+#[test]
 fn first_output_wait_projects_across_pipelined_prefill_submission() {
     let mut s = interactive_engine(4, false);
     s.prefill_graphs(&[64, 128, 256, 512, 1024, 2048, 4096]).unwrap();

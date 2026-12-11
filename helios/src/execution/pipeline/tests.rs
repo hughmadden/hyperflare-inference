@@ -1276,6 +1276,8 @@ fn run_generation(overlap: bool) {
             .submit_step(G_PREFILL, &tok_upload, false, false)
             .unwrap()
             .unwrap();
+        let handoff = client.last_handoff_ns().unwrap();
+        assert!(handoff > 0);
         assert!(client.can_submit_step(G_PREFILL, false, false));
         assert!(!client.can_submit_step(G_PREFILL, true, false));
         for graph in [G_DECODE, G_INIT, G_SNAPSHOT, G_RESTORE, G_RESUME, G_VISION] {
@@ -1293,11 +1295,15 @@ fn run_generation(overlap: bool) {
             .unwrap();
         assert_eq!(client.outstanding(), 2);
         assert!(!client.can_submit_step(G_PREFILL, false, false));
-        assert_eq!(client.poll().unwrap().unwrap().fence, pre);
+        let completion = client.poll().unwrap().unwrap();
+        assert_eq!(completion.fence, pre);
+        assert_eq!(completion.timing.wall_ns, handoff);
+        assert_eq!(completion.timing.gpu_ns, [None; 16]);
         assert_eq!(client.pending_tokens(), &[-1, -1, -1, -1]);
         assert!(!client.can_submit_step(G_PREFILL, false, false));
         assert!(!client.can_submit_step(G_DECODE, false, false));
         assert_eq!(client.poll().unwrap().unwrap().fence, tail);
+        assert!(client.last_handoff_ns().is_none());
     } else {
         run_step(&mut client, G_PREFILL, &tok_upload);
         assert_eq!(client.pending_tokens(), &[-1, -1, -1, -1]);

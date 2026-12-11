@@ -1553,6 +1553,19 @@ impl RequestScheduler {
         self.refresh.ready()
     }
 
+    /// The cost model measures local GPU work. An upstream round trip happens after
+    /// reservation but before that work can begin. Keep the later of the queued
+    /// predecessor's projected finish and the actual local dispatch as the start.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn local_dispatch_after_handoff(&mut self, fence: Fence, dispatch_ns: u64) -> Result<()> {
+        let submission = self.submissions.get_mut(&fence)
+            .ok_or("upstream handoff completed for an unknown submission")?;
+        submission.expected_finish_ns = submission.expected_finish_ns.max(
+            dispatch_ns.saturating_add(submission.estimated_duration_ns),
+        );
+        Ok(())
+    }
+
     pub fn submitted_step(&self, fence: Fence) -> Result<&ScheduledStep> {
         self.submissions
             .get(&fence)

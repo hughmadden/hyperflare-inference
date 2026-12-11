@@ -357,6 +357,7 @@ pub(crate) fn connect_downstream(
 
 struct SubmittedFrame {
     fence: Fence,
+    handoff_ns: u64,
     graph: usize,
     blocks_following: bool,
 }
@@ -505,6 +506,7 @@ impl<B: StageBackend> StageClient<B> {
         let graph_kind = self.downstream_summary.graphs[graph].kind;
         let (empty, barrier) = Self::barriers(graph_kind, requires_empty_queue, blocks_following);
 
+        let handoff_start = Instant::now();
         let upstream_result = {
             let graph_name = self.downstream_summary.graphs[graph].name.as_str();
             let expected_boundary = self.upstream_summary.graphs[graph].boundary.as_ref();
@@ -536,6 +538,7 @@ impl<B: StageBackend> StageClient<B> {
             return Err(error);
         }
 
+        let handoff_ns = handoff_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         let local_result = (|| -> Result<Option<Fence>> {
             let mut local_uploads = Vec::with_capacity(uploads.len() + 1);
             for upload in uploads {
@@ -567,6 +570,7 @@ impl<B: StageBackend> StageClient<B> {
             Ok(Some(fence)) => {
                 self.pending.push_back(SubmittedFrame {
                     fence,
+                    handoff_ns,
                     graph,
                     blocks_following: barrier,
                 });
@@ -590,15 +594,19 @@ impl<B: StageBackend> StageClient<B> {
         self.check_healthy()?;
         match self.local.poll() {
             Ok(None) => Ok(None),
-            Ok(Some(completion)) => {
-                if !self.pending.pop_front().is_some_and(|frame| {
+            Ok(Some(mut completion)) => {
+                let Some(frame) = self.pending.pop_front().filter(|frame| {
                     frame.fence == completion.fence && frame.graph == completion.graph_index
-                }) {
+                }) else {
                     let error =
                         stage_err("downstream completion does not match the oldest pipeline frame");
                     self.poison(error.clone());
                     return Err(error);
-                }
+                };
+                // Rank GPU event intervals cover only B. Include the preceding round trip
+                // in the dispatch-to-observation wall time without changing CUDA samples.
+                completion.timing.wall_ns =
+                    completion.timing.wall_ns.saturating_add(frame.handoff_ns);
                 update_pending_tokens(
                     &mut self.pending_tokens,
                     &mut self.slot_generations,
@@ -620,6 +628,11 @@ impl<B: StageBackend> StageClient<B> {
 
     pub(crate) fn outstanding(&self) -> usize {
         self.local.outstanding()
+    }
+
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn last_handoff_ns(&self) -> Option<u64> {
+        self.pending.back().map(|frame| frame.handoff_ns)
     }
 
     pub(crate) fn is_poisoned(&self) -> bool {

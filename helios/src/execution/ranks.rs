@@ -445,6 +445,14 @@ impl RankExecutor {
     }
 
     #[cfg(feature = "server")]
+    pub(crate) fn last_handoff_ns(&self) -> Option<u64> {
+        match &self.inner {
+            RankExecutorInner::Pipeline(stage) => stage.last_handoff_ns(),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "server")]
     pub(crate) fn is_multi_host(&self) -> bool {
         matches!(self.inner, RankExecutorInner::Parallel(_))
     }

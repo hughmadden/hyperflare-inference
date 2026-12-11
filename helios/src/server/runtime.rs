@@ -1011,6 +1011,9 @@ pub(crate) trait RuntimeExecutor: 'static {
     fn park(&self) -> bool;
     fn outstanding(&self) -> usize;
     fn has_copy_gate(&self) -> bool;
+    fn last_handoff_ns(&self) -> Option<u64> {
+        None
+    }
     fn is_multi_host(&self) -> bool {
         false
     }
@@ -1088,6 +1091,9 @@ impl RuntimeExecutor for RankExecutor {
     }
     fn has_copy_gate(&self) -> bool {
         RankExecutor::has_copy_gate(self)
+    }
+    fn last_handoff_ns(&self) -> Option<u64> {
+        RankExecutor::last_handoff_ns(self)
     }
     fn is_multi_host(&self) -> bool {
         RankExecutor::is_multi_host(self)
@@ -5197,6 +5203,10 @@ impl<'a> Worker<'a> {
         )? != Some(fence)
         {
             return Err("executor refused a reserved scheduler submission".into());
+        }
+        if let Some(handoff) = executor.last_handoff_ns() {
+            self.scheduler.local_dispatch_after_handoff(fence, super::observation::monotonic_ns())?;
+            self.metrics.stage_handoff(handoff);
         }
         observe_submission(self.metrics, &self.scheduler, step, executor.outstanding())?;
         self.metrics

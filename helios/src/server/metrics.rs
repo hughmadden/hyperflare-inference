@@ -224,6 +224,7 @@ pub(super) struct Metrics {
         std::sync::OnceLock<Vec<std::sync::Arc<crate::async_transfer::AsyncTransferRuntime>>>,
     prefill_tokens: AtomicU64,
     queued_prefill_frames: AtomicU64,
+    stage_handoff_ns: AtomicU64,
     generated_tokens: AtomicU64,
     accepted_drafts: AtomicU64,
     draft_rounds: AtomicU64,
@@ -436,6 +437,10 @@ impl Metrics {
         if outstanding > 1 && matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill) {
             self.queued_prefill_frames.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    pub fn stage_handoff(&self, nanos: u64) {
+        self.stage_handoff_ns.fetch_add(nanos, Ordering::Relaxed);
     }
 
     pub fn launched(&self, kind: GraphKind) {
@@ -1148,6 +1153,11 @@ impl Metrics {
             }
         }
         for (name, help, value) in [
+            (
+                "stage_handoff_nanoseconds_total",
+                "Elapsed time sending inputs and waiting for upstream execution and boundary transfer.",
+                &self.stage_handoff_ns,
+            ),
             (
                 "queued_prefill_frames_total",
                 "Prefill and terminal prefill frames submitted with a previous completion still outstanding.",
@@ -1888,7 +1898,11 @@ mod tests {
         metrics.launched_text(GraphKind::Prefill, 2);
         metrics.launched_text(GraphKind::TerminalPrefill, 2);
         metrics.launched_text(GraphKind::Decode, 2);
-        assert!(metrics.render().lines().any(|line| line == "flare_queued_prefill_frames_total 2"));
+        metrics.stage_handoff(21);
+        metrics.stage_handoff(35);
+        let lines = metrics.render();
+        assert!(lines.lines().any(|line| line == "flare_queued_prefill_frames_total 2"));
+        assert!(lines.lines().any(|line| line == "flare_stage_handoff_nanoseconds_total 56"));
     }
 
     #[test]
