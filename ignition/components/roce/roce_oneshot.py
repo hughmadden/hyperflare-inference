@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 # Adapted from local-inference-lab/flashinfer commit 52fc207a4342840f2422349f9f7cbba14054195e
-# with local ABI 15 64-bit sequence extensions (paired with local-inference-lab/flashinfer#349;
+# with local ABI 15 64-bit sequence and closed-ring addend/2D-gather extensions
+# (paired with local-inference-lab/flashinfer#349 and #354;
 # flashinfer/experimental/b12x/comm/roce; see NOTICE and helios/licenses/FlashInfer.txt).
 
 """RoCEnante: RoCE all-reduce and all-gather runtime for multi-node tensor parallelism.
@@ -77,7 +78,7 @@ DEFAULT_BLOCKS = 8
 # - KIND_RING_RS (3 GPU reduction hops) crosses over between 2 MiB and 4 MiB (+16%..+32% at >= 4 MiB).
 DEFAULT_RING_RS_MIN_BYTES = 4 * 1024 * 1024
 DEFAULT_RING_AG_MIN_BYTES = 256 * 1024
-DEFAULT_RING_CHUNK_BYTES = 256 * 1024
+DEFAULT_RING_CHUNK_BYTES = 128 * 1024
 # Two-shot (pipelined reduce-scatter + all-gather) defaults, measured on DGX
 # Sparks behind one 200 GbE switch: 4 blocks and 128 KiB shard chunks reach
 # about 96% of the wire from 16 MiB up at 2, 3 and 4 ranks (more blocks or
@@ -90,11 +91,17 @@ DEFAULT_VARLEN_BLOCKS = 4
 DEFAULT_VARLEN_CHUNK_BYTES = 256 * 1024
 
 
-def default_pipe_threshold(world_size: int) -> int:
+def default_pipe_threshold(
+    world_size: int, *, ring: bool = False, ring_open: bool = False
+) -> int:
     """Smallest all-reduce that takes the two-shot path by default."""
     if world_size == 2:
         return 2 << 20
     if world_size == 4:
+        # On a 4-rank closed ring, 1-hop ring2 avoids 2-hop CPU mailbox relays
+        # and beats two-shot through 512 KiB (crossing over at 1 MiB).
+        if ring and not ring_open:
+            return 1 << 20
         return 256 << 10
     return 1 << 20
 
@@ -490,6 +497,7 @@ class RoceOneshotAllReduce:
     """One-shot RDMA all-reduce over the DGX Spark 200 GbE fabric."""
 
     algorithm = "rocenante"
+    supports_ring_rs_addend: bool = True
 
     def __init__(
         self,
@@ -616,7 +624,9 @@ class RoceOneshotAllReduce:
         self.max_gather_bytes = int(max_gather_bytes)
         self.pipe_bytes = int(pipe_bytes)
         self.pipe_threshold = (
-            default_pipe_threshold(self.world_size)
+            default_pipe_threshold(
+                self.world_size, ring=self.ring, ring_open=self.ring_open
+            )
             if pipe_threshold is None
             else int(pipe_threshold)
         )
@@ -1346,13 +1356,13 @@ class RoceOneshotAllReduce:
             and ("ring_rsag", inp.dtype) in getattr(prepared, "ring_sg_launchers", {})
         ):
             launcher = prepared.ring_sg_launchers[("ring_rsag", inp.dtype)]
-            src = inp if addend is None else inp + addend
             self._launch_pipelined(
                 launcher,
-                src,
+                inp,
                 out,
                 nbytes,
                 capturing,
+                addend=addend,
                 ring_bidir=True,
             )
             return
@@ -1581,18 +1591,21 @@ class RoceOneshotAllReduce:
                 ring_op = "ring_rs" if operation == "reduce_scatter" else "ring_ag"
                 ring_launcher = (
                     getattr(prepared, "ring_sg_launchers", {}).get((ring_op, inp.dtype))
-                    if col_row_packs == 0 and self._uses_ring_rs_ag(nbytes, ring_op)
+                    if self._uses_ring_rs_ag(nbytes, ring_op)
                     else None
                 )
                 if ring_launcher is not None:
-                    src = inp if addend is None else inp + addend
+                    launch_kwargs = {"col_row_packs": col_row_packs}
+                    if addend is not None:
+                        launch_kwargs["addend"] = addend
                     self._launch_pipelined(
                         ring_launcher,
-                        src,
+                        inp,
                         out,
                         nbytes,
                         capturing,
                         ring_bidir=True,
+                        **launch_kwargs,
                     )
                 else:
                     launcher = getattr(prepared, "scatter_gather_launchers", {}).get(
