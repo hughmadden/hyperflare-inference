@@ -8,7 +8,7 @@ use std::{marker::PhantomData, rc::Rc, time::Instant};
 
 use crate::{
     Error, ExecutionError, Failure, Result, Shutdown,
-    cache::Fence,
+    cache::{Fence, PageId},
     cuda::{BATCH_BYTES, BATCH_ENTRIES, Event, PinnedHost, Stream},
 };
 
@@ -935,7 +935,7 @@ impl GraphExecutor {
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
     pub(crate) fn migrate_kv_pages(
         &mut self,
-        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+        pairs: &[(PageId, PageId)],
     ) -> Result<()> {
         if let Some(error) = &self.poison {
             return Err(error.clone());
@@ -995,10 +995,13 @@ impl GraphExecutor {
                 if unit == 0 {
                     continue;
                 }
-                for &(src, dst) in pairs {
+                for (src, dst, pages) in migration_runs(pairs) {
+                    let bytes = pages.checked_mul(unit).ok_or_else(|| {
+                        Error::execution(ExecutionError::Manifest, "KV migration size exceeds usize")
+                    })?;
                     let mut offset = 0usize;
-                    while offset < unit {
-                        let len = (unit - offset).min(crate::cuda::BATCH_BYTES);
+                    while offset < bytes {
+                        let len = (bytes - offset).min(crate::cuda::BATCH_BYTES);
                         if !sizes.is_empty()
                             && (sizes.len() >= crate::cuda::BATCH_ENTRIES
                                 || batch_bytes + len > crate::cuda::BATCH_BYTES)
@@ -1943,6 +1946,34 @@ pub(super) struct ResolvedUpload {
     pub(super) host_offset: usize,
     pub(super) device_address: usize,
     pub(super) nbytes: usize,
+}
+
+// A VMM plane is contiguous in virtual page order. A gap at either end
+// needs its own copy, even when the other side remains contiguous.
+fn migration_runs(pairs: &[(PageId, PageId)]) -> impl Iterator<Item = (PageId, PageId, usize)> {
+    pairs
+        .chunk_by(|&(a, b), &(c, d)| {
+            a.0.checked_add(1) == Some(c.0) && b.0.checked_add(1) == Some(d.0)
+        })
+        .map(|run| (run[0].0, run[0].1, run.len()))
+}
+
+#[test]
+fn migration_joins_only_adjacent_page_pairs_in_one_plane() {
+    let page = |(a, b)| (PageId(a), PageId(b));
+    let pairs = [(7, 20), (8, 21), (9, 23), (12, 24), (13, 25), (14, 26)]
+        .map(page);
+    assert_eq!(
+        migration_runs(&pairs).collect::<Vec<_>>(),
+        [
+            (PageId(7), PageId(20), 2),
+            (PageId(9), PageId(23), 1),
+            (PageId(12), PageId(24), 3),
+        ]
+    );
+    let wrapping = [(u32::MAX, 1), (0, 2)].map(page);
+    assert_eq!(migration_runs(&wrapping).count(), 2);
+    assert_eq!(migration_runs(&[]).count(), 0);
 }
 
 fn coalesced_uploads(copies: impl Iterator<Item = ResolvedUpload>) -> impl Iterator<Item = ResolvedUpload> {

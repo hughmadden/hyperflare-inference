@@ -358,6 +358,7 @@ fn promote_on_hit_restores_host_checkpoint_to_device_and_excludes_hit_from_demot
         let migration = s.begin_device_promotion(cp_a, budget.min(2)).unwrap().unwrap();
         assert_eq!(migration.checkpoint, cp_a);
         assert!(migration.pairs.iter().all(|&(src, dst)| src.0 >= 6 && dst.0 < 6));
+        assert!(migration.pairs.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 < w[1].1));
         budget -= s.commit_device_promotion(migration).unwrap();
     }
     assert_eq!(s.stats().device_pages_promoted, 4);

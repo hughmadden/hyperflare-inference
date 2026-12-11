@@ -1873,7 +1873,7 @@ impl RequestScheduler {
         let Some(checkpoint) = self.cache.promotable_host_checkpoint(leaf, self.device_pages) else {
             return Ok(None);
         };
-        let sources: Vec<PageId> = self
+        let mut sources: Vec<PageId> = self
             .cache
             .checkpoint(checkpoint)?
             .tail_pages()
@@ -1901,11 +1901,12 @@ impl RequestScheduler {
         for &dst in &destinations {
             self.remove_free_page(dst);
         }
-        let pairs = sources
-            .into_iter()
-            .take(count)
-            .zip(destinations)
-            .collect();
+        // Select the newest pages first, even when free slots run short.
+        // Pair the chosen physical pages in address order so contiguous host
+        // spans land in contiguous device slots. Remapping uses source IDs.
+        sources.truncate(count);
+        sources.sort_unstable();
+        let pairs = sources.into_iter().zip(destinations).collect();
         Ok(Some(KvPageMigrationPlan { checkpoint, pairs }))
     }
     /// Completes a host-VMM-to-device-VRAM checkpoint page promotion after GPU copy completion,
