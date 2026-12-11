@@ -183,6 +183,54 @@ def tla(value):
     return str(value)
 
 
+def require_offload_orders(edges):
+    # Both jobs accepted by every rank; one aggregates before even the first
+    # sibling reply. Require successes and errors in each completion order.
+    missing = {(ranks, first, failed) for ranks in (2, 3)
+               for first in (0, 1) for failed in (False, True)}
+    for _, (kind, first, _), after in edges:
+        if kind != 2 or first not in (0, 1):
+            continue
+        ranks = after[15]
+        full = (1 << ranks) - 1
+        job, sibling = 6 * first, 6 * (1 - first)
+        if (after[job:job + 4] == [full, full, 0, 1]
+                and after[sibling:sibling + 4] == [full, 0, 1, 0]):
+            missing.discard((ranks, first, after[job + 4] != 0))
+            if not missing:
+                return
+    raise RuntimeError(f"missing offload completion witnesses (ranks, first key, failed): {sorted(missing)}")
+
+
+def require_gate_interrupts(edges):
+    # Observe both aging counters with a nonzero value before testing their
+    # retention/reset; an idle counter cannot distinguish those outcomes.
+    for waiters in (1, 2):
+        for counter in (8, 9):  # background peer streak, urgent deferrals
+            if not any(action == [16, 1, 0] and before[5] == waiters and before[counter] > 0
+                       and after[5] == waiters - 1
+                       and after[counter] == (before[counter] if waiters > 1 else 0)
+                       for before, action, after in edges):
+                raise RuntimeError(f"missing background withdrawal: waiters={waiters}, counter={counter}")
+    if not any(action == [8, 1, 0] and before[10] == 2 and before[11] > 0
+               and after[11] == before[11] - 1 for before, action, after in edges):
+        raise RuntimeError("missing background reserved-wave admission")
+    if not any(action == [14, 1, 0] and before[12] == 1 and after[5] == before[5] - 1
+               for before, action, after in edges):
+        raise RuntimeError("missing poisoned background waiter abort")
+    for queued in (0, 1):
+        if not any(action == [18, queued, 0] and before[10] == 2 and after[11] == before[11]
+                   and after[3] == before[3] + 1 for before, action, after in edges):
+            raise RuntimeError(f"missing sibling copy in a reserved capture wave: queued={queued}")
+    if not any(action[0] == 17 and before[10:12] == [2, 1] and after[10:12] == [0, 0]
+               for before, action, after in edges):
+        raise RuntimeError("missing release of the final canceled wave slot")
+    for counter in (8, 9):
+        if not any(action[0] == 19 and before[5] == 1 and before[counter] > 0 and after == before
+                   for before, action, after in edges):
+            raise RuntimeError(f"missing retained capture aging: counter={counter}")
+
+
 def parse_observations(output, module, prefix, width):
     edges = [json.loads(line.removeprefix(prefix))
              for line in output.splitlines() if line.startswith(prefix)]
@@ -191,6 +239,10 @@ def parse_observations(output, module, prefix, width):
     for before, action, after in edges:
         if len(before) != width or len(action) != 3 or len(after) != width:
             raise ValueError(f"invalid {module} projection geometry")
+    if module == "OffloadTransfer":
+        require_offload_orders(edges)
+    if module == "CopyEngineGate":
+        require_gate_interrupts(edges)
     return edges
 
 
@@ -416,6 +468,7 @@ def main():
         test_bin = build_test_binary(cargo)
         run_observed_checks(test_bin, directory, args.java, jar, args.jobs)
         aux_tests = [
+            "offload::transfer::lifecycle_tests::failed_restore_returns_credit_only_after_each_rank_reply_is_consumed",
             "cache::lifecycle_tests::reclaimable_projection_matches_eviction_with_pins",
             "scheduler::speculative_lifecycle_tests::packed_two_lane_completions_validate_atomically_for_bounded_geometry",
             "scheduler::speculative_lifecycle_tests::terminal_noop_and_cancel_preserve_queued_speculative_storage",
@@ -439,6 +492,8 @@ def main():
                 future.result()
         if args.mutations:
             model_mutations = [
+                ("OffloadTransfer", "IF failed /\\ job.error = 0 THEN 4 + rank ELSE job.error",
+                 "IF failed THEN 4 + rank ELSE job.error", "PartialAcceptanceReturnsError"),
                 ("Lifecycle", "!.phase[slot] = IF waiting THEN Retiring ELSE Free",
                  "!.phase[slot] = Free", "QueuedReferencesRetainOwnership"),
                 ("Lifecycle",
@@ -480,6 +535,11 @@ def main():
                  "OffloadWakeAndEnter(before, after, prio) ==\n"
                  "    /\\ TRUE",
                  "UnconfirmedPeerExcludesOffload"),
+                ("CopyEngineGate",
+                 "    /\\ OffloadMustWait(before, BackgroundPrio)\n    /\\ after = DecWaiting(before, BackgroundPrio)",
+                 "    /\\ after = DecWaiting(before, BackgroundPrio)", "OffloadWaveDrainable"),
+                ("CopyEngineGate", "slots == Min(dec.waveRemaining, dec.bgWaiting)",
+                 "slots == dec.waveRemaining", "OffloadWaveDrainable"),
                 ("RankProtocol", "before.queue[i].ready = Peers",
                  "before.queue[i].ready # {}", "CommitRequiresEveryPeer"),
                 ("RankProtocol", "Head(before.queue).done = Ranks",
@@ -1096,7 +1156,22 @@ def main():
             check_mutations(cargo, ROOT / "helios/src/offload/transfer.rs", CHECKS[3][1], [
                 ("premature transfer aggregation", "if pending.remaining > 0 {", "if pending.remaining > 1 {",
                  "accepted rank replies must retain pending ownership until the final reply"),
+                ("capture bypasses queued restore", "if state.inbound_streak < MAX_INBOUND_STREAK {",
+                 "if false {", "rank must finish its executing capture or choose the queued restore"),
+                ("later copy error replaces first error", "pending.error.get_or_insert(error);",
+                 "pending.error = Some(error);", "aggregate must retain the first offer or copy error"),
             ])
+            check_mutations(cargo, ROOT / "helios/src/offload/transfer.rs",
+                "offload::transfer::tests::earned_capture_copies_a_batch_under_replenished_restores", [
+                    ("discard earned capture admission", "} else if !self.admitted.get() {",
+                     "} else if false {", "suspension erased the capture waiter"),
+                ])
+            check_mutations(
+                cargo, ROOT / "helios/src/offload/transfer.rs",
+                "offload::transfer::lifecycle_tests::failed_restore_returns_credit_only_after_each_rank_reply_is_consumed",
+                [("retain a consumed rank credit", "thread.outstanding = thread.outstanding.saturating_sub(1);",
+                  "let _ = thread;", "only a consumed rank reply can return its credit")],
+            )
             check_mutations(
                 cargo,
                 ROOT / "helios/src/offload/copy_gate.rs",

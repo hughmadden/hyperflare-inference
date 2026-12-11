@@ -324,20 +324,31 @@ are outside these checks.
 
 ## Offload transfer aggregation
 
-`OffloadTransfer.tla` checks two transfer keys and two/three ranks. Every accepted
-subset is permitted, including a zero-acceptance rejection. Rank replies occur
-once per accepted job in rank FIFO order, with every success/error assignment
-and cross-rank interleaving. Pending ownership and outstanding rank counts must
-remain until all accepted ranks reply. Exactly one aggregate then reports the
-first error and sum of completed bytes.
+`OffloadTransfer.tla` checks one background capture and one restore on two or
+three ranks. A rank can finish a capture it took before the restore arrived,
+or take the restore first when both requests are queued. The model abstracts
+dequeue timing: it checks replies in either order, not the arbitration policy.
+Each accepted rank retains one credit per key until its reply is consumed.
+Only the last accepted rank releases the key and publishes its aggregate, with
+the first offer or copy error and the sum of reported bytes.
 
-`offload::transfer::lifecycle_tests::offload_transfers_match_model` calls production
-`Transfers::submit`, `absorb`, and `poll`. Real channels inject full/disconnected
-offers and rank replies; parked threads satisfy the worker-liveness check. Both
+`offload::transfer::lifecycle_tests::offload_transfers_match_model` submits
+the capture first. For each interleaving it takes captures early on the ranks
+that execute them first; otherwise `SharedRankWorker::pop_next` chooses from
+both queues. Each dequeued request delivers its simulated copy result through
+its own channel to `Transfers::poll`. All offer subsets (including refusal by
+every rank) and success/failure assignments are covered. Independent offer
+faults test aggregation, not the lifetime of a disconnected worker. Both
 same-job/different-window and different-job/same-window keys are covered. Its
 16-integer projection contains each key's accepted/replied masks, pending marker,
 aggregate count, error and bytes, followed by rank outstanding counts and active
 rank count. Duplicate in-flight submission and empty polling are checked too.
+For each rank count the checker requires both a successful and a failed
+aggregate for each key while the other key still awaits every rank.
+A separate CPU test fills both rank queues to the production per-client depth.
+A restore fails before the older captures finish. Another capture is rejected
+until both restore replies have been consumed, then drains behind the older
+captures in capture FIFO order.
 CUDA copies, physical slab ownership, worker channel lifetimes, shutdown drain,
 and scheduler cancellation require their separate contracts and execution tests.
 
@@ -360,6 +371,18 @@ once urgent deferrals reach the limit), emergency unpin promotion
 (`ToggleBgUrgent`), terminal gate poisoning (`Poison` on post-commit submission
 failure or unconfirmed GPU drain), poisoned waiter aborts (`PeerAbortPoisoned`,
 `OffloadAbortPoisoned`), and poisoned admission rejection (`PoisonedReject`).
+A capture selected by the rank retains its first batch's registered wait while
+it yields to one FIFO restore, then retries before another restore. Peer streaks
+and urgent deferrals continue to accrue during sibling CPU decode. If a background
+wave is reserved before that sibling finishes H2D, the sibling may copy under the
+wave without spending the capture's slot. Canceling the capture returns any slot no
+remaining waiter can consume. After a batch, an interrupted capture can withdraw
+an ordinary blocked wait; eligibility and poison still take precedence at the gate.
+
+Provided peers honor the yield and drain, competing waves and the finite sibling
+window finish, and the rank is scheduled, replenishing its restore FIFO cannot
+alone prevent the front capture from copying a batch. This is not a deadline or
+a guarantee for an individual rank against unbounded cross-rank competition.
 
 Invariants enforce strict mutual exclusion between active peer-copy graphs and
 active offload Copy Engine batches (`MutualExclusion`), permanent exclusion of
@@ -378,7 +401,7 @@ either side is waiting (`ProgressAvailable`).
 
 `offload::copy_gate::tests::copy_engine_gate_matches_model` explores the
 bounded reachable state graph through the production `CopyEngineGate` transition
-helpers, `should_yield_to_offload()`, `try_enter_offload_batch()`,
+helpers, blocked and eligible capture waits, sibling wave admission, waiter cancellation, `should_yield_to_offload()`, `try_enter_offload_batch()`,
 `set_background_urgent()`, and `poison()`, emitting a 14-integer projection
 (`peerActive`, `peerWaiting`, `urgentActive`, `bgActive`, `urgentWaiting`,
 `bgWaiting`, `bgUrgent`, saturated `urgentPeerStreak`, saturated `bgPeerStreak`,
@@ -388,8 +411,9 @@ mutations in `check.py --mutations` verify that removing mutual-exclusion
 checks, leaving an offload turn armed after draining the wave, starving armed
 urgent offload waves behind waiting peers, or allowing waiting offload batches
 to enter after `Poison` violates `MutualExclusion`, `OffloadWaveDrainable`,
-`ProgressAvailable`, and `UnconfirmedPeerExcludesOffload`. Coupled Rust
-mutations in `check.py --mutations` verify that resetting `background_peer_streak`
+`ProgressAvailable`, and `UnconfirmedPeerExcludesOffload`. Allowing an interrupted
+waiter to withdraw from an eligible reserved wave also violates `OffloadWaveDrainable`.
+Coupled Rust mutations in `check.py --mutations` verify that resetting `background_peer_streak`
 on urgent waves, blocking aged-out background waves behind urgent waiters,
 omitting `CopyEngineGate::poison` on post-commit `submit_step` failure, or
 clearing leases on an unconfirmed `!shutdown.drained` close fails

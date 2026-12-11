@@ -1419,11 +1419,12 @@ impl ModelRuntime {
                     .and_then(|binding| {
                         let copy_gate = binding.copy_gate();
                         let gpu_codecs = binding.gpu_codecs();
-                        binding
-                            .take()
-                            .map(|(prepared, gpu_cubins)| (prepared, gpu_cubins, copy_gate, gpu_codecs))
+                        let offload_hub = binding.offload_hub();
+                        binding.take().map(|(prepared, gpu_cubins)| {
+                            (prepared, gpu_cubins, copy_gate, gpu_codecs, offload_hub)
+                        })
                     })
-                    .map(|(prepared, gpu_cubins, copy_gate, gpu_codecs)| {
+                    .map(|(prepared, gpu_cubins, copy_gate, gpu_codecs, offload_hub)| {
                         if let Some(rank) = prepared.geometry.first() {
                             worker_metrics.codec_placement(rank.placement);
                         }
@@ -1437,6 +1438,7 @@ impl ModelRuntime {
                             gpu_cubins,
                             copy_gate,
                             gpu_codecs,
+                            offload_hub,
                         )
                     })
                     .transpose()?;

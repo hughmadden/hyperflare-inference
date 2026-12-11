@@ -216,6 +216,7 @@ pub(super) struct Metrics {
     device_pages: u64,
     page_tokens: u64,
     decode_weight_bytes: u64,
+    pub copy_gate: Option<std::sync::Arc<crate::offload::CopyEngineGate>>,
     pub engram: Vec<std::sync::Arc<crate::engram::Stats>>,
     pub persistent_worker: Option<crate::execution::PersistentWorkerReader>,
     pub async_transfer_health: Vec<crate::execution::AsyncTransferHealth>,
@@ -306,7 +307,6 @@ pub(super) struct Metrics {
     host_dropped: [AtomicU64; 8],
     decode: std::sync::Mutex<flare_selene::codec_copy::DecodeStats>,
     codec_state: std::sync::OnceLock<crate::offload::KvCompression>,
-    pub(super) copy_gate: Option<std::sync::Arc<crate::offload::CopyEngineGate>>,
     host_refusal_drops: [AtomicU64; 5],
     pub(super) host_reoffer_calls: AtomicU64,
     pub(super) host_reoffer_present: AtomicU64,
@@ -939,6 +939,7 @@ impl Metrics {
         for (name, kind, value) in [
             ("host_cache_background_gate_wait_nanoseconds_total", "counter", gate_stats.background_wait_ns),
             ("host_cache_background_gate_quanta_total", "counter", gate_stats.background_quanta),
+            ("host_cache_capture_payload_bytes_total", "counter", gate_stats.background_payload_bytes),
             ("host_cache_background_batch_bytes", "gauge", gate_stats.background_batch_bytes),
         ] {
             let _ = writeln!(text, "# TYPE flare_{name} {kind}\nflare_{name} {value}");
@@ -1738,6 +1739,21 @@ mod tests {
         ));
         assert!(!text.contains("rank=\"1\""));
         assert!(!text.contains("rank=\"2\""));
+    }
+
+    #[test]
+    fn gated_capture_window_metrics_are_scoped_to_one_runtime() {
+        use crate::offload::{CopyEngineGate, OffloadPriority};
+        let mut metrics = Metrics::new(0, 0, 0, 16);
+        assert!(metrics.render().contains("flare_host_cache_capture_payload_bytes_total 0\n"));
+        assert!(!metrics.render().contains("flare_host_cache_capture_quanta_total"));
+        let gate = std::sync::Arc::new(CopyEngineGate::new());
+        metrics.copy_gate = Some(gate.clone());
+        gate.enter_offload_batch(OffloadPriority::Background).unwrap().complete_capture(113);
+        let text = metrics.render();
+        assert!(text.contains("flare_host_cache_background_gate_wait_nanoseconds_total 0\n"));
+        assert!(text.contains("flare_host_cache_background_gate_quanta_total 1\n"));
+        assert!(text.contains("flare_host_cache_capture_payload_bytes_total 113\n"));
     }
 
     #[test]
