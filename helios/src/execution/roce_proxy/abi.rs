@@ -216,12 +216,27 @@ pub const PIPE_PHASE_AG: u32 = 2;
 
 // Idle spin iterations before sleeping 20 us between doorbell polls.
 pub const ROCE_IDLE_SPINS: u64 = 20_000_000;
-// Idle doorbell parks in WFET (FEAT_WFxT cores, mesh transports) before the proxy naps like the
-// polling loop does after ROCE_IDLE_SPINS: at most this many 1 ms park budgets.
+// Hot-spin doorbell polls before entering WFET parking on FEAT_WFxT cores (mesh transports).
+// Keeps short inter-collective gaps in user-space polling (524_288 doorbell polls including
+// 8_192 periodic CQ drains; exact wall-clock grace to be calibrated on GB10 FEAT_WFxT hardware)
+// before transitioning to WFET parking and then the long-idle nap. Divisibility by 64 aligns
+// the end of the spin phase with the 64-poll non-ring CQ drain cadence before parking takes
+// over with its entry drain and every-8-parks schedule.
+pub const ROCE_WFE_SPIN_BEFORE_PARK: u64 = 1 << 19;
+// Idle doorbell parks in WFET (FEAT_WFxT cores, mesh transports) after the hot-spin grace window
+// before the proxy naps like the polling loop does after ROCE_IDLE_SPINS: at most this many 1 ms
+// park budgets.
 pub const ROCE_WFE_IDLE_PARKS: u64 = 8192;
 
-// While parking, the proxy drains completions every 8 parks instead of every 64 polls. Every post
-// on a parking (non-ring) transport waits in reserve(), so each (HCA, peer, lane) queue pair owes
+const _: () = assert!(
+    ROCE_WFE_SPIN_BEFORE_PARK > 0
+        && ROCE_WFE_SPIN_BEFORE_PARK % 64 == 0
+        && ROCE_WFE_SPIN_BEFORE_PARK < ROCE_IDLE_SPINS
+);
+
+// While parking, the proxy drains completions on entering parking and every 8 parks thereafter
+// instead of every 64 polls. Every post on a parking (non-ring) transport waits in reserve(), so
+// each (HCA, peer, lane) queue pair owes
 // at most ROCE_RESERVE_OPS signaled ops of at most two work requests each; an error flushes each of
 // them with its own completion. Each HCA's CQ holds ROCE_SEND_DEPTH * ROCE_MAX_PEERS completions
 // per lane, so it cannot overrun between drains.
@@ -244,8 +259,7 @@ const _: () = assert!(
 const _: () = assert!(CTRL15_SEQ % 8 == 0 && CTRL15_SEQ + 8 <= CTRL15_ERROR);
 const _: () = assert!(CTRL15_ERROR % 8 == 0 && CTRL15_ERROR + 8 <= CTRL15_SLOT_NBYTES);
 const _: () = assert!(CTRL15_SLOT_NBYTES % 4 == 0 && CTRL15_SLOT_NBYTES + 8 <= CTRL15_SLOT_KIND);
-const _: () =
-    assert!(CTRL15_SLOT_KIND % 4 == 0 && CTRL15_SLOT_KIND + 8 <= CTRL15_SLOT_CHUNK_PACKS);
+const _: () = assert!(CTRL15_SLOT_KIND % 4 == 0 && CTRL15_SLOT_KIND + 8 <= CTRL15_SLOT_CHUNK_PACKS);
 const _: () =
     assert!(CTRL15_SLOT_CHUNK_PACKS % 4 == 0 && CTRL15_SLOT_CHUNK_PACKS + 8 <= CTRL15_SLOT_CHUNKS);
 const _: () = assert!(CTRL15_SLOT_CHUNKS % 4 == 0 && CTRL15_SLOT_CHUNKS + 8 <= CTRL15_ERROR_PEER);
@@ -257,18 +271,14 @@ const _: () = assert!(
     CTRL15_PIPE_DONE % (ROCE_FLAG_STRIDE as usize) == 0
         && CTRL15_PIPE_DONE + (ROCE_FLAG_STRIDE as usize) <= CTRL15_READY_RS
 );
-const _: () = assert!(
-    CTRL15_READY_RS % 8 == 0 && CTRL15_READY_RS + ROCE_MAX_CHUNKS * 8 <= CTRL15_READY_AG
-);
-const _: () = assert!(
-    CTRL15_READY_AG % 8 == 0 && CTRL15_READY_AG + ROCE_MAX_CHUNKS * 8 <= CTRL15_READY_VL
-);
+const _: () =
+    assert!(CTRL15_READY_RS % 8 == 0 && CTRL15_READY_RS + ROCE_MAX_CHUNKS * 8 <= CTRL15_READY_AG);
+const _: () =
+    assert!(CTRL15_READY_AG % 8 == 0 && CTRL15_READY_AG + ROCE_MAX_CHUNKS * 8 <= CTRL15_READY_VL);
 const _: () = assert!(
     CTRL15_READY_VL % 8 == 0 && CTRL15_READY_VL + ROCE_VARLEN_MAX_CHUNKS * 8 <= CTRL15_CREDIT
 );
-const _: () = assert!(
-    ROCE_FLAG_STRIDE % 8 == 0 && (ROCE_MAX_PEERS as u64) * 8 <= ROCE_FLAG_STRIDE
-);
+const _: () = assert!(ROCE_FLAG_STRIDE % 8 == 0 && (ROCE_MAX_PEERS as u64) * 8 <= ROCE_FLAG_STRIDE);
 const _: () = assert!(
     CTRL15_CREDIT % 8 == 0
         && (CTRL15_CREDIT as u64)
@@ -278,9 +288,8 @@ const _: () = assert!(
 );
 const _: () = assert!((RING2_SIGNAL_STRIDE & (RING2_SIGNAL_STRIDE - 1)) == 0);
 const _: () = assert!(HAIRPIN_MAX_INFLIGHT_SEGS < ROCE_RESERVE_OPS);
-const _: () = assert!(
-    ROCE_RELAY_OPS * 3 + (ROCE_MAX_PEERS * RING_WINDOW) as u32 <= ROCE_SEND_DEPTH
-);
+const _: () =
+    assert!(ROCE_RELAY_OPS * 3 + (ROCE_MAX_PEERS * RING_WINDOW) as u32 <= ROCE_SEND_DEPTH);
 const _: () = assert!(
     RING2_MAX_OUTSTANDING * (RING2_SIGNAL_STRIDE as u32) * 2
         + ((RING2_SIGNAL_STRIDE as u32) - 1) * 2
@@ -491,14 +500,8 @@ pub fn roce_layout_for_abi(
     let ctrl_off = send_off.checked_add(send_bytes)?;
     let pipe_send_off = ctrl_off.checked_add(abi.ctrl_bytes())?;
 
-    let shard_packs = (pipe_bytes / 16)
-        .checked_add(world_u64 - 1)?
-        / world_u64;
-    let shard_cap = shard_packs
-        .checked_mul(16)?
-        .checked_add(4095)?
-        / 4096
-        * 4096;
+    let shard_packs = (pipe_bytes / 16).checked_add(world_u64 - 1)? / world_u64;
+    let shard_cap = shard_packs.checked_mul(16)?.checked_add(4095)? / 4096 * 4096;
     let pipe_recv_off = pipe_send_off.checked_add(pipe_bytes)?;
     let pipe_recv_bytes = world_u64.checked_mul(2)?.checked_mul(shard_cap)?;
     let pipe_flag_off = pipe_recv_off.checked_add(pipe_recv_bytes)?;
@@ -508,7 +511,9 @@ pub fn roce_layout_for_abi(
         2u64 * world_u64 * (ROCE_MAX_CHUNKS as u64) * max_rails_u64 * ROCE_FLAG_STRIDE
     };
     let varlen_recv_off = pipe_flag_off.checked_add(pipe_flag_bytes)?;
-    let varlen_recv_bytes = slots_u64.checked_mul(world_u64)?.checked_mul(varlen_bytes)?;
+    let varlen_recv_bytes = slots_u64
+        .checked_mul(world_u64)?
+        .checked_mul(varlen_bytes)?;
     let varlen_flag_off = varlen_recv_off.checked_add(varlen_recv_bytes)?;
     let varlen_flag_bytes = if varlen_bytes == 0 {
         0
