@@ -465,6 +465,13 @@ pub(crate) struct Identity {
     pub(crate) device: u64,
     #[cfg(unix)]
     pub(crate) inode: u64,
+    // A link or permission change can share a timestamp with the last scan.
+    // Compare both on cache reuse, while same_content permits installation
+    // to change the link count without changing any payload bytes.
+    #[cfg(unix)]
+    links: u64,
+    #[cfg(unix)]
+    mode: u32,
     #[cfg(unix)]
     pub(crate) modified: (i64, i64),
     #[cfg(unix)]
@@ -506,6 +513,8 @@ impl Identity {
                 size: info.len(),
                 device: info.dev(),
                 inode: info.ino(),
+                links: info.nlink(),
+                mode: info.mode(),
                 modified: (info.mtime(), info.mtime_nsec()),
                 changed: (info.ctime(), info.ctime_nsec()),
             })
