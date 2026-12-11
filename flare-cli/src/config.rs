@@ -121,6 +121,12 @@ impl Configuration {
                     })
                     .transpose()?;
                 }
+                if !serving.prefix_cache_hugetlb
+                    && !serving.no_prefix_cache_hugetlb
+                    && self.prefix_cache.host_hugetlb == Some(true)
+                {
+                    serving.prefix_cache_hugetlb = true;
+                }
                 if serving.prefix_cache_disk_limit.is_none() {
                     serving.prefix_cache_disk_limit = size(
                         nonempty(self.prefix_cache.disk_limit.as_deref()),
@@ -1186,5 +1192,45 @@ namespace = "publisher"
             &["recipe"],
         );
         assert_eq!(run_cli.prefix_cache_background_batch_bytes, Some(8 << 20));
+    }
+
+    #[test]
+    fn prefix_cache_host_hugetlb_config_flag_precedence_and_rank_round_trip() {
+        let (_, default_run) = configured("", &["flare", "run", "model"], &[]);
+        assert!(!default_run.load_options().prefix_cache.host_hugetlb);
+
+        let (_, from_cfg) = configured(
+            "[prefix_cache]\nhost_hugetlb = true\n",
+            &["flare", "run", "model"],
+            &[],
+        );
+        assert!(from_cfg.load_options().prefix_cache.host_hugetlb);
+        let mut argv = vec![
+            "flare".to_owned(),
+            "run".into(),
+            "--rank".into(),
+            "1".into(),
+        ];
+        argv.extend(from_cfg.rank_options());
+        let cli::Command::Run(peer) = cli::Cli::try_parse_from(argv).unwrap().command else {
+            panic!()
+        };
+        assert!(peer.load_options().prefix_cache.host_hugetlb);
+
+        let (_, disabled_by_cli) = configured(
+            "[prefix_cache]\nhost_hugetlb = true\n",
+            &["flare", "run", "model", "--no-prefix-cache-hugetlb"],
+            &[],
+        );
+        assert!(!disabled_by_cli.load_options().prefix_cache.host_hugetlb);
+
+        let (_, enabled_by_cli) = configured(
+            "[prefix_cache]\nhost_hugetlb = false\n",
+            &["flare", "run", "model", "--prefix-cache-hugetlb"],
+            &[],
+        );
+        assert!(enabled_by_cli.load_options().prefix_cache.host_hugetlb);
+
+        assert!(Configuration::parse("[prefix_cache]\nhost_hugetlb = 'yes'\n").is_err());
     }
 }

@@ -168,6 +168,52 @@ mod tests {
             Configuration::parse("[prefix_cache]\nbackground_batch_bytes='32M'\n").is_err()
         );
     }
+
+    #[test]
+    fn prefix_cache_host_hugetlb_parses_and_reaches_load_options_and_identity() {
+        let default_cfg = Configuration::parse("").unwrap();
+        let default_settings =
+            Settings::resolve(default_cfg, Path::new("user"), Path::new("config.toml")).unwrap();
+        assert!(
+            !default_settings
+                .load_options(&[])
+                .unwrap()
+                .prefix_cache
+                .host_hugetlb
+        );
+
+        let enabled_cfg = Configuration::parse("[prefix_cache]\nhost_hugetlb = true\n").unwrap();
+        let enabled_settings =
+            Settings::resolve(enabled_cfg, Path::new("user"), Path::new("config.toml")).unwrap();
+        assert!(
+            enabled_settings
+                .load_options(&[])
+                .unwrap()
+                .prefix_cache
+                .host_hugetlb
+        );
+
+        let disabled_cfg = Configuration::parse("[prefix_cache]\nhost_hugetlb = false\n").unwrap();
+        let disabled_settings =
+            Settings::resolve(disabled_cfg, Path::new("user"), Path::new("config.toml")).unwrap();
+        assert!(
+            !disabled_settings
+                .load_options(&[])
+                .unwrap()
+                .prefix_cache
+                .host_hugetlb
+        );
+
+        assert_eq!(
+            default_settings.runtime_identity(&[]).unwrap(),
+            disabled_settings.runtime_identity(&[]).unwrap()
+        );
+        assert_ne!(
+            default_settings.runtime_identity(&[]).unwrap(),
+            enabled_settings.runtime_identity(&[]).unwrap()
+        );
+        assert!(Configuration::parse("[prefix_cache]\nhost_hugetlb = 'true'\n").is_err());
+    }
 }
 impl Settings {
     pub fn load(path: Option<&Path>) -> Result<Self> {
@@ -229,6 +275,7 @@ impl Settings {
                 .transpose()?
                 .unwrap_or_default(),
             pool: None,
+            host_hugetlb: configuration.prefix_cache.host_hugetlb.unwrap_or(false),
         };
         let thinking_token_budget = configuration.thinking_token_budget();
         let model_concurrency = configuration

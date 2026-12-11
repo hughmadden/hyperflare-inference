@@ -31,10 +31,10 @@
 
 use std::{
     cell::Cell,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{
-        Arc,
-        mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError},
+        Arc, Condvar, Mutex,
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, TrySendError},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -55,7 +55,166 @@ use crate::cuda::{Event, Stream};
 
 pub use crate::cuda::{BATCH_BYTES, BATCH_ENTRIES};
 
+/// Maximum inbound (`Direction::In`, `OffloadPriority::Urgent`) copy bytes
+/// accumulated inside one [`super::CopyEngineGate`] offload lease before
+/// synchronizing and yielding back to peer-copy graphs (64 MiB = 4 × 16 MiB
+/// batches). Outbound (`Direction::Out`, `OffloadPriority::Background`) batches
+/// synchronize and release their lease after every background quantum.
+pub(crate) const INBOUND_GATE_TURN_BYTES: usize = 4 * BATCH_BYTES;
+
 pub const NICE: i32 = 10;
+
+/// Bounded per-rank job queue that drains inbound restores (`Direction::In`)
+/// ahead of outbound captures (`Direction::Out`) while preserving FIFO order
+/// within each direction.
+struct RankJobQueue {
+    in_queue: VecDeque<Job>,
+    bypassed: usize,
+    out_queue: VecDeque<Job>,
+    capacity: usize,
+    sender_closed: bool,
+    receiver_dropped: bool,
+}
+
+impl RankJobQueue {
+    /// Reuse the copy gate's restore budget at the earlier job boundary. The
+    /// gate cannot see a capture until its worker takes it from this queue.
+    fn pop(&mut self) -> Option<Job> {
+        if self.out_queue.is_empty() {
+            self.bypassed = 0;
+            return self.in_queue.pop_front();
+        }
+        if self.bypassed < super::copy_gate::MAX_URGENT_WAVES_BEFORE_BACKGROUND
+            && let Some(job) = self.in_queue.pop_front()
+        {
+            self.bypassed += 1;
+            return Some(job);
+        }
+        self.bypassed = 0;
+        self.out_queue.pop_front()
+    }
+}
+
+struct RankJobShared {
+    queue: Mutex<RankJobQueue>,
+    available: Condvar,
+}
+
+struct RankJobSender {
+    shared: Arc<RankJobShared>,
+}
+
+struct RankJobReceiver {
+    shared: Arc<RankJobShared>,
+}
+
+fn rank_job_channel(capacity: usize) -> (RankJobSender, RankJobReceiver) {
+    let shared = Arc::new(RankJobShared {
+        queue: Mutex::new(RankJobQueue {
+            in_queue: VecDeque::with_capacity(capacity),
+            bypassed: 0,
+            out_queue: VecDeque::with_capacity(capacity),
+            capacity,
+            sender_closed: false,
+            receiver_dropped: false,
+        }),
+        available: Condvar::new(),
+    });
+    (
+        RankJobSender {
+            shared: Arc::clone(&shared),
+        },
+        RankJobReceiver { shared },
+    )
+}
+
+impl RankJobSender {
+    fn try_send(&self, job: Job) -> std::result::Result<(), TrySendError<Job>> {
+        let mut queue = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if queue.receiver_dropped {
+            return Err(TrySendError::Disconnected(job));
+        }
+        if queue.in_queue.len() + queue.out_queue.len() >= queue.capacity {
+            return Err(TrySendError::Full(job));
+        }
+        match job.direction {
+            Direction::In => queue.in_queue.push_back(job),
+            Direction::Out => queue.out_queue.push_back(job),
+        }
+        drop(queue);
+        self.shared.available.notify_one();
+        Ok(())
+    }
+}
+
+impl Drop for RankJobSender {
+    fn drop(&mut self) {
+        let mut queue = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queue.sender_closed = true;
+        drop(queue);
+        self.shared.available.notify_all();
+    }
+}
+
+impl RankJobReceiver {
+    fn recv(&self) -> Option<Job> {
+        let mut queue = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if let Some(job) = queue.pop() {
+                return Some(job);
+            }
+            if queue.sender_closed {
+                return None;
+            }
+            queue = self
+                .shared
+                .available
+                .wait(queue)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    #[cfg(test)]
+    fn try_recv(&self) -> std::result::Result<Job, mpsc::TryRecvError> {
+        let mut queue = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(job) = queue.pop() {
+            Ok(job)
+        } else if queue.sender_closed {
+            Err(mpsc::TryRecvError::Disconnected)
+        } else {
+            Err(mpsc::TryRecvError::Empty)
+        }
+    }
+}
+
+impl Drop for RankJobReceiver {
+    fn drop(&mut self) {
+        let mut queue = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queue.receiver_dropped = true;
+        queue.in_queue.clear();
+        queue.out_queue.clear();
+    }
+}
 
 pub struct Transfers {
     decode: Option<flare_selene::codec_copy::DecodeCounters>,
@@ -69,7 +228,7 @@ pub struct Transfers {
 }
 
 struct RankThread {
-    sender: Option<SyncSender<Job>>,
+    sender: Option<RankJobSender>,
     thread: Option<JoinHandle<()>>,
     /// Jobs sent to this rank whose replies have not been received.
     outstanding: usize,
@@ -425,18 +584,28 @@ impl<'a> TimedGate<'a> {
     }
 }
 
+pub(super) fn should_flush_gated_turn(priority: super::OffloadPriority, turn_bytes: usize) -> bool {
+    priority != super::OffloadPriority::Urgent || turn_bytes >= INBOUND_GATE_TURN_BYTES
+}
+
 /// Sequences one or more batched Copy Engine transfers with optional [`TimedGate`]
 /// coordination and automatic stream drain on error.
 ///
-/// When `copy_gate` is `Some`, each [`Self::batch`] call acquires an offload lease and
-/// synchronizes before releasing it (including on error). When `None`, batches enqueue
-/// without intermediate syncs and [`Self::finish`] performs one sync at window end;
+/// When `copy_gate` is `Some`, inbound (`OffloadPriority::Urgent`) copies reuse
+/// one offload lease across back-to-back batches up to [`INBOUND_GATE_TURN_BYTES`]
+/// before synchronizing and releasing the lease; outbound
+/// (`OffloadPriority::Background`) copies synchronize and release after each
+/// batch quantum. Errors and drops always drain the stream before releasing an
+/// active lease. When `copy_gate` is `None`, batches enqueue without
+/// intermediate syncs and [`Self::finish`] performs one sync at window end;
 /// dropping before `finish` drains any already-enqueued ungated batches.
 pub(super) struct GatedCopies<'a> {
     stream: &'a Stream,
     event: &'a Event,
     copy_gate: Option<&'a TimedGate<'a>>,
     priority: super::OffloadPriority,
+    active_guard: Option<super::copy_gate::OffloadBatchGuard<'a>>,
+    turn_bytes: usize,
     needs_drain: bool,
 }
 
@@ -452,8 +621,28 @@ impl<'a> GatedCopies<'a> {
             event,
             copy_gate,
             priority: offload_priority(direction),
+            active_guard: None,
+            turn_bytes: 0,
             needs_drain: false,
         }
+    }
+
+    fn flush_turn(&mut self) -> Result<()> {
+        if !self.needs_drain && self.active_guard.is_none() {
+            return Ok(());
+        }
+        let result = (|| -> Result<()> {
+            self.stream.record(self.event)?;
+            self.event.synchronize()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            drain_stream(self.stream, self.event);
+        }
+        self.needs_drain = false;
+        self.turn_bytes = 0;
+        self.active_guard = None;
+        result
     }
 
     /// # Safety
@@ -466,19 +655,33 @@ impl<'a> GatedCopies<'a> {
         sizes: &[usize],
     ) -> Result<()> {
         if let Some(gate) = self.copy_gate {
-            let _ce = gate.enter_offload_batch(self.priority)?;
-            let result = (|| -> Result<()> {
-                unsafe {
-                    self.stream.copy_batch(destinations, sources, sizes)?;
-                }
-                self.stream.record(self.event)?;
-                self.event.synchronize()?;
-                Ok(())
-            })();
-            if result.is_err() {
-                drain_stream(self.stream, self.event);
+            let batch_bytes: usize = sizes.iter().copied().sum();
+            // Descriptor count can end a batch before its byte budget. Avoid
+            // crossing the turn limit with a partly filled preceding batch.
+            if self.active_guard.is_some()
+                && (self.turn_bytes.saturating_add(batch_bytes) > INBOUND_GATE_TURN_BYTES
+                    || gate.would_wait_offload(self.priority)?)
+            {
+                self.flush_turn()?;
             }
-            result
+            if self.active_guard.is_none() {
+                self.active_guard = Some(gate.enter_offload_batch(self.priority)?);
+                self.turn_bytes = 0;
+            }
+            let enqueue = unsafe { self.stream.copy_batch(destinations, sources, sizes) };
+            if let Err(err) = enqueue {
+                drain_stream(self.stream, self.event);
+                self.needs_drain = false;
+                self.turn_bytes = 0;
+                self.active_guard = None;
+                return Err(err.into());
+            }
+            self.needs_drain = true;
+            self.turn_bytes = self.turn_bytes.saturating_add(batch_bytes);
+            if should_flush_gated_turn(self.priority, self.turn_bytes) {
+                self.flush_turn()?;
+            }
+            Ok(())
         } else {
             self.needs_drain = true;
             unsafe {
@@ -489,12 +692,14 @@ impl<'a> GatedCopies<'a> {
     }
 
     pub(super) fn finish(mut self) -> Result<()> {
-        if self.copy_gate.is_none() {
+        if self.copy_gate.is_some() {
+            self.flush_turn()
+        } else {
             self.stream.record(self.event)?;
             self.event.synchronize()?;
+            self.needs_drain = false;
+            Ok(())
         }
-        self.needs_drain = false;
-        Ok(())
     }
 }
 
@@ -502,7 +707,10 @@ impl Drop for GatedCopies<'_> {
     fn drop(&mut self) {
         if self.needs_drain {
             drain_stream(self.stream, self.event);
+            self.needs_drain = false;
         }
+        self.turn_bytes = 0;
+        self.active_guard = None;
     }
 }
 
@@ -642,7 +850,7 @@ impl RankWorker {
         drain_stream(&self.stream, &self.event);
     }
 
-    fn serve(mut self, jobs: Receiver<Job>, replies: Sender<RankReply>) {
+    fn serve(mut self, jobs: RankJobReceiver, replies: Sender<RankReply>) {
         let rank = self.rank;
         let copy_gate = self.copy_gate.take();
         serve_jobs(rank, copy_gate, jobs, replies, |job, gate| {
@@ -668,13 +876,13 @@ impl RankWorker {
 fn serve_jobs<F>(
     rank: usize,
     copy_gate: Option<Arc<super::CopyEngineGate>>,
-    jobs: Receiver<Job>,
+    jobs: RankJobReceiver,
     replies: Sender<RankReply>,
     mut execute: F,
 ) where
     F: FnMut(&Job, Option<&TimedGate<'_>>) -> (Result<()>, u64),
 {
-    for job in jobs {
+    while let Some(job) = jobs.recv() {
         let timed_gate = copy_gate.as_deref().map(TimedGate::new);
         let started = Instant::now();
         let (result, bytes) = execute(&job, timed_gate.as_ref());
@@ -754,7 +962,7 @@ impl Transfers {
             if transfers.profile.is_none() {
                 geometry.codec_fields.clear();
             }
-            let (sender, jobs) = mpsc::sync_channel(QUEUE_DEPTH);
+            let (sender, jobs) = rank_job_channel(QUEUE_DEPTH);
             let (ready_sender, ready) = mpsc::channel();
             let decode = transfers.decode.clone();
             let gpu_cubin = gpu_cubins
@@ -1606,10 +1814,10 @@ mod tests {
                 let _ = parked.recv();
             })
         };
-        let (accepting, accepted) = mpsc::sync_channel(QUEUE_DEPTH);
-        let (full, _full_receiver) = mpsc::sync_channel(1);
+        let (accepting, accepted) = rank_job_channel(QUEUE_DEPTH);
+        let (full, _full_receiver) = rank_job_channel(1);
         full.try_send(job(Direction::In)).unwrap();
-        let (disconnected, gone) = mpsc::sync_channel(1);
+        let (disconnected, gone) = rank_job_channel(1);
         drop(gone);
         let mut rank = |sender| RankThread {
             sender: Some(sender),
@@ -1678,8 +1886,8 @@ mod tests {
         drop(transfers);
     }
 
-    fn disconnected_sender() -> SyncSender<Job> {
-        let (sender, receiver) = mpsc::sync_channel(1);
+    fn disconnected_sender() -> RankJobSender {
+        let (sender, receiver) = rank_job_channel(1);
         drop(receiver);
         sender
     }
@@ -1700,7 +1908,7 @@ mod tests {
         let work = Arc::new(work);
         let mut ranks = Vec::with_capacity(geom.len());
         for (rank, rank_geometry) in geom.iter().enumerate() {
-            let (sender, jobs) = mpsc::sync_channel::<Job>(QUEUE_DEPTH);
+            let (sender, jobs) = rank_job_channel(QUEUE_DEPTH);
             let replies = reply_sender.clone();
             let gate_rank = copy_gate.clone();
             let work_rank = Arc::clone(&work);
@@ -1950,6 +2158,185 @@ mod tests {
             descs.iter().map(|d| d.bytes).collect::<Vec<_>>(),
             vec![3 << 20, 3 << 20, 3 << 20, 1 << 20]
         );
+    }
+
+    #[test]
+    fn gated_turn_flushing_batches_inbound_to_64_mib_and_flushes_outbound_each_batch() {
+        assert_eq!(INBOUND_GATE_TURN_BYTES, 64 << 20);
+        assert!(!should_flush_gated_turn(
+            crate::offload::OffloadPriority::Urgent,
+            BATCH_BYTES
+        ));
+        assert!(!should_flush_gated_turn(
+            crate::offload::OffloadPriority::Urgent,
+            INBOUND_GATE_TURN_BYTES - 1
+        ));
+        assert!(should_flush_gated_turn(
+            crate::offload::OffloadPriority::Urgent,
+            INBOUND_GATE_TURN_BYTES
+        ));
+        assert!(should_flush_gated_turn(
+            crate::offload::OffloadPriority::Urgent,
+            INBOUND_GATE_TURN_BYTES + BATCH_BYTES
+        ));
+        assert!(should_flush_gated_turn(
+            crate::offload::OffloadPriority::Background,
+            0
+        ));
+        assert!(should_flush_gated_turn(
+            crate::offload::OffloadPriority::Background,
+            crate::offload::copy_gate::GATED_BACKGROUND_BATCH_BYTES
+        ));
+    }
+
+    #[test]
+    fn rank_job_channel_prioritizes_inbound_over_outbound_with_fifo_per_direction() {
+        let make = |id: u64, direction: Direction| {
+            let mut work = job(direction);
+            work.id = JobId(id);
+            work.window = 0;
+            work.pages.clear();
+            work.row = None;
+            work
+        };
+        let (sender, receiver) = rank_job_channel(5);
+        assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
+        sender.try_send(make(1, Direction::Out)).unwrap();
+        sender.try_send(make(2, Direction::Out)).unwrap();
+        sender.try_send(make(3, Direction::In)).unwrap();
+        sender.try_send(make(4, Direction::Out)).unwrap();
+        sender.try_send(make(5, Direction::In)).unwrap();
+        assert!(matches!(
+            sender.try_send(make(6, Direction::In)),
+            Err(TrySendError::Full(_))
+        ));
+
+        drop(sender);
+        let mut drained = Vec::new();
+        while let Some(item) = receiver.recv() {
+            drained.push((item.id.0, item.direction));
+        }
+        assert_eq!(
+            drained,
+            vec![
+                (3, Direction::In),
+                (5, Direction::In),
+                (1, Direction::Out),
+                (2, Direction::Out),
+                (4, Direction::Out),
+            ]
+        );
+        assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+
+        let (sender, receiver) = rank_job_channel(2);
+        drop(receiver);
+        assert!(matches!(
+            sender.try_send(make(7, Direction::In)),
+            Err(TrySendError::Disconnected(_))
+        ));
+    }
+
+    #[test]
+    fn captures_progress_under_a_continuous_restore_queue() {
+        let (sender, receiver) = rank_job_channel(4);
+        for _ in 0..20 {
+            sender.try_send(job(Direction::Out)).unwrap();
+            for _ in 0..crate::offload::copy_gate::MAX_URGENT_WAVES_BEFORE_BACKGROUND {
+                sender.try_send(job(Direction::In)).unwrap();
+                assert_eq!(receiver.recv().unwrap().direction, Direction::In);
+            }
+            sender.try_send(job(Direction::In)).unwrap();
+            assert_eq!(receiver.recv().unwrap().direction, Direction::Out);
+            assert_eq!(receiver.recv().unwrap().direction, Direction::In);
+        }
+    }
+
+    #[test]
+    fn serve_jobs_drains_queued_inbound_before_queued_outbound() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct ReleaseOnDrop(Arc<AtomicBool>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let rank_geom = geometry(64, &[("kv", 4096)], 4096);
+        let geom = vec![rank_geom.clone(), rank_geom];
+        let blocker_arrived = Arc::new(AtomicUsize::new(0));
+        let blocker_release = Arc::new(AtomicBool::new(false));
+        let order = Arc::new(Mutex::new([Vec::<u64>::new(), Vec::<u64>::new()]));
+        let ba = Arc::clone(&blocker_arrived);
+        let br = Arc::clone(&blocker_release);
+        let ord = Arc::clone(&order);
+
+        let transfers = spawn_test_transfers(&geom, None, move |rank, job, _gate, _pb, _rb| {
+            ord.lock().unwrap()[rank].push(job.id.0);
+            if job.id == JobId(999) {
+                ba.fetch_add(1, Ordering::AcqRel);
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !br.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            (Ok(()), 0)
+        });
+        let release_guard = ReleaseOnDrop(Arc::clone(&blocker_release));
+
+        let make = |id: u64, direction: Direction| {
+            let mut work = job(direction);
+            work.id = JobId(id);
+            work.window = 0;
+            work.pages.clear();
+            work.row = None;
+            work
+        };
+
+        transfers
+            .lock()
+            .unwrap()
+            .submit(make(999, Direction::Out))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while blocker_arrived.load(Ordering::Acquire) < 2 {
+            assert!(Instant::now() < deadline, "timed out waiting for blocker");
+            std::thread::yield_now();
+        }
+
+        // Queue outbound captures first, then inbound restores while both ranks are busy.
+        transfers
+            .lock()
+            .unwrap()
+            .submit(make(10, Direction::Out))
+            .unwrap();
+        transfers
+            .lock()
+            .unwrap()
+            .submit(make(11, Direction::Out))
+            .unwrap();
+        transfers
+            .lock()
+            .unwrap()
+            .submit(make(12, Direction::In))
+            .unwrap();
+        transfers
+            .lock()
+            .unwrap()
+            .submit(make(13, Direction::In))
+            .unwrap();
+
+        drop(release_guard);
+        let mut replies = Vec::new();
+        while replies.len() < 5 {
+            assert!(Instant::now() < deadline, "timed out waiting for replies");
+            transfers.lock().unwrap().poll(&mut replies);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        transfers.lock().unwrap().close().unwrap();
+        let recorded = order.lock().unwrap();
+        assert_eq!(recorded[0], vec![999, 12, 13, 10, 11]);
+        assert_eq!(recorded[1], vec![999, 12, 13, 10, 11]);
     }
 
     #[test]

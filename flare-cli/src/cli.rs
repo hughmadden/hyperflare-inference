@@ -1272,6 +1272,25 @@ pub struct ServingOptions {
     #[arg(long, value_name = "SIZE", value_parser = parse_background_batch_bytes, help_heading = "Prefix cache options")]
     pub prefix_cache_background_batch_bytes: Option<usize>,
 
+    /// Request Linux 2 MiB MAP_HUGETLB anonymous mappings for host prefix-cache slabs,
+    /// falling back safely to standard anonymous mappings when unavailable
+    /// [default: prefix_cache.host_hugetlb, else off].
+    #[arg(
+        long,
+        overrides_with = "no_prefix_cache_hugetlb",
+        help_heading = "Prefix cache options"
+    )]
+    pub prefix_cache_hugetlb: bool,
+
+    /// Disable explicit Linux 2 MiB MAP_HUGETLB host prefix-cache slab mappings,
+    /// overriding prefix_cache.host_hugetlb in configuration.
+    #[arg(
+        long,
+        overrides_with = "prefix_cache_hugetlb",
+        help_heading = "Prefix cache options"
+    )]
+    pub no_prefix_cache_hugetlb: bool,
+
     /// Directory for prefix checkpoints and prepared inputs on disk [default: paths.prefix_cache, else disabled].
     #[arg(long, value_name = "DIR", help_heading = "Prefix cache options")]
     pub prefix_cache_disk: Option<PathBuf>,
@@ -1483,6 +1502,12 @@ impl ServingOptions {
                 bytes.to_string(),
             ]);
         }
+        if self.prefix_cache_hugetlb {
+            options.push("--prefix-cache-hugetlb".into());
+        }
+        if self.no_prefix_cache_hugetlb {
+            options.push("--no-prefix-cache-hugetlb".into());
+        }
         if let Some(directory) = &self.prefix_cache_disk {
             options.extend([
                 "--prefix-cache-disk".into(),
@@ -1561,6 +1586,7 @@ impl ServingOptions {
                     address,
                     ca: self.prefix_cache_pool_ca.clone(),
                 }),
+                host_hugetlb: self.prefix_cache_hugetlb,
             },
             prefix_cache_background_batch_bytes: self.prefix_cache_background_batch_bytes,
             cluster_rank,
@@ -2031,6 +2057,7 @@ mod tests {
             options.prefix_cache,
             PrefixCacheOffload {
                 compression: Default::default(),
+                host_hugetlb: false,
                 memory_bytes: Some(3 << 29),
                 disk: Some(PathBuf::from("prefixes")),
                 disk_limit: Some(0),
@@ -3432,5 +3459,52 @@ mod cache_cli_tests {
             "32M",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn prefix_cache_hugetlb_flags_parse_override_and_forward() {
+        let Command::Run(default_run) = Cli::try_parse_from(["flare", "run", "model.safetensors"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected run");
+        };
+        assert!(!default_run.serving.prefix_cache_hugetlb);
+        assert!(!default_run.serving.no_prefix_cache_hugetlb);
+        assert!(!default_run.load_options().prefix_cache.host_hugetlb);
+        assert!(default_run.rank_options().is_empty());
+
+        let Command::Run(enabled) = Cli::try_parse_from([
+            "flare",
+            "run",
+            "model.safetensors",
+            "--prefix-cache-hugetlb",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected run");
+        };
+        assert!(enabled.serving.prefix_cache_hugetlb);
+        assert!(!enabled.serving.no_prefix_cache_hugetlb);
+        assert!(enabled.load_options().prefix_cache.host_hugetlb);
+        assert_eq!(enabled.rank_options(), vec!["--prefix-cache-hugetlb"]);
+
+        let Command::Run(overridden) = Cli::try_parse_from([
+            "flare",
+            "run",
+            "model.safetensors",
+            "--prefix-cache-hugetlb",
+            "--no-prefix-cache-hugetlb",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected run");
+        };
+        assert!(!overridden.serving.prefix_cache_hugetlb);
+        assert!(overridden.serving.no_prefix_cache_hugetlb);
+        assert!(!overridden.load_options().prefix_cache.host_hugetlb);
+        assert_eq!(overridden.rank_options(), vec!["--no-prefix-cache-hugetlb"]);
     }
 }

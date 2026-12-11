@@ -1608,3 +1608,81 @@ fn device_margin_bytes_follow_compression_mode_and_owner_count() {
     assert_eq!(STORE_DEVICE_MARGIN_BYTES, 6 << 20);
     assert_eq!(GPU_CODEC_STORE_DEVICE_MARGIN_BYTES, 16 << 20);
 }
+
+#[test]
+fn host_hugetlb_uses_contiguous_registered_mapping_and_full_page_table_headroom() {
+    let default_options = PrefixCacheOffload::default();
+    assert!(!default_options.host_hugetlb);
+
+    let geometry = vec![
+        crate::testing::geometry(64, &[("kv", 8192)], 8192),
+        crate::testing::geometry(64, &[("kv", 8192)], 8192),
+    ];
+    let layout = Layout::new(&geometry).unwrap();
+    let warm = 16 * layout.page_record_bytes;
+
+    let split_opts = PrefixCacheOffload {
+        memory_bytes: Some(warm),
+        ..Default::default()
+    };
+    let huge_opts = PrefixCacheOffload {
+        memory_bytes: Some(warm),
+        host_hugetlb: true,
+        ..Default::default()
+    };
+
+    let (split_dev, split_host) = split_opts
+        .headroom_with_inputs(2, &layout, inputs(1), None)
+        .unwrap();
+    let (huge_dev, huge_host) = huge_opts
+        .headroom_with_inputs(2, &layout, inputs(1), None)
+        .unwrap();
+    assert_eq!(split_host, warm);
+    assert_eq!(huge_host, warm);
+    assert_eq!(
+        split_dev,
+        warm.div_ceil(2).div_ceil(512) + STORE_DEVICE_MARGIN_BYTES
+    );
+    assert_eq!(huge_dev, warm.div_ceil(512) + STORE_DEVICE_MARGIN_BYTES);
+
+    struct RejectSplitRegistrar(crate::testing::TrackingRegistrar);
+    impl crate::HostRegistrar for RejectSplitRegistrar {
+        fn register(
+            &self,
+            context: usize,
+            address: usize,
+            bytes: usize,
+        ) -> crate::Result<Box<dyn crate::Registration>> {
+            self.0.register(context, address, bytes)
+        }
+        fn map_split(
+            &self,
+            _requests: &[(usize, i32, usize)],
+        ) -> crate::Result<Box<dyn crate::SplitMapping>> {
+            Err("split mapping must be bypassed when host_hugetlb is enabled".into())
+        }
+        fn try_map_split(
+            &self,
+            _requests: &[(usize, i32, usize)],
+        ) -> crate::Result<Option<Box<dyn crate::SplitMapping>>> {
+            Err("split mapping must be bypassed when host_hugetlb is enabled".into())
+        }
+    }
+
+    let registrar = RejectSplitRegistrar(crate::testing::TrackingRegistrar::default());
+    let Preparation::Store(prepared) = super::prepare_with_inputs(
+        &huge_opts,
+        [0; 32],
+        geometry,
+        vec![(0, 0), (1, 1)],
+        inputs(1),
+        &registrar,
+    )
+    .unwrap() else {
+        panic!("missing memory store");
+    };
+    let pool = prepared.memory_pool.as_ref().unwrap();
+    assert!(pool.registered());
+    assert!(pool.rank_parts().is_none());
+    assert_eq!(registrar.0.calls.lock().unwrap().len(), 1);
+}

@@ -185,6 +185,12 @@ pub fn map_host(bytes: usize) -> io::Result<usize> {
     Ok(ptr as usize)
 }
 
+/// Map and populate a host slab region. Explicit Linux 2 MiB hugetlb backing
+/// is unavailable on Windows and falls back directly to [`map_host`].
+pub fn map_host_with_hugetlb(bytes: usize, _use_hugetlb: bool) -> io::Result<usize> {
+    map_host(bytes)
+}
+
 /// Reports whether Linux transparent huge page faults are non-blocking; always `false` on Windows.
 pub fn thp_prefault_is_nonblocking() -> bool {
     false

@@ -149,9 +149,42 @@ enum ChunkStallCheck {
     Stalled,
 }
 
+#[cfg(target_os = "linux")]
+const HUGETLB_2MB: usize = 2 << 20;
+
+#[cfg(target_os = "linux")]
+fn align_up_2mb(bytes: usize) -> Option<usize> {
+    (bytes > 0)
+        .then(|| bytes.checked_next_multiple_of(HUGETLB_2MB))
+        .flatten()
+}
+
+#[cfg(target_os = "linux")]
+static HUGETLB_MAPPINGS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<usize, usize>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn hugetlb_mappings() -> &'static std::sync::Mutex<std::collections::HashMap<usize, usize>> {
+    HUGETLB_MAPPINGS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(target_os = "linux")]
+static WARNED_HUGETLB_FALLBACK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+fn warn_hugetlb_fallback(message: &str) {
+    if !WARNED_HUGETLB_FALLBACK.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("warning: {message}");
+    }
+}
+
 struct MappingGuard {
     ptr: *mut libc::c_void,
     bytes: usize,
+    #[cfg(target_os = "linux")]
+    hugetlb: bool,
 }
 
 impl MappingGuard {
@@ -169,7 +202,44 @@ impl MappingGuard {
         if ptr == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self { ptr, bytes })
+        Ok(Self {
+            ptr,
+            bytes,
+            #[cfg(target_os = "linux")]
+            hugetlb: false,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn try_map_hugetlb(bytes: usize) -> Option<Self> {
+        let Some(rounded) = align_up_2mb(bytes) else {
+            warn_hugetlb_fallback(&format!(
+                "2 MiB MAP_HUGETLB length rounding overflow for {bytes} bytes; falling back to standard anonymous mapping"
+            ));
+            return None;
+        };
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                rounded,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_HUGETLB | libc::MAP_HUGE_2MB,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            let error = io::Error::last_os_error();
+            warn_hugetlb_fallback(&format!(
+                "2 MiB MAP_HUGETLB mmap({rounded} bytes for requested {bytes} bytes) failed ({error}); falling back to standard anonymous mapping"
+            ));
+            return None;
+        }
+        Some(Self {
+            ptr,
+            bytes: rounded,
+            hugetlb: true,
+        })
     }
 
     fn ptr(&self) -> *mut libc::c_void {
@@ -178,6 +248,13 @@ impl MappingGuard {
 
     fn commit(self) -> usize {
         let address = self.ptr as usize;
+        #[cfg(target_os = "linux")]
+        if self.hugetlb {
+            hugetlb_mappings()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(address, self.bytes);
+        }
         std::mem::forget(self);
         address
     }
@@ -894,6 +971,38 @@ pub fn map_host(bytes: usize) -> io::Result<usize> {
     })
 }
 
+/// Map and populate a host slab region, optionally requesting explicit Linux
+/// 2 MiB `MAP_HUGETLB` pages and falling back safely to standard anonymous
+/// mappings when huge pages are unavailable or unsupported.
+pub fn map_host_with_hugetlb(bytes: usize, use_hugetlb: bool) -> io::Result<usize> {
+    if bytes == 0 {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    #[cfg(target_os = "linux")]
+    if use_hugetlb {
+        if let Some(guard) = MappingGuard::try_map_hugetlb(bytes) {
+            match populate_chunks(
+                guard.ptr().cast::<u8>(),
+                guard.bytes,
+                POPULATE_CHUNK_BYTES,
+                HUGETLB_2MB,
+            ) {
+                Ok(()) => return Ok(guard.commit()),
+                Err(error) => {
+                    let mapped = guard.bytes;
+                    drop(guard);
+                    warn_hugetlb_fallback(&format!(
+                        "2 MiB MAP_HUGETLB population ({mapped} bytes for requested {bytes} bytes) failed ({error}); falling back to standard anonymous mapping"
+                    ));
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = use_hugetlb;
+    map_host(bytes)
+}
+
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn population_mode_allows_nonblocking_thp_prefault(mode: PopulationMode) -> bool {
     matches!(
@@ -967,14 +1076,30 @@ pub unsafe fn advise_hugepage_if_nonblocking(address: usize, bytes: usize, share
     }
 }
 
+unsafe fn unmap_host_checked(address: usize, bytes: usize) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    let actual_bytes = hugetlb_mappings()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&address)
+        .unwrap_or(bytes);
+    #[cfg(not(target_os = "linux"))]
+    let actual_bytes = bytes;
+    let rc = unsafe { libc::munmap(address as *mut _, actual_bytes) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// # Safety
 ///
-/// `address` and `bytes` must describe a mapping made by `map_host` that nothing else
-/// references any longer, such as one the driver has already unregistered.
+/// `address` and `bytes` must describe a mapping made by `map_host` or
+/// `map_host_with_hugetlb` that nothing else references any longer, such as one
+/// the driver has already unregistered.
 pub unsafe fn unmap_host(address: usize, bytes: usize) {
-    unsafe {
-        libc::munmap(address as *mut _, bytes);
-    }
+    let _ = unsafe { unmap_host_checked(address, bytes) };
 }
 
 /// Free bytes on the filesystem holding `path`.
@@ -2595,5 +2720,67 @@ VmFlags: rd wr mr mw me ac hg sd
         assert!(live > 0);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn map_host_with_hugetlb_rejects_zero_and_round_trips_both_modes() {
+        assert_eq!(
+            map_host_with_hugetlb(0, false).unwrap_err().raw_os_error(),
+            Some(libc::EINVAL)
+        );
+        assert_eq!(
+            map_host_with_hugetlb(0, true).unwrap_err().raw_os_error(),
+            Some(libc::EINVAL)
+        );
+        for bytes in [64usize << 10, 3usize << 20] {
+            for use_hugetlb in [false, true] {
+                let addr = map_host_with_hugetlb(bytes, use_hugetlb).unwrap();
+                let slice = unsafe { std::slice::from_raw_parts_mut(addr as *mut u8, bytes) };
+                assert_eq!(slice[0], 0);
+                assert_eq!(slice[bytes - 1], 0);
+                slice[0] = 0x5A;
+                slice[bytes - 1] = 0xA5;
+                unsafe { unmap_host_checked(addr, bytes) }.unwrap();
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn host_hugetlb_alignment_tracking_and_unmap_cleanup() {
+        assert_eq!(align_up_2mb(0), None);
+        assert_eq!(align_up_2mb(4096), Some(HUGETLB_2MB));
+        assert_eq!(align_up_2mb(HUGETLB_2MB), Some(HUGETLB_2MB));
+        assert_eq!(align_up_2mb(HUGETLB_2MB + 4096), Some(2 * HUGETLB_2MB));
+        assert_eq!(align_up_2mb(usize::MAX), None);
+
+        for bytes in [64usize << 10, 3usize << 20] {
+            let std_addr = map_host_with_hugetlb(bytes, false).unwrap();
+            assert!(
+                !hugetlb_mappings()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&std_addr)
+            );
+            unsafe { unmap_host_checked(std_addr, bytes) }.unwrap();
+
+            let huge_addr = map_host_with_hugetlb(bytes, true).unwrap();
+            let tracked = hugetlb_mappings()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&huge_addr)
+                .copied();
+            if let Some(rounded) = tracked {
+                assert_eq!(rounded, align_up_2mb(bytes).unwrap());
+                assert_eq!(huge_addr % HUGETLB_2MB, 0);
+            }
+            unsafe { unmap_host_checked(huge_addr, bytes) }.unwrap();
+            assert!(
+                !hugetlb_mappings()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&huge_addr)
+            );
+        }
     }
 }

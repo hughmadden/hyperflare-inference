@@ -196,6 +196,9 @@ mod tests {
         assert_eq!(revision(0x290110de, 10, 0), "gb100");
         assert_eq!(revision(0x220410de, 8, 6), "ga102");
         assert_eq!(revision(0x248410de, 8, 6), "ga104");
+        assert_eq!(revision(0x268410de, 8, 9), "ad102");
+        assert_eq!(revision(0x268510de, 8, 9), "ad102");
+        assert_eq!(revision(0x26b110de, 8, 9), "ad102");
     }
 
     #[test]
@@ -208,6 +211,7 @@ mod tests {
         assert_eq!(revision(0x233010de, 9, 0), "sm90");
         assert_eq!(revision(0x29ff10de, 10, 0), "sm100");
         assert_eq!(revision(0, 8, 7), "ga10b");
+        assert_eq!(revision(0, 8, 9), "sm89");
         assert_eq!(revision(0, 11, 0), "gb10b");
         assert_eq!(revision(0x24ff10de, 8, 6), "sm86");
     }
@@ -217,8 +221,10 @@ mod tests {
         // Compute capability 12.0 covers several dies, so the signed identity decides.
         assert_eq!(core_revision("gb203", 12, 0), "gb203");
         assert_eq!(core_revision("ga104", 8, 6), "ga104");
+        assert_eq!(core_revision("ad102", 8, 9), "ad102");
         // A legacy core records no device identity and keeps the capability fallback.
         assert_eq!(core_revision("", 12, 0), "gb202");
+        assert_eq!(core_revision("", 8, 9), "sm89");
         assert_eq!(core_revision("", 11, 0), "gb10b");
         assert_eq!(core_revision("sm120", 9, 0), "sm90");
     }
@@ -240,6 +246,7 @@ mod tests {
         assert!(is_integrated_revision("ga10b"));
         assert!(!is_integrated_revision("gb202"));
         assert!(!is_integrated_revision("gb300"));
+        assert!(!is_integrated_revision("ad102"));
     }
 
     #[test]

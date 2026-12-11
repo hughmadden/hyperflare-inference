@@ -160,8 +160,19 @@ pub(crate) struct Memory {
 impl SlabPool {
     /// Map equal, page-record-sized slots.
     pub fn new(page_bytes: u64, count: usize, intake_slots: usize) -> Result<Self> {
+        Self::new_with_hugetlb(page_bytes, count, intake_slots, false)
+    }
+
+    /// Map equal, page-record-sized slots, optionally requesting explicit Linux
+    /// 2 MiB `MAP_HUGETLB` backing with safe fallback to standard mappings.
+    pub fn new_with_hugetlb(
+        page_bytes: u64,
+        count: usize,
+        intake_slots: usize,
+        use_hugetlb: bool,
+    ) -> Result<Self> {
         let mapping_bytes = region_bytes(page_bytes, count)?;
-        let base = flare_eos::map_host(mapping_bytes)
+        let base = flare_eos::map_host_with_hugetlb(mapping_bytes, use_hugetlb)
             .map_err(|error| invalid(format!("allocate host slots: {error}")))?;
         Ok(Self {
             memory: Arc::new(Memory {
@@ -179,10 +190,22 @@ impl SlabPool {
 
     /// Round a warm budget down to whole slots.
     pub fn sized(layout: &Layout, bytes: u64, intake_slots: usize) -> Result<Self> {
-        Self::new(
+        Self::sized_with_hugetlb(layout, bytes, intake_slots, false)
+    }
+
+    /// Round a warm budget down to whole slots, optionally requesting explicit
+    /// Linux 2 MiB `MAP_HUGETLB` backing with safe fallback.
+    pub fn sized_with_hugetlb(
+        layout: &Layout,
+        bytes: u64,
+        intake_slots: usize,
+        use_hugetlb: bool,
+    ) -> Result<Self> {
+        Self::new_with_hugetlb(
             layout.page_record_bytes,
             slot_count(layout, bytes),
             intake_slots,
+            use_hugetlb,
         )
     }
 
@@ -640,6 +663,20 @@ mod tests {
         assert!(SlabPool::new(4000, 1, 0).is_err());
         assert!(SlabPool::new(0, 1, 0).is_err());
         assert!(SlabPool::new(8192, usize::MAX, 0).is_err());
+    }
+
+    #[test]
+    fn hugetlb_slab_constructors_allocate_and_round_trip_safely() {
+        let layout = Layout::new(&[geometry(64, &[("kv", 8192)], 4096)]).unwrap();
+        for use_hugetlb in [false, true] {
+            let mut pool = SlabPool::sized_with_hugetlb(&layout, 4 * 8192, 0, use_hugetlb).unwrap();
+            assert_eq!(pool.slot_count(), 4);
+            assert_eq!(pool.bytes(), 4 * 8192);
+            let slot = pool.allocate_page().unwrap();
+            pool.page_mut(slot).fill(0x5C);
+            assert!(pool.page(slot).iter().all(|&b| b == 0x5C));
+            pool.release_page(slot);
+        }
     }
 
     #[test]

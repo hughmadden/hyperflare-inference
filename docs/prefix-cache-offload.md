@@ -311,16 +311,33 @@ in `CompositeStore`.
 ### 2.5 Transfers, slabs, and record files
 
 `Transfers` (`helios/src/offload/transfer.rs`) runs one thread per rank on a
-lowest-priority stream with a blocking-sync event, expanding page/slot IDs into
-addresses off the worker thread, sorting and coalescing adjacent contiguous
+lowest-priority stream with a blocking-sync event, using a bounded per-rank
+priority queue (`QUEUE_DEPTH = 16`). Up to two inbound restores
+(`Direction::In`) can pass a queued outbound capture (`Direction::Out`)
+before its turn. Both directions keep FIFO order. Each rank expands page/slot IDs
+into addresses off the worker thread, sorts and coalesces adjacent contiguous
 `(source, destination)` raw-path descriptors up to the active batch byte limit
-(codec jobs bypass descriptor coalescing), and submitting `cuMemcpyBatchAsync`
+(codec jobs bypass descriptor coalescing), and submits `cuMemcpyBatchAsync`
 batches capped at **16 MiB and 4,096 entries** (driver bindings and CUDA < 13.0
-per-entry `cuMemcpyAsync` fallback live in `helios/src/cuda.rs`). Failures
-report only after stream synchronization.
+per-entry `cuMemcpyAsync` fallback live in `helios/src/cuda.rs`). When
+`CopyEngineGate` is active on single-host peer-access topologies, inbound
+(`OffloadPriority::Urgent`) copies batch up to **64 MiB**
+(`INBOUND_GATE_TURN_BYTES`) inside one offload lease before synchronizing and
+yielding back to peer-copy graphs. Before extending a lease the worker
+checks whether a fresh transfer would have to wait and releases the lease
+if the gate would block it. Outbound
+(`OffloadPriority::Background`) copies synchronize and release their lease
+after each background quantum (`--prefix-cache-background-batch-bytes`, default
+`4 MiB`). Errors and drops drain the stream before releasing an active lease,
+and failures report only after stream synchronization.
 
 Transfers use 64-page windows plus the multi-slot row from one startup-mapped
-anonymous slab pool (`eos::map_host`). On Linux, `eos::map_host` inspects
+anonymous slab pool (`eos::map_host_with_hugetlb`). When
+`--prefix-cache-hugetlb` (`[prefix_cache] host_hugetlb = true`) is set on
+Linux, `eos::map_host_with_hugetlb` requests 2 MiB-aligned `MAP_HUGETLB |
+MAP_HUGE_2MB` mappings, tracks the rounded length for `munmap`, and falls back
+with one stderr warning to the standard anonymous mapping if huge pages are
+unavailable or fail to populate; otherwise `eos::map_host` inspects
 `/sys/kernel/mm/transparent_hugepage/{enabled,defrag,hpage_pmd_size}` to avoid
 synchronous compaction stalls—advising `MADV_HUGEPAGE` upfront under
 `defer`/`never`, skipping advice under `always` + `madvise`/`defer+madvise`, and
@@ -352,12 +369,14 @@ contiguous VMA before CUDA registration.
   freeing memory under active DMA.
 - **NUMA split pool vs registered pool.** Because `cuMemHostRegister` maps host
   memory into every GPU's page tables (1:512 device memory cost), standalone
-  memory-only stores without disk or pool split slabs per rank via `cuMemCreate`
-  on each device's nearest host NUMA node, restricting `cuMemSetAccess` to that
-  rank's GPU and host (falling back to a registered anonymous mapping where
-  `HOST_NUMA` VMM is unsupported, such as Windows WDDM and integrated Tegra
-  GPUs). Composite and disk stores use one registered mapping so CPU disk
-  threads read whole records.
+  memory-only stores without disk, pool, or explicit `--prefix-cache-hugetlb`
+  split slabs per rank via `cuMemCreate` on each device's nearest host NUMA
+  node, restricting `cuMemSetAccess` to that rank's GPU and host (falling back
+  to a registered anonymous mapping where `HOST_NUMA` VMM is unsupported, such
+  as Windows WDDM and integrated Tegra GPUs). Composite, disk, and explicit
+  `--prefix-cache-hugetlb` stores use one registered mapping so CPU disk
+  threads read whole records or explicit 2 MiB `MAP_HUGETLB` mappings back the
+  slab.
 - **Record files and disk I/O.** Files live at
   `<directory>/<identity prefix>-<layout fingerprint>/<consumed:016x>-<digest:032x>.ckpt`.
   Header layouts (v1–v3 raw, v4 packed), replication/role flags, checksum
@@ -610,7 +629,7 @@ Section 4 isolation thresholds hold for derived defaults. Non-obvious rules:
   in-flight writes) and memory evicts only durable records.
 - Slab allocation never blocks; unsatisfiable allocations fail their job.
 - The model stream never waits on offload; the worker waits only for a bounded
-  in-flight offload batch (at most 16 MiB for inbound H2D restores or the
+  in-flight offload batch (at most 64 MiB per inbound H2D turn or the
   configured 1M..=16M quantum, default 4 MiB, for gated outbound D2H captures,
   or one unit for GPU-codec pages or rows exceeding that quantum) to drain
   before launching a gated peer-access graph. If a gated

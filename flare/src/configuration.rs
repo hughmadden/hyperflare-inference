@@ -63,6 +63,7 @@ pub struct PrefixCache {
     pub max_age: Option<String>,
     pub compression: Option<String>,
     pub background_batch_bytes: Option<String>,
+    pub host_hugetlb: Option<bool>,
 }
 
 /// `[roce]`: which of this host's RDMA devices multi-host serving, core distribution, agent

@@ -81,6 +81,9 @@ pub struct PrefixCacheOffload {
     pub max_age: Duration,
     /// Pool manager through which this instance shares prefix checkpoints.
     pub pool: Option<PoolOptions>,
+    /// Request Linux 2 MiB `MAP_HUGETLB` backing for host slab mappings,
+    /// falling back safely to standard anonymous mappings when unavailable.
+    pub host_hugetlb: bool,
 }
 
 impl PrefixCacheOffload {
@@ -204,7 +207,7 @@ impl PrefixCacheOffload {
             .checked_add(intake)
             .ok_or("prefix cache host memory overflows the device budget")?;
         let pinned = memory - input_memory_bytes(memory, inputs.input_staging != 0);
-        let mapped = if disk || self.pool.is_some() {
+        let mapped = if disk || self.pool.is_some() || self.host_hugetlb {
             pinned + intake
         } else {
             (pinned + intake).div_ceil(ranks.max(1) as u64)
@@ -786,6 +789,7 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
         let split = if directory.is_none()
             && effective.pool.is_none()
             && effective.compression == KvCompression::Off
+            && !effective.host_hugetlb
         {
             on_step(&format!("allocating {size_label} split host slab"));
             let started = Instant::now();
@@ -802,7 +806,12 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
             None => {
                 on_step(&format!("populating {size_label} host slab"));
                 let started = Instant::now();
-                let mut pool = slab::SlabPool::sized(&layout, bytes, intake)?;
+                let mut pool = slab::SlabPool::sized_with_hugetlb(
+                    &layout,
+                    bytes,
+                    intake,
+                    effective.host_hugetlb,
+                )?;
                 timings.slab_populate = Some(started.elapsed());
                 on_step(&format!("registering {size_label} host slab with CUDA"));
                 let started = Instant::now();

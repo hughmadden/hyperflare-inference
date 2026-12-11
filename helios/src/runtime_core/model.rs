@@ -3140,6 +3140,7 @@ mod tests {
             crate::offload::PrefixCacheOffload {
                 compression: Default::default(),
                 memory_bytes: Some(0),
+                host_hugetlb: false,
                 disk: Some("unopened-prefix-cache".into()),
                 disk_limit: Some(0),
                 drain_on_shutdown: Default::default(),

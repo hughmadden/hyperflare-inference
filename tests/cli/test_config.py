@@ -125,6 +125,13 @@ def test_prefix_cache_settings_validate(tmp_path):
         with pytest.raises(UsageError, match="background_batch_bytes"):
             load(tmp_path, f'[prefix_cache]\nbackground_batch_bytes="{value}"\n')
 
+    assert configuration.get("prefix_cache.host_hugetlb") == Setting(False, "default")
+    assert load(tmp_path, "[prefix_cache]\nhost_hugetlb = true\n").get("prefix_cache.host_hugetlb") == Setting(True, "[prefix_cache]")
+    assert load(tmp_path, "[prefix_cache]\nhost_hugetlb = false\n").get("prefix_cache.host_hugetlb") == Setting(False, "[prefix_cache]")
+    for literal in ('"true"', "1"):
+        with pytest.raises(UsageError, match="host_hugetlb in .* must be bool"):
+            load(tmp_path, f"[prefix_cache]\nhost_hugetlb = {literal}\n")
+
 
 def test_recipe_supplies_concurrency_when_the_file_is_silent(tmp_path):
     configuration = load(tmp_path, "[server]\nport = 8001\n")
@@ -360,6 +367,7 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("memory", "kv_cache_extend"): '"auto"',
         ("prefix_cache", "memory"): '"2G"',
         ("prefix_cache", "background_batch_bytes"): '"8M"',
+        ("prefix_cache", "host_hugetlb"): "true",
         ("prefix_cache", "disk_limit"): '"10G"',
         ("prefix_cache", "drain_on_shutdown"): '"30s"',
         ("prefix_cache", "max_age"): '"2h"',

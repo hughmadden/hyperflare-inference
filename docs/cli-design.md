@@ -238,7 +238,10 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   [tiered prefix cache offload](prefix-cache-offload.md) and
   `flare-cli/src/cli.rs` for `--lossless-kv-compression off|cpu|gpu`,
   `--prefix-cache-memory`, `--prefix-cache-background-batch-bytes` (`1M..=16M`,
-  default `4M`), `--prefix-cache-disk`, `--prefix-cache-disk-limit`,
+  default `4M`), `--prefix-cache-hugetlb` / `--no-prefix-cache-hugetlb` (Linux
+  2 MiB `MAP_HUGETLB` host slab mappings with fallback to standard anonymous
+  mappings; default `prefix_cache.host_hugetlb`, else off),
+  `--prefix-cache-disk`, `--prefix-cache-disk-limit`,
   `--prefix-cache-max-age`, and `--prefix-cache-drain-on-shutdown[=VAL]` (bare
   means `on`; value requires `=`). `--prefix-cache-pool ADDRESS` accepts
   `unix:PATH`, `HOST:PORT`, or `tls:HOST:PORT` (bracketed IPv6);
@@ -417,7 +420,7 @@ below; additional optional keys are accepted when added manually:
 | `[defaults]` | `model`, `max_concurrency` | — |
 | `[preparation]` | `compile_workers`, `autotune_effort` | `checkpoint_token_file` |
 | `[memory]` | `reserve` | `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`), `kv_cache_extend` (`off`, `auto`, `ram`, `512k`, `2M`) |
-| `[prefix_cache]` | *(omitted)* | `memory`, `background_batch_bytes` (`1M..=16M`), `disk_limit`, `drain_on_shutdown`, `max_age`, `compression` (`deny_unknown_fields` in native Flare) |
+| `[prefix_cache]` | *(omitted)* | `memory`, `background_batch_bytes` (`1M..=16M`), `host_hugetlb` (bool, default `false`), `disk_limit`, `drain_on_shutdown`, `max_age`, `compression` (`deny_unknown_fields` in native Flare) |
 | `[models.<name>]` | *(omitted)* | `max_concurrency` |
 | `[paths]` | `hub_cache`, `kernel_cache`, `core_cache`, `export_staging`, `cuda` | `prefix_cache` (and alias `package_cache` only when `core_cache` is absent) |
 | `[roce]` | *(omitted)* | `devices` (at most 4 RDMA device names; absent: every eligible device), `traffic_class` (`0..=255`, DSCP << 2 \| ECN; absent: 0) (`deny_unknown_fields` in native Flare) |
