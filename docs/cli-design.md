@@ -204,11 +204,14 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   `Capacity::DEVICE_POOL` per GPU; `--pool-ram` caps pinned
   `Execution.async_transfers` per host (split evenly across local discrete
   ranks). Both accept `0`, size (`12G`), reserve (`-8G`), or fraction (`0.25`)
-  and are ignored when undeclared. `--kv-cache-extend off|auto|ram|<TOKENS>`
+  and are ignored when undeclared. `--kv-cache-extend off|auto|ram|TOKENS|DEVICE:TOTAL`
   (for example `512k`, `2M`; default `off`, or `[memory] kv_cache_extend`)
   extends online `KV_PAGES` beyond device VRAM via host-backed CUDA VMM (`[0,
   device_pages)` in device VRAM and `[device_pages, total_pages)` in host RAM,
-  with parked continuation snapshots aliasing the host tail). On cores with
+  with parked continuation snapshots aliasing the host tail). To fix both
+  tiers, use `DEVICE:TOTAL` with counts in logical tokens. For instance,
+  `512k:2M` places the first 512,000 tokens in device memory and supplies
+  2,000,000 tokens overall, rounding each count up to a page. On cores with
   `Capacity::DEVICE_POOL`, non-`off` modes reserve a device VRAM L0 floor
   (clamped to half the surplus above `DEVICE_POOL`'s minimum when host VMM and
   free host RAM are available); `auto` uses up to half of remaining free host

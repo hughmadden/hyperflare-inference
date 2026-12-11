@@ -67,6 +67,25 @@ pub enum KvCacheExtend {
     /// (for example `512k`, `2M`, `4M`). Fails startup if the prepared virtual
     /// extent, `--kv-cache-limit`, or available host RAM cannot satisfy the target.
     Tokens(NonZeroU64),
+    /// Pin both the VRAM tier boundary and total capacity in logical tokens.
+    /// Round each up to a whole page. The host tier must contain at least one page.
+    Tiered { device: NonZeroU64, total: NonZeroU64 },
+}
+
+impl KvCacheExtend {
+    pub(super) fn target_tokens(self) -> Option<NonZeroU64> {
+        match self {
+            Self::Tokens(total) | Self::Tiered { total, .. } => Some(total),
+            _ => None,
+        }
+    }
+
+    pub(super) fn device_tokens(self) -> Option<NonZeroU64> {
+        match self {
+            Self::Tiered { device, .. } => Some(device),
+            _ => None,
+        }
+    }
 }
 
 impl FromStr for KvCacheExtend {
@@ -75,7 +94,7 @@ impl FromStr for KvCacheExtend {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         let trimmed = value.trim();
         let invalid = || {
-            "KV cache extend must be off, auto, ram, or a positive token count (512k, 2M)"
+            "KV cache extend must be off, auto, ram, TOKENS, or DEVICE:TOTAL (512k:2M)"
                 .to_owned()
         };
         match trimmed.to_ascii_lowercase().as_str() {
@@ -84,6 +103,18 @@ impl FromStr for KvCacheExtend {
             "ram" => return Ok(Self::Ram),
             "" => return Err(invalid()),
             _ => {}
+        }
+        if let Some((left, right)) = trimmed.split_once(':') {
+            if right.contains(':') {
+                return Err(invalid());
+            }
+            let (Self::Tokens(device), Self::Tokens(total)) = (left.parse()?, right.parse()?) else {
+                return Err(invalid());
+            };
+            if device >= total {
+                return Err("KV DEVICE:TOTAL requires a smaller device tier than total".into());
+            }
+            return Ok(Self::Tiered { device, total });
         }
         let (digits, multiplier) = match trimmed.as_bytes().last().copied() {
             Some(b'k' | b'K') => (&trimmed[..trimmed.len() - 1], 1_000u64),
@@ -110,6 +141,9 @@ impl fmt::Display for KvCacheExtend {
             Self::Off => f.write_str("off"),
             Self::Auto => f.write_str("auto"),
             Self::Ram => f.write_str("ram"),
+            Self::Tiered { device, total } => {
+                write!(f, "{}:{}", Self::Tokens(*device), Self::Tokens(*total))
+            }
             Self::Tokens(tokens) => {
                 let n = tokens.get();
                 if n.is_multiple_of(1_000_000) {
@@ -350,6 +384,10 @@ mod tests {
             ("OFF", KvCacheExtend::Off),
             ("auto", KvCacheExtend::Auto),
             ("ram", KvCacheExtend::Ram),
+            ("512k:2M", KvCacheExtend::Tiered {
+                device: NonZeroU64::new(512_000).unwrap(),
+                total: NonZeroU64::new(2_000_000).unwrap(),
+            }),
             ("512k", KvCacheExtend::Tokens(NonZeroU64::new(512_000).unwrap())),
             ("2M", KvCacheExtend::Tokens(NonZeroU64::new(2_000_000).unwrap())),
             ("250000", KvCacheExtend::Tokens(NonZeroU64::new(250_000).unwrap())),
@@ -359,7 +397,8 @@ mod tests {
             assert_eq!(parsed, expected);
             assert_eq!(parsed.to_string().parse::<KvCacheExtend>().unwrap(), parsed);
         }
-        for invalid in ["", "0", "0k", "0M", "-1M", "1.5M", "2G", "disk", "k", "M", "99999999999999999999M"] {
+        for invalid in ["", "0", "0k", "0M", "-1M", "1.5M", "2G", "disk", "k", "M", "99999999999999999999M",
+                        "0:1M", "2M:1M", "2M:2M", "auto:2M", "1:ram", "1:2:3", "1:", ":1"] {
             assert!(invalid.parse::<KvCacheExtend>().is_err(), "{invalid}");
         }
     }

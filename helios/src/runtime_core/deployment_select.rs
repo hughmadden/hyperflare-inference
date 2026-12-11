@@ -1559,16 +1559,18 @@ fn check_deployment_feasibility(
         .filter(|d| d.integrated)
         .count();
     let any_integrated = integrated_count > 0;
-    if options.kv_cache_extend == KvCacheExtend::Ram && any_integrated {
+    if (options.kv_cache_extend == KvCacheExtend::Ram
+        || options.kv_cache_extend.device_tokens().is_some()) && any_integrated {
         return Ok(Feasibility::Infeasible {
             scope: InfeasibilityScope::Host,
             reason: format!(
-                "{host_prefix}--kv-cache-extend ram requires discrete GPUs with host-backed CUDA VMM support"
+                "{host_prefix}--kv-cache-extend {} requires discrete GPUs with host-backed CUDA VMM support",
+                options.kv_cache_extend
             ),
         });
     }
     let active = cap.effective_active(options);
-    if let KvCacheExtend::Tokens(target_tokens) = options.kv_cache_extend {
+    if let Some(target_tokens) = options.kv_cache_extend.target_tokens() {
         let logical_page_tokens = cap.logical_page_tokens.max(1);
         let target_pages = target_tokens.get().div_ceil(logical_page_tokens);
         let virtual_pages = selected_ranks
@@ -1784,7 +1786,7 @@ fn check_deployment_feasibility(
                     reason,
                 });
             }
-            if let KvCacheExtend::Tokens(target_tokens) = options.kv_cache_extend
+            if let Some(target_tokens) = options.kv_cache_extend.target_tokens()
                 && !rank.kv_planes.is_empty()
             {
                 let target_kv_bytes = target_kv_bytes_for_tokens(
@@ -2010,7 +2012,7 @@ fn check_deployment_feasibility(
                 reason,
             });
         }
-        if let KvCacheExtend::Tokens(target_tokens) = options.kv_cache_extend
+        if let Some(target_tokens) = options.kv_cache_extend.target_tokens()
             && host_ram.total > 0
             && !rank.kv_planes.is_empty()
         {
@@ -2027,6 +2029,25 @@ fn check_deployment_feasibility(
                 .free
                 .saturating_sub(total_host_required)
                 / (discrete_ranks.max(1) as u64);
+            if let Some(device_tokens) = options.kv_cache_extend.device_tokens() {
+                let device_bytes = target_kv_bytes_for_tokens(
+                    rank, cap.logical_page_tokens.max(1), device_tokens,
+                )?;
+                if device_bytes > max_vram_for_kv || target_kv_bytes.saturating_sub(device_bytes) > host_per_rank {
+                    return Ok(Feasibility::Infeasible {
+                        scope: if device_bytes > max_vram_for_kv {
+                            InfeasibilityScope::Device
+                        } else {
+                            InfeasibilityScope::Host
+                        },
+                        reason: format!(
+                            "rank {} cannot fit the requested KV split {} in {} VRAM and {} host RAM",
+                            rank.rank, options.kv_cache_extend, format_gib(max_vram_for_kv),
+                            format_gib(host_per_rank),
+                        ),
+                    });
+                }
+            }
             if max_vram_for_kv.saturating_add(host_per_rank) < target_kv_bytes {
                 return Ok(Feasibility::Infeasible {
                     scope: InfeasibilityScope::Host,

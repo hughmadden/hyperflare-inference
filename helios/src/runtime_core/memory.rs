@@ -27,6 +27,9 @@ pub(super) const HEADROOM_BYTES: u64 = 64 << 20;
 pub const DEFAULT_KV_TARGET: u64 = 128 * 1024;
 
 pub(super) fn preferred_kv_tokens(options: &LoadOptions, has_device_pool: bool) -> Option<u64> {
+    if let Some(device) = options.kv_cache_extend.device_tokens() {
+        return Some(device.get());
+    }
     match options.kv_cache_limit {
         KvCacheLimit::Tokens(tokens) => Some(tokens.get()),
         _ if has_device_pool && options.pool_vram_limit.is_none() => Some(DEFAULT_KV_TARGET),
@@ -726,6 +729,32 @@ pub(super) struct PageLimit {
     pub(super) maximum: u64,
 }
 
+/// A paired rank group may have more free VRAM than its peer. Constrain the
+/// resident pages without reducing the prepared address space or the total limit.
+fn resident_limit(
+    extend: KvCacheExtend,
+    ceiling: Option<PageLimit>,
+    minimum: u64,
+    page_tokens: u64,
+    extent: u64,
+) -> Result<Option<PageLimit>> {
+    let KvCacheExtend::Tiered { device, total } = extend else {
+        return Ok(ceiling);
+    };
+    if page_tokens == 0 || extent == 0 {
+        return Err(invalid("a fixed KV split requires a paged cache"));
+    }
+    let pages = device.get().div_ceil(page_tokens);
+    let end = total.get().div_ceil(page_tokens);
+    let maximum = ceiling.map_or(extent, |limit| extent.min(limit.maximum));
+    if pages < minimum || pages >= end || end > maximum {
+        return Err(invalid(format!(
+            "KV split {extend} rounds to {pages} device and {end} total pages. Require at least {minimum} device pages, at least one host page and at most {maximum} total pages"
+        )));
+    }
+    Ok(Some(PageLimit { minimum: pages, maximum: pages }))
+}
+
 pub(super) fn max_sequence_pages(context: NonZeroU64, page_tokens: usize) -> Result<NonZeroU64> {
     let page_tokens = NonZeroU64::new(page_tokens as u64)
         .ok_or_else(|| invalid("model requires a positive cache page size"))?;
@@ -810,6 +839,12 @@ pub(super) fn online_l0_reserve_pages(input: OnlineL0Reserve) -> Result<u64> {
     let minimum = minimum_kv_pages(input.active, input.physical_page_tokens, input.ceiling)?;
     if input.extend == KvCacheExtend::Off || !input.eligible {
         return Ok(minimum);
+    }
+    if input.extend.device_tokens().is_some() {
+        let limit = resident_limit(
+            input.extend, input.ceiling, minimum, input.logical_page_tokens, input.virtual_pages,
+        )?;
+        return Ok(limit.map_or(minimum, |limit| limit.minimum));
     }
     let context_pages = input
         .context
@@ -950,6 +985,12 @@ pub(super) fn plan_host_kv_extension(
     if extend == KvCacheExtend::Off || cores.is_empty() {
         return Ok(unchanged);
     }
+    if let KvCacheExtend::Tiered { device, total } = extend {
+        if page_tokens == 0 || device.get().div_ceil(page_tokens) != device_pages
+            || total.get().div_ceil(page_tokens) <= device_pages {
+            return Err(invalid(format!("cannot maintain the requested KV tier boundary {extend}")));
+        }
+    }
     let max_pages = ceiling.map_or(virtual_pages, |limit| limit.maximum.min(virtual_pages));
     let ranks = local_ranks.max(1) as u64;
     let pt_readers = kv_pt_readers.max(1);
@@ -1027,7 +1068,7 @@ pub(super) fn plan_host_kv_extension(
             };
             (low, lim)
         }
-        KvCacheExtend::Tokens(target_tokens) => {
+        KvCacheExtend::Tokens(target_tokens) | KvCacheExtend::Tiered { total: target_tokens, .. } => {
             let target_pages = target_tokens.get().div_ceil(page_tokens);
             if let Some(limit) = ceiling
                 && target_pages > limit.maximum
@@ -1740,6 +1781,9 @@ pub(super) fn capacities(
             )));
         }
     }
+    if minimum_pages == maximum_pages && !fits(execution, minimum_pages) {
+        return Err(invalid("fixed KV capacity leaves insufficient capture memory"));
+    }
     let (mut low, mut high) = (minimum_pages, maximum_pages);
     while low < high {
         let mid = low + (high - low).div_ceil(2);
@@ -2011,6 +2055,9 @@ impl NativeModel {
                 let page_width = NonZeroU64::new(contract.cache.page_tokens as u64)
                     .ok_or_else(|| invalid("model requires a positive logical KV page size"))?
                     .get();
+                let minimum_pages = resident_limit(
+                    options.kv_cache_extend, ceiling, minimum_pages, page_width, extent,
+                )?.map_or(minimum_pages, |limit| limit.minimum);
                 let preferred_tokens = preferred_kv_tokens(options, !device_pool_names.is_empty());
                 let target_pages = preferred_tokens
                     .map_or(minimum_pages, |tokens| tokens.div_ceil(page_width))
@@ -2400,14 +2447,16 @@ impl NativeModel {
                 let kv_share = match options.kv_cache_extend {
                     KvCacheExtend::Off => unreachable!("guarded by kv_cache_extend != Off"),
                     KvCacheExtend::Auto | KvCacheExtend::Ram => discrete_avail / 2,
-                    KvCacheExtend::Tokens(target_tokens) => {
+                    KvCacheExtend::Tokens(target_tokens) | KvCacheExtend::Tiered { total: target_tokens, .. } => {
                         let max_pages =
                             ceiling.map_or(extent, |limit| limit.maximum.min(extent));
                         let target_pages = target_tokens.get().div_ceil(page_width).min(max_pages);
+                        let device_floor = options.kv_cache_extend.device_tokens()
+                            .map_or(minimum_pages, |n| n.get().div_ceil(page_width));
                         let mut per_rank_need = 0u64;
                         for core in cores.iter() {
                             per_rank_need = per_rank_need
-                                .max(host_tier_kv_bytes(core, minimum_pages, target_pages)?);
+                                .max(host_tier_kv_bytes(core, device_floor, target_pages)?);
                         }
                         per_rank_need
                             .saturating_mul(discrete_ranks as u64)
@@ -2736,13 +2785,16 @@ impl NativeModel {
         let capture_reserve = |rank: usize, pages: u64| -> Option<u64> {
             capture_cost(self.ranks[rank].integrated, pages, host_growth)
         };
+        let device_limit = resident_limit(
+            options.kv_cache_extend, ceiling, minimum_pages, page_width, extent,
+        )?;
         let (mut local_rows, mut local_device_pages, _) = capacities(
             cores,
             &available,
             active as u64,
             width,
             page_tokens,
-            ceiling,
+            device_limit,
             capture_reserve,
         )?;
         let execution = 1 + active as u64 * width;
@@ -2812,7 +2864,7 @@ impl NativeModel {
                     active as u64,
                     width,
                     page_tokens,
-                    ceiling,
+                    device_limit,
                     capture_reserve,
                 ) {
                     local_rows = adj_rows;
@@ -2831,7 +2883,7 @@ impl NativeModel {
                         kv_pt_readers,
                         host_vmm_supported,
                     )?;
-                } else if let KvCacheExtend::Tokens(target_tokens) = options.kv_cache_extend {
+                } else if let Some(target_tokens) = options.kv_cache_extend.target_tokens() {
                     return Err(invalid(format!(
                         "--kv-cache-extend {target_tokens} requires {} MiB of GPU page-table \
                          VRAM for host-backed KV mappings, leaving insufficient VRAM for minimum device KV",
@@ -2868,6 +2920,12 @@ impl NativeModel {
         let (rows, pages) = agree.caches((local_rows, local_pages))?;
         let local_device_pages = host_kv_plan.device_pages.min(pages);
         let cluster_device_pages = agree.device_pages(local_device_pages)?.min(pages);
+        if let KvCacheExtend::Tiered { device, total } = options.kv_cache_extend {
+            if cluster_device_pages != device.get().div_ceil(page_width)
+                || pages != total.get().div_ceil(page_width) {
+                return Err(invalid("rank agreement changed the explicit KV tier boundary"));
+            }
+        }
         let limiting = if let Some(host_limit) =
             host_kv_plan.limiting.filter(|_| local_device_pages < pages)
         {
@@ -4998,6 +5056,30 @@ SwapTotal:              0 kB
         })
         .unwrap();
         assert_eq!(sp_sharded, context / 128 + active * draft_offset);
+    }
+
+    #[test]
+    fn explicit_tiers_keep_equal_page_boundaries_under_unequal_vram() {
+        let extend = "16383:49152".parse::<KvCacheExtend>().unwrap();
+        let limit = resident_limit(extend, None, 4, 128, 1024).unwrap();
+        assert_eq!(limit, Some(PageLimit { minimum: 128, maximum: 128 }));
+        let cores = [core(4 << 20, 1 << 20, 1024)];
+        for budget in [160u64 << 20, 800 << 20] {
+            let (rows, device, _) = capacities(&cores, &[budget], 4, 1, 128, limit, |_, _| Some(0)).unwrap();
+            assert_eq!(device, 128);
+            let plan = plan_host_kv_extension(&cores, extend, device, rows, 5, 128,
+                1024, None, 512 << 20, 1, 1, true).unwrap();
+            assert_eq!((plan.device_pages, plan.host_pages), (128, 256));
+            assert!(plan_host_kv_extension(&cores, extend, device, rows, 5, 128,
+                1024, None, 512 << 20, 1, 1, false).is_err());
+            assert!(plan_host_kv_extension(&cores, extend, device - 1, rows, 5, 128,
+                1024, None, 512 << 20, 1, 1, true).is_err());
+        }
+        assert!(capacities(&cores, &[100 << 20], 4, 1, 128, limit, |_, _| Some(0)).is_err());
+        assert!(capacities(&cores, &[160 << 20], 4, 1, 128, limit, |_, _| Some(100 << 20)).is_err());
+        assert!(resident_limit(extend, None, 4, 128, 300).is_err());
+        assert!(resident_limit(extend, None, 129, 128, 1024).is_err());
+        assert!(resident_limit("1:2".parse().unwrap(), None, 1, 128, 1024).is_err());
     }
 
     #[test]

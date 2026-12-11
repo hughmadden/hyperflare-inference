@@ -1149,7 +1149,8 @@ pub struct ServingOptions {
     pub kv_cache_limit: KvCacheLimit,
 
     /// Online KV cache extension beyond device VRAM via host-backed CUDA VMM: off, auto, ram,
-    /// or a target total token capacity (512k, 2M).
+    /// a target total token capacity (2M), or DEVICE:TOTAL to pin both tiers (512k:2M).
+    /// Round each token count up to a cache page.
     #[arg(long, value_name = "MODE", help_heading = "Serving options")]
     pub kv_cache_extend: Option<KvCacheExtend>,
 

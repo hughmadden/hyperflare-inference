@@ -522,6 +522,15 @@ CUDA driver supports host-backed VMM (preferring
 falling back to `CU_MEM_LOCATION_TYPE_HOST` where supported), a single
 `KV_PAGES` virtual reservation may be backed by device VRAM for page IDs
 `[0..device_pages)` and host VMM for page IDs `[device_pages..total_pages)`.
+
+For `--kv-cache-extend DEVICE:TOTAL`, the loader rounds both counts up to
+whole logical pages. It fixes the resident floor and ceiling to the device
+count, including during page-table budgeting. The host tier must contain
+at least one page. The loader rejects insufficient host or device memory,
+a total above the configured limit, and any change to either count during
+rank agreement. This allows separate tensor-parallel groups with different
+weight footprints to choose an identical page boundary.
+
 When host VMM and free host RAM are available, `allocate_caches` protects a
 device VRAM L0 KV floor before sizing `Capacity::DEVICE_POOL` (clamped to half
 the surplus above `DEVICE_POOL`'s `Sizing.minimum` so pooled GPUs retain expert
