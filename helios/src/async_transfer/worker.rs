@@ -3552,6 +3552,24 @@ mod unit_tests {
                 self.dev_comp[slot as usize].load(Ordering::Acquire)
             }
 
+            fn wait_for_transfer(&self, slot: u32, cookie: u64, completed: u64) {
+                // The mock DMA signals the device before the worker publishes
+                // the host cookie and completion counters.
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < deadline {
+                    if self.dev_comp(slot) >= cookie
+                        && self.host_comp(slot) >= cookie
+                        && self.header().completed_cmds.load(Ordering::Acquire) >= completed
+                    {
+                        break;
+                    }
+                    thread::sleep(Duration::from_micros(50));
+                }
+                assert_eq!(self.host_comp(slot), cookie);
+                assert_eq!(self.dev_comp(slot), cookie);
+                assert!(self.header().completed_cmds.load(Ordering::Acquire) >= completed);
+            }
+
             fn push_cmd(&self, cmd: TransferCommand) {
                 let header = self.header();
                 let tail = header.cmd_tail.load(Ordering::Relaxed);
@@ -3914,12 +3932,7 @@ mod unit_tests {
                 signal_value: 500,
                 _reserved: 0,
             });
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while rig.dev_comp(1) < 500 && Instant::now() < deadline {
-                thread::sleep(Duration::from_micros(50));
-            }
-            assert_eq!(rig.host_comp(1), 500);
-            assert_eq!(rig.dev_comp(1), 500);
+            rig.wait_for_transfer(1, 500, 1);
 
             // Observe state concurrently across pause() to prove `worker_main` calls
             // `TransferScheduler::finish_pause` and never transiently publishes `Stopped`.
@@ -4019,12 +4032,7 @@ mod unit_tests {
                 signal_value: 600,
                 _reserved: 0,
             });
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while rig.dev_comp(1) < 600 && Instant::now() < deadline {
-                thread::sleep(Duration::from_micros(50));
-            }
-            assert_eq!(rig.host_comp(1), 600);
-            assert_eq!(rig.dev_comp(1), 600);
+            rig.wait_for_transfer(1, 600, 3);
             let snap_resumed = runtime.snapshot();
             assert!(
                 snap_resumed.completed_cmds >= 3,
@@ -4113,12 +4121,7 @@ mod unit_tests {
                 signal_value: 500,
                 _reserved: 0,
             });
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while rig.dev_comp(1) < 500 && Instant::now() < deadline {
-                thread::sleep(Duration::from_micros(50));
-            }
-            assert_eq!(rig.host_comp(1), 500);
-            assert_eq!(rig.dev_comp(1), 500);
+            rig.wait_for_transfer(1, 500, 1);
 
             runtime.pause().unwrap();
             assert_eq!(runtime.state(), ChannelState::Idle);
@@ -4196,12 +4199,7 @@ mod unit_tests {
                 signal_value: 100,
                 _reserved: 0,
             });
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while rig.dev_comp(1) < 100 && Instant::now() < deadline {
-                thread::sleep(Duration::from_micros(50));
-            }
-            assert_eq!(rig.host_comp(1), 100);
-            assert_eq!(rig.dev_comp(1), 100);
+            rig.wait_for_transfer(1, 100, 2);
             let snap_after_wake = runtime.snapshot();
             assert_eq!(snap_after_wake.completed_cmds, 2);
             assert_eq!(snap_after_wake.canceled_cmds, snap_before.canceled_cmds);
