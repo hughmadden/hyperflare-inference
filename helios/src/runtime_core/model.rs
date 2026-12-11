@@ -2499,14 +2499,6 @@ impl NativeModel {
         archive: &F,
         operation: impl Fn(&mut NativeResources, &Core, &F) -> Result<()> + Sync,
     ) -> Result<()> {
-        self.parallel_ranks(cores, |_, rank, core| operation(rank, core, archive))
-    }
-
-    pub(super) fn parallel_ranks(
-        &mut self,
-        cores: &[Core],
-        operation: impl Fn(usize, &mut NativeResources, &Core) -> Result<()> + Sync,
-    ) -> Result<()> {
         thread::scope(|scope| {
             let mut workers = Vec::new();
             for (index, (rank, core)) in self.ranks.iter_mut().zip(cores).enumerate() {
@@ -2515,7 +2507,7 @@ impl NativeModel {
                     thread::Builder::new()
                         .name(format!("flare-load-{index}"))
                         .spawn_scoped(scope, move || {
-                            operation(index, rank, core)
+                            operation(rank, core, archive)
                                 .map_err(|error| match error {
                                     crate::Error::Execution(crate::ExecutionError::Driver(mut cuda)) => {
                                         cuda.operation = format!("rank {index}: {}", cuda.operation);

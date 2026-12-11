@@ -3263,11 +3263,17 @@ impl NativeModel {
             total_host_bytes += host;
         }
         let phase = progress.phase("Allocate cache", Some(total_device_bytes + total_host_bytes));
-        // All reservations and alias ranges are final. Each rank binds its
-        // own context, maps its storage and finishes zeroing before publication.
-        self.parallel_ranks(cores, |index, rank, core| unsafe {
-            rank.allocate_shared_cache(core, &geometry[index], &layouts[index])
-        })?;
+        for (((rank, core), geometry), layout) in self
+            .ranks
+            .iter_mut()
+            .zip(cores.iter())
+            .zip(&geometry)
+            .zip(&layouts)
+        {
+            unsafe {
+                rank.allocate_shared_cache(core, geometry, layout)?;
+            }
+        }
         // Record cache geometry and resolve each rank's `memory_capacity` target;
         // the 16-byte `[rows, pages]` upload runs in `publish_cache_capacities` after
         // payload readers have joined and relocations have completed.
