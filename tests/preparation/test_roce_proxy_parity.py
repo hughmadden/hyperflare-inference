@@ -264,6 +264,7 @@ def test_closed_ring_roce_thresholds_and_fused_addend_2d_gather_dispatch(monkeyp
     import inspect
     import threading
     import torch
+    from ignition.components.roce import _preparation as roce_prep
     from ignition.components.roce import _ring_scatter_gather_cute as rsg
     from ignition.components.roce.roce_oneshot import (
         DEFAULT_RING_AG_MIN_BYTES,
@@ -271,10 +272,10 @@ def test_closed_ring_roce_thresholds_and_fused_addend_2d_gather_dispatch(monkeyp
         DEFAULT_RING_RS_MIN_BYTES,
         PACK_BYTES,
         RoceOneshotAllReduce,
+        _diff_setup_configs,
         default_pipe_threshold,
     )
 
-    assert RoceOneshotAllReduce.supports_ring_rs_addend is True
     assert DEFAULT_RING_CHUNK_BYTES == 128 << 10
     assert default_pipe_threshold(2) == 2 << 20
     assert default_pipe_threshold(3) == 1 << 20
@@ -282,6 +283,16 @@ def test_closed_ring_roce_thresholds_and_fused_addend_2d_gather_dispatch(monkeyp
     assert default_pipe_threshold(4, ring=True) == 1 << 20
     assert default_pipe_threshold(4, ring_open=True) == 256 << 10
     assert default_pipe_threshold(8) == 1 << 20
+
+    assert _diff_setup_configs({"ring_chunk_packs": 8192}, {"ring_chunk_packs": 16384}) == {
+        "ring_chunk_packs": (8192, 16384)
+    }
+    assert _diff_setup_configs({"pipe_threshold_non_ring2": 256 << 10}, {}) == {
+        "pipe_threshold_non_ring2": (256 << 10, None)
+    }
+    assert _diff_setup_configs({}, {"ring_chunk_packs": 8192}) == {
+        "ring_chunk_packs": (None, 8192)
+    }
 
     sig = inspect.signature(rsg._RoceRingScatterGatherLaunch.__call__)
     assert "col_row_packs" in sig.parameters
@@ -296,16 +307,47 @@ def test_closed_ring_roce_thresholds_and_fused_addend_2d_gather_dispatch(monkeyp
     rt._lock = threading.Lock()
     rt.ring = True
     rt.ring_open = False
-    rt.ring_rs_ag = True
+    rt.ring_rs_ag = False
     rt.ring_rsag_allreduce = True
     rt.pipe_bytes = 64 << 20
     rt.max_size = 2 << 20
     rt._slot_bytes = 2 << 20
+    rt.pipe_threshold = default_pipe_threshold(4, ring=True, ring_open=False)
+    rt._pipe_threshold_explicit = False
     rt._ring_rs_min_bytes = DEFAULT_RING_RS_MIN_BYTES
     rt._ring_ag_min_bytes = DEFAULT_RING_AG_MIN_BYTES
     rt._ring_chunk_packs = DEFAULT_RING_CHUNK_BYTES // PACK_BYTES
     rt.check_health = lambda: None
     rt._mark_stream = lambda capturing: None
+
+    # supports_ring_rs_addend property reflects ring_rs_ag on both runtime and _PreparedRoce.
+    prep_view = roce_prep._PreparedRoce(
+        runtime=rt, reduce_launchers={}, gather_launcher=None, twoshot_launchers={},
+    )
+    assert rt.supports_ring_rs_addend is False
+    assert prep_view.supports_ring_rs_addend is False
+    rt.ring_rs_ag = True
+    assert rt.supports_ring_rs_addend is True
+    assert prep_view.supports_ring_rs_addend is True
+
+    # 4-rank closed ring keeps 1 MiB threshold for ring2-eligible BF16 while non-ring2
+    # dtypes/shapes still switch to two-shot at 256 KiB unless pipe_threshold is explicit.
+    assert rt._pipe_threshold_for(ring2_eligible=True) == 1 << 20
+    assert rt._pipe_threshold_for(ring2_eligible=False) == 256 << 10
+    assert rt._can_use_ring2(torch.bfloat16, 512 << 10) is True
+    assert rt._uses_ring2(torch.bfloat16, 512 << 10) is True
+    assert rt._uses_ring2(torch.bfloat16, 1 << 20) is False
+    assert rt._can_use_ring2(torch.float16, 512 << 10) is False
+    assert rt._can_use_ring2(torch.float32, 512 << 10) is False
+    assert rt._can_use_ring2(torch.bfloat16, (256 << 10) + 16) is False
+    assert rt._uses_pipe(512 << 10, ring2_eligible=True) is False
+    assert rt._uses_pipe(512 << 10, ring2_eligible=False) is True
+    assert rt._uses_pipe(1 << 20, ring2_eligible=True) is True
+
+    rt._pipe_threshold_explicit = True
+    assert rt._pipe_threshold_for(ring2_eligible=False) == 1 << 20
+    assert rt._uses_pipe(512 << 10, ring2_eligible=False) is False
+    rt._pipe_threshold_explicit = False
 
     ring_rs_sentinel = object()
     ring_ag_sentinel = object()
@@ -313,6 +355,9 @@ def test_closed_ring_roce_thresholds_and_fused_addend_2d_gather_dispatch(monkeyp
     sg_ag_sentinel = object()
     sg_rs_sentinel = object()
     twoshot_sentinel = object()
+    twoshot_fp16_sentinel = object()
+    oneshot_fp16_sentinel = object()
+    ring2_bf16_sentinel = object()
     prepared = SimpleNamespace(
         ring_sg_launchers={
             ("ring_rs", torch.bfloat16): ring_rs_sentinel,
@@ -323,10 +368,19 @@ def test_closed_ring_roce_thresholds_and_fused_addend_2d_gather_dispatch(monkeyp
             ("gather_shards", torch.bfloat16): sg_ag_sentinel,
             ("reduce_scatter", torch.bfloat16): sg_rs_sentinel,
         },
-        twoshot_launchers={torch.bfloat16: twoshot_sentinel},
+        twoshot_launchers={
+            torch.bfloat16: twoshot_sentinel,
+            torch.float16: twoshot_fp16_sentinel,
+        },
+        reduce_launchers={
+            torch.bfloat16: oneshot_fp16_sentinel,
+            torch.float16: oneshot_fp16_sentinel,
+        },
+        ring2_launchers={torch.bfloat16: ring2_bf16_sentinel},
     )
 
     calls = []
+    real_launch_pipelined = RoceOneshotAllReduce._launch_pipelined
 
     def record_launch(launcher, inp, out, nbytes, capturing, **kwargs):
         calls.append((launcher, inp, out, nbytes, kwargs))
@@ -334,6 +388,39 @@ def test_closed_ring_roce_thresholds_and_fused_addend_2d_gather_dispatch(monkeyp
     rt._launch_pipelined = record_launch
     monkeypatch.setattr(torch.cuda, "device", lambda _: contextlib.nullcontext())
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    # 0. _run_prepared_all_reduce routes 512 KiB FP16 to two-shot (256 KiB threshold)
+    # while 512 KiB BF16 stays on ring2 (1 MiB threshold), and 1 MiB BF16 takes two-shot.
+    rt.should_allreduce = lambda x: True
+    rt._order_stream = lambda capturing: None
+    rt._layout = SimpleNamespace(slots=2, flag_stride=128)
+    rt.rail_count = 2
+    rt._blocks = 4
+    rt._threads = 512
+    rt._recv_base = rt._flag_base = rt._send_base = rt._ctrl_base = 0
+    rt._epoch_address = rt._ring2_step1_ready_address = rt._ring2_step2_ready_address = 0
+    rt._poison_address = 0
+    rt.spin_limit = 1
+    rt._counter_addresses = lambda gb: (0, 0)
+    rt._ring2_stage2_counter_address = lambda gb: 0
+    ring2_calls = []
+    prepared.ring2_launchers[torch.bfloat16] = lambda *args: ring2_calls.append(args)
+
+    bf16_512k = torch.empty((64, 4096), dtype=torch.bfloat16)  # 512 KiB
+    rt._run_prepared_all_reduce(bf16_512k, prepared=prepared, out=torch.empty_like(bf16_512k), stream=None)
+    assert len(ring2_calls) == 1 and len(calls) == 0
+
+    fp16_512k = torch.empty((64, 4096), dtype=torch.float16)  # 512 KiB (non-ring2 -> 256 KiB two-shot)
+    rt._run_prepared_all_reduce(fp16_512k, prepared=prepared, out=torch.empty_like(fp16_512k), stream=None)
+    assert calls[-1][0] is twoshot_fp16_sentinel
+
+    bf16_odd_pack = torch.empty((256 * 1024 + 16) // 2, dtype=torch.bfloat16)  # odd pack count -> two-shot
+    rt._run_prepared_all_reduce(bf16_odd_pack, prepared=prepared, out=torch.empty_like(bf16_odd_pack), stream=None)
+    assert calls[-1][0] is twoshot_sentinel
+
+    bf16_1m = torch.empty((128, 4096), dtype=torch.bfloat16)  # 1 MiB -> two-shot
+    rt._run_prepared_all_reduce(bf16_1m, prepared=prepared, out=torch.empty_like(bf16_1m), stream=None)
+    assert calls[-1][0] is twoshot_sentinel
 
     # 1. 2D column-sharded gather_shards dispatches to ring_ag with col_row_packs > 0.
     shard_2d = torch.empty((64, 512), dtype=torch.bfloat16)  # 64 KiB shard -> 256 KiB gathered
@@ -404,13 +491,35 @@ def test_closed_ring_roce_thresholds_and_fused_addend_2d_gather_dispatch(monkeyp
     assert calls[-1][1] is ar_in
     assert calls[-1][4] == {"addend": ar_add}
 
+    # 4. Contiguous-but-misaligned addend or input (data_ptr() % 16 == 2) fails fast under
+    # _launch_pipelined's 16-byte alignment contract (parity with twoshot / scatter_gather).
+    rt._launch_pipelined = lambda *a, **kw: real_launch_pipelined(rt, *a, **kw)
+    misaligned_add = torch.empty(rs_in.numel() + 1, dtype=torch.bfloat16)[1:].view_as(rs_in)
+    assert misaligned_add.is_contiguous() and misaligned_add.data_ptr() % PACK_BYTES == 2
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        rt._run_prepared_sharded(
+            "reduce_scatter",
+            rs_in,
+            (128, 4096),
+            4 << 20,
+            prepared=prepared,
+            out=rs_out,
+            addend=misaligned_add,
+            stream=None,
+        )
+    misaligned_ar_add = torch.empty(ar_in.numel() + 1, dtype=torch.bfloat16)[1:].view_as(ar_in)
+    assert misaligned_ar_add.is_contiguous() and misaligned_ar_add.data_ptr() % PACK_BYTES == 2
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        rt._launch_twoshot(ar_in, ar_out, 8 << 20, prepared, False, addend=misaligned_ar_add)
+
 
 @pytest.mark.skipif(
     os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
     reason="requires explicit CUDA test opt-in",
 )
+@pytest.mark.parametrize("rank", [0, 1, 2, 3])
 @pytest.mark.parametrize("dtype_name", ["bfloat16", "float16", "float32"])
-def test_closed_ring_kernels_2d_gather_and_fused_addend_cuda(dtype_name):
+def test_closed_ring_kernels_2d_gather_and_fused_addend_cuda(dtype_name, rank):
     import torch
     from ignition.components.roce import _ring_scatter_gather_cute as rsg
     from ignition.components.roce._proxy import Layout
@@ -421,7 +530,6 @@ def test_closed_ring_kernels_2d_gather_and_fused_addend_cuda(dtype_name):
     gpu = torch.device("cuda:0")
     dtype = getattr(torch, dtype_name)
     world = 4
-    rank = 0
 
     def run_case(mode, nbytes, *, col_row_bytes=0, use_addend=False, epoch=0xFFFF_FFFF):
         layout = Layout(world, 4096, max(nbytes, 65536), 0)
@@ -452,8 +560,9 @@ def test_closed_ring_kernels_2d_gather_and_fused_addend_cuda(dtype_name):
             if use_addend
             else None
         )
-        eff0 = (sources[0].float() + addend.float()).to(dtype) if use_addend else sources[0]
-        eff_sources = [eff0, *sources[1:]]
+        eff_sources = list(sources)
+        if use_addend:
+            eff_sources[rank] = (sources[rank].float() + addend.float()).to(dtype)
         summed = torch.stack(eff_sources).float().sum(0).to(dtype)
 
         def put(offset, tensor):
@@ -462,9 +571,16 @@ def test_closed_ring_kernels_2d_gather_and_fused_addend_cuda(dtype_name):
 
         for direction in range(2):
             for step in range(world - 1):
-                shard_rank = ((-2 - step) if direction == 0 else (2 + step)) % world
+                shard_rank = (
+                    (rank - 2 - step + 2 * world) % world
+                    if direction == 0
+                    else (rank + 2 + step) % world
+                )
                 start = shard_rank * shard + direction * half
-                ranks = [((-j) if direction == 0 else j) % world for j in range(1, step + 2)]
+                ranks = [
+                    ((rank - j + world) % world if direction == 0 else (rank + j) % world)
+                    for j in range(1, step + 2)
+                ]
                 partial = (
                     torch.stack([eff_sources[r][start : start + half] for r in ranks])
                     .float()
@@ -473,7 +589,11 @@ def test_closed_ring_kernels_2d_gather_and_fused_addend_cuda(dtype_name):
                 )
                 put(layout.pipe_recv_off + (direction * (world - 1) + step) * half_cap, partial)
 
-                gather_rank = ((-1 - step) if direction == 0 else (1 + step)) % world
+                gather_rank = (
+                    (rank - 1 - step + 2 * world) % world
+                    if direction == 0
+                    else (rank + 1 + step) % world
+                )
                 start = gather_rank * shard + direction * half
                 gathered = sources[gather_rank] if mode == "ring_ag" else summed
                 put(
@@ -488,7 +608,7 @@ def test_closed_ring_kernels_2d_gather_and_fused_addend_cuda(dtype_name):
                     region[off : off + 8].view(torch.uint64)[0] = seq
 
         if mode == "ring_ag":
-            inp = sources[0][:shard].contiguous()
+            inp = sources[rank][rank * shard : (rank + 1) * shard].contiguous()
             flat_ref = torch.cat([sources[r][r * shard : (r + 1) * shard] for r in range(world)])
             if col_row_bytes > 0:
                 col_elems = col_row_bytes // elem_bytes
@@ -497,10 +617,10 @@ def test_closed_ring_kernels_2d_gather_and_fused_addend_cuda(dtype_name):
             else:
                 ref = flat_ref
         elif mode == "ring_rs":
-            inp = sources[0].contiguous()
-            ref = summed[:shard]
+            inp = sources[rank].contiguous()
+            ref = summed[rank * shard : (rank + 1) * shard]
         else:
-            inp = sources[0].contiguous()
+            inp = sources[rank].contiguous()
             ref = summed
 
         out = torch.full_like(ref, -99)
@@ -534,7 +654,8 @@ def test_closed_ring_kernels_2d_gather_and_fused_addend_cuda(dtype_name):
         if use_addend and mode in ("ring_rs", "ring_rsag"):
             half_p_bytes = (size_packs // 2) * 16
             half_shard_bytes = half * elem_bytes
-            cw_sh0, ccw_sh0 = 3, 1
+            cw_sh0 = (rank - 1 + 2 * world) % world
+            ccw_sh0 = (rank + 1) % world
             sent_cw0 = region[
                 layout.pipe_send_off + cw_sh0 * half_shard_bytes : layout.pipe_send_off
                 + (cw_sh0 + 1) * half_shard_bytes
@@ -546,10 +667,15 @@ def test_closed_ring_kernels_2d_gather_and_fused_addend_cuda(dtype_name):
                 + half_p_bytes
                 + (ccw_sh0 + 1) * half_shard_bytes
             ].view(dtype)
-            assert torch.equal(sent_cw0, eff0[cw_sh0 * shard : cw_sh0 * shard + half])
-            assert torch.equal(sent_ccw0, eff0[ccw_sh0 * shard + half : (ccw_sh0 + 1) * shard])
+            assert torch.equal(sent_cw0, eff_sources[rank][cw_sh0 * shard : cw_sh0 * shard + half])
+            assert torch.equal(
+                sent_ccw0, eff_sources[rank][ccw_sh0 * shard + half : (ccw_sh0 + 1) * shard]
+            )
 
-            cw_sh1, ccw_sh1 = 2, 2
+            cw_sh1 = (rank - 2 + 2 * world) % world
+            ccw_sh1 = (rank + 2) % world
+            prev_cw = (rank - 1 + world) % world
+            prev_ccw = (rank + 1) % world
             sent_cw1 = region[
                 layout.pipe_send_off + cw_sh1 * half_shard_bytes : layout.pipe_send_off
                 + (cw_sh1 + 1) * half_shard_bytes
@@ -562,18 +688,20 @@ def test_closed_ring_kernels_2d_gather_and_fused_addend_cuda(dtype_name):
                 + (ccw_sh1 + 1) * half_shard_bytes
             ].view(dtype)
             exp_cw1 = (
-                eff0[cw_sh1 * shard : cw_sh1 * shard + half].float()
-                + eff_sources[3][cw_sh1 * shard : cw_sh1 * shard + half].float()
+                eff_sources[rank][cw_sh1 * shard : cw_sh1 * shard + half].float()
+                + eff_sources[prev_cw][cw_sh1 * shard : cw_sh1 * shard + half].float()
             ).to(dtype)
             exp_ccw1 = (
-                eff0[ccw_sh1 * shard + half : (ccw_sh1 + 1) * shard].float()
-                + eff_sources[1][ccw_sh1 * shard + half : (ccw_sh1 + 1) * shard].float()
+                eff_sources[rank][ccw_sh1 * shard + half : (ccw_sh1 + 1) * shard].float()
+                + eff_sources[prev_ccw][ccw_sh1 * shard + half : (ccw_sh1 + 1) * shard].float()
             ).to(dtype)
             assert torch.equal(sent_cw1, exp_cw1)
             assert torch.equal(sent_ccw1, exp_ccw1)
 
     run_case("ring_ag", 65536, col_row_bytes=0)
     run_case("ring_ag", 65536, col_row_bytes=128)
+    # Odd row count (3 rows of 16 KiB across a 48 KiB shard -> row 1 straddles the 24 KiB half_shard boundary).
+    run_case("ring_ag", 196608, col_row_bytes=16384)
     run_case("ring_ag", 262144, col_row_bytes=512)
     run_case("ring_rs", 65536, use_addend=False)
     run_case("ring_rs", 65536, use_addend=True)
@@ -581,3 +709,107 @@ def test_closed_ring_kernels_2d_gather_and_fused_addend_cuda(dtype_name):
     run_case("ring_rsag", 65536, use_addend=False)
     run_case("ring_rsag", 65536, use_addend=True)
     run_case("ring_rsag", 262144, use_addend=True)
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
+    reason="requires explicit CUDA test opt-in",
+)
+@pytest.mark.parametrize("rows", [32, 64], ids=["8x4-256KiB", "16x4-512KiB"])
+def test_closed_ring_ring2_bf16_tolerance_256k_and_512k_cuda(rows):
+    import torch
+    from ignition.components.roce import _ring2_cute as ring2
+    from ignition.components.roce._proxy import Layout
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device required")
+
+    gpu = torch.device("cuda:0")
+    world = 4
+    hidden = 4096
+    nbytes = rows * hidden * 2  # BF16
+    half_elems = (rows * hidden) // 2
+    gen = torch.Generator(device=gpu).manual_seed(1000 + rows)
+    inputs = [torch.randn((rows, hidden), dtype=torch.bfloat16, device=gpu, generator=gen) for _ in range(world)]
+    # Step-1 canonical pairwise BF16 sums produced by each rank:
+    # lo: (0+1) on {0,1}, (2+3) on {2,3}; hi: (0+3) on {0,3}, (1+2) on {1,2}.
+    p01_lo = (inputs[0].view(-1)[:half_elems].float() + inputs[1].view(-1)[:half_elems].float()).to(torch.bfloat16)
+    p23_lo = (inputs[2].view(-1)[:half_elems].float() + inputs[3].view(-1)[:half_elems].float()).to(torch.bfloat16)
+    p03_hi = (inputs[0].view(-1)[half_elems:].float() + inputs[3].view(-1)[half_elems:].float()).to(torch.bfloat16)
+    p12_hi = (inputs[1].view(-1)[half_elems:].float() + inputs[2].view(-1)[half_elems:].float()).to(torch.bfloat16)
+    step1_out = [
+        torch.cat((p01_lo, p03_hi)),
+        torch.cat((p01_lo, p12_hi)),
+        torch.cat((p23_lo, p12_hi)),
+        torch.cat((p23_lo, p03_hi)),
+    ]
+
+    outputs = []
+    for rank in range(world):
+        layout = Layout(world, nbytes, 0, 0)
+        region = torch.zeros(layout.total_bytes, dtype=torch.uint8, device=gpu)
+        # Layout for counters/epochs: [0:8]=epoch, [8:16]=poison, [16:24]=step1_ready, [24:32]=step2_ready,
+        # [32:36]=stage1_cnt, [36:40]=stage2_cnt, [40:44]=tail_cnt.
+        counters = torch.zeros(64, dtype=torch.uint8, device=gpu)
+        epoch = 0xFFFF_FFFE
+        seq1, seq2 = epoch + 1, epoch + 2
+        slot1, slot2 = seq1 & 1, seq2 & 1
+        counters[:8].view(torch.uint64)[0] = epoch
+
+        def put(offset, tensor):
+            raw = tensor.contiguous().view(-1).view(torch.uint8)
+            region[offset : offset + raw.numel()].copy_(raw)
+
+        for peer in ((rank + 1) & 3, (rank + 3) & 3):
+            put(layout.recv_off + (peer * 2 + slot1) * nbytes, inputs[peer])
+            put(layout.recv_off + (peer * 2 + slot2) * nbytes, step1_out[peer])
+            for hca in range(2):
+                f1 = layout.flag_off + ((peer * 2 + slot1) * 2 + hca) * layout.flag_stride
+                f2 = layout.flag_off + ((peer * 2 + slot2) * 2 + hca) * layout.flag_stride
+                region[f1 : f1 + 8].view(torch.uint64)[0] = seq1
+                region[f2 : f2 + 8].view(torch.uint64)[0] = seq2
+
+        out = torch.empty_like(inputs[rank])
+        fn = ring2.get_launcher(torch.bfloat16, world, rank, 512, 2, layout.flag_stride, 2, 0)
+        base = region.data_ptr()
+        cbase = counters.data_ptr()
+        fn(
+            inputs[rank].data_ptr(),
+            inputs[rank].data_ptr(),
+            out.data_ptr(),
+            0,
+            nbytes // 16,
+            nbytes,
+            base + layout.recv_off,
+            base + layout.flag_off,
+            base + layout.send_off,
+            base + layout.ctrl_off,
+            nbytes,
+            cbase,
+            cbase + 32,
+            cbase + 36,
+            cbase + 40,
+            cbase + 16,
+            cbase + 24,
+            cbase + 8,
+            1_000_000,
+            4,
+        )
+        torch.cuda.synchronize(gpu)
+        assert counters[:16].view(torch.uint64).cpu().tolist() == [seq2, 0]
+        outputs.append(out)
+
+    # All 4 ranks produce bit-identical BF16 output.
+    for r in range(1, world):
+        assert torch.equal(outputs[0], outputs[r])
+
+    # Compare ring2 BF16 two-step rounding against FP32 rank-order two-shot reference.
+    twoshot_ref = sum(x.float() for x in inputs).to(torch.bfloat16)
+    diff = (outputs[0].float() - twoshot_ref.float()).abs()
+    cos = torch.nn.functional.cosine_similarity(
+        outputs[0].float().flatten(), twoshot_ref.float().flatten(), dim=0
+    ).item()
+    rel_l2 = diff.norm().item() / twoshot_ref.float().norm().item()
+    assert cos > 0.99999, f"ring2 cos={cos}"
+    assert rel_l2 < 0.003, f"ring2 rel_l2={rel_l2}"
+    assert diff.max().item() <= 0.0625, f"ring2 max_abs={diff.max().item()}"

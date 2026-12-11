@@ -471,6 +471,8 @@ class _RoceRingScatterGatherLaunch(_RoceTwoshotLaunch):
                                     output_base + half_shard_bytes + off,
                                 )
                             else:
+                                # ring_rsag serves flat all-reduce only (host callers reject
+                                # col_row_packs > 0 outside gather_shards).
                                 self._reduce_two_packs_dual_dst(
                                     input_base,
                                     addend_base,
