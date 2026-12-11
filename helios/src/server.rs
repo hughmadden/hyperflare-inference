@@ -121,6 +121,8 @@ use std::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
 pub struct ServerConfig {
+    /// Optional local rank group connected to an authenticated upstream stage.
+    pub downstream_stage: Option<crate::execution::pipeline::StageDownstreamConfig>,
     /// Write operational diagnostics to stderr for command-line callers.
     pub log_to_stderr: bool,
     pub bind: SocketAddr,
@@ -146,6 +148,7 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
+            downstream_stage: None,
             log_to_stderr: true,
             bind: "127.0.0.1:8000".parse().unwrap(),
             queue_capacity: 16,
@@ -544,6 +547,9 @@ impl Server {
         // SAFETY: The caller grants exclusive graph/storage access and retains
         // their owners until drain. This server propagates that obligation to the
         // native worker and reports uncertain drain through StartFailure or close.
+        if diffusion_only && config.downstream_stage.is_some() {
+            return Err(crate::Error::from("paired stages require a text generation core").into());
+        }
         let runtime = if diffusion_only {
             ServingRuntime::Diffusion(Arc::new(unsafe {
                 DiffusionRuntime::start_retaining_drain(
@@ -565,7 +571,7 @@ impl Server {
                 &delimiters,
             )?);
             let runtime = Arc::new(unsafe {
-                ModelRuntime::start_retaining_drain(
+                ModelRuntime::start_with_stage(
                     manifest,
                     model,
                     config.queue_capacity,
@@ -575,6 +581,7 @@ impl Server {
                     config.scheduling_policy,
                     config.diffusion_scheduling_policy,
                     config.log_to_stderr,
+                    config.downstream_stage,
                 )?
             });
             ServingRuntime::Text {

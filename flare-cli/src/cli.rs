@@ -670,6 +670,7 @@ impl OrbitPush {
             host: "127.0.0.1".parse().unwrap(),
             port: 8000,
             served_model_name: None,
+            stage: StageOptions::default(),
             no_advertise: false,
             roce_ring: self.roce_ring,
             roce_chain: self.roce_chain,
@@ -875,6 +876,7 @@ impl OrbitRun {
             host: self.host.unwrap_or_else(|| "127.0.0.1".parse().unwrap()),
             port: self.port.unwrap_or(8000),
             served_model_name: self.served_model_name.clone(),
+            stage: StageOptions::default(),
             no_advertise: self.no_advertise,
             roce_ring: self.roce_ring,
             roce_chain: self.roce_chain,
@@ -912,12 +914,33 @@ pub enum TrustCommand {
     },
 }
 
+#[derive(Debug, Args, Default)]
+pub struct StageOptions {
+    /// Serve the first layer range on this private TCP address, without HTTP.
+    #[arg(long, value_name = "IP:PORT", help_heading = "Layer pipeline", conflicts_with="stage_connect",
+        requires_all = ["stage_key_file", "stage_peer_identity"])]
+    pub stage_listen: Option<String>,
+    /// Schedule the final layer range and connect to this private TCP address.
+    #[arg(long, value_name = "IP:PORT", help_heading = "Layer pipeline",
+        requires_all = ["stage_key_file", "stage_peer_identity"])]
+    pub stage_connect: Option<String>,
+    /// Read the private link's 64-hex-digit secret from this owner-only file.
+    #[arg(long, value_name = "PATH", help_heading = "Layer pipeline")]
+    pub stage_key_file: Option<PathBuf>,
+    /// Require this signed model identity on the other end of the link.
+    #[arg(long, value_name = "HEX", help_heading = "Layer pipeline")]
+    pub stage_peer_identity: Option<String>,
+}
+
 #[derive(Debug, Args)]
 #[command(
     args_override_self = true,
     after_help = "Examples:\n  flare run model.safetensors --gpus 0 --host 127.0.0.1 --port 8000\n  flare run model.safetensors --embedding-table-storage ram --mtp-draft-tokens 3\n\nConcurrency and draft limits must fit the core's prepared capacities.\nOmitted options use host configuration, then core defaults."
 )]
 pub struct Run {
+    #[command(flatten)]
+    pub stage: StageOptions,
+
     /// Local core, MODEL[@VERSION], or Hugging Face repository; local models resolve first.
     #[arg(value_name = "CORE", required_unless_present = "rank")]
     pub core: Option<PathBuf>,
@@ -1845,6 +1868,23 @@ mod tests {
             panic!("expected run")
         };
         *args
+    }
+
+    #[test]
+    fn pipeline_role_requires_key_and_identity_and_is_mutually_exclusive() {
+        for role in ["--stage-listen", "--stage-connect"] {
+            let mut args = vec!["flare", "run", "model", role, "127.0.0.1:18099"];
+            assert!(Cli::try_parse_from(&args).is_err());
+            args.extend(["--stage-key-file", "private"]);
+            assert!(Cli::try_parse_from(&args).is_err());
+            let identity = "10".repeat(32);
+            args.extend(["--stage-peer-identity", &identity]);
+            let parsed = run(&args);
+            assert_eq!(parsed.stage.stage_listen.is_some(), role == "--stage-listen");
+            assert_eq!(parsed.stage.stage_connect.is_some(), role == "--stage-connect");
+            args.extend(["--stage-connect", "127.0.0.1:18099", "--stage-listen", "127.0.0.1:18099"]);
+            assert!(Cli::try_parse_from(&args).is_err());
+        }
     }
 
     #[test]

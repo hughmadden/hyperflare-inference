@@ -480,6 +480,7 @@ impl Bootstrap {
                 .ok_or("adaptive verification alpha must be finite and greater than zero")?;
         }
         let server = ServerConfig {
+            downstream_stage: None,
             log_to_stderr: true,
             scheduling_policy,
             diffusion_scheduling_policy,

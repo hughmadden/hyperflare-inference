@@ -211,6 +211,14 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         }
         args.core = Some(primary);
     }
+    let stage = std::mem::take(&mut args.stage);
+    let paired = stage.stage_connect.is_some() || stage.stage_listen.is_some();
+    if paired && (!args.hosts.is_empty() || args.rank.is_some() || args.rendezvous.is_some()) {
+        return Err("each pipeline stage must use a local rank group".into());
+    }
+    if !paired && (stage.stage_key_file.is_some() || stage.stage_peer_identity.is_some()) {
+        return Err("stage options require --stage-listen or --stage-connect".into());
+    }
     let bind = args.bind_address();
     let advertise = !args.no_advertise;
     if args.rank.is_some_and(|rank| rank != 0) {
@@ -397,7 +405,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     config["api_key"] = key.into();
     config["thinking_token_budget"] = serde_json::json!(configuration.thinking_token_budget());
     phase.finish(config["model_id"].as_str().unwrap_or_default());
-    serve(owner, config, progress, cluster, routing, advertise)?;
+    serve(owner, config, progress, cluster, routing, advertise, stage)?;
     #[cfg(unix)]
     if let Some(peers) = launched {
         peers.finish().map_err(|e| e.to_string())?;
@@ -724,9 +732,10 @@ fn serve(
     )>,
     routing: cluster::Routing,
     advertise: bool,
+    stage: cli::StageOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if cluster.is_none() {
-        return serve_local(owner, config, progress, advertise);
+        return serve_local(owner, config, progress, advertise, stage);
     }
     // SAFETY: This executable loads a trusted core and retains its resources
     // until the native server confirms every replay stream has drained.
@@ -836,15 +845,119 @@ fn advertised(server: &Server, enabled: bool) -> Option<flare::mdns::Advertiseme
     })
 }
 
+fn stage_metadata_from_config(
+    config: &serde_json::Value,
+) -> Result<flare_helios::execution::pipeline::StageMetadata, Box<dyn std::error::Error>> {
+    let identity = config
+        .get("identity")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let max_sequence_tokens = match config.get("max_sequence_tokens") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .ok_or("server configuration max_sequence_tokens must be a nonnegative integer")?,
+        ),
+    };
+    let device_pages = match config.get("device_pages") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(
+            u32::try_from(
+                value
+                    .as_u64()
+                    .ok_or("server configuration device_pages must be a nonnegative integer")?,
+            )
+            .map_err(|_| "server configuration device_pages exceeds u32")?,
+        ),
+    };
+    Ok(flare_helios::execution::pipeline::StageMetadata {
+        identity,
+        max_sequence_tokens,
+        device_pages,
+        device_pages_authoritative: true,
+    })
+}
+
 /// Terminal lifecycle around the same owning server session used by native applications.
 fn serve_local(
     owner: NativeModel,
     config: serde_json::Value,
     mut progress: StartupProgress,
     advertise: bool,
+    stage: cli::StageOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    use flare_helios::execution::pipeline::{
+        StageDownstreamConfig, StageSecret, StageUpstreamConfig, parse_stage_addr,
+    };
+    let mut downstream = None;
+    if let Some(path) = stage.stage_key_file {
+        let metadata = stage_metadata_from_config(&config)?;
+        let local = metadata
+            .identity
+            .as_deref()
+            .ok_or("missing local model identity")?;
+        let peer = stage
+            .stage_peer_identity
+            .as_deref()
+            .ok_or("missing peer identity")?;
+        let secret = StageSecret::load_file(&path)?;
+        if let Some(addr) = stage.stage_listen {
+            let upstream = StageUpstreamConfig {
+                listen_addr: parse_stage_addr(&addr, false)?,
+                secret: secret.for_pair(local, peer)?,
+                metadata,
+            };
+            let phase = progress.phase("Start upstream stage", None);
+            let listen_addr = upstream.listen_addr;
+            let manifests = owner.manifests()?;
+            #[cfg(unix)]
+            unsafe {
+                libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
+                libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
+            }
+            #[cfg(windows)]
+            unsafe {
+                // Loading keeps the default Ctrl-C termination; nothing reads STOP before serving.
+                if windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(stop_console), 1)
+                    == 0
+                {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+            }
+            phase.finish(format!("tcp://{listen_addr}"));
+            progress.complete();
+            progress.finish_animation();
+            eprintln!("Serving upstream pipeline stage on {listen_addr}");
+            // SAFETY: `owner` stays live until `serve_upstream` confirms drain, and is
+            // intentionally retained when drain cannot be confirmed.
+            let shutdown = unsafe {
+                flare_helios::execution::pipeline::serve_upstream(manifests, upstream, &STOP)
+            };
+            if !shutdown.drained {
+                std::mem::forget(owner);
+                return Err(match shutdown.error {
+                    Some(error) => format!("upstream pipeline stage did not drain: {error}"),
+                    None => "upstream pipeline stage did not drain".into(),
+                }
+                .into());
+            }
+            drop(owner);
+            return match shutdown.error {
+                Some(error) => Err(error.into()),
+                None => Ok(()),
+            };
+        } else if let Some(addr) = stage.stage_connect {
+            downstream = Some(StageDownstreamConfig {
+                connect_addr: parse_stage_addr(&addr, false)?,
+                secret: secret.for_pair(peer, local)?,
+                metadata,
+            });
+        }
+    }
     let phase = progress.phase("Load tokenizer", None);
     let mut loaded = flare_helios::server::LoadedSession::new(owner, config)?;
+    loaded.server_config_mut().downstream_stage = downstream;
     loaded.server_config_mut().log_to_stderr = true;
     phase.finish("tokenizer ready");
     let phase = progress.phase("Start server", None);

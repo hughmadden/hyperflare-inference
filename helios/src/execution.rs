@@ -11,6 +11,7 @@ pub(crate) mod host_wait;
 mod manifest;
 pub(crate) use manifest::{checked_output_readback_bytes, valid_packed_prefill_geometry};
 mod parallel;
+pub mod pipeline;
 mod rank_stream;
 mod ranks;
 mod readiness;

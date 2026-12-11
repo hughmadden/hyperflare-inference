@@ -1330,6 +1330,27 @@ impl ModelRuntime {
         diffusion_policy: crate::scheduler::DiffusionPolicyConfig,
         log_to_stderr: bool,
     ) -> std::result::Result<Self, super::StartFailure> {
+        unsafe {
+            Self::start_with_stage(manifest, config, queue_capacity, event_capacity, frontend,
+                peers, policy, diffusion_policy, log_to_stderr, None)
+        }
+    }
+
+    /// # Safety
+    /// As in `start_retaining_drain`, owners remain live through confirmed drain.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn start_with_stage(
+        manifest: ExecutionManifest,
+        config: ModelConfig,
+        queue_capacity: usize,
+        event_capacity: usize,
+        frontend: Arc<crate::frontend::Frontend>,
+        peers: Option<crate::execution::RankPeers>,
+        policy: crate::scheduler::PolicyConfig,
+        diffusion_policy: crate::scheduler::DiffusionPolicyConfig,
+        log_to_stderr: bool,
+        stage: Option<crate::execution::pipeline::StageDownstreamConfig>,
+    ) -> std::result::Result<Self, super::StartFailure> {
         let engram = collect_engram_stats(&manifest, peers.as_ref());
         let async_transfer_health = collect_async_transfer_health(&manifest, peers.as_ref());
         let persistent_worker = manifest
@@ -1382,7 +1403,7 @@ impl ModelRuntime {
                 // SAFETY: start's caller retains all prepared resources through
                 // confirmed drain. This thread exclusively owns the executor;
                 // construction binds both streams to the manifest's context.
-                let executor = match unsafe { RankExecutor::new(manifest, peers) } {
+                let executor = match unsafe { RankExecutor::with_stage(manifest, peers, stage) } {
                     Ok(executor) => executor,
                     Err(error) => {
                         let mut shutdown = Shutdown {

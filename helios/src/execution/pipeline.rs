@@ -1,0 +1,1072 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+//! Two-stage pipeline execution pairing two local rank groups over authenticated TCP.
+//!
+//! Stage B (downstream) owns the sole scheduler and HTTP server and wraps its local rank executor
+//! in [`StageClient`]. Stage A (upstream) runs a local rank executor driven by [`serve_upstream`]
+//! instead of starting an HTTP server. Execution is synchronous lock-step with at most one
+//! distributed frame in flight so each `Decode` step observes the previous step's sampled tokens
+//! in `pipeline_pending` before launching upstream stage A.
+
+pub(crate) mod protocol;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashSet;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::cache::{Fence, PageId};
+use crate::execution::{
+    CompletionRecord, ExecutionManifest, FrameCompletion, GraphExecutor, GraphKind, Upload,
+};
+use crate::{Error, ExecutionError, Failure, Result, Shutdown};
+
+use protocol::{
+    HANDSHAKE_TIMEOUT, MAX_MIGRATE_PAIRS, STEP_TIMEOUT, StageChannel, StageSummary, TAG_DRAIN_REQ,
+    TAG_MIGRATE_KV_REQ, TAG_STEP_REQ, decode_and_validate_step_header, decode_drain_request,
+    decode_migrate_kv_request, io_err, stage_err,
+};
+
+pub use protocol::{
+    PIPELINE_IN_PREFIX, PIPELINE_OUT_PREFIX, PIPELINE_PENDING_BUFFER, StageMetadata, StageRole,
+    StageSecret, has_pipeline_bindings, is_allowed_stage_ip, is_boundary_graph_kind,
+    is_pipeline_buffer_name, is_supported_pipeline_graph_kind, parse_stage_addr,
+};
+
+const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const POLL_SPIN_WINDOW: Duration = Duration::from_micros(500);
+const POLL_SLEEP_INTERVAL: Duration = Duration::from_micros(50);
+
+/// Configuration for upstream stage A (`--stage-listen`).
+#[derive(Clone, Debug)]
+pub struct StageUpstreamConfig {
+    pub listen_addr: SocketAddr,
+    pub secret: StageSecret,
+    pub metadata: StageMetadata,
+}
+
+/// Configuration for downstream stage B (`--stage-connect`).
+#[derive(Clone, Debug)]
+pub struct StageDownstreamConfig {
+    pub connect_addr: SocketAddr,
+    pub secret: StageSecret,
+    pub metadata: StageMetadata,
+}
+
+/// Abstract local rank-group executor backend used by both upstream stage A and downstream stage B.
+pub(crate) trait StageBackend {
+    fn manifest(&self) -> &ExecutionManifest;
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    fn can_submit_step(
+        &self,
+        graph: usize,
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> bool;
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    fn next_fence(&self) -> Result<Fence>;
+    fn submit_step(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<Fence>>;
+    fn poll(&mut self) -> Result<Option<FrameCompletion>>;
+    fn park(&self) -> bool;
+    fn outstanding(&self) -> usize;
+    fn is_poisoned(&self) -> bool;
+    fn synchronize_idle(&self) -> Result<()>;
+    fn migrate_kv_pages(&mut self, pairs: &[(PageId, PageId)]) -> Result<()>;
+    fn close(&mut self) -> Shutdown;
+}
+
+enum LocalRankInner {
+    Local(Box<GraphExecutor>),
+    Threaded(Box<super::threaded::ThreadedExecutor>),
+}
+
+/// Local single-rank or same-process multi-rank CUDA executor owned by one pipeline stage.
+pub(crate) struct LocalRankBackend {
+    manifest: ExecutionManifest,
+    inner: LocalRankInner,
+}
+
+impl LocalRankBackend {
+    /// # Safety
+    /// Prepared graphs, contexts, buffers, and b12x IPC allocations in `manifest` and `peers`
+    /// must remain retained until `close` confirms `drained == true`.
+    pub(crate) unsafe fn new(
+        manifest: ExecutionManifest,
+        peers: Vec<ExecutionManifest>,
+    ) -> Result<Self> {
+        let copy = manifest.clone();
+        let inner = if peers.is_empty() {
+            LocalRankInner::Local(Box::new(unsafe { GraphExecutor::new(manifest)? }))
+        } else {
+            LocalRankInner::Threaded(Box::new(unsafe {
+                super::threaded::ThreadedExecutor::new(manifest, peers)?
+            }))
+        };
+        Ok(Self {
+            manifest: copy,
+            inner,
+        })
+    }
+}
+
+impl StageBackend for LocalRankBackend {
+    fn manifest(&self) -> &ExecutionManifest {
+        &self.manifest
+    }
+
+    fn can_submit_step(
+        &self,
+        graph: usize,
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> bool {
+        match &self.inner {
+            LocalRankInner::Local(executor) => {
+                executor.can_submit_step(graph, requires_empty_queue, blocks_following)
+            }
+            LocalRankInner::Threaded(executor) => {
+                executor.can_submit_step(graph, requires_empty_queue, blocks_following)
+            }
+        }
+    }
+
+    fn next_fence(&self) -> Result<Fence> {
+        match &self.inner {
+            LocalRankInner::Local(executor) => executor.next_fence(),
+            LocalRankInner::Threaded(executor) => executor.next_fence(),
+        }
+    }
+
+    fn submit_step(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<Fence>> {
+        match &mut self.inner {
+            LocalRankInner::Local(executor) => {
+                executor.submit_step(graph, uploads, requires_empty_queue, blocks_following)
+            }
+            LocalRankInner::Threaded(executor) => {
+                executor.submit_step(graph, uploads, requires_empty_queue, blocks_following)
+            }
+        }
+    }
+
+    fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+        match &mut self.inner {
+            LocalRankInner::Local(executor) => executor.poll(),
+            LocalRankInner::Threaded(executor) => executor.poll(),
+        }
+    }
+
+    fn park(&self) -> bool {
+        match &self.inner {
+            LocalRankInner::Local(executor) => executor.park(),
+            LocalRankInner::Threaded(_) => false,
+        }
+    }
+
+    fn outstanding(&self) -> usize {
+        match &self.inner {
+            LocalRankInner::Local(executor) => executor.outstanding(),
+            LocalRankInner::Threaded(executor) => executor.outstanding(),
+        }
+    }
+
+    fn is_poisoned(&self) -> bool {
+        match &self.inner {
+            LocalRankInner::Local(executor) => executor.is_poisoned(),
+            LocalRankInner::Threaded(executor) => executor.is_poisoned(),
+        }
+    }
+
+    fn synchronize_idle(&self) -> Result<()> {
+        match &self.inner {
+            LocalRankInner::Local(executor) => executor.synchronize_idle(),
+            LocalRankInner::Threaded(executor) => executor.synchronize_idle(),
+        }
+    }
+
+    fn migrate_kv_pages(&mut self, pairs: &[(PageId, PageId)]) -> Result<()> {
+        match &mut self.inner {
+            LocalRankInner::Local(executor) => executor.migrate_kv_pages(pairs),
+            LocalRankInner::Threaded(executor) => {
+                #[cfg(feature = "server")]
+                {
+                    executor.migrate_kv_pages(pairs)
+                }
+                #[cfg(not(feature = "server"))]
+                {
+                    let _ = (executor, pairs);
+                    Err(Error::execution(
+                        ExecutionError::State,
+                        "multi-rank KV page migration requires the server feature",
+                    ))
+                }
+            }
+        }
+    }
+
+    fn close(&mut self) -> Shutdown {
+        match &mut self.inner {
+            LocalRankInner::Local(executor) => executor.close(),
+            LocalRankInner::Threaded(executor) => executor.close(),
+        }
+    }
+}
+
+/// Pre-validated downstream TCP connection established before constructing local CUDA executors.
+pub(crate) struct ConnectedDownstream {
+    channel: StageChannel,
+    downstream_summary: StageSummary,
+    upstream_summary: StageSummary,
+}
+
+/// Validate a downstream manifest, connect to upstream stage A, and complete the mutual handshake.
+pub(crate) fn connect_downstream(
+    manifest: &ExecutionManifest,
+    config: &StageDownstreamConfig,
+) -> Result<ConnectedDownstream> {
+    if config.connect_addr.port() == 0 || !is_allowed_stage_ip(config.connect_addr.ip()) {
+        return Err(Error::execution(
+            ExecutionError::State,
+            format!(
+                "downstream stage connect address {} is not an allowed loopback or private endpoint",
+                config.connect_addr
+            ),
+        ));
+    }
+    let downstream_summary =
+        StageSummary::from_manifest(manifest, StageRole::Downstream, &config.metadata)?;
+    let stream =
+        TcpStream::connect_timeout(&config.connect_addr, HANDSHAKE_TIMEOUT).map_err(|error| {
+            ExecutionError::Worker(Failure::caused_by(
+                format!(
+                    "cannot connect to upstream pipeline stage at {}",
+                    config.connect_addr
+                ),
+                error,
+            ))
+        })?;
+    let mut channel = StageChannel::new(stream)?;
+    let upstream_summary = channel.handshake_downstream(&config.secret, &downstream_summary)?;
+    Ok(ConnectedDownstream {
+        channel,
+        downstream_summary,
+        upstream_summary,
+    })
+}
+
+/// Downstream stage B coordinator extending a local rank executor with synchronous stage A pairing.
+pub(crate) struct StageClient<B: StageBackend> {
+    local: B,
+    channel: StageChannel,
+    downstream_summary: StageSummary,
+    upstream_summary: StageSummary,
+    next_seq: u64,
+    pending_tokens: Vec<i64>,
+    slot_generations: Vec<i64>,
+    pending_bytes: Vec<u8>,
+    boundary_buf: Vec<u8>,
+    in_flight_kind: Option<GraphKind>,
+    poison: Option<Error>,
+    closed: bool,
+    shutdown: Option<Shutdown>,
+}
+
+impl<B: StageBackend> StageClient<B> {
+    pub(crate) fn from_connected(local: B, connected: ConnectedDownstream) -> Self {
+        let max_active = connected.downstream_summary.max_active;
+        Self {
+            local,
+            channel: connected.channel,
+            downstream_summary: connected.downstream_summary,
+            upstream_summary: connected.upstream_summary,
+            next_seq: 1,
+            pending_tokens: vec![-1; max_active],
+            slot_generations: vec![0; max_active],
+            pending_bytes: vec![0u8; max_active.saturating_mul(std::mem::size_of::<i64>())],
+            boundary_buf: Vec::new(),
+            in_flight_kind: None,
+            poison: None,
+            closed: false,
+            shutdown: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn connect(local: B, config: &StageDownstreamConfig) -> Result<Self> {
+        let connected = connect_downstream(local.manifest(), config)?;
+        Ok(Self::from_connected(local, connected))
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_tokens(&self) -> &[i64] {
+        &self.pending_tokens
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn manifest(&self) -> &ExecutionManifest {
+        self.local.manifest()
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn can_submit_step(
+        &self,
+        graph: usize,
+        _requires_empty_queue: bool,
+        _blocks_following: bool,
+    ) -> bool {
+        self.poison.is_none()
+            && !self.closed
+            && self.in_flight_kind.is_none()
+            && self.local.outstanding() == 0
+            && self.local.can_submit_step(graph, true, true)
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn next_fence(&self) -> Result<Fence> {
+        self.check_healthy()?;
+        self.local.next_fence()
+    }
+
+    pub(crate) fn submit(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        _grammar: bool,
+    ) -> Result<Option<Fence>> {
+        self.submit_step(graph, uploads, true, true)
+    }
+
+    pub(crate) fn submit_step(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        _requires_empty_queue: bool,
+        _blocks_following: bool,
+    ) -> Result<Option<Fence>> {
+        self.check_healthy()?;
+        if self.in_flight_kind.is_some() || self.local.outstanding() != 0 {
+            return Ok(None);
+        }
+        if graph >= self.downstream_summary.graphs.len() {
+            return Err(Error::execution(
+                ExecutionError::State,
+                format!("pipeline graph index {graph} out of range"),
+            ));
+        }
+        for upload in uploads {
+            if is_pipeline_buffer_name(upload.buffer) {
+                return Err(Error::execution(
+                    ExecutionError::Upload,
+                    format!(
+                        "caller cannot directly supply pipeline buffer {:?}",
+                        upload.buffer
+                    ),
+                ));
+            }
+        }
+
+        let seq = self.allocate_seq()?;
+        let graph_kind = self.downstream_summary.graphs[graph].kind;
+
+        let upstream_result = {
+            let graph_name = self.downstream_summary.graphs[graph].name.as_str();
+            let expected_boundary = self.upstream_summary.graphs[graph].boundary.as_ref();
+            let mut upstream_uploads = Vec::with_capacity(uploads.len() + 1);
+            for upload in uploads {
+                upstream_uploads.push(Upload {
+                    buffer: upload.buffer,
+                    offset: upload.offset,
+                    bytes: upload.bytes,
+                });
+            }
+            if graph_kind == GraphKind::Decode {
+                encode_pending_tokens(&self.pending_tokens, &mut self.pending_bytes);
+                upstream_uploads.push(Upload {
+                    buffer: PIPELINE_PENDING_BUFFER,
+                    offset: 0,
+                    bytes: &self.pending_bytes,
+                });
+            }
+            match self
+                .channel
+                .send_step_request(seq, graph, graph_name, &upstream_uploads)
+            {
+                Ok(()) => {
+                    self.channel
+                        .recv_step_ok(seq, graph, expected_boundary, &mut self.boundary_buf)
+                }
+                Err(error) => Err(error),
+            }
+        };
+        if let Err(error) = upstream_result {
+            self.poison(error.clone());
+            return Err(error);
+        }
+
+        let local_result = (|| -> Result<Option<Fence>> {
+            let mut local_uploads = Vec::with_capacity(uploads.len() + 1);
+            for upload in uploads {
+                local_uploads.push(Upload {
+                    buffer: upload.buffer,
+                    offset: upload.offset,
+                    bytes: upload.bytes,
+                });
+            }
+            if let Some(boundary_in) = &self.downstream_summary.graphs[graph].boundary {
+                if self.boundary_buf.len() != boundary_in.nbytes {
+                    return Err(stage_err(format!(
+                        "received boundary payload length {} does not match downstream {:?} size {}",
+                        self.boundary_buf.len(),
+                        boundary_in.name,
+                        boundary_in.nbytes
+                    )));
+                }
+                local_uploads.push(Upload {
+                    buffer: boundary_in.name.as_str(),
+                    offset: 0,
+                    bytes: &self.boundary_buf,
+                });
+            }
+            self.local.submit_step(graph, &local_uploads, true, true)
+        })();
+        match local_result {
+            Ok(Some(fence)) => {
+                self.in_flight_kind = Some(graph_kind);
+                Ok(Some(fence))
+            }
+            Ok(None) => {
+                let error = stage_err(
+                    "downstream local executor refused step after upstream stage committed it",
+                );
+                self.poison(error.clone());
+                Err(error)
+            }
+            Err(error) => {
+                self.poison(error.clone());
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+        self.check_healthy()?;
+        match self.local.poll() {
+            Ok(None) => Ok(None),
+            Ok(Some(completion)) => {
+                let kind = self.in_flight_kind.take().or_else(|| {
+                    self.downstream_summary
+                        .graphs
+                        .get(completion.graph_index)
+                        .map(|graph| graph.kind)
+                });
+                if let Some(kind) = kind {
+                    update_pending_tokens(
+                        &mut self.pending_tokens,
+                        &mut self.slot_generations,
+                        kind,
+                        &completion.records,
+                    );
+                }
+                Ok(Some(completion))
+            }
+            Err(error) => {
+                self.poison(error.clone());
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn park(&self) -> bool {
+        self.local.park()
+    }
+
+    pub(crate) fn outstanding(&self) -> usize {
+        self.local.outstanding()
+    }
+
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.poison.is_some() || self.local.is_poisoned()
+    }
+
+    pub(crate) fn synchronize_idle(&self) -> Result<()> {
+        self.check_healthy()?;
+        self.local.synchronize_idle()
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn migrate_kv_pages(&mut self, pairs: &[(PageId, PageId)]) -> Result<()> {
+        self.check_healthy()?;
+        if self.in_flight_kind.is_some() || self.local.outstanding() != 0 {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "cannot migrate KV pages while a pipeline step is in flight",
+            ));
+        }
+        let cache = self.downstream_summary.cache.as_ref().ok_or_else(|| {
+            Error::execution(
+                ExecutionError::Manifest,
+                "KV page migration requires cache geometry on both stages",
+            )
+        })?;
+        if cache.effective_device_pages.is_none() {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "KV page migration requires verified matching device_pages tier metadata on both stages",
+            ));
+        }
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        if pairs.len() > MAX_MIGRATE_PAIRS || pairs.len() as u64 > cache.page_capacity {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "KV page migration pair count exceeds cache page capacity",
+            ));
+        }
+        let mut seen_dsts = HashSet::with_capacity(pairs.len());
+        for &(src, dst) in pairs {
+            if u64::from(src.0) >= cache.page_capacity || u64::from(dst.0) >= cache.page_capacity {
+                return Err(Error::execution(
+                    ExecutionError::State,
+                    format!(
+                        "KV page migration pair ({}, {}) exceeds page_capacity {}",
+                        src.0, dst.0, cache.page_capacity
+                    ),
+                ));
+            }
+            if !seen_dsts.insert(dst.0) {
+                return Err(Error::execution(
+                    ExecutionError::State,
+                    format!(
+                        "KV page migration contains duplicate destination page {}",
+                        dst.0
+                    ),
+                ));
+            }
+        }
+
+        let seq = self.allocate_seq()?;
+        let upstream_result = (|| -> Result<()> {
+            self.channel.send_migrate_kv_request(seq, pairs)?;
+            self.channel.recv_migrate_kv_ok(seq)
+        })();
+        if let Err(error) = upstream_result {
+            self.poison(error.clone());
+            return Err(error);
+        }
+
+        if let Err(error) = self.local.migrate_kv_pages(pairs) {
+            self.poison(error.clone());
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn close(&mut self) -> Shutdown {
+        if let Some(shutdown) = &self.shutdown {
+            return shutdown.clone();
+        }
+        self.closed = true;
+        let mut shutdown = self.local.close();
+        if self.poison.is_none() && shutdown.drained {
+            let drain_result = (|| -> Result<()> {
+                let seq = self.allocate_seq()?;
+                self.channel.send_drain_request(seq)?;
+                self.channel.recv_drain_ok(seq)
+            })();
+            if let Err(error) = drain_result
+                && shutdown.error.is_none()
+            {
+                shutdown.error = Some(error);
+            }
+        } else if shutdown.error.is_none() {
+            shutdown.error = self.poison.clone();
+        }
+        self.channel.shutdown();
+        self.shutdown = Some(shutdown.clone());
+        shutdown
+    }
+
+    fn check_healthy(&self) -> Result<()> {
+        if let Some(error) = &self.poison {
+            return Err(ExecutionError::Poisoned(Failure::caused_by(
+                format!("pipeline stage client failed: {error}"),
+                error.clone(),
+            ))
+            .into());
+        }
+        if self.closed {
+            return Err(Error::execution(
+                ExecutionError::Closed,
+                "pipeline stage client is closed",
+            ));
+        }
+        Ok(())
+    }
+
+    fn allocate_seq(&mut self) -> Result<u64> {
+        let seq = self.next_seq;
+        self.next_seq = self
+            .next_seq
+            .checked_add(1)
+            .ok_or_else(|| stage_err("pipeline sequence counter exhausted"))?;
+        Ok(seq)
+    }
+
+    fn poison(&mut self, error: Error) {
+        self.poison.get_or_insert(error);
+        self.channel.shutdown();
+    }
+}
+
+impl<B: StageBackend> Drop for StageClient<B> {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+fn encode_pending_tokens(tokens: &[i64], dst: &mut Vec<u8>) {
+    dst.clear();
+    dst.reserve(tokens.len() * std::mem::size_of::<i64>());
+    for &token in tokens {
+        dst.extend_from_slice(&token.to_le_bytes());
+    }
+}
+
+/// Update downstream stage B's per-slot pending token table after completing a local frame.
+///
+/// Inactive slots (`status == 0`) are untouched so interleaved prefill or vision steps preserve
+/// pending tokens for active decode slots. `Snapshot` and `Vision` preserve existing pending
+/// tokens unless a generation change or device error occurs. `Init` and `Restore` clear the slot
+/// to `-1` across cancellation and reuse. Sampling graphs (`Prefill`, `TerminalPrefill`, `Resume`,
+/// `Decode`) store `record.token_id` when continuing (`status == 1`) with an emitted sample and
+/// clear to `-1` when no token is emitted, when finished (`status == 2`), or on error.
+fn update_pending_tokens(
+    pending_tokens: &mut [i64],
+    slot_generations: &mut [i64],
+    kind: GraphKind,
+    records: &[CompletionRecord],
+) {
+    for (slot, record) in records.iter().enumerate().take(pending_tokens.len()) {
+        if record.status == 0 {
+            continue;
+        }
+        if record.generation != slot_generations[slot] {
+            slot_generations[slot] = record.generation;
+            pending_tokens[slot] = -1;
+        }
+        if record.status == 3 || record.error_code != 0 {
+            pending_tokens[slot] = -1;
+            continue;
+        }
+        match kind {
+            GraphKind::Init | GraphKind::Restore => {
+                pending_tokens[slot] = -1;
+            }
+            GraphKind::Snapshot | GraphKind::Vision => {}
+            GraphKind::Prefill
+            | GraphKind::TerminalPrefill
+            | GraphKind::Resume
+            | GraphKind::Decode => {
+                if record.status == 2 {
+                    pending_tokens[slot] = -1;
+                } else if record.status == 1 {
+                    let emitted = record
+                        .vector
+                        .as_ref()
+                        .is_none_or(|vector| vector.emitted_count > 0);
+                    if emitted && record.token_id >= 0 {
+                        pending_tokens[slot] = record.token_id;
+                    } else {
+                        pending_tokens[slot] = -1;
+                    }
+                }
+            }
+            _ => {
+                pending_tokens[slot] = -1;
+            }
+        }
+    }
+}
+
+/// Run upstream stage A for a local rank group (`owner.manifests()`), accepting one paired
+/// downstream stage B over authenticated TCP and draining cleanly before returning.
+///
+/// # Safety
+/// Prepared graphs, contexts, buffers, and b12x IPC allocations in `manifests` must remain
+/// retained until the returned [`Shutdown`] reports `drained == true`.
+pub unsafe fn serve_upstream(
+    mut manifests: Vec<ExecutionManifest>,
+    config: StageUpstreamConfig,
+    stop: &AtomicBool,
+) -> Shutdown {
+    if manifests.is_empty() {
+        return Shutdown {
+            drained: true,
+            error: Some(Error::execution(
+                ExecutionError::Manifest,
+                "upstream pipeline stage requires at least one rank manifest",
+            )),
+        };
+    }
+    if !is_allowed_stage_ip(config.listen_addr.ip()) {
+        return Shutdown {
+            drained: true,
+            error: Some(Error::execution(
+                ExecutionError::State,
+                format!(
+                    "upstream stage listen address {} is outside allowed loopback and private ranges",
+                    config.listen_addr
+                ),
+            )),
+        };
+    }
+    let root = manifests.remove(0);
+    let summary = match StageSummary::from_manifest(&root, StageRole::Upstream, &config.metadata) {
+        Ok(summary) => summary,
+        Err(error) => {
+            return Shutdown {
+                drained: true,
+                error: Some(error),
+            };
+        }
+    };
+    for (index, peer) in manifests.iter().enumerate() {
+        if peer.offload.is_some() {
+            return Shutdown {
+                drained: true,
+                error: Some(Error::execution(
+                    ExecutionError::Manifest,
+                    format!(
+                        "upstream peer rank {} cannot enable out-of-band prefix-cache offload",
+                        index + 1
+                    ),
+                )),
+            };
+        }
+        if let Err(error) = peer.validate() {
+            return Shutdown {
+                drained: true,
+                error: Some(error),
+            };
+        }
+    }
+
+    let mut backend = match unsafe { LocalRankBackend::new(root, manifests) } {
+        Ok(backend) => backend,
+        Err(error) => {
+            return Shutdown {
+                drained: true,
+                error: Some(error),
+            };
+        }
+    };
+
+    let listener = match TcpListener::bind(config.listen_addr) {
+        Ok(listener) => listener,
+        Err(error) => {
+            let mut shutdown = backend.close();
+            if shutdown.error.is_none() {
+                shutdown.error = Some(
+                    ExecutionError::Worker(Failure::caused_by(
+                        format!(
+                            "cannot bind upstream pipeline stage listener on {}",
+                            config.listen_addr
+                        ),
+                        error,
+                    ))
+                    .into(),
+                );
+            }
+            return shutdown;
+        }
+    };
+    serve_upstream_on_listener(backend, listener, &config.secret, &summary, stop)
+}
+
+fn serve_upstream_on_listener<B: StageBackend>(
+    mut backend: B,
+    listener: TcpListener,
+    secret: &StageSecret,
+    summary: &StageSummary,
+    stop: &AtomicBool,
+) -> Shutdown {
+    if let Err(error) = listener.set_nonblocking(true) {
+        let mut shutdown = backend.close();
+        if shutdown.error.is_none() {
+            shutdown.error = Some(io_err(error));
+        }
+        return shutdown;
+    }
+
+    let accepted = loop {
+        if stop.load(Ordering::Relaxed) {
+            return backend.close();
+        }
+        match listener.accept() {
+            Ok((stream, peer_addr)) => {
+                if !is_allowed_stage_ip(peer_addr.ip()) {
+                    drop(stream);
+                    let mut shutdown = backend.close();
+                    if shutdown.error.is_none() {
+                        shutdown.error = Some(stage_err(format!(
+                            "rejected upstream stage connection from disallowed peer address {}",
+                            peer_addr.ip()
+                        )));
+                    }
+                    return shutdown;
+                }
+                break stream;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(ACCEPT_POLL_INTERVAL);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                let mut shutdown = backend.close();
+                if shutdown.error.is_none() {
+                    shutdown.error = Some(io_err(error));
+                }
+                return shutdown;
+            }
+        }
+    };
+    // Close the listener once the single paired downstream session is accepted.
+    drop(listener);
+
+    let session_result = serve_upstream_session(&mut backend, accepted, secret, summary, stop);
+    let mut shutdown = backend.close();
+    if shutdown.error.is_none() {
+        shutdown.error = session_result.err();
+    }
+    shutdown
+}
+
+fn serve_upstream_session<B: StageBackend>(
+    backend: &mut B,
+    stream: TcpStream,
+    secret: &StageSecret,
+    summary: &StageSummary,
+    stop: &AtomicBool,
+) -> Result<()> {
+    let mut channel = StageChannel::new(stream)?;
+    let _downstream_summary = channel.handshake_upstream(secret, summary)?;
+
+    let mut expected_seq = 1u64;
+    let mut rx_payload = Vec::new();
+    let page_capacity = summary.cache.as_ref().map(|cache| cache.page_capacity);
+    let has_verified_tier_start = summary
+        .cache
+        .as_ref()
+        .is_some_and(|cache| cache.effective_device_pages.is_some());
+
+    loop {
+        let Some((tag, header)) = channel.recv_request_header_or_stop(stop)? else {
+            return Ok(());
+        };
+        match tag {
+            TAG_STEP_REQ => {
+                let step_result = (|| -> Result<()> {
+                    let req =
+                        decode_and_validate_step_header(&header, expected_seq, backend.manifest())?;
+                    expected_seq = expected_seq
+                        .checked_add(1)
+                        .ok_or_else(|| stage_err("upstream pipeline sequence overflow"))?;
+                    channel.read_payload_exact(&mut rx_payload, req.total_payload_bytes)?;
+
+                    if backend.outstanding() != 0 {
+                        return Err(stage_err(
+                            "upstream stage received step while another frame is outstanding",
+                        ));
+                    }
+                    let mut uploads = Vec::with_capacity(req.spans.len());
+                    for span in &req.spans {
+                        uploads.push(Upload {
+                            buffer: span.buffer.as_str(),
+                            offset: span.offset,
+                            bytes: &rx_payload[span.start..span.end],
+                        });
+                    }
+                    let fence = backend
+                        .submit_step(req.graph_index, &uploads, true, true)?
+                        .ok_or_else(|| {
+                            stage_err("upstream local executor refused lock-step submission")
+                        })?;
+                    let completion = wait_for_completion(backend, fence, req.graph_index)?;
+                    check_upstream_records(&completion.records)?;
+
+                    let expected_boundary = summary.graphs[req.graph_index].boundary.as_ref();
+                    match expected_boundary {
+                        Some(expected) => {
+                            if completion.outputs.len() != 1 {
+                                return Err(stage_err(format!(
+                                    "upstream graph {:?} produced {} outputs; expected 1 ({:?})",
+                                    summary.graphs[req.graph_index].name,
+                                    completion.outputs.len(),
+                                    expected.name
+                                )));
+                            }
+                            let output = &completion.outputs[0];
+                            if output.buffer_name != expected.name
+                                || output.dtype != expected.dtype
+                                || output.shape != expected.shape
+                                || output.bytes.len() != expected.nbytes
+                            {
+                                return Err(stage_err(format!(
+                                    "upstream graph {:?} produced mismatched boundary {:?} {:?}{:?} ({} bytes); expected {:?} {:?}{:?} ({} bytes)",
+                                    summary.graphs[req.graph_index].name,
+                                    output.buffer_name,
+                                    output.dtype,
+                                    output.shape,
+                                    output.bytes.len(),
+                                    expected.name,
+                                    expected.dtype,
+                                    expected.shape,
+                                    expected.nbytes
+                                )));
+                            }
+                            channel.send_step_ok(req.seq, req.graph_index, Some(output))
+                        }
+                        None => {
+                            if !completion.outputs.is_empty() {
+                                return Err(stage_err(format!(
+                                    "upstream non-generation graph {:?} produced unexpected output readbacks",
+                                    summary.graphs[req.graph_index].name
+                                )));
+                            }
+                            channel.send_step_ok(req.seq, req.graph_index, None)
+                        }
+                    }
+                })();
+                if let Err(error) = step_result {
+                    let _ = channel.send_error(&error.to_string());
+                    return Err(error);
+                }
+            }
+            TAG_MIGRATE_KV_REQ => {
+                let migrate_result = (|| -> Result<()> {
+                    if !has_verified_tier_start {
+                        return Err(stage_err(
+                            "upstream KV page migration requires verified device_pages tier metadata",
+                        ));
+                    }
+                    let (seq, pairs) =
+                        decode_migrate_kv_request(&header, expected_seq, page_capacity)?;
+                    expected_seq = expected_seq
+                        .checked_add(1)
+                        .ok_or_else(|| stage_err("upstream pipeline sequence overflow"))?;
+                    if backend.outstanding() != 0 {
+                        return Err(stage_err(
+                            "upstream stage cannot migrate KV pages while a frame is outstanding",
+                        ));
+                    }
+                    backend.migrate_kv_pages(&pairs)?;
+                    channel.send_migrate_kv_ok(seq)
+                })();
+                if let Err(error) = migrate_result {
+                    let _ = channel.send_error(&error.to_string());
+                    return Err(error);
+                }
+            }
+            TAG_DRAIN_REQ => {
+                let seq = match decode_drain_request(&header, expected_seq) {
+                    Ok(seq) => seq,
+                    Err(error) => {
+                        let _ = channel.send_error(&error.to_string());
+                        return Err(error);
+                    }
+                };
+                let shutdown = backend.close();
+                if !shutdown.drained {
+                    let message = shutdown.error.as_ref().map_or_else(
+                        || "upstream stage failed to drain".to_owned(),
+                        ToString::to_string,
+                    );
+                    let _ = channel.send_error(&message);
+                    return Err(shutdown
+                        .error
+                        .unwrap_or_else(|| stage_err("upstream stage failed to drain")));
+                }
+                if let Some(error) = shutdown.error {
+                    let _ = channel.send_error(&error.to_string());
+                    return Err(error);
+                }
+                channel.send_drain_ok(seq)?;
+                return Ok(());
+            }
+            other => {
+                let error = stage_err(format!("unexpected pipeline request tag {other}"));
+                let _ = channel.send_error(&error.to_string());
+                return Err(error);
+            }
+        }
+    }
+}
+
+fn wait_for_completion<B: StageBackend>(
+    backend: &mut B,
+    expected_fence: Fence,
+    expected_graph: usize,
+) -> Result<FrameCompletion> {
+    let started = Instant::now();
+    loop {
+        if let Some(completion) = backend.poll()? {
+            if completion.fence != expected_fence || completion.graph_index != expected_graph {
+                return Err(stage_err(format!(
+                    "upstream stage completion mismatch: expected fence {} graph {}, got fence {} graph {}",
+                    expected_fence.0, expected_graph, completion.fence.0, completion.graph_index
+                )));
+            }
+            return Ok(completion);
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= STEP_TIMEOUT {
+            return Err(stage_err(format!(
+                "upstream stage execution timed out after {}s on graph {expected_graph}",
+                STEP_TIMEOUT.as_secs()
+            )));
+        }
+        if !backend.park() {
+            if elapsed < POLL_SPIN_WINDOW {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(POLL_SLEEP_INTERVAL);
+            }
+        }
+    }
+}
+
+/// Fail closed on any upstream device error (`status == 3` or nonzero `error_code`) while ignoring
+/// non-error upstream completion metadata (such as dummy resume tokens).
+fn check_upstream_records(records: &[CompletionRecord]) -> Result<()> {
+    for (slot, record) in records.iter().enumerate() {
+        if record.status == 3 || record.error_code != 0 {
+            return Err(Error::execution(
+                ExecutionError::Completion,
+                format!(
+                    "upstream stage slot {slot} reported device error (status={}, error_code={})",
+                    record.status, record.error_code
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
