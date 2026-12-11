@@ -280,7 +280,7 @@ def test_closed_ring_roce_thresholds_and_fused_addend_2d_gather_dispatch(monkeyp
     assert default_pipe_threshold(2) == 2 << 20
     assert default_pipe_threshold(3) == 1 << 20
     assert default_pipe_threshold(4) == 256 << 10
-    assert default_pipe_threshold(4, ring=True) == 1 << 20
+    assert default_pipe_threshold(4, ring=True) == 768 << 10
     assert default_pipe_threshold(4, ring_open=True) == 256 << 10
     assert default_pipe_threshold(8) == 1 << 20
 
@@ -330,22 +330,25 @@ def test_closed_ring_roce_thresholds_and_fused_addend_2d_gather_dispatch(monkeyp
     assert rt.supports_ring_rs_addend is True
     assert prep_view.supports_ring_rs_addend is True
 
-    # 4-rank closed ring keeps 1 MiB threshold for ring2-eligible BF16 while non-ring2
-    # dtypes/shapes still switch to two-shot at 256 KiB unless pipe_threshold is explicit.
-    assert rt._pipe_threshold_for(ring2_eligible=True) == 1 << 20
+    # 4-rank closed ring keeps 768 KiB threshold for ring2-eligible BF16 (covering
+    # 256..640 KiB, switching at 768 KiB) while non-ring2 dtypes/shapes still switch
+    # to two-shot at 256 KiB unless pipe_threshold is explicit.
+    assert rt._pipe_threshold_for(ring2_eligible=True) == 768 << 10
     assert rt._pipe_threshold_for(ring2_eligible=False) == 256 << 10
-    assert rt._can_use_ring2(torch.bfloat16, 512 << 10) is True
+    assert rt._can_use_ring2(torch.bfloat16, 640 << 10) is True
     assert rt._uses_ring2(torch.bfloat16, 512 << 10) is True
-    assert rt._uses_ring2(torch.bfloat16, 1 << 20) is False
+    assert rt._uses_ring2(torch.bfloat16, 640 << 10) is True
+    assert rt._uses_ring2(torch.bfloat16, 768 << 10) is False
     assert rt._can_use_ring2(torch.float16, 512 << 10) is False
     assert rt._can_use_ring2(torch.float32, 512 << 10) is False
     assert rt._can_use_ring2(torch.bfloat16, (256 << 10) + 16) is False
     assert rt._uses_pipe(512 << 10, ring2_eligible=True) is False
+    assert rt._uses_pipe(640 << 10, ring2_eligible=True) is False
     assert rt._uses_pipe(512 << 10, ring2_eligible=False) is True
-    assert rt._uses_pipe(1 << 20, ring2_eligible=True) is True
+    assert rt._uses_pipe(768 << 10, ring2_eligible=True) is True
 
     rt._pipe_threshold_explicit = True
-    assert rt._pipe_threshold_for(ring2_eligible=False) == 1 << 20
+    assert rt._pipe_threshold_for(ring2_eligible=False) == 768 << 10
     assert rt._uses_pipe(512 << 10, ring2_eligible=False) is False
     rt._pipe_threshold_explicit = False
 
@@ -390,7 +393,7 @@ def test_closed_ring_roce_thresholds_and_fused_addend_2d_gather_dispatch(monkeyp
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
 
     # 0. _run_prepared_all_reduce routes 512 KiB FP16 to two-shot (256 KiB threshold)
-    # while 512 KiB BF16 stays on ring2 (1 MiB threshold), and 1 MiB BF16 takes two-shot.
+    # while 512 KiB & 640 KiB BF16 stay on ring2 (768 KiB threshold), and 768 KiB BF16 takes two-shot.
     rt.should_allreduce = lambda x: True
     rt._order_stream = lambda capturing: None
     rt._layout = SimpleNamespace(slots=2, flag_stride=128)
@@ -410,6 +413,10 @@ def test_closed_ring_roce_thresholds_and_fused_addend_2d_gather_dispatch(monkeyp
     rt._run_prepared_all_reduce(bf16_512k, prepared=prepared, out=torch.empty_like(bf16_512k), stream=None)
     assert len(ring2_calls) == 1 and len(calls) == 0
 
+    bf16_640k = torch.empty((64, 5120), dtype=torch.bfloat16)  # 640 KiB -> ring2
+    rt._run_prepared_all_reduce(bf16_640k, prepared=prepared, out=torch.empty_like(bf16_640k), stream=None)
+    assert len(ring2_calls) == 2 and len(calls) == 0
+
     fp16_512k = torch.empty((64, 4096), dtype=torch.float16)  # 512 KiB (non-ring2 -> 256 KiB two-shot)
     rt._run_prepared_all_reduce(fp16_512k, prepared=prepared, out=torch.empty_like(fp16_512k), stream=None)
     assert calls[-1][0] is twoshot_fp16_sentinel
@@ -418,8 +425,8 @@ def test_closed_ring_roce_thresholds_and_fused_addend_2d_gather_dispatch(monkeyp
     rt._run_prepared_all_reduce(bf16_odd_pack, prepared=prepared, out=torch.empty_like(bf16_odd_pack), stream=None)
     assert calls[-1][0] is twoshot_sentinel
 
-    bf16_1m = torch.empty((128, 4096), dtype=torch.bfloat16)  # 1 MiB -> two-shot
-    rt._run_prepared_all_reduce(bf16_1m, prepared=prepared, out=torch.empty_like(bf16_1m), stream=None)
+    bf16_768k = torch.empty((96, 4096), dtype=torch.bfloat16)  # 768 KiB -> two-shot
+    rt._run_prepared_all_reduce(bf16_768k, prepared=prepared, out=torch.empty_like(bf16_768k), stream=None)
     assert calls[-1][0] is twoshot_sentinel
 
     # 1. 2D column-sharded gather_shards dispatches to ring_ag with col_row_packs > 0.
@@ -715,8 +722,12 @@ def test_closed_ring_kernels_2d_gather_and_fused_addend_cuda(dtype_name, rank):
     os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
     reason="requires explicit CUDA test opt-in",
 )
-@pytest.mark.parametrize("rows", [32, 64], ids=["8x4-256KiB", "16x4-512KiB"])
-def test_closed_ring_ring2_bf16_tolerance_256k_and_512k_cuda(rows):
+@pytest.mark.parametrize(
+    ("rows", "hidden"),
+    [(32, 4096), (64, 4096), (64, 5120)],
+    ids=["8x4-256KiB", "16x4-512KiB", "64x5120-640KiB"],
+)
+def test_closed_ring_ring2_bf16_tolerance_256k_to_640k_cuda(rows, hidden):
     import torch
     from ignition.components.roce import _ring2_cute as ring2
     from ignition.components.roce._proxy import Layout
@@ -726,10 +737,9 @@ def test_closed_ring_ring2_bf16_tolerance_256k_and_512k_cuda(rows):
 
     gpu = torch.device("cuda:0")
     world = 4
-    hidden = 4096
     nbytes = rows * hidden * 2  # BF16
     half_elems = (rows * hidden) // 2
-    gen = torch.Generator(device=gpu).manual_seed(1000 + rows)
+    gen = torch.Generator(device=gpu).manual_seed(1000 + rows + hidden)
     inputs = [torch.randn((rows, hidden), dtype=torch.bfloat16, device=gpu, generator=gen) for _ in range(world)]
     # Step-1 canonical pairwise BF16 sums produced by each rank:
     # lo: (0+1) on {0,1}, (2+3) on {2,3}; hi: (0+3) on {0,3}, (1+2) on {1,2}.
