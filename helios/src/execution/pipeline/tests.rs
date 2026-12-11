@@ -440,7 +440,7 @@ struct MockBackend {
     label: &'static str,
     manifest: ExecutionManifest,
     next_fence: u64,
-    pending: Option<FrameCompletion>,
+    pending: VecDeque<FrameCompletion>,
     outcomes: Arc<Mutex<VecDeque<MockOutcome>>>,
     recorded_steps: Arc<Mutex<Vec<RecordedStep>>>,
     migration_log: Arc<Mutex<Vec<(&'static str, Vec<(PageId, PageId)>)>>>,
@@ -461,7 +461,7 @@ impl MockBackend {
             label,
             manifest,
             next_fence: 1,
-            pending: None,
+            pending: VecDeque::new(),
             outcomes,
             recorded_steps,
             migration_log,
@@ -480,10 +480,11 @@ impl StageBackend for MockBackend {
     fn can_submit_step(
         &self,
         _graph: usize,
-        _requires_empty_queue: bool,
+        requires_empty_queue: bool,
         _blocks_following: bool,
     ) -> bool {
-        !self.closed && self.pending.is_none()
+        !self.closed
+            && (self.pending.is_empty() || (!requires_empty_queue && self.pending.len() < 2))
     }
 
     fn next_fence(&self) -> Result<Fence> {
@@ -497,13 +498,13 @@ impl StageBackend for MockBackend {
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
-        _requires_empty_queue: bool,
-        _blocks_following: bool,
+        requires_empty_queue: bool,
+        blocks_following: bool,
     ) -> Result<Option<Fence>> {
         if self.closed {
             return Err(Error::execution(ExecutionError::Closed, "mock closed"));
         }
-        if self.pending.is_some() {
+        if !self.can_submit_step(graph, requires_empty_queue, blocks_following) {
             return Ok(None);
         }
         let fence = Fence(self.next_fence);
@@ -532,7 +533,7 @@ impl StageBackend for MockBackend {
                 records: empty_records(),
                 outputs: vec![],
             });
-        self.pending = Some(FrameCompletion {
+        self.pending.push_back(FrameCompletion {
             fence,
             graph_index: graph,
             timing: ExecutionTiming::default(),
@@ -550,7 +551,7 @@ impl StageBackend for MockBackend {
         if self.closed {
             return Err(Error::execution(ExecutionError::Closed, "mock closed"));
         }
-        Ok(self.pending.take())
+        Ok(self.pending.pop_front())
     }
 
     fn park(&self) -> bool {
@@ -558,7 +559,7 @@ impl StageBackend for MockBackend {
     }
 
     fn outstanding(&self) -> usize {
-        usize::from(self.pending.is_some())
+        self.pending.len()
     }
 
     fn is_poisoned(&self) -> bool {
@@ -946,7 +947,16 @@ fn handshake_rejects_secret_mismatch_replay_and_schema_or_tier_mismatches() {
 }
 
 #[test]
-fn end_to_end_lockstep_generation_vision_snapshot_restore_resume_cancel_and_large_payloads() {
+fn serial_generation_vision_snapshot_restore_resume_cancel_and_large_payloads() {
+    run_generation(false)
+}
+
+#[test]
+fn overlap_only_prefill_and_wait_for_terminal_sample_before_decode() {
+    run_generation(true)
+}
+
+fn run_generation(overlap: bool) {
     // Use >256 KiB vision input and >256 KiB prefill boundary to exercise vectored large-payload framing.
     let vision_bytes = 320 * 1024;
     let prefill_cols = 200 * 1024; // 1 * 200 Ki * 2 = 400 KiB BF16 boundary
@@ -1218,16 +1228,17 @@ fn end_to_end_lockstep_generation_vision_snapshot_restore_resume_cancel_and_larg
         bytes: &tok_bytes,
     }];
 
-    // Helper: run one lock-step submission and verify single in-flight enforcement before poll.
+    // A feedback barrier must stop further submissions before they reach A.
     let run_step = |client: &mut StageClient<MockBackend>, graph: usize, uploads: &[Upload<'_>]| {
-        assert!(client.can_submit_step(graph, false, false));
+        assert!(client.can_submit_step(graph, false, true));
         let expected_fence = client.next_fence().unwrap();
         let fence = client
-            .submit_step(graph, uploads, false, false)
+            .submit_step(graph, uploads, false, true)
             .unwrap()
             .expect("idle client must accept step");
         assert_eq!(fence, expected_fence);
-        // Single in-flight lock-step: second submission before poll must be refused.
+        // A new prefill has to wait for this frame, even with a free local slot.
+        assert!(!client.can_submit_step(G_PREFILL, false, false));
         assert!(!client.can_submit_step(graph, false, false));
         assert_eq!(
             client.submit_step(graph, uploads, false, false).unwrap(),
@@ -1260,10 +1271,38 @@ fn end_to_end_lockstep_generation_vision_snapshot_restore_resume_cancel_and_larg
     );
     assert_eq!(client.pending_tokens(), &[-1, -1, -1, -1]);
 
-    run_step(&mut client, G_PREFILL, &tok_upload);
-    assert_eq!(client.pending_tokens(), &[-1, -1, -1, -1]);
-
-    run_step(&mut client, G_TERMINAL_PREFILL, &tok_upload);
+    if overlap {
+        let pre = client
+            .submit_step(G_PREFILL, &tok_upload, false, false)
+            .unwrap()
+            .unwrap();
+        assert!(client.can_submit_step(G_PREFILL, false, false));
+        assert!(!client.can_submit_step(G_PREFILL, true, false));
+        for graph in [G_DECODE, G_INIT, G_SNAPSHOT, G_RESTORE, G_RESUME, G_VISION] {
+            assert_eq!(
+                client
+                    .submit_step(graph, &tok_upload, false, false)
+                    .unwrap(),
+                None
+            );
+        }
+        assert!(client.migrate_kv_pages(&[(PageId(0), PageId(1))]).is_err());
+        let tail = client
+            .submit_step(G_TERMINAL_PREFILL, &tok_upload, false, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(client.outstanding(), 2);
+        assert!(!client.can_submit_step(G_PREFILL, false, false));
+        assert_eq!(client.poll().unwrap().unwrap().fence, pre);
+        assert_eq!(client.pending_tokens(), &[-1, -1, -1, -1]);
+        assert!(!client.can_submit_step(G_PREFILL, false, false));
+        assert!(!client.can_submit_step(G_DECODE, false, false));
+        assert_eq!(client.poll().unwrap().unwrap().fence, tail);
+    } else {
+        run_step(&mut client, G_PREFILL, &tok_upload);
+        assert_eq!(client.pending_tokens(), &[-1, -1, -1, -1]);
+        run_step(&mut client, G_TERMINAL_PREFILL, &tok_upload);
+    }
     assert_eq!(client.pending_tokens(), &[101, -1, -1, -1]);
 
     // Prompt snapshot must preserve pending_tokens[0] == 101.

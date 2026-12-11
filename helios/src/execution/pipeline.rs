@@ -8,9 +8,9 @@
 //!
 //! Stage B (downstream) owns the sole scheduler and HTTP server and wraps its local rank executor
 //! in [`StageClient`]. Stage A (upstream) runs a local rank executor driven by [`serve_upstream`]
-//! instead of starting an HTTP server. Execution is synchronous lock-step with at most one
-//! distributed frame in flight so each `Decode` step observes the previous step's sampled tokens
-//! in `pipeline_pending` before launching upstream stage A.
+//! instead of starting an HTTP server. While B runs a prefill that needs no feedback, A can
+//! run the next prefill. Decode always waits for B to publish the previous sample to
+//! `pipeline_pending`. Each rank group executes its frames in order.
 
 #[cfg(feature = "server")]
 mod mirror;
@@ -21,7 +21,7 @@ mod tests;
 
 use crate::offload::PeerGraphLeases;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -355,7 +355,13 @@ pub(crate) fn connect_downstream(
     })
 }
 
-/// Downstream stage B coordinator extending a local rank executor with synchronous stage A pairing.
+struct SubmittedFrame {
+    fence: Fence,
+    graph: usize,
+    blocks_following: bool,
+}
+
+/// Downstream stage B coordinator that pairs a local rank executor with stage A.
 pub(crate) struct StageClient<B: StageBackend> {
     local: B,
     // Both users run on the sole model worker. Neither holds the borrow
@@ -368,7 +374,7 @@ pub(crate) struct StageClient<B: StageBackend> {
     slot_generations: Vec<i64>,
     pending_bytes: Vec<u8>,
     boundary_buf: Vec<u8>,
-    in_flight_kind: Option<GraphKind>,
+    pending: VecDeque<SubmittedFrame>,
     poison: Option<Error>,
     closed: bool,
     shutdown: Option<Shutdown>,
@@ -387,7 +393,7 @@ impl<B: StageBackend> StageClient<B> {
             slot_generations: vec![0; max_active],
             pending_bytes: vec![0u8; max_active.saturating_mul(std::mem::size_of::<i64>())],
             boundary_buf: Vec::new(),
-            in_flight_kind: None,
+            pending: VecDeque::with_capacity(2),
             poison: None,
             closed: false,
             shutdown: None,
@@ -422,14 +428,32 @@ impl<B: StageBackend> StageClient<B> {
     pub(crate) fn can_submit_step(
         &self,
         graph: usize,
-        _requires_empty_queue: bool,
-        _blocks_following: bool,
+        requires_empty_queue: bool,
+        blocks_following: bool,
     ) -> bool {
-        self.poison.is_none()
+        let Some(desc) = self.downstream_summary.graphs.get(graph) else {
+            return false;
+        };
+        let (empty, barrier) = Self::barriers(desc.kind, requires_empty_queue, blocks_following);
+        !self.is_poisoned()
             && !self.closed
-            && self.in_flight_kind.is_none()
-            && self.local.outstanding() == 0
-            && self.local.can_submit_step(graph, true, true)
+            && self.pending.len() == self.local.outstanding()
+            && self.pending.len() < 2
+            && self
+                .pending
+                .back()
+                .is_none_or(|prior| !empty && !prior.blocks_following)
+            && self.local.can_submit_step(graph, empty, barrier)
+    }
+
+    // A can advance one prefill while B is busy. Keep terminal sampling a trailing barrier
+    // even if the caller omits the flag. All state edits and decode require an idle pair.
+    fn barriers(kind: GraphKind, empty: bool, barrier: bool) -> (bool, bool) {
+        match kind {
+            GraphKind::Prefill => (empty, barrier),
+            GraphKind::TerminalPrefill => (empty, true),
+            _ => (true, true),
+        }
     }
 
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
@@ -451,18 +475,19 @@ impl<B: StageBackend> StageClient<B> {
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
-        _requires_empty_queue: bool,
-        _blocks_following: bool,
+        requires_empty_queue: bool,
+        blocks_following: bool,
     ) -> Result<Option<Fence>> {
         self.check_healthy()?;
-        if self.in_flight_kind.is_some() || self.local.outstanding() != 0 {
-            return Ok(None);
-        }
         if graph >= self.downstream_summary.graphs.len() {
             return Err(Error::execution(
                 ExecutionError::State,
                 format!("pipeline graph index {graph} out of range"),
             ));
+        }
+        // Reject before sending any bytes. Once A advances, refusal by B poisons the pair.
+        if !self.can_submit_step(graph, requires_empty_queue, blocks_following) {
+            return Ok(None);
         }
         for upload in uploads {
             if is_pipeline_buffer_name(upload.buffer) {
@@ -478,6 +503,7 @@ impl<B: StageBackend> StageClient<B> {
 
         let seq = self.allocate_seq()?;
         let graph_kind = self.downstream_summary.graphs[graph].kind;
+        let (empty, barrier) = Self::barriers(graph_kind, requires_empty_queue, blocks_following);
 
         let upstream_result = {
             let graph_name = self.downstream_summary.graphs[graph].name.as_str();
@@ -534,11 +560,16 @@ impl<B: StageBackend> StageClient<B> {
                     bytes: &self.boundary_buf,
                 });
             }
-            self.local.submit_step(graph, &local_uploads, true, true)
+            self.local
+                .submit_step(graph, &local_uploads, empty, barrier)
         })();
         match local_result {
             Ok(Some(fence)) => {
-                self.in_flight_kind = Some(graph_kind);
+                self.pending.push_back(SubmittedFrame {
+                    fence,
+                    graph,
+                    blocks_following: barrier,
+                });
                 Ok(Some(fence))
             }
             Ok(None) => {
@@ -560,20 +591,20 @@ impl<B: StageBackend> StageClient<B> {
         match self.local.poll() {
             Ok(None) => Ok(None),
             Ok(Some(completion)) => {
-                let kind = self.in_flight_kind.take().or_else(|| {
-                    self.downstream_summary
-                        .graphs
-                        .get(completion.graph_index)
-                        .map(|graph| graph.kind)
-                });
-                if let Some(kind) = kind {
-                    update_pending_tokens(
-                        &mut self.pending_tokens,
-                        &mut self.slot_generations,
-                        kind,
-                        &completion.records,
-                    );
+                if !self.pending.pop_front().is_some_and(|frame| {
+                    frame.fence == completion.fence && frame.graph == completion.graph_index
+                }) {
+                    let error =
+                        stage_err("downstream completion does not match the oldest pipeline frame");
+                    self.poison(error.clone());
+                    return Err(error);
                 }
+                update_pending_tokens(
+                    &mut self.pending_tokens,
+                    &mut self.slot_generations,
+                    self.downstream_summary.graphs[completion.graph_index].kind,
+                    &completion.records,
+                );
                 Ok(Some(completion))
             }
             Err(error) => {
@@ -603,7 +634,7 @@ impl<B: StageBackend> StageClient<B> {
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
     pub(crate) fn migrate_kv_pages(&mut self, pairs: &[(PageId, PageId)]) -> Result<()> {
         self.check_healthy()?;
-        if self.in_flight_kind.is_some() || self.local.outstanding() != 0 {
+        if !self.pending.is_empty() || self.local.outstanding() != 0 {
             return Err(Error::execution(
                 ExecutionError::State,
                 "cannot migrate KV pages while a pipeline step is in flight",
