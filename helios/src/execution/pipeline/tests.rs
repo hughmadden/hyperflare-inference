@@ -877,6 +877,7 @@ fn handshake_rejects_secret_mismatch_replay_and_schema_or_tier_mismatches() {
     let err = StageClient::connect(
         down_backend,
         &StageDownstreamConfig {
+            decode_batch: None,
             connect_addr: addr,
             secret: other_secret(),
             metadata: down_meta.clone(),
@@ -1208,6 +1209,7 @@ fn run_generation(overlap: bool) {
     let mut client = StageClient::connect(
         down_backend,
         &StageDownstreamConfig {
+            decode_batch: None,
             connect_addr: addr,
             secret: test_secret(),
             metadata: down_meta,
@@ -1230,7 +1232,7 @@ fn run_generation(overlap: bool) {
 
     // A feedback barrier must stop further submissions before they reach A.
     let run_step = |client: &mut StageClient<MockBackend>, graph: usize, uploads: &[Upload<'_>]| {
-        assert!(client.can_submit_step(graph, false, true));
+        assert!(client.can_submit_with_slots(graph, false, true, 0));
         let expected_fence = client.next_fence().unwrap();
         let fence = client
             .submit_step(graph, uploads, false, true)
@@ -1238,8 +1240,8 @@ fn run_generation(overlap: bool) {
             .expect("idle client must accept step");
         assert_eq!(fence, expected_fence);
         // A new prefill has to wait for this frame, even with a free local slot.
-        assert!(!client.can_submit_step(G_PREFILL, false, false));
-        assert!(!client.can_submit_step(graph, false, false));
+        assert!(!client.can_submit_with_slots(G_PREFILL, false, false, 0));
+        assert!(!client.can_submit_with_slots(graph, false, false, 0));
         assert_eq!(
             client.submit_step(graph, uploads, false, false).unwrap(),
             None
@@ -1278,8 +1280,8 @@ fn run_generation(overlap: bool) {
             .unwrap();
         let handoff = client.last_handoff_ns().unwrap();
         assert!(handoff > 0);
-        assert!(client.can_submit_step(G_PREFILL, false, false));
-        assert!(!client.can_submit_step(G_PREFILL, true, false));
+        assert!(client.can_submit_with_slots(G_PREFILL, false, false, 0));
+        assert!(!client.can_submit_with_slots(G_PREFILL, true, false, 0));
         for graph in [G_DECODE, G_INIT, G_SNAPSHOT, G_RESTORE, G_RESUME, G_VISION] {
             assert_eq!(
                 client
@@ -1294,14 +1296,14 @@ fn run_generation(overlap: bool) {
             .unwrap()
             .unwrap();
         assert_eq!(client.outstanding(), 2);
-        assert!(!client.can_submit_step(G_PREFILL, false, false));
+        assert!(!client.can_submit_with_slots(G_PREFILL, false, false, 0));
         let completion = client.poll().unwrap().unwrap();
         assert_eq!(completion.fence, pre);
         assert_eq!(completion.timing.wall_ns, handoff);
         assert_eq!(completion.timing.gpu_ns, [None; 16]);
         assert_eq!(client.pending_tokens(), &[-1, -1, -1, -1]);
-        assert!(!client.can_submit_step(G_PREFILL, false, false));
-        assert!(!client.can_submit_step(G_DECODE, false, false));
+        assert!(!client.can_submit_with_slots(G_PREFILL, false, false, 0));
+        assert!(!client.can_submit_with_slots(G_DECODE, false, false, 0));
         assert_eq!(client.poll().unwrap().unwrap().fence, tail);
         assert!(client.last_handoff_ns().is_none());
     } else {
@@ -1448,6 +1450,7 @@ fn kv_page_migration_mirrors_to_upstream_before_downstream_and_fails_closed_on_u
     let mut client = StageClient::connect(
         down_backend,
         &StageDownstreamConfig {
+            decode_batch: None,
             connect_addr: addr,
             secret: test_secret(),
             metadata: down_meta,
@@ -1531,6 +1534,7 @@ fn upstream_device_error_poisons_downstream_and_halts_step() {
     let mut client = StageClient::connect(
         down_backend,
         &StageDownstreamConfig {
+            decode_batch: None,
             connect_addr: addr,
             secret: test_secret(),
             metadata: down_meta,
@@ -1737,4 +1741,75 @@ fn session_key_binds_the_exact_ordered_core_pair() {
     assert_eq!(tag(&a, &b), tag(&a.to_uppercase(), &b));
     assert_ne!(tag(&a, &b), tag(&b, &a));
     assert_ne!(tag(&a, &b), tag(&a, &"01".repeat(32)));
+}
+
+#[test]
+fn paired_decode_keeps_disjoint_slots_and_returns_each_sample_to_its_owner() {
+    let cols = 64;
+    let (up, down) = pipeline_manifests(64, cols, 128, Some(test_cache_geometry(128, 16)));
+    let up_steps = Arc::new(Mutex::new(Vec::new()));
+    let mut a = VecDeque::new();
+    let mut b = VecDeque::new();
+    for (turn, slot) in [0, 1, 0].into_iter().enumerate() {
+        let mut records = empty_records();
+        records[slot] = active_record(1, Fence(turn as u64 + 1), 1, 150 + turn as i64);
+        a.push_back(MockOutcome {
+            records: records.clone(),
+            outputs: vec![BufferReadback {
+                buffer_name: format!("{PIPELINE_OUT_PREFIX}decode_b4"),
+                dtype: Dtype::Bfloat16,
+                shape: vec![MAX_ACTIVE, cols],
+                bytes: vec![turn as u8; MAX_ACTIVE * cols * 2],
+            }],
+        });
+        b.push_back(MockOutcome { records, outputs: vec![] });
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let steps = Arc::clone(&up_steps);
+    let worker = thread::spawn(move || {
+        let summary = StageSummary::from_manifest(
+            &up, StageRole::Upstream, &test_metadata("up-core", Some(8)),
+        ).unwrap();
+        let backend = MockBackend::new("A", up, Arc::new(Mutex::new(a)), steps, Default::default());
+        serve_upstream_on_listener(backend, listener, &test_secret(), &summary, &AtomicBool::new(false))
+    });
+    let backend = MockBackend::new(
+        "B", down, Arc::new(Mutex::new(b)), Default::default(), Default::default(),
+    );
+    let mut client = StageClient::connect(backend, &StageDownstreamConfig {
+        connect_addr: addr,
+        secret: test_secret(),
+        metadata: test_metadata("down-core", Some(8)),
+        decode_batch: Some(1),
+    }).unwrap();
+    client.pending_tokens[..2].copy_from_slice(&[50, 51]);
+    client.slot_generations[..2].fill(1);
+    let tok = [Upload { buffer: "tokens", offset: 0, bytes: &[0; 16] }];
+    assert!(!client.can_submit_with_slots(G_DECODE, false, false, 3));
+    assert!(!client.can_submit_with_slots(G_DECODE, false, false, 16));
+    assert!(!client.can_submit_with_slots(G_PREFILL, false, false, 1));
+    let a = client.submit_with_slots(G_DECODE, &tok, false, false, 1).unwrap().unwrap();
+    assert!(client.submit_with_slots(G_DECODE, &tok, false, false, 1).unwrap().is_none());
+    assert!(!client.can_submit_with_slots(G_DECODE, true, true, 2));
+    assert!(!client.can_submit_with_slots(G_DECODE, false, false, 0));
+    assert!(!client.can_submit_with_slots(G_PREFILL, false, false, 0));
+    let b = client.submit_with_slots(G_DECODE, &tok, false, false, 2).unwrap().unwrap();
+    assert_eq!(client.poll().unwrap().unwrap().fence, a);
+    assert_eq!(&client.pending_tokens()[..2], &[150, 51]);
+    assert!(!client.can_submit_with_slots(G_DECODE, false, false, 2));
+    let c = client.submit_with_slots(G_DECODE, &tok, false, false, 1).unwrap().unwrap();
+    assert_eq!(client.poll().unwrap().unwrap().fence, b);
+    assert_eq!(&client.pending_tokens()[..2], &[150, 151]);
+    assert_eq!(client.poll().unwrap().unwrap().fence, c);
+    assert_eq!(&client.pending_tokens()[..2], &[152, 151]);
+    assert!(client.close().error.is_none());
+    assert!(worker.join().unwrap().error.is_none());
+    let log = up_steps.lock().unwrap();
+    assert_eq!(log.len(), 3);
+    for (frame, (slot, expected)) in log.iter().zip([(0, 50), (1, 51), (0, 150)]) {
+        let (_, _, bytes) = frame.uploads.iter().find(|(key, _, _)| key == PIPELINE_PENDING_BUFFER).unwrap();
+        let start = slot * 8;
+        assert_eq!(i64::from_le_bytes(bytes[start..start + 8].try_into().unwrap()), expected);
+    }
 }

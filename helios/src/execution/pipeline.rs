@@ -61,6 +61,8 @@ pub struct StageUpstreamConfig {
 #[derive(Clone, Debug)]
 pub struct StageDownstreamConfig {
     pub connect_addr: SocketAddr,
+    /// Limit the decode cohort to leave independent work for the other stage.
+    pub decode_batch: Option<usize>,
     pub secret: StageSecret,
     pub metadata: StageMetadata,
 }
@@ -315,6 +317,7 @@ pub(super) fn validate_offload(
 
 /// Pre-validated downstream TCP connection established before constructing local CUDA executors.
 pub(crate) struct ConnectedDownstream {
+    decode_batch: Option<usize>,
     channel: StageChannel,
     downstream_summary: StageSummary,
     upstream_summary: StageSummary,
@@ -325,6 +328,9 @@ pub(crate) fn connect_downstream(
     manifest: &ExecutionManifest,
     config: &StageDownstreamConfig,
 ) -> Result<ConnectedDownstream> {
+    if config.decode_batch.is_some_and(|n| !(1..=manifest.max_active).contains(&n)) {
+        return Err(stage_err("decode batch must fit the active request slots"));
+    }
     if config.connect_addr.port() == 0 || !is_allowed_stage_ip(config.connect_addr.ip()) {
         return Err(Error::execution(
             ExecutionError::State,
@@ -349,6 +355,7 @@ pub(crate) fn connect_downstream(
     let mut channel = StageChannel::new(stream)?;
     let upstream_summary = channel.handshake_downstream(&config.secret, &downstream_summary)?;
     Ok(ConnectedDownstream {
+        decode_batch: config.decode_batch,
         channel,
         downstream_summary,
         upstream_summary,
@@ -356,6 +363,7 @@ pub(crate) fn connect_downstream(
 }
 
 struct SubmittedFrame {
+    decode_slots: u64,
     fence: Fence,
     handoff_ns: u64,
     graph: usize,
@@ -364,6 +372,7 @@ struct SubmittedFrame {
 
 /// Downstream stage B coordinator that pairs a local rank executor with stage A.
 pub(crate) struct StageClient<B: StageBackend> {
+    pub(super) decode_batch: Option<usize>,
     local: B,
     // Both users run on the sole model worker. Neither holds the borrow
     // across a GPU wait or another call into the scheduler.
@@ -387,6 +396,7 @@ impl<B: StageBackend> StageClient<B> {
         Self {
             local,
             channel: Rc::new(RefCell::new(connected.channel)),
+            decode_batch: connected.decode_batch,
             downstream_summary: connected.downstream_summary,
             upstream_summary: connected.upstream_summary,
             next_seq: 1,
@@ -426,16 +436,27 @@ impl<B: StageBackend> StageClient<B> {
     }
 
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
-    pub(crate) fn can_submit_step(
+    pub(crate) fn can_submit_with_slots(
         &self,
         graph: usize,
         requires_empty_queue: bool,
         blocks_following: bool,
+        decode_slots: u64,
     ) -> bool {
         let Some(desc) = self.downstream_summary.graphs.get(graph) else {
             return false;
         };
-        let (empty, barrier) = Self::barriers(desc.kind, requires_empty_queue, blocks_following);
+        if decode_slots != 0
+            && (desc.kind != GraphKind::Decode
+                || self.decode_batch.is_none_or(|limit| {
+                    decode_slots.count_ones() as usize > limit.min(desc.batch_capacity)
+                })
+                || (self.pending_tokens.len() < 64 && decode_slots >> self.pending_tokens.len() != 0))
+        {
+            return false;
+        }
+        let (empty, barrier) =
+            Self::barriers(desc.kind, requires_empty_queue, blocks_following, decode_slots);
         !self.is_poisoned()
             && !self.closed
             && self.pending.len() == self.local.outstanding()
@@ -443,14 +464,21 @@ impl<B: StageBackend> StageClient<B> {
             && self
                 .pending
                 .back()
-                .is_none_or(|prior| !empty && !prior.blocks_following)
+                .is_none_or(|prior| {
+                    !empty
+                        && !prior.blocks_following
+                        && (prior.decode_slots == 0) == (decode_slots == 0)
+                        && prior.decode_slots & decode_slots == 0
+                })
             && self.local.can_submit_step(graph, empty, barrier)
     }
 
-    // A can advance one prefill while B is busy. Keep terminal sampling a trailing barrier
-    // even if the caller omits the flag. All state edits and decode require an idle pair.
-    fn barriers(kind: GraphKind, empty: bool, barrier: bool) -> (bool, bool) {
+    // A sees B's sampled tokens only when poll retires the previous frame.
+    // Overlap decode only with a scheduler-proven disjoint decode cohort.
+    // Untracked decode, edits and terminal sampling retain their barriers.
+    fn barriers(kind: GraphKind, empty: bool, barrier: bool, decode_slots: u64) -> (bool, bool) {
         match kind {
+            GraphKind::Decode if decode_slots != 0 => (empty, barrier),
             GraphKind::Prefill => (empty, barrier),
             GraphKind::TerminalPrefill => (empty, true),
             _ => (true, true),
@@ -479,6 +507,17 @@ impl<B: StageBackend> StageClient<B> {
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
+        self.submit_with_slots(graph, uploads, requires_empty_queue, blocks_following, 0)
+    }
+
+    pub(crate) fn submit_with_slots(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+        decode_slots: u64,
+    ) -> Result<Option<Fence>> {
         self.check_healthy()?;
         if graph >= self.downstream_summary.graphs.len() {
             return Err(Error::execution(
@@ -487,7 +526,7 @@ impl<B: StageBackend> StageClient<B> {
             ));
         }
         // Reject before sending any bytes. Once A advances, refusal by B poisons the pair.
-        if !self.can_submit_step(graph, requires_empty_queue, blocks_following) {
+        if !self.can_submit_with_slots(graph, requires_empty_queue, blocks_following, decode_slots) {
             return Ok(None);
         }
         for upload in uploads {
@@ -504,7 +543,7 @@ impl<B: StageBackend> StageClient<B> {
 
         let seq = self.allocate_seq()?;
         let graph_kind = self.downstream_summary.graphs[graph].kind;
-        let (empty, barrier) = Self::barriers(graph_kind, requires_empty_queue, blocks_following);
+        let (empty, barrier) = Self::barriers(graph_kind, requires_empty_queue, blocks_following, decode_slots);
 
         let handoff_start = Instant::now();
         let upstream_result = {
@@ -569,6 +608,7 @@ impl<B: StageBackend> StageClient<B> {
         match local_result {
             Ok(Some(fence)) => {
                 self.pending.push_back(SubmittedFrame {
+                    decode_slots,
                     fence,
                     handoff_ns,
                     graph,

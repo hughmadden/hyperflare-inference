@@ -408,6 +408,12 @@ impl RequestScheduler {
         {
             return false;
         }
+        if self.stage_decode_batch.is_some()
+            && request.phase == RequestPhase::Decode
+            && request.pending > 0
+        {
+            return false;
+        }
         if request.pending > 0
             && !((request.phase == RequestPhase::Decode
                 || (request.phase == RequestPhase::Prefill
@@ -2279,6 +2285,17 @@ impl RequestScheduler {
         discovery: cost::PrefillDiscoveryAvailability,
         curves: &mut CurveCache,
     ) {
+        // A small fixed graph can leave work for the other rank group.
+        // On a core with only a larger graph, keep it and pad unused lanes.
+        let mut limit = batch;
+        if kind == GraphKind::Decode && let Some(cap) = self.stage_decode_batch {
+            if batch > cap && self.costs.batches(kind).iter().any(|&b| {
+                b <= cap && self.costs.duration(kind, b, capacity).is_some()
+            }) {
+                return;
+            }
+            limit = batch.min(cap);
+        }
         let Some(duration_ns) = self.costs.duration(kind, batch, capacity) else {
             return;
         };
@@ -2298,7 +2315,7 @@ impl RequestScheduler {
         if count == 0 {
             return;
         }
-        let selected = best_cohort::<REQUEST_LANES>(&offers[..count], batch);
+        let selected = best_cohort::<REQUEST_LANES>(&offers[..count], limit);
         let expected = offers[..count]
             .iter()
             .filter(|(s, _)| selected & (1 << s) != 0)

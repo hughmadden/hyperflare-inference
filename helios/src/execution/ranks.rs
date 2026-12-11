@@ -32,6 +32,7 @@ impl RankExecutorInner {
         uploads: &[Upload<'_>],
         requires_empty_queue: bool,
         blocks_following: bool,
+        decode_slots: u64,
     ) -> Result<Option<Fence>> {
         match self {
             Self::Local(executor) => {
@@ -47,7 +48,7 @@ impl RankExecutorInner {
                 executor.submit_step(graph, uploads, requires_empty_queue, blocks_following)
             }
             Self::Pipeline(executor) => {
-                executor.submit_step(graph, uploads, requires_empty_queue, blocks_following)
+                executor.submit_with_slots(graph, uploads, requires_empty_queue, blocks_following, decode_slots)
             }
         }
     }
@@ -105,7 +106,13 @@ impl RankExecutorInner {
     }
 
     #[cfg(feature = "server")]
-    fn can_submit_step(&self, graph: usize, requires_empty_queue: bool, blocks_following: bool) -> bool {
+    fn can_submit_step(
+        &self,
+        graph: usize,
+        requires_empty_queue: bool,
+        blocks_following: bool,
+        decode_slots: u64,
+    ) -> bool {
         match self {
             Self::Local(executor) => {
                 executor.can_submit_step(graph, requires_empty_queue, blocks_following)
@@ -117,7 +124,7 @@ impl RankExecutorInner {
                 executor.can_submit_step(graph, requires_empty_queue, blocks_following)
             }
             Self::Pipeline(executor) => {
-                executor.can_submit_step(graph, requires_empty_queue, blocks_following)
+                executor.can_submit_with_slots(graph, requires_empty_queue, blocks_following, decode_slots)
             }
         }
     }
@@ -323,12 +330,13 @@ impl RankExecutor {
         uploads: &[Upload<'_>],
         requires_empty_queue: bool,
         blocks_following: bool,
+        decode_slots: u64,
     ) -> Result<Option<Fence>> {
         let inner = &mut self.inner;
         self.leases.with_submit_lease(
             graph,
             inner,
-            |inner| inner.submit_step(graph, uploads, requires_empty_queue, blocks_following),
+            |inner| inner.submit_step(graph, uploads, requires_empty_queue, blocks_following, decode_slots),
             |inner| inner.is_poisoned(),
         )
     }
@@ -386,11 +394,12 @@ impl RankExecutor {
         graph: usize,
         requires_empty_queue: bool,
         blocks_following: bool,
+        decode_slots: u64,
     ) -> bool {
         !self.leases.should_drain_for_offload()
             && self
                 .inner
-                .can_submit_step(graph, requires_empty_queue, blocks_following)
+                .can_submit_step(graph, requires_empty_queue, blocks_following, decode_slots)
     }
 
     #[cfg(feature = "server")]
@@ -442,6 +451,14 @@ impl RankExecutor {
         timeout: std::time::Duration,
     ) -> Result<Option<WakeOutcome>> {
         self.inner.wake_peers(current_level, timeout)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn stage_decode_batch(&self) -> Option<usize> {
+        match &self.inner {
+            RankExecutorInner::Pipeline(stage) => stage.decode_batch,
+            _ => None,
+        }
     }
 
     #[cfg(feature = "server")]

@@ -808,6 +808,9 @@ struct Ticket {
 }
 
 pub struct RequestScheduler {
+    // In a two-stage model a sampled token cannot reach the first stage
+    // until the second stage's completion has been retired on the host.
+    stage_decode_batch: Option<usize>,
     plan_owner: Arc<()>,
     limits: SchedulerLimits,
     capabilities: SchedulerCapabilities,
@@ -925,6 +928,7 @@ impl RequestScheduler {
             identity,
             cache,
             slots: (0..limits.max_active).map(|_| Slot::new()).collect(),
+            stage_decode_batch: None,
             text_enabled: true,
             diffusion: None,
             free_pages: (0..limits.pages).map(PageId).collect(),
@@ -1459,6 +1463,19 @@ impl RequestScheduler {
     /// True when the GPU prefix cache owns zero active or retiring pages and snapshots.
     pub fn prefix_cache_empty(&self) -> bool {
         self.cache.is_empty()
+    }
+
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn set_stage_decode_batch(&mut self, batch: Option<usize>) {
+        self.stage_decode_batch = batch;
+    }
+
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn stage_decode_slots(&self, plan: &ScheduledPlan) -> u64 {
+        if self.stage_decode_batch.is_none() || plan.kind != GraphKind::Decode || plan.mixed.is_some() {
+            return 0;
+        }
+        plan.lanes.iter().fold(0, |mask, lane| mask | (1u64 << lane.request.slot))
     }
 
     fn prefill_step_requires_feedback(&self, plan: &ScheduledPlan) -> bool {
@@ -3594,6 +3611,16 @@ impl RequestScheduler {
             }
             if target != key {
                 return Err("refresh must execute its physical target".into());
+            }
+        }
+        if let Some(limit) = self.stage_decode_batch {
+            if step.kind == GraphKind::Decode && step.lanes.len() > limit {
+                return Err("paired decode exceeds the configured batch".into());
+            }
+            for (row, lane) in step.lanes.iter().enumerate() {
+                if step.lane_kind(row) == GraphKind::Decode && self.request(lane.request)?.pending != 0 {
+                    return Err("paired decode needs its previous sample".into());
+                }
             }
         }
         let feedback = self.plan_requires_feedback(plan);

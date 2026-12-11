@@ -924,6 +924,9 @@ pub struct StageOptions {
     #[arg(long, value_name = "IP:PORT", help_heading = "Layer pipeline",
         requires_all = ["stage_key_file", "stage_peer_identity"])]
     pub stage_connect: Option<String>,
+    /// Overlap independent decode batches of at most N requests on a paired core.
+    #[arg(long, value_name = "N", help_heading = "Layer pipeline", requires = "stage_connect")]
+    pub stage_decode_batch: Option<std::num::NonZeroUsize>,
     /// Read the private link's 64-hex-digit secret from this owner-only file.
     #[arg(long, value_name = "PATH", help_heading = "Layer pipeline")]
     pub stage_key_file: Option<PathBuf>,
@@ -1884,6 +1887,16 @@ mod tests {
             let parsed = run(&args);
             assert_eq!(parsed.stage.stage_listen.is_some(), role == "--stage-listen");
             assert_eq!(parsed.stage.stage_connect.is_some(), role == "--stage-connect");
+            assert_eq!(parsed.stage.stage_decode_batch, None);
+            let mut decode = args.clone();
+            decode.extend(["--stage-decode-batch", "8"]);
+            if role == "--stage-connect" {
+                assert_eq!(run(&decode).stage.stage_decode_batch.unwrap().get(), 8);
+            } else {
+                assert!(Cli::try_parse_from(&decode).is_err());
+            }
+            *decode.last_mut().unwrap() = "0";
+            assert!(Cli::try_parse_from(&decode).is_err());
             args.extend(["--stage-connect", "127.0.0.1:18099", "--stage-listen", "127.0.0.1:18099"]);
             assert!(Cli::try_parse_from(&args).is_err());
         }

@@ -998,6 +998,7 @@ pub(crate) trait RuntimeExecutor: 'static {
         graph: usize,
         requires_empty_queue: bool,
         blocks_following: bool,
+        decode_slots: u64,
     ) -> bool;
     fn next_fence(&self) -> Result<crate::cache::Fence>;
     fn submit_step(
@@ -1006,11 +1007,15 @@ pub(crate) trait RuntimeExecutor: 'static {
         uploads: &[crate::execution::Upload<'_>],
         requires_empty_queue: bool,
         blocks_following: bool,
+        decode_slots: u64,
     ) -> Result<Option<crate::cache::Fence>>;
     fn poll(&mut self) -> Result<Option<crate::execution::FrameCompletion>>;
     fn park(&self) -> bool;
     fn outstanding(&self) -> usize;
     fn has_copy_gate(&self) -> bool;
+    fn stage_decode_batch(&self) -> Option<usize> {
+        None
+    }
     fn last_handoff_ns(&self) -> Option<u64> {
         None
     }
@@ -1065,8 +1070,9 @@ impl RuntimeExecutor for RankExecutor {
         graph: usize,
         requires_empty_queue: bool,
         blocks_following: bool,
+        decode_slots: u64,
     ) -> bool {
-        RankExecutor::can_submit_step(self, graph, requires_empty_queue, blocks_following)
+        RankExecutor::can_submit_step(self, graph, requires_empty_queue, blocks_following, decode_slots)
     }
     fn next_fence(&self) -> Result<crate::cache::Fence> {
         RankExecutor::next_fence(self)
@@ -1077,8 +1083,9 @@ impl RuntimeExecutor for RankExecutor {
         uploads: &[crate::execution::Upload<'_>],
         requires_empty_queue: bool,
         blocks_following: bool,
+        decode_slots: u64,
     ) -> Result<Option<crate::cache::Fence>> {
-        RankExecutor::submit_step(self, graph, uploads, requires_empty_queue, blocks_following)
+        RankExecutor::submit_step(self, graph, uploads, requires_empty_queue, blocks_following, decode_slots)
     }
     fn poll(&mut self) -> Result<Option<crate::execution::FrameCompletion>> {
         RankExecutor::poll(self)
@@ -1091,6 +1098,9 @@ impl RuntimeExecutor for RankExecutor {
     }
     fn has_copy_gate(&self) -> bool {
         RankExecutor::has_copy_gate(self)
+    }
+    fn stage_decode_batch(&self) -> Option<usize> {
+        RankExecutor::stage_decode_batch(self)
     }
     fn last_handoff_ns(&self) -> Option<u64> {
         RankExecutor::last_handoff_ns(self)
@@ -1573,6 +1583,7 @@ impl ModelRuntime {
                         worker_config.limits,
                         capabilities,
                     )?;
+                    scheduler.set_stage_decode_batch(executor.stage_decode_batch());
                     if let Some(device_pages) = worker_config.device_pages {
                         scheduler.set_device_pages(device_pages);
                     }
@@ -5040,6 +5051,7 @@ impl<'a> Worker<'a> {
             plan.step.graph_index,
             plan.step.requires_empty_queue,
             plan.step.blocks_following,
+            0,
         ) {
             return Ok(false);
         }
@@ -5056,7 +5068,7 @@ impl<'a> Worker<'a> {
             &mut omni.inputs,
             self.metrics,
             |graph, uploads, requires_empty_queue, blocks_following| {
-                executor.submit_step(graph, uploads, requires_empty_queue, blocks_following)
+                executor.submit_step(graph, uploads, requires_empty_queue, blocks_following, 0)
             },
         )?;
         Ok(true)
@@ -5129,7 +5141,8 @@ impl<'a> Worker<'a> {
         )?;
         let empty_queue = self.scheduler.plan_requires_empty_queue(step);
         let feedback = self.scheduler.plan_requires_feedback(step);
-        if !executor.can_submit_step(graph, empty_queue, feedback)
+        let decode_slots = self.scheduler.stage_decode_slots(step);
+        if !executor.can_submit_step(graph, empty_queue, feedback, decode_slots)
             || !self
                 .scheduler
                 .submission_window_available(step.estimated_duration_ns())
@@ -5200,6 +5213,7 @@ impl<'a> Worker<'a> {
             &uploads,
             empty_queue,
             feedback,
+            decode_slots,
         )? != Some(fence)
         {
             return Err("executor refused a reserved scheduler submission".into());

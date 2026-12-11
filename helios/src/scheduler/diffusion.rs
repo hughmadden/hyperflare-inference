@@ -786,6 +786,7 @@ impl RequestScheduler {
         let slot_count = state.catalog.state_rows;
         Ok(Self {
             plan_owner: Arc::new(()),
+            stage_decode_batch: None,
             limits,
             free_image_slots,
             capabilities,

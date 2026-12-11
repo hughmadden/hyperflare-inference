@@ -956,6 +956,7 @@ fn serve_local(
         } else if let Some(addr) = stage.stage_connect {
             downstream = Some(StageDownstreamConfig {
                 connect_addr: parse_stage_addr(&addr, false)?,
+                decode_batch: stage.stage_decode_batch.map(std::num::NonZeroUsize::get),
                 secret: secret.for_pair(peer, local)?,
                 metadata,
             });

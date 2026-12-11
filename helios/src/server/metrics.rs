@@ -224,6 +224,7 @@ pub(super) struct Metrics {
         std::sync::OnceLock<Vec<std::sync::Arc<crate::async_transfer::AsyncTransferRuntime>>>,
     prefill_tokens: AtomicU64,
     queued_prefill_frames: AtomicU64,
+    queued_decode_frames: AtomicU64,
     stage_handoff_ns: AtomicU64,
     generated_tokens: AtomicU64,
     accepted_drafts: AtomicU64,
@@ -436,6 +437,8 @@ impl Metrics {
         self.launched(kind);
         if outstanding > 1 && matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill) {
             self.queued_prefill_frames.fetch_add(1, Ordering::Relaxed);
+        } else if outstanding > 1 && kind == GraphKind::Decode {
+            self.queued_decode_frames.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -1157,6 +1160,11 @@ impl Metrics {
                 "stage_handoff_nanoseconds_total",
                 "Elapsed time sending inputs and waiting for upstream execution and boundary transfer.",
                 &self.stage_handoff_ns,
+            ),
+            (
+                "queued_decode_frames_total",
+                "Decode frames submitted with a previous completion still outstanding.",
+                &self.queued_decode_frames,
             ),
             (
                 "queued_prefill_frames_total",
@@ -1902,6 +1910,7 @@ mod tests {
         metrics.stage_handoff(35);
         let lines = metrics.render();
         assert!(lines.lines().any(|line| line == "flare_queued_prefill_frames_total 2"));
+        assert!(lines.lines().any(|line| line == "flare_queued_decode_frames_total 1"));
         assert!(lines.lines().any(|line| line == "flare_stage_handoff_nanoseconds_total 56"));
     }
 

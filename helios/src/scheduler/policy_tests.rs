@@ -12625,3 +12625,45 @@ fn packed_prefill_honors_active_age_cold_seed_backoff_and_upward_secant_guard() 
         "zero-age concurrent burst must preserve immediate full packed discovery"
     );
 }
+
+#[test]
+fn paired_decode_divides_ready_work_and_waits_for_each_slots_sample() {
+    let mut s = engine(4, false);
+    let requests: Vec<_> = (0..4).map(|i| add(&mut s, i + 1, 64, 128)).collect();
+    ready(&mut s, &requests);
+    for batch in [1, 2, 4] {
+        set_cost(&mut s, GraphKind::Decode, batch, 1, 10 * MS);
+    }
+    let full = s.plan().unwrap();
+    assert_eq!(full.lanes.len(), 4);
+    assert_eq!(s.stage_decode_slots(&full), 0);
+    s.set_stage_decode_batch(Some(2));
+    let first = s.plan().unwrap();
+    let first_slots = s.stage_decode_slots(&first);
+    assert_eq!(first_slots.count_ones(), 2);
+    let fence = Fence(s.submitted.0 + 1);
+    assert!(s.commit(&full, fence).is_err());
+    s.commit(&first, fence).unwrap();
+    for lane in &first.lanes {
+        assert!(!s.eligible(s.request(lane.request).unwrap()));
+    }
+    let second = s.plan().unwrap();
+    let second_slots = s.stage_decode_slots(&second);
+    assert_eq!(second_slots.count_ones(), 2);
+    assert_eq!(first_slots & second_slots, 0);
+    s.commit(&second, Fence(fence.0 + 1)).unwrap();
+    assert!(s.plan().is_none());
+}
+
+#[test]
+fn paired_decode_does_not_issue_a_second_step_for_one_stream() {
+    let mut s = engine(2, false);
+    let h = add(&mut s, 1, 64, 128);
+    ready(&mut s, &[h]);
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 10 * MS);
+    s.set_stage_decode_batch(Some(1));
+    let first = s.plan().unwrap();
+    assert!(!s.plan_requires_feedback(&first));
+    s.commit(&first, Fence(s.submitted.0 + 1)).unwrap();
+    assert!(s.plan().is_none());
+}

@@ -1338,7 +1338,7 @@ impl DiffusionExecutor for RankExecutor {
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> bool {
-        RankExecutor::can_submit_step(self, graph, requires_empty_queue, blocks_following)
+        RankExecutor::can_submit_step(self, graph, requires_empty_queue, blocks_following, 0)
     }
 
     fn next_fence(&self) -> Result<Fence> {
@@ -1352,7 +1352,7 @@ impl DiffusionExecutor for RankExecutor {
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
-        RankExecutor::submit_step(self, graph, uploads, requires_empty_queue, blocks_following)
+        RankExecutor::submit_step(self, graph, uploads, requires_empty_queue, blocks_following, 0)
     }
 
     fn poll(&mut self) -> Result<Option<FrameCompletion>> {

@@ -3354,6 +3354,7 @@ mod tests {
             _graph: usize,
             requires_empty_queue: bool,
             _blocks_following: bool,
+            _decode_slots: u64,
         ) -> bool {
             if self.in_flight.iter().any(|entry| entry.5) {
                 return false;
@@ -3375,8 +3376,9 @@ mod tests {
             uploads: &[crate::execution::Upload<'_>],
             requires_empty_queue: bool,
             blocks_following: bool,
+            decode_slots: u64,
         ) -> Result<Option<crate::cache::Fence>> {
-            if !self.can_submit_step(graph, requires_empty_queue, blocks_following) {
+            if !self.can_submit_step(graph, requires_empty_queue, blocks_following, decode_slots) {
                 return Ok(None);
             }
             let fence = crate::cache::Fence(self.next_fence);
