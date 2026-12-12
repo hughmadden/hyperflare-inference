@@ -15668,6 +15668,23 @@ fn admission_pace_waits_for_real_progress_and_keeps_prefixes_unpinned() {
     assert!(other.advance(&mut scheduler, &request, &mut plan, &mut copy).unwrap().is_some());
     assert_eq!(copies.get(), 4);
     assert_eq!(scheduler.active_request_count(), 1);
+
+    // Leave one credit. A full tail needs a two-copy swap, while the
+    // original request has room to promote one page without a demotion.
+    scheduler.set_stage_migration_pages(Some(5));
+    let free = scheduler.free_device_page_count();
+    assert!(free > 1);
+    let mut prompt = request.prompt.clone();
+    prompt.extend(std::iter::repeat_n(9, (free - 1) * 64));
+    let full = RequestSpec { prompt, ..spec(1, 32) };
+    let mut full_plan = scheduler.plan_admission(&full).unwrap();
+    let mut swap = AdmissionPace::default();
+    assert!(swap.advance(&mut scheduler, &full, &mut full_plan, &mut copy).unwrap().is_some());
+    assert_eq!(copies.get(), 4);
+    let mut spare = AdmissionPace::default();
+    assert!(spare.advance(&mut scheduler, &request, &mut plan, &mut copy).unwrap().is_some());
+    assert_eq!(copies.get(), 5);
+    assert_eq!(plan.resident_tokens(), 8 * 64);
     let init = scheduler.plan().unwrap();
     let next = Fence(fence);
     scheduler.commit(&init, next).unwrap();

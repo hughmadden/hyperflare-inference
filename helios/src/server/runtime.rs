@@ -6173,10 +6173,10 @@ impl AdmissionPace {
         }
         // The tail is reserved first. Selene still prices any longer
         // match and allocates its ticket at admission, after the last move.
-        if !scheduler.copy_budget_spent() {
+        if !scheduler.copy_budget_spent(spec, plan) {
             prepare_device_kv_for_planned_admission(scheduler, spec, plan, None, migrate)?;
         }
-        if !scheduler.copy_budget_spent() || !scheduler.pace_prefix_hit(spec, plan) {
+        if !scheduler.copy_budget_spent(spec, plan) || !scheduler.pace_prefix_hit(spec, plan) {
             return Ok(None);
         }
         self.yields += 1;

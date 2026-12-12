@@ -1896,8 +1896,22 @@ impl RequestScheduler {
     }
 
     #[cfg(feature = "server")]
-    pub(crate) fn copy_budget_spent(&self) -> bool {
-        self.active_copy_allowance() < 2
+    pub(crate) fn copy_budget_spent(&self, spec: &RequestSpec, plan: &AdmissionPlan) -> bool {
+        match self.active_copy_allowance() {
+            0 => true,
+            1 => {
+                // One copy can release a missing tail page or promote into
+                // a spare page. An exact fit needs a demotion and a promotion.
+                let tail = self.admission_pages(
+                    spec.prompt.len(),
+                    spec.max_new_tokens,
+                    spec.growable_output,
+                    plan.lookup.consumed_tokens,
+                );
+                self.free_device_page_count() == tail
+            }
+            _ => false,
+        }
     }
 
     /// Computes a validated admission plan's device VRAM page demand without re-hashing
