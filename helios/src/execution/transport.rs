@@ -662,9 +662,9 @@ impl GraphExecutor {
                 if !rank_zero && binding.rank_zero_only {
                     continue;
                 }
-                let buffer = manifest.buffer(&binding.buffer_name)?;
+                let buffer = super::pipeline::protocol::resolve_output(&manifest, graph, binding)?;
                 graph_readbacks.push(ResolvedOutputReadback {
-                    buffer_name: binding.buffer_name.clone(),
+                    buffer_name: buffer.name.clone(),
                     dtype: buffer.dtype,
                     shape: buffer.shape.clone(),
                     device_address: buffer.address as u64,

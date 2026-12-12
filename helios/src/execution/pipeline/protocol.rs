@@ -10,6 +10,7 @@
 //! synchronous lock-step serving and future asynchronous cohort pipelining can share the same
 //! authenticated channel, schema handshake, and bulk tensor transfer format.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::{ErrorKind, IoSlice, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown as NetShutdown, SocketAddr, TcpStream};
@@ -22,7 +23,8 @@ use blake2::{Blake2b, Digest};
 
 use crate::cache::PageId;
 use crate::execution::{
-    BufferReadback, Dtype, ExecutionManifest, GraphDescriptor, GraphKind, SamplingMode, Upload,
+    BufferDescriptor, BufferReadback, Dtype, ExecutionManifest, GraphDescriptor, GraphKind,
+    OutputReadback, SamplingMode, Upload,
 };
 use crate::{Error, ExecutionError, Failure, Result};
 
@@ -32,6 +34,53 @@ pub const PIPELINE_OUT_PREFIX: &str = "pipeline_out_";
 pub const PIPELINE_IN_PREFIX: &str = "pipeline_in_";
 /// Decode-only int64 `[max_active]` input carrying per-slot pending tokens on upstream stage A.
 pub const PIPELINE_PENDING_BUFFER: &str = "pipeline_pending";
+
+// One upstream prompt runs at a time. Its D2H copy completes before the
+// next graph starts. Preserve the graph-specific matrix on the wire.
+pub(super) const PREFILL_ROWS: &str = "pipeline_out_prefill_rows";
+
+pub(in crate::execution) fn resolve_output<'a>(
+    manifest: &'a ExecutionManifest,
+    graph: &GraphDescriptor,
+    binding: &OutputReadback,
+) -> Result<Cow<'a, BufferDescriptor>> {
+    let buffer = manifest.buffer(&binding.buffer_name)?;
+    if buffer.name != PREFILL_ROWS {
+        return Ok(Cow::Borrowed(buffer));
+    }
+    let invalid = || {
+        Error::execution(
+            ExecutionError::Manifest,
+            format!("invalid shared prefill output on graph {:?}", graph.name),
+        )
+    };
+    let [1, rows, width] = buffer.shape.as_slice() else {
+        return Err(invalid());
+    };
+    let elements = rows.checked_mul(*width).ok_or_else(invalid)?;
+    if !matches!(graph.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+        || graph.batch_capacity != 1
+        || !binding.rank_zero_only
+        || graph.token_capacity == 0
+        || graph.token_capacity > *rows
+        || *width == 0
+        || buffer.dtype != Dtype::Bfloat16
+        || buffer.strides != [elements, *width, 1]
+        || elements.checked_mul(buffer.dtype.size()) != Some(buffer.nbytes)
+    {
+        return Err(invalid());
+    }
+    // Both products are bounded by the checked physical extent above.
+    let cols = graph.token_capacity * width;
+    Ok(Cow::Owned(BufferDescriptor {
+        name: format!("{PIPELINE_OUT_PREFIX}{}", graph.name),
+        address: buffer.address,
+        nbytes: cols * buffer.dtype.size(),
+        dtype: buffer.dtype,
+        shape: vec![1, cols],
+        strides: vec![cols, 1],
+    }))
+}
 
 const MAGIC: [u8; 8] = *b"FLRPIPE1";
 // Version 3 includes the upstream service interval before each step payload.
@@ -804,7 +853,8 @@ impl StageSummary {
                             ));
                         }
                         let out = &graph.output_bindings[0];
-                        if out.buffer_name != expected_out {
+                        let buffer = resolve_output(manifest, graph, out)?;
+                        if buffer.name != expected_out {
                             return Err(Error::execution(
                                 ExecutionError::Manifest,
                                 format!(
@@ -822,8 +872,7 @@ impl StageSummary {
                                 ),
                             ));
                         }
-                        let buffer = manifest.buffer(&out.buffer_name)?;
-                        validate_boundary_buffer(graph, &buffer.name, buffer)?;
+                        validate_boundary_buffer(graph, &buffer.name, &buffer)?;
                         Some(BufferSpec {
                             name: buffer.name.clone(),
                             dtype: buffer.dtype,

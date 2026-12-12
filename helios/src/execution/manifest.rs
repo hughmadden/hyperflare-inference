@@ -902,7 +902,7 @@ impl ExecutionManifest {
                 if !rank_zero && binding.rank_zero_only {
                     continue;
                 }
-                let buffer = self.buffer(&binding.buffer_name)?;
+                let buffer = super::pipeline::protocol::resolve_output(self, graph, binding)?;
                 if graph.batch_capacity == 0
                     || buffer.nbytes == 0
                     || !buffer.nbytes.is_multiple_of(graph.batch_capacity)

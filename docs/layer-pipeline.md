@@ -40,6 +40,13 @@ Its forward graphs publish one rank-zero BF16 matrix named
 `pipeline_out_<graph>`. The final range consumes that matrix through its
 `pipeline_in_<graph>` upload. The recipe owns the contents of the matrix.
 
+For single-request prefill and terminal prefill, the first range can bind a
+single contiguous BF16 output named `pipeline_out_prefill_rows` with shape
+`[1, max_tokens, columns_per_token]`. Each graph writes only its leading
+rows. The first group finishes copying those rows to the host before
+running another graph. The receiver still sees the graph-specific matrix
+and never receives the unused tail. Decode keeps separate output buffers.
+
 The scheduler can keep two frames in flight. While the final group runs
 a prefill that needs no feedback, the first group can start another prefill.
 Each decode request must wait for its previous sample. To overlap independent

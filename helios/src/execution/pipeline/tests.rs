@@ -710,6 +710,60 @@ fn address_policy_allows_loopback_and_private_and_rejects_public_and_wildcard() 
 }
 
 #[test]
+fn shared_prefill_output_copies_only_the_graph_matrix() {
+    let (mut up, down) = pipeline_manifests(256, 64, 1024, Some(test_cache_geometry(128, 16)));
+    let meta = test_metadata("aaaa", Some(8));
+    let original = StageSummary::from_manifest(&up, StageRole::Upstream, &meta).unwrap();
+    let downstream = StageSummary::from_manifest(
+        &down, StageRole::Downstream, &test_metadata("bbbb", Some(8)),
+    ).unwrap();
+    let rows = protocol::PREFILL_ROWS;
+    let old = [G_PREFILL, G_TERMINAL_PREFILL].map(|i| {
+        std::mem::replace(&mut up.graphs[i].output_bindings[0].buffer_name, rows.into())
+    });
+    up.buffers.retain(|b| !old.contains(&b.name));
+    up.buffers.push(BufferDescriptor {
+        name: rows.into(),
+        address: 0x2000_0000,
+        nbytes: 1024,
+        dtype: Dtype::Bfloat16,
+        shape: vec![1, 128, 4],
+        strides: vec![512, 4, 1],
+    });
+    let summary = StageSummary::from_manifest(&up, StageRole::Upstream, &meta).unwrap();
+    assert_eq!(summary, original);
+    StageSummary::verify_pair(&summary, &downstream).unwrap();
+    assert_eq!(up.max_output_readback_bytes(true).unwrap(), 512);
+    assert_eq!(up.max_output_readback_bytes(false).unwrap(), 0);
+    for (i, tokens) in [(G_PREFILL, 128), (G_TERMINAL_PREFILL, 8), (G_PREFILL, 64)] {
+        let mut graph = up.graphs[i].clone();
+        graph.token_capacity = tokens;
+        let out = protocol::resolve_output(&up, &graph, &graph.output_bindings[0]).unwrap();
+        assert_eq!(out.address, 0x2000_0000);
+        assert_eq!(out.nbytes, tokens * 8);
+        assert_eq!(out.shape, [1, tokens * 4]);
+        assert_eq!(out.strides, [tokens * 4, 1]);
+    }
+    let mut bad = up.clone();
+    bad.graphs[G_DECODE].output_bindings[0].buffer_name = rows.into();
+    assert!(bad.validate().is_err());
+    for n in [0, 129, usize::MAX] {
+        let mut graph = up.graphs[G_PREFILL].clone();
+        graph.token_capacity = n;
+        assert!(protocol::resolve_output(&up, &graph, &graph.output_bindings[0]).is_err());
+    }
+    let mut bad = up.clone();
+    bad.graphs[G_PREFILL].output_bindings[0].rank_zero_only = false;
+    assert!(bad.validate().is_err());
+    for shape in [vec![1, 32, 16], vec![1, 512], vec![1, usize::MAX, 4]] {
+        let mut bad = up.clone();
+        bad.buffers.last_mut().unwrap().shape = shape;
+        let graph = &bad.graphs[G_PREFILL];
+        assert!(protocol::resolve_output(&bad, graph, &graph.output_bindings[0]).is_err());
+    }
+}
+
+#[test]
 fn manifest_validation_enforces_stage_contracts_and_rejects_unsupported_kinds() {
     let cache = Some(test_cache_geometry(128, 16));
     let (up, down) = pipeline_manifests(256, 64, 1024, cache);
