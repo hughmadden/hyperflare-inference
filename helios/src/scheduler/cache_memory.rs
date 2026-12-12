@@ -89,15 +89,6 @@ impl<'a> SnapshotQuotePool<'a> {
         self.free_snapshots.len()
     }
 
-    pub(super) fn quote_snapshots(
-        &self,
-        rows: usize,
-        keep_pages: usize,
-        rank: crate::cache::RetentionRank,
-    ) -> Option<SnapshotQuote> {
-        self.quote_snapshots_preserving_with_budget(rows, rows, keep_pages, rank, None)
-    }
-
     pub(super) fn quote_snapshots_preserving_with_budget(
         &self,
         rows: usize,
@@ -702,6 +693,7 @@ impl RequestScheduler {
         Some(id)
     }
 
+    #[cfg(test)]
     pub(super) fn quote_snapshots(
         &self,
         rows: usize,

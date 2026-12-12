@@ -2059,3 +2059,56 @@ fn a_fast_host_copy_can_make_a_reused_anchor_the_cheapest_victim() {
     cache.clear_host_restore_hints();
     assert_eq!(cache.eviction_candidate(None, false), Some(child));
 }
+
+#[test]
+fn capturing_a_short_prompt_cannot_compact_a_recently_hit_branch_for_free() {
+    let mut cache = cache();
+    let shared = history(4, 0);
+    let mut branch = shared.clone();
+    branch.append(&[900; 64], &[]).unwrap();
+    let mut sibling = shared.clone();
+    sibling.append(&[901; 64], &[]).unwrap();
+    let parent = cache
+        .publish_with_retention(
+            &shared,
+            &proposal(None, 256, &[0, 1, 2, 3], 0, 0),
+            RetentionRole::Anchor,
+            1,
+        )
+        .unwrap()
+        .id();
+    cache.touch_hit(parent, 2).unwrap();
+    let child = cache
+        .publish_with_retention(
+            &branch,
+            &proposal(Some(parent), 320, &[4], 1, 0),
+            RetentionRole::Anchor,
+            2,
+        )
+        .unwrap()
+        .id();
+    cache.pin(child).unwrap();
+    let rank = RetentionRank {
+        use_epoch: 3,
+        role: RetentionRole::Anchor,
+        consumed_tokens: 64,
+    };
+    let affordable = |c: &PrefixCheckpointCache| {
+        c.eviction_candidate_within_budget(Some(rank), true, Some(64 * FALLBACK_NS_PER_TOKEN))
+    };
+    assert_eq!(affordable(&cache), None, "the sibling still needs the parent");
+    assert_eq!(cache.lookup(&sibling).unwrap().checkpoint, Some(parent));
+
+    let mut forced = cache.clone();
+    let report = forced.evict(EvictionTarget { pages: 0, snapshots: 1 });
+    assert_eq!(report.retired[0].checkpoint, parent);
+    assert_eq!(report.pages_scheduled, 0);
+    assert_eq!(forced.lookup(&sibling).unwrap().checkpoint, None);
+    assert_eq!(forced.page_chain(child).unwrap(), (0..5).map(PageId).collect::<Vec<_>>());
+
+    cache.set_host_restore_ns(parent, Some(1_000));
+    assert_eq!(affordable(&cache), Some((parent, 500)));
+    cache.clear_host_restore_hints();
+    cache.touch_hit(child, 3).unwrap();
+    assert_eq!(affordable(&cache), Some((parent, 0)));
+}

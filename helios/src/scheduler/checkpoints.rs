@@ -79,6 +79,7 @@ pub(super) struct CapturePlan {
     anchor: usize,
     cut: Option<Cut>,
     quote: Option<cache_memory::SnapshotQuote>,
+    anchor_budget_ns: Option<u64>,
     reserve_guard: bool,
     wait_snapshots: usize,
     unknown: bool,
@@ -934,14 +935,12 @@ impl RequestScheduler {
                 .filter(|cut| cut.endpoint > start)
                 .count()
                 - usize::from(request.anchor_guard.is_some() && start < anchor);
-            let protected_budget = (role == RetentionRole::Endpoint).then(|| {
-                Self::span_prefill_ns_from_catalog(
-                    &catalog,
-                    terminal_window,
-                    left as u64,
-                    endpoint as u64,
-                )
-            });
+            let protected_budget = Some(Self::span_prefill_ns_from_catalog(
+                &catalog,
+                terminal_window,
+                left as u64,
+                endpoint as u64,
+            ));
             if quote_storage
                 && self
                     .quote_snapshots_preserving_with_budget(
@@ -1037,9 +1036,15 @@ impl RequestScheduler {
                 .len()
                 .saturating_sub(usize::from(request.anchor_guard.is_some()))
                 .max(rows);
+            // A new checkpoint can save only the work since its retained parent.
+            // The anchor may need a separate quote when the other cuts do not fit.
             let protected_budget = cut
-                .filter(|cut| cut.role == RetentionRole::Endpoint)
                 .map(|cut| self.checkpoint_span_prefill_ns(request.prefix_tokens, cut.endpoint as u64));
+            let anchor_budget_ns = if reserve_guard {
+                Some(self.checkpoint_span_prefill_ns(request.prefix_tokens, anchor as u64))
+            } else {
+                protected_budget
+            };
             let wait_snapshots = pool.as_ref().map_or(1, |pool| {
                 self.free_snapshots
                     .len()
@@ -1080,7 +1085,7 @@ impl RequestScheduler {
                     if rows == 1 && planned_rows == 1 {
                         quote.clone()
                     } else {
-                        pool.quote_snapshots(1, 0, rank)
+                        pool.quote_snapshots_preserving_with_budget(1, 1, 0, rank, anchor_budget_ns)
                     }
                 } else if quote.is_some() {
                     quote.clone()
@@ -1090,7 +1095,7 @@ impl RequestScheduler {
                         role: RetentionRole::Anchor,
                         consumed_tokens: anchor as u64,
                     };
-                    pool.quote_snapshots(1, 0, guard_rank)
+                    pool.quote_snapshots_preserving_with_budget(1, 1, 0, guard_rank, anchor_budget_ns)
                 } else {
                     None
                 };
@@ -1104,6 +1109,7 @@ impl RequestScheduler {
                 anchor,
                 cut,
                 quote,
+                anchor_budget_ns,
                 reserve_guard,
                 wait_snapshots,
                 unknown,
@@ -1196,7 +1202,7 @@ impl RequestScheduler {
                         role: cut.role,
                         consumed_tokens: cut.endpoint as u64,
                     };
-                    quote = self.quote_snapshots(1, 0, rank);
+                    quote = self.quote_snapshots_with_budget(1, 0, rank, plan.anchor_budget_ns);
                 }
                 if let Some(quote) = quote {
                     if let Some(mut rows) = self.apply_snapshot_quote(&quote)? {
@@ -1217,7 +1223,7 @@ impl RequestScheduler {
                     role: RetentionRole::Anchor,
                     consumed_tokens: plan.anchor as u64,
                 };
-                if let Some(quote) = self.quote_snapshots(1, 0, rank) {
+                if let Some(quote) = self.quote_snapshots_with_budget(1, 0, rank, plan.anchor_budget_ns) {
                     if let Some(rows) = self.apply_snapshot_quote(&quote)? {
                         self.request_mut(handle)?.anchor_guard = rows.first().copied();
                     }

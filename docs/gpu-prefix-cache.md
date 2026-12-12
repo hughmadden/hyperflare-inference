@@ -163,8 +163,8 @@ compaction) usually have priority `0`. One exception protects a branch point.
 After a direct hit on an anchor, a sibling prompt can reuse the anchor but
 cannot use its extension. Until the only child gets a direct hit of its own,
 the parent retains its usual priority. Inheriting the parent's reuse weight
-does not count as a direct hit. This affects victim order only. The parent
-remains eligible for compaction under the same capture budget.
+does not count as a direct hit. Removing that parent also spends the
+replacement budget for an optional capture.
 
 All candidates with a nonzero miss cost have priority
 `clock_base_l + (reuse_multiplier * miss_cost_ns) / freed_pages`. Publishing,
@@ -196,18 +196,23 @@ displacing hotter high-cost prefixes. Two-tier online VMM device-to-host
 demotion (`demotion_key`) intentionally keeps binary subtree reuse-protection
 and demand-recency ordering independently of VRAM eviction.
 
-Optional capture cannot displace an equal or higher `RetentionRank`. Optional
-`Anchor` and `Message` captures reclaim lower-rank victims in GDSF priority
-order. Optional `Endpoint` captures (prompt-end and ordinary terminal) use the
-same order while bounding cumulative protected victim destruction by marginal
-prefill cost beyond the already-resident parent (or full consumed length
-without one): role-preserving single-child interior compactions and older
-non-root `Endpoint` leaves cost zero protected budget, while evicting
-higher-role (`Anchor`, `Message`) or root leaves—or compacting a higher-role
-ancestor into a strictly lower-role child—charges the age-discounted miss cost
-`miss_cost_ns / (1 + age)`, where `age = rank.use_epoch - victim.accessed`.
-Early finish and preemption under page pressure use mandatory reclamation, which
-can reclaim any eligible rank and revoke unused anchor guards. Host, disk, and
+Optional captures cannot displace an equal or higher `RetentionRank`.
+For each `Anchor`, `Message` or `Endpoint` capture the scheduler estimates
+how much work a future hit can save beyond the retained prefix. This
+prefill time bounds the total cost of victims in its storage quote.
+When a packed prefill cannot reserve every planned row, the one-row retry
+uses the anchor's own budget. Planning and commit charge the same price.
+
+For example, a short request can finish without caching its anchor if
+the only available row belongs to a much longer, recently used prompt.
+The price falls with age, so a long prompt cannot hold a row indefinitely.
+Each victim costs `miss_cost_ns / (1 + age)`, where `age` is the difference
+between the new request's demand epoch and the victim's last access.
+A cheap host copy lowers this price. Non-root `Endpoint` leaves and
+role-preserving compactions with zero miss cost spend no budget.
+
+Mandatory reclamation for execution can still reclaim any eligible rank
+and revoke unused anchor guards. Host, disk, and
 remote-store retention maintain independent eviction policies; local copy-out
 checks GPU headroom before pinning a chain.
 

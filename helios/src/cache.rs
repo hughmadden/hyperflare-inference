@@ -1135,8 +1135,13 @@ impl PrefixCheckpointCache {
         })
     }
 
-    fn age_discounted_protected_cost_ns(&self, node: &Checkpoint, rank: RetentionRank) -> u64 {
-        let miss = self.miss_cost_ns(node, false);
+    fn age_discounted_protected_cost_ns(
+        &self,
+        node: &Checkpoint,
+        rank: RetentionRank,
+        role_preserving: bool,
+    ) -> u64 {
+        let miss = self.miss_cost_ns(node, role_preserving);
         if miss == 0 {
             return 0;
         }
@@ -1171,14 +1176,13 @@ impl PrefixCheckpointCache {
                 let role_preserving = track_role_preserving && self.is_role_preserving(node);
                 let cost = match (below, protected_cost_budget_ns) {
                     (Some(rank), Some(budget_ns)) => {
-                        let cost_ns = if role_preserving
-                            || (node.child_count == 0
-                                && node.role == RetentionRole::Endpoint
-                                && node.parent.is_some())
+                        let cost_ns = if node.child_count == 0
+                            && node.role == RetentionRole::Endpoint
+                            && node.parent.is_some()
                         {
                             0
                         } else {
-                            self.age_discounted_protected_cost_ns(node, rank)
+                            self.age_discounted_protected_cost_ns(node, rank, role_preserving)
                         };
                         if cost_ns > budget_ns {
                             return None;

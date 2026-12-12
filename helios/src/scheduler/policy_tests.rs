@@ -10879,12 +10879,12 @@ fn packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting() {
     let build_scheduler_with_pages =
         |pages: u32, snapshots: u32| build_scheduler_with_catalog(pages, snapshots, false);
     let build_scheduler = |snapshots: u32| build_scheduler_with_pages(512, snapshots);
-    let publish_evictable = |s: &mut RequestScheduler, snap: SnapshotId, token: u32| {
+    let publish_cost = |s: &mut RequestScheduler, snap: SnapshotId, token: u32, prefill_ns: u64| {
         s.reserve_snapshot_id(snap);
         let mut history = PrefixHistory::new([9; 32]);
         history.append(&[token], &[]).unwrap();
         s.cache
-            .publish(
+            .publish_with_retention_and_cost(
                 &history,
                 &Publication {
                     parent: None,
@@ -10896,10 +10896,51 @@ fn packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting() {
                     },
                     ready_after: Fence(0),
                 },
+                crate::cache::RetentionRole::Endpoint,
+                0,
+                true,
+                crate::cache::CheckpointCost { prefill_ns, ..Default::default() },
             )
             .unwrap()
             .id()
     };
+
+    let publish_evictable = |s: &mut RequestScheduler, snap: SnapshotId, token: u32| {
+        publish_cost(s, snap, token, 0)
+    };
+
+    // Two requests compete for the same cheap row. The one-row fallback
+    // may replace the costly row only when a cheap host restore exists.
+    for host_copy in [false, true] {
+        let mut s = build_scheduler(2);
+        let costly = publish_cost(&mut s, SnapshotId(0), 8127, 1_000 * MS);
+        publish_evictable(&mut s, SnapshotId(1), 8128);
+        if host_copy {
+            s.cache.set_host_restore_ns(costly, Some(MS));
+        }
+        let handles = [9000, 10000].map(|start| {
+            let mut spec = super::tests::spec(200, 16);
+            spec.message_boundaries = vec![100];
+            spec.prompt = (start..start + 200).collect();
+            let handle = s.admit(spec).unwrap();
+            initialize(&mut s, handle);
+            handle
+        });
+        let plan = s.plan().unwrap();
+        assert_eq!(plan.lanes.len(), 2);
+        let plans = s.plan_checkpoints(&plan.step);
+        // Without the host copy, selection can already discard the
+        // future endpoint. The first lane can afford its anchor either way.
+        let first = plans[0].quote().expect("the cheap row covers the first anchor");
+        assert_eq!(first.snapshots, [SnapshotId(1)]);
+        assert!(plans[1].quote().is_none());
+        let fence = Fence(s.submitted.0 + 1);
+        s.commit(&plan, fence).unwrap();
+        assert!(s.request(handles[0]).unwrap().checkpoint_capture.is_some());
+        assert_eq!(s.request(handles[1]).unwrap().checkpoint_capture.is_some(), host_copy);
+        assert_eq!(s.stats().snapshot_evictions, if host_copy { 2 } else { 1 });
+        assert_eq!(s.cache.checkpoint(costly).is_ok(), !host_copy);
+    }
 
     // Case 1: Multi-lane Endpoint captures (anchor=100 < prompt_tokens=200) arm disjoint
     // snapshots on both lanes with zero storage skips.
@@ -11322,7 +11363,7 @@ fn packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting() {
         }
 
         // 6d: Unguarded Anchor with `planned_rows == 2` still advances the pool via
-        // `pool.quote_snapshots(1, 0, rank)` when `quote` (`planned_rows == 2`) returns None.
+        // a one-row quote with the same budget when `quote` (`planned_rows == 2`) returns None.
         {
             let mut s = build_scheduler_with_catalog(512, 2, true);
             assert_eq!(s.free_snapshot_count(), 2);
@@ -12919,4 +12960,22 @@ fn paired_prompt_budget_follows_each_decoder_across_split_batches() {
     assert!(!offered(&s), "another decoder is still waiting");
     run(&mut s, GraphKind::Decode, streams[1]);
     assert!(offered(&s));
+}
+
+#[test]
+fn a_short_prompt_finishes_without_replacing_a_recently_used_long_anchor() {
+    let mut s = retention_engine(256, 1);
+    s.policy.checkpoint_extra_work_fraction = 0.0;
+    let document = vec![712; 4096];
+    let (fresh, _) = run_turn_to_completion(&mut s, document.clone(), vec![4096], 1);
+    assert_eq!(fresh, 0);
+    let (cached, _) = run_turn_to_completion(&mut s, document.clone(), vec![4096], 1);
+    assert_eq!(cached, 4096);
+    for tag in 401..404 {
+        let (reused, tokens) = run_turn_to_completion(&mut s, vec![tag; 64], vec![64], 2);
+        assert_eq!(reused, 0);
+        assert_eq!(tokens.len(), 2);
+    }
+    let (reused, _) = run_turn_to_completion(&mut s, document, vec![4096], 1);
+    assert_eq!(reused, 4096, "short anchor captures should spare the long request");
 }

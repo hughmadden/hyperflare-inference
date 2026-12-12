@@ -953,14 +953,13 @@ def main():
             ])
             check_mutations(cargo, ROOT / "helios/src/cache.rs", CHECKS[7][1], [
                 ("unbounded endpoint leaf eviction",
-                 """                        let cost_ns = if role_preserving
-                            || (node.child_count == 0
-                                && node.role == RetentionRole::Endpoint
-                                && node.parent.is_some())
+                 """                        let cost_ns = if node.child_count == 0
+                            && node.role == RetentionRole::Endpoint
+                            && node.parent.is_some()
                         {
                             0
                         } else {
-                            self.age_discounted_protected_cost_ns(node, rank)
+                            self.age_discounted_protected_cost_ns(node, rank, role_preserving)
                         };""",
                  "                        let cost_ns = 0;",
                  "short terminal endpoint must not evict a larger protected anchor leaf"),
