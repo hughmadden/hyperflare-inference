@@ -589,7 +589,7 @@ impl<B: StageBackend> StageClient<B> {
                 });
             }
             if graph_kind == GraphKind::Decode {
-                encode_pending_tokens(&self.pending_tokens, &mut self.pending_bytes);
+                encode_pending_tokens(&self.pending_tokens, decode_slots, &mut self.pending_bytes);
                 upstream_uploads.push(Upload {
                     buffer: PIPELINE_PENDING_BUFFER,
                     offset: 0,
@@ -856,10 +856,18 @@ impl<B: StageBackend> Drop for StageClient<B> {
     }
 }
 
-fn encode_pending_tokens(tokens: &[i64], dst: &mut Vec<u8>) {
+// The upstream graph copies the entire slot vector before consuming the
+// current cohort. Keep the other samples on the downstream owner until
+// their own frame arrives. Zero denotes an unpartitioned decode.
+fn encode_pending_tokens(tokens: &[i64], decode_slots: u64, dst: &mut Vec<u8>) {
     dst.clear();
-    dst.reserve(tokens.len() * std::mem::size_of::<i64>());
-    for &token in tokens {
+    dst.reserve(std::mem::size_of_val(tokens));
+    for (slot, &pending) in tokens.iter().enumerate() {
+        let token = if decode_slots == 0 || decode_slots & (1u64 << slot) != 0 {
+            pending
+        } else {
+            -1
+        };
         dst.extend_from_slice(&token.to_le_bytes());
     }
 }

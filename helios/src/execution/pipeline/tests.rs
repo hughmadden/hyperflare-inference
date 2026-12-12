@@ -1778,6 +1778,23 @@ fn session_key_binds_the_exact_ordered_core_pair() {
 }
 
 #[test]
+fn decode_payload_covers_unpartitioned_frames_and_both_ends_of_the_slot_mask() {
+    let tokens: Vec<i64> = (0..64).collect();
+    let mut bytes = Vec::new();
+    for mask in [0, 1, 1 << 63, (1 << 63) | 1, u64::MAX] {
+        encode_pending_tokens(&tokens, mask, &mut bytes);
+        assert_eq!(bytes.len(), 64 * 8);
+        for (index, chunk) in bytes.chunks_exact(8).enumerate() {
+            let token = i64::from_le_bytes(chunk.try_into().unwrap());
+            let selected = mask == 0 || mask == u64::MAX
+                || (index == 0 && mask & 1 != 0)
+                || (index == 63 && mask >> 63 != 0);
+            assert_eq!(token, if selected { index as i64 } else { -1 });
+        }
+    }
+}
+
+#[test]
 fn paired_decode_keeps_disjoint_slots_and_returns_each_sample_to_its_owner() {
     let cols = 64;
     let (up, down) = pipeline_manifests(64, cols, 128, Some(test_cache_geometry(128, 16)));
@@ -1843,8 +1860,11 @@ fn paired_decode_keeps_disjoint_slots_and_returns_each_sample_to_its_owner() {
     assert_eq!(log.len(), 3);
     for (frame, (slot, expected)) in log.iter().zip([(0, 50), (1, 51), (0, 150)]) {
         let (_, _, bytes) = frame.uploads.iter().find(|(key, _, _)| key == PIPELINE_PENDING_BUFFER).unwrap();
-        let start = slot * 8;
-        assert_eq!(i64::from_le_bytes(bytes[start..start + 8].try_into().unwrap()), expected);
+        assert_eq!(bytes.len(), 4 * 8);
+        for (index, chunk) in bytes.chunks_exact(8).enumerate() {
+            let token = i64::from_le_bytes(chunk.try_into().unwrap());
+            assert_eq!(token, if slot == index { expected } else { -1 });
+        }
     }
 }
 
