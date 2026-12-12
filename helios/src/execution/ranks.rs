@@ -470,6 +470,14 @@ impl RankExecutor {
     }
 
     #[cfg(feature = "server")]
+    pub(crate) fn stage_migration_pages(&self) -> Option<usize> {
+        match &self.inner {
+            RankExecutorInner::Pipeline(stage) => stage.migration_pages.map(std::num::NonZeroUsize::get),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "server")]
     pub(crate) fn stage_split_from(&self) -> Option<usize> {
         match &self.inner {
             RankExecutorInner::Pipeline(stage) => stage.split_from.map(std::num::NonZeroUsize::get),

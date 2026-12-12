@@ -958,6 +958,7 @@ fn serve_local(
                 connect_addr: parse_stage_addr(&addr, false)?,
                 decode_batch: stage.stage_decode_batch.map(std::num::NonZeroUsize::get),
                 prefill_slice: stage.stage_prefill_slice,
+                migration_pages: stage.stage_migration_pages,
                 split_from: stage.stage_split_from,
                 secret: secret.for_pair(peer, local)?,
                 metadata,

@@ -267,6 +267,7 @@ impl Fixture {
                 pool_lookup_reissued: false,
                 host_lookup_outcome: None,
                 pool_plan: None,
+                migration: Default::default(),
                 restore_wait: RestoreWait::default(),
                 grammar_reasoning_mode: None,
                 one_shot_mask: None,
@@ -15619,4 +15620,61 @@ fn apply_sleep_undrained_shutdown_marks_shutdown_undrained_when_controller_flags
     let undrained: Arc<dyn crate::execution::SleepController> = Arc::new(UndrainedMock(true));
     apply_sleep_undrained_shutdown(&mut shutdown, Some(&undrained));
     assert!(!shutdown.drained);
+}
+
+#[test]
+fn admission_pace_waits_for_real_progress_and_keeps_prefixes_unpinned() {
+    use crate::scheduler::tests::{publish_prompt_checkpoint, spec, state_records, tiered_scheduler};
+
+    let mut scheduler = tiered_scheduler(64, 24, 16);
+    let mut fence = 1;
+    let prefix = vec![7; 8 * 64];
+    let leaf = publish_prompt_checkpoint(&mut scheduler, prefix.clone(), &mut fence);
+    let batch = scheduler.begin_device_demotion_batch_excluding(8, None).unwrap().unwrap();
+    assert_eq!(scheduler.commit_device_demotion_batch(batch).unwrap(), 8);
+    // Retire a real fence after the setup demotion. The same completion
+    // budget includes all committed migrations, even an earlier idle copy.
+    publish_prompt_checkpoint(&mut scheduler, vec![8; 64], &mut fence);
+    scheduler.admit(spec(48, 16)).unwrap();
+    let request = RequestSpec { prompt: prefix, ..spec(1, 32) };
+    let mut plan = scheduler.plan_admission(&request).unwrap();
+    let mut pace = AdmissionPace::default();
+    let copies = std::cell::Cell::new(0usize);
+    let mut copy = |pairs: &[(crate::cache::PageId, crate::cache::PageId)]| {
+        copies.set(copies.get() + pairs.len());
+        Ok(())
+    };
+    let block = pace.advance(&mut scheduler, &request, &mut plan, &mut copy).unwrap();
+    assert!(block.is_none(), "no opt-in, no deferred admission");
+    assert_eq!(copies.get(), 0);
+    scheduler.set_stage_migration_pages(Some(4));
+    let mut expired = AdmissionPace {
+        deadline: Some(std::time::Instant::now()),
+        yields: 0,
+    };
+    assert!(expired.advance(&mut scheduler, &request, &mut plan, &mut copy).unwrap().is_none());
+    let mut limited = AdmissionPace { deadline: None, yields: 16 };
+    assert!(limited.advance(&mut scheduler, &request, &mut plan, &mut copy).unwrap().is_none());
+    assert_eq!(copies.get(), 0);
+    let block = pace.advance(&mut scheduler, &request, &mut plan, &mut copy).unwrap().unwrap();
+    assert_eq!(copies.get(), 4);
+    assert!(block.is_blocked((scheduler.completed(), 0, 0, 0)));
+    assert!(block.is_blocked((scheduler.completed(), 8, 4, 2)));
+    // An unrelated arrival cannot spend that budget again.
+    let mut other = AdmissionPace::default();
+    assert!(other.advance(&mut scheduler, &request, &mut plan, &mut copy).unwrap().is_some());
+    assert_eq!(copies.get(), 4);
+    assert_eq!(scheduler.active_request_count(), 1);
+    let init = scheduler.plan().unwrap();
+    let next = Fence(fence);
+    scheduler.commit(&init, next).unwrap();
+    let records = state_records(&scheduler, &init, next.0);
+    scheduler.complete(next, &records, Default::default()).unwrap();
+    assert!(!block.is_blocked((next, 0, 0, 0)));
+    scheduler.refresh_admission_plan_in_place(&mut plan).unwrap();
+    assert!(pace.advance(&mut scheduler, &request, &mut plan, &mut copy).unwrap().is_none());
+    assert_eq!(copies.get(), 8);
+    assert_eq!(plan.resident_tokens(), 8 * 64);
+    let hit = scheduler.admit_planned(request, plan, None).unwrap();
+    assert_eq!(scheduler.request(hit.handle).unwrap().prefix(), Some(leaf));
 }

@@ -951,6 +951,15 @@ pub struct StageOptions {
         conflicts_with = "stage_listen"
     )]
     pub stage_prefill_slice: Option<std::num::NonZeroUsize>,
+    /// Pace KV moves over active steps, copying at most N pages per completion across arrivals.
+    #[arg(
+        long,
+        value_name = "N",
+        help_heading = "Layer pipeline",
+        requires = "stage_connect",
+        conflicts_with = "stage_listen"
+    )]
+    pub stage_migration_pages: Option<std::num::NonZeroUsize>,
     /// Read the private link's 64-hex-digit secret from this owner-only file.
     #[arg(long, value_name = "PATH", help_heading = "Layer pipeline")]
     pub stage_key_file: Option<PathBuf>,
@@ -1916,6 +1925,16 @@ mod tests {
             assert_eq!(parsed.stage.stage_connect.is_some(), role == "--stage-connect");
             assert_eq!(parsed.stage.stage_decode_batch, None);
             assert_eq!(parsed.stage.stage_prefill_slice, None);
+            assert_eq!(parsed.stage.stage_migration_pages, None);
+            let mut paced = args.clone();
+            paced.extend(["--stage-migration-pages", "64"]);
+            if role == "--stage-connect" {
+                assert_eq!(run(&paced).stage.stage_migration_pages.unwrap().get(), 64);
+            } else {
+                assert!(Cli::try_parse_from(&paced).is_err());
+            }
+            *paced.last_mut().unwrap() = "0";
+            assert!(Cli::try_parse_from(&paced).is_err());
             let mut sliced = args.clone();
             sliced.extend(["--stage-prefill-slice", "256"]);
             if role == "--stage-connect" {

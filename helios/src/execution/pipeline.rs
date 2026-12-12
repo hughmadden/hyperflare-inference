@@ -69,6 +69,8 @@ pub struct StageDownstreamConfig {
     pub decode_batch: Option<usize>,
     /// Preferred prompt chunk size when competing with interactive work.
     pub prefill_slice: Option<std::num::NonZeroUsize>,
+    /// Optional active copy budget shared across admissions between two GPU completions.
+    pub migration_pages: Option<std::num::NonZeroUsize>,
     /// Minimum active decode population for balancing the two frames.
     pub split_from: Option<std::num::NonZeroUsize>,
     pub secret: StageSecret,
@@ -329,6 +331,7 @@ pub(super) fn validate_offload(
 pub(crate) struct ConnectedDownstream {
     decode_batch: Option<usize>,
     prefill_slice: Option<std::num::NonZeroUsize>,
+    migration_pages: Option<std::num::NonZeroUsize>,
     split_from: Option<std::num::NonZeroUsize>,
     channel: StageChannel,
     downstream_summary: StageSummary,
@@ -393,6 +396,9 @@ pub(crate) fn connect_downstream(
     {
         return Err(stage_err("split threshold needs a decode cap and two or more active slots"));
     }
+    if config.migration_pages.is_some_and(|n| !(2..=MAX_MIGRATE_PAIRS).contains(&n.get())) {
+        return Err(stage_err("migration budget must fit one swap and the stage copy limit"));
+    }
     if config.prefill_slice.is_some_and(|limit| !has_prefill_slice(manifest, limit.get())) {
         return Err(stage_err("prefill slice is below the smallest usable middle chunk"));
     }
@@ -424,6 +430,7 @@ pub(crate) fn connect_downstream(
     Ok(ConnectedDownstream {
         decode_batch: config.decode_batch,
         prefill_slice: config.prefill_slice,
+        migration_pages: config.migration_pages,
         split_from: config.split_from,
         channel,
         downstream_summary,
@@ -459,6 +466,7 @@ struct SubmittedFrame {
 pub(crate) struct StageClient<B: StageBackend> {
     pub(super) decode_batch: Option<usize>,
     pub(super) prefill_slice: Option<std::num::NonZeroUsize>,
+    pub(super) migration_pages: Option<std::num::NonZeroUsize>,
     pub(super) split_from: Option<std::num::NonZeroUsize>,
     local: B,
     // Both users run on the sole model worker. Neither holds the borrow
@@ -487,6 +495,7 @@ impl<B: StageBackend> StageClient<B> {
             channel: Rc::new(RefCell::new(connected.channel)),
             decode_batch: connected.decode_batch,
             prefill_slice: connected.prefill_slice,
+            migration_pages: connected.migration_pages,
             split_from: connected.split_from,
             downstream_summary: connected.downstream_summary,
             upstream_summary: connected.upstream_summary,

@@ -812,6 +812,7 @@ pub struct RequestScheduler {
     // until the second stage's completion has been retired on the host.
     stage_decode_batch: Option<usize>,
     stage_prefill_slice: Option<usize>,
+    stage_migration_pages: Option<usize>,
     stage_split_from: Option<usize>,
     plan_owner: Arc<()>,
     limits: SchedulerLimits,
@@ -933,6 +934,7 @@ impl RequestScheduler {
             slots: (0..limits.max_active).map(|_| Slot::new()).collect(),
             stage_decode_batch: None,
             stage_prefill_slice: None,
+            stage_migration_pages: None,
             stage_split_from: None,
             text_enabled: true,
             diffusion: None,
@@ -1477,6 +1479,11 @@ impl RequestScheduler {
     }
 
     #[cfg(any(feature = "server", test))]
+    pub(crate) fn set_stage_migration_pages(&mut self, pages: Option<usize>) {
+        self.stage_migration_pages = pages;
+    }
+
+    #[cfg(any(feature = "server", test))]
     pub(crate) fn set_stage_split_from(&mut self, threshold: Option<usize>) {
         self.stage_split_from = threshold;
     }
@@ -1863,15 +1870,42 @@ impl RequestScheduler {
         self.stats.device_pages_demoted.saturating_add(self.stats.device_pages_promoted)
     }
 
+    fn active_copy_allowance(&self) -> usize {
+        let used = self.migrated_pages().saturating_sub(self.migrated_at_completion);
+        (self.stage_migration_pages.unwrap_or(16) as u64).saturating_sub(used) as usize
+    }
+
+    // Only pace a real, unpinned VMM hit. A long cold prompt might be a
+    // Selene hit. Leave its selection and inbound ticket to the host store.
+    #[cfg(feature = "server")]
+    pub(crate) fn pace_prefix_hit(&self, spec: &RequestSpec, plan: &AdmissionPlan) -> bool {
+        self.stage_migration_pages.is_some()
+            && self.device_pages != 0
+            && self.device_pages < self.limits.pages
+            && self.submissions.is_empty()
+            && !spec.prompt_logprobs
+            && spec.max_new_tokens >= MIN_PROMOTE_DECODE_TOKENS
+            && self.active_request_count() != 0
+            && plan.lookup.checkpoint.is_some_and(|id| {
+                self.cache.promotable_host_page_count(id, self.device_pages) != 0
+            })
+            && self.migration_possible(spec, plan, self.completed)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn copy_budget_spent(&self) -> bool {
+        self.active_copy_allowance() < 2
+    }
+
     /// Computes a validated admission plan's device VRAM page demand without re-hashing
     /// `PrefixHistory` or mutating scheduler state.
     ///
     /// Returns `None` on single-tier pools, while any GPU submission is in flight, or when
     /// the planned admission cannot currently succeed. When idle, demand is unbounded across
     /// the pool's device capacity. When active requests occupy slots between drained GPU
-    /// steps, demand is bounded so combined demotion and promotion moves at most 16 logical
-    /// KV pages across *all* arrivals before the next completion. Tail allocation
-    /// has priority over prefix promotion. Exhaustion skips migration, not admission.
+    /// steps, all arrivals share a copy budget until the next completion.
+    /// The default is 16 pages. Each half of a swap counts separately.
+    /// Tail allocation takes priority over prefix promotion.
     pub fn device_admission_demand_for_plan(
         &self,
         spec: &RequestSpec,
@@ -1912,8 +1946,7 @@ impl RequestScheduler {
         if self.active_request_count() != 0 {
             // One drain can admit a whole burst. Only completed copies spend
             // this budget, and only GPU progress replenishes it.
-            let used = self.migrated_pages().saturating_sub(self.migrated_at_completion);
-            let allowance = 16u64.saturating_sub(used) as usize;
+            let allowance = self.active_copy_allowance();
             if allowance == 0 {
                 return None;
             }

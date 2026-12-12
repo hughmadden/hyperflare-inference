@@ -95,9 +95,19 @@ space and bring a hit back before a decode-heavy request. The two stages
 copy their local planes concurrently. An eligible admission can wait for
 earlier frames to finish when it can reuse host pages or reclaim device
 space. A cold miss with room on the device can proceed immediately.
-While requests are active, arrivals share a budget of 16 page copies
+By default, arrivals on a busy server share a budget of 16 page copies
 between frame completions. Swapping two pages counts as two copies.
 An idle server can restore the whole prefix.
+
+For long returning sessions, pass `--stage-migration-pages N` on the final
+stage. This sets the shared copy budget and lets an unpinned prefix wait
+for more than one GPU completion before admission. Choose at least two
+pages to allow a swap. Each pass refreshes the prefix lookup, so other
+requests may use, move or evict it between passes. After 16 waits or one
+second the request proceeds with any remaining pages in host memory.
+Short replies of fewer than eight tokens bypass promotion. Compare
+inter-token gaps on existing requests with return time and throughput
+on the longer requests when choosing N.
 
 Each source remains pinned and each
 destination remains private until both stages report completion. An error

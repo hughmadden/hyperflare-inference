@@ -711,7 +711,7 @@ fn duration_graphs_for_batches(active: usize, batches: &[usize]) -> Vec<crate::e
     graphs
 }
 
-pub(super) fn spec(tokens: usize, max_new: u32) -> RequestSpec {
+pub(crate) fn spec(tokens: usize, max_new: u32) -> RequestSpec {
     RequestSpec {
         message_boundaries: vec![],
         prompt: (0..tokens as u32).collect(),
@@ -890,7 +890,7 @@ fn freeze(scheduler: &mut RequestScheduler, handle: RequestHandle, fence: u64) {
         .unwrap();
 }
 
-pub(super) fn state_records(
+pub(crate) fn state_records(
     scheduler: &RequestScheduler,
     step: &ScheduledStep,
     fence: u64,
@@ -4993,7 +4993,7 @@ fn reset_prefix_cache_reclaims_tiered_device_and_host_pages_consistently() {
     assert_eq!(s.stats().free_pages, 16);
 }
 
-fn tiered_scheduler(pages: u32, device_pages: u32, snapshots: u32) -> RequestScheduler {
+pub(crate) fn tiered_scheduler(pages: u32, device_pages: u32, snapshots: u32) -> RequestScheduler {
     let fixture = scheduler(4, pages, snapshots);
     let mut limits = fixture.limits;
     limits.max_sequence_tokens = 4096;
@@ -5003,7 +5003,7 @@ fn tiered_scheduler(pages: u32, device_pages: u32, snapshots: u32) -> RequestSch
     s
 }
 
-fn publish_prompt_checkpoint(
+pub(crate) fn publish_prompt_checkpoint(
     s: &mut RequestScheduler,
     prompt: Vec<u32>,
     fence: &mut u64,

@@ -352,6 +352,7 @@ struct Incoming {
     /// Replaced on readmission and counted once when this request ends.
     host_lookup_outcome: Option<crate::offload::LookupOutcome>,
     pool_plan: Option<crate::scheduler::AdmissionPlan>,
+    migration: AdmissionPace,
     restore_wait: RestoreWait,
     /// Device grammar-enforcement mode when `prompt.grammar` is present.
     /// `None` derives the initial mode from `prompt.grammar_reasoning`;
@@ -369,6 +370,8 @@ struct Incoming {
 enum AdmissionBlock {
     /// Waiting on scheduler GPU capacity; wakes when resource counts or completed fence advance.
     Capacity((crate::cache::Fence, usize, usize, usize)),
+    /// Reconsider an unpinned VMM hit after the next device completion.
+    Migration(crate::cache::Fence, std::time::Instant),
     /// Waiting on a host-store inbound restore slot; wakes only on `StoreEvent::Fetched`,
     /// restore-wait deadline expiry, or pool-lookup completion.
     StoreInbound,
@@ -378,6 +381,7 @@ impl AdmissionBlock {
     fn is_blocked(self, resources: (crate::cache::Fence, usize, usize, usize)) -> bool {
         match self {
             Self::Capacity(saved) => saved == resources,
+            Self::Migration(fence, until) => resources.0 == fence && std::time::Instant::now() < until,
             Self::StoreInbound => true,
         }
     }
@@ -1016,6 +1020,10 @@ pub(crate) trait RuntimeExecutor: 'static {
     fn stage_prefill_slice(&self) -> Option<usize> {
         None
     }
+
+    fn stage_migration_pages(&self) -> Option<usize> {
+        None
+    }
     fn stage_split_from(&self) -> Option<usize> {
         None
     }
@@ -1107,6 +1115,10 @@ impl RuntimeExecutor for RankExecutor {
     }
     fn stage_prefill_slice(&self) -> Option<usize> {
         RankExecutor::stage_prefill_slice(self)
+    }
+
+    fn stage_migration_pages(&self) -> Option<usize> {
+        RankExecutor::stage_migration_pages(self)
     }
     fn stage_split_from(&self) -> Option<usize> {
         RankExecutor::stage_split_from(self)
@@ -1597,6 +1609,7 @@ impl ModelRuntime {
                     )?;
                     scheduler.set_stage_decode_batch(executor.stage_decode_batch());
                     scheduler.set_stage_prefill_slice(executor.stage_prefill_slice());
+                    scheduler.set_stage_migration_pages(executor.stage_migration_pages());
                     scheduler.set_stage_split_from(executor.stage_split_from());
                     if let Some(device_pages) = worker_config.device_pages {
                         scheduler.set_device_pages(device_pages);
@@ -2138,6 +2151,7 @@ impl ModelRuntime {
                 pool_lookup_reissued: false,
                 host_lookup_outcome: None,
                 pool_plan: None,
+                migration: Default::default(),
                 restore_wait: RestoreWait::default(),
                 grammar_reasoning_mode: None,
                 one_shot_mask: None,
@@ -3411,7 +3425,7 @@ impl<'a> Worker<'a> {
             let checkpoint_accounting = parked.as_ref().map(|parked| parked.checkpoint_accounting.clone());
             let speculative = !self.config.speculative_widths.is_empty();
             let spec = incoming.spec(speculative);
-            let plan = match incoming.pool_plan.as_ref().filter(|_| !spec.prompt_logprobs) {
+            let mut plan = match incoming.pool_plan.as_ref().filter(|_| !spec.prompt_logprobs) {
                 Some(plan) if plan_refreshed => Ok(plan.clone()),
                 Some(plan) => {
                     let mut plan = plan.clone();
@@ -3473,11 +3487,27 @@ impl<'a> Worker<'a> {
                         }
                     }
                 });
-            let migrate: Option<
+            let mut migrate: Option<
                 &mut dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()>,
             > = migrate_cb.as_mut().map(|cb| {
                 cb as &mut dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()>
             });
+            if let (Ok(validated), Some(copy)) = (&mut plan, migrate.as_deref_mut())
+                && let Some(block) = incoming.migration.advance(
+                    &mut self.scheduler, &spec, validated, copy,
+                )?
+            {
+                // Keep the history, never the page mapping. No ticket or pin
+                // survives this wait. Revalidate the lookup on the next pass.
+                incoming.blocked = Some(block);
+                incoming.pool_plan = plan.ok();
+                match parked {
+                    Some(parked) => self.parked.insert(position, (incoming, parked)),
+                    None => self.pending.insert(position, incoming),
+                }
+                progress |= moved_any;
+                continue;
+            }
             let admission = plan.and_then(|plan| if let Some(store) =
                 self.store.as_mut().filter(|_| incoming.host_lookup && !spec.prompt_logprobs)
             {
@@ -5422,6 +5452,7 @@ impl<'a> Worker<'a> {
                 let clear = match incoming.blocked {
                     Some(AdmissionBlock::Capacity(_)) => released,
                     Some(AdmissionBlock::StoreInbound) => fetched,
+                    Some(AdmissionBlock::Migration(_, _)) => false,
                     None => false,
                 };
                 if clear {
@@ -6114,6 +6145,44 @@ fn begin_pool_lookup(
 
 type KvMigrateFn<'a, 'm> =
     &'a mut (dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()> + 'm);
+
+/// Split a large VMM prefix promotion across GPU completions before pinning
+/// the request. After 16 yields or one second, admit from the remaining
+/// host pages. The deadline also releases a waiter if no GPU step arrives.
+#[derive(Default)]
+struct AdmissionPace {
+    deadline: Option<std::time::Instant>,
+    yields: u8,
+}
+
+impl AdmissionPace {
+    fn advance<'m>(
+        &mut self,
+        scheduler: &mut RequestScheduler,
+        spec: &RequestSpec,
+        plan: &mut crate::scheduler::AdmissionPlan,
+        migrate: KvMigrateFn<'_, 'm>,
+    ) -> Result<Option<AdmissionBlock>> {
+        if self.yields >= 16 || !scheduler.pace_prefix_hit(spec, plan) {
+            return Ok(None);
+        }
+        let now = std::time::Instant::now();
+        let until = *self.deadline.get_or_insert_with(|| now + std::time::Duration::from_secs(1));
+        if now >= until {
+            return Ok(None);
+        }
+        // The tail is reserved first. Selene still prices any longer
+        // match and allocates its ticket at admission, after the last move.
+        if !scheduler.copy_budget_spent() {
+            prepare_device_kv_for_planned_admission(scheduler, spec, plan, None, migrate)?;
+        }
+        if !scheduler.copy_budget_spent() || !scheduler.pace_prefix_hit(spec, plan) {
+            return Ok(None);
+        }
+        self.yields += 1;
+        Ok(Some(AdmissionBlock::Migration(scheduler.completed(), until)))
+    }
+}
 
 /// Prepares device VRAM for a validated, feasible admission plan between submissions on a two-tier KV pool:
 /// demotes cold unrelated idle checkpoints to host VMM as needed, promotes prefix-hit host pages
@@ -6904,6 +6973,7 @@ mod tests {
             pool_lookup_reissued: false,
             host_lookup_outcome: None,
             pool_plan: None,
+            migration: Default::default(),
             restore_wait: RestoreWait::default(),
             grammar_reasoning_mode: None,
             one_shot_mask: None,
