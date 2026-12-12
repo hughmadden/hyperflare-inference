@@ -502,7 +502,12 @@ impl StageBackend for MockBackend {
         uploads: &[Upload<'_>],
         requires_empty_queue: bool,
         blocks_following: bool,
+        boundary: Option<&Arc<Vec<u8>>>,
     ) -> Result<Option<Fence>> {
+        if let Some(source) = boundary {
+            let payload = uploads.last().unwrap().bytes;
+            assert!(std::ptr::eq(payload, &source[..payload.len()]));
+        }
         if self.closed {
             return Err(Error::execution(ExecutionError::Closed, "mock closed"));
         }

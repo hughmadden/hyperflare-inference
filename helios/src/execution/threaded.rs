@@ -97,13 +97,20 @@ fn spin_wait_until<T>(timeout: Duration, mut poll: impl FnMut() -> Option<T>) ->
     }
 }
 
-#[derive(Clone, Copy)]
+/// Rank zero lends inputs until submit returns. Only the immutable stage
+/// boundary can stay in the peer ring after that borrow ends.
+struct DispatchUploads<'a> {
+    fields: &'a [Upload<'a>],
+    boundary: Option<&'a Arc<Vec<u8>>>,
+}
+
 struct SlotUpload {
     name_start: usize,
     name_end: usize,
     offset: usize,
     data_start: usize,
     data_end: usize,
+    boundary: Option<Arc<Vec<u8>>>,
 }
 
 /// Reusable ping-pong upload slot shared between rank zero and peer rank threads.
@@ -136,7 +143,7 @@ impl StepSlot {
         graph: usize,
         requires_empty_queue: bool,
         blocks_following: bool,
-        uploads: &[Upload<'_>],
+        uploads: DispatchUploads<'_>,
     ) {
         self.fence = fence;
         self.graph = graph;
@@ -145,28 +152,40 @@ impl StepSlot {
         self.names.clear();
         self.payload.clear();
         self.uploads.clear();
-        for upload in uploads {
+        for upload in uploads.fields {
             let name_start = self.names.len();
             self.names.push_str(upload.buffer);
             let name_end = self.names.len();
-            let data_start = self.payload.len();
-            self.payload.extend_from_slice(upload.bytes);
-            let data_end = self.payload.len();
+            // The receive vector retains its high-water length. Only the
+            // initialized prefix for this frame belongs to this upload.
+            let shared = uploads.boundary.filter(|buf| {
+                buf.get(..upload.bytes.len())
+                    .is_some_and(|prefix| std::ptr::eq(prefix, upload.bytes))
+            });
+            let data_start = if shared.is_some() {
+                0
+            } else {
+                let start = self.payload.len();
+                self.payload.extend_from_slice(upload.bytes);
+                start
+            };
             self.uploads.push(SlotUpload {
                 name_start,
                 name_end,
                 offset: upload.offset,
                 data_start,
-                data_end,
+                data_end: data_start + upload.bytes.len(),
+                boundary: shared.cloned(),
             });
         }
     }
 
-    fn upload(&self, src: &SlotUpload) -> Upload<'_> {
+    fn upload<'a>(&'a self, src: &'a SlotUpload) -> Upload<'a> {
+        let data = src.boundary.as_deref().unwrap_or(&self.payload);
         Upload {
             buffer: &self.names[src.name_start..src.name_end],
             offset: src.offset,
-            bytes: &self.payload[src.data_start..src.data_end],
+            bytes: &data[src.data_start..src.data_end],
         }
     }
 
@@ -297,7 +316,8 @@ impl DispatchRing {
         grammar: bool,
         uploads: &[Upload<'_>],
     ) {
-        unsafe { self.prepare_step(epoch, fence, graph, grammar, grammar, uploads) }
+        let batch = DispatchUploads { fields: uploads, boundary: None };
+        unsafe { self.prepare_step(epoch, fence, graph, grammar, grammar, batch) }
     }
 
     unsafe fn prepare_step(
@@ -307,7 +327,7 @@ impl DispatchRing {
         graph: usize,
         requires_empty_queue: bool,
         grammar: bool,
-        uploads: &[Upload<'_>],
+        uploads: DispatchUploads<'_>,
     ) {
         let slot = (epoch as usize) & 1;
         // SAFETY: Exclusive write access to this parity slot is guaranteed by the caller.
@@ -568,7 +588,7 @@ where
             graph,
             grammar,
             grammar,
-            uploads,
+            DispatchUploads { fields: uploads, boundary: None },
             timeout,
             on_peer_exit,
             local,
@@ -592,7 +612,7 @@ unsafe fn coordinate_step_with_barrier<L, V, S>(
     graph: usize,
     requires_empty_queue: bool,
     grammar: bool,
-    uploads: &[Upload<'_>],
+    uploads: DispatchUploads<'_>,
     timeout: Duration,
     on_peer_exit: impl FnOnce() -> Error,
     local: &mut L,
@@ -1169,8 +1189,18 @@ impl ThreadedExecutor {
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
-        self.0
-            .submit_step(graph, uploads, requires_empty_queue, blocks_following)
+        self.0.submit_step(graph, uploads, requires_empty_queue, blocks_following)
+    }
+
+    pub(super) fn submit_stage_step(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+        boundary: Option<&Arc<Vec<u8>>>,
+    ) -> Result<Option<Fence>> {
+        self.0.submit_stage_step(graph, uploads, requires_empty_queue, blocks_following, boundary)
     }
     #[inline]
     pub fn poll(&mut self) -> Result<Option<FrameCompletion>> {
@@ -1334,12 +1364,24 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
                 .is_some_and(super::GraphDescriptor::can_pipeline);
         self.submit_step(graph, uploads, requires_empty_queue, grammar)
     }
+
     fn submit_step(
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
         requires_empty_queue: bool,
         blocks_following: bool,
+    ) -> Result<Option<Fence>> {
+        self.submit_stage_step(graph, uploads, requires_empty_queue, blocks_following, None)
+    }
+
+    fn submit_stage_step(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+        boundary: Option<&Arc<Vec<u8>>>,
     ) -> Result<Option<Fence>> {
         let mut wd_guard = WatchdogCallGuard::enter(&self.watchdog_state, !self.pending.is_empty());
         self.next_fence()?;
@@ -1392,7 +1434,7 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
                 graph,
                 requires_empty_queue,
                 blocks_following,
-                uploads,
+                DispatchUploads { fields: uploads, boundary },
                 self.timeout,
                 || Self::surface_peer_error(peers),
                 local,
@@ -2044,6 +2086,30 @@ fn same_layout(a: &ExecutionManifest, b: &ExecutionManifest) -> bool {
 mod tests {
     use super::*;
     use std::collections::{BTreeSet, HashSet};
+
+    #[test]
+    fn dispatch_shares_only_the_current_boundary_prefix_until_slot_reuse() {
+        let mut slot = StepSlot::with_capacity(4, 3);
+        let mut receive = Arc::new(vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        let fields = [
+            Upload { buffer: "normal", offset: 1, bytes: &[1, 2, 3, 4] },
+            Upload { buffer: "boundary", offset: 0, bytes: &receive[..4] },
+            Upload { buffer: "tail", offset: 3, bytes: &receive[2..4] },
+        ];
+        let batch = DispatchUploads { fields: &fields, boundary: Some(&receive) };
+        slot.write(Fence(1), 5, false, false, batch);
+        assert_eq!(slot.payload, [1, 2, 3, 4, 3, 4]);
+        assert!(Arc::get_mut(&mut receive).is_none());
+        slot.with_uploads(|uploads| {
+            assert_eq!(uploads[0].bytes, &[1, 2, 3, 4]);
+            assert!(std::ptr::eq(uploads[1].bytes, &receive[..4]));
+            assert_eq!(uploads[2].offset, 3);
+            assert_eq!(uploads[2].bytes, &[3, 4]);
+        });
+        let clear = DispatchUploads { fields: &[], boundary: None };
+        slot.write(Fence(3), 7, true, true, clear);
+        assert!(Arc::get_mut(&mut receive).is_some());
+    }
 
     #[test]
     fn rank_layout_uses_completion_geometry_instead_of_abi_labels() {

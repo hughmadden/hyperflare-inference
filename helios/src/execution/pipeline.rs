@@ -27,6 +27,7 @@ use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -88,6 +89,7 @@ pub(crate) trait StageBackend {
         uploads: &[Upload<'_>],
         requires_empty_queue: bool,
         blocks_following: bool,
+        boundary: Option<&Arc<Vec<u8>>>,
     ) -> Result<Option<Fence>>;
     fn poll(&mut self) -> Result<Option<FrameCompletion>>;
     fn park(&self) -> bool;
@@ -191,6 +193,7 @@ impl StageBackend for LocalRankBackend {
         uploads: &[Upload<'_>],
         requires_empty_queue: bool,
         blocks_following: bool,
+        boundary: Option<&Arc<Vec<u8>>>,
     ) -> Result<Option<Fence>> {
         self.leases.with_submit_lease(
             graph,
@@ -200,7 +203,7 @@ impl StageBackend for LocalRankBackend {
                     exec.submit_step(graph, uploads, requires_empty_queue, blocks_following)
                 }
                 LocalRankInner::Threaded(exec) => {
-                    exec.submit_step(graph, uploads, requires_empty_queue, blocks_following)
+                    exec.submit_stage_step(graph, uploads, requires_empty_queue, blocks_following, boundary)
                 }
             },
             |inner| match inner {
@@ -432,7 +435,9 @@ pub(crate) struct StageClient<B: StageBackend> {
     pending_tokens: Vec<i64>,
     slot_generations: Vec<i64>,
     pending_bytes: Vec<u8>,
-    boundary_buf: Vec<u8>,
+    // Two peer slots may retain the previous frames. Receiving into the
+    // third buffer cannot overwrite bytes still needed by either slot.
+    boundary_bufs: [Arc<Vec<u8>>; 3],
     pending: VecDeque<SubmittedFrame>,
     poison: Option<Error>,
     closed: bool,
@@ -452,7 +457,7 @@ impl<B: StageBackend> StageClient<B> {
             pending_tokens: vec![-1; max_active],
             slot_generations: vec![0; max_active],
             pending_bytes: vec![0u8; max_active.saturating_mul(std::mem::size_of::<i64>())],
-            boundary_buf: Vec::new(),
+            boundary_bufs: std::array::from_fn(|_| Arc::default()),
             pending: VecDeque::with_capacity(2),
             poison: None,
             closed: false,
@@ -602,6 +607,9 @@ impl<B: StageBackend> StageClient<B> {
         let graph_kind = self.downstream_summary.graphs[graph].kind;
         let (empty, barrier) = Self::barriers(graph_kind, requires_empty_queue, blocks_following, decode_slots);
 
+        let (index, dst) = self.boundary_bufs.iter_mut().enumerate()
+            .find_map(|(index, buf)| Arc::get_mut(buf).map(|dst| (index, dst)))
+            .ok_or_else(|| stage_err("no free boundary receive buffer"))?;
         let handoff_start = Instant::now();
         let upstream_result = {
             let graph_name = self.downstream_summary.graphs[graph].name.as_str();
@@ -626,7 +634,7 @@ impl<B: StageBackend> StageClient<B> {
             channel
                 .send_step_request(seq, graph, graph_name, &upstream_uploads)
                 .and_then(|()| {
-                    channel.recv_step_ok(seq, graph, expected_boundary, &mut self.boundary_buf)
+                    channel.recv_step_ok(seq, graph, expected_boundary, dst)
                 })
         };
         let mut timing = match upstream_result {
@@ -659,11 +667,12 @@ impl<B: StageBackend> StageClient<B> {
                 local_uploads.push(Upload {
                     buffer: boundary_in.name.as_str(),
                     offset: 0,
-                    bytes: &self.boundary_buf[..timing.boundary_bytes],
+                    bytes: &self.boundary_bufs[index][..timing.boundary_bytes],
                 });
             }
+            let boundary = (timing.boundary_bytes != 0).then_some(&self.boundary_bufs[index]);
             self.local
-                .submit_step(graph, &local_uploads, empty, barrier)
+                .submit_step(graph, &local_uploads, empty, barrier, boundary)
         })();
         match local_result {
             Ok(Some(fence)) => {
@@ -1170,7 +1179,7 @@ fn serve_upstream_session<B: StageBackend>(
                         });
                     }
                     let fence = backend
-                        .submit_step(req.graph_index, &uploads, true, true)?
+                        .submit_step(req.graph_index, &uploads, true, true, None)?
                         .ok_or_else(|| {
                             stage_err("upstream local executor refused lock-step submission")
                         })?;
