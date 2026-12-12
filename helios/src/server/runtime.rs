@@ -6064,7 +6064,7 @@ fn begin_pool_lookup(
 type KvMigrateFn<'a, 'm> =
     &'a mut (dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()> + 'm);
 
-/// Prepares device VRAM for a validated, feasible admission plan on an idle two-tier KV pool:
+/// Prepares device VRAM for a validated, feasible admission plan between submissions on a two-tier KV pool:
 /// demotes cold unrelated idle checkpoints to host VMM as needed, promotes prefix-hit host pages
 /// back into device VRAM for decode-bound requests (while reserving VRAM for `demand.tail_pages`),
 /// and refreshes `plan` in place if any prefix pages were remapped.

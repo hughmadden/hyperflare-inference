@@ -77,10 +77,10 @@ pub const MIN_PROMOTE_DECODE_TOKENS: u32 = 8;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceAdmissionDemand {
     pub hit_checkpoint: Option<CheckpointId>,
-    /// Private/reserved pages admission will allocate beyond the matched prefix (including
-    /// inbound host-store restore pages when creating a new restore ticket).
+    /// Target device pages for the prompt tail, output reserve and new inbound
+    /// restore ticket. The active copy budget can leave part of that demand on host.
     pub tail_pages: usize,
-    /// Unpinned host VMM pages along `hit_checkpoint`'s ancestor chain eligible for promotion.
+    /// Unpinned host VMM pages eligible for promotion within this admission's copy budget.
     pub promotable_host_pages: usize,
 }
 
@@ -1766,9 +1766,11 @@ impl RequestScheduler {
     /// Computes a validated admission plan's device VRAM page demand without re-hashing
     /// `PrefixHistory` or mutating scheduler state.
     ///
-    /// Returns `None` on single-tier pools, while any active request or GPU submission is
-    /// live (so synchronous inter-tier copies never stall concurrent decoders), or when the
-    /// planned admission cannot currently succeed.
+    /// Returns `None` on single-tier pools, while any GPU submission is in flight, or when
+    /// the planned admission cannot currently succeed. When idle, demand is unbounded across
+    /// the pool's device capacity. When active requests occupy slots between drained GPU
+    /// steps, demand is bounded so combined demotion and promotion moves at most 16 logical
+    /// KV pages per admission, prioritizing `tail_pages` ahead of prefix promotion.
     pub fn device_admission_demand_for_plan(
         &self,
         spec: &RequestSpec,
@@ -1776,7 +1778,6 @@ impl RequestScheduler {
         inbound: Option<&InboundRequest>,
     ) -> Option<DeviceAdmissionDemand> {
         if self.device_pages >= self.limits.pages
-            || self.active_request_count() != 0
             || !self.submissions.is_empty()
             || !self.can_admit_planned(spec, plan, inbound)
         {
@@ -1789,7 +1790,7 @@ impl RequestScheduler {
         } else {
             0
         };
-        let tail_pages = self
+        let mut tail_pages = self
             .admission_pages(
                 spec.prompt.len(),
                 spec.max_new_tokens,
@@ -1797,7 +1798,7 @@ impl RequestScheduler {
                 consumed,
             )
             .saturating_add(inbound_pages);
-        let promotable_host_pages = if !spec.prompt_logprobs
+        let mut promotable_host_pages = if !spec.prompt_logprobs
             && spec.max_new_tokens >= MIN_PROMOTE_DECODE_TOKENS
         {
             plan.lookup
@@ -1807,6 +1808,25 @@ impl RequestScheduler {
         } else {
             0
         };
+        if self.active_request_count() != 0 {
+            const ACTIVE_MIGRATION_PAGE_BUDGET: usize = 16;
+            let free_device = self.free_device_page_count();
+            let tail_demote = tail_pages.saturating_sub(free_device);
+            if tail_demote >= ACTIVE_MIGRATION_PAGE_BUDGET {
+                tail_pages = free_device.saturating_add(ACTIVE_MIGRATION_PAGE_BUDGET);
+                promotable_host_pages = 0;
+            } else {
+                let remaining_budget = ACTIVE_MIGRATION_PAGE_BUDGET - tail_demote;
+                let free_for_promote = free_device.saturating_sub(tail_pages);
+                let promote_from_free = promotable_host_pages
+                    .min(free_for_promote)
+                    .min(remaining_budget);
+                let promote_by_swap = promotable_host_pages
+                    .saturating_sub(promote_from_free)
+                    .min((remaining_budget - promote_from_free) / 2);
+                promotable_host_pages = promote_from_free + promote_by_swap;
+            }
+        }
         Some(DeviceAdmissionDemand {
             hit_checkpoint: plan.lookup.checkpoint,
             tail_pages,

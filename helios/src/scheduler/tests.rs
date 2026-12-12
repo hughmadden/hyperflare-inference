@@ -4962,3 +4962,334 @@ fn reset_prefix_cache_reclaims_tiered_device_and_host_pages_consistently() {
     assert_eq!(s.stats().free_host_pages, 12);
     assert_eq!(s.stats().free_pages, 16);
 }
+
+fn tiered_scheduler(pages: u32, device_pages: u32, snapshots: u32) -> RequestScheduler {
+    let fixture = scheduler(4, pages, snapshots);
+    let mut limits = fixture.limits;
+    limits.max_sequence_tokens = 4096;
+    let mut s = RequestScheduler::new([0; 32], limits, fixture.capabilities).unwrap();
+    s.measured_graph_durations(&duration_graphs(4)).unwrap();
+    s.set_device_pages(device_pages);
+    s
+}
+
+fn publish_prompt_checkpoint(
+    s: &mut RequestScheduler,
+    prompt: Vec<u32>,
+    fence: &mut u64,
+) -> CheckpointId {
+    let mut request = spec(1, 1);
+    request.prompt = prompt;
+    let prompt_len = request.prompt.len();
+    let h = s.admit(request).unwrap();
+    while s.request(h).unwrap().phase != RequestPhase::Finishing {
+        let step = s.plan().unwrap();
+        let f = Fence(*fence);
+        *fence += 1;
+        s.commit(&step, f).unwrap();
+        let completions = if matches!(
+            step.kind,
+            GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot
+        ) {
+            state_records(s, &step, f.0)
+        } else {
+            let lane = step.lanes.iter().find(|l| l.request == h).unwrap();
+            let end = lane.start_position as usize + lane.tokens;
+            let sampled = end >= prompt_len;
+            records(
+                h,
+                f.0,
+                end as i64,
+                i64::from(sampled),
+                if sampled { 42 } else { -1 },
+                1,
+            )
+        };
+        for out in s.complete(f, &completions, Default::default()).unwrap() {
+            s.published_output(out.request, f).unwrap();
+        }
+    }
+    s.finish(h).unwrap().unwrap()
+}
+
+#[test]
+fn device_admission_demand_demotes_cold_checkpoint_under_active_load_and_keeps_inflight_guard() {
+    let mut s = tiered_scheduler(64, 64, 16);
+    let probe_spec = RequestSpec {
+        prompt: vec![33; 220],
+        ..spec(1, 8)
+    };
+    let single_tier_plan = s.plan_admission(&probe_spec).unwrap();
+    assert_eq!(
+        s.device_admission_demand_for_plan(&probe_spec, &single_tier_plan, None),
+        None,
+        "single-tier pool must suppress device migration demand"
+    );
+
+    s.set_device_pages(8);
+    let mut fence = 1u64;
+    let cold_cp = publish_prompt_checkpoint(&mut s, vec![11; 6 * 64], &mut fence);
+    assert_eq!(s.free_device_page_count(), 2);
+
+    // Admit one active request consuming the remaining two device pages so the cold
+    // checkpoint blocks all remaining VRAM while active_request_count() == 1.
+    let active_spec = RequestSpec {
+        prompt: vec![22; 120],
+        ..spec(1, 4)
+    };
+    let active_h = s.admit(active_spec).unwrap();
+    assert_eq!(s.active_request_count(), 1);
+    assert_eq!(s.free_device_page_count(), 0);
+    let active_pages: Vec<PageId> = s
+        .request(active_h)
+        .unwrap()
+        .private_pages
+        .iter()
+        .chain(&s.request(active_h).unwrap().reserved_pages)
+        .copied()
+        .collect();
+    assert_eq!(active_pages.len(), 2);
+    assert!(active_pages.iter().all(|p| p.0 < 8));
+
+    // In-flight submission barrier must still return None while GPU work is pending.
+    let init = s.plan().unwrap();
+    assert_eq!(init.kind, GraphKind::Init);
+    let init_fence = Fence(fence);
+    fence += 1;
+    s.commit(&init, init_fence).unwrap();
+    let incoming_plan = s.plan_admission(&probe_spec).unwrap();
+    assert_eq!(
+        s.device_admission_demand_for_plan(&probe_spec, &incoming_plan, None),
+        None,
+        "in-flight GPU submissions must suppress device migration demand"
+    );
+
+    // Completing Init drains submissions while keeping active_h live.
+    s.complete(
+        init_fence,
+        &state_records(&s, &init, init_fence.0),
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(s.outstanding_frames(), 0);
+    assert_eq!(s.active_request_count(), 1);
+
+    let demand = s
+        .device_admission_demand_for_plan(&probe_spec, &incoming_plan, None)
+        .expect("drained active load must report bounded device demand");
+    assert_eq!(
+        demand,
+        DeviceAdmissionDemand {
+            hit_checkpoint: None,
+            tail_pages: 4,
+            promotable_host_pages: 0,
+        }
+    );
+
+    // Demote cold checkpoint pages to host VMM and admit incoming request into device VRAM.
+    let demote_need = demand
+        .tail_pages
+        .saturating_sub(s.free_device_page_count());
+    let batch = s
+        .begin_device_demotion_batch_excluding(demote_need, demand.hit_checkpoint)
+        .unwrap()
+        .expect("cold idle checkpoint must demote under active VRAM pressure");
+    assert_eq!(batch.pairs.len(), 4);
+    assert!(batch.plans.iter().all(|p| p.checkpoint == cold_cp));
+    assert!(batch.pairs.iter().all(|&(src, dst)| src.0 < 8 && dst.0 >= 8));
+    assert_eq!(s.commit_device_demotion_batch(batch).unwrap(), 4);
+    assert_eq!(s.free_device_page_count(), 4);
+
+    let admitted = s
+        .admit_planned_with_checkpoint_accounting(probe_spec, incoming_plan, None, None)
+        .unwrap();
+    let incoming_req = s.request(admitted.handle).unwrap();
+    let incoming_pages: Vec<PageId> = incoming_req
+        .private_pages
+        .iter()
+        .chain(&incoming_req.reserved_pages)
+        .copied()
+        .collect();
+    assert_eq!(incoming_pages.len(), 4);
+    assert!(
+        incoming_pages.iter().all(|p| p.0 < 8),
+        "cold miss tail pages must land in reclaimed device VRAM"
+    );
+    let active_after: Vec<PageId> = s
+        .request(active_h)
+        .unwrap()
+        .private_pages
+        .iter()
+        .chain(&s.request(active_h).unwrap().reserved_pages)
+        .copied()
+        .collect();
+    assert_eq!(active_after, active_pages);
+}
+
+#[test]
+fn device_admission_demand_bounds_active_migration_and_preserves_idle_and_shared_pins() {
+    let mut s = tiered_scheduler(128, 32, 32);
+    let mut fence = 1u64;
+
+    // Seed a 24-page prefix checkpoint and demote all 24 pages to host VMM.
+    let large_prefix = vec![7u32; 24 * 64];
+    let large_hit = publish_prompt_checkpoint(&mut s, large_prefix.clone(), &mut fence);
+    let demote_hit = s
+        .begin_device_demotion_batch_excluding(24, None)
+        .unwrap()
+        .expect("24-page prefix must demote to host tier");
+    assert_eq!(s.commit_device_demotion_batch(demote_hit).unwrap(), 24);
+    assert_eq!(s.free_device_page_count(), 32);
+
+    // Fill all 32 device pages with an unrelated cold idle checkpoint.
+    let _cold_vram = publish_prompt_checkpoint(&mut s, vec![9u32; 32 * 64], &mut fence);
+    assert_eq!(s.free_device_page_count(), 0);
+
+    // Idle case stays unbounded: 4 tail pages + all 24 promotable host pages.
+    let mut hit_prompt = large_prefix.clone();
+    hit_prompt.extend(std::iter::repeat_n(55u32, 220));
+    let hit_spec = RequestSpec {
+        prompt: hit_prompt,
+        ..spec(1, 16)
+    };
+    let idle_plan = s.plan_admission(&hit_spec).unwrap();
+    assert_eq!(
+        s.device_admission_demand_for_plan(&hit_spec, &idle_plan, None),
+        Some(DeviceAdmissionDemand {
+            hit_checkpoint: Some(large_hit),
+            tail_pages: 4,
+            promotable_host_pages: 24,
+        }),
+        "idle admission must keep unbounded promotion and tail demand"
+    );
+
+    // Admit one unrelated active request and drain its Init so active_request_count() == 1.
+    let active_h = s
+        .admit(RequestSpec {
+            prompt: vec![88u32; 60],
+            ..spec(1, 4)
+        })
+        .unwrap();
+    let init = s.plan().unwrap();
+    let init_fence = Fence(fence);
+    fence += 1;
+    s.commit(&init, init_fence).unwrap();
+    s.complete(
+        init_fence,
+        &state_records(&s, &init, init_fence.0),
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(s.active_request_count(), 1);
+    assert_eq!(s.free_device_page_count(), 0);
+
+    // Active hit with 4 tail pages and 24 host prefix pages caps combined demote + promote
+    // at 16 pages: 4 tail demotes + 6 swap demotes + 6 promotions = 16 total copies.
+    let active_hit_demand = s
+        .device_admission_demand_for_plan(&hit_spec, &idle_plan, None)
+        .unwrap();
+    assert_eq!(
+        active_hit_demand,
+        DeviceAdmissionDemand {
+            hit_checkpoint: Some(large_hit),
+            tail_pages: 4,
+            promotable_host_pages: 6,
+        }
+    );
+    let target = active_hit_demand
+        .tail_pages
+        .saturating_add(active_hit_demand.promotable_host_pages)
+        .min(s.device_page_capacity() as usize);
+    let demote_need = target.saturating_sub(s.free_device_page_count());
+    let demote_batch = s
+        .begin_device_demotion_batch_excluding(demote_need, active_hit_demand.hit_checkpoint)
+        .unwrap()
+        .unwrap();
+    let demoted = s.commit_device_demotion_batch(demote_batch).unwrap();
+    let mut promoted = 0usize;
+    let mut promote_budget = s
+        .free_device_page_count()
+        .saturating_sub(active_hit_demand.tail_pages)
+        .min(active_hit_demand.promotable_host_pages);
+    while promote_budget > 0 {
+        let Some(mig) = s.begin_device_promotion(large_hit, promote_budget).unwrap() else {
+            break;
+        };
+        let moved = s.commit_device_promotion(mig).unwrap();
+        promoted += moved;
+        promote_budget = promote_budget.saturating_sub(moved);
+    }
+    assert_eq!(demoted, 10);
+    assert_eq!(promoted, 6);
+    assert_eq!(demoted + promoted, 16);
+    assert_eq!(s.free_device_page_count(), 4);
+
+    // Large cold miss (> 16 additional device pages needed) caps demotion at 16 pages.
+    let big_miss_spec = RequestSpec {
+        prompt: vec![66u32; 24 * 64 + 40],
+        ..spec(1, 8)
+    };
+    let big_miss_plan = s.plan_admission(&big_miss_spec).unwrap();
+    let big_miss_demand = s
+        .device_admission_demand_for_plan(&big_miss_spec, &big_miss_plan, None)
+        .unwrap();
+    assert_eq!(
+        big_miss_demand,
+        DeviceAdmissionDemand {
+            hit_checkpoint: None,
+            tail_pages: 4 + 16,
+            promotable_host_pages: 0,
+        }
+    );
+
+    // Large hit whose own tail shortfall exhausts the 16-page active budget must spend
+    // the full budget on tail demotion rather than promoting host prefix pages ahead of tail.
+    let mut big_tail_hit_prompt = large_prefix.clone();
+    big_tail_hit_prompt.extend(std::iter::repeat_n(44u32, 20 * 64 + 40));
+    let big_tail_hit_spec = RequestSpec {
+        prompt: big_tail_hit_prompt,
+        ..spec(1, 16)
+    };
+    let big_tail_hit_plan = s.plan_admission(&big_tail_hit_spec).unwrap();
+    assert_eq!(
+        s.device_admission_demand_for_plan(&big_tail_hit_spec, &big_tail_hit_plan, None),
+        Some(DeviceAdmissionDemand {
+            hit_checkpoint: Some(large_hit),
+            tail_pages: 4 + 16,
+            promotable_host_pages: 0,
+        })
+    );
+
+    // Shared checkpoint pin: once an active request pins large_hit, another admission hitting
+    // large_hit must report zero promotable host pages while keeping its tail demand intact.
+    let mut pin_prompt = large_prefix.clone();
+    pin_prompt.extend(std::iter::repeat_n(99u32, 40));
+    let pin_holder = s
+        .admit(RequestSpec {
+            prompt: pin_prompt,
+            ..spec(1, 16)
+        })
+        .unwrap();
+    // Admission pins the shared prefix even before restore runs. The older
+    // request may win the next prefill step.
+    assert!(s.cache().checkpoint(large_hit).unwrap().pin_count() >= 1);
+    assert_eq!(s.request(pin_holder).unwrap().prefix(), Some(large_hit));
+    assert_eq!(s.request(active_h).unwrap().prefix(), None);
+
+    let mut second_hit_prompt = large_prefix;
+    second_hit_prompt.extend(std::iter::repeat_n(77u32, 100));
+    let second_hit_spec = RequestSpec {
+        prompt: second_hit_prompt,
+        ..spec(1, 16)
+    };
+    let second_hit_plan = s.plan_admission(&second_hit_spec).unwrap();
+    assert_eq!(
+        s.device_admission_demand_for_plan(&second_hit_spec, &second_hit_plan, None),
+        Some(DeviceAdmissionDemand {
+            hit_checkpoint: Some(large_hit),
+            tail_pages: 2,
+            promotable_host_pages: 0,
+        })
+    );
+    assert!(s.begin_device_promotion(large_hit, 16).unwrap().is_none());
+}
