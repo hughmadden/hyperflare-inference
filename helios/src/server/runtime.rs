@@ -390,6 +390,7 @@ impl AdmissionBlock {
 enum HostAdmission {
     Admitted(RequestHandle, Option<crate::offload::LookupOutcome>),
     DeferredStoreInbound,
+    Cancelled,
 }
 
 /// Capacity waiting is charged once per admission episode. Expiry wakes a blocked request
@@ -3471,12 +3472,17 @@ impl<'a> Worker<'a> {
             let moved_ref = &mut moved_any;
             let err_ref = &mut migration_error;
             let cancelled = &incoming.cancelled;
+            // A yielded arrival can resume on an idle worker. Its original
+            // deadline still applies even without competing requests.
+            let deadline = incoming.migration.deadline;
             let mut migrate_cb = executor
                 .as_deref_mut()
                 .filter(|e| e.outstanding() == 0 && e.supports_kv_page_migration())
                 .map(|exec| {
                     move |pairs: &[(crate::cache::PageId, crate::cache::PageId)]| -> Result<KvCopy> {
-                        if cancelled.load(Ordering::Acquire) {
+                        if cancelled.load(Ordering::Acquire)
+                            || deadline.is_some_and(|until| std::time::Instant::now() >= until)
+                        {
                             return Ok(KvCopy::Skipped);
                         }
                         let start = std::time::Instant::now();
@@ -3525,9 +3531,12 @@ impl<'a> Worker<'a> {
                 progress |= moved_any;
                 continue;
             }
-            // Once pacing starts it owns every copy, including the last
-            // swap. Both admission paths can read the remaining host pages.
-            if incoming.migration.deadline.is_some() || incoming.migration.exhausted() {
+            // Pacing owns all copies during contention. When the last
+            // competitor retires, an unexpired waiter can finish its
+            // promotion under the ordinary idle admission policy.
+            if incoming.migration.exhausted()
+                || (incoming.migration.deadline.is_some() && self.scheduler.active_request_count() != 0)
+            {
                 migrate = None;
             }
             let admission = plan.and_then(|plan| if let Some(store) =
@@ -3537,6 +3546,7 @@ impl<'a> Worker<'a> {
                     &mut self.scheduler,
                     store.as_mut(),
                     HostAdmissionProbe {
+                        cancelled,
                         spec,
                         prefill_spans: &incoming.prompt.data.spans,
                         conditioned_images: &incoming.prompt.conditioned_inputs,
@@ -3553,9 +3563,12 @@ impl<'a> Worker<'a> {
                 )
             } else {
                 admit_planned_with_device_tiering(
-                    &mut self.scheduler, spec, plan, None, checkpoint_accounting, migrate,
+                    &mut self.scheduler, spec, plan, None, checkpoint_accounting, migrate, cancelled,
                 )
-                .map(|admitted| HostAdmission::Admitted(admitted.handle, None))
+                .map(|attempt| match attempt {
+                    Some(admitted) => HostAdmission::Admitted(admitted.handle, None),
+                    None => HostAdmission::Cancelled,
+                })
             });
             progress |= moved_any;
             if let Some(error) = migration_error {
@@ -3567,6 +3580,14 @@ impl<'a> Worker<'a> {
                         incoming.host_lookup_outcome = outcome;
                     }
                     handle
+                }
+                Ok(HostAdmission::Cancelled) => {
+                    if let Some(parked) = &parked {
+                        incoming.finish_cancelled(parked.carried);
+                    } else {
+                        incoming.record_cancelled();
+                    }
+                    continue;
                 }
                 Ok(HostAdmission::DeferredStoreInbound) => {
                     incoming.blocked = Some(AdmissionBlock::StoreInbound);
@@ -6300,6 +6321,8 @@ fn prepare_device_kv_for_planned_admission<'m>(
     Ok(demoted > 0 || promoted_any)
 }
 
+/// Return None when the caller cancelled before acquiring a slot.
+/// Completed transfers still belong to the cache.
 fn admit_planned_with_device_tiering<'m>(
     scheduler: &mut RequestScheduler,
     spec: RequestSpec,
@@ -6307,7 +6330,8 @@ fn admit_planned_with_device_tiering<'m>(
     inbound: Option<crate::scheduler::InboundRequest>,
     accounting: Option<crate::scheduler::CheckpointAccounting>,
     migrate: Option<KvMigrateFn<'_, 'm>>,
-) -> Result<crate::scheduler::Admitted> {
+    cancelled: &AtomicBool,
+) -> Result<Option<crate::scheduler::Admitted>> {
     if let Some(migrate) = migrate {
         prepare_device_kv_for_planned_admission(
             scheduler,
@@ -6317,7 +6341,10 @@ fn admit_planned_with_device_tiering<'m>(
             migrate,
         )?;
     }
-    scheduler.admit_planned_with_checkpoint_accounting(spec, plan, inbound, accounting)
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    scheduler.admit_planned_with_checkpoint_accounting(spec, plan, inbound, accounting).map(Some)
 }
 
 fn admit_with_checkpoint_accounting<'m>(
@@ -6326,9 +6353,13 @@ fn admit_with_checkpoint_accounting<'m>(
     core_parameters: &crate::model::CoreParameters,
     accounting: Option<crate::scheduler::CheckpointAccounting>,
     migrate: Option<KvMigrateFn<'_, 'm>>,
-) -> Result<RequestHandle> {
+    cancelled: &AtomicBool,
+) -> Result<Option<RequestHandle>> {
     let plan = scheduler.plan_admission_with_core_parameters(&spec, core_parameters)?;
-    Ok(admit_planned_with_device_tiering(scheduler, spec, plan, None, accounting, migrate)?.handle)
+    let attempt = admit_planned_with_device_tiering(
+        scheduler, spec, plan, None, accounting, migrate, cancelled,
+    )?;
+    Ok(attempt.map(|admitted| admitted.handle))
 }
 
 /// Estimated GPU prefill nanoseconds saved by starting at `candidate_tokens` instead of
@@ -6394,6 +6425,7 @@ fn conditioned_inputs_from_images(
 }
 
 struct HostAdmissionProbe<'a> {
+    cancelled: &'a AtomicBool,
     spec: RequestSpec,
     prefill_spans: &'a [std::ops::Range<usize>],
     conditioned_images: &'a [crate::frontend::images::PreparedImageInput],
@@ -6417,6 +6449,7 @@ fn admit_with_host_store<'m>(
     mut migrate: Option<KvMigrateFn<'_, 'm>>,
 ) -> Result<HostAdmission> {
     let HostAdmissionProbe {
+        cancelled,
         spec,
         prefill_spans,
         conditioned_images,
@@ -6431,18 +6464,12 @@ fn admit_with_host_store<'m>(
     let result = (|| {
         use crate::offload::LookupOutcome;
         if plan.resident_tokens() == plan.history().token_count() {
-            return Ok(HostAdmission::Admitted(
-                admit_planned_with_device_tiering(
-                    scheduler,
-                    spec,
-                    plan,
-                    None,
-                    accounting.clone(),
-                    migrate.as_deref_mut(),
-                )?
-                .handle,
-                None,
-            ));
+            let Some(admitted) = admit_planned_with_device_tiering(
+                scheduler, spec, plan, None, accounting.clone(), migrate.as_deref_mut(), cancelled,
+            )? else {
+                return Ok(HostAdmission::Cancelled);
+            };
+            return Ok(HostAdmission::Admitted(admitted.handle, None));
         }
         let conditioned_inputs = conditioned_inputs_from_images(conditioned_images);
         let mut outcome = LookupOutcome::NoMatch;
@@ -6515,15 +6542,12 @@ fn admit_with_host_store<'m>(
             }
         };
         let Some((hit, source, transfer_seconds, prefill_saved_seconds)) = selected else {
-            let handle = admit_planned_with_device_tiering(
-                scheduler,
-                spec,
-                plan,
-                None,
-                accounting.clone(),
-                migrate.as_deref_mut(),
-            )?
-            .handle;
+            let Some(admitted) = admit_planned_with_device_tiering(
+                scheduler, spec, plan, None, accounting.clone(), migrate.as_deref_mut(), cancelled,
+            )? else {
+                return Ok(HostAdmission::Cancelled);
+            };
+            let handle = admitted.handle;
             // Lookups and cost histograms count once per admitted request, not per waiting probe.
             record_cost_samples(&cost_samples);
             scheduler.record_host_lookup();
@@ -6536,15 +6560,12 @@ fn admit_with_host_store<'m>(
                 return Ok(HostAdmission::DeferredStoreInbound);
             }
             restore_wait.retry_at = None;
-            let handle = admit_planned_with_device_tiering(
-                scheduler,
-                spec,
-                plan,
-                None,
-                accounting.clone(),
-                migrate.as_deref_mut(),
-            )?
-            .handle;
+            let Some(admitted) = admit_planned_with_device_tiering(
+                scheduler, spec, plan, None, accounting.clone(), migrate.as_deref_mut(), cancelled,
+            )? else {
+                return Ok(HostAdmission::Cancelled);
+            };
+            let handle = admitted.handle;
             record_cost_samples(&cost_samples);
             scheduler.record_host_lookup();
             return Ok(HostAdmission::Admitted(
@@ -6568,8 +6589,10 @@ fn admit_with_host_store<'m>(
             Some(inbound),
             accounting.clone(),
             migrate.as_deref_mut(),
+            cancelled,
         ) {
-            Ok(admitted) => admitted,
+            Ok(Some(admitted)) => admitted,
+            Ok(None) => return Ok(HostAdmission::Cancelled),
             Err(Error::Admission(AdmissionError::Capacity(failure))) => {
                 // Resource holders may release snapshot backing without another admission.
                 // Bound that wait by the same restore advantage used for fetch gating.
@@ -6584,14 +6607,12 @@ fn admit_with_host_store<'m>(
                     None => scheduler.plan_admission_with_core_parameters(&spec, core_parameters)?,
                 };
                 scheduler.refresh_admission_plan_in_place(&mut fallback)?;
-                let handle = admit_planned_with_device_tiering(
-                    scheduler,
-                    spec,
-                    fallback,
-                    None,
-                    accounting.clone(),
-                    migrate.as_deref_mut(),
-                )?.handle;
+                let Some(admitted) = admit_planned_with_device_tiering(
+                    scheduler, spec, fallback, None, accounting.clone(), migrate.as_deref_mut(), cancelled,
+                )? else {
+                    return Ok(HostAdmission::Cancelled);
+                };
+                let handle = admitted.handle;
                 record_cost_samples(&cost_samples);
                 scheduler.record_host_lookup();
                 return Ok(HostAdmission::Admitted(
@@ -6612,6 +6633,12 @@ fn admit_with_host_store<'m>(
         let key = ticket.key;
         let row_only = hit.pages == 0;
         let admitted_accounting = scheduler.request(admitted.handle)?.checkpoint_accounting();
+        if cancelled.load(Ordering::Acquire) {
+            // This is a newly reserved ticket. No fetch has started and
+            // this admission is its only waiter.
+            scheduler.finish_inbound(key, false)?;
+            return Ok(HostAdmission::Cancelled);
+        }
         if row_only {
             row_restore_latency.start(key, source);
         }
@@ -6628,8 +6655,12 @@ fn admit_with_host_store<'m>(
                 core_parameters,
                 Some(admitted_accounting),
                 migrate,
+                cancelled,
             )
-            .map(|handle| HostAdmission::Admitted(handle, Some(LookupOutcome::EnqueueRejected)));
+            .map(|handle| match handle {
+                Some(handle) => HostAdmission::Admitted(handle, Some(LookupOutcome::EnqueueRejected)),
+                None => HostAdmission::Cancelled,
+            });
         }
         Ok(HostAdmission::Admitted(
             admitted.handle,

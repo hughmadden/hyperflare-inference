@@ -15327,6 +15327,7 @@ fn device_tiering_skips_failed_admissions_active_requests_and_short_replies() {
             &Default::default(),
             None,
             Some(&mut migrate),
+            &AtomicBool::new(false),
         )
         .is_err()
     );
@@ -15352,8 +15353,9 @@ fn device_tiering_skips_failed_admissions_active_requests_and_short_replies() {
         &Default::default(),
         None,
         Some(&mut migrate),
+        &AtomicBool::new(false),
     )
-    .unwrap();
+    .unwrap().unwrap();
     assert!(
         migrated.borrow().is_empty(),
         "short 1-token reply must not promote host pages"
@@ -15378,8 +15380,9 @@ fn device_tiering_skips_failed_admissions_active_requests_and_short_replies() {
         &Default::default(),
         None,
         Some(&mut migrate),
+        &AtomicBool::new(false),
     )
-    .unwrap();
+    .unwrap().unwrap();
     assert!(
         migrated.borrow().is_empty(),
         "concurrent active request must prevent blocking migration"
@@ -15395,8 +15398,9 @@ fn device_tiering_skips_failed_admissions_active_requests_and_short_replies() {
         &Default::default(),
         None,
         Some(&mut migrate),
+        &AtomicBool::new(false),
     )
-    .unwrap();
+    .unwrap().unwrap();
     assert_eq!(
         migrated.borrow().len(),
         1,
@@ -15413,6 +15417,15 @@ fn device_tiering_skips_failed_admissions_active_requests_and_short_replies() {
 
 #[test]
 fn device_tiering_with_host_store_accounts_for_inbound_pages_and_promotes_prefix() {
+    host_store_after_migration(false);
+}
+
+#[test]
+fn admission_pace_cancellation_after_promotion_prevents_a_longer_host_fetch() {
+    host_store_after_migration(true);
+}
+
+fn host_store_after_migration(cancel_promotion: bool) {
     let mut fixture = Fixture::new();
     fixture.config.limits.max_sequence_tokens = 256;
     let (_sender, receiver) = mpsc::channel();
@@ -15532,7 +15545,11 @@ fn device_tiering_with_host_store_accounts_for_inbound_pages_and_promotes_prefix
     hit.pages = 1;
     let mut store = FakeStore::new(Some(hit));
     let mut migrated = Vec::new();
+    let cancelled = AtomicBool::new(false);
     let mut migrate = |pairs: &[(crate::cache::PageId, crate::cache::PageId)]| {
+        if cancel_promotion && pairs[0].1.0 < 4 {
+            cancelled.store(true, Ordering::Release);
+        }
         migrated.extend_from_slice(pairs);
         Ok(KvCopy::Copied)
     };
@@ -15553,6 +15570,7 @@ fn device_tiering_with_host_store_accounts_for_inbound_pages_and_promotes_prefix
         &mut worker.scheduler,
         &mut store,
         HostAdmissionProbe {
+            cancelled: &cancelled,
             spec,
             prefill_spans: &[],
             conditioned_images: &[],
@@ -15568,6 +15586,14 @@ fn device_tiering_with_host_store_accounts_for_inbound_pages_and_promotes_prefix
         Some(&mut migrate),
     )
     .unwrap();
+    if cancel_promotion {
+        assert!(matches!(result, HostAdmission::Cancelled));
+        assert!(store.fetched.is_empty());
+        assert_eq!(worker.scheduler.active_request_count(), 0);
+        assert_eq!(worker.scheduler.stats().device_pages_promoted, 1);
+        assert!(!worker.scheduler.cache().has_pins());
+        return;
+    }
     let HostAdmission::Admitted(handle, Some(crate::offload::LookupOutcome::Admitted)) = result
     else {
         panic!("expected Selene inbound admission");
@@ -15831,6 +15857,7 @@ enum PaceStop {
     Limit,
     Busy,
     CancelDuringCopy,
+    CancelUnpaced,
     ExpireDuringCopy,
     Open,
 }
@@ -15862,6 +15889,10 @@ fn check_paced_worker(stop: PaceStop) {
                 incoming.migration.deadline = Some(now);
                 executor.outstanding = 1;
             }
+            PaceStop::CancelUnpaced => {
+                worker.scheduler.set_stage_migration_pages(None);
+                executor.cancel = Some(incoming.cancelled.clone());
+            }
             PaceStop::CancelDuringCopy => executor.cancel = Some(incoming.cancelled.clone()),
             PaceStop::ExpireDuringCopy => {
                 executor.wait_until = Some(now + std::time::Duration::from_millis(100));
@@ -15872,16 +15903,16 @@ fn check_paced_worker(stop: PaceStop) {
         worker.pending.push_back(incoming);
         let (admitted, _) = worker.try_admit_one_text(Some(&mut executor)).unwrap();
         let expected = match stop {
-            PaceStop::CancelDuringCopy | PaceStop::ExpireDuringCopy => 1,
+            PaceStop::CancelUnpaced | PaceStop::CancelDuringCopy | PaceStop::ExpireDuringCopy => 1,
             PaceStop::Open => 8,
             _ => 0,
         };
         assert_eq!(executor.copies, expected, "{stop:?} host={host}");
-        assert_eq!(admitted, !matches!(stop, PaceStop::CancelDuringCopy), "{stop:?} host={host}");
+        assert_eq!(admitted, !matches!(stop, PaceStop::CancelDuringCopy | PaceStop::CancelUnpaced), "{stop:?} host={host}");
         assert!(!worker.drain_for_migration);
         assert!(worker.pending.is_empty());
         assert_eq!(worker.scheduler.active_request_count(), 1 + usize::from(admitted));
-        if matches!(stop, PaceStop::CancelDuringCopy) {
+        if matches!(stop, PaceStop::CancelDuringCopy | PaceStop::CancelUnpaced) {
             assert!(!worker.scheduler.cache().has_pins());
             assert_eq!(worker.scheduler.free_page_count(), 2);
             assert_eq!(worker.scheduler.free_device_page_count(), 2);
@@ -15917,4 +15948,67 @@ fn admission_pace_timeout_during_demotion_commits_only_that_copy() {
 #[test]
 fn admission_pace_open_worker_uses_its_allowance() {
     check_paced_worker(PaceStop::Open);
+}
+
+#[test]
+fn admission_pace_cancellation_during_unpaced_demotion_skips_admission() {
+    check_paced_worker(PaceStop::CancelUnpaced);
+}
+
+#[test]
+fn admission_pace_idle_retry_uses_remaining_time_and_observes_cancellation() {
+    use crate::scheduler::tests::{publish_prompt_checkpoint, spec, state_records, tiered_scheduler};
+
+    for host in [false, true] {
+        for (expire, cancel) in [(false, false), (true, false), (false, true)] {
+            let fixture = Fixture::new();
+            let (_tx, rx) = mpsc::channel();
+            let mut worker = fixture.worker(rx);
+            let mut s = tiered_scheduler(64, 24, 16);
+            let mut fence = 1;
+            let prefix = vec![7; 8 * 64];
+            let leaf = publish_prompt_checkpoint(&mut s, prefix.clone(), &mut fence);
+            let batch = s.begin_device_demotion_batch_excluding(8, None).unwrap().unwrap();
+            assert_eq!(s.commit_device_demotion_batch(batch).unwrap(), 8);
+            publish_prompt_checkpoint(&mut s, vec![8; 64], &mut fence);
+            let competitor = s.admit(spec(48, 16)).unwrap();
+            s.set_stage_migration_pages(Some(4));
+            worker.scheduler = s;
+            if host {
+                worker.attach_store(Some(Box::new(FakeStore::new(None))));
+            }
+            let (incoming, _generation) = fixture.incoming(prefix, 32);
+            let cancelled = incoming.cancelled.clone();
+            worker.pending.push_back(incoming);
+            let mut executor = PacingExecutor { copies: 0, cancel: None, wait_until: None, outstanding: 0 };
+            let (admitted, _) = worker.try_admit_one_text(Some(&mut executor)).unwrap();
+            assert!(!admitted);
+            assert_eq!(executor.copies, 4);
+            assert_eq!(worker.pending.len(), 1);
+            let s = &mut worker.scheduler;
+            let init = s.plan().unwrap();
+            s.commit(&init, Fence(fence)).unwrap();
+            let output = state_records(s, &init, fence);
+            s.complete(Fence(fence), &output, Default::default()).unwrap();
+            s.cancel(competitor).unwrap();
+            assert_eq!(s.active_request_count(), 0);
+            if expire {
+                worker.pending[0].migration.deadline = Some(std::time::Instant::now());
+            }
+            if cancel {
+                executor.cancel = Some(cancelled);
+            }
+            let (admitted, _) = worker.try_admit_one_text(Some(&mut executor)).unwrap();
+            assert_eq!(admitted, !cancel, "host={host}");
+            let device_pages = worker.scheduler.cache().page_chain(leaf).unwrap()
+                .iter().filter(|page| page.0 < 24).count();
+            assert_eq!(device_pages, if expire { 4 } else { 8 }, "host={host}");
+            assert_eq!(executor.copies, device_pages);
+            assert_eq!(worker.scheduler.active_request_count(), usize::from(admitted));
+            assert!(worker.pending.is_empty());
+            if cancel {
+                assert!(!worker.scheduler.cache().has_pins());
+            }
+        }
+    }
 }
