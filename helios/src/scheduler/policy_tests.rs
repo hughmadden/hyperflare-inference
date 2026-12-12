@@ -13348,3 +13348,91 @@ fn paired_snapshot_matches_exhaustive_copy_and_decode_subsets() {
         }
     }
 }
+
+#[test]
+fn paired_snapshot_prices_prefill_only_when_the_decoder_allows_another_slice() {
+    for (limit, exhausted) in [(64, true), (128, false)] {
+        let mut s = interactive_engine(2, false);
+        let stream = add(&mut s, 1, 64, 512);
+        ready(&mut s, &[stream]);
+        s.set_stage_decode_batch(Some(1));
+        s.set_stage_prefill_slice(Some(limit));
+        let prompt = s.admit(RequestSpec {
+            prompt: vec![31; 128], message_boundaries: vec![64], conditioning: vec![],
+            max_new_tokens: 128, grammar_constrained: false, prompt_logprobs: false,
+            growable_output: false, preserve_message_anchor: true,
+        }).unwrap();
+        execute_phase(&mut s, GraphKind::Init, prompt);
+        execute_phase(&mut s, GraphKind::Prefill, prompt);
+        assert_eq!(s.request(prompt).unwrap().boundary_capture.unwrap().resume, RequestPhase::Prefill);
+        assert_eq!(s.request(stream).unwrap().prefill_since_decode, 64);
+        let mut values = [utility::LaneValue::default(); REQUEST_LANES];
+        values[stream.slot as usize].output_token = 1.0;
+        values[prompt.slot as usize].prefill_token = 10.0;
+        let choose = |s: &RequestScheduler| s.select_plan_with_values(&values, 0.0, 0.0, false).unwrap();
+        let mut candidates = Vec::new();
+        s.candidates(&mut candidates, &values, 0.0);
+        let snapshot = *candidates.iter().find(|c| c.kind == GraphKind::Snapshot && c.batch == 1).unwrap();
+        assert_eq!(snapshot.rate.score > 0.0, !exhausted);
+        assert_eq!(choose(&s).kind, if exhausted { GraphKind::Decode } else { GraphKind::Snapshot });
+
+        // The copy itself stays eligible and preserves the decoder's allowance.
+        let copy = s.available_plan(snapshot, &values, 0.0, 0.0, PlanOrigin::Ordinary).unwrap();
+        let fence = Fence(s.submitted.0 + 1);
+        s.commit(&copy, fence).unwrap();
+        s.advance_to(s.now_ns + copy.estimated_duration_ns()).unwrap();
+        complete_timed(&mut s, &copy, fence, 0, true, gpu_time(copy.estimated_duration_ns()));
+        assert_eq!(s.request(prompt).unwrap().phase, RequestPhase::Prefill);
+        assert_eq!(s.request(stream).unwrap().prefill_since_decode, 64);
+        if exhausted {
+            assert_eq!(choose(&s).kind, GraphKind::Decode);
+            execute_phase(&mut s, GraphKind::Decode, stream);
+            assert_eq!(s.request(stream).unwrap().prefill_since_decode, 0);
+        }
+        assert_eq!(choose(&s).kind, GraphKind::Prefill);
+    }
+}
+
+#[test]
+fn paired_snapshot_fills_the_only_copy_shape_even_when_one_row_would_delay_the_split() {
+    let mut s = interactive_engine(8, false);
+    let mut graphs = super::tests::duration_graphs(8);
+    graphs.retain(|g| match g.kind {
+        GraphKind::Snapshot => g.batch_capacity == 2,
+        GraphKind::Decode => matches!(g.batch_capacity, 4 | 8),
+        _ => true,
+    });
+    s.measured_graph_durations(&graphs).unwrap();
+    s.set_stage_decode_batch(Some(8));
+    s.set_stage_split_from(Some(8));
+    set_cost(&mut s, GraphKind::Decode, 4, 1, 10 * MS);
+    set_cost(&mut s, GraphKind::Decode, 8, 1, 8 * MS);
+    set_cost(&mut s, GraphKind::Snapshot, 2, 1, MS / 10);
+    set_cost(&mut s, GraphKind::Prefill, 1, 64, 10 * MS);
+    let handles: Vec<_> = (1..=6).map(|id| add(&mut s, id, 64, 4096)).collect();
+    ready(&mut s, &handles);
+    for id in [7, 8] {
+        let h = add(&mut s, id, 64, 4096);
+        execute_phase(&mut s, GraphKind::Init, h);
+        execute_phase(&mut s, GraphKind::Prefill, h);
+        assert_eq!(s.request(h).unwrap().boundary_capture.unwrap().resume, RequestPhase::Decode);
+    }
+    let values = [utility::LaneValue { output_token: 1.0, ..Default::default() }; REQUEST_LANES];
+    let mut candidates = Vec::new();
+    s.candidates(&mut candidates, &values, 0.0);
+    let mut copies = candidates.iter().filter(|c| c.kind == GraphKind::Snapshot);
+    let copy = *copies.next().unwrap();
+    assert!(copies.next().is_none());
+    assert_eq!((copy.batch, copy.mask.count_ones()), (2, 2));
+    let full = ValueRate::new(copy.duration_ns + 10 * MS, 4.0, 0.0);
+    let partial = ValueRate::new(copy.duration_ns + 8 * MS, 7.0, 0.0);
+    assert!(partial.compare(full).is_gt());
+    assert_eq!(copy.rate.score, full.score);
+    let plan = s.available_plan(copy, &values, 0.0, 0.0, PlanOrigin::Ordinary).unwrap();
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&plan, fence).unwrap();
+    s.advance_to(s.now_ns + copy.duration_ns).unwrap();
+    complete_timed(&mut s, &plan, fence, 0, true, gpu_time(copy.duration_ns));
+    let next = s.select_plan_with_values(&values, 0.0, 0.0, false).unwrap();
+    assert_eq!((next.kind, next.batch_capacity, next.lanes.len()), (GraphKind::Decode, 4, 4));
+}

@@ -1186,6 +1186,7 @@ impl RequestScheduler {
         values: &[LaneValue; REQUEST_LANES],
         age_price: f64,
         discovery: cost::PrefillDiscoveryAvailability,
+        defer_solo_prefill: bool,
         curves: &mut CurveCache,
     ) -> Option<(u64, ValueRate)> {
         if !matches!(
@@ -1218,6 +1219,9 @@ impl RequestScheduler {
         let mut best: Option<(u64, ValueRate)> = None;
         let mut consider = |following: GraphKind, batch, width, prefill| {
             if following.is_prefill() {
+                if defer_solo_prefill {
+                    return;
+                }
                 let Some(predictor) = self.costs.prefill_entry(following, width) else {
                     return;
                 };
@@ -2346,6 +2350,7 @@ impl RequestScheduler {
         values: &[LaneValue; REQUEST_LANES],
         age_price: f64,
         discovery: cost::PrefillDiscoveryAvailability,
+        defer_solo_prefill: bool,
         curves: &mut CurveCache,
     ) {
         let mut limit = batch;
@@ -2366,10 +2371,14 @@ impl RequestScheduler {
             if kind == GraphKind::Vision && capacity < r.vision_patches[0] {
                 continue;
             }
-            offers[count] = (
-                slot,
-                self.cached_lane_value(r, kind, capacity, duration_ns, values[slot], curves),
-            );
+            // Keep lifecycle work eligible, but do not recover a blocked
+            // successor's credit through the single-lane fallback.
+            let value = if defer_solo_prefill && self.following_kind(r, kind).is_some_and(GraphKind::is_prefill) {
+                0.0
+            } else {
+                self.cached_lane_value(r, kind, capacity, duration_ns, values[slot], curves)
+            };
+            offers[count] = (slot, value);
             count += 1;
         }
         if count == 0 {
@@ -2399,6 +2408,7 @@ impl RequestScheduler {
                 values,
                 age_price,
                 discovery,
+                defer_solo_prefill,
                 curves,
             )
             .unwrap_or_else(|| (selected, ValueRate::new(duration_ns, expected, age_price)));
@@ -2464,6 +2474,7 @@ impl RequestScheduler {
         let mut curves = CurveCache::new(false);
         self.mixed_candidates_with_curves(output, values, age_price, false, &mut curves);
         self.packed_round_candidates_with_curves(output, values, age_price, false, &mut curves);
+        let defer_solo_prefill = self.paired_decoder_turn_due();
         let mut discovery = self.costs.prefill_discovery_availability();
         let backoff_armed = age_price > 0.0
             && (discovery.ordinary_cold_seed_backed_off || discovery.scored_cold_seed_backed_off);
@@ -2478,7 +2489,7 @@ impl RequestScheduler {
                 }
                 for &batch in self.costs.batches(kind) {
                     self.add_candidate(
-                        output, kind, batch, 1, mask, values, age_price, discovery, &mut curves,
+                        output, kind, batch, 1, mask, values, age_price, discovery, defer_solo_prefill, &mut curves,
                     );
                 }
             }
@@ -2530,21 +2541,21 @@ impl RequestScheduler {
             } else if kind == GraphKind::Vision {
                 for &capacity in &self.capabilities.vision.patch_capacities {
                     self.add_candidate(
-                        output, kind, 1, capacity, mask, values, age_price, discovery, &mut curves,
+                        output, kind, 1, capacity, mask, values, age_price, discovery, defer_solo_prefill, &mut curves,
                     );
                 }
             } else if kind == GraphKind::Speculative {
                 for &(batch, ref widths) in &self.speculative_catalog {
                     for &capacity in widths {
                         self.add_candidate(
-                            output, kind, batch, capacity, mask, values, age_price, discovery, &mut curves,
+                            output, kind, batch, capacity, mask, values, age_price, discovery, defer_solo_prefill, &mut curves,
                         );
                     }
                 }
             } else {
                 for &batch in self.costs.batches(kind) {
                     self.add_candidate(
-                        output, kind, batch, 1, mask, values, age_price, discovery, &mut curves,
+                        output, kind, batch, 1, mask, values, age_price, discovery, defer_solo_prefill, &mut curves,
                     );
                 }
             }
@@ -2613,27 +2624,31 @@ impl RequestScheduler {
             }
         }
         if let Some(limit) = self.stage_prefill_slice {
-            self.prefer_short_prefills(output, limit);
+            self.prefer_short_prefills(output, limit, defer_solo_prefill);
         }
+    }
+
+    // A lifecycle operation cannot renew a decoder's prompt allowance.
+    // Use the same dispatchable turn for lookahead and direct offers.
+    fn paired_decoder_turn_due(&self) -> bool {
+        let Some(limit) = self.stage_prefill_slice else { return false };
+        self.stage_decode_batch.is_some_and(|cap| cap > 0)
+            && self.policy.decode_age_price > 0.0
+            && self.slots.iter().filter_map(|slot| slot.request.as_ref()).any(|r| {
+                r.prefill_since_decode >= limit && self.request_kind(r) == Some(GraphKind::Decode) && self.eligible(r)
+            })
+            && self.costs.batches(GraphKind::Decode).iter().any(|&batch| {
+                self.costs.duration(GraphKind::Decode, batch, 1).is_some()
+            })
     }
 
     // Only shrink a cohort that already has a valid smaller offer. A
     // vision span, checkpoint cut or discovery rule can make the larger
     // graph its only way forward. Apply this before learning and ordinary
     // selection so timing refreshes cannot reinsert an oversized offer.
-    fn prefer_short_prefills(&self, output: &mut Vec<Candidate>, limit: usize) {
+    fn prefer_short_prefills(&self, output: &mut Vec<Candidate>, limit: usize, defer_solo_prefill: bool) {
         let plain = |c: &Candidate| c.kind.is_prefill() && c.batch == 1;
-        // A burst of small prompts can fill several slices in a row. Give
-        // a ready decoder a turn after a slice. Keep lifecycle work eligible
-        // and let prompts proceed if all decoders are waiting on samples.
-        if self.stage_decode_batch.is_some()
-            && self.policy.decode_age_price > 0.0
-            && output.iter().any(plain)
-            && output.iter().any(|c| c.kind == GraphKind::Decode)
-            && self.slots.iter().filter_map(|slot| slot.request.as_ref()).any(|r| {
-                r.phase == RequestPhase::Decode && r.prefill_since_decode >= limit && self.eligible(r)
-            })
-        {
+        if defer_solo_prefill {
             output.retain(|c| !plain(c));
             return;
         }
@@ -3422,6 +3437,7 @@ impl RequestScheduler {
             .fold(0, |a, b| a | b);
         let mut candidates = Vec::new();
         let discovery = cost::PrefillDiscoveryAvailability::default();
+        let defer_solo_prefill = self.paired_decoder_turn_due();
         if kind.is_prefill() {
             let mut prefill_plans = [PrefillSlotPlan::default(); REQUEST_LANES];
             for &capacity in self.prefill_catalog(kind) {
@@ -3433,7 +3449,7 @@ impl RequestScheduler {
             let mut curves = CurveCache::new(false);
             for &batch in self.costs.batches(kind) {
                 self.add_candidate(
-                    &mut candidates, kind, batch, 1, mask, &values, age_price, discovery, &mut curves,
+                    &mut candidates, kind, batch, 1, mask, &values, age_price, discovery, defer_solo_prefill, &mut curves,
                 );
             }
         }

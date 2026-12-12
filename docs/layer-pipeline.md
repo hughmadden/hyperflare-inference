@@ -86,6 +86,16 @@ other half's count intact. A 128-token slice can accommodate two 64-token graphs
 A single 128-token graph with only 80 useful tokens also uses up that
 slice. If all decoders are waiting for samples, prompt work stays
 eligible. Initialization and checkpoint operations can still run.
+While a decoder is due, the scheduler gives those operations no
+immediate credit for a single-request prefill that must wait.
+
+A snapshot graph copies as many eligible rows as it can hold. The
+scheduler counts every row that resumes decode when sizing the next
+frame. Only rows served in that frame earn decode credit. For example,
+with six decoders, two waiting snapshots and a split threshold of eight,
+copying both can trigger a four-lane frame. If the only snapshot graph
+has two rows, the scheduler does not compare that choice with leaving
+one row empty to keep seven decoders together.
 
 The scheduler pairs disjoint decode slots. With the cap enabled, an
 independent decode can also overlap a middle prefill chunk in either
