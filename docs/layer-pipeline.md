@@ -127,8 +127,11 @@ For long returning sessions, pass `--stage-migration-pages N` on the final
 stage. This sets the shared copy budget and lets an unpinned prefix wait
 for more than one GPU completion before admission. Choose at least two
 pages to allow a swap. Each pass refreshes the prefix lookup, so other
-requests may use, move or evict it between passes. After 16 waits or one
-second the request proceeds with any remaining pages in host memory.
+requests may use, move or evict it between passes. When the last competing
+request finishes or cancels and the pipeline drains, the waiting request
+can resume promotion within its original deadline. After 16 waits or one
+second it proceeds with any remaining pages in host memory. A copy that
+has already started can finish after the deadline.
 Short replies of fewer than eight tokens bypass promotion. Compare
 inter-token gaps on existing requests with return time and throughput
 on the longer requests when choosing N.

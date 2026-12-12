@@ -3075,7 +3075,7 @@ fn host_scheduler(active: usize, pages: u32, snapshots: u32) -> RequestScheduler
     scheduler.enable_publications();
     scheduler
 }
-fn inbound(scheduler: &mut RequestScheduler, spec: RequestSpec, consumed: u64) -> Admitted {
+pub(crate) fn inbound(scheduler: &mut RequestScheduler, spec: RequestSpec, consumed: u64) -> Admitted {
     let plan = scheduler.plan_admission(&spec).unwrap();
     let key = plan.history().key_at(consumed).unwrap();
     let pages = (consumed / 64 - plan.resident_tokens() / 64) as usize;

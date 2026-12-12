@@ -370,7 +370,7 @@ struct Incoming {
 enum AdmissionBlock {
     /// Waiting on scheduler GPU capacity; wakes when resource counts or completed fence advance.
     Capacity((crate::cache::Fence, usize, usize, usize)),
-    /// Reconsider an unpinned VMM hit after the next device completion.
+    /// Reconsider an unpinned VMM hit on device completion or when execution goes idle.
     Migration(crate::cache::Fence, std::time::Instant),
     /// Waiting on a host-store inbound restore slot; wakes only on `StoreEvent::Fetched`,
     /// restore-wait deadline expiry, or pool-lookup completion.
@@ -378,10 +378,20 @@ enum AdmissionBlock {
 }
 
 impl AdmissionBlock {
-    fn is_blocked(self, resources: (crate::cache::Fence, usize, usize, usize)) -> bool {
+    fn is_blocked(
+        self,
+        resources: (crate::cache::Fence, usize, usize, usize),
+        scheduler: &RequestScheduler,
+    ) -> bool {
         match self {
             Self::Capacity(saved) => saved == resources,
-            Self::Migration(fence, until) => resources.0 == fence && std::time::Instant::now() < until,
+            Self::Migration(fence, until) => {
+                // Cancelling the last inbound waiter leaves its transfer ticket
+                // intact and can make execution idle without advancing a fence.
+                resources.0 == fence
+                    && std::time::Instant::now() < until
+                    && (scheduler.outstanding_frames() != 0 || scheduler.active_request_count() != 0)
+            }
             Self::StoreInbound => true,
         }
     }
@@ -3377,7 +3387,7 @@ impl<'a> Worker<'a> {
             let eligible = |incoming: &Incoming| {
                 !incoming
                     .blocked
-                    .is_some_and(|block| block.is_blocked(resources))
+                    .is_some_and(|block| block.is_blocked(resources, &self.scheduler))
                     && !incoming.awaits_pool(now)
             };
             let parked = self
@@ -6053,7 +6063,7 @@ fn next_admission(
         .find(|incoming| {
             !incoming
                 .blocked
-                .is_some_and(|block| block.is_blocked(resources))
+                .is_some_and(|block| block.is_blocked(resources, scheduler))
         })
         .map(|incoming| crate::scheduler::NextAdmission {
             prompt_tokens: incoming.prompt.tokens.len(),

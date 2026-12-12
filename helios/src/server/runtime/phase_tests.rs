@@ -15687,8 +15687,8 @@ fn admission_pace_waits_for_real_progress_and_keeps_prefixes_unpinned() {
     assert_eq!(copies.get(), 0);
     let block = pace.advance(&mut scheduler, &request, &mut plan, &mut copy).unwrap().unwrap();
     assert_eq!(copies.get(), 4);
-    assert!(block.is_blocked((scheduler.completed(), 0, 0, 0)));
-    assert!(block.is_blocked((scheduler.completed(), 8, 4, 2)));
+    assert!(block.is_blocked((scheduler.completed(), 0, 0, 0), &scheduler));
+    assert!(block.is_blocked((scheduler.completed(), 8, 4, 2), &scheduler));
     // An unrelated arrival cannot spend that budget again.
     let mut other = AdmissionPace::default();
     assert!(other.advance(&mut scheduler, &request, &mut plan, &mut copy).unwrap().is_some());
@@ -15716,7 +15716,7 @@ fn admission_pace_waits_for_real_progress_and_keeps_prefixes_unpinned() {
     scheduler.commit(&init, next).unwrap();
     let records = state_records(&scheduler, &init, next.0);
     scheduler.complete(next, &records, Default::default()).unwrap();
-    assert!(!block.is_blocked((next, 0, 0, 0)));
+    assert!(!block.is_blocked((next, 0, 0, 0), &scheduler));
     scheduler.refresh_admission_plan_in_place(&mut plan).unwrap();
     assert!(pace.advance(&mut scheduler, &request, &mut plan, &mut copy).unwrap().is_none());
     assert_eq!(copies.get(), 8);
@@ -15957,7 +15957,16 @@ fn admission_pace_cancellation_during_unpaced_demotion_skips_admission() {
 
 #[test]
 fn admission_pace_idle_retry_uses_remaining_time_and_observes_cancellation() {
-    use crate::scheduler::tests::{publish_prompt_checkpoint, spec, state_records, tiered_scheduler};
+    check_idle_retry(false);
+}
+
+#[test]
+fn admission_pace_last_inbound_cancel_retries_without_a_completion() {
+    check_idle_retry(true);
+}
+
+fn check_idle_retry(cancel_fetch: bool) {
+    use crate::scheduler::tests::{inbound, publish_prompt_checkpoint, spec, state_records, tiered_scheduler};
 
     for host in [false, true] {
         for (expire, cancel) in [(false, false), (true, false), (false, true)] {
@@ -15971,7 +15980,12 @@ fn admission_pace_idle_retry_uses_remaining_time_and_observes_cancellation() {
             let batch = s.begin_device_demotion_batch_excluding(8, None).unwrap().unwrap();
             assert_eq!(s.commit_device_demotion_batch(batch).unwrap(), 8);
             publish_prompt_checkpoint(&mut s, vec![8; 64], &mut fence);
-            let competitor = s.admit(spec(48, 16)).unwrap();
+            let (competitor, ticket) = if cancel_fetch {
+                let admitted = inbound(&mut s, spec(65, 2), 64);
+                (admitted.handle, Some(admitted.ticket.unwrap()))
+            } else {
+                (s.admit(spec(48, 16)).unwrap(), None)
+            };
             s.set_stage_migration_pages(Some(4));
             worker.scheduler = s;
             if host {
@@ -15985,21 +15999,37 @@ fn admission_pace_idle_retry_uses_remaining_time_and_observes_cancellation() {
             assert!(!admitted);
             assert_eq!(executor.copies, 4);
             assert_eq!(worker.pending.len(), 1);
+            assert!(!worker.try_admit_one_text(Some(&mut executor)).unwrap().0);
+            assert_eq!(executor.copies, 4);
+            assert!(next_admission(&worker.scheduler, &worker.parked, &worker.pending).is_none());
             let s = &mut worker.scheduler;
-            let init = s.plan().unwrap();
-            s.commit(&init, Fence(fence)).unwrap();
-            let output = state_records(s, &init, fence);
-            s.complete(Fence(fence), &output, Default::default()).unwrap();
+            let before = s.completed();
+            if ticket.is_none() {
+                let init = s.plan().unwrap();
+                s.commit(&init, Fence(fence)).unwrap();
+                let output = state_records(s, &init, fence);
+                s.complete(Fence(fence), &output, Default::default()).unwrap();
+            }
             s.cancel(competitor).unwrap();
             assert_eq!(s.active_request_count(), 0);
+            assert_eq!(s.completed() == before, cancel_fetch);
             if expire {
                 worker.pending[0].migration.deadline = Some(std::time::Instant::now());
             }
             if cancel {
                 executor.cancel = Some(cancelled);
             }
+            let eligible = next_admission(&worker.scheduler, &worker.parked, &worker.pending).is_some();
             let (admitted, _) = worker.try_admit_one_text(Some(&mut executor)).unwrap();
             assert_eq!(admitted, !cancel, "host={host}");
+            assert!(eligible);
+            if let Some(ticket) = ticket {
+                let s = &mut worker.scheduler;
+                assert!(s.has_inbound_ticket(&ticket.key));
+                let free = s.free_page_count();
+                assert!(s.finish_inbound(ticket.key, false).unwrap().is_empty());
+                assert_eq!(s.free_page_count(), free + ticket.pages.len());
+            }
             let device_pages = worker.scheduler.cache().page_chain(leaf).unwrap()
                 .iter().filter(|page| page.0 < 24).count();
             assert_eq!(device_pages, if expire { 4 } else { 8 }, "host={host}");
