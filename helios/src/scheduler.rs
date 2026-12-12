@@ -2579,7 +2579,9 @@ impl RequestScheduler {
                 .pages_through(request, request.scheduled_consumed + self.decode_horizon())
                 - request.reserved_pages.len();
             if held + missing <= self.limits.pages as usize {
-                if self.pending_page_count() < missing {
+                // A pending completion can end or cancel this request.
+                // Refill runs again when that submission retires.
+                if request.pending == 0 && self.pending_page_count() < missing {
                     starved = true;
                 }
             } else if request.pending == 0 {

@@ -5527,3 +5527,43 @@ fn refill_can_move_a_spare_from_the_previous_round_without_changing_bound_pages(
     assert_eq!(s.request(b).unwrap().reserved_pages, [spare]);
     assert_eq!(s.free_page_count(), 0);
 }
+
+#[test]
+fn pending_horizon_waits_for_the_other_submission_before_preempting() {
+    for (status, cancel) in [(2, false), (1, true), (1, false)] {
+        let mut s = scheduler(2, 4, 0);
+        let a = s.admit(growable(60, 400)).unwrap();
+        let b = s.admit(growable(62, 400)).unwrap();
+        let mut fence = 1;
+        while s.request(b).unwrap().consumed_tokens < 126 {
+            sample_round(&mut s, fence);
+            fence += 1;
+            assert!(fence < 200);
+        }
+        assert_eq!(s.free_page_count(), 0);
+        assert!(s.request(a).unwrap().consumed_tokens < 126);
+        s.set_stage_decode_batch(Some(1));
+        let mut results = Vec::new();
+        for handle in [a, b] {
+            let plan = s.phase_plan(GraphKind::Decode, Some(handle));
+            assert_eq!(plan.step.lanes.len(), 1);
+            let r = s.request(handle).unwrap();
+            results.push(records(
+                handle, fence, r.consumed_tokens as i64 + 1, r.generated_tokens as i64 + 1,
+                100, if handle == b { status } else { 1 },
+            ));
+            s.commit(&plan, Fence(fence)).unwrap();
+            fence += 1;
+        }
+        assert_eq!(s.request(b).unwrap().scheduled_consumed, 127);
+        s.complete(Fence(fence - 2), &results[0], Default::default()).unwrap();
+        assert_eq!(s.stats().preemptions, 0);
+        assert!(!s.request(a).unwrap().preempted());
+        if cancel {
+            s.cancel(b).unwrap();
+        }
+        s.complete(Fence(fence - 1), &results[1], Default::default()).unwrap();
+        assert_eq!(s.stats().preemptions, u64::from(status == 1 && !cancel));
+        assert!(!s.request(a).unwrap().preempted());
+    }
+}
