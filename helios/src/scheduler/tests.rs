@@ -5043,6 +5043,22 @@ fn publish_prompt_checkpoint(
 }
 
 #[test]
+fn device_admission_does_not_drain_for_single_tier_or_available_headroom() {
+    let mut s = tiered_scheduler(64, 64, 16);
+    s.admit(RequestSpec { prompt: vec![22; 120], ..spec(1, 4) }).unwrap();
+    let init = s.plan().unwrap();
+    s.commit(&init, Fence(1)).unwrap();
+    let small = NextAdmission { prompt_tokens: 64, max_new_tokens: 16, growable: true };
+    let large = NextAdmission { prompt_tokens: 600, ..small };
+    assert!(!s.device_admission_needs_drain(large));
+    s.set_device_pages(8);
+    assert!(!s.device_admission_needs_drain(small));
+    assert!(s.device_admission_needs_drain(large));
+    s.set_device_pages(0);
+    assert!(!s.device_admission_needs_drain(small));
+}
+
+#[test]
 fn device_admission_demand_demotes_cold_checkpoint_under_active_load_and_keeps_inflight_guard() {
     let mut s = tiered_scheduler(64, 64, 16);
     let probe_spec = RequestSpec {
@@ -5085,8 +5101,13 @@ fn device_admission_demand_demotes_cold_checkpoint_under_active_load_and_keeps_i
     let init = s.plan().unwrap();
     assert_eq!(init.kind, GraphKind::Init);
     let init_fence = Fence(fence);
-    fence += 1;
     s.commit(&init, init_fence).unwrap();
+    let next = NextAdmission {
+        prompt_tokens: probe_spec.prompt.len(),
+        max_new_tokens: probe_spec.max_new_tokens,
+        growable: true,
+    };
+    assert!(s.device_admission_needs_drain(next));
     let incoming_plan = s.plan_admission(&probe_spec).unwrap();
     assert_eq!(
         s.device_admission_demand_for_plan(&probe_spec, &incoming_plan, None),
@@ -5104,6 +5125,7 @@ fn device_admission_demand_demotes_cold_checkpoint_under_active_load_and_keeps_i
     assert_eq!(s.outstanding_frames(), 0);
     assert_eq!(s.active_request_count(), 1);
 
+    assert!(!s.device_admission_needs_drain(next));
     let demand = s
         .device_admission_demand_for_plan(&probe_spec, &incoming_plan, None)
         .expect("drained active load must report bounded device demand");
@@ -5202,7 +5224,6 @@ fn device_admission_demand_bounds_active_migration_and_preserves_idle_and_shared
         .unwrap();
     let init = s.plan().unwrap();
     let init_fence = Fence(fence);
-    fence += 1;
     s.commit(&init, init_fence).unwrap();
     s.complete(
         init_fence,

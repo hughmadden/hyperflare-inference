@@ -1763,6 +1763,30 @@ impl RequestScheduler {
         };
         self.projected_fits_after(&reclaimable, needed_pages, ticket_snapshots)
     }
+
+    /// Wait for existing frames before a possible device-tier swap. This
+    /// upper bound avoids a prefix lookup on the polling path. Admission
+    /// still checks the matching checkpoint, pins and migration budget.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn device_admission_needs_drain(&self, next: NextAdmission) -> bool {
+        if self.device_pages == 0
+            || self.device_pages >= self.limits.pages
+            || self.submissions.is_empty()
+            || !self.has_available_slot()
+        {
+            return false;
+        }
+        let free = self.free_device_page_count();
+        let reserve =
+            self.admission_pages(next.prompt_tokens, next.max_new_tokens, next.growable, 0);
+        let host_pages = (self.limits.pages - self.device_pages) as usize;
+        let has_live_host_pages = self.free_page_count() - free < host_pages;
+        reserve > free
+            || (has_live_host_pages
+                && next.max_new_tokens >= MIN_PROMOTE_DECODE_TOKENS
+                && next.prompt_tokens >= self.capabilities.page_tokens)
+    }
+
     /// Computes a validated admission plan's device VRAM page demand without re-hashing
     /// `PrefixHistory` or mutating scheduler state.
     ///

@@ -2487,8 +2487,25 @@ impl<'a> Worker<'a> {
             }
             progress |= self.publish()?;
             progress |= self.service_store()?;
-            progress |= self.admit_waiting(Some(executor))?;
-            let (step, planned) = self.plan_unified()?;
+            // Admitting mid-frame bypasses tier migration. Under pressure
+            // let the current frames finish before admitting or refilling
+            // the queue. Poll, publication and offload service keep running.
+            let drain_for_admission = executor.outstanding() > 0
+                && (!self.pending.is_empty() || !self.parked.is_empty())
+                && executor.supports_kv_page_migration()
+                && self.scheduler.device_page_capacity() < self.config.limits.pages
+                && {
+                    let now = std::time::Instant::now();
+                    next_admission_matching(&self.scheduler, &self.parked, &self.pending, |incoming| {
+                        !incoming.cancelled.load(Ordering::Acquire) && !incoming.awaits_pool(now)
+                    }).is_some_and(|next| self.scheduler.device_admission_needs_drain(next))
+                };
+            let (step, planned) = if drain_for_admission {
+                (None, false)
+            } else {
+                progress |= self.admit_waiting(Some(executor))?;
+                self.plan_unified()?
+            };
             progress |= planned;
             if progress {
                 self.update_offload_gate_urgency(executor);
@@ -5915,6 +5932,15 @@ fn next_admission(
     parked: &VecDeque<(Incoming, Parked<'_>)>,
     pending: &VecDeque<Incoming>,
 ) -> Option<crate::scheduler::NextAdmission> {
+    next_admission_matching(scheduler, parked, pending, |_| true)
+}
+
+fn next_admission_matching(
+    scheduler: &RequestScheduler,
+    parked: &VecDeque<(Incoming, Parked<'_>)>,
+    pending: &VecDeque<Incoming>,
+    eligible: impl Fn(&Incoming) -> bool,
+) -> Option<crate::scheduler::NextAdmission> {
     let resources = (
         scheduler.completed(),
         scheduler.free_page_count(),
@@ -5929,6 +5955,7 @@ fn next_admission(
             !incoming
                 .blocked
                 .is_some_and(|block| block.is_blocked(resources))
+                && eligible(incoming)
         })
         .map(|incoming| crate::scheduler::NextAdmission {
             prompt_tokens: incoming.prompt.tokens.len(),
