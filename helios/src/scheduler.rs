@@ -812,6 +812,7 @@ pub struct RequestScheduler {
     // until the second stage's completion has been retired on the host.
     stage_decode_batch: Option<usize>,
     stage_prefill_slice: Option<usize>,
+    stage_prompt_tokens_since_decode: usize,
     stage_migration_pages: Option<usize>,
     stage_split_from: Option<usize>,
     plan_owner: Arc<()>,
@@ -934,6 +935,7 @@ impl RequestScheduler {
             slots: (0..limits.max_active).map(|_| Slot::new()).collect(),
             stage_decode_batch: None,
             stage_prefill_slice: None,
+            stage_prompt_tokens_since_decode: 0,
             stage_migration_pages: None,
             stage_split_from: None,
             text_enabled: true,
@@ -1476,6 +1478,7 @@ impl RequestScheduler {
     #[cfg(any(feature = "server", test))]
     pub(crate) fn set_stage_prefill_slice(&mut self, tokens: Option<usize>) {
         self.stage_prefill_slice = tokens;
+        self.stage_prompt_tokens_since_decode = 0;
     }
 
     #[cfg(any(feature = "server", test))]
@@ -3880,6 +3883,16 @@ impl RequestScheduler {
         }
         self.submitted = fence;
         self.refresh.commit(origin, fence, step);
+        if self.stage_prefill_slice.is_some() {
+            if step.kind == GraphKind::Decode {
+                self.stage_prompt_tokens_since_decode = 0;
+            } else if step.kind.is_prefill() {
+                // A padded chunk occupies the entire graph. Count each committed
+                // frame once, even if a second frame can overlap its execution.
+                self.stage_prompt_tokens_since_decode =
+                    self.stage_prompt_tokens_since_decode.saturating_add(step.token_capacity);
+            }
+        }
         self.costs.record_attempt(key);
         if let PlanOrigin::RefreshStart(target) = origin {
             self.costs.record_attempt(target);

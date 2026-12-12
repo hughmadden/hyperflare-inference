@@ -2586,6 +2586,17 @@ impl RequestScheduler {
     // selection so timing refreshes cannot reinsert an oversized offer.
     fn prefer_short_prefills(&self, output: &mut Vec<Candidate>, limit: usize) {
         let plain = |c: &Candidate| c.kind.is_prefill() && c.batch == 1;
+        // A burst of small prompts can fill several slices in a row. Give
+        // a ready decoder a turn after a slice. Keep lifecycle work eligible
+        // and let prompts proceed if all decoders are waiting on samples.
+        if self.stage_decode_batch.is_some()
+            && self.policy.decode_age_price > 0.0
+            && self.stage_prompt_tokens_since_decode >= limit
+            && output.iter().any(|c| c.kind == GraphKind::Decode)
+        {
+            output.retain(|c| !plain(c));
+            return;
+        }
         let mut sliceable = 0u64;
         for c in output.iter() {
             if plain(c) && c.capacity <= limit && c.work > 0 {

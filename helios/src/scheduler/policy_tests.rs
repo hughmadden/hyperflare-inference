@@ -12827,3 +12827,64 @@ fn paired_decode_sizes_both_frames_from_the_total_active_population() {
     assert_eq!(next.lanes.len(), 4);
     assert_eq!(s.stage_decode_slots(&first) & s.stage_decode_slots(&next), 0);
 }
+
+#[test]
+fn paired_slice_yields_after_several_short_prompts_then_resumes() {
+    let mut s = interactive_engine(4, false);
+    let stream = add(&mut s, 1, 64, 512);
+    ready(&mut s, &[stream]);
+    s.set_stage_decode_batch(Some(2));
+    s.set_stage_prefill_slice(Some(128));
+    let prompts = [2, 3, 4].map(|id| add(&mut s, id, 64, 64));
+    for h in prompts {
+        initialize(&mut s, h);
+    }
+    let offered = |s: &RequestScheduler| {
+        let (values, age, _) = s.lane_values(s.window_remaining().unwrap());
+        let mut out = Vec::new();
+        s.candidates(&mut out, &values, age);
+        assert!(out.iter().any(|c| c.kind == GraphKind::Decode));
+        out.iter().any(|c| c.kind.is_prefill())
+    };
+    for h in &prompts[..2] {
+        assert!(offered(&s));
+        let plan = s.phase_plan(GraphKind::Prefill, Some(*h));
+        assert_eq!(plan.token_capacity, 64);
+        let fence = Fence(s.submitted.0 + 1);
+        s.commit(&plan, fence).unwrap();
+        complete(&mut s, &plan, fence, 0, true);
+    }
+    assert!(!offered(&s));
+    let plan = s.phase_plan(GraphKind::Decode, Some(stream));
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&plan, fence).unwrap();
+    complete(&mut s, &plan, fence, 0, true);
+    assert!(offered(&s));
+}
+
+#[test]
+fn paired_prompt_budget_needs_a_ready_age_priced_decode() {
+    for balanced in [true, false] {
+        let mut s = interactive_engine(2, false);
+        if !balanced {
+            throughput_only(&mut s);
+        }
+        let stream = add(&mut s, 1, 64, 512);
+        ready(&mut s, &[stream]);
+        let prompt = add(&mut s, 2, 32768, 64);
+        initialize(&mut s, prompt);
+        let has_prompt = |s: &RequestScheduler| {
+            let (values, age, _) = s.lane_values(s.window_remaining().unwrap());
+            let mut out = Vec::new();
+            s.candidates(&mut out, &values, age);
+            out.iter().any(|c| c.kind.is_prefill() && c.mask == 1 << prompt.slot)
+        };
+        s.set_stage_prefill_slice(Some(256));
+        s.stage_prompt_tokens_since_decode = 256;
+        assert!(has_prompt(&s));
+        s.set_stage_decode_batch(Some(1));
+        assert_eq!(has_prompt(&s), !balanced);
+        s.request_mut(stream).unwrap().pending = 1;
+        assert!(has_prompt(&s));
+    }
+}

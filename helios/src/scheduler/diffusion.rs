@@ -788,6 +788,7 @@ impl RequestScheduler {
             plan_owner: Arc::new(()),
             stage_decode_batch: None,
             stage_prefill_slice: None,
+            stage_prompt_tokens_since_decode: 0,
             stage_migration_pages: None,
             stage_split_from: None,
             limits,

@@ -69,12 +69,21 @@ A large prefill can also delay a short request that arrives between
 chunks. Set `--stage-prefill-slice N` on the final group to prefer chunks of
 at most N tokens while an independent decoder, resume or short prompt
 needs service. If the core uses terminal graphs, at least one size
-at or below N must have both normal and terminal prefill graphs. After a non-sampling chunk the scheduler needs a
-terminal variant to finish the prompt. A request keeps its larger
-graph if the scheduler has no valid smaller offer for the same slot. A
-chunk already running finishes normally. The full catalog remains
+at or below N must have both normal and terminal prefill graphs. After a
+non-sampling chunk the scheduler needs a terminal variant to finish
+the prompt. A request keeps its larger graph if the scheduler has no
+valid smaller offer for the same slot. A chunk already running finishes
+normally. The full catalog remains
 available for a long prompt running alone. Leave the option unset to
 keep the usual scheduling policy.
+
+With balanced scheduling and `--stage-decode-batch`, short prompts
+share the slice. Once their graphs have used at least N token slots
+since the last decode, a ready decoder gets a turn before another
+prompt chunk. A 128-token slice can accommodate two 64-token graphs.
+A single 128-token graph with only 80 useful tokens also uses up that
+slice. If all decoders are waiting for samples, prompt work stays
+eligible. Initialization and checkpoint operations can still run.
 
 The scheduler pairs disjoint decode slots. With the cap enabled, an
 independent decode can also overlap a middle prefill chunk in either
