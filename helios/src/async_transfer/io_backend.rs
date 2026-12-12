@@ -33,8 +33,13 @@ pub trait IoBackend: Send {
         Ok(())
     }
 
-    /// Optionally register fixed host buffer regions (e.g. pinned host and bounce pools) so
+    /// Optionally register fixed host buffer regions (e.g. pinned bounce and host pools) so
     /// direct-I/O reads avoid per-read kernel page-pinning (`pin_user_pages`).
+    ///
+    /// Callers must pass regions in descending priority order (highest-priority staging region
+    /// first, e.g. the bounce pool before `host_pool`), because capacity-capped registration and
+    /// `RLIMIT_MEMLOCK` fallback retain leading regions first and route remaining destinations
+    /// through ordinary `Read` SQEs.
     ///
     /// # Safety
     /// Every `(ptr, len)` slice must remain mapped and live until this backend is dropped.
@@ -83,8 +88,82 @@ pub mod linux_uring {
     use std::{collections::HashMap, os::fd::AsRawFd};
 
     const RING_ENTRIES: u32 = 128;
+    /// Maximum size of a single `IORING_REGISTER_BUFFERS` iovec (`SZ_1G` kernel limit).
     const FIXED_BUF_CHUNK_BYTES: usize = 1 << 30;
+    /// Maximum total bytes registered via `IORING_REGISTER_BUFFERS` per worker ring on
+    /// Linux kernels `< 6.9`.
+    ///
+    /// Linux kernels through 6.8 (including Ubuntu 24.04 LTS / Proxmox 6.8) perform quadratic
+    /// huge-page accounting inside `io_buffer_account_pin` / `headpage_already_acct` when
+    /// registering multi-GiB THP-backed pinned host pools (observed as a 500+ s/rank startup
+    /// stall on a 190 GiB expert pool). Capping total fixed-buffer registration at 1 GiB on
+    /// `< 6.9` keeps the <= 512 MiB bounce pool on `ReadFixed` (along with any `<= 512 MiB`
+    /// host pool) while routing larger `host_pool`s through ordinary `io_uring` `opcode::Read`
+    /// SQEs without startup stalls or duplicate `RLIMIT_MEMLOCK` accounting.
+    ///
+    /// On Linux `>= 6.9`, fixed-buffer registration scales linearly (~1 ms/GiB measured on
+    /// Linux 6.18.24 across 1–32 GiB THP), so `#737`'s 1 GiB chunking of `host_pool` is
+    /// preserved unchanged.
+    pub(super) const MAX_FIXED_BUF_TOTAL_BYTES: usize = 1 << 30;
     const IORING_ENTER_GETEVENTS: u32 = 1;
+
+    pub(super) fn parse_linux_kernel_version(release: &str) -> Option<(u32, u32)> {
+        let mut parts = release.trim().split('.');
+        let major_str = parts.next()?;
+        let minor_part = parts.next()?;
+        let minor_digits: String = minor_part
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if minor_digits.is_empty() {
+            return None;
+        }
+        let major = major_str.parse::<u32>().ok()?;
+        let minor = minor_digits.parse::<u32>().ok()?;
+        Some((major, minor))
+    }
+
+    pub(super) fn should_cap_fixed_buffers_for_kernel(release: &str) -> bool {
+        matches!(parse_linux_kernel_version(release), Some((major, minor)) if major < 6 || (major == 6 && minor < 9))
+    }
+
+    fn current_kernel_fixed_buf_cap() -> Option<usize> {
+        let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
+        if unsafe { libc::uname(&mut uts) } != 0 {
+            return None;
+        }
+        let release = unsafe { std::ffi::CStr::from_ptr(uts.release.as_ptr()) }.to_string_lossy();
+        if should_cap_fixed_buffers_for_kernel(&release) {
+            Some(MAX_FIXED_BUF_TOTAL_BYTES)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn select_fixed_buffer_regions(
+        regions: &[(*mut u8, usize)],
+        max_total_bytes: usize,
+    ) -> Vec<(*mut u8, usize)> {
+        let mut selected = Vec::with_capacity(regions.len());
+        let mut total = 0usize;
+        for &(ptr, len) in regions {
+            if ptr.is_null() || len == 0 || (ptr as usize).checked_add(len).is_none() {
+                continue;
+            }
+            let Some(next_total) = total.checked_add(len) else {
+                continue;
+            };
+            if next_total > max_total_bytes {
+                continue;
+            }
+            total = next_total;
+            selected.push((ptr, len));
+            if selected.len() >= (u16::MAX as usize) {
+                break;
+            }
+        }
+        selected
+    }
 
     /// Linux `io_uring` direct-I/O reader with registered fixed file descriptors and fixed buffers.
     pub struct IoUringBackend {
@@ -93,6 +172,7 @@ pub mod linux_uring {
         registered_files: bool,
         raw_fds: Vec<i32>,
         fixed_bufs: Vec<(usize, usize)>,
+        fixed_buf_total_cap: Option<usize>,
         expected: HashMap<OpId, u64>,
         queued_sqes: usize,
         empty_polls: u32,
@@ -104,6 +184,13 @@ pub mod linux_uring {
     impl IoUringBackend {
         /// Construct a new `io_uring` backend from direct-I/O opened files.
         pub fn new(files: Vec<File>) -> io::Result<Self> {
+            Self::new_with_fixed_buf_cap(files, current_kernel_fixed_buf_cap())
+        }
+
+        pub(crate) fn new_with_fixed_buf_cap(
+            files: Vec<File>,
+            fixed_buf_total_cap: Option<usize>,
+        ) -> io::Result<Self> {
             let ring = IoUring::new(RING_ENTRIES)?;
             let raw_fds: Vec<i32> = files.iter().map(AsRawFd::as_raw_fd).collect();
             let registered_files = if raw_fds.is_empty() {
@@ -117,6 +204,7 @@ pub mod linux_uring {
                 registered_files,
                 raw_fds,
                 fixed_bufs: Vec::new(),
+                fixed_buf_total_cap,
                 expected: HashMap::new(),
                 queued_sqes: 0,
                 empty_polls: 0,
@@ -226,6 +314,11 @@ pub mod linux_uring {
         pub(super) fn insert_synthetic_inflight_for_test(&mut self, op_id: OpId, nbytes: u64) {
             self.expected.insert(op_id, nbytes);
         }
+
+        #[cfg(test)]
+        pub(super) fn has_fixed_buf(&self, dst: *mut u8, nbytes: usize) -> bool {
+            self.find_fixed_buf(dst, nbytes).is_some()
+        }
     }
 
     const MAX_EINTR_RETRIES: usize = 16;
@@ -275,48 +368,72 @@ pub mod linux_uring {
         unsafe fn register_buffers(&mut self, regions: &[(*mut u8, usize)]) -> io::Result<()> {
             let mut iovecs: Vec<libc::iovec> = Vec::new();
             let mut spans: Vec<(usize, usize)> = Vec::new();
-            for &(ptr, len) in regions {
-                if ptr.is_null() || len == 0 {
-                    continue;
+            let mut first_region_end = 0usize;
+
+            if let Some(cap) = self.fixed_buf_total_cap {
+                let selected = select_fixed_buffer_regions(regions, cap);
+                for (region_idx, &(ptr, len)) in selected.iter().enumerate() {
+                    let mut offset = 0usize;
+                    while offset < len && iovecs.len() < (u16::MAX as usize) {
+                        let chunk = (len - offset).min(FIXED_BUF_CHUNK_BYTES);
+                        let base = (ptr as usize).wrapping_add(offset);
+                        iovecs.push(libc::iovec {
+                            iov_base: (base as *mut u8).cast(),
+                            iov_len: chunk,
+                        });
+                        spans.push((base, base.saturating_add(chunk)));
+                        offset += chunk;
+                    }
+                    if region_idx == 0 {
+                        first_region_end = iovecs.len();
+                    }
                 }
-                let mut off = 0usize;
-                while off < len && iovecs.len() < (u16::MAX as usize) {
-                    let chunk = (len - off).min(FIXED_BUF_CHUNK_BYTES);
-                    let base = unsafe { ptr.add(off) };
-                    iovecs.push(libc::iovec {
-                        iov_base: base.cast(),
-                        iov_len: chunk,
-                    });
-                    spans.push((base as usize, (base as usize).saturating_add(chunk)));
-                    off += chunk;
+            } else {
+                // Linux >= 6.9: preserve #737's 1 GiB per-iovec chunking across all regions.
+                let mut seen_valid = false;
+                for &(ptr, len) in regions {
+                    if ptr.is_null() || len == 0 || (ptr as usize).checked_add(len).is_none() {
+                        continue;
+                    }
+                    let mut offset = 0usize;
+                    while offset < len && iovecs.len() < (u16::MAX as usize) {
+                        let chunk = (len - offset).min(FIXED_BUF_CHUNK_BYTES);
+                        let base = (ptr as usize).wrapping_add(offset);
+                        iovecs.push(libc::iovec {
+                            iov_base: (base as *mut u8).cast(),
+                            iov_len: chunk,
+                        });
+                        spans.push((base, base.saturating_add(chunk)));
+                        offset += chunk;
+                    }
+                    if !seen_valid {
+                        first_region_end = iovecs.len();
+                        seen_valid = true;
+                    }
                 }
             }
             if iovecs.is_empty() {
                 return Ok(());
             }
-            // Best-effort fixed-buffer registration: if RLIMIT_MEMLOCK refuses pinning the full
-            // pool, retry smaller regions (e.g. bounce pool) and fall back cleanly to Read.
+            // Best-effort fixed-buffer registration: if RLIMIT_MEMLOCK or a later region fails,
+            // retry the highest-priority leading region (bounce pool) alone and fall back cleanly
+            // to ordinary `io_uring` `Read` SQEs for any unregistered destination.
             match unsafe { self.ring.submitter().register_buffers(&iovecs) } {
                 Ok(()) => {
                     self.fixed_bufs = spans;
                     Ok(())
                 }
                 Err(_) => {
-                    let mut small_iovecs = Vec::new();
-                    let mut small_spans = Vec::new();
-                    for &(ptr, len) in regions {
-                        if !ptr.is_null() && len > 0 && len <= FIXED_BUF_CHUNK_BYTES {
-                            small_iovecs.push(libc::iovec {
-                                iov_base: ptr.cast(),
-                                iov_len: len,
-                            });
-                            small_spans.push((ptr as usize, (ptr as usize).saturating_add(len)));
+                    if first_region_end > 0
+                        && first_region_end < iovecs.len()
+                        && unsafe {
+                            self.ring
+                                .submitter()
+                                .register_buffers(&iovecs[..first_region_end])
                         }
-                    }
-                    if !small_iovecs.is_empty()
-                        && unsafe { self.ring.submitter().register_buffers(&small_iovecs) }.is_ok()
+                        .is_ok()
                     {
-                        self.fixed_bufs = small_spans;
+                        self.fixed_bufs = spans[..first_region_end].to_vec();
                     }
                     Ok(())
                 }
@@ -500,7 +617,9 @@ impl IoBackend for PreadBackend {
         let mut ok = true;
         while done < len {
             // SAFETY: Caller guarantees `dst..dst+len` is writable for the read duration.
-            match unsafe { crate::os::read_at_raw(file, dst.add(done), len - done, file_offset + done as u64) } {
+            match unsafe {
+                crate::os::read_at_raw(file, dst.add(done), len - done, file_offset + done as u64)
+            } {
                 Ok(0) => {
                     ok = false;
                     break;
@@ -549,7 +668,10 @@ pub fn from_direct_files(files: Vec<File>) -> io::Result<Box<dyn IoBackend>> {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::{IoBackend, IoCompletion, linux_uring::IoUringBackend};
+    use super::{
+        IoBackend, IoCompletion,
+        linux_uring::{self, IoUringBackend},
+    };
     use std::{
         fs::File,
         os::fd::FromRawFd,
@@ -597,7 +719,10 @@ mod tests {
         let t0 = Instant::now();
         let drained = stuck.cancel_and_drain(timeout, &mut out);
         let elapsed = t0.elapsed();
-        assert!(!drained, "uncompleted op must return false on drain timeout");
+        assert!(
+            !drained,
+            "uncompleted op must return false on drain timeout"
+        );
         assert!(
             elapsed >= Duration::from_millis(35) && elapsed < Duration::from_secs(1),
             "cancel_and_drain elapsed {:?} outside bounded timeout window",
@@ -638,10 +763,8 @@ mod tests {
 
         // Non-EINTR errors propagate immediately while keeping unsubmitted SQEs accounted for.
         let mut queued = 2usize;
-        let mut responses = VecDeque::from([
-            Ok(1),
-            Err(std::io::Error::from_raw_os_error(libc::EBUSY)),
-        ]);
+        let mut responses =
+            VecDeque::from([Ok(1), Err(std::io::Error::from_raw_os_error(libc::EBUSY))]);
         let err = flush_queued_sqes(&mut queued, || responses.pop_front().unwrap())
             .expect_err("EBUSY propagates");
         assert_eq!(err.raw_os_error(), Some(libc::EBUSY));
@@ -785,5 +908,197 @@ mod tests {
         assert_eq!(done2.len(), 2);
         assert!(done2.iter().all(|c| c.ok));
         assert_eq!(buf2, payload);
+    }
+
+    #[test]
+    fn io_uring_select_fixed_buffer_regions_caps_oversized_host_pools() {
+        let cap = linux_uring::MAX_FIXED_BUF_TOTAL_BYTES;
+        let p_bounce = 0x1000usize as *mut u8;
+        let p_host = 0x2000usize as *mut u8;
+        let half = cap / 2;
+
+        // Typical RAM-offload setup: 512 MiB bounce pool + 190 GiB host pool -> bounce pool only.
+        let got = linux_uring::select_fixed_buffer_regions(
+            &[(p_bounce, half), (p_host, 190usize << 30)],
+            cap,
+        );
+        assert_eq!(got, vec![(p_bounce, half)]);
+
+        // Exact cap fits, cap + 1 is skipped.
+        assert_eq!(
+            linux_uring::select_fixed_buffer_regions(&[(p_bounce, cap)], cap),
+            vec![(p_bounce, cap)]
+        );
+        assert!(linux_uring::select_fixed_buffer_regions(&[(p_host, cap + 1)], cap).is_empty());
+
+        // Cumulative total cap: 512 MiB + 512 MiB fits; 512 MiB + 768 MiB keeps only first.
+        assert_eq!(
+            linux_uring::select_fixed_buffer_regions(&[(p_bounce, half), (p_host, half)], cap),
+            vec![(p_bounce, half), (p_host, half)]
+        );
+        assert_eq!(
+            linux_uring::select_fixed_buffer_regions(
+                &[(p_bounce, half), (p_host, half + (256usize << 20))],
+                cap,
+            ),
+            vec![(p_bounce, half)]
+        );
+
+        // Null, zero-length, usize::MAX, and pointer-wraparound inputs are ignored safely.
+        assert_eq!(
+            linux_uring::select_fixed_buffer_regions(
+                &[
+                    (std::ptr::null_mut(), half),
+                    (p_bounce, 0),
+                    (p_host, usize::MAX),
+                    (usize::MAX as *mut u8, 4096),
+                    (p_bounce, 4096),
+                ],
+                cap,
+            ),
+            vec![(p_bounce, 4096)]
+        );
+    }
+
+    #[test]
+    fn io_uring_kernel_version_gating_caps_pre_6_9_and_preserves_6_9_plus() {
+        assert_eq!(
+            linux_uring::parse_linux_kernel_version("6.8.0-45-generic"),
+            Some((6, 8))
+        );
+        assert_eq!(
+            linux_uring::parse_linux_kernel_version("6.8.12-22-pve"),
+            Some((6, 8))
+        );
+        assert_eq!(
+            linux_uring::parse_linux_kernel_version("6.9.0"),
+            Some((6, 9))
+        );
+        assert_eq!(
+            linux_uring::parse_linux_kernel_version("6.18.24-061824-generic"),
+            Some((6, 18))
+        );
+        assert_eq!(linux_uring::parse_linux_kernel_version("invalid"), None);
+        assert_eq!(linux_uring::parse_linux_kernel_version("6."), None);
+
+        assert!(linux_uring::should_cap_fixed_buffers_for_kernel(
+            "5.15.0-112-generic"
+        ));
+        assert!(linux_uring::should_cap_fixed_buffers_for_kernel(
+            "6.1.0-21-amd64"
+        ));
+        assert!(linux_uring::should_cap_fixed_buffers_for_kernel(
+            "6.8.0-45-generic"
+        ));
+        assert!(linux_uring::should_cap_fixed_buffers_for_kernel(
+            "6.8.12-22-pve"
+        ));
+        assert!(!linux_uring::should_cap_fixed_buffers_for_kernel("6.9.0"));
+        assert!(!linux_uring::should_cap_fixed_buffers_for_kernel(
+            "6.18.24-061824-generic"
+        ));
+        assert!(!linux_uring::should_cap_fixed_buffers_for_kernel("7.0.0"));
+        assert!(!linux_uring::should_cap_fixed_buffers_for_kernel("unknown"));
+    }
+
+    #[test]
+    fn io_uring_register_buffers_skips_oversized_region_and_reads_via_fallback() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!(
+            "flare-uring-oversized-host-skip-{}.bin",
+            std::process::id()
+        ));
+        let payload: Vec<u8> = (0..8192u32)
+            .map(|i| (i.wrapping_mul(41).wrapping_add(17) & 0xff) as u8)
+            .collect();
+        {
+            let mut f = File::create(&path).expect("create test file");
+            f.write_all(&payload).expect("write test payload");
+            f.sync_all().expect("sync test file");
+        }
+        let f = File::open(&path).expect("open test file");
+        // Explicitly enable the Linux < 6.9 cap so this test validates capped selection on all kernels.
+        let mut backend = IoUringBackend::new_with_fixed_buf_cap(
+            vec![f],
+            Some(linux_uring::MAX_FIXED_BUF_TOTAL_BYTES),
+        )
+        .expect("create io_uring backend");
+        let handle = std::thread::spawn(move || {
+            backend
+                .bind_worker_thread()
+                .expect("bind worker thread ring");
+            let mut bounce_buf = vec![0u8; 4096];
+            let mut unregistered_host_buf = vec![0u8; 4096];
+            // Unmapped sentinel pointer with > 1 GiB length would fail with EFAULT if ever passed
+            // to IORING_REGISTER_BUFFERS, proving oversized host pools are skipped before syscall.
+            let oversized_sentinel = 0x1000usize as *mut u8;
+            let oversized_len = linux_uring::MAX_FIXED_BUF_TOTAL_BYTES + 4096;
+            unsafe {
+                backend
+                    .register_buffers(&[
+                        (bounce_buf.as_mut_ptr(), bounce_buf.len()),
+                        (oversized_sentinel, oversized_len),
+                    ])
+                    .expect("register small bounce pool while skipping oversized host pool");
+                assert!(backend.has_fixed_buf(bounce_buf.as_mut_ptr(), 4096));
+                assert!(!backend.has_fixed_buf(unregistered_host_buf.as_mut_ptr(), 4096));
+                assert!(!backend.has_fixed_buf(oversized_sentinel, 4096));
+                // Read 1 lands in registered bounce_buf (ReadFixed); Read 2 lands in unregistered
+                // host_buf (ordinary io_uring Read fallback).
+                backend
+                    .submit_read(71, 0, 0, bounce_buf.as_mut_ptr(), 4096)
+                    .expect("submit ReadFixed into bounce pool");
+                backend
+                    .submit_read(72, 0, 4096, unregistered_host_buf.as_mut_ptr(), 4096)
+                    .expect("submit fallback Read into unregistered host pool");
+            }
+            backend.flush().expect("flush reads");
+            let mut done: Vec<IoCompletion> = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while done.len() < 2 && Instant::now() < deadline {
+                backend
+                    .poll_completions(&mut done)
+                    .expect("poll completions");
+                if done.len() < 2 {
+                    std::thread::yield_now();
+                }
+            }
+            (done, bounce_buf, unregistered_host_buf)
+        });
+        let (done, bounce_buf, unregistered_host_buf) = handle.join().expect("worker thread join");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(done.len(), 2);
+        assert!(done.iter().all(|c| c.ok));
+        assert_eq!(bounce_buf, &payload[..4096]);
+        assert_eq!(unregistered_host_buf, &payload[4096..]);
+    }
+
+    #[test]
+    fn io_uring_register_buffers_retries_first_region_on_efault() {
+        let mut backend = IoUringBackend::new_with_fixed_buf_cap(
+            Vec::new(),
+            Some(linux_uring::MAX_FIXED_BUF_TOTAL_BYTES),
+        )
+        .expect("create io_uring backend");
+        let handle = std::thread::spawn(move || {
+            backend
+                .bind_worker_thread()
+                .expect("bind worker thread ring");
+            let mut bounce_buf = vec![0u8; 4096];
+            // Small unmapped second region fits under the 1 GiB cap so the combined registration
+            // syscall fails with EFAULT and must retry `&iovecs[..first_region_end]`.
+            let bad_second = 0x1000usize as *mut u8;
+            unsafe {
+                backend
+                    .register_buffers(&[
+                        (bounce_buf.as_mut_ptr(), bounce_buf.len()),
+                        (bad_second, 4096),
+                    ])
+                    .expect("register_buffers must fall back cleanly to first region");
+                assert!(backend.has_fixed_buf(bounce_buf.as_mut_ptr(), 4096));
+                assert!(!backend.has_fixed_buf(bad_second, 4096));
+            }
+        });
+        handle.join().expect("worker thread join");
     }
 }

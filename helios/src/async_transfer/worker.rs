@@ -2869,6 +2869,137 @@ mod cuda_tests {
             assert_eq!(header.active_inflight.load(Ordering::Acquire), 0);
         }
 
+        // 1b. Exercise the Linux < 6.9 fixed-buffer cap live on CUDA: bounce_pool (<= 2 MiB)
+        // registers for ReadFixed while the 4 MiB cuMemHostRegister_v2-pinned THP host_pool
+        // exceeds the cap and performs O_DIRECT io_uring opcode::Read fallback, followed by
+        // HOST_TO_DEV and DISK_TO_DEV roundtrip verification.
+        #[cfg(target_os = "linux")]
+        {
+            use crate::async_transfer::io_backend::linux_uring::IoUringBackend;
+
+            unsafe {
+                driver
+                    .check(
+                        "cuMemsetD8_v2(comp_uncapped)",
+                        (driver.zero)(dev_comp, 0, completion_slots as usize * 8),
+                    )
+                    .unwrap();
+            }
+            let capped_backend: Box<dyn IoBackend> = Box::new(
+                IoUringBackend::new_with_fixed_buf_cap(vec![open_direct_file()], Some(2 << 20))
+                    .expect("create capped io_uring backend"),
+            );
+            let cfg = ChannelConfig {
+                name: "cuda-3tier-unregistered-host-pool".into(),
+                rank: 0,
+                device_pool_base: dev_pool,
+                device_pool_bytes: dev_pool_bytes as u64,
+                host_pool_bytes: 4 << 20,
+                control_address: ctrl_ptr as usize,
+                control_bytes: ctrl_alloc_bytes,
+                device_completions_base: dev_comp,
+                completion_slots,
+                ring_capacity,
+                alignment: 4096,
+                extents: extents.clone(),
+            };
+            let rt = unsafe {
+                AsyncTransferRuntime::new(cfg, driver.clone(), context, device, capped_backend)
+                    .unwrap()
+            };
+            let header = unsafe { &*(ctrl_ptr as *const ControlHeader) };
+            rt.start().unwrap();
+            assert_eq!(
+                header.worker_state.load(Ordering::Acquire),
+                ChannelState::Running as u32
+            );
+
+            // DISK_TO_HOST into unregistered cuMemHostRegister_v2-pinned host_pool via O_DIRECT Read.
+            push_cmd(
+                ctrl_ptr as usize,
+                TransferCommand {
+                    opcode: Opcode::DiskToHost as u32,
+                    priority: Priority::Demand as u32,
+                    extent_id: 2,
+                    completion_slot: 0,
+                    host_offset: 0,
+                    device_offset: 0,
+                    nbytes: extent_bytes as u64,
+                    epoch: 1,
+                    signal_value: 3101,
+                    _reserved: 0,
+                },
+            );
+            wait_host_comp(ctrl_ptr as usize, 0, 3101);
+            wait_dev_comp(0, 3101);
+
+            // HOST_TO_DEV from unregistered host_pool -> GPU.
+            push_cmd(
+                ctrl_ptr as usize,
+                TransferCommand {
+                    opcode: Opcode::HostToDev as u32,
+                    priority: Priority::Demand as u32,
+                    extent_id: 2,
+                    completion_slot: 1,
+                    host_offset: 0,
+                    device_offset: 0,
+                    nbytes: extent_bytes as u64,
+                    epoch: 1,
+                    signal_value: 3102,
+                    _reserved: 0,
+                },
+            );
+            wait_dev_comp(1, 3102);
+            wait_host_comp(ctrl_ptr as usize, 1, 3102);
+
+            // DISK_TO_DEV through registered bounce pool (ReadFixed) -> GPU.
+            push_cmd(
+                ctrl_ptr as usize,
+                TransferCommand {
+                    opcode: Opcode::DiskToDev as u32,
+                    priority: Priority::Demand as u32,
+                    extent_id: 3,
+                    completion_slot: 2,
+                    host_offset: BOUNCE_HOST_OFFSET,
+                    device_offset: extent_bytes as u64,
+                    nbytes: extent_bytes as u64,
+                    epoch: 1,
+                    signal_value: 3103,
+                    _reserved: 0,
+                },
+            );
+            wait_dev_comp(2, 3103);
+            wait_host_comp(ctrl_ptr as usize, 2, 3103);
+
+            let mut readback = vec![0u8; extent_bytes];
+            unsafe {
+                driver
+                    .check(
+                        "cuMemcpyDtoH_v2(unreg_host_pool)",
+                        (driver.download)(readback.as_mut_ptr().cast(), dev_pool, extent_bytes),
+                    )
+                    .unwrap();
+            }
+            assert_eq!(readback, patterns[2]);
+            unsafe {
+                driver
+                    .check(
+                        "cuMemcpyDtoH_v2(reg_bounce_pool)",
+                        (driver.download)(
+                            readback.as_mut_ptr().cast(),
+                            dev_pool + extent_bytes as u64,
+                            extent_bytes,
+                        ),
+                    )
+                    .unwrap();
+            }
+            assert_eq!(readback, patterns[3]);
+
+            rt.stop().unwrap();
+            assert_eq!(rt.state(), ChannelState::Stopped);
+            assert_eq!(header.active_inflight.load(Ordering::Acquire), 0);
+        }
+
         // 2. Test RAM=0 fused DISK_TO_DEV using internal pinned bounce pool (BOUNCE_HOST_OFFSET),
         // verify explicit IoFailure completion sentinel instead of success cookie, and verify
         // `invalidate_control()` prevents UAF when `snapshot()` is called after munmap.
