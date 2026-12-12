@@ -2366,6 +2366,9 @@ pub(super) fn decode_migrate_kv_request(
         pairs.push((PageId(src), PageId(dst)));
     }
     reader.finish()?;
+    if pairs.iter().any(|(src, _)| seen_dsts.contains(&src.0)) {
+        return Err(stage_err("KV page migration source and destination sets overlap"));
+    }
     Ok((seq, pairs))
 }
 

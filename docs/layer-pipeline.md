@@ -61,7 +61,10 @@ and pooled prefix stores require additional coordination and are rejected.
 Set the same `--kv-cache-limit TOTAL` and `--kv-cache-extend DEVICE:TOTAL`
 in tokens on both stages. Size each tier for the more constrained group.
 The scheduler can copy idle checkpoints to host-backed pages to free device
-space and bring a hit back before a decode-heavy request. The
+space and bring a hit back before a decode-heavy request. The two stages
+copy their local planes concurrently. Each source remains pinned and each
+destination remains private until both stages report completion. An error
+on either stage prevents publication and stops the pair. The
 `flare_device_kv_pages_promoted_total` and `flare_device_kv_pages_demoted_total`
 counters track committed pages. The corresponding
 `flare_device_kv_promotion_nanoseconds_total` and

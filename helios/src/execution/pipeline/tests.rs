@@ -445,6 +445,7 @@ struct MockBackend {
     recorded_steps: Arc<Mutex<Vec<RecordedStep>>>,
     migration_log: Arc<Mutex<Vec<(&'static str, Vec<(PageId, PageId)>)>>>,
     fail_migration: Arc<AtomicBool>,
+    migration_peer: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     closed: bool,
     drained: bool,
 }
@@ -466,6 +467,7 @@ impl MockBackend {
             recorded_steps,
             migration_log,
             fail_migration: Arc::new(AtomicBool::new(false)),
+            migration_peer: None,
             closed: false,
             drained: true,
         }
@@ -571,6 +573,10 @@ impl StageBackend for MockBackend {
     }
 
     fn migrate_kv_pages(&mut self, pairs: &[(PageId, PageId)]) -> Result<()> {
+        if let Some((ready, other)) = self.migration_peer.take() {
+            ready.send(()).unwrap();
+            other.recv_timeout(Duration::from_secs(5)).expect("peer did not start copying");
+        }
         if self.fail_migration.load(Ordering::Relaxed) {
             return Err(Error::execution(
                 ExecutionError::State,
@@ -1411,7 +1417,13 @@ fn run_generation(overlap: bool) {
 }
 
 #[test]
-fn kv_page_migration_mirrors_to_upstream_before_downstream_and_fails_closed_on_upstream_error() {
+fn kv_page_migration_overlaps_both_stages_and_requires_both_completions() {
+    for fail_local in [false, true] {
+        exercise_migration_failure(fail_local);
+    }
+}
+
+fn exercise_migration_failure(fail_local: bool) {
     let cache = Some(test_cache_geometry(128, 16));
     let (up, down) = pipeline_manifests(128, 64, 1024, cache);
     let up_meta = test_metadata("up-core", Some(8));
@@ -1421,6 +1433,9 @@ fn kv_page_migration_mirrors_to_upstream_before_downstream_and_fails_closed_on_u
     let fail_up_mig = Arc::new(AtomicBool::new(false));
     let fail_up_mig_srv = Arc::clone(&fail_up_mig);
 
+    // Neither mock can complete its first copy until both have started.
+    let (ready_a, wait_a) = std::sync::mpsc::channel();
+    let (ready_b, wait_b) = std::sync::mpsc::channel();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let stop = Arc::new(AtomicBool::new(false));
@@ -1437,16 +1452,19 @@ fn kv_page_migration_mirrors_to_upstream_before_downstream_and_fails_closed_on_u
             mig_log_srv,
         );
         backend.fail_migration = fail_up_mig_srv;
+        backend.migration_peer = Some((ready_a, wait_b));
         serve_upstream_on_listener(backend, listener, &test_secret(), &summary, &stop_srv)
     });
 
-    let down_backend = MockBackend::new(
+    let mut down_backend = MockBackend::new(
         "B",
         down,
         Arc::new(Mutex::new(VecDeque::new())),
         Arc::new(Mutex::new(Vec::new())),
         Arc::clone(&mig_log),
     );
+    down_backend.migration_peer = Some((ready_b, wait_a));
+    let fail_down_mig = Arc::clone(&down_backend.fail_migration);
     let mut client = StageClient::connect(
         down_backend,
         &StageDownstreamConfig {
@@ -1465,31 +1483,43 @@ fn kv_page_migration_mirrors_to_upstream_before_downstream_and_fails_closed_on_u
             .migrate_kv_pages(&[(PageId(10), PageId(2)), (PageId(11), PageId(2))])
             .is_err()
     );
+    assert!(
+        client
+            .migrate_kv_pages(&[(PageId(10), PageId(2)), (PageId(2), PageId(4))])
+            .is_err()
+    );
     assert!(!client.is_poisoned());
+    assert!(mig_log.lock().unwrap().is_empty());
 
-    // Valid migration runs on A first, then B.
     let pairs = vec![(PageId(10), PageId(2)), (PageId(11), PageId(3))];
     client.migrate_kv_pages(&pairs).unwrap();
     {
         let log = mig_log.lock().unwrap();
         assert_eq!(log.len(), 2);
-        assert_eq!(log[0], ("A", pairs.clone()));
-        assert_eq!(log[1], ("B", pairs.clone()));
+        assert!(log.contains(&("A", pairs.clone())));
+        assert!(log.contains(&("B", pairs.clone())));
     }
 
-    // If A fails migration, B must NOT apply local migration and must become poisoned.
-    fail_up_mig.store(true, Ordering::Relaxed);
-    let err = client
-        .migrate_kv_pages(&[(PageId(9), PageId(1))])
-        .expect_err("upstream migration error must propagate");
+    // The successful side can finish copying. Its destination stays
+    // uncommitted and a failed pair cannot run another step.
+    fail_up_mig.store(!fail_local, Ordering::Relaxed);
+    fail_down_mig.store(fail_local, Ordering::Relaxed);
+    let failed = [(PageId(9), PageId(1))];
+    let err = client.migrate_kv_pages(&failed).expect_err("migration must fail");
     assert!(err.to_string().contains("simulated KV migration failure"));
     assert!(client.is_poisoned());
-    assert_eq!(mig_log.lock().unwrap().len(), 2);
-
-    let _ = client.close();
+    assert!(client.migrate_kv_pages(&pairs).is_err());
+    {
+        let log = mig_log.lock().unwrap();
+        assert_eq!(log.len(), 3);
+        assert_eq!(log[2], (if fail_local { "A" } else { "B" }, failed.to_vec()));
+    }
+    assert!(client.close().error.is_some());
     let up_shutdown = server_handle.join().unwrap();
     assert!(up_shutdown.drained);
-    assert!(up_shutdown.error.is_some());
+    if !fail_local {
+        assert!(up_shutdown.error.is_some());
+    }
 }
 
 #[test]
@@ -1638,6 +1668,10 @@ fn protocol_overflow_replay_out_of_order_and_eof_fail_closed() {
     bad_mig.extend_from_slice(&5u32.to_le_bytes());
     bad_mig.extend_from_slice(&1u32.to_le_bytes());
     assert!(decode_migrate_kv_request(&bad_mig, 1, Some(16)).is_err());
+    bad_mig[24..28].copy_from_slice(&4u32.to_le_bytes());
+    assert!(decode_migrate_kv_request(&bad_mig, 1, Some(16)).is_err());
+    bad_mig[24..28].copy_from_slice(&2u32.to_le_bytes());
+    assert!(decode_migrate_kv_request(&bad_mig, 1, Some(16)).is_ok());
 
     // Oversized frame header over live TCP is rejected before allocation.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

@@ -767,19 +767,26 @@ impl<B: StageBackend> StageClient<B> {
             }
         }
 
+        if pairs.iter().any(|(src, _)| seen_dsts.contains(&src.0)) {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "KV page migration source and destination sets overlap",
+            ));
+        }
+
         let seq = self.allocate_seq()?;
-        let upstream_result = (|| -> Result<()> {
+        let result = (|| -> Result<()> {
             self.channel
                 .borrow_mut()
                 .send_migrate_kv_request(seq, pairs)?;
-            self.channel.borrow_mut().recv_migrate_kv_ok(seq)
+            // The scheduler pinned the sources and reserved disjoint, free
+            // destinations. Each group can populate its own planes immediately.
+            // Observe both completions before allowing any mapping to change.
+            let local = self.local.migrate_kv_pages(pairs);
+            let remote = self.channel.borrow_mut().recv_migrate_kv_ok(seq);
+            local.and(remote)
         })();
-        if let Err(error) = upstream_result {
-            self.poison(error.clone());
-            return Err(error);
-        }
-
-        if let Err(error) = self.local.migrate_kv_pages(pairs) {
+        if let Err(error) = result {
             self.poison(error.clone());
             return Err(error);
         }
