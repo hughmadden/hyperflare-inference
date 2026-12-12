@@ -2272,6 +2272,26 @@ impl RequestScheduler {
         }
     }
 
+    // The pending frame is absent from the eligible mask. Count it once
+    // when sizing its successor. Otherwise a busy pair would keep halving
+    // the second cohort. Never raise the configured per-frame maximum.
+    pub(super) fn paired_decode_limit(&self, mask: u64, cap: usize) -> usize {
+        let Some(threshold) = self.stage_split_from else { return cap };
+        let pending: usize = self.submissions.values()
+            .filter_map(Submission::as_text)
+            .filter(|s| s.step.kind == GraphKind::Decode)
+            .map(|s| s.step.lanes.len())
+            .sum();
+        let live = mask.count_ones() as usize + pending;
+        if live < threshold || live.div_ceil(2) >= cap {
+            return cap;
+        }
+        let target = live.div_ceil(2);
+        self.costs.batches(GraphKind::Decode).iter().copied()
+            .filter(|&b| b >= target && b <= cap && self.costs.duration(GraphKind::Decode, b, 1).is_some())
+            .min().unwrap_or(cap)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn add_candidate(
         &self,
@@ -2289,6 +2309,7 @@ impl RequestScheduler {
         // On a core with only a larger graph, keep it and pad unused lanes.
         let mut limit = batch;
         if kind == GraphKind::Decode && let Some(cap) = self.stage_decode_batch {
+            let cap = self.paired_decode_limit(mask, cap);
             if batch > cap && self.costs.batches(kind).iter().any(|&b| {
                 b <= cap && self.costs.duration(kind, b, capacity).is_some()
             }) {

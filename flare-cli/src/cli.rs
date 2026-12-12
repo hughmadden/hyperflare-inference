@@ -933,6 +933,15 @@ pub struct StageOptions {
         conflicts_with = "stage_listen"
     )]
     pub stage_decode_batch: Option<std::num::NonZeroUsize>,
+    /// Split N or more active decoders across the paired stages, up to the batch cap.
+    #[arg(
+        long,
+        value_name = "N",
+        help_heading = "Layer pipeline",
+        requires = "stage_decode_batch",
+        conflicts_with = "stage_listen"
+    )]
+    pub stage_split_from: Option<std::num::NonZeroUsize>,
     /// Prefer prompt chunks up to N tokens while an independent stream needs service.
     #[arg(
         long,
@@ -1916,6 +1925,16 @@ mod tests {
             }
             *sliced.last_mut().unwrap() = "0";
             assert!(Cli::try_parse_from(&sliced).is_err());
+            assert!(parsed.stage.stage_split_from.is_none());
+            let mut split = args.clone();
+            split.extend(["--stage-split-from", "8"]);
+            assert!(Cli::try_parse_from(&split).is_err());
+            split.extend(["--stage-decode-batch", "16"]);
+            if role == "--stage-connect" {
+                assert_eq!(run(&split).stage.stage_split_from.unwrap().get(), 8);
+            } else {
+                assert!(Cli::try_parse_from(&split).is_err());
+            }
             let mut decode = args.clone();
             decode.extend(["--stage-decode-batch", "8"]);
             if role == "--stage-connect" {

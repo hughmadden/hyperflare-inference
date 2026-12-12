@@ -1016,6 +1016,9 @@ pub(crate) trait RuntimeExecutor: 'static {
     fn stage_prefill_slice(&self) -> Option<usize> {
         None
     }
+    fn stage_split_from(&self) -> Option<usize> {
+        None
+    }
     fn stage_decode_batch(&self) -> Option<usize> {
         None
     }
@@ -1104,6 +1107,9 @@ impl RuntimeExecutor for RankExecutor {
     }
     fn stage_prefill_slice(&self) -> Option<usize> {
         RankExecutor::stage_prefill_slice(self)
+    }
+    fn stage_split_from(&self) -> Option<usize> {
+        RankExecutor::stage_split_from(self)
     }
     fn stage_decode_batch(&self) -> Option<usize> {
         RankExecutor::stage_decode_batch(self)
@@ -1591,6 +1597,7 @@ impl ModelRuntime {
                     )?;
                     scheduler.set_stage_decode_batch(executor.stage_decode_batch());
                     scheduler.set_stage_prefill_slice(executor.stage_prefill_slice());
+                    scheduler.set_stage_split_from(executor.stage_split_from());
                     if let Some(device_pages) = worker_config.device_pages {
                         scheduler.set_device_pages(device_pages);
                     }

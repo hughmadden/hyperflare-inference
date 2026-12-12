@@ -69,6 +69,8 @@ pub struct StageDownstreamConfig {
     pub decode_batch: Option<usize>,
     /// Preferred prompt chunk size when competing with interactive work.
     pub prefill_slice: Option<std::num::NonZeroUsize>,
+    /// Minimum active decode population for balancing the two frames.
+    pub split_from: Option<std::num::NonZeroUsize>,
     pub secret: StageSecret,
     pub metadata: StageMetadata,
 }
@@ -327,6 +329,7 @@ pub(super) fn validate_offload(
 pub(crate) struct ConnectedDownstream {
     decode_batch: Option<usize>,
     prefill_slice: Option<std::num::NonZeroUsize>,
+    split_from: Option<std::num::NonZeroUsize>,
     channel: StageChannel,
     downstream_summary: StageSummary,
     upstream_summary: StageSummary,
@@ -368,6 +371,11 @@ pub(crate) fn connect_downstream(
     if config.decode_batch.is_some_and(|n| !(1..=manifest.max_active).contains(&n)) {
         return Err(stage_err("decode batch must fit the active request slots"));
     }
+    if let Some(n) = config.split_from
+        && (config.decode_batch.is_none() || !(2..=manifest.max_active).contains(&n.get()))
+    {
+        return Err(stage_err("split threshold needs a decode cap and two or more active slots"));
+    }
     if config.connect_addr.port() == 0 || !is_allowed_stage_ip(config.connect_addr.ip()) {
         return Err(Error::execution(
             ExecutionError::State,
@@ -396,6 +404,7 @@ pub(crate) fn connect_downstream(
     Ok(ConnectedDownstream {
         decode_batch: config.decode_batch,
         prefill_slice: config.prefill_slice,
+        split_from: config.split_from,
         channel,
         downstream_summary,
         upstream_summary,
@@ -430,6 +439,7 @@ struct SubmittedFrame {
 pub(crate) struct StageClient<B: StageBackend> {
     pub(super) decode_batch: Option<usize>,
     pub(super) prefill_slice: Option<std::num::NonZeroUsize>,
+    pub(super) split_from: Option<std::num::NonZeroUsize>,
     local: B,
     // Both users run on the sole model worker. Neither holds the borrow
     // across a GPU wait or another call into the scheduler.
@@ -457,6 +467,7 @@ impl<B: StageBackend> StageClient<B> {
             channel: Rc::new(RefCell::new(connected.channel)),
             decode_batch: connected.decode_batch,
             prefill_slice: connected.prefill_slice,
+            split_from: connected.split_from,
             downstream_summary: connected.downstream_summary,
             upstream_summary: connected.upstream_summary,
             next_seq: 1,

@@ -812,6 +812,7 @@ pub struct RequestScheduler {
     // until the second stage's completion has been retired on the host.
     stage_decode_batch: Option<usize>,
     stage_prefill_slice: Option<usize>,
+    stage_split_from: Option<usize>,
     plan_owner: Arc<()>,
     limits: SchedulerLimits,
     capabilities: SchedulerCapabilities,
@@ -932,6 +933,7 @@ impl RequestScheduler {
             slots: (0..limits.max_active).map(|_| Slot::new()).collect(),
             stage_decode_batch: None,
             stage_prefill_slice: None,
+            stage_split_from: None,
             text_enabled: true,
             diffusion: None,
             free_pages: (0..limits.pages).map(PageId).collect(),
@@ -1472,6 +1474,11 @@ impl RequestScheduler {
     #[cfg(any(feature = "server", test))]
     pub(crate) fn set_stage_prefill_slice(&mut self, tokens: Option<usize>) {
         self.stage_prefill_slice = tokens;
+    }
+
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn set_stage_split_from(&mut self, threshold: Option<usize>) {
+        self.stage_split_from = threshold;
     }
 
     #[cfg(any(feature = "server", test))]

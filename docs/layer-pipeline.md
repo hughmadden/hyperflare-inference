@@ -48,10 +48,22 @@ positive cap that fits the core's active slots. Smaller batches can overlap
 more often but add work per token. Compare time to first token, inter-token
 gaps and total output over the entire request window at your target load.
 
+If demand varies, add `--stage-split-from M` to the batch cap. At M or
+more active decoders the scheduler aims to divide the work between
+two frames. It counts the frame still waiting for samples, rounds half
+the population up to an available graph size and respects the original
+cap. For example, with a cap of 16 and a threshold of 8, eight active
+decoders can use two four-lane frames and 32 can use two 16-lane
+frames. Below the threshold the original cap still applies. The
+scheduler can always choose a smaller graph. Leave the threshold unset
+to use a fixed cap.
+
 A large prefill can also delay a short request that arrives between
 chunks. Set `--stage-prefill-slice N` on the final group to prefer chunks of
 at most N tokens while an independent decoder, resume or short prompt
-needs service. Choose a size the core exports. A request keeps its larger
+needs service. Choose a size that has both a normal and a terminal
+prefill graph. After a non-sampling chunk the scheduler needs a
+terminal variant to finish the prompt. A request keeps its larger
 graph if the scheduler has no valid smaller offer for the same slot. A
 chunk already running finishes normally. The full catalog remains
 available for a long prompt running alone. Leave the option unset to

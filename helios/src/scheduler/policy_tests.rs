@@ -12766,3 +12766,27 @@ fn paired_slice_preserves_solo_throughput_and_only_filters_when_an_alternative_e
     s.set_stage_prefill_slice(None);
     assert!(offers(&s) > 512);
 }
+
+
+#[test]
+fn paired_decode_sizes_both_frames_from_the_total_active_population() {
+    let mut s = engine(8, false);
+    let requests: Vec<_> = (0..8).map(|i| add(&mut s, i + 1, 64, 128)).collect();
+    ready(&mut s, &requests);
+    for batch in [1, 2, 4, 6, 8] {
+        set_cost(&mut s, GraphKind::Decode, batch, 1, 10 * MS);
+    }
+    s.set_stage_decode_batch(Some(8));
+    assert_eq!(s.plan().unwrap().lanes.len(), 8);
+    s.set_stage_split_from(Some(4));
+    assert_eq!(s.paired_decode_limit(0b111, 8), 8);
+    assert_eq!(s.paired_decode_limit(0b1111, 8), 2);
+    assert_eq!(s.paired_decode_limit(0b11111, 8), 4);
+    assert_eq!(s.paired_decode_limit(0xff, 2), 2);
+    let first = s.plan().unwrap();
+    assert_eq!(first.lanes.len(), 4);
+    s.commit(&first, Fence(s.submitted.0 + 1)).unwrap();
+    let next = s.plan().unwrap();
+    assert_eq!(next.lanes.len(), 4);
+    assert_eq!(s.stage_decode_slots(&first) & s.stage_decode_slots(&next), 0);
+}
