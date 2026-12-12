@@ -263,10 +263,16 @@ impl RequestScheduler {
                     }
                 }
             } else {
+                // The delivery cohort includes decoders awaiting a sample.
+                // Use the whole cohort once when sizing a paired frame.
+                let cap = self.stage_decode_batch
+                    .filter(|_| kind == GraphKind::Decode)
+                    .map(|cap| self.decode_frame_cap(streams, cap));
                 for &batch in self.costs.batches(kind) {
                     if let Some(ns) = self.costs.duration(kind, batch, 1) {
-                        consider(&mut best, ns, batch, mask);
-                        consider_decode(ns, batch.min(streams));
+                        let lanes = self.decode_graph_lanes(batch, 1, cap);
+                        consider(&mut best, ns, lanes, mask);
+                        consider_decode(ns, lanes.min(streams));
                     }
                 }
             }

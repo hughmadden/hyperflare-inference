@@ -2290,7 +2290,7 @@ impl RequestScheduler {
         self.decode_frame_cap(mask.count_ones() as usize + pending, cap)
     }
 
-    fn decode_frame_cap(&self, live: usize, cap: usize) -> usize {
+    pub(super) fn decode_frame_cap(&self, live: usize, cap: usize) -> usize {
         let Some(threshold) = self.stage_split_from else { return cap };
         if live < threshold || live.div_ceil(2) >= cap {
             return cap;
@@ -2301,9 +2301,9 @@ impl RequestScheduler {
             .min().unwrap_or(cap)
     }
 
-    // Prefer a measured graph within the frame cap. A larger graph with
-    // padding is still usable if the core has no smaller measured shape.
-    fn decode_graph_lanes(&self, batch: usize, capacity: usize, cap: Option<usize>) -> usize {
+    // Prefer a prepared graph within the frame cap, including during timing
+    // discovery. A core with only larger graphs can pad the unused lanes.
+    pub(super) fn decode_graph_lanes(&self, batch: usize, capacity: usize, cap: Option<usize>) -> usize {
         let Some(cap) = cap else { return batch };
         if batch > cap && self.costs.batches(GraphKind::Decode).iter().any(|&b| {
             b <= cap && self.costs.duration(GraphKind::Decode, b, capacity).is_some()

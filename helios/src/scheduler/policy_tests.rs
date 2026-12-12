@@ -7016,40 +7016,80 @@ fn add_active_decoder(s: &mut RequestScheduler, id: u32, prompt: usize, rem: u32
     handle
 }
 
+fn paired_decode_engine(batches: &[usize]) -> RequestScheduler {
+    let mut s = interactive_engine(16, false);
+    let mut graphs = super::tests::duration_graphs(16);
+    graphs.retain(|g| g.kind != GraphKind::Decode || batches.contains(&g.batch_capacity));
+    for g in graphs.iter_mut().filter(|g| g.kind == GraphKind::Decode) {
+        g.estimated_duration_ns = if g.batch_capacity == 4 { 10 * MS } else { 12 * MS };
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+    assert_eq!(s.costs.batches(GraphKind::Decode), batches);
+    s.set_stage_decode_batch(Some(16));
+    s.set_stage_split_from(Some(8));
+    s
+}
+
+#[test]
+fn paired_delivery_prices_follow_dispatch_with_a_frame_in_flight() {
+    for (batches, cap, physical, ms) in [
+        (&[4, 8][..], 16, 4, 10.0),
+        (&[8][..], 4, 8, 12.0),
+    ] {
+        let mut s = paired_decode_engine(batches);
+        let handles: Vec<_> = (1..=8).map(|id| add(&mut s, id, 64, 128)).collect();
+        ready(&mut s, &handles);
+        let check = |s: &RequestScheduler, served: usize, duration_ms: f64| {
+            let rates = std::array::from_fn(|slot| {
+                s.slots.get(slot)?.request.as_ref().and_then(|r| s.service_rates(r).1)
+            });
+            let (references, work_ms) = s.delivery_references_and_decode_batch(&rates);
+            assert_eq!(work_ms, served as f64 * duration_ms);
+            for handle in &handles {
+                let reference = references[handle.slot as usize].unwrap();
+                assert_eq!(reference.served_share, served as f64 / 8.0);
+                let wait = (8 - served) as f64 * duration_ms / served as f64;
+                assert_eq!(reference.excluded_wait_ms, wait);
+            }
+        };
+        s.set_stage_split_from(None);
+        check(&s, 8, 12.0);
+        s.set_stage_decode_batch(Some(cap));
+        s.set_stage_split_from(Some(8));
+        check(&s, 4, ms);
+        let expected = (GraphKind::Decode, physical, 4);
+        let first = s.plan().unwrap();
+        assert_eq!((first.kind, first.batch_capacity, first.lanes.len()), expected);
+        s.commit(&first, Fence(s.submitted.0 + 1)).unwrap();
+        check(&s, 4, ms);
+        let next = s.plan().unwrap();
+        assert_eq!((next.kind, next.batch_capacity, next.lanes.len()), expected);
+        assert_eq!(s.stage_decode_slots(&first) & s.stage_decode_slots(&next), 0);
+    }
+}
+
 #[test]
 fn paired_coalescing_prices_only_dispatchable_frames() {
-    let setup = |streams: u32, small: bool| {
-        let mut s = interactive_engine(16, false);
-        // The standard fixture also measures six lanes. Exercise the
-        // four/eight catalog and the eight-only padded catalog separately.
-        let mut graphs = super::tests::duration_graphs(16);
-        graphs.retain(|g| g.kind != GraphKind::Decode
-            || g.batch_capacity == 8 || (small && g.batch_capacity == 4));
-        s.costs = super::tests::measured_costs(&graphs);
+    let setup = |streams: u32, batches: &[usize]| {
+        let mut s = paired_decode_engine(batches);
         set_cost(&mut s, GraphKind::Prefill, 1, 512, 100 * MS);
-        if small {
-            set_cost(&mut s, GraphKind::Decode, 4, 1, 10 * MS);
-        }
-        set_cost(&mut s, GraphKind::Decode, 8, 1, 12 * MS);
         for i in 1..=streams {
             add_active_decoder(&mut s, i, 64, 128);
         }
         let prompt = add(&mut s, 99, 512, 128);
-        s.set_stage_decode_batch(Some(16));
-        s.set_stage_split_from(Some(8));
         (s, prompt.slot as usize)
     };
     // Moving from seven to eight streams enables the split. The eight-lane
     // graph can no longer justify advancing the last prompt over a decoder.
-    let (mut s, slot) = setup(7, true);
+    let (mut s, slot) = setup(7, &[4, 8]);
     assert!(coalescing_bonus(&mut s, slot).abs() < 1e-9);
     s.set_stage_split_from(None);
     assert!(coalescing_bonus(&mut s, slot) > 0.0);
     // With nine streams the rounded-up half needs the larger measured graph.
-    let (mut s, slot) = setup(8, true);
+    let (mut s, slot) = setup(8, &[4, 8]);
     assert!(coalescing_bonus(&mut s, slot) > 0.0);
-    // Without a four-lane timing the padded fallback remains dispatchable.
-    let (mut s, slot) = setup(7, false);
+    // A core with only an eight-lane graph can still serve a four-lane frame.
+    let (mut s, slot) = setup(7, &[8]);
     s.set_stage_decode_batch(Some(4));
     assert!(coalescing_bonus(&mut s, slot).abs() < 1e-9);
     s.set_stage_decode_batch(Some(16));
