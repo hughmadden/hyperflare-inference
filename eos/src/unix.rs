@@ -769,6 +769,7 @@ fn populate_chunks(
 /// whole-range `madvise` to collapse all sub-VMAs back into one VMA before CUDA or
 /// RDMA host registration.
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn populate_adaptive_with(
     base_ptr: *mut u8,
     bytes: usize,
@@ -777,6 +778,7 @@ fn populate_adaptive_with(
     fallback_needs_nohugepage: bool,
     mut read_free_hugepages: impl FnMut() -> Option<u64>,
     mut read_compact_stall: impl FnMut() -> Option<u64>,
+    classify: impl Fn(Duration, usize) -> ChunkStallCheck,
 ) -> io::Result<()> {
     let base = base_ptr as usize;
     let Some(end) = base.checked_add(bytes) else {
@@ -862,7 +864,7 @@ fn populate_adaptive_with(
         let elapsed = started.elapsed();
         offset += len;
 
-        match classify_chunk_elapsed(elapsed, len) {
+        match classify(elapsed, len) {
             ChunkStallCheck::Healthy => {
                 consecutive_compact_stalls = 0;
             }
@@ -935,6 +937,7 @@ fn populate_linux(guard: &MappingGuard, policy: &ThpPolicy) -> io::Result<()> {
                 fallback_needs_nohugepage,
                 || read_buddyinfo_free_hugepages(hpage_size, page_size, allowed_nodes.as_deref()),
                 read_compact_stall,
+                classify_chunk_elapsed,
             )
         }
     }
@@ -2282,7 +2285,15 @@ VmFlags: rd wr mr mw me ac hg sd
         let thp_present =
             std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled").is_ok();
 
-        for fallback_needs_nohugepage in [false, true] {
+        // A descheduled test process can otherwise trip the hard elapsed
+        // limit before the simulated buddy shortage. Cover both exits
+        // deterministically, keeping the mapping and madvise calls real.
+        for (fallback_needs_nohugepage, elapsed, expected_checks) in [
+            (false, Duration::ZERO, 2),
+            (true, Duration::ZERO, 2),
+            (false, Duration::from_secs(1), 1),
+            (true, Duration::from_secs(1), 1),
+        ] {
             let mut buddy_checks = 0usize;
             let address = map_host_with(bytes, |guard| {
                 populate_adaptive_with(
@@ -2300,13 +2311,11 @@ VmFlags: rd wr mr mw me ac hg sd
                         }
                     },
                     || Some(0),
+                    |_, bytes| classify_chunk_elapsed(elapsed, bytes),
                 )
             })
             .unwrap();
-            assert!(
-                buddy_checks >= 2,
-                "expected at least one hugepage chunk followed by fallback, got {buddy_checks} checks"
-            );
+            assert_eq!(buddy_checks, expected_checks, "first chunk elapsed {elapsed:?}");
             let slice = unsafe { std::slice::from_raw_parts(address as *const u8, bytes) };
             assert!(slice.iter().all(|&b| b == 0));
 
