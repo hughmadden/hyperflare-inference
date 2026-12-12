@@ -462,6 +462,14 @@ impl RankExecutor {
     }
 
     #[cfg(feature = "server")]
+    pub(crate) fn stage_prefill_slice(&self) -> Option<usize> {
+        match &self.inner {
+            RankExecutorInner::Pipeline(stage) => stage.prefill_slice.map(std::num::NonZeroUsize::get),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "server")]
     pub(crate) fn last_stage_timing(&self) -> Option<crate::execution::pipeline::StageTiming> {
         match &self.inner {
             RankExecutorInner::Pipeline(stage) => stage.last_stage_timing(),

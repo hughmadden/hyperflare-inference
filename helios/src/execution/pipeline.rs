@@ -67,6 +67,8 @@ pub struct StageDownstreamConfig {
     pub connect_addr: SocketAddr,
     /// Limit the decode cohort to leave independent work for the other stage.
     pub decode_batch: Option<usize>,
+    /// Preferred prompt chunk size when competing with interactive work.
+    pub prefill_slice: Option<std::num::NonZeroUsize>,
     pub secret: StageSecret,
     pub metadata: StageMetadata,
 }
@@ -324,6 +326,7 @@ pub(super) fn validate_offload(
 /// Pre-validated downstream TCP connection established before constructing local CUDA executors.
 pub(crate) struct ConnectedDownstream {
     decode_batch: Option<usize>,
+    prefill_slice: Option<std::num::NonZeroUsize>,
     channel: StageChannel,
     downstream_summary: StageSummary,
     upstream_summary: StageSummary,
@@ -392,6 +395,7 @@ pub(crate) fn connect_downstream(
     let upstream_summary = channel.handshake_downstream(&config.secret, &downstream_summary)?;
     Ok(ConnectedDownstream {
         decode_batch: config.decode_batch,
+        prefill_slice: config.prefill_slice,
         channel,
         downstream_summary,
         upstream_summary,
@@ -425,6 +429,7 @@ struct SubmittedFrame {
 /// Downstream stage B coordinator that pairs a local rank executor with stage A.
 pub(crate) struct StageClient<B: StageBackend> {
     pub(super) decode_batch: Option<usize>,
+    pub(super) prefill_slice: Option<std::num::NonZeroUsize>,
     local: B,
     // Both users run on the sole model worker. Neither holds the borrow
     // across a GPU wait or another call into the scheduler.
@@ -451,6 +456,7 @@ impl<B: StageBackend> StageClient<B> {
             local,
             channel: Rc::new(RefCell::new(connected.channel)),
             decode_batch: connected.decode_batch,
+            prefill_slice: connected.prefill_slice,
             downstream_summary: connected.downstream_summary,
             upstream_summary: connected.upstream_summary,
             next_seq: 1,

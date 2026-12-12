@@ -933,6 +933,15 @@ pub struct StageOptions {
         conflicts_with = "stage_listen"
     )]
     pub stage_decode_batch: Option<std::num::NonZeroUsize>,
+    /// Prefer prompt chunks up to N tokens while an independent stream needs service.
+    #[arg(
+        long,
+        value_name = "N",
+        help_heading = "Layer pipeline",
+        requires = "stage_connect",
+        conflicts_with = "stage_listen"
+    )]
+    pub stage_prefill_slice: Option<std::num::NonZeroUsize>,
     /// Read the private link's 64-hex-digit secret from this owner-only file.
     #[arg(long, value_name = "PATH", help_heading = "Layer pipeline")]
     pub stage_key_file: Option<PathBuf>,
@@ -1897,6 +1906,16 @@ mod tests {
             assert_eq!(parsed.stage.stage_listen.is_some(), role == "--stage-listen");
             assert_eq!(parsed.stage.stage_connect.is_some(), role == "--stage-connect");
             assert_eq!(parsed.stage.stage_decode_batch, None);
+            assert_eq!(parsed.stage.stage_prefill_slice, None);
+            let mut sliced = args.clone();
+            sliced.extend(["--stage-prefill-slice", "256"]);
+            if role == "--stage-connect" {
+                assert_eq!(run(&sliced).stage.stage_prefill_slice.unwrap().get(), 256);
+            } else {
+                assert!(Cli::try_parse_from(&sliced).is_err());
+            }
+            *sliced.last_mut().unwrap() = "0";
+            assert!(Cli::try_parse_from(&sliced).is_err());
             let mut decode = args.clone();
             decode.extend(["--stage-decode-batch", "8"]);
             if role == "--stage-connect" {

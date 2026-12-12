@@ -889,6 +889,7 @@ fn handshake_rejects_secret_mismatch_replay_and_schema_or_tier_mismatches() {
         down_backend,
         &StageDownstreamConfig {
             decode_batch: None,
+            prefill_slice: None,
             connect_addr: addr,
             secret: other_secret(),
             metadata: down_meta.clone(),
@@ -1221,6 +1222,7 @@ fn run_generation(overlap: bool) {
         down_backend,
         &StageDownstreamConfig {
             decode_batch: None,
+            prefill_slice: None,
             connect_addr: addr,
             secret: test_secret(),
             metadata: down_meta,
@@ -1478,6 +1480,7 @@ fn exercise_migration_failure(fail_local: bool) {
         down_backend,
         &StageDownstreamConfig {
             decode_batch: None,
+            prefill_slice: None,
             connect_addr: addr,
             secret: test_secret(),
             metadata: down_meta,
@@ -1574,6 +1577,7 @@ fn upstream_device_error_poisons_downstream_and_halts_step() {
         down_backend,
         &StageDownstreamConfig {
             decode_batch: None,
+            prefill_slice: None,
             connect_addr: addr,
             secret: test_secret(),
             metadata: down_meta,
@@ -1866,7 +1870,9 @@ fn run_disjoint_decode(with_prefill: bool) {
         secret: test_secret(),
         metadata: test_metadata("down-core", Some(8)),
         decode_batch: Some(1),
+        prefill_slice: std::num::NonZeroUsize::new(512),
     }).unwrap();
+    assert_eq!(client.prefill_slice.unwrap().get(), 512);
     client.pending_tokens[..2].copy_from_slice(&[50, 51]);
     client.slot_generations[..2].fill(1);
     let tok = [Upload { buffer: "tokens", offset: 0, bytes: &[0; 16] }];

@@ -957,6 +957,7 @@ fn serve_local(
             downstream = Some(StageDownstreamConfig {
                 connect_addr: parse_stage_addr(&addr, false)?,
                 decode_batch: stage.stage_decode_batch.map(std::num::NonZeroUsize::get),
+                prefill_slice: stage.stage_prefill_slice,
                 secret: secret.for_pair(peer, local)?,
                 metadata,
             });

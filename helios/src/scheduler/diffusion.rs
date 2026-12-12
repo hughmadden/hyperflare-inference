@@ -787,6 +787,7 @@ impl RequestScheduler {
         Ok(Self {
             plan_owner: Arc::new(()),
             stage_decode_batch: None,
+            stage_prefill_slice: None,
             limits,
             free_image_slots,
             capabilities,

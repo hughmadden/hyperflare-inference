@@ -1013,6 +1013,9 @@ pub(crate) trait RuntimeExecutor: 'static {
     fn park(&self) -> bool;
     fn outstanding(&self) -> usize;
     fn has_copy_gate(&self) -> bool;
+    fn stage_prefill_slice(&self) -> Option<usize> {
+        None
+    }
     fn stage_decode_batch(&self) -> Option<usize> {
         None
     }
@@ -1098,6 +1101,9 @@ impl RuntimeExecutor for RankExecutor {
     }
     fn has_copy_gate(&self) -> bool {
         RankExecutor::has_copy_gate(self)
+    }
+    fn stage_prefill_slice(&self) -> Option<usize> {
+        RankExecutor::stage_prefill_slice(self)
     }
     fn stage_decode_batch(&self) -> Option<usize> {
         RankExecutor::stage_decode_batch(self)
@@ -1584,6 +1590,7 @@ impl ModelRuntime {
                         capabilities,
                     )?;
                     scheduler.set_stage_decode_batch(executor.stage_decode_batch());
+                    scheduler.set_stage_prefill_slice(executor.stage_prefill_slice());
                     if let Some(device_pages) = worker_config.device_pages {
                         scheduler.set_device_pages(device_pages);
                     }

@@ -12737,3 +12737,32 @@ fn paired_decode_does_not_issue_a_second_step_for_one_stream() {
     s.commit(&first, Fence(s.submitted.0 + 1)).unwrap();
     assert!(s.plan().is_none());
 }
+
+
+#[test]
+fn paired_slice_preserves_solo_throughput_and_only_filters_when_an_alternative_exists() {
+    let mut s = interactive_engine(2, false);
+    s.set_stage_prefill_slice(Some(512));
+    let prompt = add(&mut s, 1, 32768, 64);
+    initialize(&mut s, prompt);
+    let offers = |s: &RequestScheduler| {
+        let (values, age, _) = s.lane_values(s.window_remaining().unwrap());
+        let mut out = Vec::new();
+        s.candidates(&mut out, &values, age);
+        out.into_iter().filter(|c| c.kind.is_prefill() && c.mask == (1 << prompt.slot))
+            .map(|c| c.capacity).max().unwrap()
+    };
+    assert!(offers(&s) > 512);
+    let short = add(&mut s, 2, 96, 64);
+    assert_eq!(offers(&s), 512);
+    let r = s.request_mut(short).unwrap();
+    r.phase = RequestPhase::Decode;
+    r.consumed_tokens = 96;
+    r.scheduled_consumed = 96;
+    r.generated_tokens = 1;
+    assert_eq!(offers(&s), 512);
+    s.set_stage_prefill_slice(Some(1));
+    assert!(offers(&s) > 512);
+    s.set_stage_prefill_slice(None);
+    assert!(offers(&s) > 512);
+}

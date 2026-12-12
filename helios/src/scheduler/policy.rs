@@ -2552,6 +2552,45 @@ impl RequestScheduler {
                 );
             }
         }
+        if let Some(limit) = self.stage_prefill_slice {
+            self.prefer_short_prefills(output, limit);
+        }
+    }
+
+    // Only shrink a cohort that already has a valid smaller offer. A
+    // vision span, checkpoint cut or discovery rule can make the larger
+    // graph its only way forward. Apply this before learning and ordinary
+    // selection so timing refreshes cannot reinsert an oversized offer.
+    fn prefer_short_prefills(&self, output: &mut Vec<Candidate>, limit: usize) {
+        let plain = |c: &Candidate| c.kind.is_prefill() && c.batch == 1;
+        let mut sliceable = 0u64;
+        for c in output.iter() {
+            if plain(c) && c.capacity <= limit && c.work > 0 {
+                sliceable |= c.mask;
+            }
+        }
+        if sliceable == 0 {
+            return;
+        }
+        let mut interactive = 0u64;
+        for (i, slot) in self.slots.iter().enumerate() {
+            let Some(r) = slot.request.as_ref() else { continue };
+            if r.paused_for_park || r.window_snapshot_ready {
+                continue;
+            }
+            let short = matches!(
+                r.phase,
+                RequestPhase::Initialize | RequestPhase::Restore | RequestPhase::Prefill
+            ) && r.prompt_tokens.saturating_sub(r.scheduled_consumed as usize) <= limit;
+            if short || matches!(r.phase, RequestPhase::Resume | RequestPhase::Decode) {
+                interactive |= 1u64 << i;
+            }
+        }
+        if interactive != 0 {
+            output.retain(|c| {
+                !plain(c) || c.capacity <= limit || c.mask & sliceable == 0 || interactive & !c.mask == 0
+            });
+        }
     }
 
     #[cfg(test)]

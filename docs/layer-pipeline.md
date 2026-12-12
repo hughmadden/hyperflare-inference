@@ -48,6 +48,15 @@ positive cap that fits the core's active slots. Smaller batches can overlap
 more often but add work per token. Compare time to first token, inter-token
 gaps and total output over the entire request window at your target load.
 
+A large prefill can also delay a short request that arrives between
+chunks. Set `--stage-prefill-slice N` on the final group to prefer chunks of
+at most N tokens while an independent decoder, resume or short prompt
+needs service. Choose a size the core exports. A request keeps its larger
+graph if the scheduler has no valid smaller offer for the same slot. A
+chunk already running finishes normally. The full catalog remains
+available for a long prompt running alone. Leave the option unset to
+keep the usual scheduling policy.
+
 The scheduler pairs disjoint decode slots. With the cap enabled, an
 independent decode can also follow a middle prefill chunk while the
 final group finishes it. The prompt must need no sample or checkpoint
