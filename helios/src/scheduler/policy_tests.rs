@@ -3550,10 +3550,18 @@ fn terminal_age_starts_at_eos_and_survives_an_already_queued_decode() {
     assert_eq!(s.plan().unwrap().kind, GraphKind::Snapshot);
 }
 
-#[test]
-fn retiring_boundary_capture_stamps_terminal_start_and_resuming_capture_leaves_it_unset() {
-    // Only capacity 512 splits into non-terminal Prefill / TerminalPrefill (window = 256).
+fn deferred_prefill_before_optional_cut(
+    max_new_tokens: u32,
+    fraction: f64,
+) -> (RequestScheduler, RequestHandle) {
+    // Only capacity 512 has a terminal graph. Unsplit prefill costs
+    // 9 ms for ordinary 512 plus 12 ms for terminal 512.
     let mut s = engine_with_terminal_prefill(&[512]);
+    s.configure_policy(PolicyConfig {
+        checkpoint_extra_work_fraction: fraction,
+        ..Default::default()
+    })
+    .unwrap();
     // Start with an expensive Snapshot estimate so chunk 0 skips the optional message cut at 768
     // and selects non-terminal Prefill(512), setting deferred_prefill.
     set_cost(&mut s, GraphKind::Snapshot, 1, 1, 10 * MS);
@@ -3563,7 +3571,7 @@ fn retiring_boundary_capture_stamps_terminal_start_and_resuming_capture_leaves_i
             prompt: vec![1; 1024],
             message_boundaries: vec![768, 1024],
             conditioning: vec![],
-            max_new_tokens: 1,
+            max_new_tokens,
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
@@ -3582,6 +3590,37 @@ fn retiring_boundary_capture_stamps_terminal_start_and_resuming_capture_leaves_i
     complete(&mut s, &first, fence, 0, false);
     assert!(s.request(handle).unwrap().deferred_prefill);
 
+    assert_eq!(s.request(handle).unwrap().checkpoints.initial_prefill_ns, Some(21 * MS));
+    (s, handle)
+}
+
+#[test]
+fn deferred_prefill_rejects_optional_cut_over_budget() {
+    // From deferred state both paths pay 12 ms for terminal 512. Cutting
+    // at 768 also needs 5 ms for ordinary 256 and 0.1 ms for the copy.
+    // The default budget is 1.05 ms. At 24%, 5.04 ms covers only the split.
+    for fraction in [PolicyConfig::default().checkpoint_extra_work_fraction, 0.24] {
+        let (mut s, handle) = deferred_prefill_before_optional_cut(4, fraction);
+        set_cost(&mut s, GraphKind::Snapshot, 1, 1, MS / 10);
+        let request = s.request(handle).unwrap();
+        assert_eq!(s.estimated_checkpoint_cut(request), Some(1024));
+        assert_eq!(s.checkpoint_cut(request), Some(1024));
+        let skipped = s.stats().checkpoint_skip_work_budget;
+        let second = step(&mut s, 0);
+        assert_eq!(
+            (second.kind, second.token_capacity, second.lanes[0].tokens),
+            (GraphKind::TerminalPrefill, 512, 512)
+        );
+        assert_eq!(s.stats().checkpoint_skip_work_budget, skipped + 1);
+        assert_eq!(s.stats().checkpoint_extra_work_ns, 0);
+        assert!(!s.request(handle).unwrap().deferred_prefill);
+    }
+}
+
+#[test]
+fn retiring_boundary_capture_stamps_terminal_start_and_resuming_capture_leaves_it_unset() {
+    // A 5.25 ms budget admits the 5.1 ms split and copy after the first chunk.
+    let (mut s, handle) = deferred_prefill_before_optional_cut(1, 0.25);
     // Once Snapshot timing drops within the checkpoint budget, chunk 1 cuts at message boundary
     // 768 (256 tokens). Because deferred_prefill is set, it must run TerminalPrefill(512) to
     // rebuild complete continuation state before capturing the message checkpoint.
@@ -4855,6 +4894,411 @@ fn terminal_prefill_selects_last_chunk_and_protects_small_tail_window() {
     );
 }
 
+fn checkpoint_cost_engine(
+    terminal: &[usize],
+    ordinary_128_ms: u64,
+    terminal_64_ms: u64,
+    terminal_192_ms: u64,
+) -> RequestScheduler {
+    let mut s = prefill_catalog_engine(
+        SchedulerLimits {
+            max_active: 1,
+            request_slots: 1,
+            max_sequence_tokens: 8192,
+            prefill_chunk_size: 512,
+            pages: 1024,
+            snapshots: 8,
+        },
+        &[64, 128, 256, 512],
+        terminal,
+        true,
+        |width| match width {
+            64 => MS,
+            128 => ordinary_128_ms * MS,
+            _ => width as u64 / 32 * MS,
+        },
+        |width| if width == 64 { terminal_64_ms * MS } else { terminal_192_ms * MS },
+    );
+    s.configure_policy(PolicyConfig {
+        checkpoint_extra_work_fraction: 0.0,
+        ..Default::default()
+    })
+    .unwrap();
+    s
+}
+
+#[test]
+fn checkpoint_prices_unknown_fit_in_the_dispatch_catalog() {
+    // Terminal 192 can cover the prompt, but ordinary 256 is the discovery
+    // target unless a matching terminal 256 requires terminal completion.
+    for (terminal, cost_192, kind, width) in [
+        (&[192][..], 0, GraphKind::Prefill, 256),
+        (&[192][..], 4 * MS, GraphKind::Prefill, 256),
+        (&[192, 256][..], 0, GraphKind::TerminalPrefill, 192),
+    ] {
+        let mut s = prefill_catalog_engine(
+            SchedulerLimits {
+                max_active: 1,
+                request_slots: 1,
+                max_sequence_tokens: 8192,
+                prefill_chunk_size: 512,
+                pages: 1024,
+                snapshots: 8,
+            },
+            &[64, 128, 256, 512],
+            terminal,
+            true,
+            |capacity| match capacity {
+                64 => MS,
+                128 => 3 * MS / 2,
+                _ => 0,
+            },
+            |capacity| if capacity == 192 { cost_192 } else { 0 },
+        );
+        s.configure_policy(PolicyConfig {
+            checkpoint_extra_work_fraction: 0.0,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut spec = super::tests::spec(192, 4);
+        spec.message_boundaries = vec![128];
+        let handle = s.admit(spec).unwrap();
+        initialize(&mut s, handle);
+
+        // The split costs 1.5 + 1 ms. Its overhead is unknown until discovery.
+        assert_eq!(s.estimate_prefill_delta_ns(128, 0, 128, false, &[], &[]), Some(3 * MS / 2));
+        assert_eq!(s.estimate_prefill_delta_ns(64, 0, 64, false, &[], &[]), Some(MS));
+        assert_eq!(s.estimate_prefill_delta_ns(192, 0, 192, false, &[], &[]), None);
+        let request = s.request(handle).unwrap();
+        assert_eq!(s.request_anchor_endpoint(request), Some(192));
+        assert_eq!(s.checkpoint_cut(request), Some(192));
+        let first = measured_step(&mut s, 4 * MS, 0);
+        assert_eq!((first.kind, first.token_capacity), (kind, width));
+        assert_eq!((first.origin, first.lanes[0].tokens), (PlanOrigin::Discovery, 192));
+    }
+}
+
+#[test]
+fn checkpoint_prices_only_dispatchable_terminal_widths_before_an_atomic_span() {
+    // Both terminal widths stop at the same span. A measured terminal 320
+    // removes terminal 512 as padding even when the wider graph looks faster.
+    // A cold terminal 320 is outside the ordinary discovery catalog.
+    for (narrow, wide, whole, anchor, width, origin) in [
+        (6, 0, Some(11 * MS), 320, 320, PlanOrigin::Ordinary),
+        (6, 1, Some(11 * MS), 320, 320, PlanOrigin::Ordinary),
+        (0, 6, Some(11 * MS), 576, 512, PlanOrigin::Ordinary),
+        (0, 0, None, 576, 512, PlanOrigin::Discovery),
+    ] {
+        let mut s = prefill_catalog_engine(
+            SchedulerLimits {
+                max_active: 1,
+                request_slots: 1,
+                max_sequence_tokens: 8192,
+                prefill_chunk_size: 512,
+                pages: 1024,
+                snapshots: 8,
+            },
+            &[64, 128, 256, 512],
+            &[320, 512],
+            true,
+            |capacity| match capacity {
+                64 => 2 * MS,
+                128 => 3 * MS,
+                256 => 5 * MS,
+                _ => 0,
+            },
+            |capacity| if capacity == 320 { narrow * MS } else { wide * MS },
+        );
+        s.configure_policy(PolicyConfig {
+            checkpoint_extra_work_fraction: 0.0,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut spec = super::tests::spec(576, 4);
+        spec.message_boundaries = vec![320];
+        let spans = [320..576];
+        let handle = s.admit(spec).unwrap();
+        s.set_prefill_spans(handle, &spans).unwrap();
+        initialize(&mut s, handle);
+
+        assert_eq!(s.estimate_prefill_delta_ns(576, 0, 576, false, &spans, &[]), whole);
+        assert_eq!(s.estimate_prefill_delta_ns(576, 320, 576, false, &spans, &[]), Some(5 * MS));
+        let request = s.request(handle).unwrap();
+        assert_eq!(s.request_anchor_endpoint(request), Some(anchor));
+        assert_eq!(s.checkpoint_cut(request), Some(anchor));
+
+        let first = measured_step(&mut s, 6 * MS, 0);
+        assert_eq!((first.kind, first.token_capacity), (GraphKind::TerminalPrefill, width));
+        assert_eq!((first.origin, first.lanes[0].tokens), (origin, 320));
+        if anchor == 320 {
+            assert_eq!(step(&mut s, 0).kind, GraphKind::Snapshot);
+        }
+        let last = step(&mut s, 0);
+        assert_eq!((last.kind, last.token_capacity, last.lanes[0].tokens), (GraphKind::Prefill, 256, 256));
+    }
+}
+
+fn checkpoint_competition_engine(fraction: f64, narrow_ns: u64) -> RequestScheduler {
+    let mut s = prefill_catalog_engine(
+        SchedulerLimits {
+            max_active: 2,
+            request_slots: 2,
+            max_sequence_tokens: 8192,
+            prefill_chunk_size: 512,
+            pages: 1024,
+            snapshots: 8,
+        },
+        &[64, 128, 256, 512],
+        &[448, 512],
+        true,
+        |width| if width == 512 { 0 } else { width as u64 / 64 * MS },
+        |width| if width == 448 { narrow_ns } else { 0 },
+    );
+    s.configure_policy(PolicyConfig {
+        token_fairness: 0.0,
+        checkpoint_extra_work_fraction: fraction,
+        ..Default::default()
+    })
+    .unwrap();
+    s
+}
+
+#[test]
+fn checkpoint_prices_cold_terminal_width_when_another_prompt_can_win_the_narrower_graph() {
+    let mut s = checkpoint_competition_engine(0.0, 6 * MS);
+    let spans = [448..576];
+    let price = |s: &RequestScheduler| s.estimate_prefill_delta_ns(704, 0, 704, false, &spans, &[]);
+    assert_eq!(price(&s), Some(10 * MS));
+
+    // Admission prices the incoming prompt before it has a slot.
+    let peer = add(&mut s, 2, 448, 4);
+    assert_eq!(price(&s), None);
+    initialize(&mut s, peer);
+    assert_eq!(price(&s), None);
+    let mut spec = super::tests::spec(704, 4);
+    spec.message_boundaries = vec![576];
+    let h = s.admit(spec).unwrap();
+    s.set_prefill_spans(h, &spans).unwrap();
+    assert_eq!(s.request_anchor_endpoint(s.request(h).unwrap()), Some(704));
+    initialize(&mut s, h);
+
+    // The peer earns first-output credit at 448. The same work for a
+    // different request at 512 cannot be pruned as padding.
+    let (values, age, _) = s.lane_values(0);
+    let mut candidates = Vec::new();
+    s.candidates(&mut candidates, &values, age);
+    let count = s.prune_padding(&mut candidates);
+    for (width, request) in [(448, peer), (512, h)] {
+        assert!(candidates[..count].iter().any(|c| {
+            c.kind == GraphKind::TerminalPrefill && c.capacity == width
+                && c.mask == 1u64 << request.slot && c.work == 448
+        }));
+    }
+    let first = s.plan().unwrap();
+    assert_eq!((first.kind, first.token_capacity), (GraphKind::TerminalPrefill, 512));
+    assert_eq!(
+        (first.origin, first.lanes[0].request, first.lanes[0].tokens),
+        (PlanOrigin::Discovery, h, 448),
+    );
+    assert_eq!(s.checkpoint_cut(s.request(h).unwrap()), Some(704));
+
+    // Cancelling before dispatch restores the isolated 6 + 4 ms plan.
+    s.cancel(peer).unwrap();
+    let request = s.request(h).unwrap();
+    assert_eq!(s.request_anchor_endpoint(request), Some(576));
+    assert_eq!(s.checkpoint_cut(request), Some(576));
+    let first = step(&mut s, 0);
+    assert_eq!(
+        (first.kind, first.token_capacity, first.origin),
+        (GraphKind::TerminalPrefill, 448, PlanOrigin::Ordinary),
+    );
+    let tail = step(&mut s, 0);
+    assert_eq!(tail.kind, GraphKind::Prefill);
+    if tail.lanes[0].tokens == 64 {
+        assert_eq!(step(&mut s, 0).kind, GraphKind::Prefill);
+    }
+    assert_eq!(s.request(h).unwrap().consumed_tokens, 576);
+    assert_eq!(step(&mut s, 0).kind, GraphKind::Snapshot);
+}
+
+#[test]
+fn checkpoint_prices_a_losing_peer_without_a_free_anchor_split() {
+    for (fraction, preserve, narrow_ns, anchor) in [
+        (0.05, false, 6 * MS, 704),
+        (0.05, true, 6 * MS, 400),
+        (0.0, true, 6 * MS, 704),
+        (0.05, false, 0, 400),
+        (0.0, false, 0, 704),
+    ] {
+        let mut s = checkpoint_competition_engine(fraction, narrow_ns);
+        let spans = [448..576];
+        let price = |s: &RequestScheduler| s.estimate_prefill_delta_ns(704, 0, 704, false, &spans, &[]);
+        if narrow_ns != 0 {
+            // The split costs 12 ms against 10 ms unsplit. A 5% budget allows 0.5 ms.
+            assert_eq!(price(&s), Some(10 * MS));
+            assert_eq!(s.estimate_prefill_delta_ns(400, 0, 400, false, &[], &[]), Some(6 * MS));
+            assert_eq!(s.estimate_prefill_delta_ns(704, 400, 704, false, &spans, &[]), Some(6 * MS));
+        }
+        let peer = add(&mut s, 2, 192, 4);
+        initialize(&mut s, peer);
+        assert_eq!(price(&s), None);
+        let mut spec = super::tests::spec(704, 4);
+        spec.message_boundaries = vec![400];
+        spec.preserve_message_anchor = preserve;
+        let h = s.admit(spec).unwrap();
+        s.set_prefill_spans(h, &spans).unwrap();
+        initialize(&mut s, h);
+        let request = s.request(h).unwrap();
+        assert_eq!(s.request_anchor_endpoint(request), Some(anchor));
+        assert_eq!(s.checkpoint_cut(request), Some(anchor));
+
+        if narrow_ns != 0 {
+            // The peer's first-output credit cannot win terminal 448.
+            // Both widths select the same request, so dispatch prunes 512.
+            let first = step(&mut s, 0);
+            assert_eq!((first.kind, first.token_capacity), (GraphKind::TerminalPrefill, 448));
+            assert_eq!((first.origin, first.lanes[0].request), (PlanOrigin::Ordinary, h));
+            assert_eq!(first.lanes[0].tokens, anchor.min(448));
+            assert_eq!(s.request(h).unwrap().checkpoint_accounting().extra_spent_ns, 0);
+        }
+    }
+}
+
+#[test]
+fn checkpoint_prices_cold_unsplit_interval_before_a_contested_split() {
+    for (fraction, anchor) in [(0.05, 704), (0.0, 768)] {
+        let mut s = checkpoint_competition_engine(fraction, 6 * MS);
+        let spans = [448..576];
+        let price = |s: &RequestScheduler, end| {
+            s.estimate_prefill_delta_ns(end, 0, end, false, &spans, &[])
+        };
+        // An unmeasured ordinary graph prevents pricing the whole prompt.
+        // The interval before the cut loses its estimate only with a peer.
+        assert_eq!(price(&s, 768), None);
+        assert_eq!(price(&s, 704), Some(10 * MS));
+        let peer = add(&mut s, 2, 192, 4);
+        initialize(&mut s, peer);
+        assert_eq!(price(&s, 704), None);
+
+        let mut spec = super::tests::spec(768, 4);
+        spec.message_boundaries = vec![704];
+        let h = s.admit(spec).unwrap();
+        s.set_prefill_spans(h, &spans).unwrap();
+        initialize(&mut s, h);
+        let request = s.request(h).unwrap();
+        assert_eq!(s.request_anchor_endpoint(request), Some(anchor));
+        assert_eq!(s.checkpoint_cut(request), Some(anchor));
+    }
+}
+
+#[test]
+fn checkpoint_prices_terminal_only_width_at_zero_cost_anchor() {
+    let mut s = checkpoint_cost_engine(&[64, 192], 3, 3, 4);
+    let mut spec = super::tests::spec(768, 4);
+    spec.message_boundaries = vec![704];
+    let handle = s.admit(spec).unwrap();
+    let spans = [64..320];
+    s.set_prefill_spans(handle, &spans).unwrap();
+    assert_eq!(s.estimate_prefill_delta_ns(768, 0, 768, false, &spans, &[]), Some(23 * MS));
+    assert_eq!(s.request_anchor_endpoint(s.request(handle).unwrap()), Some(704));
+
+    assert_eq!(step(&mut s, 0).kind, GraphKind::Init);
+    let first = step(&mut s, 0);
+    assert_eq!((first.kind, first.token_capacity), (GraphKind::Prefill, 512));
+    let middle = step(&mut s, 0);
+    assert_eq!((middle.kind, middle.token_capacity), (GraphKind::TerminalPrefill, 192));
+    assert_eq!(step(&mut s, 0).kind, GraphKind::Snapshot);
+    let last = step(&mut s, 0);
+    assert_eq!((last.kind, last.token_capacity), (GraphKind::TerminalPrefill, 64));
+    assert_eq!(
+        first.estimated_duration_ns() + middle.estimated_duration_ns() + last.estimated_duration_ns(),
+        23 * MS,
+    );
+}
+
+#[test]
+fn checkpoint_prices_deferred_state_after_full_chunk() {
+    let mut s = checkpoint_cost_engine(&[64], 4, 6, 0);
+    let handle = s.admit(super::tests::spec(640, 4)).unwrap();
+    let spans = [128..640];
+    s.set_prefill_spans(handle, &spans).unwrap();
+    // After ordinary 64 the lane needs terminal 64 to restore state.
+    // Ordinary 128 could cover the same 64 tokens only from complete state.
+    assert_eq!(
+        run_prefill_sequence(&mut s, handle),
+        vec![
+            (GraphKind::Prefill, 64, 64),
+            (GraphKind::TerminalPrefill, 64, 64),
+            (GraphKind::Prefill, 512, 512),
+        ],
+    );
+    assert_eq!(s.estimate_prefill_delta_ns(640, 0, 640, false, &spans, &[]), Some(23 * MS));
+}
+
+#[test]
+fn checkpoint_prices_terminal_only_width_at_tail_threshold() {
+    let s = checkpoint_cost_engine(&[192], 3, 0, 1);
+    // Terminal 192 first becomes eligible with 704 tokens remaining.
+    // The preceding 64 tokens need one ordinary step.
+    assert_eq!(s.checkpoint_span_prefill_ns(0, 704), 4 * MS);
+    assert_eq!(s.checkpoint_span_prefill_ns(0, 768), 5 * MS);
+
+    // Dispatch removes a wider terminal graph with the same useful work.
+    let s = checkpoint_cost_engine(&[64, 192], 3, 3, 1);
+    assert_eq!(s.checkpoint_span_prefill_ns(0, 64), 3 * MS);
+}
+
+#[test]
+fn checkpoint_prices_forced_terminal_before_atomic_span() {
+    // Exercise a full 64-token stride and a partial fill. Every graph must
+    // stop at the span. Only ordinary width 512 can cross it after that.
+    for boundary in [64, 32] {
+        let mut s = prefill_catalog_engine(
+            SchedulerLimits {
+                max_active: 1,
+                request_slots: 1,
+                max_sequence_tokens: 8192,
+                prefill_chunk_size: 512,
+                pages: 1024,
+                snapshots: 8,
+            },
+            &[64, 128, 256, 512],
+            &[64],
+            true,
+            |width| if width == 64 { MS } else { width as u64 / 32 * MS },
+            |_| 3 * MS,
+        );
+        s.configure_policy(PolicyConfig {
+            checkpoint_extra_work_fraction: 0.0,
+            ..Default::default()
+        })
+        .unwrap();
+        let prompt = boundary + 512 + 64;
+        let spans = [boundary..boundary + 512];
+        let mut spec = super::tests::spec(prompt, 4);
+        spec.message_boundaries = vec![boundary];
+        let handle = s.admit(spec).unwrap();
+        s.set_prefill_spans(handle, &spans).unwrap();
+        // Terminal 64, ordinary 512, terminal 64 cost 3 + 16 + 3 ms
+        // with or without a checkpoint at the first stop.
+        assert_eq!(
+            s.estimate_prefill_delta_ns(prompt, 0, prompt, false, &spans, &[]),
+            Some(22 * MS),
+        );
+        assert_eq!(s.request_anchor_endpoint(s.request(handle).unwrap()), Some(boundary));
+        let init = s.plan().unwrap();
+        assert_eq!(init.kind, GraphKind::Init);
+        s.commit(&init, Fence(1)).unwrap();
+        complete(&mut s, &init, Fence(1), 0, false);
+        let first = s.plan().unwrap();
+        assert_eq!(first.kind, GraphKind::TerminalPrefill);
+        assert_eq!((first.token_capacity, first.lanes[0].tokens), (64, boundary));
+        s.commit(&first, Fence(2)).unwrap();
+        complete(&mut s, &first, Fence(2), 0, false);
+        assert_eq!(s.plan().unwrap().kind, GraphKind::Snapshot);
+    }
+}
+
 #[test]
 fn terminal_prefill_runs_at_checkpoint_boundary_cut() {
     let mut s = engine_with_terminal_prefill(&[256, 512]);
@@ -5030,33 +5474,7 @@ fn deferred_prefill_finish_early_skips_incomplete_terminal_snapshot() {
 
 #[test]
 fn deferred_prefill_requires_terminal_prefill_for_small_cuts_refresh_and_decode() {
-    // Only capacity 512 has a TerminalPrefill graph (window = 256).
-    let mut s = engine_with_terminal_prefill(&[512]);
-    set_cost(&mut s, GraphKind::Snapshot, 1, 1, 10 * MS);
-    let handle = s
-        .admit(RequestSpec {
-            prompt: vec![5; 1024],
-            message_boundaries: vec![768, 1024],
-            conditioning: vec![],
-            max_new_tokens: 4,
-            grammar_constrained: false,
-            prompt_logprobs: false,
-            growable_output: false,
-            preserve_message_anchor: false,
-        })
-        .unwrap();
-    initialize(&mut s, handle);
-
-    // Chunk 0 (0..512) skips the expensive 768 cut and runs non-terminal Prefill(512).
-    let first = s.plan().unwrap();
-    assert_eq!(
-        (first.kind, first.token_capacity, first.lanes[0].tokens),
-        (GraphKind::Prefill, 512, 512)
-    );
-    let fence = Fence(s.submitted.0 + 1);
-    s.commit(&first, fence).unwrap();
-    complete(&mut s, &first, fence, 0, false);
-    assert!(s.request(handle).unwrap().deferred_prefill);
+    let (mut s, handle) = deferred_prefill_before_optional_cut(4, 0.25);
     assert!(s.allocate_terminal_capture(handle).unwrap().is_none());
 
     // Make Prefill(256) stale + refresh-ready while keeping Snapshot fresh and cheap so 768
@@ -5075,6 +5493,7 @@ fn deferred_prefill_requires_terminal_prefill_for_small_cuts_refresh_and_decode(
     assert!(!matches!(second.origin, PlanOrigin::RefreshStart(_)));
     let fence = Fence(s.submitted.0 + 1);
     s.commit(&second, fence).unwrap();
+    assert_eq!(s.stats().checkpoint_extra_work_ns, 5 * MS);
     // Completing TerminalPrefill clears deferred_prefill before the message Snapshot runs.
     complete(&mut s, &second, fence, 0, false);
     assert!(!s.request(handle).unwrap().deferred_prefill);
@@ -5084,6 +5503,7 @@ fn deferred_prefill_requires_terminal_prefill_for_small_cuts_refresh_and_decode(
     assert_eq!(snap.kind, GraphKind::Snapshot);
     let fence = Fence(s.submitted.0 + 1);
     s.commit(&snap, fence).unwrap();
+    assert_eq!(s.stats().checkpoint_extra_work_ns, 5 * MS + MS / 10);
     complete(&mut s, &snap, fence, 0, false);
 
     // The remaining 256 tokens now run with deferred_prefill cleared (so RefreshStart may select
@@ -8090,6 +8510,174 @@ fn paired_middle_chunk_can_follow_decode_when_another_stream_can_compete() {
 }
 
 #[test]
+fn paired_prefill_overlaps_independent_middle_chunks_within_the_slice() {
+    for (slice, charged, overlap) in [
+        (None, 0, false), (Some(256), 0, false), (Some(383), 0, false),
+        (Some(384), 0, true), (Some(512), 0, true),
+        (Some(512), 128, true), (Some(512), 129, false),
+    ] {
+        let mut s = prefill_catalog_engine(
+            SchedulerLimits {
+                max_active: 4, request_slots: 4, max_sequence_tokens: 2048,
+                prefill_chunk_size: 512, pages: 128, snapshots: 16,
+            },
+            &[8, 64, 128, 192, 256, 512], &[256, 512], true,
+            |width| match width {
+                8 => 28 * MS, 64 => 65 * MS, 128 => 100 * MS, 192 => 111 * MS, _ => 200 * MS,
+            },
+            |width| if width == 256 { 160 * MS } else { 300 * MS },
+        );
+        s.policy.checkpoint_extra_work_fraction = 0.0;
+        s.set_stage_decode_batch(Some(2));
+        s.set_stage_prefill_slice(slice);
+        set_cost(&mut s, GraphKind::Decode, 1, 1, 14 * MS);
+        let stream = add(&mut s, 1, 64, 256);
+        ready(&mut s, &[stream]);
+        for id in 2..=3 {
+            let h = add(&mut s, id, 194, 256);
+            initialize(&mut s, h);
+            let r = s.request(h).unwrap();
+            let cut = s.checkpoint_cut(r);
+            assert_eq!(cut, Some(194));
+            assert!(s.prefill_requires_terminal_completion_for_age(r, cut, 0.0));
+            assert!(!s.prefill_requires_terminal_completion_for_age(r, cut, 0.1));
+        }
+
+        s.request_mut(stream).unwrap().prefill_since_decode = charged;
+        // Both partial chunks outrank decode. Each leaves two tokens for
+        // a sampling step that still needs the preceding frame to drain.
+        let values = [utility::LaneValue {
+            prefill_token: 100.0, output_token: 1.0, ..Default::default()
+        }; REQUEST_LANES];
+        let choose = |s: &RequestScheduler, defer| s.select_plan_with_values(&values, 0.1, 0.0, defer);
+        let first = choose(&s, false).unwrap();
+        assert_eq!((first.kind, first.token_capacity), (GraphKind::Prefill, 192));
+        assert!(!s.plan_requires_feedback(&first));
+        let a = Fence(s.submitted.0 + 1);
+        s.commit(&first, a).unwrap();
+        let second = choose(&s, true).unwrap();
+        assert_eq!((second.kind, second.token_capacity), (GraphKind::Prefill, 192));
+        assert_ne!(first.lanes[0].request, second.lanes[0].request);
+        assert_eq!(choose(&s, false).is_some(), overlap, "slice {slice:?}");
+        let b = Fence(a.0 + 1);
+        if !overlap {
+            assert!(s.commit(&second, b).is_err());
+            continue;
+        }
+        let mut blocked = second.clone();
+        blocked.step.requires_feedback = true;
+        assert!(s.commit(&blocked, b).is_err());
+        s.commit(&second, b).unwrap();
+        assert!(s.plan().is_none());
+        assert_eq!(s.request(stream).unwrap().prefill_since_decode, charged + 384);
+        complete(&mut s, &first, a, 0, false);
+        complete(&mut s, &second, b, 0, false);
+        if slice == Some(charged + 384) {
+            let decode = choose(&s, false).unwrap();
+            assert_eq!(decode.kind, GraphKind::Decode);
+            let c = Fence(b.0 + 1);
+            s.commit(&decode, c).unwrap();
+            complete(&mut s, &decode, c, 1, true);
+        }
+        let tail = choose(&s, false).unwrap();
+        assert_eq!((tail.kind, tail.token_capacity, tail.lanes[0].tokens), (GraphKind::Prefill, 8, 2));
+        assert!(s.plan_requires_feedback(&tail));
+    }
+}
+
+#[test]
+fn paired_prefill_respects_snapshot_waiters_after_decoder_cancellation() {
+    for (slice, charges, padded, overlap) in [
+        (Some(256), &[0][..], false, false),
+        (Some(383), &[0], true, false),
+        (Some(384), &[0], true, true),
+        (Some(512), &[0, 128], true, true),
+        (Some(512), &[0, 129], true, false),
+        (Some(512), &[129, 0], true, false),
+        (Some(256), &[], false, true),
+        (None, &[0], false, true),
+    ] {
+        let mut s = interactive_engine(5, false);
+        s.prefill_graphs(&[192, 4096]).unwrap();
+        s.policy.checkpoint_extra_work_fraction = 0.0;
+        s.set_stage_decode_batch(Some(4));
+        let decoder = add(&mut s, 1, 192, 256);
+        ready(&mut s, &[decoder]);
+        let mut waiters = Vec::new();
+        for id in 0..charges.len() {
+            let h = add(&mut s, id as u32 + 2, 192, 256);
+            initialize(&mut s, h);
+            execute_phase(&mut s, GraphKind::Prefill, h);
+            let r = s.request(h).unwrap();
+            assert_eq!(r.phase, RequestPhase::Snapshot);
+            assert_eq!(r.boundary_capture.unwrap().resume, RequestPhase::Decode);
+            waiters.push(h);
+        }
+        let [left, right] = [4, 5].map(|id| {
+            let h = add(&mut s, id, 194, 256);
+            if padded {
+                // The indivisible span leaves 32 padding rows in each graph.
+                s.set_prefill_spans(h, &[160..194]).unwrap();
+            }
+            initialize(&mut s, h);
+            h
+        });
+        s.set_stage_prefill_slice(slice);
+        for (&h, &prior) in waiters.iter().zip(charges) {
+            s.request_mut(h).unwrap().prefill_since_decode = prior;
+        }
+        let first = s.phase_plan(GraphKind::Prefill, Some(left));
+        let work = if padded { 160 } else { 192 };
+        assert_eq!((first.token_capacity, first.lanes[0].tokens), (192, work));
+        assert!(!s.plan_requires_feedback(&first));
+        let a = Fence(s.submitted.0 + 1);
+        s.commit(&first, a).unwrap();
+        s.cancel(decoder).unwrap();
+        for (&h, &prior) in waiters.iter().zip(charges) {
+            let charged = s.request(h).unwrap().prefill_since_decode;
+            assert_eq!(charged, prior + if slice.is_some() { 192 } else { 0 });
+        }
+
+        let second = s.phase_plan(GraphKind::Prefill, Some(right));
+        assert_eq!((second.token_capacity, second.lanes[0].tokens), (192, work));
+        assert_eq!(s.plan_requires_feedback(&second), !overlap, "{slice:?} {charges:?}");
+        assert_eq!(s.plan_requires_empty_queue(&second), !overlap);
+        let b = Fence(a.0 + 1);
+        if overlap {
+            s.commit(&second, b).unwrap();
+            complete(&mut s, &first, a, 0, false);
+            complete(&mut s, &second, b, 0, false);
+        } else {
+            assert!(s.commit(&second, b).is_err());
+            assert_eq!(s.submitted, a);
+            complete(&mut s, &first, a, 0, false);
+            // The first chunk left each stream below its serial deferral threshold.
+            execute_phase(&mut s, GraphKind::Prefill, right);
+        }
+    }
+}
+
+#[test]
+fn paired_prefill_waits_for_a_chunk_of_the_same_prompt_within_the_slice() {
+    let mut s = interactive_engine(2, false);
+    s.set_stage_decode_batch(Some(1));
+    s.set_stage_prefill_slice(Some(8192));
+    let decoder = add(&mut s, 1, 64, 128);
+    ready(&mut s, &[decoder]);
+    let prompt = add(&mut s, 2, 32768, 128);
+    initialize(&mut s, prompt);
+    let first = s.phase_plan(GraphKind::Prefill, Some(prompt));
+    assert!(!s.plan_requires_feedback(&first));
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&first, fence).unwrap();
+    let second = s.phase_plan(GraphKind::Prefill, Some(prompt));
+    assert!(first.token_capacity + second.token_capacity <= 8192);
+    assert!(s.plan_requires_empty_queue(&second));
+    assert!(s.commit(&second, Fence(fence.0 + 1)).is_err());
+    complete(&mut s, &first, fence, 0, false);
+}
+
+#[test]
 fn paired_prefill_allows_an_independent_decode_but_no_extra_chunk_ahead_of_it() {
     let mut s = interactive_engine(2, false);
     s.set_stage_decode_batch(Some(1));
@@ -8841,6 +9429,52 @@ fn resize_prefill_uses_terminal_catalog_under_deferred_prefill_and_atomic_span()
         (solo_plan.kind, solo_plan.token_capacity, solo_plan.lanes[0].tokens),
         (GraphKind::Prefill, 256, 128)
     );
+}
+
+#[test]
+fn terminal_only_service_uses_a_cut_that_fits_snapshot_storage() {
+    for (snapshots, endpoint, expected) in [(1, 768, 8.0), (2, 256, 12.8)] {
+        let mut s = prefill_catalog_engine(
+            SchedulerLimits {
+                max_active: 1, request_slots: 1, max_sequence_tokens: 2048,
+                prefill_chunk_size: 512, pages: 64, snapshots,
+            },
+            &[64, 128, 256, 512], &[192], true,
+            |width| width as u64 * MS / 8, |_| 15 * MS,
+        );
+        throughput_only(&mut s);
+        s.policy.checkpoint_extra_work_fraction = 0.5;
+        set_cost(&mut s, GraphKind::Snapshot, 1, 1, MS / 10);
+        let mut spec = super::tests::spec(768, 16);
+        spec.message_boundaries = vec![256, 768];
+        let h = s.admit(spec).unwrap();
+        initialize(&mut s, h);
+        let r = s.request(h).unwrap();
+        assert_eq!(s.estimated_checkpoint_cut(r), Some(256));
+        assert_eq!(s.checkpoint_cut(r), Some(endpoint));
+        let rate = s.service_rates(r).0.unwrap();
+        assert!((rate - expected).abs() < 1e-9, "snapshots {snapshots}, rate {rate}");
+    }
+}
+
+#[test]
+fn service_rates_include_terminal_only_widths_when_they_can_run() {
+    let mut s = prefill_catalog_engine(
+        SchedulerLimits {
+            max_active: 1, request_slots: 1, max_sequence_tokens: 2048,
+            prefill_chunk_size: 512, pages: 64, snapshots: 8,
+        },
+        &[64, 128, 256, 512], &[192], true, |_| 64 * MS, |_| 15 * MS,
+    );
+    // The 192-wide terminal graph is legal only when it can reach
+    // the final 512 tokens. The ordinary 512 graph costs 64 ms.
+    for (prompt, expected) in [(705, 512.0 / 64.0), (704, 192.0 / 15.0), (192, 193.0 / 15.0)] {
+        let h = add(&mut s, 10, prompt, 4);
+        let (rate, delivery) = s.service_rates(s.request(h).unwrap());
+        assert!((rate.unwrap() - expected).abs() < 1e-9, "prompt {prompt}, rate {rate:?}");
+        assert_eq!(delivery, None);
+        s.cancel(h).unwrap();
+    }
 }
 
 #[test]
@@ -10866,6 +11500,65 @@ fn packed_prefill_resolves_storage_quoted_checkpoint_cuts_under_snapshot_pressur
         s
     };
 
+    // Equally stale probes compete on the work they can execute. With
+    // both message cuts gone, the graph must fit both complete prompts.
+    for (batch, width, packed, length, packed_ns) in [
+        (2, 256, 512, 200, 40 * MS),
+        (4, 128, 512, 100, 20 * MS),
+        (2, 256, 256, 200, 40 * MS),
+    ] {
+        let kind = GraphKind::TerminalPrefill;
+        let mut s = build_scheduler(&[(kind, batch, width, packed)]);
+        while s.reserve_snapshot(0).is_some() {}
+        let decoder = add(&mut s, 1, 64, 256);
+        ready(&mut s, &[decoder]);
+        let solo_ns = width as u64 * 100_000;
+        set_cost(&mut s, kind, 1, width, solo_ns);
+        set_packed_cost(&mut s, kind, batch, width, packed, packed_ns);
+        s.advance_to(s.now_ns + s.policy.estimate_ttl_ns).unwrap();
+        set_cost(&mut s, GraphKind::Decode, 1, 1, MS);
+        set_cost(&mut s, GraphKind::Snapshot, 1, 1, MS / 10);
+        for cap in [64, 128, 256, 512] {
+            set_cost(&mut s, GraphKind::Prefill, 1, cap, cap as u64 * 100_000);
+            if cap != width {
+                set_cost(&mut s, kind, 1, cap, cap as u64 * 100_000);
+            }
+        }
+        let solo = cost::Key { kind, batch: 1, tokens: width, drafts: 0, prefill: 0, packed: 0 };
+        let pair = cost::Key { batch, packed, ..solo };
+        assert_eq!(s.costs.refresh_order(solo), s.costs.refresh_order(pair));
+        for id in [2, 3] {
+            let mut spec = super::tests::spec(length, 16);
+            spec.prompt.fill(id);
+            spec.message_boundaries = vec![length / 2, length];
+            let h = s.admit(spec).unwrap();
+            initialize(&mut s, h);
+            assert_eq!(s.estimated_checkpoint_cut(s.request(h).unwrap()), Some(length / 2));
+            assert_eq!(s.checkpoint_cut(s.request(h).unwrap()), Some(length));
+        }
+
+        let values = [utility::LaneValue {
+            prefill_token: 1.0, output_token: 64.0, ..Default::default()
+        }; REQUEST_LANES];
+        let choose = |s: &RequestScheduler| s.select_plan_with_values(&values, 0.0, 0.0, false).unwrap();
+        s.refresh.credit_ns = 0.0;
+        assert_eq!(choose(&s).kind, GraphKind::Decode);
+        s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+        let plan = choose(&s);
+        let (target, lanes, ns) = if 2 * length <= packed {
+            (pair, 2, packed_ns)
+        } else {
+            (solo, 1, solo_ns)
+        };
+        assert_eq!(plan.origin, PlanOrigin::RefreshStart(target));
+        assert_eq!(plan.lanes.len(), lanes);
+        assert!(plan.lanes.iter().all(|lane| lane.tokens == length));
+        assert_eq!(plan.estimated_duration_ns(), ns);
+        let value = lanes as f64 * (length as f64 + 64.0);
+        assert_eq!(plan.selection_value_rate(), ValueRate::new(ns, value, 0.0).score);
+        s.commit(&plan, Fence(s.submitted.0 + 1)).unwrap();
+    }
+
     // Case A: Under snapshot exhaustion, packed prefill drops the uncapturable 100-token
     // message cut and resizes from (2, 128, 256) to (2, 256, 512) to finish both prompts.
     {
@@ -11009,6 +11702,350 @@ fn packed_prefill_resolves_storage_quoted_checkpoint_cuts_under_snapshot_pressur
         assert_eq!(after.lanes.len(), 1);
         assert_eq!(after.lanes[0].tokens, 200);
     }
+
+    // Initializing the second prompt cannot free either snapshot row.
+    // Only the larger packed graph can run both prompts without their message cuts.
+    for packed in [256, 512] {
+        let mut s = build_scheduler(&[(GraphKind::TerminalPrefill, 2, 256, packed)]);
+        s.configure_policy(PolicyConfig {
+            checkpoint_extra_work_fraction: 0.5, ..Default::default()
+        }).unwrap();
+        set_packed_cost(&mut s, GraphKind::TerminalPrefill, 2, 256, packed, 2 * MS);
+        s.set_stage_decode_batch(Some(2));
+        s.set_stage_prefill_slice(Some(64));
+        while s.free_snapshots.len() > 2 {
+            s.reserve_snapshot(0).unwrap();
+        }
+        let streams = [1, 2].map(|id| add(&mut s, id, 64, 16));
+        for h in streams {
+            initialize(&mut s, h);
+            execute_phase(&mut s, GraphKind::TerminalPrefill, h);
+            assert_eq!(s.request(h).unwrap().boundary_capture.unwrap().resume, RequestPhase::Decode);
+        }
+        assert!(s.free_snapshots.is_empty());
+        let [ready, pending] = [3, 4].map(|id| {
+            let mut spec = super::tests::spec(200, 16);
+            spec.prompt.fill(id);
+            spec.message_boundaries = vec![100, 200];
+            s.admit(spec).unwrap()
+        });
+        initialize(&mut s, ready);
+        assert_eq!(s.request(pending).unwrap().phase, RequestPhase::Initialize);
+        for h in [ready, pending] {
+            assert_eq!(s.estimated_checkpoint_cut(s.request(h).unwrap()), Some(100));
+            assert_eq!(s.checkpoint_cut(s.request(h).unwrap()), Some(200));
+        }
+
+        let values = [utility::LaneValue {
+            prefill_token: 100.0, output_token: 1.0, ..Default::default()
+        }; REQUEST_LANES];
+        let mut offers = Vec::new();
+        s.candidates(&mut offers, &values, 0.0);
+        let init = offers.iter().find(|c| c.kind == GraphKind::Init && c.batch == 1).unwrap();
+        let plan = s.select_plan_with_values(&values, 0.0, 0.0, false).unwrap();
+        if packed == 256 {
+            assert_eq!(init.rate.score, 0.0, "infeasible packed successor earned {:?}", init.rate);
+            assert_eq!(plan.kind, GraphKind::Snapshot);
+            assert!(plan.lanes.iter().any(|lane| streams.contains(&lane.request)));
+        } else {
+            let expected = ValueRate::new(init.duration_ns + 2 * MS, 40_002.0, 0.0);
+            assert_eq!(init.rate.duration_ns, expected.duration_ns);
+            assert_eq!(init.rate.score, expected.score);
+            assert_eq!(plan.kind, GraphKind::Init);
+            assert_eq!(plan.lanes[0].request, pending);
+        }
+    }
+
+    // With a decoder due, a packed replay that loses its message cuts
+    // must yield to the snapshot instead of reviving a solo prefill.
+    // A decoder with remaining allowance still prefers a short solo
+    // chunk when the same packed replay has to fall back to one lane.
+    for (limit, packed, decoding, asymmetric) in [
+        (64, 256, false, false),
+        (128, 256, false, false),
+        (64, 512, false, false),
+        (128, 256, true, false),
+        (128, 256, true, true),
+    ] {
+        let mut s = build_scheduler(&[(GraphKind::TerminalPrefill, 2, 256, packed)]);
+        s.configure_policy(PolicyConfig {
+            checkpoint_extra_work_fraction: 0.5, ..Default::default()
+        }).unwrap();
+        set_packed_cost(&mut s, GraphKind::TerminalPrefill, 2, 256, packed, 2 * MS);
+        s.set_stage_decode_batch(Some(2));
+        s.set_stage_prefill_slice(Some(limit));
+        while s.free_snapshots.len() > 2 {
+            s.reserve_snapshot(0).unwrap();
+        }
+        let streams = [1, 2].map(|id| add(&mut s, id, 64, 16));
+        for h in streams {
+            initialize(&mut s, h);
+            execute_phase(&mut s, GraphKind::TerminalPrefill, h);
+            assert_eq!(s.request(h).unwrap().boundary_capture.unwrap().resume, RequestPhase::Decode);
+        }
+        assert!(s.free_snapshots.is_empty());
+        assert_eq!(s.request(streams[0]).unwrap().prefill_since_decode, 64);
+        let age_price = if decoding {
+            execute_phase(&mut s, GraphKind::Snapshot, streams[0]);
+            assert_eq!(s.request(streams[0]).unwrap().phase, RequestPhase::Decode);
+            set_cost(&mut s, GraphKind::TerminalPrefill, 1, 256, 18 * MS);
+            0.1
+        } else {
+            0.0
+        };
+        // A storage quote can give both short widths to the first slot.
+        // The second slot still has a legal short replay when it loses the tie.
+        let prompts = if asymmetric {
+            [(160, vec![50, 160]), (200, vec![200])]
+        } else {
+            [(200, vec![100, 200]), (200, vec![100, 200])]
+        };
+        for (id, (length, boundaries)) in [3, 4].into_iter().zip(prompts) {
+            let mut spec = super::tests::spec(length, 16);
+            spec.prompt.fill(id);
+            let estimated = boundaries[0];
+            spec.message_boundaries = boundaries;
+            let h = s.admit(spec).unwrap();
+            initialize(&mut s, h);
+            assert_eq!(s.estimated_checkpoint_cut(s.request(h).unwrap()), Some(estimated));
+            assert_eq!(s.checkpoint_cut(s.request(h).unwrap()), Some(length));
+        }
+        let values = [utility::LaneValue {
+            prefill_token: 100.0, output_token: 1.0, ..Default::default()
+        }; REQUEST_LANES];
+        let mut offers = Vec::new();
+        s.candidates(&mut offers, &values, age_price);
+        assert_eq!(offers.iter().any(|c| c.kind.is_prefill() && c.batch == 1), limit > 64);
+        let plan = s.select_plan_with_values(&values, age_price, 0.0, false).expect("eligible work");
+        if packed == 512 {
+            assert_eq!((plan.kind, plan.batch_capacity), (GraphKind::TerminalPrefill, 2));
+            assert!(plan.lanes.iter().all(|lane| lane.tokens == 200));
+            s.commit(&plan, Fence(s.submitted.0 + 1)).unwrap();
+            assert_eq!(s.request(streams[0]).unwrap().prefill_since_decode, 64 + 256);
+        } else if limit == 64 {
+            assert_eq!(plan.kind, GraphKind::Snapshot);
+            assert!(plan.lanes.iter().any(|lane| lane.request == streams[0]));
+        } else {
+            let work = if asymmetric { 250 } else { 200 };
+            assert!(offers.iter().any(|c| c.kind.is_prefill() && c.batch == 2 && c.work == work));
+            if decoding {
+                assert!(offers.iter().any(|c| c.batch == 1 && c.kind.is_prefill() && c.capacity <= limit));
+                assert_eq!((plan.kind, plan.batch_capacity), (GraphKind::Prefill, 1));
+                assert!(plan.token_capacity <= limit);
+            } else {
+                assert_eq!((plan.kind, plan.batch_capacity), (GraphKind::TerminalPrefill, 1));
+                assert_eq!(plan.lanes[0].tokens, 200);
+            }
+        }
+    }
+}
+
+#[test]
+fn prefill_slice_keeps_an_atomic_span_when_shorter_requests_win_the_small_widths() {
+    let mut s = engine(4, false);
+    s.prefill_graphs(&[64, 128, 256, 512]).unwrap();
+    s.set_stage_prefill_slice(Some(128));
+    throughput_only(&mut s);
+    let first = add(&mut s, 1, 160, 16);
+    let second = add(&mut s, 2, 200, 16);
+    let atomic = add(&mut s, 3, 200, 16);
+    s.set_prefill_spans(atomic, &[0..200]).unwrap();
+    let short = add(&mut s, 4, 1, 16);
+    for h in [first, second, atomic, short] {
+        initialize(&mut s, h);
+    }
+    let mut values = [utility::LaneValue { prefill_token: 1.0, ..Default::default() }; REQUEST_LANES];
+    values[atomic.slot as usize].prefill_token = 0.5;
+    let mut offers = Vec::new();
+    s.candidates(&mut offers, &values, 0.0);
+    let winner = |capacity| offers.iter().find(|c| c.kind == GraphKind::Prefill && c.capacity == capacity)
+        .expect("a request can use this width").mask;
+    assert_eq!(winner(128), 1 << first.slot);
+    assert_eq!(winner(256), 1 << atomic.slot);
+}
+
+#[test]
+fn prefill_slice_survives_solo_checkpoint_resize() {
+    for (limit, peer, expected) in [(Some(128), true, 128), (None, true, 256), (Some(128), false, 256)] {
+        let mut s = super::tests::scheduler(2, 64, 1);
+        s.prefill_graphs(&[128, 256, 512]).unwrap();
+        s.set_stage_prefill_slice(limit);
+        throughput_only(&mut s);
+        s.policy.checkpoint_extra_work_fraction = 0.5;
+        for width in [128, 256, 512] {
+            set_cost(&mut s, GraphKind::Prefill, 1, width, width as u64 * 100_000);
+        }
+        set_cost(&mut s, GraphKind::Snapshot, 1, 1, MS / 10);
+        let mut spec = super::tests::spec(200, 16);
+        spec.message_boundaries = vec![100, 200];
+        let prompt = s.admit(spec).unwrap();
+        initialize(&mut s, prompt);
+        if peer {
+            let short = add(&mut s, 2, 1, 16);
+            initialize(&mut s, short);
+        }
+        // One row cannot cover both the optional cut and its anchor guard.
+        let r = s.request(prompt).unwrap();
+        assert_eq!(s.estimated_checkpoint_cut(r), Some(100));
+        assert_eq!(s.checkpoint_cut(r), Some(200));
+        let plan = s.plan().expect("the long prompt can advance");
+        assert_eq!(plan.lanes[0].request, prompt);
+        assert_eq!(plan.token_capacity, expected);
+        assert_eq!(plan.lanes[0].tokens, expected.min(200));
+    }
+}
+
+fn prefill_pair_with_dropped_cut() -> (RequestScheduler, RequestHandle, RequestHandle) {
+    let mut s = prefill_catalog_engine(
+        SchedulerLimits {
+            max_active: 2, request_slots: 2, max_sequence_tokens: 2048,
+            prefill_chunk_size: 512, pages: 64, snapshots: 1,
+        },
+        &[64, 128, 256, 512], &[64, 256], true,
+        |width| width as u64 * 100_000,
+        |width| if width == 64 { 10 * MS } else { 25_600_000 },
+    );
+    throughput_only(&mut s);
+    s.policy.checkpoint_extra_work_fraction = 0.5;
+    set_cost(&mut s, GraphKind::Snapshot, 1, 1, MS / 10);
+    let mut spec = super::tests::spec(320, 16);
+    spec.message_boundaries = vec![256, 320];
+    let long = s.admit(spec).unwrap();
+    s.set_prefill_spans(long, &[0..128]).unwrap();
+    let peer = add(&mut s, 2, 1, 16);
+    for h in [long, peer] {
+        initialize(&mut s, h);
+    }
+    let r = s.request(long).unwrap();
+    let estimated = s.estimated_checkpoint_cut(r);
+    let quoted = s.checkpoint_cut(r);
+    assert_eq!((estimated, quoted), (Some(256), Some(320)));
+    // The quote admits an ordinary 128-row graph without changing the work
+    // or kind of the 256-row terminal graph.
+    assert!(s.prefill_requires_terminal_completion(r, estimated));
+    assert!(!s.prefill_requires_terminal_completion(r, quoted));
+    for cut in [estimated, quoted] {
+        assert_eq!(s.prefill_work_through(r, 256, cut), 256);
+        assert_eq!(s.resolve_prefill_kind(r, 256, 256, cut), GraphKind::TerminalPrefill);
+    }
+    (s, long, peer)
+}
+
+#[test]
+fn prefill_slice_rechecks_an_unchanged_winner_when_the_cut_moves() {
+    let (mut s, long, _) = prefill_pair_with_dropped_cut();
+    // A 64-row graph cannot cross the atomic span. Keep the selected
+    // width even though a larger graph could reach the quoted endpoint.
+    for limit in [None, Some(64)] {
+        s.set_stage_prefill_slice(limit);
+        let full = s.plan().unwrap();
+        assert_eq!((full.kind, full.token_capacity), (GraphKind::TerminalPrefill, 256));
+    }
+    s.set_stage_prefill_slice(Some(128));
+    let plan = s.plan().unwrap();
+    assert_eq!(plan.lanes[0].request, long);
+    assert_eq!((plan.kind, plan.token_capacity, plan.lanes[0].tokens), (GraphKind::Prefill, 128, 128));
+}
+
+#[test]
+fn prefill_slice_rechecks_funded_refresh_when_the_cut_moves() {
+    let (mut s, _, peer) = prefill_pair_with_dropped_cut();
+    s.advance_to(s.now_ns + s.policy.estimate_ttl_ns).unwrap();
+    for width in [64, 128, 256, 512] {
+        set_cost(&mut s, GraphKind::Prefill, 1, width, width as u64 * 100_000);
+    }
+    set_cost(&mut s, GraphKind::TerminalPrefill, 1, 64, 10 * MS);
+    let mut values = [utility::LaneValue { prefill_token: 1.0, ..Default::default() }; REQUEST_LANES];
+    values[peer.slot as usize].prefill_token = 150.0;
+    let choose = |s: &RequestScheduler| s.select_plan_with_values(&values, 0.0, 0.0, false).unwrap();
+    assert_eq!(choose(&s).lanes[0].request, peer);
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    for limit in [None, Some(64)] {
+        s.set_stage_prefill_slice(limit);
+        let probe = choose(&s);
+        assert_eq!((probe.kind, probe.token_capacity), (GraphKind::TerminalPrefill, 256));
+        assert!(matches!(probe.origin, PlanOrigin::RefreshStart(_)));
+    }
+    s.set_stage_prefill_slice(Some(128));
+    let plan = choose(&s);
+    assert_eq!(plan.origin, PlanOrigin::Ordinary);
+    assert_eq!(plan.lanes[0].request, peer);
+    assert_eq!(plan.token_capacity, 64);
+}
+
+fn prefill_refresh_with_dropped_cut(slice: usize) -> (RequestScheduler, RequestHandle, cost::Key) {
+    let mut s = super::tests::scheduler(2, 64, 1);
+    s.prefill_graphs(&[128, 256, 512]).unwrap();
+    s.set_stage_prefill_slice(Some(slice));
+    s.set_stage_decode_batch(Some(1));
+    throughput_only(&mut s);
+    s.policy.checkpoint_extra_work_fraction = 0.5;
+    for width in [128, 256, 512] {
+        set_cost(&mut s, GraphKind::Prefill, 1, width, width as u64 * 12 * MS / 128);
+    }
+    // Measure half a graph on the request that will compete for decode.
+    let stream = add(&mut s, 1, 64, 256);
+    initialize(&mut s, stream);
+    let half = measured_step(&mut s, 8 * MS, 0);
+    assert_eq!((half.kind, half.token_capacity, half.lanes[0].tokens), (GraphKind::Prefill, 128, 64));
+    // The two widths have the same refresh priority.
+    set_cost(&mut s, GraphKind::Prefill, 1, 256, 16 * MS);
+    ready(&mut s, &[stream]);
+    s.advance_to(s.now_ns + s.policy.estimate_ttl_ns).unwrap();
+    set_cost(&mut s, GraphKind::Decode, 1, 1, MS);
+    set_cost(&mut s, GraphKind::Snapshot, 1, 1, MS / 10);
+    set_cost(&mut s, GraphKind::Prefill, 1, 512, 48 * MS);
+
+    let mut spec = super::tests::spec(192, 16);
+    spec.message_boundaries = vec![64, 192];
+    let prompt = s.admit(spec).unwrap();
+    initialize(&mut s, prompt);
+    let request = s.request(prompt).unwrap();
+    assert_eq!(s.estimated_checkpoint_cut(request), Some(64));
+    assert_eq!(s.checkpoint_cut(request), Some(192));
+    (s, prompt, cost::Key::from_step(&half))
+}
+
+#[test]
+fn funded_prefill_refresh_prices_the_quoted_work_at_the_target_width() {
+    let (mut s, prompt, key) = prefill_refresh_with_dropped_cut(128);
+    let predict = |n| s.costs.prefill_duration(GraphKind::Prefill, 128, n, 0).unwrap();
+    assert!(predict(64).abs_diff(8 * MS) <= 1);
+    let full_ns = predict(128);
+    assert!(full_ns.abs_diff(12 * MS) <= 1);
+
+    let values = [utility::LaneValue {
+        prefill_token: 1.0, output_token: 64.0, ..Default::default()
+    }; REQUEST_LANES];
+    let choose = |s: &RequestScheduler| s.select_plan_with_values(&values, 0.0, 0.0, false).unwrap();
+    assert_eq!(choose(&s).kind, GraphKind::Decode);
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    let probe = choose(&s);
+    assert_eq!(probe.origin, PlanOrigin::RefreshStart(key));
+    assert_eq!(probe.lanes[0].request, prompt);
+    assert_eq!((probe.token_capacity, probe.lanes[0].tokens), (128, 128));
+    assert_eq!(probe.estimated_duration_ns(), full_ns);
+    assert_eq!(probe.selection_value_rate(), ValueRate::new(full_ns, 128.0, 0.0).score);
+    s.commit(&probe, Fence(s.submitted.0 + 1)).unwrap();
+    assert_eq!(s.window_remaining(), Some(full_ns));
+}
+
+#[test]
+fn funded_prefill_refresh_ranks_equally_stale_graphs_by_quoted_value() {
+    let (mut s, prompt, narrow) = prefill_refresh_with_dropped_cut(256);
+    let wide = cost::Key { tokens: 256, ..narrow };
+    assert_eq!(s.costs.refresh_order(narrow), s.costs.refresh_order(wide));
+    // At 64 tokens the smaller graph takes half as long. With the cut
+    // removed, the wider graph also delivers the first output token.
+    let values = [utility::LaneValue {
+        prefill_token: 1.0, output_token: 64.0, ..Default::default()
+    }; REQUEST_LANES];
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    let probe = s.select_plan_with_values(&values, 0.0, 0.0, false).unwrap();
+    assert_eq!(probe.origin, PlanOrigin::RefreshStart(wide));
+    assert_eq!(probe.lanes[0].request, prompt);
+    assert_eq!((probe.token_capacity, probe.lanes[0].tokens), (256, 192));
+    assert_eq!(probe.selection_value_rate(), ValueRate::new(16 * MS, 192.0 + 64.0, 0.0).score);
 }
 
 #[test]
@@ -13435,4 +14472,169 @@ fn paired_snapshot_fills_the_only_copy_shape_even_when_one_row_would_delay_the_s
     complete_timed(&mut s, &plan, fence, 0, true, gpu_time(copy.duration_ns));
     let next = s.select_plan_with_values(&values, 0.0, 0.0, false).unwrap();
     assert_eq!((next.kind, next.batch_capacity, next.lanes.len()), (GraphKind::Decode, 4, 4));
+}
+
+#[test]
+fn paired_prompt_slice_covers_the_snapshot_before_the_second_token() {
+    for cold in [None, Some(GraphKind::Decode), Some(GraphKind::Snapshot)] {
+        let mut s = interactive_engine(4, false);
+        s.prefill_graphs(&[192, 4096]).unwrap();
+        s.policy.checkpoint_extra_work_fraction = 0.0;
+        s.set_stage_decode_batch(Some(4));
+        s.set_stage_prefill_slice(Some(256));
+        let stream = add(&mut s, 1, 192, 256);
+        initialize(&mut s, stream);
+        execute_phase(&mut s, GraphKind::Prefill, stream);
+        let sampled = s.request(stream).unwrap();
+        assert_eq!(sampled.generated_tokens, 1);
+        assert_eq!(sampled.boundary_capture.unwrap().resume, RequestPhase::Decode);
+
+        // Favor prompt work so the slice alone determines when it must yield.
+        let values = [utility::LaneValue {
+            prefill_token: 100.0, output_token: 1.0, ..Default::default()
+        }; REQUEST_LANES];
+        let choose = |s: &RequestScheduler| s.select_plan_with_values(&values, 0.0, 0.0, false).unwrap();
+        for id in 2..=4 {
+            let prompt = add(&mut s, id, 194, 256);
+            initialize(&mut s, prompt);
+        }
+        for _ in 0..2 {
+            let plan = choose(&s);
+            assert_eq!((plan.kind, plan.token_capacity), (GraphKind::Prefill, 192));
+            let fence = Fence(s.submitted.0 + 1);
+            s.commit(&plan, fence).unwrap();
+            s.advance_to(s.now_ns + plan.estimated_duration_ns()).unwrap();
+            complete_timed(&mut s, &plan, fence, 0, true, gpu_time(plan.estimated_duration_ns()));
+        }
+        // A cold graph must remain dispatchable when the slice runs out.
+        if let Some(kind) = cold {
+            set_cost(&mut s, kind, 1, 1, 0);
+        }
+        for (kind, duration) in [(GraphKind::Snapshot, MS / 10), (GraphKind::Decode, 15 * MS)] {
+            assert_eq!(choose(&s).kind, kind);
+            let plan = measured_step(&mut s, duration, 0);
+            assert_eq!((plan.kind, plan.batch_capacity), (kind, 1));
+            if cold == Some(kind) {
+                assert_eq!(plan.origin, PlanOrigin::Discovery);
+            }
+        }
+        assert_eq!(s.request(stream).unwrap().generated_tokens, 2);
+        assert_eq!(choose(&s).kind, GraphKind::Prefill);
+    }
+}
+
+#[test]
+fn paired_prompt_slice_blocks_only_for_a_runnable_copy_that_resumes_plain_decode() {
+    for (paired, balanced, speculative) in [
+        (true, true, false),
+        (true, false, false),
+        (true, true, true),
+        (false, true, false),
+    ] {
+        let mut s = interactive_engine(4, speculative);
+        if !balanced {
+            throughput_only(&mut s);
+        }
+        s.set_stage_decode_batch(paired.then_some(2));
+        s.set_stage_prefill_slice(Some(64));
+        let stream = add(&mut s, 1, 64, 128);
+        initialize(&mut s, stream);
+        execute_phase(&mut s, GraphKind::Prefill, stream);
+        assert_eq!(s.request(stream).unwrap().boundary_capture.unwrap().resume, RequestPhase::Decode);
+        let peer = add(&mut s, 2, 64, 128);
+        initialize(&mut s, peer);
+        execute_phase(&mut s, GraphKind::Prefill, peer);
+        let prompt = add(&mut s, 3, 64, 128);
+        initialize(&mut s, prompt);
+        let offered = |s: &RequestScheduler| {
+            let (values, age, _) = s.lane_values(0);
+            let mut out = Vec::new();
+            s.candidates(&mut out, &values, age);
+            out.iter().any(|c| c.kind.is_prefill() && c.mask == 1 << prompt.slot)
+        };
+        assert_eq!(offered(&s), !paired || !balanced || speculative);
+        let copy = s.phase_plan(GraphKind::Snapshot, Some(stream));
+        s.commit(&copy, Fence(s.submitted.0 + 1)).unwrap();
+        assert!(offered(&s));
+    }
+}
+
+#[test]
+fn paired_prompt_slice_leaves_prompt_work_eligible_during_message_and_terminal_copies() {
+    let mut s = interactive_engine(4, false);
+    s.set_stage_decode_batch(Some(2));
+    s.set_stage_prefill_slice(Some(64));
+    let message = s.admit(RequestSpec {
+        prompt: vec![31; 128], message_boundaries: vec![64], conditioning: vec![],
+        max_new_tokens: 128, grammar_constrained: false, prompt_logprobs: false,
+        growable_output: false, preserve_message_anchor: true,
+    }).unwrap();
+    let terminal = add(&mut s, 2, 64, 1);
+    let peer = add(&mut s, 3, 64, 128);
+    for h in [message, terminal, peer] {
+        initialize(&mut s, h);
+        execute_phase(&mut s, GraphKind::Prefill, h);
+    }
+    assert_eq!(s.request(message).unwrap().boundary_capture.unwrap().resume, RequestPhase::Prefill);
+    assert!(policy::terminal_cleanup(s.request(terminal).unwrap()));
+    let prompt = add(&mut s, 4, 64, 128);
+    initialize(&mut s, prompt);
+    let (values, age, _) = s.lane_values(0);
+    let mut out = Vec::new();
+    s.candidates(&mut out, &values, age);
+    assert!(out.iter().any(|c| c.kind.is_prefill() && c.mask == 1 << prompt.slot));
+}
+
+#[test]
+fn paired_prompt_slice_requires_graphs_for_the_copy_and_its_decode() {
+    for missing in [GraphKind::Snapshot, GraphKind::Decode] {
+        let mut s = interactive_engine(4, false);
+        let mut graphs = super::tests::duration_graphs(4);
+        graphs.retain(|g| g.kind != missing);
+        s.measured_graph_durations(&graphs).unwrap();
+        s.set_stage_decode_batch(Some(2));
+        s.set_stage_prefill_slice(Some(64));
+        let stream = add(&mut s, 1, 64, 128);
+        let peer = add(&mut s, 2, 64, 128);
+        for h in [stream, peer] {
+            initialize(&mut s, h);
+            execute_phase(&mut s, GraphKind::Prefill, h);
+        }
+        assert_eq!(s.request(stream).unwrap().boundary_capture.unwrap().resume, RequestPhase::Decode);
+        let prompt = add(&mut s, 3, 64, 128);
+        initialize(&mut s, prompt);
+        let (values, age, _) = s.lane_values(0);
+        let mut out = Vec::new();
+        s.candidates(&mut out, &values, age);
+        assert!(out.iter().any(|c| c.kind.is_prefill() && c.mask == 1 << prompt.slot));
+    }
+}
+
+#[test]
+fn paired_prompt_slice_serves_new_arrivals_alongside_a_full_decode_batch() {
+    let mut s = interactive_engine(8, false);
+    let incumbents = [1, 2].map(|id| add(&mut s, id, 64, 512));
+    ready(&mut s, &incumbents);
+    let stream = add(&mut s, 3, 64, 512);
+    initialize(&mut s, stream);
+    execute_phase(&mut s, GraphKind::Prefill, stream);
+    s.set_stage_decode_batch(Some(2));
+    s.set_stage_prefill_slice(Some(64));
+    let peer = add(&mut s, 4, 64, 512);
+    initialize(&mut s, peer);
+    execute_phase(&mut s, GraphKind::Prefill, peer);
+    let arrivals = [5, 6].map(|id| add(&mut s, id, 64, 512));
+    let served = |s: &RequestScheduler| {
+        [stream, peer, arrivals[0], arrivals[1]].iter().all(|&h| s.request(h).unwrap().generated_tokens >= 2)
+    };
+    for _ in 0..64 {
+        if served(&s) {
+            break;
+        }
+        step(&mut s, 0);
+    }
+    assert!(served(&s));
+    for h in incumbents {
+        assert!(s.request(h).unwrap().generated_tokens >= 2);
+    }
 }

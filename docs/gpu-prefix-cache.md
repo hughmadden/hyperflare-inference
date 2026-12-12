@@ -58,15 +58,38 @@ uncharged. Earlier complete-message boundaries compete in reverse message order,
 followed by a distinct prompt end, with no capture-count cap or fixed
 per-request snapshot share.
 
+Split and unsplit estimates track whether a lane has complete state. An
+ordinary step at a width with a matching terminal graph defers completion.
+Until a terminal step restores state, only widths with terminal graphs can
+advance. A width with only a terminal graph can run when its useful work
+reaches the protected tail. Among measured graphs of the same kind
+covering the same work, the estimate uses the narrowest width.
+When another ordinary prompt has work left, it can win the narrower
+graph. The estimate then keeps the cost of a wider discovery target
+unknown because dispatch only prunes padding for the same requests.
+
+For a budgeted anchor, the scheduler prices the unsplit interval first,
+then the intervals before and after the proposed cut. It stops at the
+first unknown cost. If competition makes that cost uncertain, the scheduler
+uses the prompt end because the competing prompt could lose the narrower
+graph and leave a split cost above the allowance. If a missing timing stops
+pricing first, a positive fraction retains the interior boundary as a
+best-effort anchor. A zero fraction uses the prompt end in either case.
+
+If an atomic span would prevent a request from restoring complete state
+alone, the estimate prices the terminal graph at each paired width before
+that span.
+The check uses the prompt or conditioned window end because an optional
+checkpoint can lose its storage. A cut at an already required terminal stop
+therefore adds no prefill work.
+
 Extra captures share that request-local work allowance, charging the extra
 predicted prefill time from splitting their enclosing interval plus
 snapshot-copy time. Prefill and snapshot-copy estimates retain measured costs
-after expiry. Unknown prefill or unmeasured snapshot-copy costs exclude prefill
-extras without excluding the anchor: under a nonzero fraction unknown prefill
-retains the last eligible interior message boundary as a best-effort anchor,
-while under zero fraction it falls back to the prompt end. When the fraction is
-positive and snapshot-copy cost is unmeasured, terminal capture permits at most
-one in-flight discovery copy (priced at zero). Productive completed decode earns
+after expiry. Unknown prefill or unmeasured snapshot-copy costs exclude
+prefill extras. When the fraction is positive and snapshot-copy cost is
+unmeasured, terminal capture permits at most one in-flight discovery copy
+(priced at zero). Productive completed decode earns
 the same fraction of measured decode time for a distinct terminal endpoint; a
 coincident prompt and terminal endpoint uses one capture. Mandatory
 conditioned-input state transfers do not charge this allowance, and preemption

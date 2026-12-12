@@ -62,13 +62,23 @@ fn completion_records(scheduler: &RequestScheduler, fence: Fence) -> Vec<Complet
 
 impl Fixture {
     fn new_packed_prefill() -> Self {
+        Self::packed_prefill(tests::STANDARD_PREFILL_CAPACITIES, 768, &[])
+    }
+
+    fn packed_prefill(
+        terminal: &[usize],
+        prompt: usize,
+        spans: &[std::ops::Range<usize>],
+    ) -> Self {
         use crate::execution::{GraphDescriptor, SamplingMode};
 
+        let solo_capacities = |kind| match kind {
+            GraphKind::TerminalPrefill => terminal,
+            _ => tests::STANDARD_PREFILL_CAPACITIES,
+        };
         let mut scheduler = tests::scheduler(2, 64, 16);
-        scheduler.prefill_graphs(&[64, 128, 256, 512]).unwrap();
-        scheduler
-            .terminal_prefill_graphs(&[64, 128, 256, 512])
-            .unwrap();
+        scheduler.prefill_graphs(tests::STANDARD_PREFILL_CAPACITIES).unwrap();
+        scheduler.terminal_prefill_graphs(terminal).unwrap();
         scheduler
             .packed_prefill_graphs(&[
                 (GraphKind::Prefill, 2, 256, 512),
@@ -76,8 +86,11 @@ impl Fixture {
             ])
             .unwrap();
         let mut graphs = tests::duration_graphs(2);
+        graphs.retain(|g| {
+            g.kind != GraphKind::Prefill || tests::STANDARD_PREFILL_CAPACITIES.contains(&g.token_capacity)
+        });
         for kind in [GraphKind::Prefill, GraphKind::TerminalPrefill] {
-            for cap in [64usize, 128, 256, 512] {
+            for &cap in solo_capacities(kind) {
                 if !graphs.iter().any(|g| {
                     g.kind == kind
                         && g.batch_capacity == 1
@@ -119,7 +132,7 @@ impl Fixture {
         }
         scheduler.measured_graph_durations(&graphs).unwrap();
         for kind in [GraphKind::Prefill, GraphKind::TerminalPrefill] {
-            for cap in [64usize, 128, 256, 512] {
+            for &cap in solo_capacities(kind) {
                 let solo = ScheduledStep {
                     draft_tokens: 0,
                     kind,
@@ -152,13 +165,14 @@ impl Fixture {
             };
             scheduler.costs.set_measured(&packed, packed_ns);
         }
-        // 768-token prompts exceed the 512-token single-chunk solo limit so step 1 uses
-        // pipelined non-terminal packed Prefill (barrier = 0) and subsequent steps exercise
-        // feedback-exclusive packed TerminalPrefill (barrier = 1).
         for slot in 0..2 {
-            let mut spec = tests::spec(768, 32);
+            let mut spec = tests::spec(prompt, 32);
             spec.prompt[0] = 200 + slot as u32;
-            assert_eq!(scheduler.admit(spec).unwrap().slot as usize, slot);
+            let handle = scheduler.admit(spec).unwrap();
+            assert_eq!(handle.slot as usize, slot);
+            if slot == 0 && !spans.is_empty() {
+                scheduler.set_prefill_spans(handle, spans).unwrap();
+            }
         }
         for _ in 0..8 {
             if scheduler
@@ -1001,6 +1015,76 @@ fn scheduler_matches_lifecycle_model() {
         visited.len(),
         edges.len()
     );
+}
+
+fn check_packed_survivor(
+    terminal: &[usize],
+    prompt: usize,
+    spans: &[std::ops::Range<usize>],
+    expected: GraphKind,
+) {
+    let mut s = Fixture::packed_prefill(terminal, prompt, spans).scheduler;
+    let packed = s.plan().unwrap();
+    assert_eq!(packed.lanes.len(), 2);
+    let survivor = s.slots[0].request.as_ref().unwrap().handle;
+    let peer = s.slots[1].request.as_ref().unwrap().handle;
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&packed, fence).unwrap();
+    let records = completion_records(&s, fence);
+    s.complete(fence, &records, Default::default()).unwrap();
+    assert_eq!(s.request(survivor).unwrap().consumed_tokens, 256);
+    s.cancel(peer).unwrap();
+
+    // A surviving lane needs a rate even when the only timed width
+    // belongs to the terminal catalog.
+    let request = s.request(survivor).unwrap();
+    let rate = s.service_rates(request).0.expect("dispatchable survivor has measured service");
+    if request.deferred_prefill && terminal == [192] {
+        assert!((rate - 192.0 / 15.0).abs() < 1e-9);
+    }
+    for _ in 0..prompt.div_ceil(64) {
+        let solo = s.plan().expect("the surviving request must make progress alone");
+        assert_eq!(packed.kind, expected);
+        assert_eq!(solo.batch_capacity, 1);
+        assert_eq!(solo.lanes[0].request, survivor);
+        if terminal.is_empty() {
+            assert_eq!(solo.kind, GraphKind::Prefill);
+        }
+        let fence = Fence(s.submitted.0 + 1);
+        s.commit(&solo, fence).unwrap();
+        let records = completion_records(&s, fence);
+        s.complete(fence, &records, Default::default()).unwrap();
+        if s.request(survivor).unwrap().generated_tokens > 0 {
+            break;
+        }
+    }
+    let request = s.request(survivor).unwrap();
+    assert_eq!(request.consumed_tokens, prompt as u64);
+    assert_eq!(request.generated_tokens, 1);
+    assert!(!request.deferred_prefill);
+}
+
+#[test]
+fn packed_prefill_survivor_finishes_after_peer_cancellation() {
+    check_packed_survivor(&[], 768, &[], GraphKind::TerminalPrefill);
+    check_packed_survivor(tests::STANDARD_PREFILL_CAPACITIES, 768, &[], GraphKind::Prefill);
+}
+
+#[test]
+fn packed_prefill_survivor_handles_partial_terminal_catalogs() {
+    // No ordinary 192-wide graph exists. Its terminal variant must leave at most 512 tokens.
+    check_packed_survivor(&[192], 1024, &[], GraphKind::TerminalPrefill);
+    check_packed_survivor(&[192], 960, &[], GraphKind::Prefill);
+    // Paired 64-wide steps can reach a span starting at the tail window, but cannot cross it.
+    check_packed_survivor(&[64], 1024, &[256..512], GraphKind::TerminalPrefill);
+    check_packed_survivor(&[64], 1024, &[512..768], GraphKind::Prefill);
+}
+
+#[test]
+fn solo_prefill_preserves_progress_before_an_atomic_span_after_cancellation() {
+    // After cancellation every solo width stops at 320. The 64-wide
+    // non-terminal graph would leave the 512-token span unreachable.
+    check_packed_survivor(&[64], 1024, &[320..832], GraphKind::TerminalPrefill);
 }
 
 #[test]

@@ -953,6 +953,13 @@ fn deferred_prefill_reservations_match_lifecycle_model() {
     use crate::execution::{GraphDescriptor, SamplingMode};
 
     let mut s = tests::scheduler(2, 64, 3);
+    // From deferred state the 768 cut needs terminal 512 plus ordinary
+    // 256. A quarter of the 21 ms baseline covers the extra 5 ms plus
+    // the cheap 0.1 ms copy, while excluding the initial 10 ms copy.
+    s.configure_policy(PolicyConfig {
+        checkpoint_extra_work_fraction: 0.25,
+        ..Default::default()
+    }).unwrap();
     s.prefill_graphs(&[64, 128, 256, 512]).unwrap();
     s.terminal_prefill_graphs(&[512]).unwrap();
     let mut graphs = tests::duration_graphs(2);

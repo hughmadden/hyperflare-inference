@@ -145,9 +145,11 @@ struct PrefillDiscoveryFit {
 #[derive(Clone, Copy, Default)]
 struct PrefillSlotPlan {
     ready: bool,
+    quote_storage: bool,
     cut: Option<usize>,
     terminal_only: bool,
     fit: Option<Option<PrefillDiscoveryFit>>,
+    prefer_short: Option<bool>,
 }
 
 /// Per-slot memoization of powered speculative survival curves within one pricing pass.
@@ -464,18 +466,8 @@ impl RequestScheduler {
         capacity: usize,
         cut: Option<usize>,
     ) -> usize {
-        let mut end = cut
-            .unwrap_or(request.prompt_tokens)
-            .min(start.saturating_add(capacity))
-            .min(request.prefill_limit());
-        if let Some(span) = request
-            .prefill_spans
-            .iter()
-            .find(|s| s.start < end && end < s.end)
-        {
-            end = span.start;
-        }
-        end.saturating_sub(start)
+        let limit = cut.unwrap_or(request.prompt_tokens).min(request.prefill_limit());
+        Self::prefill_work_within(&request.prefill_spans, start, capacity, limit)
     }
 
     /// Single ascending catalog pass returning `(natural_fit, seed)`:
@@ -588,7 +580,11 @@ impl RequestScheduler {
 
     fn prefill_slot_state(&self, plan: &mut PrefillSlotPlan, request: &LiveRequest, age_price: f64) -> (Option<usize>, bool) {
         if !plan.ready {
-            plan.cut = self.estimated_checkpoint_cut(request);
+            plan.cut = if plan.quote_storage {
+                self.checkpoint_cut(request)
+            } else {
+                self.estimated_checkpoint_cut(request)
+            };
             plan.terminal_only = self.prefill_requires_terminal_completion_for_age(request, plan.cut, age_price);
             plan.ready = true;
         }
@@ -1195,7 +1191,13 @@ impl RequestScheduler {
         ) {
             return None;
         }
-        let mut prefill_plans = [PrefillSlotPlan::default(); REQUEST_LANES];
+        // When solo prefill must wait, only packed successors use these
+        // plans. Quote ready and promoted rows on demand, once per slot
+        // across all packed shapes considered for this prerequisite.
+        let mut prefill_plans = [PrefillSlotPlan {
+            quote_storage: defer_solo_prefill,
+            ..Default::default()
+        }; REQUEST_LANES];
         let mut min_solo_ordinary_seed: Option<usize> = None;
         let mask = first_offers
             .iter()
@@ -1868,7 +1870,7 @@ impl RequestScheduler {
     fn add_prefill_candidate(
         &self, output: &mut Vec<Candidate>, kind: GraphKind, capacity: usize, mask: u64,
         values: &[LaneValue; REQUEST_LANES], age_price: f64,
-        discovery: cost::PrefillDiscoveryAvailability,
+        discovery: cost::PrefillDiscoveryAvailability, interactive: u64,
         prefill_plans: &mut [PrefillSlotPlan; REQUEST_LANES],
     ) {
         let Some(predictor) = self.costs.prefill_entry(kind, capacity) else { return; };
@@ -1885,6 +1887,16 @@ impl RequestScheduler {
             ) else {
                 continue;
             };
+            // Short widths can have a different winning slot. Check this
+            // slot before choosing the winner for an oversized graph.
+            if let Some(limit) = self.prefill_slice_for(slot, interactive) {
+                let short = prefill_plans[slot].prefer_short.get_or_insert_with(|| {
+                    capacity <= limit || self.short_prefill_offer(
+                        r, cut, terminal_only, age_price, discovery, limit,
+                    ).is_some()
+                });
+                if *short && capacity > limit { continue; }
+            }
             let rate = ValueRate::new(slot_ns, self.prefill_lane_value(r, kind, work, values[slot]), age_price);
             if winner.is_none_or(|(best_slot, _, _, best_rate, _)| match rate.compare(best_rate) {
                 std::cmp::Ordering::Greater => true,
@@ -2175,8 +2187,8 @@ impl RequestScheduler {
             .min(r.prefill_limit())
             .min(r.prompt_tokens);
         let end = start.saturating_add(work);
-        let window = self.terminal_prefill_window();
-        !(end >= next_stop || (window > 0 && next_stop.saturating_sub(end) <= window))
+        next_stop.saturating_sub(end) > self.terminal_prefill_window()
+            && self.solo_prefill_reaches_terminal(r, end)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2513,7 +2525,15 @@ impl RequestScheduler {
                     .iter()
                     .any(|c| self.candidate_services_age_priced_lane(c));
         }
-        let mut prefill_plans = [PrefillSlotPlan::default(); REQUEST_LANES];
+        // When a solo fallback must wait, rank packed work using cuts
+        // that fit snapshot storage. An oversized batch then leaves
+        // the other offers in contention.
+        let mut prefill_plans = if defer_solo_prefill && !self.packed_prefill_catalog.is_empty() {
+            self.quoted_prefill_plans(age_price)
+        } else {
+            [PrefillSlotPlan::default(); REQUEST_LANES]
+        };
+        let interactive = std::cell::LazyCell::new(|| self.interactive_prefill_mask());
         for kind in [
             GraphKind::Prefill,
             GraphKind::TerminalPrefill,
@@ -2535,7 +2555,7 @@ impl RequestScheduler {
             if kind.is_prefill() {
                 for &capacity in self.prefill_catalog(kind) {
                     self.add_prefill_candidate(
-                        output, kind, capacity, mask, values, age_price, discovery, &mut prefill_plans,
+                        output, kind, capacity, mask, values, age_price, discovery, *interactive, &mut prefill_plans,
                     );
                 }
             } else if kind == GraphKind::Vision {
@@ -2599,7 +2619,7 @@ impl RequestScheduler {
                 }
                 for &capacity in self.prefill_catalog(kind) {
                     self.add_prefill_candidate(
-                        output, kind, capacity, mask, values, age_price, discovery, &mut prefill_plans,
+                        output, kind, capacity, mask, values, age_price, discovery, *interactive, &mut prefill_plans,
                     );
                 }
             }
@@ -2623,8 +2643,8 @@ impl RequestScheduler {
                 );
             }
         }
-        if let Some(limit) = self.stage_prefill_slice {
-            self.prefer_short_prefills(output, limit, defer_solo_prefill);
+        if defer_solo_prefill {
+            output.retain(|c| !c.kind.is_prefill() || c.batch != 1);
         }
     }
 
@@ -2632,54 +2652,88 @@ impl RequestScheduler {
     // Use the same dispatchable turn for lookahead and direct offers.
     fn paired_decoder_turn_due(&self) -> bool {
         let Some(limit) = self.stage_prefill_slice else { return false };
+        let available = |kind| self.costs.batches(kind).iter().any(|&batch| {
+            self.costs.duration(kind, batch, 1).is_some()
+        });
         self.stage_decode_batch.is_some_and(|cap| cap > 0)
             && self.policy.decode_age_price > 0.0
+            && self.speculative_widths.is_empty()
             && self.slots.iter().filter_map(|slot| slot.request.as_ref()).any(|r| {
-                r.prefill_since_decode >= limit && self.request_kind(r) == Some(GraphKind::Decode) && self.eligible(r)
+                r.prefill_since_decode >= limit
+                    && r.awaiting_decode()
+                    && self.eligible(r)
+                    && (r.phase != RequestPhase::Snapshot || available(GraphKind::Snapshot))
             })
-            && self.costs.batches(GraphKind::Decode).iter().any(|&batch| {
-                self.costs.duration(GraphKind::Decode, batch, 1).is_some()
-            })
+            && available(GraphKind::Decode)
     }
 
-    // Only shrink a cohort that already has a valid smaller offer. A
-    // vision span, checkpoint cut or discovery rule can make the larger
-    // graph its only way forward. Apply this before learning and ordinary
-    // selection so timing refreshes cannot reinsert an oversized offer.
-    fn prefer_short_prefills(&self, output: &mut Vec<Candidate>, limit: usize, defer_solo_prefill: bool) {
-        let plain = |c: &Candidate| c.kind.is_prefill() && c.batch == 1;
-        if defer_solo_prefill {
-            output.retain(|c| !plain(c));
-            return;
-        }
-        let mut sliceable = 0u64;
-        for c in output.iter() {
-            if plain(c) && c.capacity <= limit && c.work > 0 {
-                sliceable |= c.mask;
+    fn interactive_prefill_mask(&self) -> u64 {
+        let Some(limit) = self.stage_prefill_slice else { return 0 };
+        let mut mask = 0;
+        for (slot, entry) in self.slots.iter().enumerate() {
+            let Some(peer) = entry.request.as_ref() else { continue };
+            if peer.paused_for_park || peer.window_snapshot_ready { continue; }
+            if matches!(peer.phase, RequestPhase::Resume | RequestPhase::Decode)
+                || (matches!(peer.phase, RequestPhase::Initialize | RequestPhase::Restore | RequestPhase::Prefill)
+                    && peer.prompt_tokens.saturating_sub(peer.scheduled_consumed as usize) <= limit)
+            {
+                mask |= 1u64 << slot;
             }
         }
-        if sliceable == 0 {
-            return;
-        }
-        let mut interactive = 0u64;
-        for (i, slot) in self.slots.iter().enumerate() {
-            let Some(r) = slot.request.as_ref() else { continue };
-            if r.paused_for_park || r.window_snapshot_ready {
+        mask
+    }
+
+    fn prefill_slice_for(&self, slot: usize, interactive: u64) -> Option<usize> {
+        self.stage_prefill_slice.filter(|_| interactive & !(1u64 << slot) != 0)
+    }
+
+    // Moving a cut can admit a shorter graph even when the winning graph
+    // keeps its kind and useful work. Refresh must skip that oversized shape.
+    fn short_prefill_after_cut_change(
+        &self, request: &LiveRequest, capacity: usize, cut: Option<usize>, age_price: f64,
+        interactive: u64,
+    ) -> Option<(GraphKind, usize, usize)> {
+        let limit = self.prefill_slice_for(request.handle.slot as usize, interactive)?;
+        if capacity <= limit || self.estimated_checkpoint_cut(request) == cut { return None; }
+        let terminal_only = self.prefill_requires_terminal_completion_for_age(request, cut, age_price);
+        self.short_prefill_offer(
+            request, cut, terminal_only, age_price, self.costs.prefill_discovery_availability(), limit,
+        )
+    }
+
+    // A short terminal graph can follow a large ordinary graph in catalog
+    // order. A storage quote can also change which widths are eligible.
+    // Maximize useful work within the slice, breaking ties on less padding.
+    fn short_prefill_offer(
+        &self, request: &LiveRequest, cut: Option<usize>, terminal_only: bool,
+        age_price: f64, discovery: cost::PrefillDiscoveryAvailability, limit: usize,
+    ) -> Option<(GraphKind, usize, usize)> {
+        let mut plan = PrefillSlotPlan { ready: true, cut, terminal_only, ..Default::default() };
+        let mut best = None;
+        for kind in [request.prefill_kind(), GraphKind::TerminalPrefill] {
+            if (kind == GraphKind::Prefill && terminal_only)
+                || (kind == GraphKind::TerminalPrefill && request.prompt_logprobs)
+            {
                 continue;
             }
-            let short = matches!(
-                r.phase,
-                RequestPhase::Initialize | RequestPhase::Restore | RequestPhase::Prefill
-            ) && r.prompt_tokens.saturating_sub(r.scheduled_consumed as usize) <= limit;
-            if short || matches!(r.phase, RequestPhase::Resume | RequestPhase::Decode) {
-                interactive |= 1u64 << i;
+            for &width in self.prefill_catalog(kind) {
+                if width > limit { break; }
+                let work = self.prefill_work_through(request, width, cut);
+                if work == 0 || self.resolve_prefill_kind(request, width, work, cut) != kind {
+                    continue;
+                }
+                if best.is_some_and(|(_, cap, tokens)| work < tokens || (work == tokens && width >= cap)) {
+                    continue;
+                }
+                let Some(predictor) = self.costs.prefill_entry(kind, width) else { continue };
+                if self.prefill_candidate_ns(
+                    &mut plan, request, kind, width, work, age_price, predictor, discovery, &mut None,
+                ).is_some() {
+                    best = Some((kind, width, work));
+                }
             }
         }
-        if interactive != 0 {
-            output.retain(|c| {
-                !plain(c) || c.capacity <= limit || c.mask & sliceable == 0 || interactive & !c.mask == 0
-            });
-        }
+        best
     }
 
     #[cfg(test)]
@@ -2917,6 +2971,7 @@ impl RequestScheduler {
             targets.sort_by_key(|(order, _)| *order);
             let mut best: Option<(u64, cost::Key, Candidate)> = None;
             let mut choices = Vec::new();
+            let interactive = std::cell::LazyCell::new(|| self.interactive_prefill_mask());
             for (order, target) in targets {
                 if best.is_some_and(|(best_order, _, _)| best_order < order) { break; }
                 choices.clear();
@@ -2927,9 +2982,9 @@ impl RequestScheduler {
                 } else {
                     &candidates[..]
                 };
-                choices.extend(eligible.iter().copied().filter(|candidate| {
+                choices.extend(eligible.iter().copied().filter_map(|mut candidate| {
                     if candidate.cost_key() != target {
-                        return false;
+                        return None;
                     }
                     if candidate.kind.is_prefill() && candidate.batch == 1 {
                         let slot = bits(candidate.mask).next().unwrap();
@@ -2939,11 +2994,14 @@ impl RequestScheduler {
                         let terminal_only = self.prefill_requires_terminal_completion_for_age(
                             request, cut, age_price,
                         );
-                        if self.resolve_prefill_kind(request, candidate.capacity, work, cut)
-                            != candidate.kind
+                        if work == 0
+                            || self.resolve_prefill_kind(request, candidate.capacity, work, cut) != candidate.kind
                             || (terminal_only && candidate.kind == GraphKind::Prefill)
+                            || self.short_prefill_after_cut_change(
+                                request, candidate.capacity, cut, age_price, *interactive,
+                            ).is_some()
                         {
-                            return false;
+                            return None;
                         }
                         // Refresh can measure smaller steps. Don't spend a short prompt
                         // or the tail after a checkpoint timing only extra padding.
@@ -2954,8 +3012,19 @@ impl RequestScheduler {
                             if self.prefill_discovery_capacities_for_terminal(
                                 request, catalog, cut, terminal_only,
                             ).is_some_and(|fit| candidate.capacity > fit.natural_fit) {
-                                return false;
+                                return None;
                             }
+                        }
+                        // Refresh measures the specified graph. Price its quoted
+                        // fill before comparing targets with the same priority.
+                        if work != candidate.work {
+                            let ns = self.costs.prefill_duration(
+                                candidate.kind, candidate.capacity, work, request.scheduled_consumed,
+                            )?;
+                            let value = self.prefill_lane_value(request, candidate.kind, work, values[slot]);
+                            candidate.work = work;
+                            candidate.duration_ns = ns;
+                            candidate.rate = ValueRate::new(ns, value, age_price);
                         }
                     } else if candidate.kind.is_prefill() && candidate.batch >= 2 {
                         let non_terminal = self.is_non_terminal_prefill_step(
@@ -2964,6 +3033,8 @@ impl RequestScheduler {
                             candidate.capacity,
                             candidate.packed_token_capacity,
                         );
+                        let lengths = candidate.host_lengths.as_mut()?;
+                        let mut changed = false;
                         let mut total_work = 0usize;
                         for slot in bits(candidate.mask) {
                             let request = self.slots[slot].request.as_ref().unwrap();
@@ -2983,15 +3054,27 @@ impl RequestScheduler {
                                     cut,
                                 )
                             {
-                                return false;
+                                return None;
                             }
+                            changed |= lengths[slot] != work;
+                            lengths[slot] = work;
                             total_work += work;
                         }
                         if total_work > candidate.packed_token_capacity {
-                            return false;
+                            return None;
+                        }
+                        // Packed timing is per graph. A moved cut can change
+                        // a lane's first-output credit even at the same total fill.
+                        if changed {
+                            let value = bits(candidate.mask).map(|slot| {
+                                let request = self.slots[slot].request.as_ref().unwrap();
+                                self.prefill_lane_value(request, candidate.kind, lengths[slot], values[slot])
+                            }).sum();
+                            candidate.work = total_work;
+                            candidate.rate = ValueRate::new(candidate.duration_ns, value, age_price);
                         }
                     }
-                    true
+                    Some(candidate)
                 }));
                 if let Some(candidate) = choices.iter().copied().max_by(compare) {
                     if best.is_none_or(|(_, _, previous)| compare(&candidate, &previous).is_gt()) {
@@ -3096,9 +3179,19 @@ impl RequestScheduler {
                         && self.prefill_requires_terminal_completion_for_age(
                             request, cut, age_price,
                         )));
-            if actual_work != work || kind_changed {
+            let changed = actual_work != work || kind_changed;
+            let short = if !changed && candidate.kind.is_prefill()
+                && self.stage_prefill_slice.is_some_and(|limit| capacity > limit)
+            {
+                self.short_prefill_after_cut_change(
+                    request, capacity, cut, age_price, self.interactive_prefill_mask(),
+                )
+            } else {
+                None
+            };
+            if changed || short.is_some() {
                 if let Some(resized) =
-                    self.resize_prefill(candidate, request, cut, values, age_price)
+                    self.resize_prefill(candidate, request, cut, values, age_price, short)
                 {
                     candidate = resized;
                     origin = if candidate.duration_ns == 0 {
@@ -3184,12 +3277,7 @@ impl RequestScheduler {
         Some(plan)
     }
 
-    fn resize_packed_prefill(
-        &self,
-        candidate: Candidate,
-        values: &[LaneValue; REQUEST_LANES],
-        age_price: f64,
-    ) -> Option<Candidate> {
+    fn quoted_prefill_plans(&self, age_price: f64) -> [PrefillSlotPlan; REQUEST_LANES] {
         let mut quoted_plans = [PrefillSlotPlan::default(); REQUEST_LANES];
         for (slot, entry) in self.slots.iter().enumerate() {
             let Some(request) = entry.request.as_ref() else {
@@ -3208,9 +3296,20 @@ impl RequestScheduler {
                 terminal_only: self.prefill_requires_terminal_completion_for_age(
                     request, cut, age_price,
                 ),
-                fit: None,
+                ..Default::default()
             };
         }
+        quoted_plans
+    }
+
+    fn resize_packed_prefill(
+        &self,
+        candidate: Candidate,
+        values: &[LaneValue; REQUEST_LANES],
+        age_price: f64,
+    ) -> Option<Candidate> {
+        let mut quoted_plans = self.quoted_prefill_plans(age_price);
+        let interactive = self.interactive_prefill_mask();
         let discovery = self.costs.prefill_discovery_availability();
         let mut solo = Vec::new();
         for kind in [GraphKind::Prefill, GraphKind::TerminalPrefill] {
@@ -3223,6 +3322,7 @@ impl RequestScheduler {
                     values,
                     age_price,
                     discovery,
+                    interactive,
                     &mut quoted_plans,
                 );
             }
@@ -3253,6 +3353,9 @@ impl RequestScheduler {
         {
             return Some(best);
         }
+        if self.paired_decoder_turn_due() {
+            return None;
+        }
         let solo_retained = self.prune_padding(&mut solo);
         solo[..solo_retained]
             .iter()
@@ -3267,6 +3370,7 @@ impl RequestScheduler {
         cut: Option<usize>,
         values: &[LaneValue; REQUEST_LANES],
         age_price: f64,
+        short: Option<(GraphKind, usize, usize)>,
     ) -> Option<Candidate> {
         let mixed = candidate.kind == GraphKind::Mixed;
         let (kind, capacity, prefill, work) = if mixed {
@@ -3276,6 +3380,8 @@ impl RequestScheduler {
             let work = self.prefill_work_through(request, catalog.clone().max()?, cut);
             let prefill = catalog.filter(|&capacity| capacity >= work).min()?;
             (candidate.kind, candidate.capacity, prefill, work)
+        } else if let Some((kind, capacity, work)) = short {
+            (kind, capacity, 0, work)
         } else {
             let terminal_only =
                 self.prefill_requires_terminal_completion_for_age(request, cut, age_price);
@@ -3291,6 +3397,14 @@ impl RequestScheduler {
             let work = self.prefill_work_through(request, max_capacity, cut);
             let capacity = *catalog.iter().find(|&&capacity| capacity >= work)?;
             let kind = self.resolve_prefill_kind(request, capacity, work, cut);
+            let short = self.prefill_slice_for(request.handle.slot as usize, self.interactive_prefill_mask())
+                .filter(|&limit| capacity > limit)
+                .and_then(|limit| {
+                    self.short_prefill_offer(
+                        request, cut, terminal_only, age_price, self.costs.prefill_discovery_availability(), limit,
+                    )
+                });
+            let (kind, capacity, work) = short.unwrap_or((kind, capacity, work));
             (kind, capacity, 0, work)
         };
         let duration_ns = if mixed {
@@ -3440,9 +3554,10 @@ impl RequestScheduler {
         let defer_solo_prefill = self.paired_decoder_turn_due();
         if kind.is_prefill() {
             let mut prefill_plans = [PrefillSlotPlan::default(); REQUEST_LANES];
+            let interactive = self.interactive_prefill_mask();
             for &capacity in self.prefill_catalog(kind) {
                 self.add_prefill_candidate(
-                    &mut candidates, kind, capacity, mask, &values, age_price, discovery, &mut prefill_plans,
+                    &mut candidates, kind, capacity, mask, &values, age_price, discovery, interactive, &mut prefill_plans,
                 );
             }
         } else {

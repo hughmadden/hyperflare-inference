@@ -148,7 +148,10 @@ clears `prefill_rate`, and leaves equal or downward transitions unchanged
 (later decode timing/acceptance updates leave physical prices intact until
 service occurs). Prefill normalizers read only the eligible prefill catalog
 (`PREFILL`, `TERMINAL_PREFILL`, `SCORED_PREFILL`), excluding `MIXED` for
-`prompt_logprobs` and `deferred_prefill` requests.
+`prompt_logprobs` and `deferred_prefill` requests. The rate calculation
+includes widths unique to the terminal catalog when the prompt can
+use them. This lets a surviving lane keep earning service after
+another member of a packed batch cancels.
 
 When active decoders are under-batched relative to the measured decode catalog
 and queued prefills can enter decode (`max_new_tokens > 1`, not
@@ -217,24 +220,48 @@ same kind, cohort, prefill row, and logical prefixes (plus `D` for speculative
 and prompt work for mixed), keeping dominated candidates only in the tail for
 timing refresh.
 
-Prefill planning predicts checkpoint-cut work without quoting storage (estimate
-and quote selections cache separately per planning scope, reusing entries with
-non-anchor cuts or unreached guarded/charged/spent anchors); submission quotes
-storage for the winning row. If storage shortage changes quoted work, mixed
+Prefill planning normally estimates checkpoint cuts before quoting storage
+for the winning row. When a [paired stage](layer-pipeline.md) defers
+single-request prefill and the core provides packed graphs, the scheduler
+quotes eligible text rows before ranking them. To value a prerequisite
+such as initialization, the scheduler also quotes the rows it would make
+ready and their potential partners. If a lost checkpoint cut pushes the
+combined work over the packed token budget, that pair contributes no
+value to the prerequisite.
+
+When another interactive request needs service, the paired scheduler checks
+each slot for a legal single-request graph within the configured slice before
+choosing a winner at each width. Losing a short graph to another slot does
+not qualify a request for a wider graph. If storage moves a checkpoint cut,
+the scheduler rechecks the slice for direct and packed-to-single selection,
+even when the selected graph would perform the same work. A legal short
+graph also rules out refreshing an oversized graph for that request.
+An atomic span or a required terminal graph can still need a wider replay.
+
+Each planning scope caches estimates and quotes separately, reusing entries
+with non-anchor cuts or unreached guarded, charged or spent anchors.
+If storage shortage changes quoted work, mixed
 plans and pure prefills with `age_price == 0` or required terminal completion
-advance toward the cut up to catalog max, while age-priced non-terminal prefills
-cap growth at the winning capacity; both pick the smallest eligible capacity
+advance toward the cut up to the applicable catalog or slice limit. Age-priced
+non-terminal prefills cap growth at the winning capacity. Both pick the smallest eligible capacity
 (restricting `deferred_prefill` to `TERMINAL_PREFILL`) and recompute duration/value
-(mixed resizes only prompt capacity; unavailable lookups, refresh, and discovery
-keep capacity and clip work). Atomic spans, feature windows, and prompt length
+(mixed resizes only prompt capacity). A funded prefill refresh keeps its
+graph and prices the quoted work before comparing equally urgent targets.
+For packed graphs the scheduler checks every lane and the aggregate token
+budget. It prices each lane at its quoted length and retains the measured
+graph duration. Atomic spans, feature windows, and prompt length
 bound logical work. When `TERMINAL_PREFILL` covers a subset of aligned prefill
 capacities, the tail-protection window is the largest ordinary `PREFILL`
 capacity absent from `TERMINAL_PREFILL`. On terminal-catalog capacities,
 `TERMINAL_PREFILL` runs at prompt completion, checkpoint cuts, conditioned-window
-boundaries, and penultimate chunks leaving `<=` tail-protection window; earlier
-chunks run `PREFILL` and set `deferred_prefill` until a `TERMINAL_PREFILL`
-completes (excluding `MIXED` and non-terminal-catalog capacities and suppressing
-checkpoints/early retirement). Under active age-priced streams, prompts fitting
+boundaries, and penultimate chunks leaving at most the tail-protection window.
+An earlier `PREFILL` at a paired width sets `deferred_prefill` until
+`TERMINAL_PREFILL` completes. This excludes `MIXED` and ordinary widths
+without terminal graphs and suppresses checkpoints and early retirement.
+Solo and packed steps may defer only when each lane can restore complete
+state alone. If an atomic span prevents that continuation, Helios offers
+the paired solo terminal graph before comparing slice widths or padding.
+Under active age-priced streams, prompts fitting
 the largest terminal capacity still allow non-terminal `PREFILL` chunks leaving
 more than the tail-protection window; cut budgeting uses separate non-terminal
 and terminal durations (with sibling fallback).
@@ -408,20 +435,28 @@ score; `commit` verifies ownership, epochs, resources, and feedback
 dependencies without rerunning selection. Cancellation stops selection
 immediately while pinning pages and slots through the last submitted fence.
 
-The transport has two frame slots. Ordinary decode, complete speculative
-generation, and consecutive nonterminal `PREFILL` chunks may fill both only
-when neither reaching prompt completion/conditioned-window limit nor arming or
-landing on a checkpoint cut, and only with no active age-priced stream so
-decoders re-compete after every prefill chunk. `RequestScheduler` separates
+The transport has two frame slots. Ordinary decode and complete speculative
+generation can use both slots. Consecutive nonterminal `PREFILL` chunks can
+overlap if neither reaches prompt completion or a conditioned-window limit,
+arms a checkpoint or lands on a checkpoint cut. An active age-priced stream
+normally requires the scheduler to reconsider decode after each chunk.
+The [paired pipeline](layer-pipeline.md) can overlap two independent middle
+chunks while an eligible decoder competes. Both widths must fit the configured
+slice together, and the second must fit each waiting stream's remaining
+allowance. The same bounds apply when only streams awaiting a snapshot
+before decode remain.
+
+`RequestScheduler` separates
 empty-queue admission (`plan_requires_empty_queue`) from trailing feedback
 barriers (`plan_requires_feedback`): `TERMINAL_PREFILL` and sampling `PREFILL`
 tail chunks still set `requires_feedback = true` so nothing can follow them
 until completion, but may chain behind a preceding non-feedback `PREFILL` chunk
-when no age-priced stream, grammar constraint, prompt-logprobs barrier,
-already-armed checkpoint capture, completion input, probe, or stale cost barrier
-is active. Armed checkpoint captures record their arming fence so completing an
-earlier pipelined `PREFILL` chunk preserves captures armed for a chained tail
-chunk (while still releasing unconsumed captures whose fence has completed).
+when no age-priced stream, snapshot waiter with a slice, grammar constraint,
+prompt-logprobs barrier, already-armed checkpoint capture, completion input,
+probe, or stale cost barrier is active. Armed checkpoint captures record
+their arming fence. Completing an earlier pipelined `PREFILL` chunk preserves
+captures armed for a chained tail chunk and releases unconsumed captures
+whose fence has completed.
 `SCORED_PREFILL`, `MIXED`, `RESUME`, `VISION`, `DIFFUSION_ENCODE`,
 `DIFFUSION_DECODE`, any graph declaring `ExecutionGraph.output_bindings`, state
 ops, unknown/stale costs, grammar, copy-only proposals, host-fed pending

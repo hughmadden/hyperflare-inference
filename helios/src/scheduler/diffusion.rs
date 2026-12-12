@@ -824,6 +824,8 @@ impl RequestScheduler {
             prefill_catalog: Vec::new(),
             terminal_prefill_catalog: Vec::new(),
             terminal_prefill_window: 0,
+            widest_paired_prefill: None,
+            terminal_only_widths: Vec::new(),
             scored_prefill_catalog: Vec::new(),
             packed_prefill_catalog: Vec::new(),
             mixed_catalog: Vec::new(),

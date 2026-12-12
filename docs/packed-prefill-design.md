@@ -128,6 +128,16 @@ change.
   interpolation/upward-secant extrapolation guard as solo prefill shapes (using
   aggregate token capacity `P`), preventing an unmeasured large packed replay
   from stalling active decoders before prefill timing is known.
+- A packed `Prefill` with a matching `TerminalPrefill` shape defers
+  continuation state. Each lane must be able to restore it alone if every
+  peer cancels. A solo terminal graph at the maximum chunk size covers all
+  legal spans. For smaller catalogs, solo widths with both graph kinds can
+  advance to the first atomic span wider than any paired width. From there,
+  or from the packed endpoint if no widths pair, the widest solo terminal
+  graph must reach the prompt's tail window without splitting a span.
+  Helios checks the full prompt because optional checkpoint cuts can disappear.
+  Packed `TerminalPrefill` and ordinary solo `Prefill` remain available when
+  no solo terminal graph exists.
 - KV page reservation, continuation state-row reservation, prefix-cache lookup,
   preemption, and partial cancellation apply identically across every
   participating lane and every supported cache scheme.

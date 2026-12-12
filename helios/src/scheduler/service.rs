@@ -338,12 +338,14 @@ impl RequestScheduler {
         let mut token_rate = 0.0f64;
         let mut delivery_rate = 0.0f64;
         let prefill = request.consumed_tokens < request.prompt_tokens as u64;
-        // A prefill stops at the same estimated cut whatever capacity is tried, so it is
-        // selected once here rather than once per capacity and mixed shape.
-        let cut = if prefill {
-            self.estimated_checkpoint_cut(request)
-        } else {
+        // Select one cut for every width. A terminal-only width can
+        // disappear entirely when a checkpoint loses its storage.
+        let cut = if !prefill {
             None
+        } else if !request.prompt_logprobs && !self.terminal_only_widths.is_empty() {
+            self.checkpoint_cut(request)
+        } else {
+            self.estimated_checkpoint_cut(request)
         };
         let mut consider = |kind, batch, capacity, tokens: f64, delivery: bool| {
             let ns = if kind == GraphKind::Speculative {
@@ -374,14 +376,23 @@ impl RequestScheduler {
             } else {
                 self.prefill_requires_terminal_completion_from(request, start, cut)
             };
-            for &capacity in catalog {
+            // The ordinary catalog covers paired widths. A terminal
+            // graph can also be the only way to finish a deferred lane.
+            let extra = if request.prompt_logprobs {
+                &[][..]
+            } else {
+                self.terminal_only_widths.as_slice()
+            };
+            let widths = catalog.iter().map(|&n| (n, false))
+                .chain(extra.iter().map(|&n| (n, true)));
+            for (capacity, needs_terminal) in widths {
                 let work = self.prefill_work_from(request, start, capacity, cut);
                 if work == 0 {
                     continue;
                 }
                 let first_output = start + work == request.prompt_tokens;
                 let kind = self.resolve_prefill_kind_from(request, start, capacity, work, cut);
-                if terminal_only && kind == GraphKind::Prefill {
+                if (terminal_only || needs_terminal) && kind == GraphKind::Prefill {
                     continue;
                 }
                 if let Some(ns) = self

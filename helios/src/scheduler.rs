@@ -340,6 +340,12 @@ impl LiveRequest {
         self.checkpoints.clone()
     }
 
+    fn awaiting_decode(&self) -> bool {
+        self.phase == RequestPhase::Decode
+            || (self.phase == RequestPhase::Snapshot
+                && self.boundary_capture.is_some_and(|capture| capture.resume == RequestPhase::Decode))
+    }
+
     fn prefill_kind(&self) -> GraphKind {
         if self.prompt_logprobs { GraphKind::ScoredPrefill } else { GraphKind::Prefill }
     }
@@ -856,6 +862,8 @@ pub struct RequestScheduler {
     prefill_catalog: Vec<usize>,
     terminal_prefill_catalog: Vec<usize>,
     terminal_prefill_window: usize,
+    widest_paired_prefill: Option<usize>,
+    terminal_only_widths: Vec<usize>,
     scored_prefill_catalog: Vec<usize>,
     packed_prefill_catalog: Vec<(GraphKind, usize, usize, usize)>,
     mixed_catalog: Vec<(usize, usize, usize)>,
@@ -971,6 +979,8 @@ impl RequestScheduler {
             prefill_catalog: prefill_capacities(limits.prefill_chunk_size).collect(),
             terminal_prefill_catalog: Vec::new(),
             terminal_prefill_window: 0,
+            widest_paired_prefill: None,
+            terminal_only_widths: Vec::new(),
             scored_prefill_catalog: Vec::new(),
             packed_prefill_catalog: Vec::new(),
             mixed_catalog: Vec::new(),
@@ -1025,7 +1035,7 @@ impl RequestScheduler {
             );
         }
         self.prefill_catalog = catalog;
-        self.recompute_terminal_prefill_window();
+        self.recompute_terminal_prefill_geometry();
         Ok(())
     }
 
@@ -1060,7 +1070,7 @@ impl RequestScheduler {
             );
         }
         self.terminal_prefill_catalog = catalog;
-        self.recompute_terminal_prefill_window();
+        self.recompute_terminal_prefill_geometry();
         Ok(())
     }
 
@@ -1095,17 +1105,74 @@ impl RequestScheduler {
         Ok(())
     }
 
-    fn recompute_terminal_prefill_window(&mut self) {
-        self.terminal_prefill_window = if self.terminal_prefill_catalog.is_empty() {
-            0
-        } else {
-            self.prefill_catalog
-                .iter()
-                .copied()
-                .filter(|capacity| self.terminal_prefill_catalog.binary_search(capacity).is_err())
-                .max()
-                .unwrap_or(0)
+    fn recompute_terminal_prefill_geometry(&mut self) {
+        self.terminal_prefill_window = 0;
+        self.widest_paired_prefill = None;
+        self.terminal_only_widths.clear();
+        if self.terminal_prefill_catalog.is_empty() {
+            return;
+        }
+        // Both catalogs are sorted and fixed before admission.
+        self.terminal_only_widths.extend(
+            self.terminal_prefill_catalog.iter().copied()
+                .filter(|width| self.prefill_catalog.binary_search(width).is_err()),
+        );
+        for &width in &self.prefill_catalog {
+            if self.terminal_prefill_catalog.binary_search(&width).is_ok() {
+                self.widest_paired_prefill = Some(width);
+            } else {
+                self.terminal_prefill_window = width;
+            }
+        }
+    }
+
+    fn prefill_work_within(
+        spans: &[std::ops::Range<usize>],
+        start: usize,
+        capacity: usize,
+        limit: usize,
+    ) -> usize {
+        let mut end = start.saturating_add(capacity).min(limit);
+        if let Some(span) = spans.iter().find(|s| s.start < end && end < s.end) {
+            end = span.start;
+        }
+        end.saturating_sub(start)
+    }
+
+    /// A deferred lane must be able to restore complete state without peers.
+    fn solo_prefill_reaches_terminal(&self, request: &LiveRequest, end: usize) -> bool {
+        self.solo_prefill_reaches_terminal_in(
+            &request.prefill_spans,
+            end,
+            request.prefill_limit().min(request.prompt_tokens),
+        )
+    }
+
+    fn solo_prefill_reaches_terminal_in(
+        &self,
+        spans: &[std::ops::Range<usize>],
+        end: usize,
+        limit: usize,
+    ) -> bool {
+        let Some(&terminal) = self.terminal_prefill_catalog.last() else {
+            return false;
         };
+        if terminal == self.limits.prefill_chunk_size {
+            return true;
+        }
+        // Paired solo widths can advance until the first span none can cross.
+        let blocked = if let Some(width) = self.widest_paired_prefill {
+            let Some(span) = spans.iter().find(|s| s.start >= end && s.len() > width) else {
+                return true;
+            };
+            span.start
+        } else {
+            end
+        };
+        // Optional checkpoint cuts may disappear. Require the widest solo
+        // terminal to reach the tail of the prompt or its conditioned window.
+        let work = Self::prefill_work_within(spans, blocked, terminal, limit);
+        limit.saturating_sub(blocked + work) <= self.terminal_prefill_window
     }
 
     pub(super) fn is_non_terminal_prefill(&self, kind: GraphKind, capacity: usize) -> bool {
@@ -1168,8 +1235,12 @@ impl RequestScheduler {
             .min(request.prompt_tokens);
         let end = start.saturating_add(work);
         let window = self.terminal_prefill_window();
-        let needs_terminal =
-            end >= next_stop || (window > 0 && next_stop.saturating_sub(end) <= window);
+        // A paired solo step must restore complete state before an
+        // unreachable span, even if a wider graph offers the same work.
+        let needs_terminal = next_stop.saturating_sub(end) <= window
+            || (!request.prefill_spans.is_empty()
+                && self.prefill_catalog.binary_search(&capacity).is_ok()
+                && !self.solo_prefill_reaches_terminal(request, end));
         if self.terminal_prefill_catalog.binary_search(&capacity).is_err() {
             return if request.deferred_prefill {
                 GraphKind::TerminalPrefill
@@ -1510,6 +1581,19 @@ impl RequestScheduler {
         plan.lanes.iter().fold(0, |mask, lane| mask | (1u64 << lane.request.slot))
     }
 
+    // A stream waiting for its prompt snapshot keeps its slice even
+    // if the last runnable decoder cancels between submissions.
+    fn prefill_has_competition(&self) -> bool {
+        self.has_active_age_priced_stream()
+            || (self.stage_prefill_slice.is_some()
+                && self.stage_decode_batch.is_some_and(|cap| cap > 0)
+                && self.policy.decode_age_price > 0.0
+                && self.speculative_widths.is_empty()
+                && self.slots.iter()
+                    .filter_map(|slot| slot.request.as_ref())
+                    .any(LiveRequest::awaiting_decode))
+    }
+
     // A middle chunk may compete with an eligible decoder. If every
     // decoder is waiting for its sample, wait for a completion first.
     // Otherwise the prompt wins by default after each decode.
@@ -1517,31 +1601,54 @@ impl RequestScheduler {
         if self.stage_decode_batch.is_none() {
             return false;
         }
+        let mut has_decoder = false;
         let mut ready = false;
+        let mut prior_allowance = None;
         if let Some(prior) = self.submissions.values().next() {
             let Some(previous) = prior.as_text() else { return false };
-            let pending = self.stage_decode_slots(&previous.step);
-            if self.submissions.len() != 1
-                || prior.blocks_following
-                || pending == 0
-                || plan.lanes.iter().any(|lane| pending & (1u64 << lane.request.slot) != 0)
-            {
+            if self.submissions.len() != 1 || prior.blocks_following {
                 return false;
+            }
+            if previous.kind == GraphKind::Prefill {
+                // Only independent middle chunks can share a slice. Reserve
+                // room for the second graph before checking each stream's
+                // charge, which already includes the first submitted width.
+                let Some(room) = self.stage_prefill_slice.and_then(|n| n.checked_sub(plan.token_capacity))
+                else { return false };
+                let ([first], [second]) = (previous.lanes.as_slice(), plan.lanes.as_slice())
+                else { return false };
+                if !self.speculative_widths.is_empty()
+                    || previous.batch_capacity != 1 || plan.batch_capacity != 1
+                    || first.request.slot == second.request.slot || previous.token_capacity > room
+                {
+                    return false;
+                }
+                prior_allowance = Some(room);
+            } else {
+                let pending = self.stage_decode_slots(&previous.step);
+                if pending == 0 || plan.lanes.iter().any(|lane| pending & (1u64 << lane.request.slot) != 0) {
+                    return false;
+                }
             }
         }
         for request in self.slots.iter().filter_map(|slot| slot.request.as_ref()) {
+            if prior_allowance.is_some_and(|room| request.awaiting_decode() && request.prefill_since_decode > room) {
+                return false;
+            }
             if request.phase == RequestPhase::Resume || policy::terminal_cleanup(request) {
                 return false;
             }
-            if !ready && request.phase == RequestPhase::Decode && self.eligible(request) {
-                ready = true;
+            if request.phase == RequestPhase::Decode {
+                has_decoder = true;
+                ready = ready || self.eligible(request);
             }
         }
-        ready
+        // Snapshot waiters alone can share the slice without a runnable decoder.
+        !has_decoder || ready
     }
 
     fn prefill_step_requires_feedback(&self, plan: &ScheduledPlan) -> bool {
-        if self.has_active_age_priced_stream() && !self.paired_prefill_can_overlap_decode(plan) {
+        if self.prefill_has_competition() && !self.paired_prefill_can_overlap_decode(plan) {
             return true;
         }
         if plan
@@ -1584,8 +1691,9 @@ impl RequestScheduler {
     ///
     /// `TerminalPrefill` and sampling `Prefill` tail chunks still set `requires_feedback = true`
     /// so nothing can follow them until completion, but may overlap H2D/Engram preparation
-    /// behind a preceding non-feedback `Prefill` chunk when no age-priced stream, grammar,
-    /// checkpoint capture, logprob, completion input, probe, or stale cost barrier is active.
+    /// behind a preceding non-feedback `Prefill` chunk when no age-priced stream, snapshot
+    /// waiter with a slice, grammar, checkpoint capture, logprob, completion input, probe,
+    /// or stale cost barrier is active.
     pub fn plan_requires_empty_queue(&self, plan: &ScheduledPlan) -> bool {
         let geometry = (
             plan.kind,
@@ -1601,7 +1709,7 @@ impl RequestScheduler {
                     sub.as_text()
                         .is_some_and(|step| step.kind == GraphKind::Prefill && !sub.blocks_following)
                 })
-                    || self.has_active_age_priced_stream()
+                    || self.prefill_has_competition()
                     || self
                         .capabilities
                         .completion_inputs
@@ -3978,10 +4086,10 @@ impl RequestScheduler {
         self.submitted = fence;
         self.refresh.commit(origin, fence, step);
         if self.stage_prefill_slice.is_some() && self.stage_decode_batch.is_some() && step.kind.is_prefill() {
-            // Count occupied graph slots, including padding. When the scheduler
-            // splits a decode, only the streams in that batch get a new slice.
+            // Charge each waiting stream the graph's per-request width,
+            // including padding. A packed prefill counts once per graph.
             for r in self.slots.iter_mut().filter_map(|slot| slot.request.as_mut()) {
-                if r.phase == RequestPhase::Decode {
+                if r.awaiting_decode() {
                     r.prefill_since_decode = r.prefill_since_decode.saturating_add(step.token_capacity);
                 }
             }

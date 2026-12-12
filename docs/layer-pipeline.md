@@ -79,13 +79,22 @@ keep the usual scheduling policy.
 
 With balanced scheduling and `--stage-decode-batch`, short prompts
 share the slice. The scheduler counts prompt work separately for
-each stream. Once prompt graphs have used at least N token slots
-since a stream's last decode, that stream gets a turn before another
-chunk if it can decode. Serving one half of a split batch leaves the
-other half's count intact. A 128-token slice can accommodate two 64-token graphs.
-A single 128-token graph with only 80 useful tokens also uses up that
-slice. If all decoders are waiting for samples, prompt work stays
-eligible. Initialization and checkpoint operations can still run.
+each stream from its first sample. Prompt graphs count even while the
+stream waits for a snapshot that resumes decode. Once those graphs have
+used at least N token slots, the scheduler defers single-request prefill
+while the stream can run its snapshot or decode. A decode resets the
+count only for the streams it serves. Serving one half of a split batch
+leaves the other half's count intact.
+
+Each graph counts once at its per-request width, including padding.
+A 128-token slice can accommodate two 64-token graphs. A 128-token
+graph with only 80 useful tokens uses the full slice. So does a packed
+graph with two 128-token lanes. While single-request prefill waits,
+the scheduler checks snapshot storage before ranking packed work.
+If the batch no longer fits, other eligible graphs can run.
+
+If all decoders are waiting for samples, prompt work stays eligible.
+Initialization and checkpoint operations can still run.
 While a decoder is due, the scheduler gives those operations no
 immediate credit for a single-request prefill that must wait.
 
@@ -104,6 +113,15 @@ its sample, the scheduler waits for the next completion before choosing
 a prompt chunk. This gives short requests a chance to compete between
 chunks. The prompt must need no sample or checkpoint feedback. The
 scheduler waits if a slot needs cleanup or a request is resuming.
+
+With balanced scheduling, a decode cap and a slice, two middle chunks
+for different requests can overlap while an eligible decoder competes
+or only streams awaiting a snapshot before decode remain. Both graph
+widths must fit in the slice together, including padding. The second
+width must also fit the unused allowance of every waiting stream, even
+if the last runnable decoder cancels. Otherwise the scheduler waits for
+the preceding chunk to complete before reconsidering prompt work.
+
 Slot generations invalidate discarded samples. Both groups complete a
 page migration before either receives the next frame. A disagreement halts both stages. The link
 supports plain prefill, terminal prefill, decode, vision and checkpoint
