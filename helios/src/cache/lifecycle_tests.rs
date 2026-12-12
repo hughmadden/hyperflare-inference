@@ -78,6 +78,7 @@ impl Fixture {
                                 accessed: node.accessed,
                                 role: node.role,
                                 reused: node.reused,
+                                direct_hit: node.direct_hit,
                                 prefill_ns: node.prefill_ns,
                                 snapshot_backing_pages: node.snapshot_backing_pages,
                                 host_restore_ns: node.host_restore_ns,

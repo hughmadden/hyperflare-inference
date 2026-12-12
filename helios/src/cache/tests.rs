@@ -1968,3 +1968,94 @@ fn gdsf_eviction_accounts_for_aliased_snapshot_backing_and_compaction_prefill_tr
     assert_eq!(cache.checkpoint(child).unwrap().prefill_ns(), 45_000_000);
     assert!(cache.checkpoint(long_recurrent).is_ok());
 }
+
+#[test]
+fn snapshot_pressure_keeps_a_reused_branch_point_ahead_of_a_short_scan() {
+    let mut cache = cache();
+    let shared = history(4, 0);
+    let mut left = shared.clone();
+    left.append(&[900; 64], &[]).unwrap();
+    let mut right = shared.clone();
+    right.append(&[901; 64], &[]).unwrap();
+    let cold = cache
+        .publish_with_retention(
+            &history(1, 3000),
+            &proposal(None, 64, &[0], 0, 0),
+            RetentionRole::Anchor,
+            1,
+        )
+        .unwrap()
+        .id();
+    let parent = cache
+        .publish_with_retention(
+            &shared,
+            &proposal(None, 256, &[1, 2, 3, 4], 1, 0),
+            RetentionRole::Anchor,
+            2,
+        )
+        .unwrap()
+        .id();
+    cache.touch_hit(parent, 3).unwrap();
+    let tip = cache
+        .publish_with_retention(
+            &left,
+            &proposal(Some(parent), 320, &[5], 2, 0),
+            RetentionRole::Anchor,
+            3,
+        )
+        .unwrap()
+        .id();
+    cache.pin(tip).unwrap();
+    let report = cache.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 1,
+    });
+    assert_eq!(report.retired[0].checkpoint, cold);
+    assert_eq!(cache.lookup(&right).unwrap().checkpoint, Some(parent));
+    assert_eq!(cache.lookup(&left).unwrap().checkpoint, Some(tip));
+
+    // A direct hit on the extension is evidence that this conversation moved on.
+    cache.touch_hit(tip, 4).unwrap();
+    let before = cache.inflation_l;
+    let report = cache.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 1,
+    });
+    assert_eq!(report.retired[0].checkpoint, parent);
+    assert_eq!(cache.inflation_l, before);
+    assert_eq!(cache.lookup(&left).unwrap().checkpoint, Some(tip));
+    assert_eq!(
+        cache.page_chain(tip).unwrap(),
+        (1..=5).map(PageId).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_fast_host_copy_can_make_a_reused_anchor_the_cheapest_victim() {
+    let mut cache = cache();
+    let history = history(3, 0);
+    let root = cache
+        .publish_with_retention(
+            &history,
+            &proposal(None, 128, &[0, 1], 0, 0),
+            RetentionRole::Anchor,
+            1,
+        )
+        .unwrap()
+        .id();
+    cache.touch_hit(root, 2).unwrap();
+    let child = cache
+        .publish_with_retention(
+            &history,
+            &proposal(Some(root), 192, &[2], 1, 0),
+            RetentionRole::Anchor,
+            2,
+        )
+        .unwrap()
+        .id();
+    assert_eq!(cache.eviction_candidate(None, false), Some(child));
+    cache.set_host_restore_ns(root, Some(1_000));
+    assert_eq!(cache.eviction_candidate(None, false), Some(root));
+    cache.clear_host_restore_hints();
+    assert_eq!(cache.eviction_candidate(None, false), Some(child));
+}

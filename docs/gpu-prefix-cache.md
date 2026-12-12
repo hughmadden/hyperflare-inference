@@ -159,10 +159,17 @@ single-child ancestor compaction (clamped to at least 1, using exact unblocked
 backing counts under snapshot-alias pressure and configured
 `snapshot_backing_pages` otherwise). Role-preserving single-child interior
 compactions (`child.role >= ancestor.role`, or any `Endpoint` interior
-compaction) have priority `0`; all other candidates have priority
+compaction) usually have priority `0`. One exception protects a branch point.
+After a direct hit on an anchor, a sibling prompt can reuse the anchor but
+cannot use its extension. Until the only child gets a direct hit of its own,
+the parent retains its usual priority. Inheriting the parent's reuse weight
+does not count as a direct hit. This affects victim order only. The parent
+remains eligible for compaction under the same capture budget.
+
+All candidates with a nonzero miss cost have priority
 `clock_base_l + (reuse_multiplier * miss_cost_ns) / freed_pages`. Publishing,
 reuse hits, and completion refreshes latch `clock_base_l` to `inflation_l`.
-Retiring a ready leaf or a non-zero-cost (role-destroying) ancestor compaction
+Retiring a ready leaf or compacting an ancestor with a nonzero miss cost
 advances `inflation_l` to at least the retired candidate's priority so abandoned
 entries age out smoothly under cache pressure without a sticky demotion cliff;
 cost-zero role-preserving interior compactions do not advance `inflation_l`.

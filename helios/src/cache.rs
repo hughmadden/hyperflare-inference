@@ -98,6 +98,8 @@ pub struct Checkpoint {
     accessed: u64,
     role: RetentionRole,
     reused: bool,
+    // A short extension can inherit reuse weight before anyone asks for its state.
+    direct_hit: bool,
     prefill_ns: u64,
     snapshot_backing_pages: usize,
     host_restore_ns: Option<u64>,
@@ -407,7 +409,17 @@ impl PrefixCheckpointCache {
 
     fn miss_cost_ns(&self, node: &Checkpoint, role_preserving: bool) -> u64 {
         if role_preserving {
-            return 0;
+            // The extension can serve a longer prompt, but a sibling still needs
+            // this exact state. Keep its price until the extension itself gets a hit.
+            let branch = node.direct_hit
+                && node.role == RetentionRole::Anchor
+                && node
+                    .only_child
+                    .and_then(|id| self.nodes.get(&id))
+                    .is_some_and(|child| !child.direct_hit);
+            if !branch {
+                return 0;
+            }
         }
         let prefill = self.effective_prefill_ns(node);
         match node.host_restore_ns {
@@ -475,6 +487,7 @@ impl PrefixCheckpointCache {
     fn mark_reused(&mut self, id: CheckpointId) {
         let node = self.nodes.get_mut(&id).unwrap();
         node.reused = true;
+        node.direct_hit = true;
     }
 
     /// Refresh this snapshot's demand; sharing ancestor pages does not reuse their snapshots.
@@ -638,6 +651,7 @@ impl PrefixCheckpointCache {
             accessed: use_epoch,
             role,
             reused: inherited_reuse,
+            direct_hit: false,
             prefill_ns: cost.prefill_ns,
             snapshot_backing_pages: cost.snapshot_backing_pages,
             host_restore_ns: cost.host_restore_ns,
