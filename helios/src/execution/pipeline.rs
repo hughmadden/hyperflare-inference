@@ -9,8 +9,9 @@
 //! Stage B (downstream) owns the sole scheduler and HTTP server and wraps its local rank executor
 //! in [`StageClient`]. Stage A (upstream) runs a local rank executor driven by [`serve_upstream`]
 //! instead of starting an HTTP server. While B runs a prefill that needs no feedback, A can
-//! run the next prefill. Decode always waits for B to publish the previous sample to
-//! `pipeline_pending`. Each rank group executes its frames in order.
+//! run the next prefill. Decode waits for B to publish the previous sample for each slot
+//! to `pipeline_pending`. Disjoint decode batches can overlap when enabled. Each rank group
+//! executes its frames in order.
 
 #[cfg(feature = "server")]
 mod mirror;

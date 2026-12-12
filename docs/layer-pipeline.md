@@ -38,12 +38,34 @@ Its forward graphs publish one rank-zero BF16 matrix named
 `pipeline_out_<graph>`. The final range consumes that matrix through its
 `pipeline_in_<graph>` upload. The recipe owns the contents of the matrix.
 
-The scheduler waits for each frame before issuing the next. Slot generations
-invalidate discarded samples. Both groups complete a page migration before
-either receives the next frame. A disagreement halts both stages. The link
+The scheduler can keep two frames in flight. While the final group runs
+a prefill that needs no feedback, the first group can start another prefill.
+Each decode request must wait for its previous sample. To overlap independent
+decode requests, pass `--stage-decode-batch N` on the final stage. Choose a
+positive cap that fits the core's active slots. Smaller batches can overlap
+more often but add work per token. Compare time to first token, inter-token
+gaps and total output over the entire request window at your target load.
+
+The scheduler pairs only disjoint sets of decode slots. It drains the queue
+before crossing between prompt and decode work. Slot generations invalidate
+discarded samples. Both groups complete a page migration before either
+receives the next frame. A disagreement halts both stages. The link
 supports plain prefill, terminal prefill, decode, vision and checkpoint
 operations. Speculative and mixed graphs, sleep, nested distributed ranks
 and pooled prefix stores require additional coordination and are rejected.
+
+## Place live pages in host memory
+
+Set the same `--kv-cache-limit TOTAL` and `--kv-cache-extend DEVICE:TOTAL`
+in tokens on both stages. Size each tier for the more constrained group.
+The scheduler can copy idle checkpoints to host-backed pages to free device
+space and bring a hit back before a decode-heavy request. The
+`flare_device_kv_pages_promoted_total` and `flare_device_kv_pages_demoted_total`
+counters track committed pages. The corresponding
+`flare_device_kv_promotion_nanoseconds_total` and
+`flare_device_kv_demotion_nanoseconds_total` count elapsed time in completed
+copy batches across the pair. Count shared tokens once per page. Page size in
+bytes depends on the local attention layers and the tensor-parallel layout.
 
 ## Retain prefixes on both stages
 

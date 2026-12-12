@@ -3393,6 +3393,7 @@ impl<'a> Worker<'a> {
                 .advance_to(super::observation::monotonic_ns())?;
             let mut moved_any = false;
             let mut migration_error: Option<Error> = None;
+            let metrics = self.metrics;
             let moved_ref = &mut moved_any;
             let err_ref = &mut migration_error;
             let mut migrate_cb = executor
@@ -3400,8 +3401,12 @@ impl<'a> Worker<'a> {
                 .filter(|e| e.outstanding() == 0 && e.supports_kv_page_migration())
                 .map(|exec| {
                     move |pairs: &[(crate::cache::PageId, crate::cache::PageId)]| -> Result<()> {
+                        let start = std::time::Instant::now();
                         match exec.migrate_kv_pages(pairs) {
                             Ok(()) => {
+                                if let Some(&(_, dst)) = pairs.first() {
+                                    metrics.device_kv_migration(dst, start.elapsed().as_nanos() as u64);
+                                }
                                 *moved_ref = true;
                                 Ok(())
                             }

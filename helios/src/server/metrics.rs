@@ -268,6 +268,8 @@ pub(super) struct Metrics {
     free_host_pages: AtomicU64,
     device_pages_demoted: AtomicU64,
     device_pages_promoted: AtomicU64,
+    device_demotion_ns: AtomicU64,
+    device_promotion_ns: AtomicU64,
     free_snapshots: AtomicU64,
     snapshot_capacity: AtomicU64,
     snapshot_backing_pages: AtomicU64,
@@ -444,6 +446,17 @@ impl Metrics {
 
     pub fn stage_handoff(&self, nanos: u64) {
         self.stage_handoff_ns.fetch_add(nanos, Ordering::Relaxed);
+    }
+
+    /// The scheduler issues one direction per idle admission batch. Measure
+    /// elapsed copy time on the serving thread, including any peer waits.
+    pub(super) fn device_kv_migration(&self, destination: crate::cache::PageId, nanos: u64) {
+        let counter = if u64::from(destination.0) < self.device_pages {
+            &self.device_promotion_ns
+        } else {
+            &self.device_demotion_ns
+        };
+        counter.fetch_add(nanos, Ordering::Relaxed);
     }
 
     pub fn launched(&self, kind: GraphKind) {
@@ -1282,6 +1295,16 @@ impl Metrics {
                 &self.device_pages_promoted,
             ),
             (
+                "device_kv_demotion_nanoseconds_total",
+                "Wall time for completed KV copy batches from device to host-backed pages, including peer waits.",
+                &self.device_demotion_ns,
+            ),
+            (
+                "device_kv_promotion_nanoseconds_total",
+                "Wall time for completed KV copy batches from host-backed pages to device, including peer waits.",
+                &self.device_promotion_ns,
+            ),
+            (
                 "host_cache_lookups_total",
                 "Host prefix store lookups above the GPU checkpoint during admission.",
                 &self.host_lookups,
@@ -1897,6 +1920,19 @@ mod tests {
         assert_eq!(metrics.host_lookups.load(Ordering::Relaxed), 1);
         assert_eq!(metrics.host_hits.load(Ordering::Relaxed), 1);
         assert_eq!(metrics.host_reused_tokens.load(Ordering::Relaxed), 64);
+    }
+
+    #[test]
+    fn device_kv_copy_time_follows_the_tier_boundary() {
+        use crate::cache::PageId;
+
+        let metrics = Metrics::new(16, 1024, 0, 16).with_device_pages(4);
+        metrics.device_kv_migration(PageId(4), 31);
+        metrics.device_kv_migration(PageId(8), 72);
+        metrics.device_kv_migration(PageId(3), 41);
+        let text = metrics.render();
+        assert!(text.contains("flare_device_kv_demotion_nanoseconds_total 103\n"));
+        assert!(text.contains("flare_device_kv_promotion_nanoseconds_total 41\n"));
     }
 
     #[test]
