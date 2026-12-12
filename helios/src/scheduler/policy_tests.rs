@@ -12880,11 +12880,43 @@ fn paired_prompt_budget_needs_a_ready_age_priced_decode() {
             out.iter().any(|c| c.kind.is_prefill() && c.mask == 1 << prompt.slot)
         };
         s.set_stage_prefill_slice(Some(256));
-        s.stage_prompt_tokens_since_decode = 256;
+        s.request_mut(stream).unwrap().prefill_since_decode = 256;
         assert!(has_prompt(&s));
         s.set_stage_decode_batch(Some(1));
         assert_eq!(has_prompt(&s), !balanced);
         s.request_mut(stream).unwrap().pending = 1;
         assert!(has_prompt(&s));
     }
+}
+
+#[test]
+fn paired_prompt_budget_follows_each_decoder_across_split_batches() {
+    let mut s = interactive_engine(4, false);
+    let streams = [1, 2].map(|id| add(&mut s, id, 64, 512));
+    ready(&mut s, &streams);
+    s.set_stage_decode_batch(Some(1));
+    s.set_stage_prefill_slice(Some(64));
+    let prompts = [3, 4].map(|id| add(&mut s, id, 64, 128));
+    for h in prompts {
+        initialize(&mut s, h);
+    }
+    let run = |s: &mut RequestScheduler, kind, handle| {
+        let plan = s.phase_plan(kind, Some(handle));
+        let fence = Fence(s.submitted.0 + 1);
+        s.commit(&plan, fence).unwrap();
+        complete(s, &plan, fence, 0, true);
+    };
+    let offered = |s: &RequestScheduler| {
+        let (values, age, _) = s.lane_values(s.window_remaining().unwrap());
+        let mut out = Vec::new();
+        s.candidates(&mut out, &values, age);
+        out.iter().any(|c| c.kind.is_prefill())
+    };
+    assert!(offered(&s));
+    run(&mut s, GraphKind::Prefill, prompts[0]);
+    assert!(!offered(&s));
+    run(&mut s, GraphKind::Decode, streams[0]);
+    assert!(!offered(&s), "another decoder is still waiting");
+    run(&mut s, GraphKind::Decode, streams[1]);
+    assert!(offered(&s));
 }

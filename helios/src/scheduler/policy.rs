@@ -2591,8 +2591,11 @@ impl RequestScheduler {
         // and let prompts proceed if all decoders are waiting on samples.
         if self.stage_decode_batch.is_some()
             && self.policy.decode_age_price > 0.0
-            && self.stage_prompt_tokens_since_decode >= limit
+            && output.iter().any(plain)
             && output.iter().any(|c| c.kind == GraphKind::Decode)
+            && self.slots.iter().filter_map(|slot| slot.request.as_ref()).any(|r| {
+                r.phase == RequestPhase::Decode && r.prefill_since_decode >= limit && self.eligible(r)
+            })
         {
             output.retain(|c| !plain(c));
             return;

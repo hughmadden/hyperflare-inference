@@ -78,9 +78,11 @@ available for a long prompt running alone. Leave the option unset to
 keep the usual scheduling policy.
 
 With balanced scheduling and `--stage-decode-batch`, short prompts
-share the slice. Once their graphs have used at least N token slots
-since the last decode, a ready decoder gets a turn before another
-prompt chunk. A 128-token slice can accommodate two 64-token graphs.
+share the slice. The scheduler counts prompt work separately for
+each stream. Once prompt graphs have used at least N token slots
+since a stream's last decode, that stream gets a turn before another
+chunk if it can decode. Serving one half of a split batch leaves the
+other half's count intact. A 128-token slice can accommodate two 64-token graphs.
 A single 128-token graph with only 80 useful tokens also uses up that
 slice. If all decoders are waiting for samples, prompt work stays
 eligible. Initialization and checkpoint operations can still run.

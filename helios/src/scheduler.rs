@@ -306,6 +306,7 @@ pub struct LiveRequest {
     deferred_prefill: bool,
     last_use: Fence,
     pending: usize,
+    prefill_since_decode: usize,
     terminal_snapshot_ready: bool,
     vision_patches: VecDeque<usize>,
     prefill_spans: Vec<std::ops::Range<usize>>,
@@ -812,7 +813,6 @@ pub struct RequestScheduler {
     // until the second stage's completion has been retired on the host.
     stage_decode_batch: Option<usize>,
     stage_prefill_slice: Option<usize>,
-    stage_prompt_tokens_since_decode: usize,
     stage_migration_pages: Option<usize>,
     stage_split_from: Option<usize>,
     plan_owner: Arc<()>,
@@ -935,7 +935,6 @@ impl RequestScheduler {
             slots: (0..limits.max_active).map(|_| Slot::new()).collect(),
             stage_decode_batch: None,
             stage_prefill_slice: None,
-            stage_prompt_tokens_since_decode: 0,
             stage_migration_pages: None,
             stage_split_from: None,
             text_enabled: true,
@@ -1478,7 +1477,9 @@ impl RequestScheduler {
     #[cfg(any(feature = "server", test))]
     pub(crate) fn set_stage_prefill_slice(&mut self, tokens: Option<usize>) {
         self.stage_prefill_slice = tokens;
-        self.stage_prompt_tokens_since_decode = 0;
+        for r in self.slots.iter_mut().filter_map(|slot| slot.request.as_mut()) {
+            r.prefill_since_decode = 0;
+        }
     }
 
     #[cfg(any(feature = "server", test))]
@@ -2922,6 +2923,7 @@ impl RequestScheduler {
             deferred_prefill: false,
             last_use: Fence(0),
             pending: 0,
+            prefill_since_decode: 0,
             terminal_snapshot_ready: false,
             vision_patches: VecDeque::new(),
             prefill_spans: Vec::new(),
@@ -3877,20 +3879,22 @@ impl RequestScheduler {
             }
             request.last_use = fence;
             request.pending += 1;
+            if step.kind == GraphKind::Decode {
+                request.prefill_since_decode = 0;
+            }
             if let Some(prefix) = request.prefix {
                 self.cache.mark_used(prefix, fence)?;
             }
         }
         self.submitted = fence;
         self.refresh.commit(origin, fence, step);
-        if self.stage_prefill_slice.is_some() {
-            if step.kind == GraphKind::Decode {
-                self.stage_prompt_tokens_since_decode = 0;
-            } else if step.kind.is_prefill() {
-                // A padded chunk occupies the entire graph. Count each committed
-                // frame once, even if a second frame can overlap its execution.
-                self.stage_prompt_tokens_since_decode =
-                    self.stage_prompt_tokens_since_decode.saturating_add(step.token_capacity);
+        if self.stage_prefill_slice.is_some() && self.stage_decode_batch.is_some() && step.kind.is_prefill() {
+            // Count occupied graph slots, including padding. When the scheduler
+            // splits a decode, only the streams in that batch get a new slice.
+            for r in self.slots.iter_mut().filter_map(|slot| slot.request.as_mut()) {
+                if r.phase == RequestPhase::Decode {
+                    r.prefill_since_decode = r.prefill_since_decode.saturating_add(step.token_capacity);
+                }
             }
         }
         self.costs.record_attempt(key);
