@@ -15318,7 +15318,7 @@ fn device_tiering_skips_failed_admissions_active_requests_and_short_replies() {
     };
     let mut migrate = |pairs: &[(crate::cache::PageId, crate::cache::PageId)]| {
         migrated.borrow_mut().extend_from_slice(pairs);
-        Ok(())
+        Ok(KvCopy::Copied)
     };
     assert!(
         admit_with_checkpoint_accounting(
@@ -15534,7 +15534,7 @@ fn device_tiering_with_host_store_accounts_for_inbound_pages_and_promotes_prefix
     let mut migrated = Vec::new();
     let mut migrate = |pairs: &[(crate::cache::PageId, crate::cache::PageId)]| {
         migrated.extend_from_slice(pairs);
-        Ok(())
+        Ok(KvCopy::Copied)
     };
     let spec = RequestSpec {
         prompt: tokens,
@@ -15645,7 +15645,7 @@ fn admission_pace_waits_for_real_progress_and_keeps_prefixes_unpinned() {
     let copies = std::cell::Cell::new(0usize);
     let mut copy = |pairs: &[(crate::cache::PageId, crate::cache::PageId)]| {
         copies.set(copies.get() + pairs.len());
-        Ok(())
+        Ok(KvCopy::Copied)
     };
     let block = pace.advance(&mut scheduler, &request, &mut plan, &mut copy).unwrap();
     assert!(block.is_none(), "no opt-in, no deferred admission");
@@ -15726,7 +15726,7 @@ fn admission_pace_reuses_one_host_destination_within_the_copy_allowance() {
         let mut pace = AdmissionPace::default();
         let block = pace.advance(&mut s, &request, &mut plan, &mut |pairs| {
             copies += pairs.len();
-            Ok(())
+            Ok(KvCopy::Copied)
         }).unwrap();
         assert_eq!(copies, expected, "credits={credits}");
         assert_eq!(block.is_some(), expected < 8);
@@ -15751,7 +15751,7 @@ fn admission_pace_yields_when_a_tail_demotion_spends_the_last_usable_credit() {
         let mut pace = AdmissionPace::default();
         let block = pace.advance(&mut s, &request, &mut plan, &mut |pairs| {
             copies += pairs.len();
-            Ok(())
+            Ok(KvCopy::Copied)
         }).unwrap();
         assert_eq!(copies, expected, "credits={credits}");
         assert!(block.is_some());
@@ -15777,7 +15777,7 @@ fn admission_pace_keeps_committed_swaps_and_quarantines_an_undrained_destination
             if copies == fail_at {
                 return Err("copy failed without drain".into());
             }
-            Ok(())
+            Ok(KvCopy::Copied)
         });
         assert!(result.is_err());
         assert_eq!(copies, fail_at);
@@ -15788,4 +15788,133 @@ fn admission_pace_keeps_committed_swaps_and_quarantines_an_undrained_destination
         let chain = s.cache().page_chain(leaf).unwrap();
         assert_eq!(chain.iter().filter(|page| page.0 < 8).count(), 1);
     }
+}
+
+struct PacingExecutor {
+    copies: usize,
+    cancel: Option<Arc<AtomicBool>>,
+    wait_until: Option<std::time::Instant>,
+    outstanding: usize,
+}
+
+impl RuntimeExecutor for PacingExecutor {
+    fn manifest(&self) -> &ExecutionManifest { unreachable!() }
+    fn can_submit_step(&self, _: usize, _: bool, _: bool, _: u64) -> bool { unreachable!() }
+    fn next_fence(&self) -> Result<crate::cache::Fence> { unreachable!() }
+    fn submit_step(
+        &mut self, _: usize, _: &[crate::execution::Upload<'_>], _: bool, _: bool, _: u64,
+    ) -> Result<Option<crate::cache::Fence>> { unreachable!() }
+    fn poll(&mut self) -> Result<Option<crate::execution::FrameCompletion>> { unreachable!() }
+    fn park(&self) -> bool { unreachable!() }
+    fn outstanding(&self) -> usize { self.outstanding }
+    fn has_copy_gate(&self) -> bool { unreachable!() }
+    fn set_offload_background_urgent(&self, _: bool) { unreachable!() }
+    fn close(&mut self) -> Shutdown { unreachable!() }
+    fn supports_kv_page_migration(&self) -> bool { true }
+    fn migrate_kv_pages(
+        &mut self, pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+    ) -> Result<()> {
+        self.copies += pairs.len();
+        if let Some(cancel) = &self.cancel {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Some(until) = self.wait_until {
+            std::thread::sleep(until.saturating_duration_since(std::time::Instant::now()));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PaceStop {
+    Deadline,
+    Limit,
+    Busy,
+    CancelDuringCopy,
+    ExpireDuringCopy,
+    Open,
+}
+
+fn check_paced_worker(stop: PaceStop) {
+    for host in [false, true] {
+        let fixture = Fixture::new();
+        let (_tx, rx) = mpsc::channel();
+        let mut worker = fixture.worker(rx);
+        let (mut s, prefix, _) = admission_swap_fixture(13);
+        s.set_stage_migration_pages(Some(8));
+        worker.scheduler = s;
+        if host {
+            worker.attach_store(Some(Box::new(FakeStore::new(None))));
+        }
+        let (mut incoming, _generation) = fixture.incoming(prefix, 32);
+        let mut executor = PacingExecutor { copies: 0, cancel: None, wait_until: None, outstanding: 0 };
+        let now = std::time::Instant::now();
+        match stop {
+            PaceStop::Deadline => incoming.migration.deadline = Some(now),
+            PaceStop::Limit => incoming.migration.yields = 16,
+            PaceStop::Busy => {
+                let scheduler = &mut worker.scheduler;
+                let init = scheduler.plan().unwrap();
+                scheduler.commit(&init, Fence(scheduler.submitted().0 + 1)).unwrap();
+                let spec = incoming.spec(false);
+                let plan = scheduler.plan_admission(&spec).unwrap();
+                assert!(scheduler.device_admission_needs_drain(&spec, &plan));
+                incoming.migration.deadline = Some(now);
+                executor.outstanding = 1;
+            }
+            PaceStop::CancelDuringCopy => executor.cancel = Some(incoming.cancelled.clone()),
+            PaceStop::ExpireDuringCopy => {
+                executor.wait_until = Some(now + std::time::Duration::from_millis(100));
+                incoming.migration.deadline = executor.wait_until;
+            }
+            PaceStop::Open => {}
+        }
+        worker.pending.push_back(incoming);
+        let (admitted, _) = worker.try_admit_one_text(Some(&mut executor)).unwrap();
+        let expected = match stop {
+            PaceStop::CancelDuringCopy | PaceStop::ExpireDuringCopy => 1,
+            PaceStop::Open => 8,
+            _ => 0,
+        };
+        assert_eq!(executor.copies, expected, "{stop:?} host={host}");
+        assert_eq!(admitted, !matches!(stop, PaceStop::CancelDuringCopy), "{stop:?} host={host}");
+        assert!(!worker.drain_for_migration);
+        assert!(worker.pending.is_empty());
+        assert_eq!(worker.scheduler.active_request_count(), 1 + usize::from(admitted));
+        if matches!(stop, PaceStop::CancelDuringCopy) {
+            assert!(!worker.scheduler.cache().has_pins());
+            assert_eq!(worker.scheduler.free_page_count(), 2);
+            assert_eq!(worker.scheduler.free_device_page_count(), 2);
+        }
+    }
+}
+
+#[test]
+fn admission_pace_deadline_reaches_final_admission() {
+    check_paced_worker(PaceStop::Deadline);
+}
+
+#[test]
+fn admission_pace_limit_reaches_final_admission() {
+    check_paced_worker(PaceStop::Limit);
+}
+
+#[test]
+fn admission_pace_expired_request_skips_drain() {
+    check_paced_worker(PaceStop::Busy);
+}
+
+#[test]
+fn admission_pace_cancellation_during_demotion_commits_only_that_copy() {
+    check_paced_worker(PaceStop::CancelDuringCopy);
+}
+
+#[test]
+fn admission_pace_timeout_during_demotion_commits_only_that_copy() {
+    check_paced_worker(PaceStop::ExpireDuringCopy);
+}
+
+#[test]
+fn admission_pace_open_worker_uses_its_allowance() {
+    check_paced_worker(PaceStop::Open);
 }

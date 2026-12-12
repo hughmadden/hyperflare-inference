@@ -3437,9 +3437,11 @@ impl<'a> Worker<'a> {
                     &spec, &incoming.prompt.core_parameters,
                 ),
             };
-            if executor.as_ref().is_some_and(|e| {
-                e.outstanding() > 0 && e.supports_kv_page_migration()
-            }) && let Ok(ref validated) = plan
+            if !incoming.migration.exhausted()
+                && executor.as_ref().is_some_and(|e| {
+                    e.outstanding() > 0 && e.supports_kv_page_migration()
+                })
+                && let Ok(ref validated) = plan
                 && self.scheduler.device_admission_needs_drain(&spec, validated)
             {
                 // Reuse the hashed history and refresh residency after the
@@ -3468,11 +3470,15 @@ impl<'a> Worker<'a> {
             let metrics = self.metrics;
             let moved_ref = &mut moved_any;
             let err_ref = &mut migration_error;
+            let cancelled = &incoming.cancelled;
             let mut migrate_cb = executor
                 .as_deref_mut()
                 .filter(|e| e.outstanding() == 0 && e.supports_kv_page_migration())
                 .map(|exec| {
-                    move |pairs: &[(crate::cache::PageId, crate::cache::PageId)]| -> Result<()> {
+                    move |pairs: &[(crate::cache::PageId, crate::cache::PageId)]| -> Result<KvCopy> {
+                        if cancelled.load(Ordering::Acquire) {
+                            return Ok(KvCopy::Skipped);
+                        }
                         let start = std::time::Instant::now();
                         match exec.migrate_kv_pages(pairs) {
                             Ok(()) => {
@@ -3480,7 +3486,7 @@ impl<'a> Worker<'a> {
                                     metrics.device_kv_migration(dst, start.elapsed().as_nanos() as u64);
                                 }
                                 *moved_ref = true;
-                                Ok(())
+                                Ok(KvCopy::Copied)
                             }
                             Err(error) => {
                                 *err_ref = Some(error.clone());
@@ -3489,16 +3495,25 @@ impl<'a> Worker<'a> {
                         }
                     }
                 });
-            let mut migrate: Option<
-                &mut dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()>,
-            > = migrate_cb.as_mut().map(|cb| {
-                cb as &mut dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()>
-            });
-            if let (Ok(validated), Some(copy)) = (&mut plan, migrate.as_deref_mut())
-                && let Some(block) = incoming.migration.advance(
+            let mut migrate: Option<KvMigrateFn<'_, '_>> = migrate_cb
+                .as_mut()
+                .map(|cb| cb as KvMigrateFn<'_, '_>);
+            let wait = match (&mut plan, migrate.as_deref_mut()) {
+                (Ok(validated), Some(copy)) => incoming.migration.advance(
                     &mut self.scheduler, &spec, validated, copy,
-                )?
-            {
+                )?,
+                _ => None,
+            };
+            if incoming.cancelled.load(Ordering::Acquire) {
+                progress |= moved_any;
+                if let Some(parked) = &parked {
+                    incoming.finish_cancelled(parked.carried);
+                } else {
+                    incoming.record_cancelled();
+                }
+                continue;
+            }
+            if let Some(block) = wait {
                 // Keep the history, never the page mapping. No ticket or pin
                 // survives this wait. Revalidate the lookup on the next pass.
                 incoming.blocked = Some(block);
@@ -3509,6 +3524,11 @@ impl<'a> Worker<'a> {
                 }
                 progress |= moved_any;
                 continue;
+            }
+            // Once pacing starts it owns every copy, including the last
+            // swap. Both admission paths can read the remaining host pages.
+            if incoming.migration.deadline.is_some() || incoming.migration.exhausted() {
+                migrate = None;
             }
             let admission = plan.and_then(|plan| if let Some(store) =
                 self.store.as_mut().filter(|_| incoming.host_lookup && !spec.prompt_logprobs)
@@ -6145,8 +6165,14 @@ fn begin_pool_lookup(
     true
 }
 
+enum KvCopy {
+    Copied,
+    // No transfer was submitted. The reserved destinations can be reused.
+    Skipped,
+}
+
 type KvMigrateFn<'a, 'm> =
-    &'a mut (dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()> + 'm);
+    &'a mut (dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<KvCopy> + 'm);
 
 /// Split a large VMM prefix promotion across GPU completions before pinning
 /// the request. After 16 yields or one second, admit from the remaining
@@ -6158,6 +6184,10 @@ struct AdmissionPace {
 }
 
 impl AdmissionPace {
+    fn exhausted(&self) -> bool {
+        self.yields >= 16 || self.deadline.is_some_and(|until| std::time::Instant::now() >= until)
+    }
+
     fn advance<'m>(
         &mut self,
         scheduler: &mut RequestScheduler,
@@ -6165,20 +6195,25 @@ impl AdmissionPace {
         plan: &mut crate::scheduler::AdmissionPlan,
         migrate: KvMigrateFn<'_, 'm>,
     ) -> Result<Option<AdmissionBlock>> {
-        if self.yields >= 16 || !scheduler.pace_prefix_hit(spec, plan) {
+        if self.exhausted() || !scheduler.pace_prefix_hit(spec, plan) {
             return Ok(None);
         }
         let now = std::time::Instant::now();
         let until = *self.deadline.get_or_insert_with(|| now + std::time::Duration::from_secs(1));
-        if now >= until {
-            return Ok(None);
-        }
+        let mut before_deadline = |pairs: &[(crate::cache::PageId, crate::cache::PageId)]| {
+            if std::time::Instant::now() >= until {
+                return Ok(KvCopy::Skipped);
+            }
+            migrate(pairs)
+        };
         // The tail is reserved first. Selene still prices any longer
         // match and allocates its ticket at admission, after the last move.
         // Each promotion frees a host destination for the next swap.
         // Only a productive round can spend more of this completion's allowance.
         while !scheduler.copy_budget_spent(spec, plan) {
-            if !prepare_device_kv_for_planned_admission(scheduler, spec, plan, None, migrate)?
+            if !prepare_device_kv_for_planned_admission(
+                scheduler, spec, plan, None, &mut before_deadline,
+            )?
                 || std::time::Instant::now() >= until
                 || !scheduler.pace_prefix_hit(spec, plan)
             {
@@ -6216,7 +6251,11 @@ fn prepare_device_kv_for_planned_admission<'m>(
             scheduler.begin_device_demotion_batch_excluding(demote_need, demand.hit_checkpoint)?
     {
         match migrate(&batch.pairs) {
-            Ok(()) => {
+            Ok(KvCopy::Skipped) => {
+                scheduler.abort_kv_migration_batch(batch, true)?;
+                return Ok(false);
+            }
+            Ok(KvCopy::Copied) => {
                 demoted = scheduler.commit_device_demotion_batch(batch)?;
             }
             Err(error) => {
@@ -6239,7 +6278,11 @@ fn prepare_device_kv_for_planned_admission<'m>(
                 break;
             };
             match migrate(&migration.pairs) {
-                Ok(()) => {
+                Ok(KvCopy::Skipped) => {
+                    scheduler.abort_kv_migration(migration, true)?;
+                    break;
+                }
+                Ok(KvCopy::Copied) => {
                     let moved = scheduler.commit_device_promotion(migration)?;
                     promote_budget = promote_budget.saturating_sub(moved);
                     promoted_any = true;
