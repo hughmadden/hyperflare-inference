@@ -216,22 +216,22 @@ pub(super) fn best_two_stage_cohort<const N: usize>(
     execution_capacity: usize,
     minimum_preparing: usize,
 ) -> Option<(u64, u64, f64)> {
+    let maximum = preparing.len().min(preparation_capacity).min(execution_capacity);
     best_two_stage_cohort_with_limit::<N>(
-        preparing, ready, finishing, preparation_capacity, execution_capacity, minimum_preparing,
-        |_| execution_capacity,
+        preparing, ready, finishing, preparation_capacity, minimum_preparing..=maximum,
+        |count| Some((count, execution_capacity)),
     )
 }
 
-/// A prerequisite can change the number of rows allowed in its successor.
-/// Evaluate that limit for each possible first-stage cohort before ranking it.
+/// For each copy count, the limit gives the minimum newly served rows and
+/// total execution capacity, or excludes an unavailable successor graph.
 pub(super) fn best_two_stage_cohort_with_limit<const N: usize>(
     preparing: &[(usize, f64)],
     ready: &[(usize, f64)],
     finishing: &[(usize, f64)],
     preparation_capacity: usize,
-    execution_capacity: usize,
-    minimum_preparing: usize,
-    limit: impl Fn(u64) -> usize,
+    copy_counts: std::ops::RangeInclusive<usize>,
+    limit: impl Fn(usize) -> Option<(usize, usize)>,
 ) -> Option<(u64, u64, f64)> {
     fn prefixes<const N: usize>(offers: &[(usize, f64)]) -> [(u64, f64); N] {
         debug_assert!(offers.len() <= N);
@@ -254,25 +254,22 @@ pub(super) fn best_two_stage_cohort_with_limit<const N: usize>(
     let prefix =
         |rows: &[(u64, f64); N], count: usize| count.checked_sub(1).map_or((0, 0.0), |i| rows[i]);
     let mut best: Option<(u64, u64, f64)> = None;
-    for count in minimum_preparing
-        ..=preparing
-            .len()
-            .min(preparation_capacity)
-            .min(execution_capacity)
-    {
-        let (unlocked, a) = prefix(&prepared, count);
-        let (finished, c) = prefix(&terminal, finishing.len().min(preparation_capacity - count));
-        let capacity = execution_capacity.min(limit(unlocked | finished));
-        if count > capacity {
-            continue;
-        }
-        let (ready, b) = prefix(&runnable, ready.len().min(capacity - count));
-        let candidate = (unlocked | finished, unlocked | ready, a + b + c);
-        if best.is_none_or(|old| {
-            candidate.2.total_cmp(&old.2).is_gt()
-                || (candidate.2 == old.2 && candidate.0.count_ones() > old.0.count_ones())
-        }) {
-            best = Some(candidate);
+    for copied in copy_counts {
+        let Some((minimum, capacity)) = limit(copied) else { continue };
+        let (unlocked, _) = prefix(&prepared, copied);
+        let (finished, c) = prefix(&terminal, finishing.len().min(preparation_capacity - copied));
+        // The highest-value served prefix fits inside the copied prefix.
+        // Additional copies can change capacity but earn no decode value.
+        for served in minimum..=copied.min(capacity) {
+            let (executing, a) = prefix(&prepared, served);
+            let (incumbents, b) = prefix(&runnable, ready.len().min(capacity - served));
+            let candidate = (unlocked | finished, executing | incumbents, a + b + c);
+            if best.is_none_or(|old| {
+                candidate.2.total_cmp(&old.2).is_gt()
+                    || (candidate.2 == old.2 && candidate.0.count_ones() > old.0.count_ones())
+            }) {
+                best = Some(candidate);
+            }
         }
     }
     best

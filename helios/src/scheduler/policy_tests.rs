@@ -13206,3 +13206,145 @@ fn a_short_prompt_finishes_without_replacing_a_recently_used_long_anchor() {
     let (reused, _) = run_turn_to_completion(&mut s, document, vec![4096], 1);
     assert_eq!(reused, 4096, "short anchor captures should spare the long request");
 }
+
+#[test]
+fn paired_padding_only_graphs_choose_the_smallest_shape_before_ranking() {
+    for (batches, small, large, delivery) in [
+        (&[8, 16][..], 10 * MS, 8 * MS, 0.11),
+        (&[8, 16][..], 10 * MS, 8 * MS, 0.0),
+        (&[8, 16][..], 10 * MS, 0, 0.11),
+        (&[8, 16][..], 0, 8 * MS, 0.11),
+        (&[8][..], 10 * MS, 0, 0.11),
+    ] {
+        let mut s = paired_decode_engine(batches);
+        s.set_stage_decode_batch(Some(4));
+        let decoders: Vec<_> = (1..=5).map(|id| add(&mut s, id, 64, 4096)).collect();
+        ready(&mut s, &decoders);
+        set_cost(&mut s, GraphKind::Decode, 8, 1, small);
+        if batches.contains(&16) {
+            set_cost(&mut s, GraphKind::Decode, 16, 1, large);
+        }
+        let mut values = [utility::LaneValue::default(); REQUEST_LANES];
+        for (h, value) in decoders.iter().zip([3.0, 3.0, 3.0, 2.0, 1.0]) {
+            values[h.slot as usize].output_token = value;
+        }
+        // At 0.11 per ms the last lane wins at 10 ms and loses at 8 ms.
+        values[decoders[4].slot as usize].delivery = delivery;
+        let plan = s.select_plan_with_values(&values, 0.0, 0.0, false).unwrap();
+        assert_eq!((plan.kind, plan.batch_capacity, plan.lanes.len()), (GraphKind::Decode, 8, 4));
+        assert_eq!(plan.origin == PlanOrigin::Discovery, small == 0);
+        assert_eq!(plan.lanes.iter().any(|lane| lane.request == decoders[4]),
+                   small == 10 * MS && delivery > 0.0);
+        let rates = std::array::from_fn(|slot| {
+            s.slots.get(slot)?.request.as_ref().and_then(|r| s.service_rates(r).1)
+        });
+        let (_, work_ms) = s.delivery_references_and_decode_batch(&rates);
+        assert_eq!(work_ms, 4.0 * small as f64 / MS as f64);
+    }
+}
+
+#[test]
+fn paired_snapshot_can_copy_a_decoder_that_waits_for_the_following_frame() {
+    let mut s = paired_decode_engine(&[4, 8]);
+    let incumbents: Vec<_> = (1..=7).map(|id| add(&mut s, id, 64, 4096)).collect();
+    ready(&mut s, &incumbents);
+    let strong = add(&mut s, 8, 64, 4096);
+    let weak = add(&mut s, 9, 64, 4096);
+    let terminal = add(&mut s, 10, 64, 1);
+    for h in [strong, weak, terminal] {
+        execute_phase(&mut s, GraphKind::Init, h);
+        execute_phase(&mut s, GraphKind::Prefill, h);
+    }
+    assert!(policy::terminal_cleanup(s.request(terminal).unwrap()));
+    for batch in [1, 2, 4, 6, 8, 12, 16] {
+        set_cost(&mut s, GraphKind::Snapshot, batch, 1, if batch == 2 { MS / 10 } else { 100 * MS });
+    }
+    set_cost(&mut s, GraphKind::Decode, 8, 1, 8 * MS);
+    let mut values = [utility::LaneValue { output_token: 1.0, ..Default::default() }; REQUEST_LANES];
+    values[strong.slot as usize].output_token = 2.0;
+    values[weak.slot as usize].output_token = 0.1;
+    values[terminal.slot as usize].terminal = 0.01;
+    let copy = s.select_plan_with_values(&values, 0.0, 0.0, false).unwrap();
+    assert_eq!((copy.kind, copy.batch_capacity, copy.lanes.len()), (GraphKind::Snapshot, 2, 2));
+    assert!(copy.lanes.iter().all(|l| [strong, weak].contains(&l.request)));
+    assert_eq!(copy.selection_value_rate(), ValueRate::new(MS / 10 + 8 * MS, 9.0, 0.0).score);
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&copy, fence).unwrap();
+    assert!(s.plan().is_none());
+    s.advance_to(s.now_ns + MS / 10).unwrap();
+    complete_timed(&mut s, &copy, fence, 0, true, gpu_time(MS / 10));
+    let next = s.select_plan_with_values(&values, 0.0, 0.0, false).unwrap();
+    assert_eq!((next.kind, next.batch_capacity, next.lanes.len()), (GraphKind::Decode, 8, 8));
+    assert!(next.lanes.iter().any(|l| l.request == strong));
+    assert!(!next.lanes.iter().any(|l| l.request == weak));
+    assert_eq!(next.selection_value_rate(), ValueRate::new(8 * MS, 9.0, 0.0).score);
+}
+
+#[test]
+fn paired_snapshot_matches_exhaustive_copy_and_decode_subsets() {
+    for ready_count in 1..=4 {
+        let mut s = paired_decode_engine(&[2, 4]);
+        s.set_stage_split_from(Some(4));
+        let ready_handles: Vec<_> = (1..=ready_count).map(|id| add(&mut s, id, 64, 4096)).collect();
+        ready(&mut s, &ready_handles);
+        let prompt = s.admit(RequestSpec {
+            prompt: vec![31; 128], message_boundaries: vec![64], conditioning: vec![],
+            max_new_tokens: 128, grammar_constrained: false, prompt_logprobs: false,
+            growable_output: false, preserve_message_anchor: true,
+        }).unwrap();
+        let terminal = add(&mut s, 32, 64, 1);
+        let resumes = [33, 34, 35].map(|id| add(&mut s, id, 64, 4096));
+        let offered = [resumes[0], resumes[1], resumes[2], terminal, prompt];
+        for h in offered {
+            execute_phase(&mut s, GraphKind::Init, h);
+            execute_phase(&mut s, GraphKind::Prefill, h);
+        }
+        assert_eq!(s.request(prompt).unwrap().boundary_capture.unwrap().resume, RequestPhase::Prefill);
+        assert!(policy::terminal_cleanup(s.request(terminal).unwrap()));
+        for batch in [1, 2, 4, 6] {
+            set_cost(&mut s, GraphKind::Snapshot, batch, 1, MS);
+        }
+        for batch in [2, 4] {
+            set_cost(&mut s, GraphKind::Decode, batch, 1, MS);
+        }
+        let mask = |rows: &[RequestHandle]| rows.iter().fold(0u64, |m, h| m | (1u64 << h.slot));
+        for seed in 0..12 {
+            let mut values = [utility::LaneValue::default(); REQUEST_LANES];
+            for (i, h) in ready_handles.iter().chain(&resumes).enumerate() {
+                values[h.slot as usize].output_token = 1.0 + ((i * 7 + seed * 5) % 13) as f64;
+            }
+            values[terminal.slot as usize].terminal = 0.125;
+            let mut candidates = Vec::new();
+            s.candidates(&mut candidates, &values, 0.0);
+            for batch in [1, 2, 4, 6] {
+                let copy = candidates.iter().find(|c| c.kind == GraphKind::Snapshot && c.batch == batch).unwrap();
+                let mut best = 0.0f64;
+                let mut chosen = 0.0f64;
+                for subset in 1u64..32 {
+                    if subset & 7 == 0 || subset.count_ones() as usize != batch.min(offered.len()) {
+                        continue;
+                    }
+                    let copied = policy::bits(subset).fold(0u64, |m, i| m | (1u64 << offered[i].slot));
+                    let pool = mask(&ready_handles) | (copied & mask(&resumes));
+                    // At four streams both halves fit batch two. Five or more require batch four.
+                    let lanes = if pool.count_ones() == 4 { 2 } else { 4 };
+                    let bonus = if subset & 8 != 0 { 0.125 } else { 0.0 };
+                    let mut served = pool;
+                    while served != 0 {
+                        if served.count_ones() <= lanes {
+                            let value = bonus + policy::bits(served).map(|i| values[i].output_token).sum::<f64>();
+                            best = best.max(value);
+                            if copy.mask == copied {
+                                chosen = chosen.max(value);
+                            }
+                        }
+                        served = (served - 1) & pool;
+                    }
+                }
+                assert_eq!(copy.rate.duration_ns, 2 * MS);
+                assert_eq!((copy.rate.score, chosen), (best / 2.0, best),
+                           "ready={ready_count}, batch={batch}, seed={seed}");
+            }
+        }
+    }
+}

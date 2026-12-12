@@ -270,7 +270,7 @@ impl RequestScheduler {
                     .map(|cap| self.decode_frame_cap(streams, cap));
                 for &batch in self.costs.batches(kind) {
                     if let Some(ns) = self.costs.duration(kind, batch, 1) {
-                        let lanes = self.decode_forecast_lanes(batch, streams, cap);
+                        let lanes = self.decode_graph_lanes(batch, streams, cap);
                         consider(&mut best, ns, lanes, mask);
                         consider_decode(ns, lanes.min(streams));
                     }
@@ -319,7 +319,7 @@ impl RequestScheduler {
         };
         let cap = self.stage_decode_batch.map(|cap| self.decode_frame_cap(streams, cap));
         self.costs.batches(GraphKind::Decode).iter().copied()
-            .filter(|&batch| self.decode_forecast_lanes(batch, streams, cap) > 0)
+            .filter(|&batch| self.decode_graph_lanes(batch, streams, cap) > 0)
             .filter_map(|batch| self.costs.duration(GraphKind::Decode, batch, 1))
             .filter(|&ns| ns > 0)
             .min()
