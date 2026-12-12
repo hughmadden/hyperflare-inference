@@ -710,6 +710,36 @@ fn address_policy_allows_loopback_and_private_and_rejects_public_and_wildcard() 
 }
 
 #[test]
+fn prefill_rows_graph_keeps_its_own_matrix() {
+    let (mut up, mut down) = pipeline_manifests(256, 64, 1024, Some(test_cache_geometry(128, 16)));
+    // A graph called prefill_rows had this output name before shared
+    // storage existed. Its rank-two allocation is already the wire view.
+    let graph = &mut up.graphs[G_PREFILL];
+    graph.name = "prefill_rows".into();
+    let old = std::mem::replace(
+        &mut graph.output_bindings[0].buffer_name,
+        protocol::PREFILL_ROWS.into(),
+    );
+    up.buffers.iter_mut().find(|b| b.name == old).unwrap().name = protocol::PREFILL_ROWS.into();
+    let graph = &mut down.graphs[G_PREFILL];
+    let old = format!("{PIPELINE_IN_PREFIX}{}", graph.name);
+    let new = format!("{PIPELINE_IN_PREFIX}prefill_rows");
+    graph.name = "prefill_rows".into();
+    graph.input_bindings.iter_mut().find(|b| b.buffer_name == old).unwrap().buffer_name = new.clone();
+    down.buffers.iter_mut().find(|b| b.name == old).unwrap().name = new;
+    up.validate().unwrap();
+    down.validate().unwrap();
+    assert_eq!(up.max_output_readback_bytes(true).unwrap(), 512);
+    let graph = &up.graphs[G_PREFILL];
+    let resolved = protocol::resolve_output(&up, graph, &graph.output_bindings[0]).unwrap();
+    assert!(matches!(resolved, std::borrow::Cow::Borrowed(_)));
+    assert_eq!(resolved.shape, [1, 256]);
+    let a = StageSummary::from_manifest(&up, StageRole::Upstream, &test_metadata("aaaa", Some(8))).unwrap();
+    let b = StageSummary::from_manifest(&down, StageRole::Downstream, &test_metadata("bbbb", Some(8))).unwrap();
+    StageSummary::verify_pair(&a, &b).unwrap();
+}
+
+#[test]
 fn shared_prefill_output_copies_only_the_graph_matrix() {
     let (mut up, down) = pipeline_manifests(256, 64, 1024, Some(test_cache_geometry(128, 16)));
     let meta = test_metadata("aaaa", Some(8));
@@ -755,6 +785,14 @@ fn shared_prefill_output_copies_only_the_graph_matrix() {
     let mut bad = up.clone();
     bad.graphs[G_PREFILL].output_bindings[0].rank_zero_only = false;
     assert!(bad.validate().is_err());
+    for (strides, bytes) in [([512, 5, 1], 1024), ([512, 4, 1], 1023)] {
+        let mut bad = up.clone();
+        let buf = bad.buffers.last_mut().unwrap();
+        buf.strides = strides.into();
+        buf.nbytes = bytes;
+        let graph = &bad.graphs[G_PREFILL];
+        assert!(protocol::resolve_output(&bad, graph, &graph.output_bindings[0]).is_err());
+    }
     for shape in [vec![1, 32, 16], vec![1, 512], vec![1, usize::MAX, 4]] {
         let mut bad = up.clone();
         bad.buffers.last_mut().unwrap().shape = shape;

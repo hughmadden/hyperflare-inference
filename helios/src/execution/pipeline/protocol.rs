@@ -45,7 +45,12 @@ pub(in crate::execution) fn resolve_output<'a>(
     binding: &OutputReadback,
 ) -> Result<Cow<'a, BufferDescriptor>> {
     let buffer = manifest.buffer(&binding.buffer_name)?;
-    if buffer.name != PREFILL_ROWS {
+    // A legacy graph named prefill_rows already owns a rank-two matrix
+    // with this name. Only the rank-three allocation needs a row view.
+    if buffer.name != PREFILL_ROWS
+        || (buffer.shape.len() == 2
+            && buffer.name.strip_prefix(PIPELINE_OUT_PREFIX) == Some(graph.name.as_str()))
+    {
         return Ok(Cow::Borrowed(buffer));
     }
     let invalid = || {
