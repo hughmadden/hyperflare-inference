@@ -757,7 +757,7 @@ impl RequestScheduler {
                 let cap = self.stage_decode_batch.map(|cap| self.decode_frame_cap(n_streams, cap));
                 for &batch in self.costs.batches(GraphKind::Decode) {
                     if let Some(ns) = self.costs.duration(GraphKind::Decode, batch, 1).filter(|&n| n > 0) {
-                        let served = n_streams.min(self.decode_graph_lanes(batch, 1, cap)) as f64;
+                        let served = self.decode_forecast_lanes(batch, n_streams, cap) as f64;
                         let ms = ns as f64 / 1e6;
                         best = best.max(served / ms);
                     }
@@ -849,12 +849,13 @@ impl RequestScheduler {
         let mut token_log = [f64::NEG_INFINITY; REQUEST_LANES];
         let mut delivery_log = token_log;
         let coalesce_log = self.coalescing_prefill_log_bonus();
+        let decode_rate = self.decode_service_rate();
         let rates: [_; REQUEST_LANES] = std::array::from_fn(|slot| {
             self.slots
                 .get(slot)
                 .and_then(|s| s.request.as_ref())
                 .filter(|r| self.request_kind(r).is_some())
-                .map(|r| self.service_rates(r))
+                .map(|r| self.service_rates_with_decode(r, decode_rate))
                 .unwrap_or_default()
         });
         let (references, incumbent_decode_batch_ms) =
@@ -1532,13 +1533,28 @@ impl RequestScheduler {
                 |(promoted, offer)| offer.map(|(slot, value)| Some((slot, value, promoted == 1))),
             )) {
                 let preparing_prompt = usize::from(prompt.is_some_and(|(_, _, promoted)| promoted));
-                let Some((selected, _, mut value)) = best_two_stage_cohort::<REQUEST_LANES>(
+                let successor = batch - usize::from(prompt.is_some());
+                let limit = |selected| {
+                    let Some(cap) = self.stage_decode_batch.filter(|_| following == GraphKind::Decode) else {
+                        return successor;
+                    };
+                    // A snapshot can also finish a request or resume prefill.
+                    // Count only the rows that actually resume decode, including
+                    // any spare snapshot rows filled after choosing the prefix.
+                    let copied = fill(selected);
+                    let promoted = preparing[..p].iter().filter(|(slot, _)| copied & (1u64 << slot) != 0).count();
+                    let streams = r + promoted;
+                    let cap = self.paired_decode_cap(streams, cap);
+                    self.decode_forecast_lanes(batch, streams, Some(cap))
+                };
+                let Some((selected, _, mut value)) = utility::best_two_stage_cohort_with_limit::<REQUEST_LANES>(
                     &preparing[..p],
                     &ready[..r],
                     &finishing[..f],
                     capacity - preparing_prompt,
-                    batch - usize::from(prompt.is_some()),
+                    successor,
                     1 - preparing_prompt,
+                    limit,
                 ) else {
                     continue;
                 };
@@ -2279,6 +2295,10 @@ impl RequestScheduler {
     // when sizing its successor. Otherwise a busy pair would keep halving
     // the second cohort. Never raise the configured per-frame maximum.
     pub(super) fn paired_decode_limit(&self, mask: u64, cap: usize) -> usize {
+        self.paired_decode_cap(mask.count_ones() as usize, cap)
+    }
+
+    fn paired_decode_cap(&self, eligible: usize, cap: usize) -> usize {
         if self.stage_split_from.is_none() {
             return cap;
         }
@@ -2287,7 +2307,7 @@ impl RequestScheduler {
             .filter(|s| s.step.kind == GraphKind::Decode)
             .map(|s| s.step.lanes.len())
             .sum();
-        self.decode_frame_cap(mask.count_ones() as usize + pending, cap)
+        self.decode_frame_cap(eligible + pending, cap)
     }
 
     pub(super) fn decode_frame_cap(&self, live: usize, cap: usize) -> usize {
@@ -2311,6 +2331,20 @@ impl RequestScheduler {
             return 0;
         }
         batch.min(cap)
+    }
+
+    // Ordinary dispatch prunes an oversized graph when a smaller prepared
+    // graph covers the same cohort, even if its timing is still unknown.
+    pub(super) fn decode_forecast_lanes(&self, batch: usize, streams: usize, cap: Option<usize>) -> usize {
+        let lanes = streams.min(self.decode_graph_lanes(batch, 1, cap));
+        if cap.is_some() && lanes > 0 && batch > lanes
+            && self.costs.batches(GraphKind::Decode).iter().any(|&b| {
+                b >= lanes && b < batch && self.costs.duration(GraphKind::Decode, b, 1).is_some()
+            })
+        {
+            return 0;
+        }
+        lanes
     }
 
     #[allow(clippy::too_many_arguments)]

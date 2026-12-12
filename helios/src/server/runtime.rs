@@ -6175,11 +6175,15 @@ impl AdmissionPace {
         }
         // The tail is reserved first. Selene still prices any longer
         // match and allocates its ticket at admission, after the last move.
-        if !scheduler.copy_budget_spent(spec, plan) {
-            prepare_device_kv_for_planned_admission(scheduler, spec, plan, None, migrate)?;
-        }
-        if !scheduler.copy_budget_spent(spec, plan) || !scheduler.pace_prefix_hit(spec, plan) {
-            return Ok(None);
+        // Each promotion frees a host destination for the next swap.
+        // Only a productive round can spend more of this completion's allowance.
+        while !scheduler.copy_budget_spent(spec, plan) {
+            if !prepare_device_kv_for_planned_admission(scheduler, spec, plan, None, migrate)?
+                || std::time::Instant::now() >= until
+                || !scheduler.pace_prefix_hit(spec, plan)
+            {
+                return Ok(None);
+            }
         }
         self.yields += 1;
         Ok(Some(AdmissionBlock::Migration(scheduler.completed(), until)))
@@ -6189,30 +6193,31 @@ impl AdmissionPace {
 /// Prepares device VRAM for a validated, feasible admission plan between submissions on a two-tier KV pool:
 /// demotes cold unrelated idle checkpoints to host VMM as needed, promotes prefix-hit host pages
 /// back into device VRAM for decode-bound requests (while reserving VRAM for `demand.tail_pages`),
-/// and refreshes `plan` in place if any prefix pages were remapped.
+/// and refreshes `plan` in place after a promotion. Returns whether either direction made progress.
 fn prepare_device_kv_for_planned_admission<'m>(
     scheduler: &mut RequestScheduler,
     spec: &RequestSpec,
     plan: &mut crate::scheduler::AdmissionPlan,
     inbound: Option<&crate::scheduler::InboundRequest>,
     migrate: KvMigrateFn<'_, 'm>,
-) -> Result<()> {
+) -> Result<bool> {
     const BATCH_PAGES: usize = 256;
     let Some(demand) = scheduler.device_admission_demand_for_plan(spec, plan, inbound) else {
-        return Ok(());
+        return Ok(false);
     };
     let target_device = demand
         .tail_pages
         .saturating_add(demand.promotable_host_pages)
         .min(scheduler.device_page_capacity() as usize);
     let demote_need = target_device.saturating_sub(scheduler.free_device_page_count());
+    let mut demoted = 0;
     if demote_need > 0
         && let Some(batch) =
             scheduler.begin_device_demotion_batch_excluding(demote_need, demand.hit_checkpoint)?
     {
         match migrate(&batch.pairs) {
             Ok(()) => {
-                scheduler.commit_device_demotion_batch(batch)?;
+                demoted = scheduler.commit_device_demotion_batch(batch)?;
             }
             Err(error) => {
                 let _ = scheduler.abort_kv_migration_batch(batch, false);
@@ -6249,7 +6254,7 @@ fn prepare_device_kv_for_planned_admission<'m>(
     if promoted_any {
         scheduler.refresh_admission_plan_in_place(plan)?;
     }
-    Ok(())
+    Ok(demoted > 0 || promoted_any)
 }
 
 fn admit_planned_with_device_tiering<'m>(

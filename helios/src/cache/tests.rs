@@ -1305,6 +1305,40 @@ fn duplicate_publication_and_promotion_do_not_refresh_ancestor_snapshots() {
 }
 
 #[test]
+fn optional_capture_breaks_rank_ties_only_after_cost_and_fence_checks() {
+    let mut cache = cache();
+    let id = cache
+        .publish_with_retention_and_cost(
+            &history(1, 0),
+            &proposal(None, 64, &[0], 0, 0),
+            RetentionRole::Anchor,
+            7,
+            true,
+            CheckpointCost {
+                prefill_ns: 20_000,
+                snapshot_backing_pages: 0,
+                host_restore_ns: None,
+            },
+        )
+        .unwrap()
+        .id();
+    let rank = cache.checkpoint(id).unwrap().retention_rank();
+    let eligible = |cache: &PrefixCheckpointCache, candidate, budget| {
+        cache
+            .evictable_snapshots(Some(candidate), true, Some(budget))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(eligible(&cache, rank, 20_000), [SnapshotId(0)]);
+    assert!(eligible(&cache, rank, 19_999).is_empty());
+    let older = RetentionRank { use_epoch: 6, ..rank };
+    assert!(eligible(&cache, older, u64::MAX).is_empty());
+    cache.mark_used(id, Fence(1)).unwrap();
+    assert!(eligible(&cache, rank, 20_000).is_empty());
+    cache.advance_completed(Fence(1)).unwrap();
+    assert_eq!(eligible(&cache, rank, 20_000), [SnapshotId(0)]);
+}
+
+#[test]
 fn equal_epoch_victims_use_role_and_preserve_direct_pins() {
     let mut cache = cache();
     let history = history(3, 0);

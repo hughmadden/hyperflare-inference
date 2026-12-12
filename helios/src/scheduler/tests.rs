@@ -5457,3 +5457,73 @@ fn fixture_timings_start_when_the_worker_installs_them() {
     s.advance_to(3 * ttl).unwrap();
     assert!(s.costs.stale_keys().next().is_some());
 }
+
+#[test]
+fn refill_covers_all_decode_horizons_before_optional_headroom() {
+    for speculative in [false, true] {
+        for reverse in [false, true] {
+            let mut s = scheduler(2, if speculative { 7 } else { 5 }, 0);
+            if speculative {
+                s.enable_speculation(&[1, 2, 4]).unwrap();
+            }
+            let a = s.admit(growable(52, 400)).unwrap();
+            let b = s.admit(growable(52, 400)).unwrap();
+            let (early, late) = if reverse { (b, a) } else { (a, b) };
+            assert_eq!(s.free_page_count(), 1);
+            // Only the second boundary needs a fresh page to cover both
+            // rounds. Both decoders would benefit from an extra page.
+            let horizon = s.decode_horizon();
+            let draft = s.draft_pages();
+            for (handle, pages) in [(early, 1), (late, 2)] {
+                let r = s.request_mut(handle).unwrap();
+                r.phase = RequestPhase::Decode;
+                r.scheduled_consumed = 64 * pages + 1 - horizon;
+                r.consumed_tokens = r.scheduled_consumed;
+                for _ in 0..pages as usize + draft {
+                    r.private_pages.push(r.reserved_pages.pop().unwrap());
+                }
+            }
+            assert!(s.fits_next_rounds(s.request(early).unwrap()));
+            assert!(!s.fits_next_rounds(s.request(late).unwrap()));
+            s.refill_reservations().unwrap();
+            assert_eq!(s.stats().preemptions, 0, "speculative={speculative} reverse={reverse}");
+            for h in [early, late] {
+                assert!(s.fits_next_rounds(s.request(h).unwrap()));
+                assert!(!s.request(h).unwrap().preempted());
+            }
+        }
+    }
+}
+
+#[test]
+fn refill_can_move_a_spare_from_the_previous_round_without_changing_bound_pages() {
+    let mut s = scheduler(2, 5, 0);
+    let a = s.admit(growable(52, 400)).unwrap();
+    let b = s.admit(growable(52, 400)).unwrap();
+    for (handle, pages, position) in [(a, 1, 63), (b, 2, 126)] {
+        let r = s.request_mut(handle).unwrap();
+        r.phase = RequestPhase::Decode;
+        r.scheduled_consumed = position;
+        r.consumed_tokens = position;
+        for _ in 0..pages {
+            r.private_pages.push(r.reserved_pages.pop().unwrap());
+        }
+    }
+    let next_a = *s.request(a).unwrap().reserved_pages.last().unwrap();
+    let bound_b = s.request(b).unwrap().private_pages.clone();
+    s.refill_reservations().unwrap();
+    assert_eq!(s.free_page_count(), 0);
+    assert_eq!(s.request(a).unwrap().reserved_pages.len(), 2);
+    let spare = s.request(a).unwrap().reserved_pages[0];
+    for h in [a, b] {
+        let r = s.request_mut(h).unwrap();
+        r.scheduled_consumed += 1;
+        r.consumed_tokens += 1;
+    }
+    s.refill_reservations().unwrap();
+    assert_eq!(s.stats().preemptions, 0);
+    assert_eq!(s.request(a).unwrap().reserved_pages, [next_a]);
+    assert_eq!(s.request(b).unwrap().private_pages, bound_b);
+    assert_eq!(s.request(b).unwrap().reserved_pages, [spare]);
+    assert_eq!(s.free_page_count(), 0);
+}

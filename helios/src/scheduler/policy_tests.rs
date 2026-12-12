@@ -7031,6 +7031,100 @@ fn paired_decode_engine(batches: &[usize]) -> RequestScheduler {
 }
 
 #[test]
+fn paired_delivery_discards_faster_padding_after_the_cohort_shrinks() {
+    let mut s = paired_decode_engine(&[4, 8]);
+    let handles: Vec<_> = (1..=5).map(|id| add(&mut s, id, 64, 4096)).collect();
+    ready(&mut s, &handles);
+    set_cost(&mut s, GraphKind::Decode, 8, 1, 8 * MS);
+    let check = |s: &RequestScheduler, physical, served, duration| {
+        let plan = s.plan().unwrap();
+        assert_eq!((plan.kind, plan.batch_capacity, plan.lanes.len()), (GraphKind::Decode, physical, served));
+        assert_eq!(plan.estimated_duration_ns(), duration);
+        let rates = std::array::from_fn(|slot| {
+            s.slots.get(slot)?.request.as_ref().and_then(|r| s.service_rates(r).1)
+        });
+        let (_, work_ms) = s.delivery_references_and_decode_batch(&rates);
+        assert_eq!(work_ms, served as f64 * duration as f64 / 1e6);
+    };
+    check(&s, 8, 5, 8 * MS);
+    s.cancel(handles[4]).unwrap();
+    check(&s, 4, 4, 10 * MS);
+}
+
+#[test]
+fn paired_coalescing_credits_the_transition_from_four_to_five_lanes() {
+    let mut s = paired_decode_engine(&[4, 8]);
+    set_cost(&mut s, GraphKind::Decode, 8, 1, 8 * MS);
+    for id in 1..=4 {
+        add_active_decoder(&mut s, id, 64, 128);
+    }
+    let prompt = add(&mut s, 5, 512, 128);
+    // The fifth decoder makes the faster physical batch eligible.
+    let expected = s.policy.output_token_value * 5.0 * (1.0 - (4.0 / 10.0) / (5.0 / 8.0))
+        * s.policy.coalescing_horizon_tokens / 512.0;
+    assert!((coalescing_bonus(&mut s, prompt.slot as usize) - expected).abs() < 1e-9);
+}
+
+#[test]
+fn paired_decode_discovers_a_cold_graph_without_borrowing_a_larger_graphs_rate() {
+    for streams in [4, 8] {
+        let mut s = paired_decode_engine(&[4, 8]);
+        let handles: Vec<_> = (1..=streams).map(|id| add(&mut s, id, 64, 4096)).collect();
+        ready(&mut s, &handles);
+        set_cost(&mut s, GraphKind::Decode, 4, 1, 0);
+        let check = |s: &RequestScheduler, measured: bool| {
+            let rates = std::array::from_fn(|slot| {
+                s.slots.get(slot)?.request.as_ref().and_then(|r| s.service_rates(r).1)
+            });
+            let (refs, work_ms) = s.delivery_references_and_decode_batch(&rates);
+            assert_eq!(work_ms, if measured { 40.0 } else { 0.0 });
+            for h in &handles {
+                let rate = measured.then_some(0.1);
+                assert_eq!(s.service_rates(s.request(*h).unwrap()), (rate, rate));
+                assert_eq!(refs[h.slot as usize].is_some(), measured);
+            }
+        };
+        check(&s, false);
+        let plan = measured_step(&mut s, 10 * MS, 0);
+        assert_eq!(plan.origin, PlanOrigin::Discovery);
+        assert_eq!((plan.kind, plan.batch_capacity, plan.lanes.len()), (GraphKind::Decode, 4, 4));
+        check(&s, true);
+    }
+}
+
+#[test]
+fn paired_snapshot_prices_only_the_dispatchable_decode_successor() {
+    for (batches, cap, decoders, physical, served) in [
+        (&[4, 8][..], Some(16), 7, 4, 4),
+        (&[8][..], Some(4), 7, 8, 4),
+        (&[4, 8][..], Some(16), 3, 4, 4),
+        (&[4, 8][..], None, 7, 8, 8),
+    ] {
+        let mut s = paired_decode_engine(batches);
+        s.set_stage_decode_batch(cap);
+        set_cost(&mut s, GraphKind::Decode, 8, 1, 8 * MS);
+        set_cost(&mut s, GraphKind::Prefill, 1, 64, 10 * MS);
+        let handles: Vec<_> = (1..=decoders).map(|id| add(&mut s, id, 64, 4096)).collect();
+        ready(&mut s, &handles);
+        let prompt = add(&mut s, 99, 64, 4096);
+        execute_phase(&mut s, GraphKind::Init, prompt);
+        execute_phase(&mut s, GraphKind::Prefill, prompt);
+        assert_eq!(s.request(prompt).unwrap().boundary_capture.unwrap().resume, RequestPhase::Decode);
+        // One unit of value per decoded token isolates the credited lane count.
+        let values = [utility::LaneValue { output_token: 1.0, ..Default::default() }; REQUEST_LANES];
+        let mut candidates = Vec::new();
+        s.candidates(&mut candidates, &values, 0.0);
+        let copy = candidates.iter().find(|c| c.kind == GraphKind::Snapshot && c.batch == 1).unwrap();
+        execute_phase(&mut s, GraphKind::Snapshot, prompt);
+        let decode = s.plan().unwrap();
+        assert_eq!((decode.kind, decode.batch_capacity, decode.lanes.len()), (GraphKind::Decode, physical, served));
+        let expected = ValueRate::new(copy.duration_ns + decode.estimated_duration_ns(), served as f64, 0.0);
+        assert_eq!(copy.rate.duration_ns, expected.duration_ns);
+        assert_eq!(copy.rate.score, expected.score);
+    }
+}
+
+#[test]
 fn paired_delivery_prices_follow_dispatch_with_a_frame_in_flight() {
     for (batches, cap, physical, ms) in [
         (&[4, 8][..], 16, 4, 10.0),
@@ -7094,6 +7188,59 @@ fn paired_coalescing_prices_only_dispatchable_frames() {
     assert!(coalescing_bonus(&mut s, slot).abs() < 1e-9);
     s.set_stage_decode_batch(Some(16));
     assert!(coalescing_bonus(&mut s, slot) > 0.0);
+}
+
+#[test]
+fn paired_snapshot_split_counts_only_the_decoders_that_the_copy_unblocks() {
+    let mut s = paired_decode_engine(&[4, 8]);
+    set_cost(&mut s, GraphKind::Decode, 8, 1, 8 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 64, 10 * MS);
+    let handles: Vec<_> = (1..=6).map(|id| add(&mut s, id, 64, 4096)).collect();
+    ready(&mut s, &handles);
+    for id in [7, 8] {
+        let h = add(&mut s, id, 64, 4096);
+        execute_phase(&mut s, GraphKind::Init, h);
+        execute_phase(&mut s, GraphKind::Prefill, h);
+        assert_eq!(s.request(h).unwrap().boundary_capture.unwrap().resume, RequestPhase::Decode);
+    }
+    let values = [utility::LaneValue { output_token: 1.0, ..Default::default() }; REQUEST_LANES];
+    let mut candidates = Vec::new();
+    s.candidates(&mut candidates, &values, 0.0);
+    // Copying one row admits seven decoders. Copying both crosses the split
+    // threshold even if only one of the copied rows earns immediate credit.
+    for (batch, served, duration) in [(1, 7.0, 8 * MS), (2, 4.0, 10 * MS)] {
+        let copy = candidates.iter().find(|c| c.kind == GraphKind::Snapshot && c.batch == batch).unwrap();
+        assert_eq!(copy.mask.count_ones() as usize, batch);
+        let rate = ValueRate::new(copy.duration_ns + duration, served, 0.0);
+        assert_eq!(copy.rate.duration_ns, rate.duration_ns);
+        assert_eq!(copy.rate.score, rate.score);
+    }
+}
+
+#[test]
+fn paired_snapshot_sizes_the_split_with_a_pending_decode_frame() {
+    let mut s = paired_decode_engine(&[4, 8]);
+    s.set_stage_split_from(Some(5));
+    set_cost(&mut s, GraphKind::Decode, 8, 1, 8 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 64, 10 * MS);
+    let handles: Vec<_> = (1..=8).map(|id| add(&mut s, id, 64, 4096)).collect();
+    ready(&mut s, &handles);
+    let prompt = add(&mut s, 99, 64, 4096);
+    execute_phase(&mut s, GraphKind::Init, prompt);
+    execute_phase(&mut s, GraphKind::Prefill, prompt);
+    assert_eq!(s.request(prompt).unwrap().boundary_capture.unwrap().resume, RequestPhase::Decode);
+    let first = s.phase_plan(GraphKind::Decode, None);
+    assert_eq!(first.lanes.len(), 4);
+    s.commit(&first, Fence(s.submitted.0 + 1)).unwrap();
+    let values = [utility::LaneValue { output_token: 1.0, ..Default::default() }; REQUEST_LANES];
+    let mut candidates = Vec::new();
+    s.candidates(&mut candidates, &values, 0.0);
+    let copy = candidates.iter().find(|c| c.kind == GraphKind::Snapshot && c.batch == 1).unwrap();
+    // Five eligible decoders plus four awaiting samples set the target to
+    // ceil(9/2). Only the five eligible ones can earn service in that frame.
+    let rate = ValueRate::new(copy.duration_ns + 8 * MS, 5.0, 0.0);
+    assert_eq!(copy.rate.duration_ns, rate.duration_ns);
+    assert_eq!(copy.rate.score, rate.score);
 }
 
 #[test]
@@ -10989,39 +11136,6 @@ fn packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting() {
         publish_cost(s, snap, token, 0)
     };
 
-    // Two requests compete for the same cheap row. The one-row fallback
-    // may replace the costly row only when a cheap host restore exists.
-    for host_copy in [false, true] {
-        let mut s = build_scheduler(2);
-        let costly = publish_cost(&mut s, SnapshotId(0), 8127, 1_000 * MS);
-        publish_evictable(&mut s, SnapshotId(1), 8128);
-        if host_copy {
-            s.cache.set_host_restore_ns(costly, Some(MS));
-        }
-        let handles = [9000, 10000].map(|start| {
-            let mut spec = super::tests::spec(200, 16);
-            spec.message_boundaries = vec![100];
-            spec.prompt = (start..start + 200).collect();
-            let handle = s.admit(spec).unwrap();
-            initialize(&mut s, handle);
-            handle
-        });
-        let plan = s.plan().unwrap();
-        assert_eq!(plan.lanes.len(), 2);
-        let plans = s.plan_checkpoints(&plan.step);
-        // Without the host copy, selection can already discard the
-        // future endpoint. The first lane can afford its anchor either way.
-        let first = plans[0].quote().expect("the cheap row covers the first anchor");
-        assert_eq!(first.snapshots, [SnapshotId(1)]);
-        assert!(plans[1].quote().is_none());
-        let fence = Fence(s.submitted.0 + 1);
-        s.commit(&plan, fence).unwrap();
-        assert!(s.request(handles[0]).unwrap().checkpoint_capture.is_some());
-        assert_eq!(s.request(handles[1]).unwrap().checkpoint_capture.is_some(), host_copy);
-        assert_eq!(s.stats().snapshot_evictions, if host_copy { 2 } else { 1 });
-        assert_eq!(s.cache.checkpoint(costly).is_ok(), !host_copy);
-    }
-
     // Case 1: Multi-lane Endpoint captures (anchor=100 < prompt_tokens=200) arm disjoint
     // snapshots on both lanes with zero storage skips.
     {
@@ -11488,6 +11602,39 @@ fn packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting() {
             assert!(s.request(h1).unwrap().checkpoint_capture.is_some());
             assert!(s.request(h2).unwrap().checkpoint_capture.is_none());
         }
+    }
+
+    // Two requests compete for the same cheap row. The one-row fallback
+    // may replace the costly row only when a cheap host restore exists.
+    for host_copy in [false, true] {
+        let mut s = build_scheduler(2);
+        let costly = publish_cost(&mut s, SnapshotId(0), 8127, 1_000 * MS);
+        publish_evictable(&mut s, SnapshotId(1), 8128);
+        if host_copy {
+            s.cache.set_host_restore_ns(costly, Some(MS));
+        }
+        let handles = [9000, 10000].map(|start| {
+            let mut spec = super::tests::spec(200, 16);
+            spec.message_boundaries = vec![100];
+            spec.prompt = (start..start + 200).collect();
+            let handle = s.admit(spec).unwrap();
+            initialize(&mut s, handle);
+            handle
+        });
+        let plan = s.plan().unwrap();
+        assert_eq!(plan.lanes.len(), 2);
+        let plans = s.plan_checkpoints(&plan.step);
+        // Without the host copy, selection can already discard the
+        // future endpoint. The first lane can afford its anchor either way.
+        let first = plans[0].quote().expect("the cheap row covers the first anchor");
+        assert_eq!(first.snapshots, [SnapshotId(1)]);
+        assert!(plans[1].quote().is_none());
+        let fence = Fence(s.submitted.0 + 1);
+        s.commit(&plan, fence).unwrap();
+        assert!(s.request(handles[0]).unwrap().checkpoint_capture.is_some());
+        assert_eq!(s.request(handles[1]).unwrap().checkpoint_capture.is_some(), host_copy);
+        assert_eq!(s.stats().snapshot_evictions, if host_copy { 2 } else { 1 });
+        assert_eq!(s.cache.checkpoint(costly).is_ok(), !host_copy);
     }
 }
 

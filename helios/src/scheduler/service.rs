@@ -270,7 +270,7 @@ impl RequestScheduler {
                     .map(|cap| self.decode_frame_cap(streams, cap));
                 for &batch in self.costs.batches(kind) {
                     if let Some(ns) = self.costs.duration(kind, batch, 1) {
-                        let lanes = self.decode_graph_lanes(batch, 1, cap);
+                        let lanes = self.decode_forecast_lanes(batch, streams, cap);
                         consider(&mut best, ns, lanes, mask);
                         consider_decode(ns, lanes.min(streams));
                     }
@@ -305,9 +305,36 @@ impl RequestScheduler {
         (references, incumbent_decode_batch_ms)
     }
 
-    /// Individually feasible service rates, in tokens and deliveries per millisecond.
-    /// Unknown or expired graph times contribute no normalization evidence.
+    // Plain decoders share a catalog. Compute the fastest measured service
+    // rate once per pass, counting pending decoders in the population once.
+    pub(super) fn decode_service_rate(&self) -> f64 {
+        if !self.speculative_widths.is_empty() {
+            return 0.0;
+        }
+        let streams = if self.stage_decode_batch.is_some() {
+            self.slots.iter().filter_map(|slot| slot.request.as_ref())
+                .filter(|r| r.phase == RequestPhase::Decode).count().max(1)
+        } else {
+            REQUEST_LANES
+        };
+        let cap = self.stage_decode_batch.map(|cap| self.decode_frame_cap(streams, cap));
+        self.costs.batches(GraphKind::Decode).iter().copied()
+            .filter(|&batch| self.decode_forecast_lanes(batch, streams, cap) > 0)
+            .filter_map(|batch| self.costs.duration(GraphKind::Decode, batch, 1))
+            .filter(|&ns| ns > 0)
+            .min()
+            .map_or(0.0, |ns| 1e6 / ns as f64)
+    }
+
+    #[cfg(test)]
     pub(super) fn service_rates(&self, request: &LiveRequest) -> (Option<f64>, Option<f64>) {
+        self.service_rates_with_decode(request, self.decode_service_rate())
+    }
+
+    /// Individually feasible service rates, in tokens and deliveries per millisecond.
+    pub(super) fn service_rates_with_decode(
+        &self, request: &LiveRequest, decode_rate: f64,
+    ) -> (Option<f64>, Option<f64>) {
         let mut token_rate = 0.0f64;
         let mut delivery_rate = 0.0f64;
         let prefill = request.consumed_tokens < request.prompt_tokens as u64;
@@ -374,9 +401,8 @@ impl RequestScheduler {
                 }
             } else if request.generated_tokens < request.max_new_tokens {
                 if self.speculative_widths.is_empty() {
-                    for &batch in self.costs.batches(GraphKind::Decode) {
-                        consider(GraphKind::Decode, batch, 1, 1.0, true);
-                    }
+                    token_rate = decode_rate;
+                    delivery_rate = decode_rate;
                 } else {
                     for &(batch, ref widths) in &self.speculative_catalog {
                         for &width in widths {
@@ -565,6 +591,7 @@ impl RequestScheduler {
     pub(super) fn service_participants(&mut self) -> [Option<ServiceParticipant>; REQUEST_LANES] {
         let mut participants = [None; REQUEST_LANES];
         let mut text_delivery_rates = [None; REQUEST_LANES];
+        let decode_rate = self.decode_service_rate();
         let mut count = 0usize;
         for (slot, entry) in self.slots.iter().enumerate() {
             if let Some(request) = entry
@@ -573,7 +600,7 @@ impl RequestScheduler {
                 .filter(|r| !matches!(r.phase, RequestPhase::Inbound | RequestPhase::Finishing))
             {
                 count += 1;
-                let (token_rate, delivery_rate) = self.service_rates(request);
+                let (token_rate, delivery_rate) = self.service_rates_with_decode(request, decode_rate);
                 text_delivery_rates[slot] = delivery_rate;
                 participants[slot] = Some(ServiceParticipant {
                     handle: request.handle,

@@ -15698,3 +15698,94 @@ fn admission_pace_waits_for_real_progress_and_keeps_prefixes_unpinned() {
     let hit = scheduler.admit_planned(request, plan, None).unwrap();
     assert_eq!(scheduler.request(hit.handle).unwrap().prefix(), Some(leaf));
 }
+
+fn admission_swap_fixture(pages: u32) -> (RequestScheduler, Vec<u32>, crate::cache::CheckpointId) {
+    use crate::scheduler::tests::{publish_prompt_checkpoint, spec, tiered_scheduler};
+    let mut s = tiered_scheduler(pages, 8, 16);
+    let mut fence = 1;
+    let prefix = vec![7; 4 * 64];
+    let leaf = publish_prompt_checkpoint(&mut s, prefix.clone(), &mut fence);
+    let batch = s.begin_device_demotion_batch_excluding(4, None).unwrap().unwrap();
+    assert_eq!(s.commit_device_demotion_batch(batch).unwrap(), 4);
+    publish_prompt_checkpoint(&mut s, vec![8; 6 * 64], &mut fence);
+    s.admit(spec(48, 16)).unwrap();
+    assert_eq!(s.free_device_page_count(), 1);
+    assert_eq!(s.free_page_count(), (pages - 11) as usize);
+    (s, prefix, leaf)
+}
+
+#[test]
+fn admission_pace_reuses_one_host_destination_within_the_copy_allowance() {
+    use crate::scheduler::tests::spec;
+    for (credits, expected) in [(1, 0), (2, 2), (7, 6), (8, 8), (16, 8)] {
+        let (mut s, prefix, leaf) = admission_swap_fixture(13);
+        s.set_stage_migration_pages(Some(credits));
+        let request = RequestSpec { prompt: prefix, ..spec(1, 32) };
+        let mut plan = s.plan_admission(&request).unwrap();
+        let mut copies = 0;
+        let mut pace = AdmissionPace::default();
+        let block = pace.advance(&mut s, &request, &mut plan, &mut |pairs| {
+            copies += pairs.len();
+            Ok(())
+        }).unwrap();
+        assert_eq!(copies, expected, "credits={credits}");
+        assert_eq!(block.is_some(), expected < 8);
+        assert_eq!((s.free_device_page_count(), s.free_page_count()), (1, 2));
+        let admitted = s.admit_planned(request, plan, None).unwrap();
+        assert_eq!(s.request(admitted.handle).unwrap().prefix(), Some(leaf));
+    }
+}
+
+#[test]
+fn admission_pace_yields_when_a_tail_demotion_spends_the_last_usable_credit() {
+    use crate::scheduler::tests::spec;
+    for (credits, expected) in [(1, 1), (2, 1), (3, 3), (4, 3)] {
+        let (mut s, mut prefix, leaf) = admission_swap_fixture(14);
+        s.set_stage_migration_pages(Some(credits));
+        // The first demotion makes room for the two-page tail. With one
+        // or two credits we must yield before the first full prefix swap.
+        prefix.extend(std::iter::repeat_n(9, 64));
+        let request = RequestSpec { prompt: prefix, ..spec(1, 32) };
+        let mut plan = s.plan_admission(&request).unwrap();
+        let mut copies = 0;
+        let mut pace = AdmissionPace::default();
+        let block = pace.advance(&mut s, &request, &mut plan, &mut |pairs| {
+            copies += pairs.len();
+            Ok(())
+        }).unwrap();
+        assert_eq!(copies, expected, "credits={credits}");
+        assert!(block.is_some());
+        assert_eq!((s.free_device_page_count(), s.free_page_count()), (2, 3));
+        assert_eq!(plan.resident_tokens(), 4 * 64);
+        assert!(s.pace_prefix_hit(&request, &plan));
+        let admitted = s.admit_planned(request, plan, None).unwrap();
+        assert_eq!(s.request(admitted.handle).unwrap().prefix(), Some(leaf));
+    }
+}
+
+#[test]
+fn admission_pace_keeps_committed_swaps_and_quarantines_an_undrained_destination() {
+    use crate::scheduler::tests::spec;
+    for fail_at in [3, 4] {
+        let (mut s, prefix, leaf) = admission_swap_fixture(13);
+        s.set_stage_migration_pages(Some(8));
+        let request = RequestSpec { prompt: prefix, ..spec(1, 32) };
+        let mut plan = s.plan_admission(&request).unwrap();
+        let mut copies = 0;
+        let result = AdmissionPace::default().advance(&mut s, &request, &mut plan, &mut |pairs| {
+            copies += pairs.len();
+            if copies == fail_at {
+                return Err("copy failed without drain".into());
+            }
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(copies, fail_at);
+        assert_eq!(s.stats().device_pages_promoted, 1);
+        assert_eq!(s.stats().device_pages_demoted, if fail_at == 3 { 5 } else { 6 });
+        assert_eq!(s.free_page_count(), 1);
+        assert!(!s.cache().has_pins());
+        let chain = s.cache().page_chain(leaf).unwrap();
+        assert_eq!(chain.iter().filter(|page| page.0 < 8).count(), 1);
+    }
+}

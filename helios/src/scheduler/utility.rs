@@ -216,6 +216,23 @@ pub(super) fn best_two_stage_cohort<const N: usize>(
     execution_capacity: usize,
     minimum_preparing: usize,
 ) -> Option<(u64, u64, f64)> {
+    best_two_stage_cohort_with_limit::<N>(
+        preparing, ready, finishing, preparation_capacity, execution_capacity, minimum_preparing,
+        |_| execution_capacity,
+    )
+}
+
+/// A prerequisite can change the number of rows allowed in its successor.
+/// Evaluate that limit for each possible first-stage cohort before ranking it.
+pub(super) fn best_two_stage_cohort_with_limit<const N: usize>(
+    preparing: &[(usize, f64)],
+    ready: &[(usize, f64)],
+    finishing: &[(usize, f64)],
+    preparation_capacity: usize,
+    execution_capacity: usize,
+    minimum_preparing: usize,
+    limit: impl Fn(u64) -> usize,
+) -> Option<(u64, u64, f64)> {
     fn prefixes<const N: usize>(offers: &[(usize, f64)]) -> [(u64, f64); N] {
         debug_assert!(offers.len() <= N);
         let mut rows = [(0, 0.0); N];
@@ -244,8 +261,12 @@ pub(super) fn best_two_stage_cohort<const N: usize>(
             .min(execution_capacity)
     {
         let (unlocked, a) = prefix(&prepared, count);
-        let (ready, b) = prefix(&runnable, ready.len().min(execution_capacity - count));
         let (finished, c) = prefix(&terminal, finishing.len().min(preparation_capacity - count));
+        let capacity = execution_capacity.min(limit(unlocked | finished));
+        if count > capacity {
+            continue;
+        }
+        let (ready, b) = prefix(&runnable, ready.len().min(capacity - count));
         let candidate = (unlocked | finished, unlocked | ready, a + b + c);
         if best.is_none_or(|old| {
             candidate.2.total_cmp(&old.2).is_gt()

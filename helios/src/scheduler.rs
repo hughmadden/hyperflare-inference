@@ -2470,7 +2470,47 @@ impl RequestScheduler {
     /// unpinned prefix pages when the free list is short. If a request still cannot run,
     /// the newest growable decoder without work in flight is preempted.
     fn refill_reservations(&mut self) -> Result<()> {
-        let ahead = self.decode_horizon() + self.capabilities.page_tokens as u64;
+        let horizon = self.decode_horizon();
+        // A spare page for one decoder can be the last page another
+        // needs to submit. Cover both in-flight rounds across slots first.
+        if self.has_starved_request() {
+            self.refill_through(horizon)?;
+            if self.has_starved_request() {
+                return Ok(());
+            }
+        }
+        self.refill_through(horizon + self.capabilities.page_tokens as u64)
+    }
+
+    /// Return the far end of an earlier refill before preempting a decoder.
+    /// Committed pages are private. The next submission takes reserved pages
+    /// from the back, so the front can move without changing its bindings.
+    fn reclaim_decode_headroom(&mut self, target: usize) {
+        let horizon = self.decode_horizon();
+        for slot in 0..self.slots.len() {
+            if self.free_pages.len() >= target {
+                break;
+            }
+            let Some(request) = self.slots[slot].request.as_ref() else { continue };
+            if !request.growable_output
+                || request.phase != RequestPhase::Decode
+                || request.preempted
+                || request.paused_for_park
+            {
+                continue;
+            }
+            let required = self.pages_through(request, request.scheduled_consumed + horizon);
+            let spare = request.reserved_pages.len().saturating_sub(required);
+            let count = spare.min(target - self.free_pages.len());
+            if count > 0 {
+                let request = self.slots[slot].request.as_mut().unwrap();
+                let pages: Vec<_> = request.reserved_pages.drain(..count).collect();
+                self.extend_free_pages(pages);
+            }
+        }
+    }
+
+    fn refill_through(&mut self, ahead: u64) -> Result<()> {
         let mut starved = false;
         for slot in 0..self.slots.len() {
             let want = match self.slots[slot].request.as_ref() {
@@ -2487,6 +2527,9 @@ impl RequestScheduler {
             };
             if want == 0 {
                 continue;
+            }
+            if ahead == self.decode_horizon() && self.free_pages.len() < want {
+                self.reclaim_decode_headroom(want);
             }
             let mut prefix_state: Option<bool> = None;
             while self.free_pages.len() < want {

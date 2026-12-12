@@ -196,7 +196,7 @@ displacing hotter high-cost prefixes. Two-tier online VMM device-to-host
 demotion (`demotion_key`) intentionally keeps binary subtree reuse-protection
 and demand-recency ordering independently of VRAM eviction.
 
-Optional captures cannot displace an equal or higher `RetentionRank`.
+Optional captures cannot displace a higher `RetentionRank`. At equal rank, the newer checkpoint wins if the older one meets the cost and fence requirements.
 For each `Anchor`, `Message` or `Endpoint` capture the scheduler estimates
 how much work a future hit can save beyond the retained prefix. This
 prefill time bounds the total cost of victims in its storage quote.
