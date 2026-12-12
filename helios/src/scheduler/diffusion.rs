@@ -801,6 +801,8 @@ impl RequestScheduler {
             free_pages: BTreeSet::new(),
             device_pages: 0,
             free_device_pages: 0,
+            host_snapshot_pages: 0,
+            peak_host_payload_pages: 0,
             free_snapshots: BTreeSet::new(),
             snapshot_pages: Vec::new(),
             page_snapshot_refs: Vec::new(),

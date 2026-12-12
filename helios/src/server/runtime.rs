@@ -2443,6 +2443,7 @@ impl<'a> Worker<'a> {
         let stats = self.scheduler.stats();
         let pending = self.pending.len() + self.omni.as_ref().map_or(0, |o| o.waiting.len());
         self.metrics.scheduler(stats);
+        self.metrics.host_page_usage(self.scheduler.host_page_usage());
         self.metrics.pending.store(pending as u64, Ordering::Relaxed);
     }
 
@@ -2880,6 +2881,7 @@ impl<'a> Worker<'a> {
         let reset = self.scheduler.reset_prefix_cache()?;
         self.flush_store_evictions();
         self.metrics.scheduler(self.scheduler.stats());
+        self.metrics.host_page_usage(self.scheduler.host_page_usage());
         if reset.remaining_checkpoints != 0 || !self.scheduler.prefix_cache_empty() {
             return Err(Error::admission(
                 AdmissionError::Conflict,

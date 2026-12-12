@@ -271,6 +271,8 @@ pub(super) struct Metrics {
     free_pages: AtomicU64,
     free_device_pages: AtomicU64,
     free_host_pages: AtomicU64,
+    host_snapshot_pages: AtomicU64,
+    peak_host_payload_pages: AtomicU64,
     device_pages_demoted: AtomicU64,
     device_pages_promoted: AtomicU64,
     device_demotion_ns: AtomicU64,
@@ -546,6 +548,11 @@ impl Metrics {
         self.active_requests.store(active as u64, Ordering::Relaxed);
         self.free_slots.store(free as u64, Ordering::Relaxed);
         self.retiring_slots.store(retiring as u64, Ordering::Relaxed);
+    }
+
+    pub fn host_page_usage(&self, (aliases, peak): (usize, usize)) {
+        self.host_snapshot_pages.store(aliases as u64, Ordering::Relaxed);
+        self.peak_host_payload_pages.store(peak as u64, Ordering::Relaxed);
     }
 
     pub fn scheduler(&self, stats: SchedulerStats) {
@@ -1485,6 +1492,16 @@ impl Metrics {
                 &self.free_host_pages,
             ),
             (
+                "host_snapshot_backing_pages",
+                "Distinct host VMM pages reserved for shared snapshot rows.",
+                &self.host_snapshot_pages,
+            ),
+            (
+                "peak_host_kv_payload_pages",
+                "Peak host VMM pages reserved for KV data and moves, excluding snapshot aliases, since pool setup.",
+                &self.peak_host_payload_pages,
+            ),
+            (
                 "snapshot_capacity",
                 "Prepared snapshot slot capacity.",
                 &self.snapshot_capacity,
@@ -1957,6 +1974,15 @@ mod tests {
         assert!(text.contains("flare_replay_gpu_nanoseconds_total 20000\n"));
         assert!(text.contains("flare_replay_readiness_wait_nanoseconds_total 2000\n"));
         assert!(text.contains("flare_replay_readiness_samples_total 1\n"));
+    }
+
+    #[test]
+    fn host_snapshot_pages_and_payload_peak_render_separately() {
+        let metrics = Metrics::new(0, 0, 0, 16);
+        metrics.host_page_usage((3, 7));
+        let text = metrics.render();
+        assert!(text.lines().any(|s| s == "flare_host_snapshot_backing_pages 3"));
+        assert!(text.lines().any(|s| s == "flare_peak_host_kv_payload_pages 7"));
     }
 
     #[test]

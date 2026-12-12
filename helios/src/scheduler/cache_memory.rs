@@ -678,10 +678,11 @@ impl RequestScheduler {
         assert!(self.free_snapshots.remove(&id));
         if let Some(range) = self.snapshot_pages.get(id.0 as usize) {
             for page in range.clone() {
-                self.remove_free_page(PageId(page));
                 if self.page_snapshot_refs[page as usize] == 0 {
                     self.stats.snapshot_backing_pages += 1;
+                    self.host_snapshot_pages += usize::from(page >= self.device_pages);
                 }
+                self.remove_free_page(PageId(page));
                 self.page_snapshot_refs[page as usize] += 1;
             }
         }
@@ -1257,6 +1258,7 @@ impl RequestScheduler {
                 *count = count.checked_sub(1).expect("snapshot alias ownership");
                 if *count == 0 {
                     self.stats.snapshot_backing_pages -= 1;
+                    self.host_snapshot_pages -= usize::from(page >= self.device_pages);
                     assert!(self.insert_free_page(PageId(page)));
                 }
             }
@@ -4143,4 +4145,30 @@ mod tests {
         s.ensure_resources(1, 0).unwrap();
         assert!(!s.has_pinned_eviction_pressure());
     }
+}
+
+
+#[test]
+fn host_page_peak_separates_snapshot_ownership_and_transient_allocations() {
+    let mut s = super::tests::scheduler(1, 8, 2);
+    s.share_snapshot_pages(&[2..5, 4..6]).unwrap();
+    s.set_device_pages(4);
+    s.reserve_snapshot_id(SnapshotId(0));
+    s.reserve_snapshot_id(SnapshotId(1));
+    assert_eq!(s.host_page_usage(), (2, 0));
+    s.release_snapshot(SnapshotId(0));
+    assert_eq!(s.host_page_usage(), (2, 0));
+    assert!(s.remove_free_page(PageId(6)));
+    assert!(!s.remove_free_page(PageId(6)));
+    assert!(s.insert_free_page(PageId(6)));
+    assert_eq!(s.host_page_usage(), (2, 1));
+    s.release_snapshot(SnapshotId(1));
+    assert_eq!(s.host_page_usage(), (0, 1));
+    let pages: Vec<_> = (0..7).map(|_| s.pop_free_page().unwrap()).collect();
+    s.extend_free_pages(pages);
+    assert_eq!(s.free_device_page_count(), 4);
+    assert_eq!(s.stats().free_host_pages, 4);
+    assert_eq!(s.host_page_usage(), (0, 3));
+    s.set_device_pages(8);
+    assert_eq!(s.host_page_usage(), (0, 0));
 }

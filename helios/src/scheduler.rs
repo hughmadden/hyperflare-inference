@@ -830,6 +830,10 @@ pub struct RequestScheduler {
     /// Incremental count of pages in `free_pages` with `page.0 < device_pages`, kept in sync
     /// on every `free_pages` mutation so `stats()` and `free_device_page_count()` stay O(1).
     free_device_pages: usize,
+    // Snapshot aliases reserve whole pages, even when two rows share
+    // the same page. Keep them separate from KV data and transfers.
+    host_snapshot_pages: usize,
+    peak_host_payload_pages: usize,
     free_image_slots: BTreeSet<usize>,
     free_snapshots: BTreeSet<SnapshotId>,
     snapshot_pages: Vec<std::ops::Range<u32>>,
@@ -942,6 +946,8 @@ impl RequestScheduler {
             free_pages: (0..limits.pages).map(PageId).collect(),
             device_pages: limits.pages,
             free_device_pages: limits.pages as usize,
+            host_snapshot_pages: 0,
+            peak_host_payload_pages: 0,
             free_snapshots: (0..limits.snapshots).map(SnapshotId).collect(),
             snapshot_pages: Vec::new(),
             page_snapshot_refs: vec![0; limits.pages as usize],
@@ -1711,6 +1717,24 @@ impl RequestScheduler {
         } else {
             self.free_pages.range(..PageId(self.device_pages)).count()
         };
+        self.host_snapshot_pages = self.page_snapshot_refs[self.device_pages as usize..]
+            .iter().filter(|&&refs| refs != 0).count();
+        self.peak_host_payload_pages = 0;
+        self.observe_host_payload();
+    }
+
+    // Track the peak at allocation time so that releases between two
+    // metrics scrapes cannot conceal a brief move into host memory.
+    fn observe_host_payload(&mut self) {
+        let total = (self.limits.pages - self.device_pages) as usize;
+        let free = self.free_pages.len().saturating_sub(self.free_device_page_count());
+        let used = total.saturating_sub(free + self.host_snapshot_pages);
+        self.peak_host_payload_pages = self.peak_host_payload_pages.max(used);
+    }
+
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn host_page_usage(&self) -> (usize, usize) {
+        (self.host_snapshot_pages, self.peak_host_payload_pages)
     }
     pub fn device_page_capacity(&self) -> u32 {
         self.device_pages
@@ -1736,8 +1760,12 @@ impl RequestScheduler {
     }
     pub(super) fn remove_free_page(&mut self, page: PageId) -> bool {
         let removed = self.free_pages.remove(&page);
-        if removed && page.0 < self.device_pages {
-            self.free_device_pages -= 1;
+        if removed {
+            if page.0 < self.device_pages {
+                self.free_device_pages -= 1;
+            } else {
+                self.observe_host_payload();
+            }
         }
         removed
     }
@@ -1745,6 +1773,8 @@ impl RequestScheduler {
         let page = self.free_pages.pop_first()?;
         if page.0 < self.device_pages {
             self.free_device_pages -= 1;
+        } else {
+            self.observe_host_payload();
         }
         Some(page)
     }
