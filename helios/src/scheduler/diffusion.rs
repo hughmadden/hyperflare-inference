@@ -806,6 +806,7 @@ impl RequestScheduler {
             retired: Vec::new(),
             submissions: BTreeMap::new(),
             completed: Fence(0),
+            migrated_at_completion: 0,
             submitted: Fence(0),
             now_ns: 0,
             policy: PolicyConfig::default(),

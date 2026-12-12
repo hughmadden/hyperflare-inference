@@ -5257,6 +5257,11 @@ fn device_admission_demand_bounds_active_migration_and_preserves_idle_and_shared
         .unwrap()
         .unwrap();
     let demoted = s.commit_device_demotion_batch(demote_batch).unwrap();
+    // A new admission can still use the six unspent copies.
+    assert_eq!(
+        s.device_admission_demand_for_plan(&hit_spec, &idle_plan, None),
+        Some(active_hit_demand)
+    );
     let mut promoted = 0usize;
     let mut promote_budget = s
         .free_device_page_count()
@@ -5274,6 +5279,30 @@ fn device_admission_demand_bounds_active_migration_and_preserves_idle_and_shared
     assert_eq!(promoted, 6);
     assert_eq!(demoted + promoted, 16);
     assert_eq!(s.free_device_page_count(), 4);
+
+    // A second arrival in the same drain cannot spend another 16 pages.
+    // Housekeeping at the same completed fence is not GPU progress.
+    s.advance_retirement(init_fence).unwrap();
+    assert_eq!(
+        s.device_admission_demand_for_plan(&hit_spec, &idle_plan, None),
+        None
+    );
+    let prefill = s.plan().unwrap();
+    let next = Fence(fence + 1);
+    s.commit(&prefill, next).unwrap();
+    let end = prefill.lanes.iter().find(|l| l.request == active_h).unwrap().tokens;
+    let sampled = end == 60;
+    let completions = records(
+        active_h,
+        next.0,
+        end as i64,
+        i64::from(sampled),
+        if sampled { 42 } else { -1 },
+        1,
+    );
+    for out in s.complete(next, &completions, Default::default()).unwrap() {
+        s.published_output(out.request, next).unwrap();
+    }
 
     // Large cold miss (> 16 additional device pages needed) caps demotion at 16 pages.
     let big_miss_spec = RequestSpec {

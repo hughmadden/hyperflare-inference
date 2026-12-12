@@ -835,6 +835,7 @@ pub struct RequestScheduler {
     retired: Vec<RetiredRequest>,
     submissions: BTreeMap<Fence, Submission>,
     completed: Fence,
+    migrated_at_completion: u64,
     submitted: Fence,
     now_ns: u64,
     policy: PolicyConfig,
@@ -944,6 +945,7 @@ impl RequestScheduler {
             retired: Vec::new(),
             submissions: BTreeMap::new(),
             completed: Fence(0),
+            migrated_at_completion: 0,
             submitted: Fence(0),
             now_ns: 0,
             policy: PolicyConfig::default(),
@@ -1806,6 +1808,10 @@ impl RequestScheduler {
                 && next.prompt_tokens >= self.capabilities.page_tokens)
     }
 
+    fn migrated_pages(&self) -> u64 {
+        self.stats.device_pages_demoted.saturating_add(self.stats.device_pages_promoted)
+    }
+
     /// Computes a validated admission plan's device VRAM page demand without re-hashing
     /// `PrefixHistory` or mutating scheduler state.
     ///
@@ -1813,7 +1819,8 @@ impl RequestScheduler {
     /// the planned admission cannot currently succeed. When idle, demand is unbounded across
     /// the pool's device capacity. When active requests occupy slots between drained GPU
     /// steps, demand is bounded so combined demotion and promotion moves at most 16 logical
-    /// KV pages per admission, prioritizing `tail_pages` ahead of prefix promotion.
+    /// KV pages across *all* arrivals before the next completion. Tail allocation
+    /// has priority over prefix promotion. Exhaustion skips migration, not admission.
     pub fn device_admission_demand_for_plan(
         &self,
         spec: &RequestSpec,
@@ -1852,14 +1859,20 @@ impl RequestScheduler {
             0
         };
         if self.active_request_count() != 0 {
-            const ACTIVE_MIGRATION_PAGE_BUDGET: usize = 16;
+            // One drain can admit a whole burst. Only completed copies spend
+            // this budget, and only GPU progress replenishes it.
+            let used = self.migrated_pages().saturating_sub(self.migrated_at_completion);
+            let allowance = 16u64.saturating_sub(used) as usize;
+            if allowance == 0 {
+                return None;
+            }
             let free_device = self.free_device_page_count();
             let tail_demote = tail_pages.saturating_sub(free_device);
-            if tail_demote >= ACTIVE_MIGRATION_PAGE_BUDGET {
-                tail_pages = free_device.saturating_add(ACTIVE_MIGRATION_PAGE_BUDGET);
+            if tail_demote >= allowance {
+                tail_pages = free_device.saturating_add(allowance);
                 promotable_host_pages = 0;
             } else {
-                let remaining_budget = ACTIVE_MIGRATION_PAGE_BUDGET - tail_demote;
+                let remaining_budget = allowance - tail_demote;
                 let free_for_promote = free_device.saturating_sub(tail_pages);
                 let promote_from_free = promotable_host_pages
                     .min(free_for_promote)
@@ -4445,6 +4458,9 @@ impl RequestScheduler {
     pub(super) fn advance_retirement(&mut self, fence: Fence) -> Result<()> {
         let update = self.cache.advance_completed(fence)?;
         self.apply_completion(update);
+        if fence > self.completed {
+            self.migrated_at_completion = self.migrated_pages();
+        }
         self.completed = fence;
         let mut waiting = Vec::new();
         for retired in std::mem::take(&mut self.retired) {
