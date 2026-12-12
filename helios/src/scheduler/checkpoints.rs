@@ -1906,19 +1906,18 @@ mod tests {
             scheduler
                 .complete(Fence(1), &records(1, 0), Default::default())
                 .unwrap();
-            let origin = if refresh {
+            if refresh {
                 scheduler
                     .advance_to(scheduler.policy.estimate_ttl_ns)
                     .unwrap();
                 measure(&mut scheduler, GraphKind::Snapshot, 1, 1);
                 scheduler.refresh.credit_ns = refresh::CREDIT_CAP_NS;
                 let plan = scheduler.plan().unwrap();
-                assert_eq!(plan.token_capacity, capacity);
-                assert!(matches!(plan.origin, PlanOrigin::RefreshStart(_)));
-                plan.origin
-            } else {
-                PlanOrigin::Ordinary
-            };
+                // The first cut at token 100 fits in the 128-row graph.
+                assert_eq!((plan.token_capacity, plan.lanes[0].tokens), (128, 100));
+                // No larger probe can do more work until the cut moves.
+                assert_eq!(plan.origin, PlanOrigin::Ordinary);
+            }
             let mut held = Vec::new();
             while let Some(snapshot) = scheduler.reserve_snapshot(0) {
                 held.push(snapshot);
@@ -1936,6 +1935,11 @@ mod tests {
             );
             assert_eq!(plan.estimated_duration_ns(), capacity as u64 * 1000);
             assert_eq!(plan.selected_cost.retained_ns, capacity as u64 * 1000);
+            let origin = if refresh {
+                PlanOrigin::RefreshStart(cost::Key::from_step(&plan))
+            } else {
+                PlanOrigin::Ordinary
+            };
             assert_eq!(plan.origin, origin);
         }
     }
