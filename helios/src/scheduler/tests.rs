@@ -1021,6 +1021,36 @@ fn prefill_buckets_mask_capacity_and_allocate_only_live_pages() {
 }
 
 #[test]
+fn tiny_prefill_graphs_cover_single_request_tails_without_relaxing_packed_alignment() {
+    for (tokens, expected) in [(1, 8), (8, 8), (9, 16), (17, 32), (33, 64)] {
+        let mut s = scheduler(1, 32, 2);
+        let caps = [8, 16, 32, 64, 512];
+        // A graph without a measured cost is ineligible for scheduling.
+        let mut graphs = duration_graphs(1);
+        let base = graphs.iter().find(|g| g.kind == GraphKind::Prefill).unwrap().clone();
+        for width in [8, 16, 32] {
+            graphs.push(crate::execution::GraphDescriptor {
+                name: format!("prefill{width}"),
+                token_capacity: width,
+                ..base.clone()
+            });
+        }
+        s.measured_graph_durations(&graphs).unwrap();
+        s.prefill_graphs(&caps).unwrap();
+        s.scored_prefill_graphs(&caps).unwrap();
+        s.admit(spec(tokens, 3)).unwrap();
+        init(&mut s, 1);
+        let step = s.plan().unwrap();
+        assert_eq!((step.kind, step.token_capacity, step.lanes[0].tokens),
+                   (GraphKind::Prefill, expected, tokens));
+    }
+    for invalid in [0, 1, 7, 12, 24, 48, 63, 96] {
+        assert!(scheduler(1, 32, 2).prefill_graphs(&[invalid, 512]).is_err());
+    }
+    assert!(!crate::execution::valid_packed_prefill_geometry(2, 16, 32, 2, Some(512)));
+}
+
+#[test]
 fn prefill_uses_only_declared_capacities() {
     for (capacities, expected) in [(vec![128, 512], 512), (vec![128, 384, 512], 384)] {
         let mut scheduler = scheduler(1, 32, 2);

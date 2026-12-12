@@ -577,6 +577,13 @@ pub struct ExecutionManifest {
     pub persistent_workers: Vec<PersistentWorkerDescriptor>,
 }
 
+/// One request can finish a short prompt or a generation tag after its
+/// checkpoint. These small shapes are optional and never apply to packed
+/// batches or to the maximum prefill chunk.
+pub(crate) fn valid_single_prefill_capacity(tokens: usize) -> bool {
+    matches!(tokens, 8 | 16 | 32) || (tokens >= 64 && tokens.is_multiple_of(64))
+}
+
 /// Shared geometry check for Contract 3 packed multi-request prefill (`Prefill` / `TerminalPrefill`,
 /// `batch >= 2`). Enforces `2 <= batch <= max_batch`, `1 <= width <= packed`, 64-aligned `packed`
 /// within `[max(64, batch), min(batch * width, i32::MAX)]`, and optional `packed <= max_chunk`.
@@ -1194,9 +1201,7 @@ impl ExecutionManifest {
                 }
                 GraphKind::Prefill | GraphKind::TerminalPrefill => {
                     if graph.batch_capacity == 1 {
-                        [1, 16].contains(&graph.token_capacity)
-                            || (graph.token_capacity >= 64
-                                && graph.token_capacity.is_multiple_of(64))
+                        graph.token_capacity == 1 || valid_single_prefill_capacity(graph.token_capacity)
                     } else {
                         // `batch_capacity >= 2` packed prefill geometry was validated above.
                         graph.batch_capacity >= 2
@@ -1204,9 +1209,7 @@ impl ExecutionManifest {
                 }
                 GraphKind::ScoredPrefill => {
                     graph.batch_capacity == 1
-                        && ([1, 16].contains(&graph.token_capacity)
-                            || (graph.token_capacity >= 64
-                                && graph.token_capacity.is_multiple_of(64)))
+                        && (graph.token_capacity == 1 || valid_single_prefill_capacity(graph.token_capacity))
                 }
                 GraphKind::Vision => graph.batch_capacity == 1 && graph.token_capacity > 0,
                 GraphKind::DiffusionEncode

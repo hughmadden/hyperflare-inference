@@ -1002,7 +1002,7 @@ impl RequestScheduler {
         let mut catalog = capacities.to_vec();
         catalog.sort_unstable();
         if catalog.last() != Some(&self.limits.prefill_chunk_size)
-            || catalog.iter().any(|n| *n == 0 || !n.is_multiple_of(64))
+            || catalog.iter().any(|n| !crate::execution::valid_single_prefill_capacity(*n))
             || catalog.windows(2).any(|pair| pair[0] == pair[1])
         {
             return Err(
@@ -1021,7 +1021,7 @@ impl RequestScheduler {
         let mut catalog = capacities.to_vec();
         catalog.sort_unstable();
         if !catalog.is_empty() && (catalog.last() != Some(&self.limits.prefill_chunk_size)
-            || catalog.iter().any(|n| *n == 0 || !n.is_multiple_of(64))
+            || catalog.iter().any(|n| !crate::execution::valid_single_prefill_capacity(*n))
             || catalog.windows(2).any(|p| p[0] == p[1])) {
             return Err("scored prefill capacities must cover the chunk size".into());
         }
@@ -1036,7 +1036,7 @@ impl RequestScheduler {
         let mut catalog = capacities.to_vec();
         catalog.sort_unstable();
         if catalog.iter().any(|n| {
-            *n == 0 || !n.is_multiple_of(64) || *n > self.limits.prefill_chunk_size
+            !crate::execution::valid_single_prefill_capacity(*n) || *n > self.limits.prefill_chunk_size
         }) || catalog.windows(2).any(|p| p[0] == p[1])
         {
             return Err(

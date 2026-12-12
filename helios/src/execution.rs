@@ -9,7 +9,9 @@
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 pub(crate) mod host_wait;
 mod manifest;
-pub(crate) use manifest::{checked_output_readback_bytes, valid_packed_prefill_geometry};
+pub(crate) use manifest::{
+    checked_output_readback_bytes, valid_packed_prefill_geometry, valid_single_prefill_capacity,
+};
 mod parallel;
 pub mod pipeline;
 mod rank_stream;
