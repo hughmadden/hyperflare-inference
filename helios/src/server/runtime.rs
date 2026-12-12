@@ -6438,6 +6438,10 @@ fn admit_with_host_store<'m>(
             consumed_tokens: hit.consumed_tokens,
             pages: hit.pages,
         };
+        // An inbound ticket can need more snapshot space than direct
+        // admission. Retain the hashed history only on that slow path.
+        let fallback = (!scheduler.can_admit_planned(&spec, &plan, Some(&inbound)))
+            .then(|| plan.clone());
         let admitted = match admit_planned_with_device_tiering(
             scheduler,
             spec.clone(),
@@ -6456,13 +6460,19 @@ fn admit_with_host_store<'m>(
                     return Err(Error::Admission(AdmissionError::Capacity(failure)));
                 }
                 restore_wait.retry_at = None;
-                let handle = admit_with_checkpoint_accounting(
+                let mut fallback = match fallback {
+                    Some(plan) => plan,
+                    None => scheduler.plan_admission_with_core_parameters(&spec, core_parameters)?,
+                };
+                scheduler.refresh_admission_plan_in_place(&mut fallback)?;
+                let handle = admit_planned_with_device_tiering(
                     scheduler,
                     spec,
-                    core_parameters,
+                    fallback,
+                    None,
                     accounting.clone(),
                     migrate.as_deref_mut(),
-                )?;
+                )?.handle;
                 record_cost_samples(&cost_samples);
                 scheduler.record_host_lookup();
                 return Ok(HostAdmission::Admitted(

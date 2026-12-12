@@ -5411,3 +5411,32 @@ fn device_admission_demand_bounds_active_migration_and_preserves_idle_and_shared
     );
     assert!(s.begin_device_promotion(large_hit, 16).unwrap().is_none());
 }
+
+#[test]
+fn device_admission_forecasts_the_drain_fence_without_early_remapping() {
+    let mut s = tiered_scheduler(64, 12, 16);
+    let mut fence = 1;
+    let prefix = vec![7u32; 3 * 64];
+    let host = publish_prompt_checkpoint(&mut s, prefix.clone(), &mut fence);
+    let batch = s.begin_device_demotion_batch_excluding(3, None).unwrap().unwrap();
+    s.commit_device_demotion_batch(batch).unwrap();
+    let device = publish_prompt_checkpoint(&mut s, vec![9u32; 3 * 64], &mut fence);
+    s.admit(spec(120, 4)).unwrap();
+    let init = s.plan().unwrap();
+    s.commit(&init, Fence(fence)).unwrap();
+    s.cache.mark_used(host, Fence(fence)).unwrap();
+    s.cache.mark_used(device, Fence(fence)).unwrap();
+    let hit = RequestSpec { prompt: prefix, ..spec(1, 16) };
+    let miss = spec(12 * 64, 16);
+    let a = s.plan_admission(&hit).unwrap();
+    let b = s.plan_admission(&miss).unwrap();
+    assert_eq!(s.cache.promotable_host_page_count(host, 12), 0);
+    assert!(s.device_admission_needs_drain(&hit, &a));
+    assert!(s.device_admission_needs_drain(&miss, &b));
+    assert!(s.device_admission_demand_for_plan(&hit, &a, None).is_none());
+    assert!(s.device_admission_demand_for_plan(&miss, &b, None).is_none());
+    s.cache.mark_used(host, Fence(fence + 1)).unwrap();
+    s.cache.mark_used(device, Fence(fence + 1)).unwrap();
+    assert!(!s.device_admission_needs_drain(&hit, &a));
+    assert!(!s.device_admission_needs_drain(&miss, &b));
+}

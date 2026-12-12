@@ -1819,9 +1819,13 @@ impl RequestScheduler {
         spec: &RequestSpec,
         plan: &AdmissionPlan,
     ) -> bool {
+        !self.submissions.is_empty() && self.migration_possible(spec, plan, self.submitted)
+    }
+
+    #[cfg(any(feature = "server", test))]
+    fn migration_possible(&self, spec: &RequestSpec, plan: &AdmissionPlan, through: Fence) -> bool {
         if self.device_pages == 0
             || self.device_pages >= self.limits.pages
-            || self.submissions.is_empty()
             || self.cache.is_empty()
         {
             return false;
@@ -1839,7 +1843,7 @@ impl RequestScheduler {
         let promote = host_in_use
             && !spec.prompt_logprobs
             && spec.max_new_tokens >= MIN_PROMOTE_DECODE_TOKENS
-            && hit.is_some_and(|id| self.cache.promotable_host_page_count(id, self.device_pages) > 0);
+            && hit.is_some_and(|id| self.cache.promotable_host_pages_by(id, self.device_pages, through) > 0);
         if !promote && tail <= free {
             return false;
         }
@@ -1852,7 +1856,7 @@ impl RequestScheduler {
         self.free_pages
             .range(PageId(self.device_pages)..)
             .any(|p| self.page_snapshot_refs[p.0 as usize] == 0)
-            && self.cache.has_idle_device_pages(self.device_pages, hit)
+            && self.cache.has_device_pages_after_drain(self.device_pages, through, hit)
     }
 
     fn migrated_pages(&self) -> u64 {

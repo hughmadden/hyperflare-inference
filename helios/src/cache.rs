@@ -803,16 +803,17 @@ impl PrefixCheckpointCache {
     /// Admission only needs to know whether a transfer is possible. Leave
     /// ranking and subtree protection to the actual demotion after the drain.
     #[cfg(any(feature = "server", test))]
-    pub(crate) fn has_idle_device_pages(
+    pub(crate) fn has_device_pages_after_drain(
         &self,
         device_pages: u32,
+        through: Fence,
         exclude_leaf: Option<CheckpointId>,
     ) -> bool {
         let excluded = exclude_leaf.and_then(|id| self.chain(id).ok()).unwrap_or_default();
         self.nodes.values().any(|node| {
-            node.ready
+            node.ready_after <= through
                 && node.pins == 0
-                && node.last_use <= self.completed
+                && node.last_use <= through
                 && !excluded.contains(&node.id)
                 && node.tail_pages.iter().any(|p| p.0 < device_pages)
         })
@@ -898,6 +899,17 @@ impl PrefixCheckpointCache {
     /// Counts host VMM pages (`page_id >= device_pages`) held by idle, unpinned, GPU-quiescent
     /// checkpoints along `leaf`'s ancestor chain.
     pub fn promotable_host_page_count(&self, leaf: CheckpointId, device_pages: u32) -> usize {
+        self.promotable_host_pages_by(leaf, device_pages, self.completed)
+    }
+
+    /// A drain may retire an outstanding read. This prediction grants
+    /// no copy rights. Remapping checks the actual completed fence.
+    pub(crate) fn promotable_host_pages_by(
+        &self,
+        leaf: CheckpointId,
+        device_pages: u32,
+        through: Fence,
+    ) -> usize {
         let Ok(chain) = self.chain(leaf) else {
             return 0;
         };
@@ -905,7 +917,7 @@ impl PrefixCheckpointCache {
             .into_iter()
             .filter_map(|id| {
                 let node = &self.nodes[&id];
-                (node.ready && node.pins == 0 && node.last_use <= self.completed)
+                (node.ready && node.pins == 0 && node.last_use <= through)
                     .then(|| node.tail_pages.iter().filter(|p| p.0 >= device_pages).count())
             })
             .sum()
