@@ -752,11 +752,12 @@ impl RequestScheduler {
         let best_decode_rate = |n_streams: usize| -> f64 {
             let mut best = 0.0f64;
             if self.speculative_widths.is_empty() {
+                // The cohort was built from live requests and already
+                // includes each pending lane. Do not count the queue again.
+                let cap = self.stage_decode_batch.map(|cap| self.decode_frame_cap(n_streams, cap));
                 for &batch in self.costs.batches(GraphKind::Decode) {
                     if let Some(ns) = self.costs.duration(GraphKind::Decode, batch, 1).filter(|&n| n > 0) {
-                        // A larger padded graph may be the only one with a
-                        // measured cost. Credit only lanes the frame can serve.
-                        let served = n_streams.min(batch).min(self.stage_decode_batch.unwrap_or(batch)) as f64;
+                        let served = n_streams.min(self.decode_graph_lanes(batch, 1, cap)) as f64;
                         let ms = ns as f64 / 1e6;
                         best = best.max(served / ms);
                     }
@@ -2278,13 +2279,19 @@ impl RequestScheduler {
     // when sizing its successor. Otherwise a busy pair would keep halving
     // the second cohort. Never raise the configured per-frame maximum.
     pub(super) fn paired_decode_limit(&self, mask: u64, cap: usize) -> usize {
-        let Some(threshold) = self.stage_split_from else { return cap };
+        if self.stage_split_from.is_none() {
+            return cap;
+        }
         let pending: usize = self.submissions.values()
             .filter_map(Submission::as_text)
             .filter(|s| s.step.kind == GraphKind::Decode)
             .map(|s| s.step.lanes.len())
             .sum();
-        let live = mask.count_ones() as usize + pending;
+        self.decode_frame_cap(mask.count_ones() as usize + pending, cap)
+    }
+
+    fn decode_frame_cap(&self, live: usize, cap: usize) -> usize {
+        let Some(threshold) = self.stage_split_from else { return cap };
         if live < threshold || live.div_ceil(2) >= cap {
             return cap;
         }
@@ -2292,6 +2299,18 @@ impl RequestScheduler {
         self.costs.batches(GraphKind::Decode).iter().copied()
             .filter(|&b| b >= target && b <= cap && self.costs.duration(GraphKind::Decode, b, 1).is_some())
             .min().unwrap_or(cap)
+    }
+
+    // Prefer a measured graph within the frame cap. A larger graph with
+    // padding is still usable if the core has no smaller measured shape.
+    fn decode_graph_lanes(&self, batch: usize, capacity: usize, cap: Option<usize>) -> usize {
+        let Some(cap) = cap else { return batch };
+        if batch > cap && self.costs.batches(GraphKind::Decode).iter().any(|&b| {
+            b <= cap && self.costs.duration(GraphKind::Decode, b, capacity).is_some()
+        }) {
+            return 0;
+        }
+        batch.min(cap)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2307,17 +2326,13 @@ impl RequestScheduler {
         discovery: cost::PrefillDiscoveryAvailability,
         curves: &mut CurveCache,
     ) {
-        // A small fixed graph can leave work for the other rank group.
-        // On a core with only a larger graph, keep it and pad unused lanes.
         let mut limit = batch;
         if kind == GraphKind::Decode && let Some(cap) = self.stage_decode_batch {
             let cap = self.paired_decode_limit(mask, cap);
-            if batch > cap && self.costs.batches(kind).iter().any(|&b| {
-                b <= cap && self.costs.duration(kind, b, capacity).is_some()
-            }) {
+            limit = self.decode_graph_lanes(batch, capacity, Some(cap));
+            if limit == 0 {
                 return;
             }
-            limit = batch.min(cap);
         }
         let Some(duration_ns) = self.costs.duration(kind, batch, capacity) else {
             return;

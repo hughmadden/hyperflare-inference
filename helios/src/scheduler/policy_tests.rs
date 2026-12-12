@@ -7017,6 +7017,46 @@ fn add_active_decoder(s: &mut RequestScheduler, id: u32, prompt: usize, rem: u32
 }
 
 #[test]
+fn paired_coalescing_prices_only_dispatchable_frames() {
+    let setup = |streams: u32, small: bool| {
+        let mut s = interactive_engine(16, false);
+        // The standard fixture also measures six lanes. Exercise the
+        // four/eight catalog and the eight-only padded catalog separately.
+        let mut graphs = super::tests::duration_graphs(16);
+        graphs.retain(|g| g.kind != GraphKind::Decode
+            || g.batch_capacity == 8 || (small && g.batch_capacity == 4));
+        s.costs = super::tests::measured_costs(&graphs);
+        set_cost(&mut s, GraphKind::Prefill, 1, 512, 100 * MS);
+        if small {
+            set_cost(&mut s, GraphKind::Decode, 4, 1, 10 * MS);
+        }
+        set_cost(&mut s, GraphKind::Decode, 8, 1, 12 * MS);
+        for i in 1..=streams {
+            add_active_decoder(&mut s, i, 64, 128);
+        }
+        let prompt = add(&mut s, 99, 512, 128);
+        s.set_stage_decode_batch(Some(16));
+        s.set_stage_split_from(Some(8));
+        (s, prompt.slot as usize)
+    };
+    // Moving from seven to eight streams enables the split. The eight-lane
+    // graph can no longer justify advancing the last prompt over a decoder.
+    let (mut s, slot) = setup(7, true);
+    assert!(coalescing_bonus(&mut s, slot).abs() < 1e-9);
+    s.set_stage_split_from(None);
+    assert!(coalescing_bonus(&mut s, slot) > 0.0);
+    // With nine streams the rounded-up half needs the larger measured graph.
+    let (mut s, slot) = setup(8, true);
+    assert!(coalescing_bonus(&mut s, slot) > 0.0);
+    // Without a four-lane timing the padded fallback remains dispatchable.
+    let (mut s, slot) = setup(7, false);
+    s.set_stage_decode_batch(Some(4));
+    assert!(coalescing_bonus(&mut s, slot).abs() < 1e-9);
+    s.set_stage_decode_batch(Some(16));
+    assert!(coalescing_bonus(&mut s, slot) > 0.0);
+}
+
+#[test]
 fn coalescing_horizon_averages_active_decoder_budgets_across_cohort() {
     let setup = |decoder_rems: &[u32], prefill_max_new: u32| -> (RequestScheduler, usize) {
         let mut s = interactive_engine(8, false);
