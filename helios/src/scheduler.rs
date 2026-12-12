@@ -1478,8 +1478,27 @@ impl RequestScheduler {
         plan.lanes.iter().fold(0, |mask, lane| mask | (1u64 << lane.request.slot))
     }
 
+    // A paired worker may start an independent decode upstream while
+    // a middle chunk finishes downstream. Keep feedback for cleanup,
+    // resume and for a second prompt chunk competing with a decoder.
+    fn paired_decoder_can_follow_prefill(&self) -> bool {
+        if self.stage_decode_batch.is_none() || !self.submissions.is_empty() {
+            return false;
+        }
+        let mut ready = false;
+        for request in self.slots.iter().filter_map(|slot| slot.request.as_ref()) {
+            if request.phase == RequestPhase::Resume || policy::terminal_cleanup(request) {
+                return false;
+            }
+            if !ready && request.phase == RequestPhase::Decode && self.eligible(request) {
+                ready = true;
+            }
+        }
+        ready
+    }
+
     fn prefill_step_requires_feedback(&self, plan: &ScheduledPlan) -> bool {
-        if self.has_active_age_priced_stream() {
+        if self.has_active_age_priced_stream() && !self.paired_decoder_can_follow_prefill() {
             return true;
         }
         if plan

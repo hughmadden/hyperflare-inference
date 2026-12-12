@@ -7826,6 +7826,35 @@ fn terminal_prefill_clearing_deferred_state_at_interior_anchor_preserves_wait() 
 }
 
 #[test]
+fn paired_prefill_allows_an_independent_decode_but_no_extra_chunk_ahead_of_it() {
+    let mut s = interactive_engine(2, false);
+    s.set_stage_decode_batch(Some(1));
+    let decoder = add(&mut s, 1, 64, 128);
+    ready(&mut s, &[decoder]);
+    let prompt = add(&mut s, 2, 32768, 128);
+    initialize(&mut s, prompt);
+    let before = s.request(decoder).unwrap().generated_tokens;
+    let first = s.phase_plan(GraphKind::Prefill, Some(prompt));
+    assert!(!s.plan_requires_feedback(&first));
+    let a = Fence(s.submitted.0 + 1);
+    s.commit(&first, a).unwrap();
+
+    let second = s.phase_plan(GraphKind::Prefill, Some(prompt));
+    assert!(s.plan_requires_empty_queue(&second));
+    let b = Fence(a.0 + 1);
+    assert!(s.commit(&second, b).is_err());
+    let decode = s.phase_plan(GraphKind::Decode, Some(decoder));
+    assert!(!s.plan_requires_empty_queue(&decode));
+    assert_ne!(s.stage_decode_slots(&decode), 0);
+    s.commit(&decode, b).unwrap();
+    assert!(s.plan().is_none());
+    complete(&mut s, &first, a, 0, false);
+    complete(&mut s, &decode, b, 1, false);
+    assert_eq!(s.request(decoder).unwrap().generated_tokens, before + 1);
+    assert_eq!(s.request(prompt).unwrap().consumed_tokens, first.token_capacity as u64);
+}
+
+#[test]
 fn nonterminal_prefill_drains_when_active_decoders_exist_and_pipelines_when_idle() {
     // With an active decoder under balanced policy (decode_age_price > 0), nonterminal
     // Prefill must require completion feedback so decoders re-compete after every chunk.

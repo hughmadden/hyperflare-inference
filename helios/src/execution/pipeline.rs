@@ -515,16 +515,23 @@ impl<B: StageBackend> StageClient<B> {
                 .pending
                 .back()
                 .is_none_or(|prior| {
-                    !empty
-                        && !prior.blocks_following
-                        && (prior.decode_slots == 0) == (decode_slots == 0)
-                        && prior.decode_slots & decode_slots == 0
+                    if empty || prior.blocks_following {
+                        return false;
+                    }
+                    if decode_slots == 0 {
+                        return prior.decode_slots == 0;
+                    }
+                    if prior.decode_slots == 0 {
+                        return self.downstream_summary.graphs[prior.graph].kind == GraphKind::Prefill;
+                    }
+                    prior.decode_slots & decode_slots == 0
                 })
             && self.local.can_submit_step(graph, empty, barrier)
     }
 
     // A sees B's sampled tokens only when poll retires the previous frame.
-    // Overlap decode only with a scheduler-proven disjoint decode cohort.
+    // A masked decode may follow a disjoint decode or an intermediate
+    // prefill with no sample. The latter may never follow a decode.
     // Untracked decode, edits and terminal sampling retain their barriers.
     fn barriers(kind: GraphKind, empty: bool, barrier: bool, decode_slots: u64) -> (bool, bool) {
         match kind {

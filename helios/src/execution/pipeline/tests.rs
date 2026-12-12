@@ -1801,14 +1801,37 @@ fn decode_payload_covers_unpartitioned_frames_and_both_ends_of_the_slot_mask() {
 
 #[test]
 fn paired_decode_keeps_disjoint_slots_and_returns_each_sample_to_its_owner() {
+    run_disjoint_decode(false);
+}
+
+#[test]
+fn paired_decode_can_follow_a_middle_chunk_for_another_slot() {
+    run_disjoint_decode(true);
+}
+
+fn run_disjoint_decode(with_prefill: bool) {
     let cols = 64;
     let (up, down) = pipeline_manifests(64, cols, 128, Some(test_cache_geometry(128, 16)));
     let up_steps = Arc::new(Mutex::new(Vec::new()));
     let mut a = VecDeque::new();
     let mut b = VecDeque::new();
+    if with_prefill {
+        let mut records = empty_records();
+        records[2] = active_record(1, Fence(1), 1, -1);
+        a.push_back(MockOutcome {
+            records: records.clone(),
+            outputs: vec![BufferReadback {
+                buffer_name: format!("{PIPELINE_OUT_PREFIX}prefill_b1_t64"),
+                dtype: Dtype::Bfloat16,
+                shape: vec![1, cols],
+                bytes: vec![0; cols * 2],
+            }],
+        });
+        b.push_back(MockOutcome { records, outputs: vec![] });
+    }
     for (turn, slot) in [0, 1, 0].into_iter().enumerate() {
         let mut records = empty_records();
-        records[slot] = active_record(1, Fence(turn as u64 + 1), 1, 150 + turn as i64);
+        records[slot] = active_record(1, Fence(turn as u64 + 1 + u64::from(with_prefill)), 1, 150 + turn as i64);
         a.push_back(MockOutcome {
             records: records.clone(),
             outputs: vec![BufferReadback {
@@ -1845,7 +1868,17 @@ fn paired_decode_keeps_disjoint_slots_and_returns_each_sample_to_its_owner() {
     assert!(!client.can_submit_with_slots(G_DECODE, false, false, 3));
     assert!(!client.can_submit_with_slots(G_DECODE, false, false, 16));
     assert!(!client.can_submit_with_slots(G_PREFILL, false, false, 1));
+    let middle = with_prefill.then(|| {
+        let fence = client.submit_step(G_PREFILL, &tok, false, false).unwrap().unwrap();
+        assert!(!client.can_submit_with_slots(G_DECODE, false, false, 0));
+        assert!(!client.can_submit_with_slots(G_DECODE, true, false, 1));
+        fence
+    });
     let a = client.submit_with_slots(G_DECODE, &tok, false, false, 1).unwrap().unwrap();
+    if let Some(fence) = middle {
+        assert_eq!(client.poll().unwrap().unwrap().fence, fence);
+        assert_eq!(client.pending_tokens(), &[50, 51, -1, -1]);
+    }
     assert!(client.submit_with_slots(G_DECODE, &tok, false, false, 1).unwrap().is_none());
     assert!(!client.can_submit_with_slots(G_DECODE, true, true, 2));
     assert!(!client.can_submit_with_slots(G_DECODE, false, false, 0));
@@ -1861,7 +1894,8 @@ fn paired_decode_keeps_disjoint_slots_and_returns_each_sample_to_its_owner() {
     assert_eq!(&client.pending_tokens()[..2], &[152, 151]);
     assert!(client.close().error.is_none());
     assert!(worker.join().unwrap().error.is_none());
-    let log = up_steps.lock().unwrap();
+    let steps = up_steps.lock().unwrap();
+    let log = &steps[usize::from(with_prefill)..];
     assert_eq!(log.len(), 3);
     for (frame, (slot, expected)) in log.iter().zip([(0, 50), (1, 51), (0, 150)]) {
         let (_, _, bytes) = frame.uploads.iter().find(|(key, _, _)| key == PIPELINE_PENDING_BUFFER).unwrap();
