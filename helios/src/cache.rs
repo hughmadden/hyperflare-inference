@@ -800,6 +800,24 @@ impl PrefixCheckpointCache {
         )
     }
 
+    /// Admission only needs to know whether a transfer is possible. Leave
+    /// ranking and subtree protection to the actual demotion after the drain.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn has_idle_device_pages(
+        &self,
+        device_pages: u32,
+        exclude_leaf: Option<CheckpointId>,
+    ) -> bool {
+        let excluded = exclude_leaf.and_then(|id| self.chain(id).ok()).unwrap_or_default();
+        self.nodes.values().any(|node| {
+            node.ready
+                && node.pins == 0
+                && node.last_use <= self.completed
+                && !excluded.contains(&node.id)
+                && node.tail_pages.iter().any(|p| p.0 < device_pages)
+        })
+    }
+
     /// Returns all idle, unpinned, GPU-quiescent checkpoints that still hold at least one
     /// device-VRAM page (`page_id < device_pages`), excluding `exclude_leaf` and its ancestor
     /// chain when specified, ordered from lowest to highest demotion priority.

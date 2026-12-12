@@ -1785,27 +1785,49 @@ impl RequestScheduler {
         self.projected_fits_after(&reclaimable, needed_pages, ticket_snapshots)
     }
 
-    /// Wait for existing frames before a possible device-tier swap. This
-    /// upper bound avoids a prefix lookup on the polling path. Admission
-    /// still checks the matching checkpoint, pins and migration budget.
+    /// Only pause submissions for an admission that could actually move KV.
+    /// Use the request's validated lookup, so an unrelated host page does
+    /// not stall a cold miss or a fully device-resident prefix hit.
     #[cfg(any(feature = "server", test))]
-    pub(crate) fn device_admission_needs_drain(&self, next: NextAdmission) -> bool {
+    pub(crate) fn device_admission_needs_drain(
+        &self,
+        spec: &RequestSpec,
+        plan: &AdmissionPlan,
+    ) -> bool {
         if self.device_pages == 0
             || self.device_pages >= self.limits.pages
             || self.submissions.is_empty()
-            || !self.has_available_slot()
+            || self.cache.is_empty()
         {
             return false;
         }
         let free = self.free_device_page_count();
-        let reserve =
-            self.admission_pages(next.prompt_tokens, next.max_new_tokens, next.growable, 0);
-        let host_pages = (self.limits.pages - self.device_pages) as usize;
-        let has_live_host_pages = self.free_page_count() - free < host_pages;
-        reserve > free
-            || (has_live_host_pages
-                && next.max_new_tokens >= MIN_PROMOTE_DECODE_TOKENS
-                && next.prompt_tokens >= self.capabilities.page_tokens)
+        let tail = self.admission_pages(
+            spec.prompt.len(),
+            spec.max_new_tokens,
+            spec.growable_output,
+            plan.lookup.consumed_tokens,
+        );
+        let hit = plan.lookup.checkpoint;
+        let host_in_use = self.free_page_count() - free
+            < (self.limits.pages - self.device_pages) as usize;
+        let promote = host_in_use
+            && !spec.prompt_logprobs
+            && spec.max_new_tokens >= MIN_PROMOTE_DECODE_TOKENS
+            && hit.is_some_and(|id| self.cache.promotable_host_page_count(id, self.device_pages) > 0);
+        if !promote && tail <= free {
+            return false;
+        }
+        if !self.can_admit_planned(spec, plan, None) {
+            return false;
+        }
+        if promote && free > tail {
+            return true;
+        }
+        self.free_pages
+            .range(PageId(self.device_pages)..)
+            .any(|p| self.page_snapshot_refs[p.0 as usize] == 0)
+            && self.cache.has_idle_device_pages(self.device_pages, hit)
     }
 
     fn migrated_pages(&self) -> u64 {

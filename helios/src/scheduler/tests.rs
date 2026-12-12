@@ -5048,14 +5048,57 @@ fn device_admission_does_not_drain_for_single_tier_or_available_headroom() {
     s.admit(RequestSpec { prompt: vec![22; 120], ..spec(1, 4) }).unwrap();
     let init = s.plan().unwrap();
     s.commit(&init, Fence(1)).unwrap();
-    let small = NextAdmission { prompt_tokens: 64, max_new_tokens: 16, growable: true };
-    let large = NextAdmission { prompt_tokens: 600, ..small };
-    assert!(!s.device_admission_needs_drain(large));
+    let small = spec(64, 16);
+    let large = spec(600, 16);
+    let small_plan = s.plan_admission(&small).unwrap();
+    let large_plan = s.plan_admission(&large).unwrap();
+    assert!(!s.device_admission_needs_drain(&large, &large_plan));
     s.set_device_pages(8);
-    assert!(!s.device_admission_needs_drain(small));
-    assert!(s.device_admission_needs_drain(large));
+    assert!(!s.device_admission_needs_drain(&small, &small_plan));
+    // Allocating host pages cannot be avoided with no idle victims.
+    assert!(!s.device_admission_needs_drain(&large, &large_plan));
     s.set_device_pages(0);
-    assert!(!s.device_admission_needs_drain(small));
+    assert!(!s.device_admission_needs_drain(&small, &small_plan));
+}
+
+#[test]
+fn device_admission_only_drains_for_the_matching_promotable_prefix() {
+    let mut s = tiered_scheduler(64, 12, 16);
+    let mut fence = 1;
+    let prefix = vec![7u32; 3 * 64];
+    let host = publish_prompt_checkpoint(&mut s, prefix.clone(), &mut fence);
+    let batch = s.begin_device_demotion_batch_excluding(3, None).unwrap().unwrap();
+    assert_eq!(s.commit_device_demotion_batch(batch).unwrap(), 3);
+    let device_prefix = vec![9u32; 3 * 64];
+    let device = publish_prompt_checkpoint(&mut s, device_prefix.clone(), &mut fence);
+
+    s.admit(spec(120, 4)).unwrap();
+    let init = s.plan().unwrap();
+    s.commit(&init, Fence(fence)).unwrap();
+    let miss = spec(190, 16);
+    let miss_plan = s.plan_admission(&miss).unwrap();
+    assert!(!s.device_admission_needs_drain(&miss, &miss_plan));
+    let resident = RequestSpec { prompt: device_prefix, ..spec(1, 16) };
+    let resident_plan = s.plan_admission(&resident).unwrap();
+    assert_eq!(resident_plan.lookup.checkpoint, Some(device));
+    assert!(!s.device_admission_needs_drain(&resident, &resident_plan));
+    let mut hit = RequestSpec { prompt: prefix, ..spec(1, 16) };
+    let hit_plan = s.plan_admission(&hit).unwrap();
+    assert_eq!(hit_plan.lookup.checkpoint, Some(host));
+    assert!(s.device_admission_needs_drain(&hit, &hit_plan));
+    hit.prompt_logprobs = true;
+    assert!(!s.device_admission_needs_drain(&hit, &hit_plan));
+    hit.prompt_logprobs = false;
+    s.cache.pin(host).unwrap();
+    assert!(!s.device_admission_needs_drain(&hit, &hit_plan));
+    s.cache.unpin(host).unwrap();
+
+    // Even over capacity, draining cannot migrate a hit's own device pages.
+    let mut own = resident;
+    own.prompt.extend([3; 9 * 64]);
+    let own_plan = s.plan_admission(&own).unwrap();
+    assert_eq!(own_plan.lookup.checkpoint, Some(device));
+    assert!(!s.device_admission_needs_drain(&own, &own_plan));
 }
 
 #[test]
@@ -5102,13 +5145,8 @@ fn device_admission_demand_demotes_cold_checkpoint_under_active_load_and_keeps_i
     assert_eq!(init.kind, GraphKind::Init);
     let init_fence = Fence(fence);
     s.commit(&init, init_fence).unwrap();
-    let next = NextAdmission {
-        prompt_tokens: probe_spec.prompt.len(),
-        max_new_tokens: probe_spec.max_new_tokens,
-        growable: true,
-    };
-    assert!(s.device_admission_needs_drain(next));
     let incoming_plan = s.plan_admission(&probe_spec).unwrap();
+    assert!(s.device_admission_needs_drain(&probe_spec, &incoming_plan));
     assert_eq!(
         s.device_admission_demand_for_plan(&probe_spec, &incoming_plan, None),
         None,
@@ -5125,7 +5163,7 @@ fn device_admission_demand_demotes_cold_checkpoint_under_active_load_and_keeps_i
     assert_eq!(s.outstanding_frames(), 0);
     assert_eq!(s.active_request_count(), 1);
 
-    assert!(!s.device_admission_needs_drain(next));
+    assert!(!s.device_admission_needs_drain(&probe_spec, &incoming_plan));
     let demand = s
         .device_admission_demand_for_plan(&probe_spec, &incoming_plan, None)
         .expect("drained active load must report bounded device demand");

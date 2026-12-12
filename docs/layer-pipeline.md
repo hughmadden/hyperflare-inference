@@ -48,9 +48,11 @@ positive cap that fits the core's active slots. Smaller batches can overlap
 more often but add work per token. Compare time to first token, inter-token
 gaps and total output over the entire request window at your target load.
 
-The scheduler pairs only disjoint sets of decode slots. It drains the queue
-before crossing between prompt and decode work. Slot generations invalidate
-discarded samples. Both groups complete a page migration before either
+The scheduler pairs disjoint decode slots. With the cap enabled, an
+independent decode can also follow a middle prefill chunk while the
+final group finishes it. The prompt must need no sample or checkpoint
+feedback. The scheduler waits if a slot needs cleanup or a request is
+resuming. Slot generations invalidate discarded samples. Both groups complete a page migration before either
 receives the next frame. A disagreement halts both stages. The link
 supports plain prefill, terminal prefill, decode, vision and checkpoint
 operations. Speculative and mixed graphs, sleep, nested distributed ranks
@@ -62,7 +64,14 @@ Set the same `--kv-cache-limit TOTAL` and `--kv-cache-extend DEVICE:TOTAL`
 in tokens on both stages. Size each tier for the more constrained group.
 The scheduler can copy idle checkpoints to host-backed pages to free device
 space and bring a hit back before a decode-heavy request. The two stages
-copy their local planes concurrently. Each source remains pinned and each
+copy their local planes concurrently. An eligible admission can wait for
+earlier frames to finish when it can reuse host pages or reclaim device
+space. A cold miss with room on the device can proceed immediately.
+While requests are active, arrivals share a budget of 16 page copies
+between frame completions. Swapping two pages counts as two copies.
+An idle server can restore the whole prefix.
+
+Each source remains pinned and each
 destination remains private until both stages report completion. An error
 on either stage prevents publication and stops the pair. The
 `flare_device_kv_pages_promoted_total` and `flare_device_kv_pages_demoted_total`

@@ -2298,6 +2298,7 @@ struct Worker<'a> {
     scheduler: RequestScheduler,
     omni: Option<OmniDiffusion>,
     admit_diffusion_next: bool,
+    drain_for_migration: bool,
     pending: VecDeque<Incoming>,
     /// Preempted requests, readmitted before new ones.
     parked: VecDeque<(Incoming, Parked<'a>)>,
@@ -2374,6 +2375,7 @@ impl<'a> Worker<'a> {
             scheduler,
             omni: None,
             admit_diffusion_next: false,
+            drain_for_migration: false,
             receiver,
             admin_rx,
             sleep_controller,
@@ -2487,23 +2489,16 @@ impl<'a> Worker<'a> {
             }
             progress |= self.publish()?;
             progress |= self.service_store()?;
-            // Admitting mid-frame bypasses tier migration. Under pressure
-            // let the current frames finish before admitting or refilling
-            // the queue. Poll, publication and offload service keep running.
-            let drain_for_admission = executor.outstanding() > 0
-                && (!self.pending.is_empty() || !self.parked.is_empty())
-                && executor.supports_kv_page_migration()
-                && self.scheduler.device_page_capacity() < self.config.limits.pages
-                && {
-                    let now = std::time::Instant::now();
-                    next_admission_matching(&self.scheduler, &self.parked, &self.pending, |incoming| {
-                        !incoming.cancelled.load(Ordering::Acquire) && !incoming.awaits_pool(now)
-                    }).is_some_and(|next| self.scheduler.device_admission_needs_drain(next))
-                };
-            let (step, planned) = if drain_for_admission {
+            // A validated admission requested a safe migration point. Keep
+            // polling, publishing and servicing the store, without rescanning
+            // the cache or refilling the GPU queue while it drains.
+            self.drain_for_migration &= executor.outstanding() > 0;
+            if !self.drain_for_migration {
+                progress |= self.admit_waiting(Some(executor))?;
+            }
+            let (step, planned) = if self.drain_for_migration {
                 (None, false)
             } else {
-                progress |= self.admit_waiting(Some(executor))?;
                 self.plan_unified()?
             };
             progress |= planned;
@@ -3280,6 +3275,9 @@ impl<'a> Worker<'a> {
                     self.admit_diffusion_next = !prefer_diffusion;
                     continue;
                 }
+                if self.drain_for_migration {
+                    break;
+                }
                 let (second_admitted, second_progress) = if prefer_diffusion {
                     self.try_admit_one_text(executor.as_deref_mut())?
                 } else {
@@ -3399,6 +3397,33 @@ impl<'a> Worker<'a> {
             let checkpoint_accounting = parked.as_ref().map(|parked| parked.checkpoint_accounting.clone());
             let speculative = !self.config.speculative_widths.is_empty();
             let spec = incoming.spec(speculative);
+            let plan = match incoming.pool_plan.as_ref().filter(|_| !spec.prompt_logprobs) {
+                Some(plan) if plan_refreshed => Ok(plan.clone()),
+                Some(plan) => {
+                    let mut plan = plan.clone();
+                    self.scheduler.refresh_admission_plan_in_place(&mut plan).map(|_| plan)
+                }
+                None => self.scheduler.plan_admission_with_core_parameters(
+                    &spec, &incoming.prompt.core_parameters,
+                ),
+            };
+            if executor.as_ref().is_some_and(|e| {
+                e.outstanding() > 0 && e.supports_kv_page_migration()
+            }) && let Ok(ref validated) = plan
+                && self.scheduler.device_admission_needs_drain(&spec, validated)
+            {
+                // Reuse the hashed history and refresh residency after the
+                // drain. A scored prompt must bypass prefix reuse.
+                if !spec.prompt_logprobs {
+                    incoming.pool_plan = plan.ok();
+                }
+                match parked {
+                    Some(parked) => self.parked.insert(position, (incoming, parked)),
+                    None => self.pending.insert(position, incoming),
+                }
+                self.drain_for_migration = true;
+                return Ok((false, progress));
+            }
             let unmasked_reasoning = incoming.speculative_grammar_reasoning();
             let grammar_mask_active = incoming.prompt.grammar.is_some() && !unmasked_reasoning;
             // Non-speculative cores do not gate verification width on `grammar_enabled`, so
@@ -3439,7 +3464,7 @@ impl<'a> Worker<'a> {
             > = migrate_cb.as_mut().map(|cb| {
                 cb as &mut dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()>
             });
-            let admission = if let Some(store) =
+            let admission = plan.and_then(|plan| if let Some(store) =
                 self.store.as_mut().filter(|_| incoming.host_lookup && !spec.prompt_logprobs)
             {
                 admit_with_host_store(
@@ -3451,8 +3476,7 @@ impl<'a> Worker<'a> {
                         conditioned_images: &incoming.prompt.conditioned_inputs,
                         core_parameters: &incoming.prompt.core_parameters,
                         pool_lookup: incoming.pool_lookup.as_ref(),
-                        queued_plan: incoming.pool_plan.as_ref(),
-                        plan_refreshed,
+                        plan,
                         accounting: checkpoint_accounting,
                     },
                     self.prefill_rate,
@@ -3462,15 +3486,11 @@ impl<'a> Worker<'a> {
                     migrate,
                 )
             } else {
-                admit_with_checkpoint_accounting(
-                    &mut self.scheduler,
-                    spec,
-                    &incoming.prompt.core_parameters,
-                    checkpoint_accounting,
-                    migrate,
+                admit_planned_with_device_tiering(
+                    &mut self.scheduler, spec, plan, None, checkpoint_accounting, migrate,
                 )
-                .map(|handle| HostAdmission::Admitted(handle, None))
-            };
+                .map(|admitted| HostAdmission::Admitted(admitted.handle, None))
+            });
             progress |= moved_any;
             if let Some(error) = migration_error {
                 return Err(error);
@@ -5932,15 +5952,6 @@ fn next_admission(
     parked: &VecDeque<(Incoming, Parked<'_>)>,
     pending: &VecDeque<Incoming>,
 ) -> Option<crate::scheduler::NextAdmission> {
-    next_admission_matching(scheduler, parked, pending, |_| true)
-}
-
-fn next_admission_matching(
-    scheduler: &RequestScheduler,
-    parked: &VecDeque<(Incoming, Parked<'_>)>,
-    pending: &VecDeque<Incoming>,
-    eligible: impl Fn(&Incoming) -> bool,
-) -> Option<crate::scheduler::NextAdmission> {
     let resources = (
         scheduler.completed(),
         scheduler.free_page_count(),
@@ -5955,7 +5966,6 @@ fn next_admission_matching(
             !incoming
                 .blocked
                 .is_some_and(|block| block.is_blocked(resources))
-                && eligible(incoming)
         })
         .map(|incoming| crate::scheduler::NextAdmission {
             prompt_tokens: incoming.prompt.tokens.len(),
@@ -6256,8 +6266,7 @@ struct HostAdmissionProbe<'a> {
     conditioned_images: &'a [crate::frontend::images::PreparedImageInput],
     core_parameters: &'a crate::model::CoreParameters,
     pool_lookup: Option<&'a flare_selene::pool::LookupTicket>,
-    queued_plan: Option<&'a crate::scheduler::AdmissionPlan>,
-    plan_refreshed: bool,
+    plan: crate::scheduler::AdmissionPlan,
     accounting: Option<crate::scheduler::CheckpointAccounting>,
 }
 
@@ -6280,19 +6289,9 @@ fn admit_with_host_store<'m>(
         conditioned_images,
         core_parameters,
         pool_lookup,
-        queued_plan,
-        plan_refreshed,
+        plan,
         accounting,
     } = probe;
-    let plan = match (queued_plan, plan_refreshed) {
-        (Some(plan), true) => plan.clone(),
-        (Some(plan), false) => {
-            let mut plan = plan.clone();
-            scheduler.refresh_admission_plan_in_place(&mut plan)?;
-            plan
-        }
-        (None, _) => scheduler.plan_admission_with_core_parameters(&spec, core_parameters)?,
-    };
     let reused = (plan.resident_tokens() != 0)
         .then(|| plan.history().key_at(plan.resident_tokens()))
         .flatten();

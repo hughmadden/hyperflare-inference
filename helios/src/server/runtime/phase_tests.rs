@@ -15544,6 +15544,7 @@ fn device_tiering_with_host_store_accounts_for_inbound_pages_and_promotes_prefix
     };
     let mut restore_wait = RestoreWait::default();
     let mut row_latency = RowRestoreLatency::default();
+    let plan = worker.scheduler.plan_admission(&spec).unwrap();
     let result = admit_with_host_store(
         &mut worker.scheduler,
         &mut store,
@@ -15553,8 +15554,7 @@ fn device_tiering_with_host_store_accounts_for_inbound_pages_and_promotes_prefix
             conditioned_images: &[],
             core_parameters: &Default::default(),
             pool_lookup: None,
-            queued_plan: None,
-            plan_refreshed: false,
+            plan,
             accounting: None,
         },
         1.0,
