@@ -6111,6 +6111,29 @@ fn measured_faster_smaller_prefill_still_beats_larger_natural_fit_by_value_rate(
 }
 
 #[test]
+fn refresh_skips_padding_beyond_the_smallest_graph_that_finishes_a_prompt() {
+    for (terminal, kind) in [(false, GraphKind::Prefill), (true, GraphKind::TerminalPrefill)] {
+        let mut s = cold_deepseek_16k_engine(terminal);
+        set_cost(&mut s, kind, 1, 1024, 130 * MS);
+        s.advance_to(s.now_ns + s.policy.estimate_ttl_ns).unwrap();
+        set_cost(&mut s, GraphKind::Init, 1, 1, 150_000);
+        set_cost(&mut s, GraphKind::Snapshot, 1, 1, 500_000);
+        set_cost(&mut s, kind, 1, 256, 30 * MS);
+
+        let handle = add(&mut s, 1, 10, 1);
+        let init = measured_step(&mut s, 150_000, 0);
+        assert_eq!(init.kind, GraphKind::Init);
+        s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+        let step = measured_step(&mut s, 30 * MS, 0);
+        assert_eq!(
+            (step.kind, step.token_capacity, step.origin),
+            (kind, 256, PlanOrigin::Ordinary)
+        );
+        assert_eq!(s.request(handle).unwrap().consumed_tokens, 10);
+    }
+}
+
+#[test]
 fn refresh_start_still_calibrates_stale_smaller_prefill_shapes() {
     let mut s = cold_deepseek_16k_engine(false);
     set_cost(&mut s, GraphKind::Init, 1, 1, 150_000);

@@ -346,7 +346,10 @@ GPU; isolated: `max(GPU, wall)`), capped at 5 ms; discovery earns none. Full
 credit (2,495 ms cumulative credited ordinary execution across idle gaps, as
 bounded credit `<= 5 ms` and debt survive idle) allows one stale alternative to
 displace the ordinary winner, ordered by `max(observed_at_ns, last_attempt_ns)`
-then useful-value rank. Attempts advance on commit, invalid timings pay
+then useful-value rank. For a single prefill lane, a probe can time smaller
+steps up to the smallest capacity that makes maximum progress before the
+next cut. Larger shapes wait for a longer prompt. Ordinary measured choices
+remain eligible. Attempts advance on commit, invalid timings pay
 isolated wall time without freshening, ordinary winners refresh for free,
 speculative refreshes pay one complete program once, cancellation suppresses
 publication without inventing timing, and one probe may be active. Expense

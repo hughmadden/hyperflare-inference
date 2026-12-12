@@ -1327,6 +1327,20 @@ def test_retained_refresh_native_filter_skips_unknown_padding_with_no_extra_work
     assert s.credit_ms == 0
 
 
+def test_retained_refresh_saves_padded_probe_for_a_longer_prompt():
+    s = scheduler("retained-refresh")
+    seed(s, "large", 20)
+    seed(s, "small", 8, end=60_000)
+    s.credit_ms = s.config.credit_cap_ms
+    short = s.choose([view(remaining=10)], 60_000)
+    assert short.action.graph.name == "small"
+    assert short.category == "ordinary"
+    now = finish(s, short, 8)
+    longer = s.choose([view(remaining=256)], now)
+    assert longer.action.graph.name == "large"
+    assert longer.reason == "stale_refresh"
+
+
 def test_retained_refresh_masks_unknown_phase_prices_and_preserves_service_history():
     graphs = (GraphSpec("prefill", prefill_capacity=64), GraphSpec("decode", decode_capacity=1))
     s = scheduler("retained-refresh", catalog=graphs)

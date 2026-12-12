@@ -204,6 +204,17 @@ class LearningScheduler:
             result.append(action)
         return result
 
+    def _refresh_fits(self, action: Action, views: list[View]) -> bool:
+        graph = action.graph
+        if not graph.prefill_capacity or graph.decode_capacity or graph.prefill_batch_capacity != 1:
+            return True
+        prompt = next((lane for lane in action.lanes if lane.prefill), None)
+        if prompt is None or prompt.prefill == graph.prefill_capacity:
+            return True
+        remaining = next(v.remaining_prefill for v in views if v.name == prompt.name)
+        fit = self._natural_fit_prefill_capacity(remaining)
+        return fit is None or graph.prefill_capacity <= fit
+
     def _natural_fit_prefill_capacity(self, remaining: int) -> int | None:
         best = None
         for graph in self.catalog:
@@ -452,7 +463,8 @@ class LearningScheduler:
         elif self.config.policy == "retained-refresh":
             selected = incumbent
             stale = [action for action in measured if action.graph.name != incumbent.graph.name
-                     and now_ms >= self._observed_at[action.graph.name] + self.config.ttl_ms]
+                     and now_ms >= self._observed_at[action.graph.name] + self.config.ttl_ms
+                     and self._refresh_fits(action, views)]
             opportunity = bool(stale) and self.credit_ms >= self.config.credit_cap_ms
             if opportunity:
                 selected = min(stale, key=lambda action: (

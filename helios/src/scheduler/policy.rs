@@ -2796,18 +2796,31 @@ impl RequestScheduler {
                     if candidate.cost_key() != target {
                         return false;
                     }
-                    if candidate.kind == GraphKind::Prefill && candidate.batch == 1 {
+                    if candidate.kind.is_prefill() && candidate.batch == 1 {
                         let slot = bits(candidate.mask).next().unwrap();
                         let request = self.slots[slot].request.as_ref().unwrap();
                         let cut = self.checkpoint_cut(request);
                         let work = self.prefill_work_through(request, candidate.capacity, cut);
+                        let terminal_only = self.prefill_requires_terminal_completion_for_age(
+                            request, cut, age_price,
+                        );
                         if self.resolve_prefill_kind(request, candidate.capacity, work, cut)
-                            != GraphKind::Prefill
-                            || self.prefill_requires_terminal_completion_for_age(
-                                request, cut, age_price,
-                            )
+                            != candidate.kind
+                            || (terminal_only && candidate.kind == GraphKind::Prefill)
                         {
                             return false;
+                        }
+                        // Refresh can measure smaller steps. Don't spend a short prompt
+                        // or the tail after a checkpoint timing only extra padding.
+                        if work < candidate.capacity {
+                            let catalog = self.prefill_catalog_for_terminal(
+                                request.prefill_kind(), terminal_only || request.deferred_prefill,
+                            );
+                            if self.prefill_discovery_capacities_for_terminal(
+                                request, catalog, cut, terminal_only,
+                            ).is_some_and(|fit| candidate.capacity > fit.natural_fit) {
+                                return false;
+                            }
                         }
                     } else if candidate.kind.is_prefill() && candidate.batch >= 2 {
                         let non_terminal = self.is_non_terminal_prefill_step(
