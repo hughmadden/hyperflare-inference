@@ -15,6 +15,8 @@
 
 #[cfg(feature = "server")]
 mod mirror;
+#[cfg(feature = "server")]
+pub(crate) use mirror::PeerStoreSample;
 pub(crate) mod protocol;
 
 #[cfg(test)]
@@ -462,8 +464,9 @@ impl<B: StageBackend> StageClient<B> {
     pub(super) fn mirror(
         &self,
         store: Box<dyn flare_selene::HostStore>,
+        sample: PeerStoreSample,
     ) -> Box<dyn flare_selene::HostStore> {
-        mirror::paired(store, self.channel.clone())
+        mirror::paired(store, self.channel.clone(), sample)
     }
 
     #[cfg(test)]

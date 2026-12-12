@@ -145,6 +145,43 @@ enum Request {
     Poll(Vec<Notice>),
 }
 
+/// Prefix counters from stage A. A poll returns a snapshot even when no
+/// ticket completed so disk write-back is visible during idle periods.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct PeerStoreStats {
+    pub(crate) stored: u64,
+    pub(crate) store_failed: u64,
+    pub(crate) fetched: u64,
+    pub(crate) fetch_failed: u64,
+    pub(crate) bytes_out: u64,
+    pub(crate) bytes_in: u64,
+    pub(crate) restores_by_tier: [u64; 3],
+    pub(crate) memory_records: usize,
+    pub(crate) memory_bytes: u64,
+    pub(crate) disk_records: usize,
+    pub(crate) disk_bytes: u64,
+}
+
+impl From<StoreStats> for PeerStoreStats {
+    fn from(s: StoreStats) -> Self {
+        Self {
+            stored: s.stored,
+            store_failed: s.store_failed,
+            fetched: s.fetched,
+            fetch_failed: s.fetch_failed,
+            bytes_out: s.bytes_out,
+            bytes_in: s.bytes_in,
+            restores_by_tier: s.restores_by_tier,
+            memory_records: s.memory_records,
+            memory_bytes: s.memory_bytes,
+            disk_records: s.disk_records,
+            disk_bytes: s.disk_bytes,
+        }
+    }
+}
+
+pub(crate) type PeerStoreSample = std::sync::Arc<std::sync::Mutex<Option<PeerStoreStats>>>;
+
 #[derive(Deserialize, Serialize)]
 enum Reply {
     Hit {
@@ -157,7 +194,7 @@ enum Reply {
     Present,
     Busy,
     Skipped,
-    Events(Vec<Completion>),
+    Events(Vec<Completion>, PeerStoreStats),
 }
 
 #[derive(Deserialize, Serialize)]
@@ -370,6 +407,7 @@ impl Service {
                         .into_iter()
                         .map(Completion::try_from)
                         .collect::<Result<_>>()?,
+                    self.store.stats().into(),
                 ))
             }
         }
@@ -378,7 +416,7 @@ impl Service {
 
 type Rpc = Box<dyn FnMut(Request) -> Result<Reply>>;
 
-pub(super) fn paired(local: Store, channel: Rc<RefCell<StageChannel>>) -> Store {
+pub(super) fn paired(local: Store, channel: Rc<RefCell<StageChannel>>, sample: PeerStoreSample) -> Store {
     Box::new(Pair::new(
         local,
         Box::new(move |request| {
@@ -390,6 +428,7 @@ pub(super) fn paired(local: Store, channel: Rc<RefCell<StageChannel>>) -> Store 
             })?;
             serde_json::from_slice(&reply).map_err(|e| Error::new(e.to_string()))
         }),
+        sample,
     ))
 }
 
@@ -446,10 +485,11 @@ struct Pair {
     notices: Vec<Notice>,
     next_poll: Instant,
     local_events: Vec<StoreEvent>,
+    peer_stats: PeerStoreSample,
 }
 
 impl Pair {
-    fn new(local: Store, rpc: Rpc) -> Self {
+    fn new(local: Store, rpc: Rpc, peer_stats: PeerStoreSample) -> Self {
         Self {
             local,
             rpc,
@@ -459,6 +499,7 @@ impl Pair {
             notices: Vec::new(),
             next_poll: Instant::now(),
             local_events: Vec::new(),
+            peer_stats,
         }
     }
 
@@ -653,12 +694,15 @@ impl HostStore for Pair {
         let now = Instant::now();
         if now >= self.next_poll {
             let notes = std::mem::take(&mut self.notices);
-            let Some(Reply::Events(batch)) = self.call(Request::Poll(notes)) else {
+            let Some(Reply::Events(batch, stats)) = self.call(Request::Poll(notes)) else {
                 return Err(self
                     .fault
                     .clone()
                     .unwrap_or_else(|| Error::new("lost prefix poll reply")));
             };
+            if let Ok(mut snapshot) = self.peer_stats.lock() {
+                *snapshot = Some(stats);
+            }
             for event in batch {
                 self.record(1, event, events)?;
             }

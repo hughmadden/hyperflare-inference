@@ -229,6 +229,7 @@ pub(super) struct Metrics {
     stage_upstream_ns: AtomicU64,
     stage_read_ns: AtomicU64,
     stage_bytes: AtomicU64,
+    pub(super) upstream_prefix: crate::execution::pipeline::PeerStoreSample,
     stage_submit_ns: AtomicU64,
     generated_tokens: AtomicU64,
     accepted_drafts: AtomicU64,
@@ -1664,6 +1665,29 @@ impl Metrics {
         ] {
             metric(&mut text, name, "gauge", help, value);
         }
+        let peer = self.upstream_prefix.lock().ok().and_then(|sample| *sample);
+        if let Some(s) = peer {
+            for (name, help, value) in [
+                ("host_stored_total", "Stored prefix records.", s.stored),
+                ("host_store_failed_total", "Failed stores.", s.store_failed),
+                ("host_fetched_total", "Fetched prefix records.", s.fetched),
+                ("host_fetch_failed_total", "Failed fetches.", s.fetch_failed),
+                ("host_bytes_out_total", "Bytes offloaded from the device.", s.bytes_out),
+                ("host_bytes_in_total", "Bytes returned to the device.", s.bytes_in),
+                ("host_dram_restores_total", "Completed DRAM restores.", s.restores_by_tier[1]),
+                ("host_nvme_restores_total", "Completed NVMe restores.", s.restores_by_tier[2]),
+            ] {
+                metric(&mut text, &format!("stage_upstream_{name}"), "counter", help, value);
+            }
+            for (name, help, value) in [
+                ("host_memory_records", "Prefix records in memory.", s.memory_records as u64),
+                ("host_memory_bytes", "Prefix record bytes in memory.", s.memory_bytes),
+                ("host_disk_records", "Ready prefix records on disk.", s.disk_records as u64),
+                ("host_disk_bytes", "Ready prefix record bytes on disk.", s.disk_bytes),
+            ] {
+                metric(&mut text, &format!("stage_upstream_{name}"), "gauge", help, value);
+            }
+        }
         text
     }
 }
@@ -1994,6 +2018,29 @@ mod tests {
             "flare_stage_local_submit_nanoseconds_total 6",
         ] {
             assert!(lines.lines().any(|line| line == expected), "{expected}");
+        }
+    }
+
+    #[test]
+    fn upstream_prefix_metrics_appear_only_after_a_peer_snapshot() {
+        let metrics = Metrics::new(0, 0, 0, 16);
+        assert!(!metrics.render().contains("stage_upstream_host_"));
+        *metrics.upstream_prefix.lock().unwrap() = Some(StoreStats {
+            fetched: 5,
+            restores_by_tier: [0, 2, 3],
+            memory_records: 7,
+            disk_bytes: 900,
+            ..Default::default()
+        }.into());
+        let samples = metrics.render();
+        for line in [
+            "flare_stage_upstream_host_fetched_total 5",
+            "flare_stage_upstream_host_dram_restores_total 2",
+            "flare_stage_upstream_host_nvme_restores_total 3",
+            "flare_stage_upstream_host_memory_records 7",
+            "flare_stage_upstream_host_disk_bytes 900",
+        ] {
+            assert!(samples.lines().any(|value| value == line), "{line}");
         }
     }
 

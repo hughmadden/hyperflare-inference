@@ -1445,7 +1445,7 @@ impl ModelRuntime {
                         return Err(error);
                     }
                 };
-                let store = store.map(|s| executor.bind_prefix_store(s));
+                let store = store.map(|s| executor.bind_prefix_store(s, worker_metrics.upstream_prefix.clone()));
                 Ok((executor, store))
             },
         )

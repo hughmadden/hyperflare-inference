@@ -15,6 +15,7 @@ struct Queue {
     present: bool,
     busy: bool,
     disk: bool,
+    snapshot: StoreStats,
 }
 
 type State = Rc<RefCell<Queue>>;
@@ -73,7 +74,7 @@ impl HostStore for Fake {
         Ok(())
     }
     fn stats(&self) -> StoreStats {
-        StoreStats::default()
+        self.0.borrow().snapshot
     }
     fn close(&mut self) -> Result<()> {
         Ok(())
@@ -107,7 +108,7 @@ fn setup() -> (Pair, State, State, TestHistory, PublishedCheckpoint) {
         Ok(serde_json::from_slice(&reply).unwrap())
     });
     (
-        Pair::new(Box::new(Fake(local.clone())), rpc),
+        Pair::new(Box::new(Fake(local.clone())), rpc, PeerStoreSample::default()),
         local,
         peer,
         history,
@@ -239,4 +240,33 @@ fn failed_rpc_or_invalid_destination_stops_poll_before_unpinning() {
         assert!(events.is_empty());
         assert_eq!(pair.jobs.len(), 1);
     }
+}
+
+
+#[test]
+fn upstream_prefix_metrics_survive_empty_polls_without_changing_local_counts() {
+    let (mut pair, local, remote, _, _) = setup();
+    local.borrow_mut().snapshot.bytes_in = 11;
+    let upstream = StoreStats {
+        stored: 9,
+        store_failed: 1,
+        fetched: 4,
+        fetch_failed: 2,
+        restores_by_tier: [0, 3, 1],
+        memory_records: 6,
+        disk_records: 3,
+        bytes_out: 1200,
+        bytes_in: 400,
+        memory_bytes: 800,
+        disk_bytes: 400,
+        ..Default::default()
+    };
+    remote.borrow_mut().snapshot = upstream;
+    assert!(pair.peer_stats.lock().unwrap().is_none());
+    assert!(poll(&mut pair).is_empty());
+    assert_eq!(*pair.peer_stats.lock().unwrap(), Some(upstream.into()));
+    assert_eq!(pair.stats().bytes_in, 11);
+    remote.borrow_mut().snapshot.disk_bytes = 777;
+    assert!(poll(&mut pair).is_empty());
+    assert_eq!(pair.peer_stats.lock().unwrap().unwrap().disk_bytes, 777);
 }

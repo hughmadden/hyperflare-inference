@@ -497,9 +497,10 @@ impl RankExecutor {
     pub(crate) fn bind_prefix_store(
         &self,
         store: Box<dyn flare_selene::HostStore>,
+        sample: super::pipeline::PeerStoreSample,
     ) -> Box<dyn flare_selene::HostStore> {
         match &self.inner {
-            RankExecutorInner::Pipeline(client) => client.mirror(store),
+            RankExecutorInner::Pipeline(client) => client.mirror(store, sample),
             _ => store,
         }
     }
