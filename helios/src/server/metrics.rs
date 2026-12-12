@@ -1103,6 +1103,7 @@ impl Metrics {
             );
         }
 
+        self.scheduler_trace.render_shapes(&mut text);
         crate::engram::Stats::render_all(&self.engram, &mut text);
         if let Some(worker) = self.persistent_worker_snapshot() {
             render_persistent_worker_metrics(&mut text, &worker);

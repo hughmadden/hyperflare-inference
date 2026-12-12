@@ -535,6 +535,8 @@ mod tests {
                 tokens: 1024,
                 prefill: 0,
                 packed: 0,
+                rounds: Default::default(),
+                gpu_ns: Default::default(),
             },
             GraphLabel {
                 name: "speculative_4_6".into(),
@@ -543,6 +545,8 @@ mod tests {
                 tokens: 6,
                 prefill: 0,
                 packed: 0,
+                rounds: Default::default(),
+                gpu_ns: Default::default(),
             },
             GraphLabel {
                 name: "snapshot_1".into(),
@@ -551,6 +555,8 @@ mod tests {
                 tokens: 1,
                 prefill: 0,
                 packed: 0,
+                rounds: Default::default(),
+                gpu_ns: Default::default(),
             },
         ]
     }

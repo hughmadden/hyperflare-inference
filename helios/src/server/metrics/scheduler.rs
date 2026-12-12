@@ -27,6 +27,8 @@ pub(in crate::server) struct GraphLabel {
     pub tokens: usize,
     pub prefill: usize,
     pub packed: usize,
+    pub rounds: AtomicU64,
+    pub gpu_ns: AtomicU64,
 }
 
 #[derive(Clone, Copy)]
@@ -109,9 +111,36 @@ impl SchedulerMetrics {
                     tokens: g.token_capacity,
                     prefill: g.prefill_capacity,
                     packed: g.packed_token_capacity,
+                    rounds: AtomicU64::default(),
+                    gpu_ns: AtomicU64::default(),
                 })
                 .collect(),
         );
+    }
+
+    /// Use the signed graph index and numeric dimensions. No request or
+    /// model strings enter the metric labels. Omit unused graphs.
+    pub(super) fn render_shapes(&self, text: &mut String) {
+        use std::fmt::Write;
+        let Some(catalog) = self.catalog.get() else { return };
+        for (metric, help, duration) in [
+            ("rounds", "Completed text rounds by captured graph shape.", false),
+            ("gpu_nanoseconds", "Time on the slowest local rank per completed text round.", true),
+        ] {
+            let _ = writeln!(text, "# HELP flare_scheduler_shape_{metric}_total {help}\n# TYPE flare_scheduler_shape_{metric}_total counter");
+            for (index, label) in catalog.iter().enumerate() {
+                let rounds = label.rounds.load(Ordering::Relaxed);
+                if rounds == 0 {
+                    continue;
+                }
+                let value = if duration { label.gpu_ns.load(Ordering::Relaxed) } else { rounds };
+                let _ = writeln!(
+                    text,
+                    "flare_scheduler_shape_{metric}_total{{graph=\"{index}\",kind=\"{:?}\",batch=\"{}\",tokens=\"{}\",prefill=\"{}\",packed=\"{}\"}} {value}",
+                    label.kind, label.batch, label.tokens, label.prefill, label.packed,
+                );
+            }
+        }
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -180,6 +209,13 @@ impl SchedulerMetrics {
             .unwrap_or(if timing.queued { 0 } else { timing.wall_ns });
         self.execution_ns[reason].fetch_add(duration, Ordering::Relaxed);
         self.executions[reason].fetch_add(1, Ordering::Relaxed);
+        let gpu_ns = timing.gpu_ns.into_iter().flatten().max().filter(|ns| *ns > 0);
+        if let Some(label) = self.catalog.get().and_then(|graphs| graphs.get(graph)) {
+            if let Some(ns) = gpu_ns {
+                label.gpu_ns.fetch_add(ns, Ordering::Relaxed);
+            }
+            label.rounds.fetch_add(1, Ordering::Relaxed);
+        }
         self.write(|trace| {
             let mut generations = [0; REQUEST_LANES];
             for lane in &step.lanes {
@@ -198,12 +234,7 @@ impl SchedulerMetrics {
                 queued: timing.queued,
                 selection,
                 credit_after_ns,
-                gpu_ns: timing
-                    .gpu_ns
-                    .into_iter()
-                    .flatten()
-                    .max()
-                    .filter(|ns| *ns > 0),
+                gpu_ns,
             });
         });
     }
@@ -294,6 +325,32 @@ mod tests {
         metrics.completed(5000, Fence(5001), 3, &step, timing, SubmittedTiming::default(), 0.0);
         metrics.drain(&mut samples);
         assert!(samples.is_empty());
+    }
+
+    #[test]
+    fn graph_shape_execution_counts_use_gpu_time_without_request_labels_or_trace() {
+        let metrics = SchedulerMetrics::default();
+        let label = |width| GraphLabel {
+            name: "private label".into(),
+            kind: GraphKind::Decode,
+            batch: width, tokens: 1, prefill: 0, packed: 0,
+            rounds: AtomicU64::default(), gpu_ns: AtomicU64::default(),
+        };
+        assert!(metrics.catalog.set(vec![label(1), label(4)]).is_ok());
+        let mut timing = ExecutionTiming { wall_ns: 20_000_000, ..Default::default() };
+        timing.gpu_ns[0] = Some(700);
+        timing.gpu_ns[1] = Some(800);
+        for n in 1..=2 {
+            timing.queued = n == 2;
+            metrics.completed(0, Fence(n), 0, &step(), timing, SubmittedTiming::default(), 0.);
+        }
+        let mut text = String::new();
+        metrics.render_shapes(&mut text);
+        let key = r#"{graph="0",kind="Decode",batch="1",tokens="1",prefill="0",packed="0"}"#;
+        assert!(text.contains(&format!("flare_scheduler_shape_rounds_total{key} 2\n")));
+        assert!(text.contains(&format!("flare_scheduler_shape_gpu_nanoseconds_total{key} 1600\n")));
+        assert!(!text.contains("private") && !text.contains(r#"graph="1""#));
+        assert!(metrics.buffer.get().is_none());
     }
 
     #[test]
