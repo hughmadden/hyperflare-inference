@@ -7826,8 +7826,8 @@ fn terminal_prefill_clearing_deferred_state_at_interior_anchor_preserves_wait() 
 }
 
 #[test]
-fn paired_middle_chunk_can_follow_an_independent_masked_decode() {
-    for streams in [1, 4, 16] {
+fn paired_middle_chunk_can_follow_decode_when_another_stream_can_compete() {
+    for streams in [1, 3, 4, 8, 16] {
         let mut s = interactive_engine(streams + 1, false);
         s.set_stage_decode_batch(Some(8));
         s.set_stage_split_from(Some(8));
@@ -7842,6 +7842,14 @@ fn paired_middle_chunk_can_follow_an_independent_masked_decode() {
         s.commit(&decode, a).unwrap();
         let middle = s.phase_plan(GraphKind::Prefill, Some(prompt));
         assert_eq!(live & (1 << prompt.slot), 0);
+        if live.count_ones() as usize == streams {
+            assert!(s.plan_requires_empty_queue(&middle));
+            assert!(s.commit(&middle, Fence(a.0 + 1)).is_err());
+            complete(&mut s, &decode, a, 1, false);
+            let next = s.phase_plan(GraphKind::Prefill, Some(prompt));
+            assert!(!s.plan_requires_feedback(&next));
+            continue;
+        }
         assert!(!s.plan_requires_empty_queue(&middle));
         let mut blocked = middle.clone();
         blocked.step.requires_feedback = true;

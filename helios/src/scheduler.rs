@@ -1500,9 +1500,9 @@ impl RequestScheduler {
         plan.lanes.iter().fold(0, |mask, lane| mask | (1u64 << lane.request.slot))
     }
 
-    // Pair at most one middle prompt chunk with a decode. A prompt
-    // consumes no pending sample. Never pair two prompt chunks while
-    // a decoder is waiting, or cross a cleanup or resume barrier.
+    // A middle chunk may compete with an eligible decoder. If every
+    // decoder is waiting for its sample, wait for a completion first.
+    // Otherwise the prompt wins by default after each decode.
     fn paired_prefill_can_overlap_decode(&self, plan: &ScheduledPlan) -> bool {
         if self.stage_decode_batch.is_none() {
             return false;
@@ -1518,7 +1518,6 @@ impl RequestScheduler {
             {
                 return false;
             }
-            ready = true;
         }
         for request in self.slots.iter().filter_map(|slot| slot.request.as_ref()) {
             if request.phase == RequestPhase::Resume || policy::terminal_cleanup(request) {

@@ -78,10 +78,13 @@ keep the usual scheduling policy.
 
 The scheduler pairs disjoint decode slots. With the cap enabled, an
 independent decode can also overlap a middle prefill chunk in either
-order. The prompt must need no sample or checkpoint
-feedback. The scheduler waits if a slot needs cleanup or a request is
-resuming. Slot generations invalidate discarded samples. Both groups complete a page migration before either
-receives the next frame. A disagreement halts both stages. The link
+order. Under balanced scheduling, if every decoder is waiting for
+its sample, the scheduler waits for the next completion before choosing
+a prompt chunk. This gives short requests a chance to compete between
+chunks. The prompt must need no sample or checkpoint feedback. The
+scheduler waits if a slot needs cleanup or a request is resuming.
+Slot generations invalidate discarded samples. Both groups complete a
+page migration before either receives the next frame. A disagreement halts both stages. The link
 supports plain prefill, terminal prefill, decode, vision and checkpoint
 operations. Speculative and mixed graphs, sleep, nested distributed ranks
 and pooled prefix stores require additional coordination and are rejected.
