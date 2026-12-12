@@ -1813,3 +1813,43 @@ fn paired_decode_keeps_disjoint_slots_and_returns_each_sample_to_its_owner() {
         assert_eq!(i64::from_le_bytes(bytes[start..start + 8].try_into().unwrap()), expected);
     }
 }
+
+
+#[test]
+fn startup_retry_handles_a_late_listener_with_one_time_budget() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut attempts = Vec::new();
+    let stream = connect_before_deadline(HANDSHAKE_TIMEOUT, |remaining| {
+        attempts.push(remaining);
+        if attempts.len() == 1 {
+            return Err(std::io::ErrorKind::ConnectionRefused.into());
+        }
+        TcpStream::connect_timeout(&addr, remaining)
+    })
+    .unwrap();
+    assert_eq!(stream.peer_addr().unwrap(), addr);
+    assert_eq!(attempts.len(), 2);
+    assert!(attempts[0] > attempts[1]);
+}
+
+#[test]
+fn startup_retry_rejects_permanent_errors_and_expired_budgets() {
+    use std::io::ErrorKind;
+
+    let mut attempts = 0;
+    let err = connect_before_deadline(HANDSHAKE_TIMEOUT, |_| {
+        attempts += 1;
+        Err(ErrorKind::PermissionDenied.into())
+    })
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+    assert_eq!(attempts, 1);
+    let err = connect_before_deadline(Duration::ZERO, |_| panic!("no budget")).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::TimedOut);
+    let err = connect_before_deadline(Duration::from_millis(1), |_| {
+        Err(ErrorKind::ConnectionRefused.into())
+    })
+    .unwrap_err();
+    assert!(matches!(err.kind(), ErrorKind::ConnectionRefused | ErrorKind::TimedOut));
+}

@@ -324,6 +324,34 @@ pub(crate) struct ConnectedDownstream {
     upstream_summary: StageSummary,
 }
 
+// Both groups load independent weight sets before they can meet. If B
+// finishes first, a refused connection can mean that A is still loading.
+// Never retry a handshake or resume an existing session.
+fn connect_before_deadline(
+    budget: Duration,
+    mut connect: impl FnMut(Duration) -> std::io::Result<TcpStream>,
+) -> std::io::Result<TcpStream> {
+    let start = Instant::now();
+    let mut delay = Duration::from_millis(100);
+    loop {
+        let remaining = budget.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        match connect(remaining) {
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                let remaining = budget.saturating_sub(start.elapsed());
+                if remaining <= delay {
+                    return Err(error);
+                }
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_secs(1));
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Validate a downstream manifest, connect to upstream stage A, and complete the mutual handshake.
 pub(crate) fn connect_downstream(
     manifest: &ExecutionManifest,
@@ -343,16 +371,18 @@ pub(crate) fn connect_downstream(
     }
     let downstream_summary =
         StageSummary::from_manifest(manifest, StageRole::Downstream, &config.metadata)?;
-    let stream =
-        TcpStream::connect_timeout(&config.connect_addr, HANDSHAKE_TIMEOUT).map_err(|error| {
-            ExecutionError::Worker(Failure::caused_by(
-                format!(
-                    "cannot connect to upstream pipeline stage at {}",
-                    config.connect_addr
-                ),
-                error,
-            ))
-        })?;
+    let stream = connect_before_deadline(HANDSHAKE_TIMEOUT, |remaining| {
+        TcpStream::connect_timeout(&config.connect_addr, remaining)
+    })
+    .map_err(|error| {
+        ExecutionError::Worker(Failure::caused_by(
+            format!(
+                "cannot connect to upstream pipeline stage at {}",
+                config.connect_addr
+            ),
+            error,
+        ))
+    })?;
     let mut channel = StageChannel::new(stream)?;
     let upstream_summary = channel.handshake_downstream(&config.secret, &downstream_summary)?;
     Ok(ConnectedDownstream {

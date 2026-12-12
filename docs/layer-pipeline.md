@@ -25,8 +25,10 @@ flare run final --gpus 2,3 --stage-connect 127.0.0.1:18099 \
   --kv-cache-limit 262144 --max-concurrency 4 --host 127.0.0.1
 ```
 
-The first process accepts one connection and exits after drain. Restart
-both processes after a broken link. Stop the final process first for an
+If the final group finishes loading first, it retries connection refusals
+for up to 30 seconds. It never retries a failed handshake or reconnects to
+a running session. The first process accepts one connection and exits after
+drain. Restart both processes after a broken link. Stop the final process first for an
 orderly shutdown. The first process exposes no HTTP endpoints.
 
 ## Core contract
