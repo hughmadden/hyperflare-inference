@@ -925,7 +925,13 @@ pub struct StageOptions {
         requires_all = ["stage_key_file", "stage_peer_identity"])]
     pub stage_connect: Option<String>,
     /// Overlap independent decode batches of at most N requests on a paired core.
-    #[arg(long, value_name = "N", help_heading = "Layer pipeline", requires = "stage_connect")]
+    #[arg(
+        long,
+        value_name = "N",
+        help_heading = "Layer pipeline",
+        requires = "stage_connect",
+        conflicts_with = "stage_listen"
+    )]
     pub stage_decode_batch: Option<std::num::NonZeroUsize>,
     /// Read the private link's 64-hex-digit secret from this owner-only file.
     #[arg(long, value_name = "PATH", help_heading = "Layer pipeline")]
@@ -1877,6 +1883,9 @@ mod tests {
 
     #[test]
     fn pipeline_role_requires_key_and_identity_and_is_mutually_exclusive() {
+        assert!(
+            Cli::try_parse_from(["flare", "run", "model", "--stage-decode-batch", "8"]).is_err()
+        );
         for role in ["--stage-listen", "--stage-connect"] {
             let mut args = vec!["flare", "run", "model", role, "127.0.0.1:18099"];
             assert!(Cli::try_parse_from(&args).is_err());
