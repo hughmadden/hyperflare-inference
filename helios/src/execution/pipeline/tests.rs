@@ -1284,8 +1284,12 @@ fn run_generation(overlap: bool) {
             .submit_step(G_PREFILL, &tok_upload, false, false)
             .unwrap()
             .unwrap();
-        let handoff = client.last_handoff_ns().unwrap();
-        assert!(handoff > 0);
+        let timing = client.last_stage_timing().unwrap();
+        let handoff = timing.handoff_ns;
+        assert!(handoff >= timing.upstream_ns && timing.upstream_ns > 0);
+        assert!(handoff >= timing.boundary_read_ns);
+        assert!(timing.boundary_bytes > 0);
+        assert!(timing.local_submit_ns > 0);
         assert!(client.can_submit_with_slots(G_PREFILL, false, false, 0));
         assert!(!client.can_submit_with_slots(G_PREFILL, true, false, 0));
         for graph in [G_DECODE, G_INIT, G_SNAPSHOT, G_RESTORE, G_RESUME, G_VISION] {
@@ -1311,7 +1315,7 @@ fn run_generation(overlap: bool) {
         assert!(!client.can_submit_with_slots(G_PREFILL, false, false, 0));
         assert!(!client.can_submit_with_slots(G_DECODE, false, false, 0));
         assert_eq!(client.poll().unwrap().unwrap().fence, tail);
-        assert!(client.last_handoff_ns().is_none());
+        assert!(client.last_stage_timing().is_none());
     } else {
         run_step(&mut client, G_PREFILL, &tok_upload);
         assert_eq!(client.pending_tokens(), &[-1, -1, -1, -1]);
@@ -1734,6 +1738,7 @@ fn protocol_overflow_replay_out_of_order_and_eof_fail_closed() {
         let mut hdr = Vec::new();
         hdr.extend_from_slice(&1u64.to_le_bytes());
         hdr.extend_from_slice(&(G_DECODE as u32).to_le_bytes());
+        hdr.extend_from_slice(&42u64.to_le_bytes()); // upstream service time
         hdr.push(1u8); // has_boundary
         let name = "pipeline_out_decode_b4";
         hdr.extend_from_slice(&(name.len() as u32).to_le_bytes());
@@ -1906,4 +1911,63 @@ fn startup_retry_rejects_permanent_errors_and_expired_budgets() {
     })
     .unwrap_err();
     assert!(matches!(err.kind(), ErrorKind::ConnectionRefused | ErrorKind::TimedOut));
+}
+
+#[test]
+fn stage_transport_reuses_storage_and_reads_only_the_current_payload() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let sizes = [131072, 0, 32, 131072];
+    let peer = thread::spawn(move || {
+        let mut tx = StageChannel::new(listener.accept().unwrap().0).unwrap();
+        for (i, size) in sizes.into_iter().enumerate() {
+            let data = (size > 0).then(|| BufferReadback {
+                buffer_name: "pipeline_out_test".into(),
+                dtype: Dtype::Bfloat16,
+                shape: vec![size / 2],
+                bytes: vec![i as u8 + 1; size],
+            });
+            tx.send_step_ok(i as u64, i, 100 + i as u64, data.as_ref()).unwrap();
+        }
+    });
+    let mut rx = StageChannel::new(TcpStream::connect(addr).unwrap()).unwrap();
+    let mut buffer = Vec::new();
+    for (i, size) in sizes.into_iter().enumerate() {
+        let spec = (size > 0).then(|| BufferSpec {
+            name: "pipeline_out_test".into(),
+            dtype: Dtype::Bfloat16,
+            shape: vec![size / 2],
+            nbytes: size,
+        });
+        let timing = rx.recv_step_ok(i as u64, i, spec.as_ref(), &mut buffer).unwrap();
+        assert_eq!(timing.upstream_ns, 100 + i as u64);
+        assert_eq!(timing.boundary_bytes, size);
+        assert_eq!(buffer.len(), sizes[0]);
+        assert!(buffer[..size].iter().all(|&v| v == i as u8 + 1));
+        if size < sizes[0] {
+            assert_eq!(buffer[size], 1);
+        }
+    }
+    peer.join().unwrap();
+}
+
+#[test]
+fn stage_transport_rejects_legacy_step_layout_during_handshake() {
+    let (up, _) = pipeline_manifests(128, 64, 1024, Some(test_cache_geometry(128, 16)));
+    let meta = test_metadata("up-core", Some(8));
+    let summary = StageSummary::from_manifest(&up, StageRole::Upstream, &meta).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let legacy = thread::spawn(move || {
+        let mut tx = StageChannel::new(TcpStream::connect(addr).unwrap()).unwrap();
+        let mut body = b"FLRPIPE1".to_vec();
+        body.extend_from_slice(&2u32.to_le_bytes());
+        tx.send_control(TAG_HELLO_CLIENT, &body).unwrap();
+    });
+    let mut rx = StageChannel::new(listener.accept().unwrap().0).unwrap();
+    let err = rx
+        .handshake_upstream_with_nonce(&test_secret(), &summary, [0x22; 32])
+        .expect_err("v2 has no service interval");
+    assert!(err.to_string().contains("unsupported downstream pipeline protocol version 2"));
+    legacy.join().unwrap();
 }

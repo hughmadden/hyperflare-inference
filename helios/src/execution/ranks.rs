@@ -462,9 +462,9 @@ impl RankExecutor {
     }
 
     #[cfg(feature = "server")]
-    pub(crate) fn last_handoff_ns(&self) -> Option<u64> {
+    pub(crate) fn last_stage_timing(&self) -> Option<crate::execution::pipeline::StageTiming> {
         match &self.inner {
-            RankExecutorInner::Pipeline(stage) => stage.last_handoff_ns(),
+            RankExecutorInner::Pipeline(stage) => stage.last_stage_timing(),
             _ => None,
         }
     }

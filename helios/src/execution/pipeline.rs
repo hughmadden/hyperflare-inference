@@ -393,10 +393,26 @@ pub(crate) fn connect_downstream(
     })
 }
 
+/// Durations use the monotonic clock on the host performing each operation.
+/// The upstream and read intervals are both contained in the handoff.
+/// Local submission follows the handoff and can overlap a previous frame.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct StageTiming {
+    pub(crate) handoff_ns: u64,
+    pub(crate) upstream_ns: u64,
+    pub(crate) boundary_read_ns: u64,
+    pub(crate) boundary_bytes: usize,
+    pub(crate) local_submit_ns: u64,
+}
+
+fn elapsed_ns(start: Instant) -> u64 {
+    start.elapsed().as_nanos().min(u64::MAX as u128) as u64
+}
+
 struct SubmittedFrame {
     decode_slots: u64,
     fence: Fence,
-    handoff_ns: u64,
+    timing: StageTiming,
     graph: usize,
     blocks_following: bool,
 }
@@ -603,12 +619,15 @@ impl<B: StageBackend> StageClient<B> {
                     channel.recv_step_ok(seq, graph, expected_boundary, &mut self.boundary_buf)
                 })
         };
-        if let Err(error) = upstream_result {
-            self.poison(error.clone());
-            return Err(error);
-        }
-
-        let handoff_ns = handoff_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        let mut timing = match upstream_result {
+            Ok(timing) => timing,
+            Err(error) => {
+                self.poison(error.clone());
+                return Err(error);
+            }
+        };
+        timing.handoff_ns = elapsed_ns(handoff_start);
+        let submit_start = Instant::now();
         let local_result = (|| -> Result<Option<Fence>> {
             let mut local_uploads = Vec::with_capacity(uploads.len() + 1);
             for upload in uploads {
@@ -619,10 +638,10 @@ impl<B: StageBackend> StageClient<B> {
                 });
             }
             if let Some(boundary_in) = &self.downstream_summary.graphs[graph].boundary {
-                if self.boundary_buf.len() != boundary_in.nbytes {
+                if timing.boundary_bytes != boundary_in.nbytes {
                     return Err(stage_err(format!(
                         "received boundary payload length {} does not match downstream {:?} size {}",
-                        self.boundary_buf.len(),
+                        timing.boundary_bytes,
                         boundary_in.name,
                         boundary_in.nbytes
                     )));
@@ -630,7 +649,7 @@ impl<B: StageBackend> StageClient<B> {
                 local_uploads.push(Upload {
                     buffer: boundary_in.name.as_str(),
                     offset: 0,
-                    bytes: &self.boundary_buf,
+                    bytes: &self.boundary_buf[..timing.boundary_bytes],
                 });
             }
             self.local
@@ -638,10 +657,11 @@ impl<B: StageBackend> StageClient<B> {
         })();
         match local_result {
             Ok(Some(fence)) => {
+                timing.local_submit_ns = elapsed_ns(submit_start);
                 self.pending.push_back(SubmittedFrame {
                     decode_slots,
                     fence,
-                    handoff_ns,
+                    timing,
                     graph,
                     blocks_following: barrier,
                 });
@@ -677,7 +697,7 @@ impl<B: StageBackend> StageClient<B> {
                 // Rank GPU event intervals cover only B. Include the preceding round trip
                 // in the dispatch-to-observation wall time without changing CUDA samples.
                 completion.timing.wall_ns =
-                    completion.timing.wall_ns.saturating_add(frame.handoff_ns);
+                    completion.timing.wall_ns.saturating_add(frame.timing.handoff_ns);
                 update_pending_tokens(
                     &mut self.pending_tokens,
                     &mut self.slot_generations,
@@ -702,8 +722,8 @@ impl<B: StageBackend> StageClient<B> {
     }
 
     #[cfg(any(feature = "server", test))]
-    pub(crate) fn last_handoff_ns(&self) -> Option<u64> {
-        self.pending.back().map(|frame| frame.handoff_ns)
+    pub(crate) fn last_stage_timing(&self) -> Option<StageTiming> {
+        self.pending.back().map(|frame| frame.timing)
     }
 
     pub(crate) fn is_poisoned(&self) -> bool {
@@ -1130,6 +1150,7 @@ fn serve_upstream_session<B: StageBackend>(
                             "upstream stage received step while another frame is outstanding",
                         ));
                     }
+                    let service_start = Instant::now();
                     let mut uploads = Vec::with_capacity(req.spans.len());
                     for span in &req.spans {
                         uploads.push(Upload {
@@ -1176,7 +1197,9 @@ fn serve_upstream_session<B: StageBackend>(
                                     expected.nbytes
                                 )));
                             }
-                            channel.send_step_ok(req.seq, req.graph_index, Some(output))
+                            channel.send_step_ok(
+                                req.seq, req.graph_index, elapsed_ns(service_start), Some(output),
+                            )
                         }
                         None => {
                             if !completion.outputs.is_empty() {
@@ -1185,7 +1208,7 @@ fn serve_upstream_session<B: StageBackend>(
                                     summary.graphs[req.graph_index].name
                                 )));
                             }
-                            channel.send_step_ok(req.seq, req.graph_index, None)
+                            channel.send_step_ok(req.seq, req.graph_index, elapsed_ns(service_start), None)
                         }
                     }
                 })();

@@ -1016,7 +1016,7 @@ pub(crate) trait RuntimeExecutor: 'static {
     fn stage_decode_batch(&self) -> Option<usize> {
         None
     }
-    fn last_handoff_ns(&self) -> Option<u64> {
+    fn last_stage_timing(&self) -> Option<crate::execution::pipeline::StageTiming> {
         None
     }
     fn is_multi_host(&self) -> bool {
@@ -1102,8 +1102,8 @@ impl RuntimeExecutor for RankExecutor {
     fn stage_decode_batch(&self) -> Option<usize> {
         RankExecutor::stage_decode_batch(self)
     }
-    fn last_handoff_ns(&self) -> Option<u64> {
-        RankExecutor::last_handoff_ns(self)
+    fn last_stage_timing(&self) -> Option<crate::execution::pipeline::StageTiming> {
+        RankExecutor::last_stage_timing(self)
     }
     fn is_multi_host(&self) -> bool {
         RankExecutor::is_multi_host(self)
@@ -5223,7 +5223,7 @@ impl<'a> Worker<'a> {
         {
             return Err("executor refused a reserved scheduler submission".into());
         }
-        if let Some(handoff) = executor.last_handoff_ns() {
+        if let Some(handoff) = executor.last_stage_timing() {
             self.scheduler.local_dispatch_after_handoff(fence, super::observation::monotonic_ns())?;
             self.metrics.stage_handoff(handoff);
         }

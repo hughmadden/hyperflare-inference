@@ -15,7 +15,7 @@ use std::io::{ErrorKind, IoSlice, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown as NetShutdown, SocketAddr, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use blake2::digest::consts::U32;
 use blake2::{Blake2b, Digest};
@@ -34,7 +34,8 @@ pub const PIPELINE_IN_PREFIX: &str = "pipeline_in_";
 pub const PIPELINE_PENDING_BUFFER: &str = "pipeline_pending";
 
 const MAGIC: [u8; 8] = *b"FLRPIPE1";
-pub(super) const PROTOCOL_VERSION: u32 = 2;
+// Version 3 includes the upstream service interval before each step payload.
+pub(super) const PROTOCOL_VERSION: u32 = 3;
 
 pub(super) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const STEP_TIMEOUT: Duration = Duration::from_secs(120);
@@ -1840,6 +1841,7 @@ impl StageChannel {
         &mut self,
         seq: u64,
         graph_index: usize,
+        upstream_ns: u64,
         boundary: Option<&BufferReadback>,
     ) -> Result<()> {
         let graph_index_u32 =
@@ -1849,6 +1851,7 @@ impl StageChannel {
         self.tx_buf.extend_from_slice(&[TAG_STEP_OK, 0, 0, 0, 0]);
         write_u64(&mut self.tx_buf, seq);
         write_u32(&mut self.tx_buf, graph_index_u32);
+        write_u64(&mut self.tx_buf, upstream_ns);
         let payload = match boundary {
             Some(readback) => {
                 if readback.bytes.len() > MAX_BOUNDARY_BYTES {
@@ -1896,14 +1899,15 @@ impl StageChannel {
     }
 
     /// Receive a `STEP_OK` reply, validating sequence, graph, and boundary metadata before
-    /// reading bulk boundary bytes into `boundary_dst`.
+    /// reading bulk bytes. Only the first `boundary_bytes` of the reusable buffer
+    /// belong to this frame, even if the previous frame was larger.
     pub(super) fn recv_step_ok(
         &mut self,
         expected_seq: u64,
         expected_graph_index: usize,
         expected_boundary: Option<&BufferSpec>,
         boundary_dst: &mut Vec<u8>,
-    ) -> Result<()> {
+    ) -> Result<super::StageTiming> {
         let (tag, header) = self.recv_frame_header(STEP_TIMEOUT)?;
         if tag == TAG_ERROR {
             return Err(stage_err(format!(
@@ -1929,12 +1933,15 @@ impl StageChannel {
                 "upstream stage reply graph index mismatch: expected {expected_graph_index}, got {graph_index}"
             )));
         }
+        let mut timing = super::StageTiming {
+            upstream_ns: reader.read_u64()?,
+            ..Default::default()
+        };
         let has_boundary = reader.read_u8()?;
         match (has_boundary, expected_boundary) {
             (0, None) => {
                 reader.finish()?;
-                boundary_dst.clear();
-                Ok(())
+                Ok(timing)
             }
             (1, Some(expected)) => {
                 let name = reader.read_str(MAX_NAME_BYTES)?;
@@ -1969,9 +1976,16 @@ impl StageChannel {
                 if data_len > MAX_BOUNDARY_BYTES {
                     return Err(stage_err("upstream boundary exceeds protocol size limit"));
                 }
-                boundary_dst.resize(data_len, 0);
-                read_exact_retry(&mut self.stream, boundary_dst).map_err(io_err)?;
-                Ok(())
+                // Alternating short decode and long prefill frames must not
+                // zero the entire prefill buffer before each receive.
+                if boundary_dst.len() < data_len {
+                    boundary_dst.resize(data_len, 0);
+                }
+                let start = Instant::now();
+                read_exact_retry(&mut self.stream, &mut boundary_dst[..data_len]).map_err(io_err)?;
+                timing.boundary_read_ns = super::elapsed_ns(start);
+                timing.boundary_bytes = data_len;
+                Ok(timing)
             }
             (0, Some(expected)) => Err(stage_err(format!(
                 "upstream stage omitted required boundary readback {:?}",

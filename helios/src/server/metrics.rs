@@ -226,6 +226,10 @@ pub(super) struct Metrics {
     queued_prefill_frames: AtomicU64,
     queued_decode_frames: AtomicU64,
     stage_handoff_ns: AtomicU64,
+    stage_upstream_ns: AtomicU64,
+    stage_read_ns: AtomicU64,
+    stage_bytes: AtomicU64,
+    stage_submit_ns: AtomicU64,
     generated_tokens: AtomicU64,
     accepted_drafts: AtomicU64,
     draft_rounds: AtomicU64,
@@ -444,8 +448,16 @@ impl Metrics {
         }
     }
 
-    pub fn stage_handoff(&self, nanos: u64) {
-        self.stage_handoff_ns.fetch_add(nanos, Ordering::Relaxed);
+    pub(crate) fn stage_handoff(&self, timing: crate::execution::pipeline::StageTiming) {
+        for (counter, value) in [
+            (&self.stage_handoff_ns, timing.handoff_ns),
+            (&self.stage_upstream_ns, timing.upstream_ns),
+            (&self.stage_read_ns, timing.boundary_read_ns),
+            (&self.stage_bytes, timing.boundary_bytes as u64),
+            (&self.stage_submit_ns, timing.local_submit_ns),
+        ] {
+            counter.fetch_add(value, Ordering::Relaxed);
+        }
     }
 
     /// The scheduler issues one direction per idle admission batch. Measure
@@ -1173,6 +1185,26 @@ impl Metrics {
                 "stage_handoff_nanoseconds_total",
                 "Elapsed time sending inputs and waiting for upstream execution and boundary transfer.",
                 &self.stage_handoff_ns,
+            ),
+            (
+                "stage_upstream_nanoseconds_total",
+                "Upstream service time after receiving inputs through output validation, included in handoff.",
+                &self.stage_upstream_ns,
+            ),
+            (
+                "stage_boundary_read_nanoseconds_total",
+                "Downstream time reading validated payloads from the socket, included in handoff.",
+                &self.stage_read_ns,
+            ),
+            (
+                "stage_boundary_bytes_total",
+                "Activation payload bytes received by the downstream stage.",
+                &self.stage_bytes,
+            ),
+            (
+                "stage_local_submit_nanoseconds_total",
+                "Downstream input preparation and local executor submission after the handoff.",
+                &self.stage_submit_ns,
             ),
             (
                 "queued_decode_frames_total",
@@ -1942,12 +1974,27 @@ mod tests {
         metrics.launched_text(GraphKind::Prefill, 2);
         metrics.launched_text(GraphKind::TerminalPrefill, 2);
         metrics.launched_text(GraphKind::Decode, 2);
-        metrics.stage_handoff(21);
-        metrics.stage_handoff(35);
+        for handoff_ns in [21, 35] {
+            metrics.stage_handoff(crate::execution::pipeline::StageTiming {
+                handoff_ns,
+                upstream_ns: 12,
+                boundary_read_ns: 5,
+                boundary_bytes: 4096,
+                local_submit_ns: 3,
+            });
+        }
         let lines = metrics.render();
         assert!(lines.lines().any(|line| line == "flare_queued_prefill_frames_total 2"));
         assert!(lines.lines().any(|line| line == "flare_queued_decode_frames_total 1"));
-        assert!(lines.lines().any(|line| line == "flare_stage_handoff_nanoseconds_total 56"));
+        for expected in [
+            "flare_stage_handoff_nanoseconds_total 56",
+            "flare_stage_upstream_nanoseconds_total 24",
+            "flare_stage_boundary_read_nanoseconds_total 10",
+            "flare_stage_boundary_bytes_total 8192",
+            "flare_stage_local_submit_nanoseconds_total 6",
+        ] {
+            assert!(lines.lines().any(|line| line == expected), "{expected}");
+        }
     }
 
     #[test]
