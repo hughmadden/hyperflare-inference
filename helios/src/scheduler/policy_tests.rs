@@ -1313,6 +1313,20 @@ fn efficient_thirty_millisecond_speculation_beats_seventeen_millisecond_rounds()
 }
 
 #[test]
+fn refresh_skips_decode_padding_for_the_same_lane() {
+    let mut s = interactive_engine(4, false);
+    let h = add(&mut s, 1, 64, 1024);
+    ready(&mut s, &[h]);
+    set_cost(&mut s, GraphKind::Decode, 4, 1, 10 * MS);
+    s.advance_to(s.now_ns + s.policy.estimate_ttl_ns).unwrap();
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 20 * MS);
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    let plan = s.plan().unwrap();
+    assert_eq!((plan.batch_capacity, plan.origin), (1, PlanOrigin::Ordinary));
+    assert_eq!(plan.lanes[0].request, h);
+}
+
+#[test]
 fn equivalent_decode_work_uses_the_smaller_batch_despite_a_faster_padded_estimate() {
     let mut s = interactive_engine(4, false);
     let h = add(&mut s, 1, 64, 1024);
@@ -2630,8 +2644,12 @@ fn initial_unknown_graph_completions_neither_earn_nor_spend_refresh_credit() {
 #[test]
 fn refresh_funding_requires_earned_credit_and_accounts_for_repeated_attempts_and_idle() {
     let mut s = engine(2, false);
+    // Two live lanes make batch two eligible for a funded timing probe.
+    // Keep ordinary steps at the cheaper one-lane rate across idle gaps.
+    s.policy = PolicyConfig::throughput();
     let h = add(&mut s, 1, 64, 4096);
-    ready(&mut s, &[h]);
+    let other = add(&mut s, 2, 64, 4096);
+    ready(&mut s, &[h, other]);
     set_cost(&mut s, GraphKind::Decode, 1, 1, 10 * MS);
     set_cost(&mut s, GraphKind::Decode, 2, 1, 100 * MS);
     s.refresh.credit_ns = 0.0;

@@ -2792,7 +2792,14 @@ impl RequestScheduler {
             for (order, target) in targets {
                 if best.is_some_and(|(best_order, _, _)| best_order < order) { break; }
                 choices.clear();
-                choices.extend(candidates.iter().copied().filter(|candidate| {
+                // A plain decode with the same active lanes and more empty
+                // slots measures a different batch. Wait for enough live lanes.
+                let eligible = if target.kind == GraphKind::Decode {
+                    &candidates[..ordinary_count]
+                } else {
+                    &candidates[..]
+                };
+                choices.extend(eligible.iter().copied().filter(|candidate| {
                     if candidate.cost_key() != target {
                         return false;
                     }

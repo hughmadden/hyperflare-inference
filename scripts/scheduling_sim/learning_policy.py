@@ -206,6 +206,10 @@ class LearningScheduler:
 
     def _refresh_fits(self, action: Action, views: list[View]) -> bool:
         graph = action.graph
+        if not graph.prefill_capacity and graph.width == 1:
+            return not any(not g.prefill_capacity and g.width == 1
+                           and len(action.lanes) <= g.decode_capacity < graph.decode_capacity
+                           for g in self.catalog)
         if not graph.prefill_capacity or graph.decode_capacity or graph.prefill_batch_capacity != 1:
             return True
         prompt = next((lane for lane in action.lanes if lane.prefill), None)

@@ -1327,6 +1327,23 @@ def test_retained_refresh_native_filter_skips_unknown_padding_with_no_extra_work
     assert s.credit_ms == 0
 
 
+def test_retained_refresh_waits_for_enough_decode_lanes():
+    catalog = (GraphSpec("small", decode_capacity=1), GraphSpec("large", decode_capacity=4))
+    s = scheduler("retained-refresh", catalog=catalog)
+    seed(s, "large", 100)
+    seed(s, "small", 8, end=60_000)
+    s.credit_ms = s.config.credit_cap_ms
+    decision = s.choose([view("a", remaining=0)], 60_000)
+    assert decision.category == "ordinary"
+    assert decision.action.graph.name == "small"
+    now = finish(s, decision, 8)
+    views = [view("a", remaining=0), view("b", remaining=0)]
+    larger = s.choose(views, now)
+    assert larger.action.graph.name == "large"
+    assert len(larger.action.lanes) == 2
+    assert s._refresh_fits(larger.action, views)
+
+
 def test_retained_refresh_saves_padded_probe_for_a_longer_prompt():
     s = scheduler("retained-refresh")
     seed(s, "large", 20)
