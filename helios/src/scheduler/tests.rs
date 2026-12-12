@@ -8,6 +8,11 @@ use super::*;
 
 pub(super) fn measured_costs(graphs: &[crate::execution::GraphDescriptor]) -> cost::ActionCosts {
     let mut costs = cost::ActionCosts::prepared(graphs, 16).unwrap();
+    observe_graph_timings(&mut costs, graphs);
+    costs
+}
+
+fn observe_graph_timings(costs: &mut cost::ActionCosts, graphs: &[crate::execution::GraphDescriptor]) {
     for graph in graphs {
         costs.observe(
             &ScheduledStep { draft_tokens: graph.draft_tokens, packed_token_capacity: graph.packed_token_capacity,
@@ -45,7 +50,6 @@ pub(super) fn measured_costs(graphs: &[crate::execution::GraphDescriptor]) -> co
             },
         );
     }
-    costs
 }
 
 impl RequestScheduler {
@@ -54,9 +58,9 @@ impl RequestScheduler {
         graphs: &[crate::execution::GraphDescriptor],
     ) -> Result<()> {
         self.graph_durations(graphs)?;
-        self.costs = measured_costs(graphs);
-        self.costs
-            .advance_to(self.now_ns, self.policy.estimate_ttl_ns);
+        // graph_durations has already set the clock. Record observations
+        // here so a new table gets its full lifetime even in a late test.
+        observe_graph_timings(&mut self.costs, graphs);
         Ok(())
     }
 }
@@ -5439,4 +5443,17 @@ fn device_admission_forecasts_the_drain_fence_without_early_remapping() {
     s.cache.mark_used(device, Fence(fence + 1)).unwrap();
     assert!(!s.device_admission_needs_drain(&hit, &a));
     assert!(!s.device_admission_needs_drain(&miss, &b));
+}
+
+#[test]
+fn fixture_timings_start_when_the_worker_installs_them() {
+    let mut s = scheduler(2, 64, 12);
+    let ttl = s.policy.estimate_ttl_ns;
+    s.advance_to(2 * ttl).unwrap();
+    s.measured_graph_durations(&duration_graphs(2)).unwrap();
+    assert_eq!(s.costs.stale_keys().count(), 0);
+    s.advance_to(3 * ttl - 1).unwrap();
+    assert_eq!(s.costs.stale_keys().count(), 0);
+    s.advance_to(3 * ttl).unwrap();
+    assert!(s.costs.stale_keys().next().is_some());
 }
