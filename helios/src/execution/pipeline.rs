@@ -363,6 +363,23 @@ fn connect_before_deadline(
     }
 }
 
+// A short always-sampling tail cannot continue a deferred prompt.
+// Cores without terminal graphs can use any single-request chunk.
+fn has_prefill_slice(manifest: &ExecutionManifest, limit: usize) -> bool {
+    let terminal = |g: &crate::execution::GraphDescriptor| {
+        g.kind == GraphKind::TerminalPrefill && g.batch_capacity == 1
+    };
+    let deferred = manifest.graphs.iter().any(terminal);
+    manifest.graphs.iter().any(|g| {
+        g.kind == GraphKind::Prefill
+            && g.batch_capacity == 1
+            && g.token_capacity <= limit
+            && (!deferred || manifest.graphs.iter().any(|t| {
+                terminal(t) && t.token_capacity == g.token_capacity
+            }))
+    })
+}
+
 /// Validate a downstream manifest, connect to upstream stage A, and complete the mutual handshake.
 pub(crate) fn connect_downstream(
     manifest: &ExecutionManifest,
@@ -375,6 +392,9 @@ pub(crate) fn connect_downstream(
         && (config.decode_batch.is_none() || !(2..=manifest.max_active).contains(&n.get()))
     {
         return Err(stage_err("split threshold needs a decode cap and two or more active slots"));
+    }
+    if config.prefill_slice.is_some_and(|limit| !has_prefill_slice(manifest, limit.get())) {
+        return Err(stage_err("prefill slice is below the smallest usable middle chunk"));
     }
     if config.connect_addr.port() == 0 || !is_allowed_stage_ip(config.connect_addr.ip()) {
         return Err(Error::execution(
@@ -541,7 +561,8 @@ impl<B: StageBackend> StageClient<B> {
                         return false;
                     }
                     if decode_slots == 0 {
-                        return prior.decode_slots == 0;
+                        return prior.decode_slots == 0
+                            || (desc.kind == GraphKind::Prefill && !barrier);
                     }
                     if prior.decode_slots == 0 {
                         return self.downstream_summary.graphs[prior.graph].kind == GraphKind::Prefill;
@@ -552,8 +573,9 @@ impl<B: StageBackend> StageClient<B> {
     }
 
     // A sees B's sampled tokens only when poll retires the previous frame.
-    // A masked decode may follow a disjoint decode or an intermediate
-    // prefill with no sample. The latter may never follow a decode.
+    // A masked decode may overlap another disjoint decode or an
+    // independent middle prompt chunk in either order. The scheduler
+    // verifies the prompt owns a different slot before clearing its barrier.
     // Untracked decode, edits and terminal sampling retain their barriers.
     fn barriers(kind: GraphKind, empty: bool, barrier: bool, decode_slots: u64) -> (bool, bool) {
         match kind {

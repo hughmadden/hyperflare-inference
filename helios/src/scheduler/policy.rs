@@ -754,7 +754,9 @@ impl RequestScheduler {
             if self.speculative_widths.is_empty() {
                 for &batch in self.costs.batches(GraphKind::Decode) {
                     if let Some(ns) = self.costs.duration(GraphKind::Decode, batch, 1).filter(|&n| n > 0) {
-                        let served = n_streams.min(batch) as f64;
+                        // A larger padded graph may be the only one with a
+                        // measured cost. Credit only lanes the frame can serve.
+                        let served = n_streams.min(batch).min(self.stage_decode_batch.unwrap_or(batch)) as f64;
                         let ms = ns as f64 / 1e6;
                         best = best.max(served / ms);
                     }

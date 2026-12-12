@@ -1486,22 +1486,33 @@ impl RequestScheduler {
         self.stage_decode_batch = batch;
     }
 
-    #[cfg(any(feature = "server", test))]
-    pub(crate) fn stage_decode_slots(&self, plan: &ScheduledPlan) -> u64 {
+    pub(crate) fn stage_decode_slots(&self, plan: &ScheduledStep) -> u64 {
         if self.stage_decode_batch.is_none() || plan.kind != GraphKind::Decode || plan.mixed.is_some() {
             return 0;
         }
         plan.lanes.iter().fold(0, |mask, lane| mask | (1u64 << lane.request.slot))
     }
 
-    // A paired worker may start an independent decode upstream while
-    // a middle chunk finishes downstream. Keep feedback for cleanup,
-    // resume and for a second prompt chunk competing with a decoder.
-    fn paired_decoder_can_follow_prefill(&self) -> bool {
-        if self.stage_decode_batch.is_none() || !self.submissions.is_empty() {
+    // Pair at most one middle prompt chunk with a decode. A prompt
+    // consumes no pending sample. Never pair two prompt chunks while
+    // a decoder is waiting, or cross a cleanup or resume barrier.
+    fn paired_prefill_can_overlap_decode(&self, plan: &ScheduledPlan) -> bool {
+        if self.stage_decode_batch.is_none() {
             return false;
         }
         let mut ready = false;
+        if let Some(prior) = self.submissions.values().next() {
+            let Some(previous) = prior.as_text() else { return false };
+            let pending = self.stage_decode_slots(&previous.step);
+            if self.submissions.len() != 1
+                || prior.blocks_following
+                || pending == 0
+                || plan.lanes.iter().any(|lane| pending & (1u64 << lane.request.slot) != 0)
+            {
+                return false;
+            }
+            ready = true;
+        }
         for request in self.slots.iter().filter_map(|slot| slot.request.as_ref()) {
             if request.phase == RequestPhase::Resume || policy::terminal_cleanup(request) {
                 return false;
@@ -1514,7 +1525,7 @@ impl RequestScheduler {
     }
 
     fn prefill_step_requires_feedback(&self, plan: &ScheduledPlan) -> bool {
-        if self.has_active_age_priced_stream() && !self.paired_decoder_can_follow_prefill() {
+        if self.has_active_age_priced_stream() && !self.paired_prefill_can_overlap_decode(plan) {
             return true;
         }
         if plan

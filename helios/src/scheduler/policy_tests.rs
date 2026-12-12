@@ -7826,6 +7826,35 @@ fn terminal_prefill_clearing_deferred_state_at_interior_anchor_preserves_wait() 
 }
 
 #[test]
+fn paired_middle_chunk_can_follow_an_independent_masked_decode() {
+    for streams in [1, 4, 16] {
+        let mut s = interactive_engine(streams + 1, false);
+        s.set_stage_decode_batch(Some(8));
+        s.set_stage_split_from(Some(8));
+        let decoders: Vec<_> = (0..streams).map(|i| add(&mut s, i as u32 + 1, 64, 128)).collect();
+        ready(&mut s, &decoders);
+        let prompt = add(&mut s, 99, 32768, 128);
+        initialize(&mut s, prompt);
+        let decode = s.phase_plan(GraphKind::Decode, None);
+        let live = s.stage_decode_slots(&decode);
+        assert_ne!(live, 0);
+        let a = Fence(s.submitted.0 + 1);
+        s.commit(&decode, a).unwrap();
+        let middle = s.phase_plan(GraphKind::Prefill, Some(prompt));
+        assert_eq!(live & (1 << prompt.slot), 0);
+        assert!(!s.plan_requires_empty_queue(&middle));
+        let mut blocked = middle.clone();
+        blocked.step.requires_feedback = true;
+        assert!(s.plan_requires_empty_queue(&blocked));
+        let b = Fence(a.0 + 1);
+        s.commit(&middle, b).unwrap();
+        complete(&mut s, &decode, a, 1, false);
+        complete(&mut s, &middle, b, 0, false);
+        assert_eq!(s.request(prompt).unwrap().consumed_tokens, middle.token_capacity as u64);
+    }
+}
+
+#[test]
 fn paired_prefill_allows_an_independent_decode_but_no_extra_chunk_ahead_of_it() {
     let mut s = interactive_engine(2, false);
     s.set_stage_decode_batch(Some(1));

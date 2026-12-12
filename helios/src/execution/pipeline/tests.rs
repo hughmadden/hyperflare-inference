@@ -1882,10 +1882,10 @@ fn run_disjoint_decode(with_prefill: bool) {
     let up_steps = Arc::new(Mutex::new(Vec::new()));
     let mut a = VecDeque::new();
     let mut b = VecDeque::new();
-    if with_prefill {
+    let prompt = |fence| {
         let mut records = empty_records();
-        records[2] = active_record(1, Fence(1), 1, -1);
-        a.push_back(MockOutcome {
+        records[2] = active_record(1, Fence(fence), 1, -1);
+        let send = MockOutcome {
             records: records.clone(),
             outputs: vec![BufferReadback {
                 buffer_name: format!("{PIPELINE_OUT_PREFIX}prefill_b1_t64"),
@@ -1893,8 +1893,13 @@ fn run_disjoint_decode(with_prefill: bool) {
                 shape: vec![1, cols],
                 bytes: vec![0; cols * 2],
             }],
-        });
-        b.push_back(MockOutcome { records, outputs: vec![] });
+        };
+        (send, MockOutcome { records, outputs: vec![] })
+    };
+    if with_prefill {
+        let (send, recv) = prompt(1);
+        a.push_back(send);
+        b.push_back(recv);
     }
     for (turn, slot) in [0, 1, 0].into_iter().enumerate() {
         let mut records = empty_records();
@@ -1909,6 +1914,11 @@ fn run_disjoint_decode(with_prefill: bool) {
             }],
         });
         b.push_back(MockOutcome { records, outputs: vec![] });
+    }
+    if with_prefill {
+        let (send, recv) = prompt(5);
+        a.push_back(send);
+        b.push_back(recv);
     }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1953,7 +1963,12 @@ fn run_disjoint_decode(with_prefill: bool) {
     assert!(client.submit_with_slots(G_DECODE, &tok, false, false, 1).unwrap().is_none());
     assert!(!client.can_submit_with_slots(G_DECODE, true, true, 2));
     assert!(!client.can_submit_with_slots(G_DECODE, false, false, 0));
-    assert!(!client.can_submit_with_slots(G_PREFILL, false, false, 0));
+    // A middle chunk never consumes the downstream sample. A terminal
+    // step, a barrier or an untracked decode must still wait.
+    assert!(client.can_submit_with_slots(G_PREFILL, false, false, 0));
+    assert!(!client.can_submit_with_slots(G_PREFILL, true, false, 0));
+    assert!(!client.can_submit_with_slots(G_PREFILL, false, true, 0));
+    assert!(!client.can_submit_with_slots(G_TERMINAL_PREFILL, false, false, 0));
     let b = client.submit_with_slots(G_DECODE, &tok, false, false, 2).unwrap().unwrap();
     assert_eq!(client.poll().unwrap().unwrap().fence, a);
     assert_eq!(&client.pending_tokens()[..2], &[150, 51]);
@@ -1961,12 +1976,20 @@ fn run_disjoint_decode(with_prefill: bool) {
     let c = client.submit_with_slots(G_DECODE, &tok, false, false, 1).unwrap().unwrap();
     assert_eq!(client.poll().unwrap().unwrap().fence, b);
     assert_eq!(&client.pending_tokens()[..2], &[150, 151]);
+    let last = with_prefill.then(|| {
+        client.submit_step(G_PREFILL, &tok, false, false).unwrap().unwrap()
+    });
     assert_eq!(client.poll().unwrap().unwrap().fence, c);
     assert_eq!(&client.pending_tokens()[..2], &[152, 151]);
+    if let Some(fence) = last {
+        assert_eq!(client.poll().unwrap().unwrap().fence, fence);
+        assert_eq!(&client.pending_tokens()[..2], &[152, 151]);
+    }
     assert!(client.close().error.is_none());
     assert!(worker.join().unwrap().error.is_none());
     let steps = up_steps.lock().unwrap();
-    let log = &steps[usize::from(with_prefill)..];
+    let skip = usize::from(with_prefill);
+    let log = &steps[skip..steps.len() - skip];
     assert_eq!(log.len(), 3);
     for (frame, (slot, expected)) in log.iter().zip([(0, 50), (1, 51), (0, 150)]) {
         let (_, _, bytes) = frame.uploads.iter().find(|(key, _, _)| key == PIPELINE_PENDING_BUFFER).unwrap();
@@ -2075,4 +2098,18 @@ fn stage_transport_rejects_legacy_step_layout_during_handshake() {
         .expect_err("v2 has no service interval");
     assert!(err.to_string().contains("unsupported downstream pipeline protocol version 2"));
     legacy.join().unwrap();
+}
+
+
+#[test]
+fn stage_slice_needs_a_usable_middle_chunk() {
+    let (_, mut down) = pipeline_manifests(64, 64, 128, Some(test_cache_geometry(128, 16)));
+    assert!(has_prefill_slice(&down, 64));
+    assert!(!has_prefill_slice(&down, 63));
+    let mut short = down.graphs[G_PREFILL].clone();
+    short.token_capacity = 16;
+    down.graphs.push(short);
+    assert!(!has_prefill_slice(&down, 16));
+    down.graphs.remove(G_TERMINAL_PREFILL);
+    assert!(has_prefill_slice(&down, 16));
 }

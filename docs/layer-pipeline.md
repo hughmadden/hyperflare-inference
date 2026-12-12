@@ -68,8 +68,8 @@ to use a fixed cap.
 A large prefill can also delay a short request that arrives between
 chunks. Set `--stage-prefill-slice N` on the final group to prefer chunks of
 at most N tokens while an independent decoder, resume or short prompt
-needs service. Choose a size that has both a normal and a terminal
-prefill graph. After a non-sampling chunk the scheduler needs a
+needs service. If the core uses terminal graphs, at least one size
+at or below N must have both normal and terminal prefill graphs. After a non-sampling chunk the scheduler needs a
 terminal variant to finish the prompt. A request keeps its larger
 graph if the scheduler has no valid smaller offer for the same slot. A
 chunk already running finishes normally. The full catalog remains
@@ -77,8 +77,8 @@ available for a long prompt running alone. Leave the option unset to
 keep the usual scheduling policy.
 
 The scheduler pairs disjoint decode slots. With the cap enabled, an
-independent decode can also follow a middle prefill chunk while the
-final group finishes it. The prompt must need no sample or checkpoint
+independent decode can also overlap a middle prefill chunk in either
+order. The prompt must need no sample or checkpoint
 feedback. The scheduler waits if a slot needs cleanup or a request is
 resuming. Slot generations invalidate discarded samples. Both groups complete a page migration before either
 receives the next frame. A disagreement halts both stages. The link
