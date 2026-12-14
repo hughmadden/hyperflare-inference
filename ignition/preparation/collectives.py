@@ -379,6 +379,12 @@ class CollectivePreparation:
         dist.all_reduce(matching, op=dist.ReduceOp.MIN, group=self.group)
         return bool(matching.item())
 
+    def tuning_cancelled(self, local: bool) -> bool:
+        """Vote at a shared tuning boundary, outside all device launch exchanges."""
+        cancelled = torch.tensor(int(local), dtype=torch.int32, device="cpu")
+        dist.all_reduce(cancelled, op=dist.ReduceOp.MAX, group=self.group)
+        return bool(cancelled.item())
+
     def gather_tuning_metadata(self, produce):
         """Exchange local planning metadata or deliver a failing rank's error to every peer."""
         error = None
