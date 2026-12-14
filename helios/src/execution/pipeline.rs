@@ -17,10 +17,17 @@
 mod mirror;
 #[cfg(feature = "server")]
 pub(crate) use mirror::PeerStoreSample;
+pub(crate) mod numa;
+pub(crate) mod p2p;
 pub(crate) mod protocol;
+#[cfg(feature = "roce")]
+pub(crate) mod rdma;
+pub(crate) mod transport;
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) use numa::BoundaryBuffer;
 
 use crate::offload::PeerGraphLeases;
 use std::cell::RefCell;
@@ -46,7 +53,8 @@ use protocol::{
 pub use protocol::{
     PIPELINE_IN_PREFIX, PIPELINE_OUT_PREFIX, PIPELINE_PENDING_BUFFER, StageMetadata, StageRole,
     StageSecret, has_pipeline_bindings, is_allowed_stage_ip, is_boundary_graph_kind,
-    is_pipeline_buffer_name, is_supported_pipeline_graph_kind, parse_stage_addr,
+    is_pipeline_buffer_name, is_supported_pipeline_graph_kind, parse_stage_addr, parse_stage_addrs,
+    parse_stage_addrs_with_extra,
 };
 
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -57,6 +65,8 @@ const POLL_SLEEP_INTERVAL: Duration = Duration::from_micros(50);
 #[derive(Clone, Debug)]
 pub struct StageUpstreamConfig {
     pub listen_addr: SocketAddr,
+    /// Optional extra TCP rail listeners (in addition to `listen_addr`).
+    pub extra_listen_addrs: Vec<SocketAddr>,
     pub secret: StageSecret,
     pub metadata: StageMetadata,
 }
@@ -65,6 +75,8 @@ pub struct StageUpstreamConfig {
 #[derive(Clone, Debug)]
 pub struct StageDownstreamConfig {
     pub connect_addr: SocketAddr,
+    /// Optional extra TCP rail endpoints (matching upstream's extra listeners).
+    pub extra_connect_addrs: Vec<SocketAddr>,
     /// Limit the decode cohort to leave independent work for the other stage.
     pub decode_batch: Option<usize>,
     /// Preferred prompt chunk size when competing with interactive work.
@@ -95,7 +107,7 @@ pub(crate) trait StageBackend {
         uploads: &[Upload<'_>],
         requires_empty_queue: bool,
         blocks_following: bool,
-        boundary: Option<&Arc<Vec<u8>>>,
+        boundary: Option<&Arc<BoundaryBuffer>>,
     ) -> Result<Option<Fence>>;
     fn poll(&mut self) -> Result<Option<FrameCompletion>>;
     fn park(&self) -> bool;
@@ -199,7 +211,7 @@ impl StageBackend for LocalRankBackend {
         uploads: &[Upload<'_>],
         requires_empty_queue: bool,
         blocks_following: bool,
-        boundary: Option<&Arc<Vec<u8>>>,
+        boundary: Option<&Arc<BoundaryBuffer>>,
     ) -> Result<Option<Fence>> {
         self.leases.with_submit_lease(
             graph,
@@ -334,6 +346,7 @@ pub(crate) struct ConnectedDownstream {
     migration_pages: Option<std::num::NonZeroUsize>,
     split_from: Option<std::num::NonZeroUsize>,
     channel: StageChannel,
+    boundary_bufs: [Arc<BoundaryBuffer>; 3],
     downstream_summary: StageSummary,
     upstream_summary: StageSummary,
 }
@@ -388,6 +401,26 @@ pub(crate) fn connect_downstream(
     manifest: &ExecutionManifest,
     config: &StageDownstreamConfig,
 ) -> Result<ConnectedDownstream> {
+    #[cfg(feature = "roce")]
+    let fabric = {
+        let mut addrs = vec![config.connect_addr];
+        addrs.extend_from_slice(&config.extra_connect_addrs);
+        (!rdma::rdma_disabled_by_env(&addrs))
+            .then(|| Arc::new(rdma::LiveRdmaFabric::default()) as Arc<dyn rdma::RdmaFabric>)
+    };
+    connect_downstream_with_opt_rdma(
+        manifest,
+        config,
+        #[cfg(feature = "roce")]
+        fabric,
+    )
+}
+
+fn connect_downstream_with_opt_rdma(
+    manifest: &ExecutionManifest,
+    config: &StageDownstreamConfig,
+    #[cfg(feature = "roce")] rdma_fabric: Option<Arc<dyn rdma::RdmaFabric>>,
+) -> Result<ConnectedDownstream> {
     if config.decode_batch.is_some_and(|n| !(1..=manifest.max_active).contains(&n)) {
         return Err(stage_err("decode batch must fit the active request slots"));
     }
@@ -411,6 +444,21 @@ pub(crate) fn connect_downstream(
             ),
         ));
     }
+    let mut all_addrs = vec![config.connect_addr];
+    for &extra in &config.extra_connect_addrs {
+        if extra.port() == 0 || !is_allowed_stage_ip(extra.ip()) {
+            return Err(Error::execution(
+                ExecutionError::State,
+                format!(
+                    "downstream extra stage rail address {extra} is not an allowed loopback or private endpoint"
+                ),
+            ));
+        }
+        if all_addrs.contains(&extra) {
+            return Err(stage_err(format!("duplicate downstream stage rail address {extra}")));
+        }
+        all_addrs.push(extra);
+    }
     let downstream_summary =
         StageSummary::from_manifest(manifest, StageRole::Downstream, &config.metadata)?;
     let stream = connect_before_deadline(HANDSHAKE_TIMEOUT, |remaining| {
@@ -427,15 +475,174 @@ pub(crate) fn connect_downstream(
     })?;
     let mut channel = StageChannel::new(stream)?;
     let upstream_summary = channel.handshake_downstream(&config.secret, &downstream_summary)?;
+    let local_ip_addrs: Vec<SocketAddr> = channel
+        .stream_mut()
+        .local_addr()
+        .into_iter()
+        .collect();
+    let numa_node = numa::detect_stage_numa_node(&local_ip_addrs, &[]);
+    let mut boundary_bufs: [Arc<BoundaryBuffer>; 3] =
+        std::array::from_fn(|_| Arc::new(BoundaryBuffer::new(numa_node)));
+    negotiate_downstream_data_plane(
+        &mut channel,
+        config,
+        &upstream_summary,
+        &mut boundary_bufs,
+        numa_node,
+        #[cfg(feature = "roce")]
+        rdma_fabric,
+    )?;
     Ok(ConnectedDownstream {
         decode_batch: config.decode_batch,
         prefill_slice: config.prefill_slice,
         migration_pages: config.migration_pages,
         split_from: config.split_from,
         channel,
+        boundary_bufs,
         downstream_summary,
         upstream_summary,
     })
+}
+
+fn negotiate_downstream_data_plane(
+    channel: &mut StageChannel,
+    config: &StageDownstreamConfig,
+    upstream_summary: &StageSummary,
+    boundary_bufs: &mut [Arc<BoundaryBuffer>; 3],
+    #[cfg_attr(not(feature = "roce"), allow(unused_mut))] mut numa_node: Option<usize>,
+    #[cfg(feature = "roce")] rdma_fabric: Option<Arc<dyn rdma::RdmaFabric>>,
+) -> Result<()> {
+    let max_boundary_bytes = upstream_summary
+        .graphs
+        .iter()
+        .filter_map(|g| g.boundary.as_ref().map(|b| b.nbytes))
+        .max()
+        .unwrap_or(0);
+    #[cfg(feature = "roce")]
+    let (rdma_offer, pending_rdma) = if let Some(fabric) = rdma_fabric {
+        let (offer, pending, detected_numa) =
+            rdma::PendingRdmaRx::prepare(fabric, boundary_bufs, max_boundary_bytes, numa_node)?;
+        if numa_node.is_none() {
+            numa_node = detected_numa;
+        }
+        (offer, pending)
+    } else {
+        (Vec::new(), None)
+    };
+    #[cfg(not(feature = "roce"))]
+    let rdma_offer: Vec<u8> = {
+        let _ = (max_boundary_bytes, boundary_bufs);
+        Vec::new()
+    };
+    let req_body = transport::encode_data_setup_req_tcp(config.extra_connect_addrs.len(), &rdma_offer);
+    channel.send_control(protocol::TAG_DATA_SETUP_REQ, &req_body)?;
+    let (tag, reply_body) = channel.recv_control(HANDSHAKE_TIMEOUT)?;
+    if tag == protocol::TAG_ERROR {
+        let msg = String::from_utf8_lossy(&reply_body);
+        return Err(stage_err(format!("upstream rejected stage data plane setup: {msg}")));
+    }
+    if tag != protocol::TAG_DATA_SETUP_OK {
+        return Err(stage_err(format!(
+            "expected upstream data setup reply {}, received {tag}",
+            protocol::TAG_DATA_SETUP_OK
+        )));
+    }
+    let (agreed_extra_tcp, challenge, rdma_reply) = transport::decode_data_setup_ok(&reply_body)?;
+    if agreed_extra_tcp != config.extra_connect_addrs.len() {
+        return Err(stage_err(format!(
+            "stage TCP rail count mismatch: downstream configured {}, upstream agreed {agreed_extra_tcp}",
+            config.extra_connect_addrs.len()
+        )));
+    }
+    if agreed_extra_tcp > 0 {
+        let key = *channel.session_key()?;
+        let extra_streams = transport::connect_extra_tcp_rails(
+            &config.extra_connect_addrs,
+            &key,
+            &challenge,
+            HANDSHAKE_TIMEOUT,
+        )?;
+        let striped = transport::StripedTcpTransport::from_extra_streams(extra_streams, numa_node)?;
+        channel.set_striped_tcp(striped);
+    }
+    #[cfg(feature = "roce")]
+    if let Some(pending) = pending_rdma
+        && let Some(rdma_rx) = pending.finalize(rdma_reply)?
+    {
+        channel.set_rdma_rx(rdma_rx);
+    }
+    #[cfg(not(feature = "roce"))]
+    let _ = rdma_reply;
+    Ok(())
+}
+
+fn handle_upstream_data_setup(
+    channel: &mut StageChannel,
+    header: &[u8],
+    extra_listeners: &[TcpListener],
+    summary: &StageSummary,
+    stop: &AtomicBool,
+    #[cfg_attr(not(feature = "roce"), allow(unused_mut))] mut numa_node: Option<usize>,
+    #[cfg(feature = "roce")] rdma_fabric: Option<Arc<dyn rdma::RdmaFabric>>,
+) -> Result<()> {
+    let (requested_extra_tcp, rdma_offer) = transport::decode_data_setup_req(header)?;
+    if requested_extra_tcp != extra_listeners.len() {
+        let msg = format!(
+            "stage TCP rail count mismatch: upstream listens on {} rails, downstream requested {requested_extra_tcp}",
+            extra_listeners.len()
+        );
+        let _ = channel.send_error(&msg);
+        return Err(stage_err(msg));
+    }
+    let max_boundary_bytes = summary
+        .graphs
+        .iter()
+        .filter_map(|g| g.boundary.as_ref().map(|b| b.nbytes))
+        .max()
+        .unwrap_or(0);
+    #[cfg(feature = "roce")]
+    let (rdma_reply, rdma_tx) = if let Some(fabric) = rdma_fabric {
+        let (reply, tx, detected_numa) = rdma::StageRdmaTx::setup_from_offer(
+            fabric,
+            rdma_offer,
+            max_boundary_bytes,
+            numa_node,
+        )?;
+        if let Some(node) = detected_numa
+            && numa_node.is_none()
+        {
+            numa_node = Some(node);
+            let _ = numa::pin_current_thread_to_numa(node);
+        }
+        (reply, tx)
+    } else {
+        (Vec::new(), None)
+    };
+    #[cfg(not(feature = "roce"))]
+    let rdma_reply: Vec<u8> = {
+        let _ = (rdma_offer, max_boundary_bytes);
+        Vec::new()
+    };
+    let challenge = transport::new_rail_challenge()?;
+    let reply = transport::encode_data_setup_ok(extra_listeners.len(), &challenge, &rdma_reply);
+    channel.send_control(protocol::TAG_DATA_SETUP_OK, &reply)?;
+    if !extra_listeners.is_empty() {
+        let key = *channel.session_key()?;
+        let extra_streams = transport::accept_extra_tcp_rails(
+            extra_listeners,
+            &key,
+            &challenge,
+            HANDSHAKE_TIMEOUT,
+            stop,
+        )?;
+        let striped = transport::StripedTcpTransport::from_extra_streams(extra_streams, numa_node)?;
+        channel.set_striped_tcp(striped);
+    }
+    #[cfg(feature = "roce")]
+    if let Some(tx) = rdma_tx {
+        channel.set_rdma_tx(tx);
+    }
+    Ok(())
 }
 
 /// Durations use the monotonic clock on the host performing each operation.
@@ -445,6 +652,8 @@ pub(crate) fn connect_downstream(
 pub(crate) struct StageTiming {
     pub(crate) handoff_ns: u64,
     pub(crate) upstream_ns: u64,
+    pub(crate) upstream_gpu_ns: u64,
+    pub(crate) wire_ns: u64,
     pub(crate) boundary_read_ns: u64,
     pub(crate) boundary_bytes: usize,
     pub(crate) local_submit_ns: u64,
@@ -480,7 +689,7 @@ pub(crate) struct StageClient<B: StageBackend> {
     pending_bytes: Vec<u8>,
     // Two peer slots may retain the previous frames. Receiving into the
     // third buffer cannot overwrite bytes still needed by either slot.
-    boundary_bufs: [Arc<Vec<u8>>; 3],
+    boundary_bufs: [Arc<BoundaryBuffer>; 3],
     pending: VecDeque<SubmittedFrame>,
     poison: Option<Error>,
     closed: bool,
@@ -503,7 +712,7 @@ impl<B: StageBackend> StageClient<B> {
             pending_tokens: vec![-1; max_active],
             slot_generations: vec![0; max_active],
             pending_bytes: vec![0u8; max_active.saturating_mul(std::mem::size_of::<i64>())],
-            boundary_bufs: std::array::from_fn(|_| Arc::default()),
+            boundary_bufs: connected.boundary_bufs,
             pending: VecDeque::with_capacity(2),
             poison: None,
             closed: false,
@@ -523,6 +732,17 @@ impl<B: StageBackend> StageClient<B> {
     #[cfg(test)]
     pub(super) fn connect(local: B, config: &StageDownstreamConfig) -> Result<Self> {
         let connected = connect_downstream(local.manifest(), config)?;
+        Ok(Self::from_connected(local, connected))
+    }
+
+    #[cfg(all(test, feature = "roce"))]
+    pub(super) fn connect_with_rdma(
+        local: B,
+        config: &StageDownstreamConfig,
+        fabric: Arc<dyn rdma::RdmaFabric>,
+    ) -> Result<Self> {
+        let connected =
+            connect_downstream_with_opt_rdma(local.manifest(), config, Some(fabric))?;
         Ok(Self::from_connected(local, connected))
     }
 
@@ -679,10 +899,14 @@ impl<B: StageBackend> StageClient<B> {
                 });
             }
             let mut channel = self.channel.borrow_mut();
+            #[cfg(feature = "roce")]
+            let slot_arg = channel.has_rdma_rx().then_some(index as u8);
+            #[cfg(not(feature = "roce"))]
+            let slot_arg: Option<u8> = None;
             channel
-                .send_step_request(seq, graph, graph_name, &upstream_uploads)
+                .send_step_request_for_slot(seq, graph, graph_name, &upstream_uploads, slot_arg)
                 .and_then(|()| {
-                    channel.recv_step_ok(seq, graph, expected_boundary, dst)
+                    channel.recv_step_ok_for_slot(seq, graph, expected_boundary, index, dst)
                 })
         };
         let mut timing = match upstream_result {
@@ -1047,6 +1271,27 @@ pub unsafe fn serve_upstream(
             )),
         };
     }
+        let mut all_listen = vec![config.listen_addr];
+    for &extra in &config.extra_listen_addrs {
+        if !is_allowed_stage_ip(extra.ip()) {
+            return Shutdown {
+                drained: true,
+                error: Some(Error::execution(
+                    ExecutionError::State,
+                    format!(
+                        "upstream extra stage listen address {extra} is outside allowed loopback and private ranges"
+                    ),
+                )),
+            };
+        }
+        if all_listen.contains(&extra) {
+            return Shutdown {
+                drained: true,
+                error: Some(stage_err(format!("duplicate upstream stage rail address {extra}"))),
+            };
+        }
+        all_listen.push(extra);
+    }
     let root = manifests.remove(0);
     let summary = match StageSummary::from_manifest(&root, StageRole::Upstream, &config.metadata) {
         Ok(summary) => summary,
@@ -1119,15 +1364,90 @@ pub unsafe fn serve_upstream(
             return shutdown;
         }
     };
-    serve_upstream_on_listener(backend, listener, &config.secret, &summary, stop)
+    let mut extra_listeners = Vec::with_capacity(config.extra_listen_addrs.len());
+    for &extra_addr in &config.extra_listen_addrs {
+        match TcpListener::bind(extra_addr) {
+            Ok(extra) => extra_listeners.push(extra),
+            Err(error) => {
+                let mut shutdown = backend.close();
+                if shutdown.error.is_none() {
+                    shutdown.error = Some(
+                        ExecutionError::Worker(Failure::caused_by(
+                            format!(
+                                "cannot bind extra upstream pipeline stage listener on {extra_addr}"
+                            ),
+                            error,
+                        ))
+                        .into(),
+                    );
+                }
+                return shutdown;
+            }
+        }
+    }
+    serve_upstream_on_listeners(backend, listener, extra_listeners, &config.secret, &summary, stop)
 }
 
+#[cfg(test)]
 fn serve_upstream_on_listener<B: StageBackend>(
-    mut backend: B,
+    backend: B,
     listener: TcpListener,
     secret: &StageSecret,
     summary: &StageSummary,
     stop: &AtomicBool,
+) -> Shutdown {
+    serve_upstream_on_listeners(backend, listener, Vec::new(), secret, summary, stop)
+}
+
+#[cfg(all(test, feature = "roce"))]
+fn serve_upstream_with_rdma<B: StageBackend>(
+    backend: B,
+    listener: TcpListener,
+    extra_listeners: Vec<TcpListener>,
+    secret: &StageSecret,
+    summary: &StageSummary,
+    stop: &AtomicBool,
+    fabric: Arc<dyn rdma::RdmaFabric>,
+) -> Shutdown {
+    serve_upstream_on_listeners_inner(
+        backend,
+        listener,
+        extra_listeners,
+        secret,
+        summary,
+        stop,
+        Some(fabric),
+    )
+}
+
+fn serve_upstream_on_listeners<B: StageBackend>(
+    backend: B,
+    listener: TcpListener,
+    extra_listeners: Vec<TcpListener>,
+    secret: &StageSecret,
+    summary: &StageSummary,
+    stop: &AtomicBool,
+) -> Shutdown {
+    serve_upstream_on_listeners_inner(
+        backend,
+        listener,
+        extra_listeners,
+        secret,
+        summary,
+        stop,
+        #[cfg(feature = "roce")]
+        None,
+    )
+}
+
+fn serve_upstream_on_listeners_inner<B: StageBackend>(
+    mut backend: B,
+    listener: TcpListener,
+    extra_listeners: Vec<TcpListener>,
+    secret: &StageSecret,
+    summary: &StageSummary,
+    stop: &AtomicBool,
+    #[cfg(feature = "roce")] rdma_override: Option<Arc<dyn rdma::RdmaFabric>>,
 ) -> Shutdown {
     if let Err(error) = listener.set_nonblocking(true) {
         let mut shutdown = backend.close();
@@ -1172,7 +1492,16 @@ fn serve_upstream_on_listener<B: StageBackend>(
     // Close the listener once the single paired downstream session is accepted.
     drop(listener);
 
-    let session_result = serve_upstream_session(&mut backend, accepted, secret, summary, stop);
+    let session_result = serve_upstream_session(
+        &mut backend,
+        accepted,
+        extra_listeners,
+        secret,
+        summary,
+        stop,
+        #[cfg(feature = "roce")]
+        rdma_override,
+    );
     let mut shutdown = backend.close();
     if shutdown.error.is_none() {
         shutdown.error = session_result.err();
@@ -1183,13 +1512,32 @@ fn serve_upstream_on_listener<B: StageBackend>(
 fn serve_upstream_session<B: StageBackend>(
     backend: &mut B,
     stream: TcpStream,
+    extra_listeners: Vec<TcpListener>,
     secret: &StageSecret,
     summary: &StageSummary,
     stop: &AtomicBool,
+    #[cfg(feature = "roce")] rdma_override: Option<Arc<dyn rdma::RdmaFabric>>,
 ) -> Result<()> {
     let mut channel = StageChannel::new(stream)?;
     let _downstream_summary = channel.handshake_upstream(secret, summary)?;
+    let local_addrs: Vec<SocketAddr> = channel
+        .stream_mut()
+        .local_addr()
+        .into_iter()
+        .chain(extra_listeners.iter().filter_map(|l| l.local_addr().ok()))
+        .collect();
+    #[cfg(feature = "roce")]
+    let mut rdma_fabric = rdma_override.or_else(|| {
+        (!rdma::rdma_disabled_by_env(&local_addrs))
+            .then(|| Arc::new(rdma::LiveRdmaFabric::default()) as Arc<dyn rdma::RdmaFabric>)
+    });
+    let numa_node = numa::detect_stage_numa_node(&local_addrs, &[]);
+    if let Some(node) = numa_node {
+        let _ = numa::pin_current_thread_to_numa(node);
+    }
 
+    let mut extra_listeners = Some(extra_listeners);
+    let mut data_setup_done = false;
     let mut expected_seq = 1u64;
     let mut rx_payload = Vec::new();
     let page_capacity = summary.cache.as_ref().map(|cache| cache.page_capacity);
@@ -1203,7 +1551,38 @@ fn serve_upstream_session<B: StageBackend>(
             return Ok(());
         };
         match tag {
+            protocol::TAG_DATA_SETUP_REQ => {
+                if data_setup_done || expected_seq != 1 {
+                    let msg = "unexpected or duplicate stage data plane setup request";
+                    let _ = channel.send_error(msg);
+                    return Err(stage_err(msg));
+                }
+                let listeners = extra_listeners.take().unwrap_or_default();
+                handle_upstream_data_setup(
+                    &mut channel,
+                    &header,
+                    &listeners,
+                    summary,
+                    stop,
+                    numa_node,
+                    #[cfg(feature = "roce")]
+                    rdma_fabric.take(),
+                )?;
+                drop(listeners);
+                data_setup_done = true;
+            }
             TAG_STEP_REQ => {
+                if let Some(pending_listeners) = extra_listeners.as_ref()
+                    && !pending_listeners.is_empty()
+                    && !data_setup_done
+                {
+                    let msg = format!(
+                        "stage TCP rail count mismatch: upstream requires {} extra rails before step execution",
+                        pending_listeners.len()
+                    );
+                    let _ = channel.send_error(&msg);
+                    return Err(stage_err(msg));
+                }
                 let step_result = (|| -> Result<()> {
                     let req =
                         decode_and_validate_step_header(&header, expected_seq, backend.manifest())?;
@@ -1233,6 +1612,14 @@ fn serve_upstream_session<B: StageBackend>(
                         })?;
                     let completion = wait_for_completion(backend, fence, req.graph_index)?;
                     check_upstream_records(&completion.records)?;
+                    let upstream_gpu_ns = completion
+                        .timing
+                        .gpu_ns
+                        .iter()
+                        .flatten()
+                        .copied()
+                        .max()
+                        .unwrap_or(0);
 
                     let expected_boundary = summary.graphs[req.graph_index].boundary.as_ref();
                     match expected_boundary {
@@ -1264,8 +1651,13 @@ fn serve_upstream_session<B: StageBackend>(
                                     expected.nbytes
                                 )));
                             }
-                            channel.send_step_ok(
-                                req.seq, req.graph_index, elapsed_ns(service_start), Some(output),
+                            channel.send_step_ok_for_slot(
+                                req.seq,
+                                req.graph_index,
+                                elapsed_ns(service_start),
+                                upstream_gpu_ns,
+                                Some(output),
+                                req.dst_slot,
                             )
                         }
                         None => {
@@ -1275,7 +1667,14 @@ fn serve_upstream_session<B: StageBackend>(
                                     summary.graphs[req.graph_index].name
                                 )));
                             }
-                            channel.send_step_ok(req.seq, req.graph_index, elapsed_ns(service_start), None)
+                            channel.send_step_ok_for_slot(
+                                req.seq,
+                                req.graph_index,
+                                elapsed_ns(service_start),
+                                upstream_gpu_ns,
+                                None,
+                                None,
+                            )
                         }
                     }
                 })();

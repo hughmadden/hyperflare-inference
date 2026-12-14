@@ -502,7 +502,7 @@ impl StageBackend for MockBackend {
         uploads: &[Upload<'_>],
         requires_empty_queue: bool,
         blocks_following: bool,
-        boundary: Option<&Arc<Vec<u8>>>,
+        boundary: Option<&Arc<BoundaryBuffer>>,
     ) -> Result<Option<Fence>> {
         if let Some(source) = boundary {
             let payload = uploads.last().unwrap().bytes;
@@ -985,6 +985,7 @@ fn handshake_rejects_secret_mismatch_replay_and_schema_or_tier_mismatches() {
             migration_pages: None,
             split_from: None,
             connect_addr: addr,
+            extra_connect_addrs: Vec::new(),
             secret: other_secret(),
             metadata: down_meta.clone(),
         },
@@ -1320,6 +1321,7 @@ fn run_generation(overlap: bool) {
             migration_pages: None,
             split_from: None,
             connect_addr: addr,
+            extra_connect_addrs: Vec::new(),
             secret: test_secret(),
             metadata: down_meta,
         },
@@ -1580,6 +1582,7 @@ fn exercise_migration_failure(fail_local: bool) {
             migration_pages: None,
             split_from: None,
             connect_addr: addr,
+            extra_connect_addrs: Vec::new(),
             secret: test_secret(),
             metadata: down_meta,
         },
@@ -1679,6 +1682,7 @@ fn upstream_device_error_poisons_downstream_and_halts_step() {
             migration_pages: None,
             split_from: None,
             connect_addr: addr,
+            extra_connect_addrs: Vec::new(),
             secret: test_secret(),
             metadata: down_meta,
         },
@@ -1848,6 +1852,7 @@ fn protocol_overflow_replay_out_of_order_and_eof_fail_closed() {
         hdr.extend_from_slice(&1u64.to_le_bytes());
         hdr.extend_from_slice(&(G_DECODE as u32).to_le_bytes());
         hdr.extend_from_slice(&42u64.to_le_bytes()); // upstream service time
+        hdr.extend_from_slice(&21u64.to_le_bytes()); // upstream GPU time
         hdr.push(1u8); // has_boundary
         let name = "pipeline_out_decode_b4";
         hdr.extend_from_slice(&(name.len() as u32).to_le_bytes());
@@ -1977,6 +1982,7 @@ fn run_disjoint_decode(with_prefill: bool) {
     );
     let mut client = StageClient::connect(backend, &StageDownstreamConfig {
         connect_addr: addr,
+        extra_connect_addrs: Vec::new(),
         secret: test_secret(),
         metadata: test_metadata("down-core", Some(8)),
         decode_batch: Some(1),
@@ -2155,4 +2161,400 @@ fn stage_slice_needs_a_usable_middle_chunk() {
     assert!(!has_prefill_slice(&down, 16));
     down.graphs.remove(G_TERMINAL_PREFILL);
     assert!(has_prefill_slice(&down, 16));
+}
+
+#[test]
+fn stage_timing_propagates_upstream_gpu_and_wire_durations() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let size = 65536usize;
+    let peer = thread::spawn(move || {
+        let mut tx = StageChannel::new(listener.accept().unwrap().0).unwrap();
+        let data = BufferReadback {
+            buffer_name: "pipeline_out_test".into(),
+            dtype: Dtype::Bfloat16,
+            shape: vec![size / 2],
+            bytes: vec![0x5a; size],
+        };
+        tx.send_step_ok_with_gpu(1, 0, 5_000_000, 3_250_000, Some(&data))
+            .unwrap();
+    });
+    let mut rx = StageChannel::new(TcpStream::connect(addr).unwrap()).unwrap();
+    let mut buffer = Vec::new();
+    let spec = BufferSpec {
+        name: "pipeline_out_test".into(),
+        dtype: Dtype::Bfloat16,
+        shape: vec![size / 2],
+        nbytes: size,
+    };
+    let timing = rx.recv_step_ok(1, 0, Some(&spec), &mut buffer).unwrap();
+    assert_eq!(timing.upstream_ns, 5_000_000);
+    assert_eq!(timing.upstream_gpu_ns, 3_250_000);
+    assert_eq!(timing.wire_ns, timing.boundary_read_ns);
+    assert_eq!(timing.boundary_bytes, size);
+    assert!(timing.wire_ns > 0);
+    peer.join().unwrap();
+}
+
+#[test]
+fn parse_stage_addrs_supports_single_and_multi_rail_endpoints() {
+    let single = super::parse_stage_addrs("10.210.0.120:19924", false).unwrap();
+    assert_eq!(single, vec!["10.210.0.120:19924".parse().unwrap()]);
+
+    let dual =
+        super::parse_stage_addrs("10.210.0.120:19924, 10.210.1.120:19925", false).unwrap();
+    assert_eq!(
+        dual,
+        vec![
+            "10.210.0.120:19924".parse().unwrap(),
+            "10.210.1.120:19925".parse().unwrap(),
+        ]
+    );
+
+    assert!(super::parse_stage_addrs("10.210.0.120:19924,10.210.0.120:19924", false).is_err());
+    assert!(super::parse_stage_addrs("10.210.0.120:19924,", false).is_err());
+    assert!(super::parse_stage_addrs("", false).is_err());
+}
+
+#[test]
+fn dual_rail_tcp_transfers_large_payload_in_parallel_and_fails_closed() {
+    let prefill_elems = 1024 * 512; // 1 MiB BF16 -> above 256 KiB striping threshold
+    let (up, down) = pipeline_manifests(prefill_elems, 64, 1024, None);
+    let up_meta = test_metadata("up-core", None);
+    let down_meta = test_metadata("down-core", None);
+    let primary_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let extra_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr0 = primary_listener.local_addr().unwrap();
+    let addr1 = extra_listener.local_addr().unwrap();
+
+    let boundary_bytes = prefill_elems * 2;
+    let payload_pattern: Vec<u8> = (0..boundary_bytes)
+        .map(|i| ((i.wrapping_mul(31) ^ (i >> 9)) & 0xff) as u8)
+        .collect();
+    let expected_pattern = payload_pattern.clone();
+
+    let up_outcomes = Arc::new(Mutex::new(VecDeque::new()));
+    let mut records = empty_records();
+    records[0] = active_record(1, Fence(1), 0, -1);
+    up_outcomes.lock().unwrap().push_back(MockOutcome {
+        records,
+        outputs: vec![BufferReadback {
+            buffer_name: "pipeline_out_prefill_b1_t64".into(),
+            dtype: Dtype::Bfloat16,
+            shape: vec![1, prefill_elems],
+            bytes: payload_pattern,
+        }],
+    });
+    let mut dec_records = empty_records();
+    dec_records[0] = active_record(1, Fence(2), 2, 777);
+    up_outcomes.lock().unwrap().push_back(MockOutcome {
+        records: dec_records,
+        outputs: vec![BufferReadback {
+            buffer_name: "pipeline_out_decode_b4".into(),
+            dtype: Dtype::Bfloat16,
+            shape: vec![MAX_ACTIVE, 64],
+            bytes: vec![0x3c; MAX_ACTIVE * 64 * 2],
+        }],
+    });
+
+    let down_steps = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let up_steps = Arc::new(Mutex::new(Vec::new()));
+    let summary_up = StageSummary::from_manifest(&up, StageRole::Upstream, &up_meta).unwrap();
+    let server_handle = thread::spawn(move || {
+        let backend = MockBackend::new("A", up, up_outcomes, up_steps, Default::default());
+        serve_upstream_on_listeners(
+            backend,
+            primary_listener,
+            vec![extra_listener],
+            &test_secret(),
+            &summary_up,
+            &stop_srv,
+        )
+    });
+
+    let down_backend = MockBackend::new(
+        "B",
+        down,
+        Arc::new(Mutex::new(VecDeque::new())),
+        Arc::clone(&down_steps),
+        Default::default(),
+    );
+    let mut client = StageClient::connect(
+        down_backend,
+        &StageDownstreamConfig {
+            decode_batch: None,
+            prefill_slice: None,
+            migration_pages: None,
+            split_from: None,
+            connect_addr: addr0,
+            extra_connect_addrs: vec![addr1],
+            secret: test_secret(),
+            metadata: down_meta.clone(),
+        },
+    )
+    .unwrap();
+
+    let tok_bytes = [7u8; 16];
+    let uploads = [Upload {
+        buffer: "tokens",
+        offset: 0,
+        bytes: &tok_bytes,
+    }];
+    let f1 = client.submit_step(G_PREFILL, &uploads, false, false).unwrap().unwrap();
+    let prefill_timing = client.last_stage_timing().unwrap();
+    assert_eq!(prefill_timing.boundary_bytes, boundary_bytes);
+    assert!(prefill_timing.wire_ns > 0);
+    assert_eq!(client.poll().unwrap().unwrap().fence, f1);
+
+    let f2 = client.submit_step(G_DECODE, &uploads, false, false).unwrap().unwrap();
+    assert_eq!(client.poll().unwrap().unwrap().fence, f2);
+
+    assert!(client.close().error.is_none());
+    assert!(server_handle.join().unwrap().error.is_none());
+
+    let recorded = down_steps.lock().unwrap();
+    let prefill_rx = recorded[0]
+        .uploads
+        .iter()
+        .find(|(name, _, _)| name == "pipeline_in_prefill_b1_t64")
+        .expect("downstream prefill boundary upload");
+    assert_eq!(prefill_rx.2, expected_pattern);
+
+    // Rail count mismatch between upstream and downstream must fail closed at connect.
+    let (up2, down2) = pipeline_manifests(128, 64, 1024, None);
+    let l0 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a0 = l0.local_addr().unwrap();
+    let stop2 = Arc::new(AtomicBool::new(false));
+    let summary2 = StageSummary::from_manifest(&up2, StageRole::Upstream, &up_meta).unwrap();
+    let srv2 = thread::spawn(move || {
+        let backend = MockBackend::new("A", up2, Default::default(), Default::default(), Default::default());
+        serve_upstream_on_listeners(backend, l0, vec![l1], &test_secret(), &summary2, &stop2)
+    });
+    let down_b2 = MockBackend::new("B", down2, Default::default(), Default::default(), Default::default());
+    let mismatch_err = StageClient::connect(
+        down_b2,
+        &StageDownstreamConfig {
+            decode_batch: None,
+            prefill_slice: None,
+            migration_pages: None,
+            split_from: None,
+            connect_addr: a0,
+            extra_connect_addrs: Vec::new(),
+            secret: test_secret(),
+            metadata: down_meta,
+        },
+    )
+    .err()
+    .expect("rail count mismatch must fail handshake/setup");
+    assert!(
+        mismatch_err.to_string().contains("rail"),
+        "unexpected error: {mismatch_err}"
+    );
+    assert!(srv2.join().unwrap().error.is_some());
+}
+
+#[cfg(feature = "roce")]
+#[test]
+fn roce_dual_rail_transfers_boundary_with_imm_and_pre_registered_mrs() {
+    use super::rdma::testing::MockStageRdmaFabric;
+    let prefill_elems = 256 * 1024; // 512 KiB BF16 -> above RDMA threshold
+    let (up, down) = pipeline_manifests(prefill_elems, 64, 1024, None);
+    let up_meta = test_metadata("up-core", None);
+    let down_meta = test_metadata("down-core", None);
+    let fabric = Arc::new(MockStageRdmaFabric::dual_rail_rocev2());
+
+    let l0 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr0 = l0.local_addr().unwrap();
+    let boundary_bytes = prefill_elems * 2;
+    let payload_1: Vec<u8> = (0..boundary_bytes)
+        .map(|i| ((i.wrapping_mul(17) ^ (i >> 7)) & 0xff) as u8)
+        .collect();
+    let payload_2: Vec<u8> = (0..boundary_bytes)
+        .map(|i| ((i.wrapping_mul(53) ^ (i >> 5)) & 0xff) as u8)
+        .collect();
+    let exp_1 = payload_1.clone();
+    let exp_2 = payload_2.clone();
+
+    let up_outcomes = Arc::new(Mutex::new(VecDeque::new()));
+    let mut r1 = empty_records();
+    r1[0] = active_record(1, Fence(1), 0, -1);
+    up_outcomes.lock().unwrap().push_back(MockOutcome {
+        records: r1,
+        outputs: vec![BufferReadback {
+            buffer_name: "pipeline_out_prefill_b1_t64".into(),
+            dtype: Dtype::Bfloat16,
+            shape: vec![1, prefill_elems],
+            bytes: payload_1,
+        }],
+    });
+    let mut r2 = empty_records();
+    r2[0] = active_record(1, Fence(2), 0, -1);
+    up_outcomes.lock().unwrap().push_back(MockOutcome {
+        records: r2,
+        outputs: vec![BufferReadback {
+            buffer_name: "pipeline_out_prefill_b1_t64".into(),
+            dtype: Dtype::Bfloat16,
+            shape: vec![1, prefill_elems],
+            bytes: payload_2,
+        }],
+    });
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let summary_up = StageSummary::from_manifest(&up, StageRole::Upstream, &up_meta).unwrap();
+    let fabric_srv = Arc::clone(&fabric);
+    let server_handle = thread::spawn(move || {
+        let backend = MockBackend::new("A", up, up_outcomes, Default::default(), Default::default());
+        serve_upstream_with_rdma(
+            backend,
+            l0,
+            Vec::new(),
+            &test_secret(),
+            &summary_up,
+            &stop_srv,
+            fabric_srv,
+        )
+    });
+
+    let down_steps = Arc::new(Mutex::new(Vec::new()));
+    let down_backend = MockBackend::new(
+        "B",
+        down,
+        Arc::new(Mutex::new(VecDeque::new())),
+        Arc::clone(&down_steps),
+        Default::default(),
+    );
+    let mut client = StageClient::connect_with_rdma(
+        down_backend,
+        &StageDownstreamConfig {
+            decode_batch: None,
+            prefill_slice: None,
+            migration_pages: None,
+            split_from: None,
+            connect_addr: addr0,
+            extra_connect_addrs: Vec::new(),
+            secret: test_secret(),
+            metadata: down_meta,
+        },
+        fabric.clone(),
+    )
+    .unwrap();
+
+    let reg_after_connect = fabric.mr_registrations();
+    assert!(reg_after_connect > 0, "MRs must be pre-registered once at connect");
+
+    let tok_bytes = [3u8; 16];
+    let uploads = [Upload {
+        buffer: "tokens",
+        offset: 0,
+        bytes: &tok_bytes,
+    }];
+    let f1 = client.submit_step(G_PREFILL, &uploads, false, false).unwrap().unwrap();
+    assert_eq!(client.last_stage_timing().unwrap().boundary_bytes, boundary_bytes);
+    let f2 = client.submit_step(G_PREFILL, &uploads, false, false).unwrap().unwrap();
+    assert_eq!(client.poll().unwrap().unwrap().fence, f1);
+    assert_eq!(client.poll().unwrap().unwrap().fence, f2);
+    assert_eq!(
+        fabric.mr_registrations(),
+        reg_after_connect,
+        "per-step RDMA transfers must reuse pre-registered MRs"
+    );
+    assert!(fabric.rdma_write_imm_count() >= 4, "2 rails x 2 steps");
+
+    assert!(client.close().error.is_none());
+    assert!(server_handle.join().unwrap().error.is_none());
+
+    let recorded = down_steps.lock().unwrap();
+    let got_1 = recorded[0].uploads.iter().find(|u| u.0 == "pipeline_in_prefill_b1_t64").unwrap();
+    let got_2 = recorded[1].uploads.iter().find(|u| u.0 == "pipeline_in_prefill_b1_t64").unwrap();
+    assert_eq!(got_1.2, exp_1);
+    assert_eq!(got_2.2, exp_2);
+}
+
+#[cfg(feature = "roce")]
+#[test]
+fn roce_falls_back_cleanly_to_striped_tcp_when_hca_unavailable() {
+    use super::rdma::testing::MockStageRdmaFabric;
+    let prefill_elems = 256 * 1024;
+    let (up, down) = pipeline_manifests(prefill_elems, 64, 1024, None);
+    let up_meta = test_metadata("up-core", None);
+    let down_meta = test_metadata("down-core", None);
+    let fabric = Arc::new(MockStageRdmaFabric::unavailable());
+
+    let l0 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a0 = l0.local_addr().unwrap();
+    let a1 = l1.local_addr().unwrap();
+
+    let payload: Vec<u8> = (0..(prefill_elems * 2)).map(|i| (i & 0xff) as u8).collect();
+    let expected = payload.clone();
+    let up_outcomes = Arc::new(Mutex::new(VecDeque::new()));
+    let mut r1 = empty_records();
+    r1[0] = active_record(1, Fence(1), 0, -1);
+    up_outcomes.lock().unwrap().push_back(MockOutcome {
+        records: r1,
+        outputs: vec![BufferReadback {
+            buffer_name: "pipeline_out_prefill_b1_t64".into(),
+            dtype: Dtype::Bfloat16,
+            shape: vec![1, prefill_elems],
+            bytes: payload,
+        }],
+    });
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let summary_up = StageSummary::from_manifest(&up, StageRole::Upstream, &up_meta).unwrap();
+    let fabric_srv = Arc::clone(&fabric);
+    let server_handle = thread::spawn(move || {
+        let backend = MockBackend::new("A", up, up_outcomes, Default::default(), Default::default());
+        serve_upstream_with_rdma(
+            backend,
+            l0,
+            vec![l1],
+            &test_secret(),
+            &summary_up,
+            &stop_srv,
+            fabric_srv,
+        )
+    });
+
+    let down_steps = Arc::new(Mutex::new(Vec::new()));
+    let down_backend = MockBackend::new(
+        "B",
+        down,
+        Arc::new(Mutex::new(VecDeque::new())),
+        Arc::clone(&down_steps),
+        Default::default(),
+    );
+    let mut client = StageClient::connect_with_rdma(
+        down_backend,
+        &StageDownstreamConfig {
+            decode_batch: None,
+            prefill_slice: None,
+            migration_pages: None,
+            split_from: None,
+            connect_addr: a0,
+            extra_connect_addrs: vec![a1],
+            secret: test_secret(),
+            metadata: down_meta,
+        },
+        fabric.clone(),
+    )
+    .unwrap();
+    let f1 = client
+        .submit_step(G_PREFILL, &[Upload { buffer: "tokens", offset: 0, bytes: &[1u8; 16] }], false, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(client.poll().unwrap().unwrap().fence, f1);
+    assert!(client.close().error.is_none());
+    assert!(server_handle.join().unwrap().error.is_none());
+    assert_eq!(fabric.rdma_write_imm_count(), 0);
+    let recorded = down_steps.lock().unwrap();
+    assert_eq!(
+        recorded[0].uploads.iter().find(|u| u.0 == "pipeline_in_prefill_b1_t64").unwrap().2,
+        expected
+    );
 }

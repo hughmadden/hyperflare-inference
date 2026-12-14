@@ -227,6 +227,8 @@ pub(super) struct Metrics {
     queued_decode_frames: AtomicU64,
     stage_handoff_ns: AtomicU64,
     stage_upstream_ns: AtomicU64,
+    stage_upstream_gpu_ns: AtomicU64,
+    stage_wire_ns: AtomicU64,
     stage_read_ns: AtomicU64,
     stage_bytes: AtomicU64,
     pub(super) upstream_prefix: crate::execution::pipeline::PeerStoreSample,
@@ -455,6 +457,8 @@ impl Metrics {
         for (counter, value) in [
             (&self.stage_handoff_ns, timing.handoff_ns),
             (&self.stage_upstream_ns, timing.upstream_ns),
+            (&self.stage_upstream_gpu_ns, timing.upstream_gpu_ns),
+            (&self.stage_wire_ns, timing.wire_ns),
             (&self.stage_read_ns, timing.boundary_read_ns),
             (&self.stage_bytes, timing.boundary_bytes as u64),
             (&self.stage_submit_ns, timing.local_submit_ns),
@@ -1199,6 +1203,16 @@ impl Metrics {
                 "stage_upstream_nanoseconds_total",
                 "Upstream service time after receiving inputs through output validation, included in handoff.",
                 &self.stage_upstream_ns,
+            ),
+            (
+                "stage_upstream_gpu_nanoseconds_total",
+                "Upstream rank GPU execution duration reported by hardware events, included in upstream service time.",
+                &self.stage_upstream_gpu_ns,
+            ),
+            (
+                "stage_wire_nanoseconds_total",
+                "Network boundary wire transfer duration across TCP or RDMA rails, included in handoff.",
+                &self.stage_wire_ns,
             ),
             (
                 "stage_boundary_read_nanoseconds_total",
@@ -2029,6 +2043,8 @@ mod tests {
             metrics.stage_handoff(crate::execution::pipeline::StageTiming {
                 handoff_ns,
                 upstream_ns: 12,
+                upstream_gpu_ns: 7,
+                wire_ns: 4,
                 boundary_read_ns: 5,
                 boundary_bytes: 4096,
                 local_submit_ns: 3,
@@ -2040,6 +2056,8 @@ mod tests {
         for expected in [
             "flare_stage_handoff_nanoseconds_total 56",
             "flare_stage_upstream_nanoseconds_total 24",
+            "flare_stage_upstream_gpu_nanoseconds_total 14",
+            "flare_stage_wire_nanoseconds_total 8",
             "flare_stage_boundary_read_nanoseconds_total 10",
             "flare_stage_boundary_bytes_total 8192",
             "flare_stage_local_submit_nanoseconds_total 6",

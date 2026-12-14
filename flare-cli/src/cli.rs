@@ -916,12 +916,12 @@ pub enum TrustCommand {
 
 #[derive(Debug, Args, Default)]
 pub struct StageOptions {
-    /// Serve the first layer range on this private TCP address, without HTTP.
-    #[arg(long, value_name = "IP:PORT", help_heading = "Layer pipeline", conflicts_with="stage_connect",
+    /// Serve the first layer range on one or more comma-separated private TCP addresses (control + optional striped data rails), without HTTP.
+    #[arg(long, value_name = "IP:PORT[,IP:PORT,...]", help_heading = "Layer pipeline", conflicts_with="stage_connect",
         requires_all = ["stage_key_file", "stage_peer_identity"])]
     pub stage_listen: Option<String>,
-    /// Schedule the final layer range and connect to this private TCP address.
-    #[arg(long, value_name = "IP:PORT", help_heading = "Layer pipeline",
+    /// Schedule the final layer range and connect to one or more comma-separated private TCP addresses.
+    #[arg(long, value_name = "IP:PORT[,IP:PORT,...]", help_heading = "Layer pipeline",
         requires_all = ["stage_key_file", "stage_peer_identity"])]
     pub stage_connect: Option<String>,
     /// Overlap independent decode batches of at most N requests on a paired core.
@@ -1963,6 +1963,13 @@ mod tests {
             }
             *decode.last_mut().unwrap() = "0";
             assert!(Cli::try_parse_from(&decode).is_err());
+            let mut dual = args.clone();
+            dual[4] = "10.210.0.120:19924,10.210.1.120:19925";
+            let parsed_dual = run(&dual);
+            assert_eq!(
+                parsed_dual.stage.stage_listen.is_some(),
+                role == "--stage-listen"
+            );
             args.extend(["--stage-connect", "127.0.0.1:18099", "--stage-listen", "127.0.0.1:18099"]);
             assert!(Cli::try_parse_from(&args).is_err());
         }

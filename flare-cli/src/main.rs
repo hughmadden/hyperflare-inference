@@ -894,7 +894,7 @@ fn serve_local(
     stage: cli::StageOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use flare_helios::execution::pipeline::{
-        StageDownstreamConfig, StageSecret, StageUpstreamConfig, parse_stage_addr,
+        StageDownstreamConfig, StageSecret, StageUpstreamConfig, parse_stage_addrs_with_extra,
     };
     let mut downstream = None;
     if let Some(path) = stage.stage_key_file {
@@ -908,9 +908,13 @@ fn serve_local(
             .as_deref()
             .ok_or("missing peer identity")?;
         let secret = StageSecret::load_file(&path)?;
+        let env_rails = std::env::var("FLARE_STAGE_RAILS").ok();
         if let Some(addr) = stage.stage_listen {
+            let mut addrs = parse_stage_addrs_with_extra(&addr, env_rails.as_deref(), false)?;
+            let listen_addr = addrs.remove(0);
             let upstream = StageUpstreamConfig {
-                listen_addr: parse_stage_addr(&addr, false)?,
+                listen_addr,
+                extra_listen_addrs: addrs,
                 secret: secret.for_pair(local, peer)?,
                 metadata,
             };
@@ -954,8 +958,11 @@ fn serve_local(
                 None => Ok(()),
             };
         } else if let Some(addr) = stage.stage_connect {
+            let mut addrs = parse_stage_addrs_with_extra(&addr, env_rails.as_deref(), false)?;
+            let connect_addr = addrs.remove(0);
             downstream = Some(StageDownstreamConfig {
-                connect_addr: parse_stage_addr(&addr, false)?,
+                connect_addr,
+                extra_connect_addrs: addrs,
                 decode_batch: stage.stage_decode_batch.map(std::num::NonZeroUsize::get),
                 prefill_slice: stage.stage_prefill_slice,
                 migration_pages: stage.stage_migration_pages,

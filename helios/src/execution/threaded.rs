@@ -101,7 +101,7 @@ fn spin_wait_until<T>(timeout: Duration, mut poll: impl FnMut() -> Option<T>) ->
 /// boundary can stay in the peer ring after that borrow ends.
 struct DispatchUploads<'a> {
     fields: &'a [Upload<'a>],
-    boundary: Option<&'a Arc<Vec<u8>>>,
+    boundary: Option<&'a Arc<super::pipeline::BoundaryBuffer>>,
 }
 
 struct SlotUpload {
@@ -110,7 +110,7 @@ struct SlotUpload {
     offset: usize,
     data_start: usize,
     data_end: usize,
-    boundary: Option<Arc<Vec<u8>>>,
+    boundary: Option<Arc<super::pipeline::BoundaryBuffer>>,
 }
 
 /// Reusable ping-pong upload slot shared between rank zero and peer rank threads.
@@ -181,7 +181,10 @@ impl StepSlot {
     }
 
     fn upload<'a>(&'a self, src: &'a SlotUpload) -> Upload<'a> {
-        let data = src.boundary.as_deref().unwrap_or(&self.payload);
+        let data: &[u8] = match src.boundary.as_deref() {
+            Some(buf) => buf.as_slice(),
+            None => &self.payload,
+        };
         Upload {
             buffer: &self.names[src.name_start..src.name_end],
             offset: src.offset,
@@ -766,6 +769,7 @@ struct InFlightFrame {
     queued: bool,
     world_size: usize,
     completions: [Option<FrameCompletion>; MAX_RANKS],
+    boundary_target: Option<(u64, usize)>,
 }
 
 impl protocol::PendingFrame for InFlightFrame {
@@ -950,9 +954,30 @@ struct ThreadedCoordinator<E: ThreadedRankEngine> {
     started: bool,
     next_epoch: u64,
     pending: VecDeque<InFlightFrame>,
+    cached_completions: VecDeque<FrameCompletion>,
+    p2p: Option<super::pipeline::p2p::BoundaryP2pBroadcaster>,
     poison: Option<Error>,
     shutdown: Option<Shutdown>,
     timeout: Duration,
+}
+
+fn extract_rank_layout(
+    rank: usize,
+    manifest: &ExecutionManifest,
+) -> super::pipeline::p2p::RankDeviceLayout {
+    let mut buffers = std::collections::HashMap::new();
+    for buf in &manifest.buffers {
+        if buf.name.starts_with(super::pipeline::PIPELINE_IN_PREFIX) {
+            buffers.insert(buf.name.clone(), (buf.address as u64, buf.nbytes));
+        }
+    }
+    super::pipeline::p2p::RankDeviceLayout {
+        rank,
+        context: manifest.context,
+        device: manifest.device,
+        numa_node: None,
+        buffers,
+    }
 }
 
 pub(crate) struct ThreadedExecutor(ThreadedCoordinator<GraphExecutor>);
@@ -992,6 +1017,11 @@ impl ThreadedExecutor {
             .max()
             .unwrap_or(0)
             .max(16);
+        let mut rank_layouts = Vec::with_capacity(1 + ranks.len());
+        rank_layouts.push(extract_rank_layout(0, &manifest));
+        for (idx, r) in ranks.iter().enumerate() {
+            rank_layouts.push(extract_rank_layout(idx + 1, r));
+        }
         let ring = Arc::new(DispatchRing::new(manifest.input_frame_bytes, max_uploads));
         let local = unsafe { GraphExecutor::new_unstarted(manifest)? };
         let watchdog_state = Arc::new(WatchdogState::new());
@@ -1004,6 +1034,8 @@ impl ThreadedExecutor {
             started: false,
             next_epoch: 1,
             pending: VecDeque::with_capacity(2),
+            cached_completions: VecDeque::with_capacity(2),
+            p2p: None,
             poison: None,
             shutdown: None,
             timeout: TIMEOUT,
@@ -1121,6 +1153,7 @@ impl ThreadedExecutor {
             return Err(error);
         }
         result.started = true;
+        result.p2p = super::pipeline::p2p::BoundaryP2pBroadcaster::new_cuda(rank_layouts, None)?;
         let ring_for_watchdog = result.ring.clone();
         let ring_for_log = result.ring.clone();
         result.watchdog = Some(RankWedgeWatchdog::spawn(
@@ -1198,7 +1231,7 @@ impl ThreadedExecutor {
         uploads: &[Upload<'_>],
         requires_empty_queue: bool,
         blocks_following: bool,
-        boundary: Option<&Arc<Vec<u8>>>,
+        boundary: Option<&Arc<super::pipeline::BoundaryBuffer>>,
     ) -> Result<Option<Fence>> {
         self.0.submit_stage_step(graph, uploads, requires_empty_queue, blocks_following, boundary)
     }
@@ -1234,6 +1267,11 @@ impl ThreadedExecutor {
 }
 
 impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
+    #[cfg(test)]
+    fn set_p2p_broadcaster(&mut self, p2p: super::pipeline::p2p::BoundaryP2pBroadcaster) {
+        self.p2p = Some(p2p);
+    }
+
     #[cfg(feature = "server")]
     fn manifest(&self) -> &ExecutionManifest {
         self.local.manifest()
@@ -1242,12 +1280,13 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         self.poison.is_some()
     }
     fn outstanding(&self) -> usize {
-        self.pending.len()
+        self.pending.len() + self.cached_completions.len()
     }
     #[cfg(test)]
     fn can_submit(&self, grammar: bool) -> bool {
         self.poison.is_none()
             && self.shutdown.is_none()
+            && self.outstanding() < 2
             && protocol::can_submit_pending(&self.pending, grammar, self.local.manifest())
             && self.local.can_submit(grammar)
     }
@@ -1259,6 +1298,7 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
     ) -> bool {
         self.poison.is_none()
             && self.shutdown.is_none()
+            && self.outstanding() < 2
             && protocol::can_submit_pending_step(
                 &self.pending,
                 graph,
@@ -1300,7 +1340,7 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         if self.shutdown.is_some() {
             return Err(invalid("rank executor is closed"));
         }
-        if !self.pending.is_empty() || self.local.outstanding() != 0 {
+        if self.outstanding() != 0 || self.local.outstanding() != 0 {
             return Err(invalid("cannot migrate KV pages while frames are outstanding"));
         }
         if self.ring.peer_exited() {
@@ -1381,9 +1421,9 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         uploads: &[Upload<'_>],
         requires_empty_queue: bool,
         blocks_following: bool,
-        boundary: Option<&Arc<Vec<u8>>>,
+        boundary: Option<&Arc<super::pipeline::BoundaryBuffer>>,
     ) -> Result<Option<Fence>> {
-        let mut wd_guard = WatchdogCallGuard::enter(&self.watchdog_state, !self.pending.is_empty());
+        let mut wd_guard = WatchdogCallGuard::enter(&self.watchdog_state, self.outstanding() != 0);
         self.next_fence()?;
         if self.ring.peer_exited() {
             let error = Self::surface_peer_error(&self.peers);
@@ -1397,6 +1437,7 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
             protocol::effective_step_barriers(descriptor, requires_empty_queue, blocks_following);
         if self.poison.is_some()
             || self.shutdown.is_some()
+            || self.outstanding() >= 2
             || !protocol::can_submit_pending_step(
                 &self.pending,
                 graph,
@@ -1407,16 +1448,84 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         {
             return Ok(None);
         }
+        let p2p_match = match (self.p2p.as_ref(), boundary) {
+            (Some(bcast), Some(buf)) => uploads.iter().enumerate().find_map(|(u_idx, up)| {
+                (up.offset == 0
+                    && bcast.can_accelerate_upload(up.buffer, up.offset, up.bytes.len())
+                    && buf
+                        .get(..up.bytes.len())
+                        .is_some_and(|prefix| std::ptr::eq(prefix, up.bytes)))
+                .then(|| {
+                    (
+                        u_idx,
+                        up.buffer,
+                        up.bytes.len(),
+                        bcast.buffer_target_key(up.buffer).unwrap(),
+                    )
+                })
+            }),
+            _ => None,
+        };
+        let mut filtered_uploads_buf: Vec<Upload<'_>>;
+        let active_uploads: &[Upload<'_>] = if let Some((skip_idx, _, _, _)) = p2p_match {
+            filtered_uploads_buf = Vec::with_capacity(uploads.len().saturating_sub(1));
+            for (i, up) in uploads.iter().enumerate() {
+                if i != skip_idx {
+                    filtered_uploads_buf.push(Upload {
+                        buffer: up.buffer,
+                        offset: up.offset,
+                        bytes: up.bytes,
+                    });
+                }
+            }
+            &filtered_uploads_buf
+        } else {
+            uploads
+        };
         let Some(fence) = self.local.validate_submission_step(
             graph,
-            uploads,
+            active_uploads,
             requires_empty_queue,
             blocks_following,
         )?
         else {
             return Ok(None);
         };
-        let queued = !self.pending.is_empty();
+        if let Some((_, buf_name, data_len, target_key)) = p2p_match {
+            let wait_start = Instant::now();
+            while self.pending.iter().any(|f| f.boundary_target == Some(target_key)) {
+                match self.poll_ranks() {
+                    Ok(Some(completion)) => {
+                        self.cached_completions.push_back(completion);
+                        self.watchdog_state.record_progress();
+                    }
+                    Ok(None) => {
+                        if wait_start.elapsed() > self.timeout {
+                            let err = invalid("timed out waiting for in-flight stage boundary buffer release");
+                            self.poison = Some(err.clone());
+                            return Err(err);
+                        }
+                        thread::sleep(Duration::from_micros(50));
+                    }
+                    Err(error) => {
+                        self.poison = Some(error.clone());
+                        return Err(error);
+                    }
+                }
+            }
+            let buf = boundary.unwrap();
+            if let Err(error) = self
+                .p2p
+                .as_mut()
+                .unwrap()
+                .broadcast_boundary(buf, buf_name, data_len)
+            {
+                self.poison = Some(error.clone());
+                return Err(error);
+            }
+        }
+        let dispatch_boundary = if p2p_match.is_some() { None } else { boundary };
+        let queued = self.outstanding() != 0;
         let dispatched = Instant::now();
         let peers = &self.peers;
         let local = &mut self.local;
@@ -1434,19 +1543,22 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
                 graph,
                 requires_empty_queue,
                 blocks_following,
-                DispatchUploads { fields: uploads, boundary },
+                DispatchUploads {
+                    fields: active_uploads,
+                    boundary: dispatch_boundary,
+                },
                 self.timeout,
                 || Self::surface_peer_error(peers),
                 local,
                 |exec| {
                     exec.validate_submission_step(
                         graph,
-                        uploads,
+                        active_uploads,
                         requires_empty_queue,
                         blocks_following,
                     )
                 },
-                |exec| exec.submit_step(graph, uploads, requires_empty_queue, blocks_following),
+                |exec| exec.submit_step(graph, active_uploads, requires_empty_queue, blocks_following),
             )
         };
         match coordinated {
@@ -1459,6 +1571,7 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
                     queued,
                     world_size: self.peers.len() + 1,
                     completions: std::array::from_fn(|_| None),
+                    boundary_target: p2p_match.map(|(_, _, _, key)| key),
                 });
                 self.watchdog_state.record_progress();
                 wd_guard.keep_busy = true;
@@ -1478,7 +1591,12 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         if self.shutdown.is_some() {
             return Err(invalid("rank executor is closed"));
         }
-        let mut wd_guard = WatchdogCallGuard::enter(&self.watchdog_state, !self.pending.is_empty());
+        let mut wd_guard = WatchdogCallGuard::enter(&self.watchdog_state, self.outstanding() != 0);
+        if let Some(cached) = self.cached_completions.pop_front() {
+            self.watchdog_state.record_progress();
+            wd_guard.keep_busy = self.outstanding() != 0;
+            return Ok(Some(cached));
+        }
         let outcome = match self.poll_ranks() {
             Ok(None) => Ok(None),
             Ok(Some(completion)) => {
@@ -1490,7 +1608,7 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
                 Err(error)
             }
         };
-        wd_guard.keep_busy = !self.pending.is_empty();
+        wd_guard.keep_busy = self.outstanding() != 0;
         outcome
     }
     fn poll_ranks(&mut self) -> Result<Option<FrameCompletion>> {
@@ -1550,7 +1668,7 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         }
         self.watchdog_state.begin_close();
         let result = (|| {
-            while !self.pending.is_empty() {
+            while !self.pending.is_empty() || !self.cached_completions.is_empty() {
                 self.poll()?;
                 thread::sleep(Duration::from_micros(50));
             }
@@ -2090,7 +2208,10 @@ mod tests {
     #[test]
     fn dispatch_shares_only_the_current_boundary_prefix_until_slot_reuse() {
         let mut slot = StepSlot::with_capacity(4, 3);
-        let mut receive = Arc::new(vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        let mut receive = Arc::new(
+            crate::execution::pipeline::BoundaryBuffer::from_slice(&[1, 2, 3, 4, 5, 6, 7, 8])
+                .unwrap(),
+        );
         let fields = [
             Upload { buffer: "normal", offset: 1, bytes: &[1, 2, 3, 4] },
             Upload { buffer: "boundary", offset: 0, bytes: &receive[..4] },
