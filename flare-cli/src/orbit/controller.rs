@@ -12678,6 +12678,7 @@ mod tests {
                 unit_bytes: 64 * 1024,
                 alignment: 2 * MIB,
                 maximum: 65536,
+                pin_in_device: false,
             }],
             state_row_name: "state".into(),
             state_row_unit_bytes: 4 * MIB,
