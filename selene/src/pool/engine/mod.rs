@@ -160,6 +160,7 @@ pub(crate) struct Engine {
     drain_started: Option<Instant>,
     pub(crate) closing: bool,
     filler: Option<hostfill::HostFiller>,
+    export_filler: Option<hostfill::HostFiller>,
     meta_worker: Option<hostfill::MetaWorker>,
     /// The registered slots windows of a session without shared memory pass through.
     pub(crate) net: Option<Arc<Staging>>,
@@ -205,6 +206,7 @@ impl Engine {
             drain_started: None,
             closing: false,
             filler: None,
+            export_filler: None,
             meta_worker: None,
             net: None,
             attachment: None,
@@ -848,22 +850,26 @@ impl Engine {
         self.pump(now);
     }
 
-    /// Run a window fill on the host copy thread, starting it on first use.
+    /// Keep peer restores independent of pool writes. Each transfer's windows
+    /// stay on one FIFO and own disjoint grants until their fills drain. Separate
+    /// rank processes share one worker to bound rank-zero scatter scratch to one window.
     pub(crate) fn submit_fill(&mut self, job: hostfill::FillJob) -> bool {
-        if self.filler.is_none() {
-            match hostfill::HostFiller::start(self.shared.wake.clone()) {
-                Ok(filler) => self.filler = Some(filler),
-                Err(_) => return false,
-            }
+        let worker = match job.owner {
+            hostfill::FillOwner::Export(_) if self.ranks.is_none() => &mut self.export_filler,
+            _ => &mut self.filler,
+        };
+        if worker.is_none() {
+            let Ok(filler) = hostfill::HostFiller::start(self.shared.wake.clone()) else {
+                return false;
+            };
+            *worker = Some(filler);
         }
-        self.filler
-            .as_ref()
-            .is_some_and(|filler| filler.submit(job))
+        worker.as_ref().is_some_and(|filler| filler.submit(job))
     }
 
     pub(crate) fn collect_fills(&self) -> Vec<hostfill::FillDone> {
         let mut done = Vec::new();
-        if let Some(filler) = &self.filler {
+        for filler in [&self.export_filler, &self.filler].into_iter().flatten() {
             filler.collect(&mut done);
         }
         done
