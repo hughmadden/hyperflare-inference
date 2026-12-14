@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import torch
+from b12x.preparation import types as lifecycle
 from torch._higher_order_ops.triton_kernel_wrap import get_mutated_tensors, kernel_side_table
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.utils._pytree import tree_flatten, tree_unflatten
@@ -23,6 +24,7 @@ from torch.utils._pytree import tree_flatten, tree_unflatten
 from ignition import runtime_patches
 
 _INVOCATIONS = ContextVar('flare_storage_invocations')
+_FORWARD_ABORTS = ContextVar('flare_forward_aborts', default=None)
 _OPTIONS = {'max_autotune': True, 'emulate_precision_casts': True,
             'memory_planning': True, 'memory_pool': 'combined',
             'triton.cudagraphs': False, 'triton.autotune_at_compile_time': False,
@@ -251,6 +253,79 @@ def _returned_alias(node, index):
     return None
 
 
+def register_forward_abort(abort, handle):
+    """Register an opaque fork before submission, until its full join."""
+    pending = _FORWARD_ABORTS.get()
+    if pending is not None:
+        pending[abort, handle] = None
+
+
+def retire_forward_abort(abort, handle):
+    pending = _FORWARD_ABORTS.get()
+    if pending is not None:
+        pending.pop((abort, handle), None)
+
+
+@contextmanager
+def forward_execution(*owners):
+    """Abort only this invocation's unjoined work, before its owners unwind."""
+    lifecycle.check_cuda_work()
+    pending = {}
+    token = _FORWARD_ABORTS.set(pending)
+    try:
+        yield
+        if pending:
+            raise RuntimeError('forward returned with unjoined auxiliary work')
+    except BaseException as error:
+        while pending:
+            (abort, handle), _ = pending.popitem()
+            try:
+                abort(handle, error)
+            except BaseException as failure:
+                lifecycle.quarantine_cuda_work(abort, handle)
+                error.add_note(f'forward abort failed; process quarantined: {failure!r}')
+        if lifecycle.cuda_work_quarantined():
+            lifecycle.quarantine_cuda_work(*owners)
+        raise
+    finally:
+        _FORWARD_ABORTS.reset(token)
+
+
+@contextmanager
+def _preserve_forward_error():
+    """Keep a dispatch error primary if exiting a CUDA context also fails."""
+    primary = None
+
+    def invoke(function, *args, **kwargs):
+        nonlocal primary
+        try:
+            return function(*args, **kwargs)
+        except BaseException as error:
+            primary = error
+            raise
+
+    try:
+        yield invoke
+    except BaseException as error:
+        if primary is not None and primary is not error:
+            primary.add_note(f'forward context exit failed: {error!r}')
+            raise primary from None
+        raise
+    if primary is not None:
+        raise primary
+
+
+def _run_artifact(artifact, inputs, invocations, owner):
+    # Tracing sees fake operators. The actual forks run inside storage_call,
+    # and a later dispatch can fail without executing their traced joins.
+    token = _INVOCATIONS.set(invocations)
+    try:
+        with forward_execution(owner, artifact, inputs, invocations):
+            return artifact(*inputs)
+    finally:
+        _INVOCATIONS.reset(token)
+
+
 @dataclass
 class CompiledForward:
     artifact: object
@@ -261,12 +336,8 @@ class CompiledForward:
     cache_hit: bool
 
     def __call__(self):
-        token = _INVOCATIONS.set(self.invocations)
-        try:
-            result = self.artifact(*self.inputs)
-            return tree_unflatten(result, self.output_tree)
-        finally:
-            _INVOCATIONS.reset(token)
+        result = _run_artifact(self.artifact, self.inputs, self.invocations, self.owner)
+        return tree_unflatten(result, self.output_tree)
 
 
 def _compile_module(module, calls, owner, output_tree):
@@ -324,12 +395,8 @@ def _compile_module(module, calls, owner, output_tree):
         with _compiler_recursion(module):
             artifact = standalone_compile(module, inputs, dynamic_shapes='from_example_inputs',
                 options={'config_patches': _OPTIONS}, aot=True, donate_graph_module=True)
-    token = _INVOCATIONS.set(calls)
-    try:
-        # Warm caller-owned state on both paths so TP ranks issue equal collectives.
-        artifact(*inputs)
-    finally:
-        _INVOCATIONS.reset(token)
+    # Warm caller-owned state on both paths so TP ranks issue equal collectives.
+    _run_artifact(artifact, inputs, calls, owner)
     if not cache_hit:
         path.parent.mkdir(parents=True, exist_ok=True)
         with _artifact_kernel_table():

@@ -19,6 +19,7 @@ import types
 from types import SimpleNamespace
 
 import pytest
+from b12x.preparation import types as lifecycle
 
 from ignition.preparation import capture
 
@@ -28,6 +29,7 @@ def _isolate_captured_cublas_pools(monkeypatch):
     # Earlier CUDA tests in the same process record real MemPool IDs in
     # capture._captured_cublas_pools, which can collide with the synthetic
     # pool IDs (e.g. (0, 9)) used by these mocked tests.
+    monkeypatch.setattr(lifecycle, "_DRAIN_QUARANTINE", [])
     monkeypatch.setattr(capture, "_captured_cublas_pools", {})
     monkeypatch.setattr(capture, "_live_capture_stream_graphs", {})
     monkeypatch.setattr(capture, "_orphaned_capture_graphs", {})
@@ -164,7 +166,7 @@ def test_seed_auxiliary_workspaces_uses_graph_pool_and_aux_stream(monkeypatch):
     assert events == []
 
     session = SimpleNamespace(_scratch_arena=SimpleNamespace(_auxiliary_stream=aux))
-    storage = SimpleNamespace(graph_pool=graph_pool)
+    storage = SimpleNamespace(graph_pool=graph_pool, error=None)
     capture._seed_auxiliary_workspaces(session, "cuda:0", warmup_storage=storage)
     assert ("stream", aux) in events
     assert ("pool", graph_pool) in events
@@ -212,6 +214,7 @@ def test_trim_cublas_workspaces_seeds_capture_and_detected_side_streams_in_core_
     warmup_pool = SimpleNamespace(id=(0, 9))
     ws_pool = SimpleNamespace(id=(0, 11))
     storage = SimpleNamespace(
+        error=None,
         graph_pool=graph_pool,
         warmup_pool=lambda: warmup_pool,
         _preparation_pools={warmup_pool.id, ws_pool.id},
@@ -264,13 +267,14 @@ def test_trim_cublas_workspaces_seeds_capture_and_detected_side_streams_in_core_
     monkeypatch.setattr(capture.torch.cuda, "synchronize", lambda device: events.append(("sync", device)))
     monkeypatch.setattr(capture.torch._C, "_cuda_clearCublasWorkspaces", lambda: events.append(("clear",)))
     monkeypatch.setattr(capture.torch.cuda, "empty_cache", lambda: events.append(("empty_cache",)))
-    monkeypatch.setattr(capture, "_seed_warmup_workspaces", lambda s, device, pool=None: events.append(("seed_warm", s is warm)))
+    monkeypatch.setattr(capture, "_seed_warmup_workspaces",
+                        lambda s, device, pool, owner: events.append(("seed_warm", s is warm, owner is storage)))
     monkeypatch.setattr(
         capture,
         "_seed_capture_cublas_workspaces",
         lambda cap_stream, side_handles, device, target_pool, **kw: (
             events.append(("seed_capture", cap_stream is stream, side_handles, target_pool is ws_pool)),
-            seeded.append((cap_stream, side_handles, device, target_pool)),
+            seeded.append((cap_stream, side_handles, device, target_pool, kw["storage"])),
         ),
     )
 
@@ -279,7 +283,8 @@ def test_trim_cublas_workspaces_seeds_capture_and_detected_side_streams_in_core_
         session=_session(), device="cuda:0", stream=stream, pool=graph_pool,
         warmup_storage=storage, compile_decoder=False)
 
-    assert seeded == [(stream, (side_handle,), "cuda:0", ws_pool)]
+    assert seeded == [(stream, (side_handle,), "cuda:0", ws_pool, storage)]
+    assert events.count(("seed_warm", True, True)) == 2
     assert events.index(("clear",)) < events.index(("seed_capture", True, (side_handle,), True))
     assert events.index(("empty_cache",)) < events.index(("seed_capture", True, (side_handle,), True))
 
@@ -293,6 +298,7 @@ def test_trim_cublas_workspaces_explicit_aux_stream_and_populated_pool_new_strea
     warmup_pool = SimpleNamespace(id=(0, 9))
     ws_pool = SimpleNamespace(id=(0, 11))
     storage = SimpleNamespace(
+        error=None,
         graph_pool=graph_pool,
         warmup_pool=lambda: warmup_pool,
         _preparation_pools={warmup_pool.id, ws_pool.id},
@@ -341,7 +347,7 @@ def test_trim_cublas_workspaces_explicit_aux_stream_and_populated_pool_new_strea
     assert aux_pools == [warmup_pool]
     assert len(seeded) == 1
     assert seeded[0][0] == (stream, (aux.cuda_stream,), "cuda:0", ws_pool)
-    assert seeded[0][1] == {"scratch_pool": warmup_pool}
+    assert seeded[0][1] == {"scratch_pool": warmup_pool, "storage": storage}
 
     # Call 2 into the same storage where graph_pool holds ONLY "inactive" graph-live temporaries
     # (no active_allocated blocks in graph_pool!) while ws_pool holds Call 1's live workspaces:
@@ -383,7 +389,7 @@ def test_trim_cublas_workspaces_explicit_aux_stream_and_populated_pool_new_strea
     assert aux_pools == [ws_pool], "populated storage must not strand aux stream in warmup_pool"
     assert len(seeded) == 1
     assert seeded[0][0] == (new_stream, (), "cuda:0", ws_pool)
-    assert seeded[0][1] == {"scratch_pool": warmup_pool}
+    assert seeded[0][1] == {"scratch_pool": warmup_pool, "storage": storage}
 
     # Call 3: pure-cuBLAS forward left ZERO segments in graph_pool, with live workspace only in
     # ws_pool -> STILL must not clear cached workspaces.
@@ -431,7 +437,7 @@ def test_record_export_graph_and_export_zero_ranges_include_cublas_workspace_poo
     pool = SimpleNamespace(id=(0, 1))
     graph_pool = SimpleNamespace(id=(0, 2))
     ws_pool = SimpleNamespace(id=(0, 3))
-    storage = SimpleNamespace(pool=pool, graph_pool=graph_pool, _cublas_workspace_pool=ws_pool)
+    storage = SimpleNamespace(pool=pool, graph_pool=graph_pool, _cublas_workspace_pool=ws_pool, error=None)
 
     retained = []
     instantiated = []
@@ -546,6 +552,7 @@ def test_compiled_capture_clears_once_and_discovers_lazy_retention_pool(monkeypa
     ws_pool = SimpleNamespace(id=(0, 23))
     retention_pool = SimpleNamespace(id=(0, 24))
     storage = SimpleNamespace(
+        error=None,
         graph_pool=graph_pool,
         warmup_pool=lambda: warmup_pool,
         _preparation_pools={warmup_pool.id},
@@ -1473,6 +1480,19 @@ def test_non_weakrefable_bound_methods_fallback_without_type_error():
     assert not capture._invalidated_capture_streams
 
 
+def _fail_before_capture(target_name, exc):
+    """Fail ``before_run`` on the capture-phase invocation for ``target_name``."""
+    warmed = set()
+
+    def before_run(name):
+        if name == target_name:
+            if name in warmed:
+                raise exc
+            warmed.add(name)
+
+    return before_run
+
+
 def test_failed_capture_on_shared_stream_does_not_register_phantom_sibling(monkeypatch):
     import gc
 
@@ -1493,30 +1513,23 @@ def test_failed_capture_on_shared_stream_does_not_register_phantom_sibling(monke
         compile_decoder=False,
     )
 
-    class _FailingForward:
-        def __init__(self):
-            self.calls = 0
-
-        def __call__(self):
-            self.calls += 1
-            if self.calls >= 2:
-                raise RuntimeError("capture failure on b")
-
     captured_exc = None
     try:
         capture.capture_forwards(
-            {"b": _FailingForward()},
+            {"b": _Forward()},
             {"b": SimpleNamespace(kind="decode")},
             session=_session(),
             device="cuda:0",
             stream=stream,
             pool=None,
             compile_decoder=False,
+            before_run=_fail_before_capture("b", RuntimeError("capture failure on b")),
         )
     except RuntimeError as exc:
         captured_exc = exc
 
     assert captured_exc is not None and "capture failure on b" in str(captured_exc)
+    assert not lifecycle.cuda_work_quarantined()
     # Even while the exception traceback frame is alive, existing graph "a" has no phantom sibling.
     assert existing["a"].replay() == 1
     assert not capture._invalidated_capture_streams
@@ -1560,19 +1573,10 @@ def test_failed_multi_graph_capture_on_fresh_stream_cleans_partial_graphs(monkey
     _install_tracked_capture_env(monkeypatch, factory)
     stream = SimpleNamespace(cuda_stream=0xB102, wait_stream=lambda v: None, synchronize=lambda: None)
 
-    class _FailOnCapture:
-        def __init__(self):
-            self.calls = 0
-
-        def __call__(self):
-            self.calls += 1
-            if self.calls >= 2:
-                raise RuntimeError("second graph capture boom")
-
     captured_exc = None
     try:
         capture.capture_forwards(
-            {"first": _Forward(), "second": _FailOnCapture()},
+            {"first": _Forward(), "second": _Forward()},
             {
                 "first": SimpleNamespace(kind="prefill"),
                 "second": SimpleNamespace(kind="decode"),
@@ -1582,11 +1586,13 @@ def test_failed_multi_graph_capture_on_fresh_stream_cleans_partial_graphs(monkey
             stream=stream,
             pool=None,
             compile_decoder=False,
+            before_run=_fail_before_capture("second", RuntimeError("second graph capture boom")),
         )
     except RuntimeError as exc:
         captured_exc = exc
 
     assert captured_exc is not None and "second graph capture boom" in str(captured_exc)
+    assert not lifecycle.cuda_work_quarantined()
     # The first partially captured graph was reset and cleared cleanly.
     assert created[0].reset_calls == 1
     assert not capture._live_capture_stream_graphs
@@ -1828,19 +1834,10 @@ def test_failed_multi_graph_capture_on_shared_stream_orphans_partial_graphs_clea
         compile_decoder=False,
     )
 
-    class _FailOnCapture:
-        def __init__(self):
-            self.calls = 0
-
-        def __call__(self):
-            self.calls += 1
-            if self.calls >= 2:
-                raise RuntimeError("second shared-stream graph boom")
-
     captured_exc = None
     try:
         capture.capture_forwards(
-            {"b1": _Forward(), "b2": _FailOnCapture()},
+            {"b1": _Forward(), "b2": _Forward()},
             {
                 "b1": SimpleNamespace(kind="prefill"),
                 "b2": SimpleNamespace(kind="decode"),
@@ -1850,6 +1847,7 @@ def test_failed_multi_graph_capture_on_shared_stream_orphans_partial_graphs_clea
             stream=stream,
             pool=None,
             compile_decoder=False,
+            before_run=_fail_before_capture("b2", RuntimeError("second shared-stream graph boom")),
         )
     except RuntimeError as exc:
         captured_exc = exc
@@ -1901,24 +1899,16 @@ def test_failed_shared_stream_orphan_detached_when_existing_sibling_is_collected
         compile_decoder=False,
     )
 
-    class _FailSecond:
-        def __init__(self):
-            self.calls = 0
-
-        def __call__(self):
-            self.calls += 1
-            if self.calls >= 2:
-                raise RuntimeError("boom")
-
     with pytest.raises(RuntimeError, match="boom"):
         capture.capture_forwards(
-            {"b1": _Forward(), "b2": _FailSecond()},
+            {"b1": _Forward(), "b2": _Forward()},
             {"b1": SimpleNamespace(kind="prefill"), "b2": SimpleNamespace(kind="decode")},
             session=_session(),
             device="cuda:0",
             stream=stream,
             pool=None,
             compile_decoder=False,
+            before_run=_fail_before_capture("b2", RuntimeError("boom")),
         )
     assert capture._orphaned_capture_graphs
     created.clear()
@@ -1929,7 +1919,7 @@ def test_failed_shared_stream_orphan_detached_when_existing_sibling_is_collected
     assert not capture._invalidated_capture_streams
 
 
-@pytest.mark.parametrize("failure_mode", ["retire", "synchronize", "keyboard_interrupt"])
+@pytest.mark.parametrize("failure_mode", ["retire", "release_unused", "keyboard_interrupt"])
 def test_post_registration_and_base_exception_unwind_cleans_fresh_stream(monkeypatch, failure_mode):
     events = []
     created = []
@@ -1978,16 +1968,24 @@ def test_post_registration_and_base_exception_unwind_cleans_fresh_stream(monkeyp
                 compile_decoder=True,
                 compile_kinds=("decode",),
             )
-    elif failure_mode == "synchronize":
-        sync_calls = [0]
+    elif failure_mode == "release_unused":
+        release_calls = [0]
 
-        def fail_first_sync(device=None):
-            sync_calls[0] += 1
-            if sync_calls[0] == 1:
-                raise RuntimeError("post-loop sync boom")
+        def fail_post_capture_release():
+            release_calls[0] += 1
+            if release_calls[0] == 2:
+                raise RuntimeError("post-loop release boom")
 
-        monkeypatch.setattr(capture.torch.cuda, "synchronize", fail_first_sync)
-        with pytest.raises(RuntimeError, match="post-loop sync boom"):
+        class _FakeForwardCache:
+            def __init__(self, **kwargs):
+                pass
+
+            def prepare_many(self, forwards, signatures, **kwargs):
+                return {name: _Forward() for name in forwards}
+
+        monkeypatch.setattr(capture, "ForwardCache", _FakeForwardCache)
+        monkeypatch.setattr(capture, "release_unused", fail_post_capture_release)
+        with pytest.raises(RuntimeError, match="post-loop release boom"):
             capture.capture_forwards(
                 {"d": _Forward()},
                 {"d": SimpleNamespace(kind="decode")},
@@ -1995,21 +1993,13 @@ def test_post_registration_and_base_exception_unwind_cleans_fresh_stream(monkeyp
                 device="cuda:0",
                 stream=stream,
                 pool=None,
-                compile_decoder=False,
+                compile_decoder=True,
+                compile_kinds=("decode",),
             )
     else:
-        class _InterruptOnCapture:
-            def __init__(self):
-                self.calls = 0
-
-            def __call__(self):
-                self.calls += 1
-                if self.calls >= 2:
-                    raise KeyboardInterrupt("user interrupt")
-
         with pytest.raises(KeyboardInterrupt, match="user interrupt"):
             capture.capture_forwards(
-                {"first": _Forward(), "second": _InterruptOnCapture()},
+                {"first": _Forward(), "second": _Forward()},
                 {
                     "first": SimpleNamespace(kind="prefill"),
                     "second": SimpleNamespace(kind="decode"),
@@ -2019,8 +2009,10 @@ def test_post_registration_and_base_exception_unwind_cleans_fresh_stream(monkeyp
                 stream=stream,
                 pool=None,
                 compile_decoder=False,
+                before_run=_fail_before_capture("second", KeyboardInterrupt("user interrupt")),
             )
 
+    assert not lifecycle.cuda_work_quarantined()
     assert created[0].reset_calls == 1
     assert not capture._live_capture_stream_graphs
     assert not capture._orphaned_capture_graphs
@@ -2241,24 +2233,16 @@ def test_failing_orphan_reset_keeps_stream_invalidated_and_allows_retry_teardown
         compile_decoder=False,
     )
 
-    class _FailSecond:
-        def __init__(self):
-            self.calls = 0
-
-        def __call__(self):
-            self.calls += 1
-            if self.calls >= 2:
-                raise RuntimeError("second boom")
-
     with pytest.raises(RuntimeError, match="second boom"):
         capture.capture_forwards(
-            {"b1": _Forward(), "b2": _FailSecond()},
+            {"b1": _Forward(), "b2": _Forward()},
             {"b1": SimpleNamespace(kind="prefill"), "b2": SimpleNamespace(kind="decode")},
             session=_session(),
             device="cuda:0",
             stream=stream,
             pool=None,
             compile_decoder=False,
+            before_run=_fail_before_capture("b2", RuntimeError("second boom")),
         )
 
     # First reset_captured_graphs resets "a" then fails on orphaned "b1".
@@ -2517,17 +2501,32 @@ def test_cleanup_partial_capture_persistent_sync_failure_orphans_and_invalidates
         created.append(graph)
         return graph
 
+    class _RetireFailingCompiled(_Forward):
+        def retire_after_capture(self):
+            raise RuntimeError("post-capture retire boom")
+
+    class _FakeForwardCache:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def prepare_many(self, forwards, signatures, **kwargs):
+            return {name: _RetireFailingCompiled() for name in forwards}
+
     monkeypatch.setattr(capture.torch.cuda, "mem_get_info", lambda dev: (1 << 30, 2 << 30))
     monkeypatch.setattr(capture.torch.cuda, "memory_allocated", lambda dev: 0)
     monkeypatch.setattr(capture.torch.cuda, "memory_reserved", lambda dev: 0)
     _install_tracked_capture_env(monkeypatch, factory)
+    monkeypatch.setattr(capture, "ForwardCache", _FakeForwardCache)
+
+    sync_calls = []
 
     def sticky_sync(device):
+        sync_calls.append(device)
         raise RuntimeError("sticky CUDA synchronize error")
 
     monkeypatch.setattr(capture.torch.cuda, "synchronize", sticky_sync)
 
-    with pytest.raises(RuntimeError, match="sticky CUDA synchronize error") as exc_info:
+    with pytest.raises(RuntimeError, match="post-capture retire boom") as exc_info:
         capture.capture_forwards(
             {"decode": _Forward()},
             {"decode": SimpleNamespace(kind="decode")},
@@ -2535,11 +2534,14 @@ def test_cleanup_partial_capture_persistent_sync_failure_orphans_and_invalidates
             device="cuda:0",
             stream=stream,
             pool=None,
-            compile_decoder=False,
+            compile_decoder=True,
             retain_forwards=False,
         )
 
-    assert any("partial capture cleanup failed" in note for note in getattr(exc_info.value, "__notes__", ()))
+    notes = getattr(exc_info.value, "__notes__", ())
+    assert any("partial capture cleanup failed" in note and "sticky CUDA synchronize error" in note for note in notes)
+    assert len(sync_calls) == 1
+    assert lifecycle.cuda_work_quarantined()
     key = capture._capture_stream_key("cuda:0", stream)
     assert len(created) == 1
     assert created[0].reset_calls == 0
@@ -2583,21 +2585,27 @@ def test_cleanup_partial_capture_keyboard_interrupt_orphans_and_invalidates(
         created.append(graph)
         return graph
 
+    class _RetireFailingCompiled(_Forward):
+        def retire_after_capture(self):
+            raise RuntimeError("initial post-capture failure")
+
+    class _FakeForwardCache:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def prepare_many(self, forwards, signatures, **kwargs):
+            return {name: _RetireFailingCompiled() for name in forwards}
+
     monkeypatch.setattr(capture.torch.cuda, "mem_get_info", lambda dev: (1 << 30, 2 << 30))
     monkeypatch.setattr(capture.torch.cuda, "memory_allocated", lambda dev: 0)
     monkeypatch.setattr(capture.torch.cuda, "memory_reserved", lambda dev: 0)
     _install_tracked_capture_env(monkeypatch, factory)
+    monkeypatch.setattr(capture, "ForwardCache", _FakeForwardCache)
 
-    sync_calls = 0
-
-    def fail_then_interrupt(device):
-        nonlocal sync_calls
-        sync_calls += 1
-        if sync_calls == 1:
-            raise RuntimeError("initial post-capture sync failure")
+    def interrupt_cleanup_sync(device):
         raise KeyboardInterrupt("interrupted during partial cleanup")
 
-    monkeypatch.setattr(capture.torch.cuda, "synchronize", fail_then_interrupt)
+    monkeypatch.setattr(capture.torch.cuda, "synchronize", interrupt_cleanup_sync)
 
     with pytest.raises(KeyboardInterrupt, match="interrupted during partial cleanup"):
         capture.capture_forwards(
@@ -2607,10 +2615,11 @@ def test_cleanup_partial_capture_keyboard_interrupt_orphans_and_invalidates(
             device="cuda:0",
             stream=stream,
             pool=None,
-            compile_decoder=False,
+            compile_decoder=True,
             retain_forwards=False,
         )
 
+    assert lifecycle.cuda_work_quarantined()
     key = capture._capture_stream_key("cuda:0", stream)
     assert len(created) == 1
     assert created[0].reset_calls == 0
@@ -2639,10 +2648,22 @@ def test_cleanup_partial_capture_toctou_sibling_arrival_orphans_without_invalida
         created.append(graph)
         return graph
 
+    class _RetireFailingCompiled(_Forward):
+        def retire_after_capture(self):
+            raise RuntimeError("trigger partial cleanup")
+
+    class _FakeForwardCache:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def prepare_many(self, forwards, signatures, **kwargs):
+            return {name: _RetireFailingCompiled() for name in forwards}
+
     monkeypatch.setattr(capture.torch.cuda, "mem_get_info", lambda dev: (1 << 30, 2 << 30))
     monkeypatch.setattr(capture.torch.cuda, "memory_allocated", lambda dev: 0)
     monkeypatch.setattr(capture.torch.cuda, "memory_reserved", lambda dev: 0)
     _install_tracked_capture_env(monkeypatch, factory)
+    monkeypatch.setattr(capture, "ForwardCache", _FakeForwardCache)
 
     real_reset = capture.reset_captured_graphs
 
@@ -2654,16 +2675,6 @@ def test_cleanup_partial_capture_toctou_sibling_arrival_orphans_without_invalida
 
     monkeypatch.setattr(capture, "reset_captured_graphs", inject_sibling_then_reset)
 
-    sync_calls = 0
-
-    def fail_first_sync(device):
-        nonlocal sync_calls
-        sync_calls += 1
-        if sync_calls == 1:
-            raise RuntimeError("trigger partial cleanup")
-
-    monkeypatch.setattr(capture.torch.cuda, "synchronize", fail_first_sync)
-
     with pytest.raises(RuntimeError, match="trigger partial cleanup") as exc_info:
         capture.capture_forwards(
             {"decode": _Forward()},
@@ -2672,10 +2683,11 @@ def test_cleanup_partial_capture_toctou_sibling_arrival_orphans_without_invalida
             device="cuda:0",
             stream=stream,
             pool=None,
-            compile_decoder=False,
+            compile_decoder=True,
             retain_forwards=False,
         )
 
+    assert not lifecycle.cuda_work_quarantined()
     assert any("partial capture cleanup failed" in note for note in getattr(exc_info.value, "__notes__", ()))
     key = capture._capture_stream_key("cuda:0", stream)
     assert len(created) == 1
@@ -2831,3 +2843,335 @@ def test_unreserved_single_graph_reset_skips_orphan_drain_when_reservation_empty
     assert not capture._live_capture_stream_graphs
     assert not capture._orphaned_capture_graphs
     assert not capture._invalidated_capture_streams
+
+
+@pytest.mark.parametrize("weakrefable", [True, False])
+def test_failed_final_sync_quarantines_without_drain_retry_or_graph_reset(monkeypatch, weakrefable):
+    import gc
+    import weakref
+
+    driver_events = _fake_cuda_driver(monkeypatch, handle_start=0xB500)
+    stream, release = capture._dedicated_capture_stream("cuda:0")
+    events = []
+    created = []
+
+    class _NonWeakGraph:
+        __slots__ = ("__dict__",)
+
+        def __init__(self):
+            self.reset_calls = 0
+
+        def reset(self):
+            self.reset_calls += 1
+            events.append("reset")
+
+        def replay(self):
+            return 1
+
+    def factory():
+        graph = _TrackedFakeGraph(events) if weakrefable else _NonWeakGraph()
+        created.append(graph)
+        return graph
+
+    _install_tracked_capture_env(monkeypatch, factory)
+    sync_calls = []
+
+    def fail_once_sync(device):
+        sync_calls.append(device)
+        if len(sync_calls) == 1:
+            raise OSError("final drain failed")
+
+    monkeypatch.setattr(capture.torch.cuda, "synchronize", fail_once_sync)
+
+    with pytest.raises(OSError, match="final drain failed"):
+        capture.capture_forwards(
+            {"decode": _Forward()},
+            {"decode": SimpleNamespace(kind="decode")},
+            session=_session(),
+            device="cuda:0",
+            stream=stream,
+            pool=None,
+            compile_decoder=False,
+        )
+
+    # A failed post-capture drain must never retry synchronize or reset captured graphs.
+    assert len(sync_calls) == 1
+    assert lifecycle.cuda_work_quarantined()
+    assert len(created) == 1
+    assert created[0].reset_calls == 0
+    key = capture._capture_stream_key("cuda:0", stream)
+    assert key not in capture._live_capture_stream_graphs
+    assert key in capture._orphaned_capture_graphs
+    assert key in capture._invalidated_capture_streams
+
+    with pytest.raises(RuntimeError, match="tracked graphs or teardown state remain active"):
+        release()
+    assert ("destroy", 0xB500) not in driver_events
+    with pytest.raises(RuntimeError, match="quarantined"):
+        capture.capture_forwards(
+            {"fresh": _Forward()},
+            {"fresh": SimpleNamespace(kind="decode")},
+            session=_session(),
+            device="cuda:0",
+            stream=stream,
+            pool=None,
+            compile_decoder=False,
+        )
+    if weakrefable:
+        graph_ref = weakref.ref(created[0])
+        created.clear()
+        gc.collect()
+        assert graph_ref() is not None
+
+
+@pytest.mark.parametrize("shared_stream", [False, True])
+@pytest.mark.parametrize("exc_type", [RuntimeError, KeyboardInterrupt])
+def test_in_graph_capture_failure_quarantines_and_retains_partial_graphs(
+    monkeypatch, shared_stream, exc_type
+):
+    import gc
+    import weakref
+
+    driver_events = _fake_cuda_driver(monkeypatch, handle_start=0xB520)
+    stream, release = capture._dedicated_capture_stream("cuda:0")
+    events = []
+    created = []
+    sync_calls = []
+
+    def factory():
+        graph = _TrackedFakeGraph(events)
+        created.append(graph)
+        return graph
+
+    _install_tracked_capture_env(monkeypatch, factory)
+    monkeypatch.setattr(capture.torch.cuda, "synchronize", lambda dev: sync_calls.append(dev))
+
+    existing = None
+    if shared_stream:
+        existing, _ = capture.capture_forwards(
+            {"a": _Forward()},
+            {"a": SimpleNamespace(kind="prefill")},
+            session=_session(),
+            device="cuda:0",
+            stream=stream,
+            pool=None,
+            compile_decoder=False,
+        )
+        sync_calls.clear()
+
+    class _FailDuringGraph:
+        def __init__(self):
+            self.calls = 0
+
+        def __call__(self):
+            self.calls += 1
+            if self.calls >= 2:
+                raise exc_type("in-graph capture boom")
+
+    with pytest.raises(exc_type, match="in-graph capture boom") as exc_info:
+        capture.capture_forwards(
+            {"b1": _Forward(), "b2": _FailDuringGraph()},
+            {"b1": SimpleNamespace(kind="prefill"), "b2": SimpleNamespace(kind="decode")},
+            session=_session(),
+            device="cuda:0",
+            stream=stream,
+            pool=None,
+            compile_decoder=False,
+        )
+
+    assert any("process quarantined" in note for note in getattr(exc_info.value, "__notes__", ()))
+    assert lifecycle.cuda_work_quarantined()
+    assert sync_calls == []
+    assert all(graph.reset_calls == 0 for graph in created)
+    key = capture._capture_stream_key("cuda:0", stream)
+    assert key in capture._orphaned_capture_graphs
+    if shared_stream:
+        assert key in capture._live_capture_stream_graphs
+        with pytest.raises(RuntimeError, match="quarantined"):
+            existing["a"].replay()
+        with pytest.raises(RuntimeError, match="quarantined"):
+            capture.reset_captured_graphs(existing, drain_device="cuda:0")
+    else:
+        assert key not in capture._live_capture_stream_graphs
+        assert key in capture._invalidated_capture_streams
+    with pytest.raises(RuntimeError, match="tracked graphs or teardown state remain active"):
+        release()
+    assert ("destroy", 0xB520) not in driver_events
+    with pytest.raises(RuntimeError, match="quarantined"):
+        capture.capture_forwards(
+            {"fresh": _Forward()},
+            {"fresh": SimpleNamespace(kind="decode")},
+            session=_session(),
+            device="cuda:0",
+            stream=stream,
+            pool=None,
+            compile_decoder=False,
+        )
+
+    partial_refs = [weakref.ref(graph) for graph in created[-2:]]
+    del exc_info
+    created.clear()
+    gc.collect()
+    assert all(ref() is not None for ref in partial_refs)
+
+
+def test_close_captured_graphs_drain_failure_quarantines_and_retains_owners(monkeypatch):
+    import gc
+    import weakref
+
+    driver_events = _fake_cuda_driver(monkeypatch, handle_start=0xB540)
+    stream, release = capture._dedicated_capture_stream("cuda:0")
+    events = []
+    _install_tracked_capture_env(monkeypatch, lambda: _TrackedFakeGraph(events))
+
+    graphs, _ = capture.capture_forwards(
+        {"prefill": _Forward(), "decode": _Forward()},
+        {"prefill": SimpleNamespace(kind="prefill"), "decode": SimpleNamespace(kind="decode")},
+        session=_session(),
+        device="cuda:0",
+        stream=stream,
+        pool=None,
+        compile_decoder=False,
+    )
+    graph_refs = [weakref.ref(graph) for graph in graphs.values()]
+    class _Owner:
+        pass
+
+    owner_token = _Owner()
+    owner_ref = weakref.ref(owner_token)
+    side_effects = []
+    sync_calls = []
+
+    def clear_owners(token=owner_token):
+        side_effects.append(("clear_owners", token))
+
+    del owner_token
+
+    def fail_first_sync(device):
+        sync_calls.append(device)
+        if len(sync_calls) == 1:
+            raise OSError("close drain failed")
+
+    monkeypatch.setattr(capture.torch.cuda, "synchronize", fail_first_sync)
+
+    with pytest.raises(OSError, match="close drain failed"):
+        capture.close_captured_graphs(
+            "cuda:0",
+            graphs,
+            clear_owners=clear_owners,
+            release_stream=release,
+            on_reset_error=lambda: side_effects.append("on_reset_error"),
+        )
+
+    assert len(sync_calls) == 1
+    assert lifecycle.cuda_work_quarantined()
+    assert side_effects == []
+    assert all(graph.reset_calls == 0 for graph in graphs.values())
+    assert ("destroy", 0xB540) not in driver_events
+
+    with pytest.raises(RuntimeError, match="quarantined"):
+        capture.close_captured_graphs(
+            "cuda:0",
+            graphs,
+            clear_owners=clear_owners,
+            release_stream=release,
+        )
+    assert len(sync_calls) == 1
+
+    graphs.clear()
+    del clear_owners
+    gc.collect()
+    assert all(ref() is not None for ref in graph_refs)
+    assert owner_ref() is not None
+
+
+@pytest.mark.parametrize("failure", ["sibling", "drain", "sticky"])
+def test_prepared_model_close_sibling_rejection_and_quarantine_semantics(monkeypatch, failure):
+    import gc
+    import weakref
+    from ignition.preparation.execution import GraphSignature
+    from ignition.preparation.model import PreparedModel
+    from ignition.preparation.persistent import _ACTIVE_STORAGE
+
+    events = []
+    _install_tracked_capture_env(monkeypatch, lambda: _TrackedFakeGraph(events))
+    stream = SimpleNamespace(cuda_stream=0xB560, wait_stream=lambda v: None, synchronize=lambda: None)
+    graphs, _ = capture.capture_forwards(
+        {"a": _Forward(), "b": _Forward()},
+        {"a": GraphSignature("prefill", 1, 1), "b": GraphSignature("decode", 1, 1)},
+        session=_session(),
+        device="cuda:0",
+        stream=stream,
+        pool=None,
+        compile_decoder=False,
+    )
+    sync_calls = []
+
+    def synchronize(device):
+        sync_calls.append(device)
+        if failure == "drain" and len(sync_calls) == 1:
+            raise OSError("model close drain failed")
+
+    monkeypatch.setattr(capture.torch.cuda, "synchronize", synchronize)
+    storage = SimpleNamespace(error=RuntimeError("sticky free") if failure == "sticky" else None, close=lambda: None)
+    selected_graphs = {"a": graphs["a"]} if failure == "sibling" else dict(graphs)
+    selected_sigs = (
+        {"a": GraphSignature("prefill", 1, 1)}
+        if failure == "sibling"
+        else {"a": GraphSignature("prefill", 1, 1), "b": GraphSignature("decode", 1, 1)}
+    )
+    token = _ACTIVE_STORAGE.set(storage)
+    try:
+        model = PreparedModel(
+            device=0,
+            graphs=selected_graphs,
+            buffers={
+                "frame_index": capture.torch.zeros(1, dtype=capture.torch.int32),
+                "submission_sequence": capture.torch.zeros(1, dtype=capture.torch.int64),
+                "completion_records": capture.torch.zeros((2, 1, 24), dtype=capture.torch.int64),
+            },
+            signatures=selected_sigs,
+            max_active=1,
+            server_config={"prefill_chunk_size": 1},
+            memory_report={},
+            session=SimpleNamespace(close=lambda: events.append("session_close")),
+        )
+    finally:
+        _ACTIVE_STORAGE.reset(token)
+
+    model_ref = weakref.ref(model)
+    graph_refs = [weakref.ref(graph) for graph in graphs.values()]
+
+    if failure == "sibling":
+        with pytest.raises(capture._SiblingResetRejected, match="b"):
+            model.close()
+        assert sync_calls == []
+        assert not lifecycle.cuda_work_quarantined()
+        assert graphs["b"].replay() == 1
+        capture.reset_captured_graphs(graphs)
+        return
+
+    if failure == "drain":
+        with pytest.raises(OSError, match="model close drain failed"):
+            model.close()
+        assert len(sync_calls) == 1
+    else:
+        with pytest.raises(RuntimeError, match="native core allocator failed") as caught:
+            model.close()
+        assert str(caught.value.__cause__) == "sticky free"
+        del caught
+        assert sync_calls == []
+
+    assert lifecycle.cuda_work_quarantined()
+    assert not model.closed
+    assert "session_close" not in events
+    assert all(graph.reset_calls == 0 for graph in graphs.values())
+    with pytest.raises(RuntimeError, match="quarantined"):
+        model.close()
+    assert len(sync_calls) == int(failure == "drain")
+
+    del model, selected_graphs
+    graphs.clear()
+    gc.collect()
+    assert model_ref() is not None
+    assert all(ref() is not None for ref in graph_refs)

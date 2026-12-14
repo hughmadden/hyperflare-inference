@@ -224,12 +224,14 @@ def set_graph_instantiation_flags(graph, flags: int | None) -> int | None:
     executable so flags such as ``AUTO_FREE_ON_LAUNCH`` are preserved. Passing ``None`` clears
     any explicit override.
     """
+    from .cuda_backing import check_cuda_backing
     from .runtime_core import (
         _validated_executable_instantiation_flags,
         validate_instantiation_flags,
         validate_retained_template,
     )
 
+    check_cuda_backing()
     if flags is None:
         if hasattr(graph, "_flare_instantiation_flags"):
             delattr(graph, "_flare_instantiation_flags")
@@ -715,13 +717,12 @@ class PreparedExecution(PreparedGraphBundle):
             )
         reject_in_process_async_transfers(self.async_transfers)
         import flare_heliopause
-        import torch
 
         with self._handoff_lock:
             if self._consumed:
                 raise RuntimeError("graph bundle has already been consumed by a native worker")
             manifest = self.manifest()
-            torch.cuda.synchronize(self.device)
+            self._synchronize_handoff()
             arguments = {} if peers is None else {"peer_fds": [peer.fileno() for peer in peers]}
             executor = flare_heliopause.GraphExecutor(self, manifest, **arguments)
             self._consumed = True
@@ -735,12 +736,18 @@ class PreparedExecution(PreparedGraphBundle):
             )
         reject_in_process_async_transfers(self.async_transfers)
         import flare_heliopause
-        import torch
 
         with self._handoff_lock:
             if self._consumed:
                 raise RuntimeError("graph bundle has already been consumed by a native worker")
             manifest = self.manifest()
-            torch.cuda.synchronize(self.device)
+            self._synchronize_handoff()
             self._consumed = True
-        flare_heliopause.serve_tensor_parallel_rank(self, manifest, socket.fileno(), rank, world)
+        try:
+            flare_heliopause.serve_tensor_parallel_rank(self, manifest, socket.fileno(), rank, world)
+        except BaseException as error:
+            if getattr(error, "resources_retained", False):
+                from b12x.preparation.types import quarantine_cuda_work
+
+                quarantine_cuda_work(self)
+            raise

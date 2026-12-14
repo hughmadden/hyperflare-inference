@@ -12,7 +12,22 @@ import json
 import mmap
 import os
 
+from b12x.preparation import types as lifecycle
+
+from .cuda_backing import guard_cuda_backing
 from .runtime_core import _Cuda
+from .tuning_replicas import TuningComplete
+
+
+@contextmanager
+def _cleanup(primary, label):
+    """Keep the producer error, but never turn failed cleanup into replica success."""
+    try:
+        yield
+    except BaseException as error:
+        if primary is None or isinstance(primary, TuningComplete):
+            raise
+        primary.add_note(f"{label} failed: {error!r}")
 
 
 def _pool_memory_snapshot(device, pool_id, *, snapshot=None):
@@ -72,6 +87,7 @@ class CoreStorage:
         alignment, the host ranges, and the GPU's address width."""
         import torch
 
+        lifecycle.check_cuda_work()
         self.rank, self.world, self.device = rank, world, device
         self.local_ranks = world if local_ranks is None else local_ranks
         if type(self.local_ranks) is not int or not 1 <= self.local_ranks <= world:
@@ -256,46 +272,51 @@ class CoreStorage:
     @contextmanager
     def retain_transient_backing(self):
         """Keep transient physical allocations alive across compiled-forward warming."""
+        lifecycle.check_cuda_work()
         if self._retention_scope:
             raise RuntimeError("nested transient physical retention scope")
+        if self.library.flare_core_retention_begin():
+            raise self.error or RuntimeError("cannot begin transient physical retention")
         self._retention_scope = True
-        retired_pool = False
+        primary = None
         try:
-            if self.library.flare_core_retention_begin():
-                raise self.error or RuntimeError("cannot begin transient physical retention")
             try:
                 yield
-                if self._retention_pool is not None:
-                    import torch
-
-                    torch.cuda.synchronize(self.device)
-                    self._assert_no_pinned_transient_allocations(self._retention_pool)
-                    retired_pool = True
-                self._retire_retention_pool()
-                if self.error is not None:
-                    raise self.error
-                if self.library.flare_core_retention_finish():
-                    raise self.error or RuntimeError("cannot release transient physical backing")
             except BaseException as error:
-                try:
-                    if self._retention_pool is not None:
-                        import torch
-
-                        torch.cuda.synchronize(self.device)
-                except BaseException as cleanup_error:
-                    error.add_note(f"transient pool synchronization failed: {cleanup_error!r}")
-                else:
-                    try:
-                        self._retire_retention_pool()
-                    except BaseException as cleanup_error:
-                        error.add_note(f"transient pool cleanup failed: {cleanup_error!r}")
-                self.library.flare_core_retention_abort()
+                primary = error
                 raise
-            else:
-                if retired_pool:
-                    self.seal_low_window()
+            finally:
+                with _cleanup(primary, "transient pool cleanup"):
+                    retired_pool = self._retention_pool is not None
+                    try:
+                        self._drain_pool(self._retention_pool, verify=primary is None)
+                    finally:
+                        if not lifecycle.cuda_work_quarantined():
+                            self._retire_retention_pool()
+            if self.error is not None:
+                raise self.error
+            if self.library.flare_core_retention_finish():
+                raise self.error or RuntimeError("cannot release transient physical backing")
+        except BaseException as error:
+            # Abort marks the native pool abandoned without unmapping its backing.
+            with _cleanup(error, "transient backing abort"):
+                if self.library.flare_core_retention_abort():
+                    raise self.error or RuntimeError("cannot abandon transient physical backing")
+            raise
+        else:
+            if retired_pool:
+                self.seal_low_window()
         finally:
             self._retention_scope = False
+
+    def _drain_pool(self, pool, *, verify):
+        import torch
+
+        with guard_cuda_backing(self, pool):
+            if pool is not None:
+                torch.cuda.synchronize(self.device)
+        if pool is not None and verify:
+            self._assert_no_pinned_transient_allocations(pool)
 
     def _retire_retention_pool(self):
         pool, self._retention_pool = self._retention_pool, None
@@ -334,8 +355,9 @@ class CoreStorage:
             cuda_device, getattr(self, "graph_pool", None), self, snapshot=snapshot
         ):
             return False, True
-        torch._C._cuda_clearCublasWorkspaces()
-        torch.cuda.synchronize(self.device)
+        with guard_cuda_backing(self):
+            torch._C._cuda_clearCublasWorkspaces()
+            torch.cuda.synchronize(self.device)
         if warmup_pool is not None:
             capture._seed_warmup_workspaces(
                 capture._warmup_stream(cuda_device), cuda_device, warmup_pool
@@ -363,7 +385,8 @@ class CoreStorage:
         skipped_for_live_capture = False
         if pinned:
             gc.collect()
-            torch.cuda.synchronize(self.device)
+            with guard_cuda_backing(self, pool):
+                torch.cuda.synchronize(self.device)
             snapshot = torch.cuda.memory_snapshot(include_traces=False)
             pinned = active_blocks(snapshot)
         if pinned:
@@ -404,6 +427,7 @@ class CoreStorage:
         """
         import torch
 
+        lifecycle.check_cuda_work()
         shared = self._retention_scope
         if shared and allow_pinned:
             raise ValueError("pinned transient allocations are forbidden inside retain_transient_backing()")
@@ -416,27 +440,36 @@ class CoreStorage:
         else:
             pool = torch.cuda.MemPool(self._allocator.allocator())
             self._preparation_pools.add(pool.id)
-        failed = False
+        primary = None
         try:
             with torch.cuda.use_mem_pool(pool, device=self.device):
-                yield
-        except BaseException:
-            failed = True
+                try:
+                    yield
+                except BaseException as error:
+                    primary = error
+                    raise
+        except BaseException as error:
+            if primary is not None and primary is not error and not isinstance(primary, TuningComplete):
+                primary.add_note(f"transient allocation scope exit failed: {error!r}")
+                raise primary from None
+            primary = error
             raise
         finally:
-            try:
-                torch.cuda.synchronize(self.device)
-                if not failed and not allow_pinned:
-                    self._assert_no_pinned_transient_allocations(pool)
-            finally:
-                if not shared:
-                    del pool
-                    torch.cuda.empty_cache()
-                    # Returned segments may reopen low addresses that later library allocations would take.
-                    self.seal_low_window()
+            with _cleanup(primary, "transient pool cleanup"):
+                try:
+                    self._drain_pool(pool, verify=primary is None and not allow_pinned)
+                finally:
+                    if lifecycle.cuda_work_quarantined():
+                        lifecycle.quarantine_cuda_work(self, pool)
+                    elif not shared:
+                        del pool
+                        torch.cuda.empty_cache()
+                        # Returned segments may reopen low addresses needed by later library allocations.
+                        self.seal_low_window()
 
     def scratch_pool(self):
         """Own zero-initialized scratch whose physical backing can be released during compilation."""
+        lifecycle.check_cuda_work()
         pool = ScratchPool(self)
         self._preparation_pools.add(pool.pool.id)
         return pool
@@ -483,6 +516,7 @@ class CoreStorage:
         """
         import torch
 
+        lifecycle.check_cuda_work()
         depth = getattr(self, "_retained_storage_depth", 0)
         if depth > 0:
             yield
@@ -581,7 +615,8 @@ class CoreStorage:
     def close(self):
         """Release persistent mappings after every referencing graph and tensor has drained."""
         if not self._persistent_closed:
-            self.cuda.call("cuCtxSynchronize")
+            with guard_cuda_backing(self):
+                self.cuda.call("cuCtxSynchronize")
             scope = getattr(self, "_device_constant_scope", None)
             if scope is not None:
                 scope.clear()
@@ -655,6 +690,7 @@ class CoreStorage:
     def __enter__(self):
         from .persistent import _ACTIVE_STORAGE
 
+        lifecycle.check_cuda_work()
         stack = ExitStack()
         try:
             stack.enter_context(self._scope)
@@ -678,21 +714,27 @@ class CoreStorage:
         stacks = getattr(self, "_enter_stacks", None)
         stack = stacks.pop() if stacks else None
         if stack is not None:
-            stack.__exit__(kind, value, traceback)
-        native_error = self.error if kind is None else None
-        if (self._persistent_arena is not None and not self._persistent_model_owned
-                and (kind is not None or native_error is not None)):
+            with _cleanup(value, "storage context exit"):
+                stack.__exit__(kind, value, traceback)
+        # Replica completion is a success signal. A void native free can fail
+        # without raising through the allocator callback.
+        success = value is None or isinstance(value, TuningComplete)
+        if lifecycle.cuda_work_quarantined():
+            lifecycle.quarantine_cuda_work(self)
+            if success:
+                lifecycle.check_cuda_work()
+            return
+        native_error = self.error if success else None
+        primary = RuntimeError("native core allocator failed") if native_error is not None else value
+        if primary is not None and self._persistent_arena is not None and not self._persistent_model_owned:
             try:
                 self.close()
             except BaseException as cleanup:
-                if kind is not None:
-                    value.add_note(f"Persistent storage cleanup failed; mappings retained: {cleanup}")
-                else:
-                    failure = RuntimeError("native core allocator failed")
-                    failure.add_note(f"Persistent storage cleanup failed; mappings retained: {cleanup}")
-                    raise failure from native_error
+                if isinstance(primary, TuningComplete):
+                    raise
+                primary.add_note(f"Persistent storage cleanup failed; mappings retained: {cleanup}")
         if native_error is not None:
-            raise RuntimeError("native core allocator failed") from native_error
+            raise primary from native_error
 
 class HostRegion:
     """Registered storage with identical CPU and device addresses."""
@@ -734,7 +776,8 @@ class HostRegion:
 
     def close(self):
         if not self.closed:
-            self.cuda.call("cuCtxSynchronize")
+            with guard_cuda_backing(self):
+                self.cuda.call("cuCtxSynchronize")
             self.cuda.call("cuMemHostUnregister", C.c_void_p(self.address))
             if self.libc.munmap(C.c_void_p(self.address), C.c_size_t(self.extent)):
                 raise OSError(C.get_errno(), "cannot unmap native core host storage")
@@ -805,7 +848,8 @@ class HostVmmRegion:
 
     def close(self):
         if not self.closed:
-            self.cuda.call("cuCtxSynchronize")
+            with guard_cuda_backing(self):
+                self.cuda.call("cuCtxSynchronize")
             self.cuda.call("cuMemUnmap", C.c_uint64(self.address), C.c_size_t(self.extent))
             if not self.reserved:
                 self.cuda.call("cuMemAddressFree", C.c_uint64(self.address), C.c_size_t(self.extent))
@@ -830,9 +874,18 @@ class ScratchPool:
         self.scope = None
         self._depth = 0
 
+    def _check_backing(self):
+        lifecycle.check_cuda_work()
+        error = getattr(self.storage, "error", None)
+        if error is not None:
+            raise error
+
     def __enter__(self):
         import torch
 
+        self._check_backing()
+        if self.unbacked:
+            raise RuntimeError("cannot allocate from an unbacked ScratchPool; call materialize() first")
         if self.pool is None:
             raise RuntimeError("scratch allocations are closed")
         depth = getattr(self, "_depth", 0)
@@ -869,14 +922,17 @@ class ScratchPool:
         import gc
         import torch
 
+        self._check_backing()
+        if getattr(self, "_depth", 0):
+            raise RuntimeError("cannot retire an active ScratchPool")
         if self.unbacked:
             if not discard_unbacked:
                 raise RuntimeError("cannot retire unbacked ScratchPool; call materialize() first")
             gc.collect()
-            torch.cuda.synchronize(self.storage.device)
+            with guard_cuda_backing(self):
+                torch.cuda.synchronize(self.storage.device)
             torch.cuda.empty_cache()
-            if getattr(self.storage, "error", None) is not None:
-                raise self.storage.error
+            self._check_backing()
             live_bytes = sum(
                 block["size"]
                 for segment in _pool_memory_snapshot(self.storage.device, self.pool_id)
@@ -889,16 +945,19 @@ class ScratchPool:
                 self.unbacked.clear()
         self.pool = None
         torch.cuda.empty_cache()
-        if getattr(self.storage, "error", None) is not None:
-            raise self.storage.error
+        self._check_backing()
 
     def release_backing(self):
         """Discard scratch contents after all GPU users have completed."""
         import torch
 
+        self._check_backing()
+        if getattr(self, "_depth", 0):
+            raise RuntimeError("cannot unmap an active ScratchPool")
         if self.unbacked:
             raise RuntimeError("scratch backing is already released")
-        torch.cuda.synchronize(self.storage.device)
+        with guard_cuda_backing(self):
+            torch.cuda.synchronize(self.storage.device)
         mappings = self.storage.mappings
         try:
             for segment in _pool_memory_snapshot(self.storage.device, self.pool_id):
@@ -906,12 +965,14 @@ class ScratchPool:
                 size = mappings[address].nbytes
                 self.storage.cuda.call("cuMemUnmap", C.c_uint64(address), C.c_size_t(size))
                 self.unbacked.append((address, size))
-        except BaseException:
-            self.materialize()
+        except BaseException as error:
+            with _cleanup(error, "scratch backing restoration"):
+                self.materialize()
             raise
 
     def materialize(self):
         """Restore the scratch pool's physical storage at its original addresses."""
+        self._check_backing()
         if not self.unbacked:
             return
         import torch
@@ -923,6 +984,7 @@ class ScratchPool:
             for segment in _pool_memory_snapshot(self.storage.device, self.pool_id)
         }
         mappings = self.storage.mappings
+        primary = None
         remapped = False
         try:
             while self.unbacked:
@@ -931,20 +993,24 @@ class ScratchPool:
                 if address not in owned_segments or mapping is None or mapping.nbytes != size:
                     self.unbacked.pop()
                     continue
-                DeviceRegion(
+                with DeviceRegion.map_zeroed(
                     self.storage.cuda,
                     address,
                     size,
                     self.storage.device,
                     gpudirect=self.storage.gpudirect,
-                )
-                self.unbacked.pop()
-                remapped = True
+                    owner=self,
+                ):
+                    self.unbacked.pop()
+                    remapped = True
+        except BaseException as error:
+            primary = error
+            raise
         finally:
             if remapped:
-                # DeviceRegion.grow zeroes via cuMemsetD8Async (async w.r.t. host on device
-                # memory); drain before any non-blocking stream access or retire() cuMemUnmap.
-                torch.cuda.synchronize(self.storage.device)
+                # Drain the batch before another stream or retire() can use the mappings.
+                with _cleanup(primary, "scratch zeroing drain"), guard_cuda_backing(self):
+                    torch.cuda.synchronize(self.storage.device)
 
 
 class DeviceRegion:
@@ -956,39 +1022,52 @@ class DeviceRegion:
         self.grow(nbytes)
 
     def grow(self, nbytes):
+        lifecycle.check_cuda_work()
         if self.closed:
             raise RuntimeError("device mapping is closed")
         if nbytes < self.nbytes:
             raise ValueError("preparation storage cannot shrink")
         if nbytes == self.nbytes:
             return
-        cuda, device = self.cuda, self.device
         address, size = self.address + self.nbytes, nbytes - self.nbytes
+        with self.map_zeroed(self.cuda, address, size, self.device, gpudirect=self.gpudirect, owner=self):
+            self.mappings.append((address, size))
+            self.nbytes = nbytes
+
+    @staticmethod
+    @contextmanager
+    def map_zeroed(cuda, address, size, device, *, gpudirect, owner):
+        """Map a range and guard asynchronous zeroing through the owner's progress update."""
         import torch
 
+        lifecycle.check_cuda_work()
         stream = torch.cuda.current_stream(device).cuda_stream
         handle = C.c_uint64()
         properties = _Properties(1, 0 if os.name == "nt" else 1, _Location(1, device), None,
-                                 (C.c_ubyte * 8)(0, int(self.gpudirect), 0, 0, 0, 0, 0, 0))
+                                 (C.c_ubyte * 8)(0, int(gpudirect), 0, 0, 0, 0, 0, 0))
         cuda.call("cuMemCreate", C.byref(handle), C.c_size_t(size), C.byref(properties), C.c_uint64(0))
-        mapped = False
         try:
-            try:
-                cuda.call("cuMemMap", C.c_uint64(address), C.c_size_t(size), C.c_size_t(0), handle, C.c_uint64(0))
-                mapped = True
-            finally:
+            cuda.call("cuMemMap", C.c_uint64(address), C.c_size_t(size), C.c_size_t(0), handle, C.c_uint64(0))
+        except BaseException as error:
+            with _cleanup(error, "device handle release"):
                 cuda.call("cuMemRelease", handle)
+            raise
+        try:
+            cuda.call("cuMemRelease", handle)
             access = _Access(_Location(1, device), 3)
             cuda.call("cuMemSetAccess", C.c_uint64(address), C.c_size_t(size), C.byref(access), C.c_size_t(1))
-            cuda.call("cuMemsetD8Async", C.c_uint64(address), C.c_ubyte(0), C.c_size_t(size), C.c_void_p(stream))
-        except BaseException:
-            if mapped:
+        except BaseException as error:
+            with _cleanup(error, "device mapping rollback"), guard_cuda_backing(owner):
                 cuda.call("cuMemUnmap", C.c_uint64(address), C.c_size_t(size))
             raise
-        self.nbytes = nbytes
-        self.mappings.append((address, size))
+        # A failed call can already have queued a write. Neither submission nor
+        # interrupted bookkeeping can safely roll back or retry the mapping.
+        with guard_cuda_backing(owner):
+            cuda.call("cuMemsetD8Async", C.c_uint64(address), C.c_ubyte(0), C.c_size_t(size), C.c_void_p(stream))
+            yield
 
     def close(self):
+        lifecycle.check_cuda_work()
         while self.mappings:
             address, size = self.mappings[-1]
             self.cuda.call("cuMemUnmap", C.c_uint64(address), C.c_size_t(size))

@@ -13,13 +13,16 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from time import monotonic
 
 import torch
+from b12x.preparation import types as lifecycle
 
 from ignition.progress import graph_catalog, phase
 
 from .aot import ForwardCache, allocation_order
 from .collectives import warmup_wait
-from .compilation import _defer_full_collection
+from .compilation import _defer_full_collection, _preserve_forward_error
+from .cuda_backing import check_cuda_backing, guard_cuda_backing
 from .host_memory import release_unused
+from .persistent import active_core_storage
 from .runtime_core import capture_graph, instantiate_graph, record_export_graph
 
 _warmup_streams = {}
@@ -208,6 +211,7 @@ class _CapturedGraph:
         self._detach_graph(target)
 
     def reset(self):
+        lifecycle.check_cuda_work()
         with _capture_stream_lock:
             has_orphans = self.key in _orphaned_capture_graphs
             alive = self.release.alive
@@ -229,6 +233,7 @@ class _CapturedGraph:
             self._detach_strong_cycle()
 
     def replay(self, *args, **kwargs):
+        lifecycle.check_cuda_work()
         with _capture_stream_lock:
             if _stream_has_pending_teardown(self.key):
                 raise RuntimeError(
@@ -305,8 +310,25 @@ def _orphan_live_entries(key, pairs):
         del _live_capture_stream_graphs[key]
 
 
-def _cleanup_partial_capture(graphs, *, device, stream, error):
+def _cleanup_partial_capture(graphs, *, device, stream, error, storage=None):
     """Clean up or orphan partially captured local graphs on any capture unwind."""
+    if lifecycle.cuda_work_quarantined():
+        if graphs:
+            lifecycle.quarantine_cuda_work(tuple(graphs.values()), stream, storage)
+        if graphs and stream is not None:
+            key = _capture_stream_key(device, stream)
+            with _capture_stream_lock:
+                local_pairs = []
+                for captured in graphs.values():
+                    owner = getattr(captured, "_flare_capture_entry", None)
+                    if owner is not None and owner.release.alive and owner.key == key:
+                        local_pairs.append((captured, owner))
+                if local_pairs:
+                    _orphan_live_entries(key, local_pairs)
+                    if key not in _live_capture_stream_graphs and key in _orphaned_capture_graphs:
+                        _invalidated_capture_streams.add(key)
+        graphs.clear()
+        return
     if not graphs or stream is None:
         graphs.clear()
         return
@@ -324,12 +346,14 @@ def _cleanup_partial_capture(graphs, *, device, stream, error):
             _orphan_live_entries(key, local_pairs)
     if no_external_siblings:
         try:
-            reset_captured_graphs(graphs, drain_device=device)
+            reset_captured_graphs(graphs, drain_device=device, drain_owners=(stream,), storage=storage)
         except BaseException as cleanup_error:
             with _capture_stream_lock:
                 _orphan_live_entries(key, local_pairs)
                 if key not in _live_capture_stream_graphs and key in _orphaned_capture_graphs:
                     _invalidated_capture_streams.add(key)
+            if lifecycle.cuda_work_quarantined():
+                lifecycle.quarantine_cuda_work(tuple(graphs.values()), stream, storage)
             if isinstance(cleanup_error, Exception):
                 error.add_note(f"partial capture cleanup failed: {cleanup_error!r}")
             else:
@@ -375,8 +399,12 @@ def _reserve_reset(owners):
             _resetting_streams.difference_update(requested)
 
 
-def reset_captured_graphs(graphs, *, drain_device=None, on_reset_error=None):
+def reset_captured_graphs(graphs, *, drain_device=None, on_reset_error=None,
+                          drain_owners=(), storage=None):
     """Reset whole capture-stream groups after callers have stopped submitting work."""
+    lifecycle.check_cuda_work()
+    if drain_device is None and storage is not None:
+        check_cuda_backing(storage)
     items = tuple(graphs.values() if isinstance(graphs, Mapping) else graphs)
     pairs = tuple((graph, getattr(graph, "_flare_capture_entry", None)) for graph in items)
     owners = [owner for _, owner in pairs]
@@ -384,17 +412,23 @@ def reset_captured_graphs(graphs, *, drain_device=None, on_reset_error=None):
     unregistered = [graph for graph, owner in pairs if owner is None]
     with _reserve_reset(owners) as reserved_keys:
         if drain_device is not None:
-            torch.cuda.synchronize(drain_device)
+            with guard_cuda_backing(items, *drain_owners, storage=storage):
+                torch.cuda.synchronize(drain_device)
         try:
             for owner in registered:
                 if owner.release.alive:
                     owner.reset_and_release(detach=False)
+                    lifecycle.check_cuda_work()
             _reset_stream_orphans(reserved_keys)
+            lifecycle.check_cuda_work()
             for owner in registered:
                 owner._detach_strong_cycle()
             for graph in unregistered:
                 graph.reset()
+                lifecycle.check_cuda_work()
         except BaseException as error:
+            if lifecycle.cuda_work_quarantined():
+                lifecycle.quarantine_cuda_work(items, *drain_owners, storage)
             if on_reset_error is not None:
                 on_reset_error(error)
             raise
@@ -557,7 +591,12 @@ def close_captured_graphs(device, graphs, *, clear_owners, release_stream=None, 
             if release_stream is not None:
                 error.add_note("capture stream handle retained after graph reset failure")
 
-    reset_captured_graphs(graphs, drain_device=device, on_reset_error=retire)
+    reset_captured_graphs(
+        graphs,
+        drain_device=device,
+        on_reset_error=retire,
+        drain_owners=(clear_owners, release_stream),
+    )
     graph_refs = []
     for graph in graphs.values():
         try:
@@ -577,7 +616,27 @@ def close_captured_graphs(device, graphs, *, clear_owners, release_stream=None, 
         release_stream()
 
 
-def _seed_warmup_workspaces(stream, device, pool=None):
+def _seed_storage(storage):
+    # Callers seeding just a stream or pool still use the active core allocator.
+    if storage is None:
+        storage = active_core_storage()
+    check_cuda_backing(storage)
+    return storage
+
+
+def _seed_gemms(operand, bias, out, storage, *, batched):
+    # A void allocator callback can fail without the preceding GEMM raising.
+    # The caller retains all operands until the target stream has drained.
+    torch.mm(operand, operand, out=out)
+    check_cuda_backing(storage)
+    torch.addmm(bias, operand, operand, out=out)
+    if batched:
+        check_cuda_backing(storage)
+        batch = operand.view(1, 512, 512)
+        torch.bmm(batch, batch, out=out.view(1, 512, 512))
+
+
+def _seed_warmup_workspaces(stream, device, pool=None, storage=None):
     """Seed the calling thread's warmup-stream workspace in a dedicated pool.
 
     Workspaces are cached per thread's cuBLAS handle, so seeding runs on
@@ -591,6 +650,7 @@ def _seed_warmup_workspaces(stream, device, pool=None):
     backing stays mapped outside transient storage, ``storage.pool``, and
     ``storage.graph_pool`` while remaining inside declared core mappings.
     """
+    storage = _seed_storage(storage)
     with torch.cuda.device(device):
         index = torch.cuda.current_device()
         if pool is None:
@@ -601,9 +661,9 @@ def _seed_warmup_workspaces(stream, device, pool=None):
         operand = torch.empty((512, 512), dtype=torch.bfloat16, device=device)
         bias = torch.empty((512,), dtype=torch.bfloat16, device=device)
         out = torch.empty_like(operand)
-        torch.mm(operand, operand, out=out)
-        torch.addmm(bias, operand, operand, out=out)
-    stream.synchronize()
+        with guard_cuda_backing(stream, pool, operand, bias, out, storage=storage):
+            _seed_gemms(operand, bias, out, storage, batched=False)
+            stream.synchronize()
 
 
 def _seed_auxiliary_workspaces(session, device, *, warmup_storage, pool=None):
@@ -632,6 +692,7 @@ def _seed_auxiliary_workspaces(session, device, *, warmup_storage, pool=None):
             streams.append(candidate)
     if not streams:
         return
+    storage = _seed_storage(warmup_storage)
     with torch.cuda.device(device):
         index = torch.cuda.current_device()
     target_pool = getattr(warmup_storage, "graph_pool", None) if pool is None else pool
@@ -641,11 +702,9 @@ def _seed_auxiliary_workspaces(session, device, *, warmup_storage, pool=None):
             operand = torch.empty((512, 512), dtype=torch.bfloat16, device=device)
             bias = torch.empty((512,), dtype=torch.bfloat16, device=device)
             out = torch.empty_like(operand)
-            torch.mm(operand, operand, out=out)
-            torch.addmm(bias, operand, operand, out=out)
-            batched = operand.view(1, 512, 512)
-            torch.bmm(batched, batched, out=out.view(1, 512, 512))
-        target_stream.synchronize()
+            with guard_cuda_backing(streams, session, target_pool, operand, bias, out, storage=storage):
+                _seed_gemms(operand, bias, out, storage, batched=True)
+                target_stream.synchronize()
 
 
 def _cublas_workspace_sizes():
@@ -822,7 +881,8 @@ def _active_cublas_workspace_streams(
     return tuple(found)
 
 
-def _seed_capture_cublas_workspaces(capture_stream, side_stream_handles, device, target_pool, *, scratch_pool):
+def _seed_capture_cublas_workspaces(capture_stream, side_stream_handles, device, target_pool, *, scratch_pool,
+                                    storage=None):
     """Pre-allocate capture-stream and persistent side-stream cuBLAS workspaces in ``target_pool``.
 
     PyTorch's CUDACachingAllocator rounds each 8–32 MiB cuBLAS workspace up to a larger
@@ -832,6 +892,7 @@ def _seed_capture_cublas_workspaces(capture_stream, side_stream_handles, device,
     export trimming reclaim inactive tails (or prune the segment completely when no graph uses
     cuBLAS), while ``export_model`` marks the active workspace scratch in ``zero_ranges``.
     """
+    storage = _seed_storage(storage)
     with torch.cuda.device(device):
         alloc_stream = torch.cuda.current_stream(device)
         with torch.cuda.use_mem_pool(scratch_pool):
@@ -850,13 +911,13 @@ def _seed_capture_cublas_workspaces(capture_stream, side_stream_handles, device,
                 seen_handles.add(handle)
                 streams.append(torch.cuda.ExternalStream(handle, device=device))
         for target_stream in streams:
-            target_stream.wait_stream(alloc_stream)
-            with torch.cuda.stream(target_stream), torch.cuda.use_mem_pool(target_pool):
-                torch.mm(operand, operand, out=out)
-                torch.addmm(bias, operand, operand, out=out)
-                batched = operand.view(1, 512, 512)
-                torch.bmm(batched, batched, out=out.view(1, 512, 512))
-            target_stream.synchronize()
+            with guard_cuda_backing(alloc_stream, streams, target_pool, scratch_pool, operand, bias, out,
+                                    storage=storage):
+                target_stream.wait_stream(alloc_stream)
+                with torch.cuda.stream(target_stream), torch.cuda.use_mem_pool(target_pool):
+                    check_cuda_backing(storage)
+                    _seed_gemms(operand, bias, out, storage, batched=True)
+                target_stream.synchronize()
 
 
 def _has_live_captured_workspaces(device, pool, warmup_storage=None, *, snapshot=None):
@@ -920,13 +981,11 @@ def _clear_warmup_cublas_workspaces(
         return False
     if _has_live_captured_workspaces(device, pool, warmup_storage, snapshot=snapshot):
         return False
-    torch.cuda.synchronize(device)
+    with guard_cuda_backing(warm, pool, warmup_pool, storage=warmup_storage):
+        torch.cuda.synchronize(device)
     torch._C._cuda_clearCublasWorkspaces()
     torch.cuda.empty_cache()
-    if warmup_pool is not None:
-        _seed_warmup_workspaces(warm, device, warmup_pool)
-    else:
-        _seed_warmup_workspaces(warm, device)
+    _seed_warmup_workspaces(warm, device, warmup_pool, warmup_storage)
     return True
 
 
@@ -973,6 +1032,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
     ``compile_options`` overrides Inductor configuration passed to ``ForwardCache``
     without mutating the module defaults.
     """
+    lifecycle.check_cuda_work()
     if (report_catalog and progress is not None and not getattr(session, "_graph_catalog_reported", False)
             and (not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0)):
         graph_catalog(progress, (signatures[name] for name in functions))
@@ -983,10 +1043,18 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
     _check_capture_stream_available(device=device, stream=stream)
     graphs, compiled = {}, {}
     warmup = nullcontext if warmup_storage is None else warmup_storage.transient
+    if materialize is not None and warmup_storage is not None:
+        bind_storage = materialize
+
+        def materialize():
+            # Both allocator checks must run inside ForwardCache's existing
+            # status exchange, before any rank can dispatch a warm forward.
+            with guard_cuda_backing(bind_storage, functions, session, storage=warmup_storage):
+                bind_storage()
     warm = _warmup_stream(device)
     warmup_pool = warmup_storage.warmup_pool() if hasattr(warmup_storage, "warmup_pool") else None
-    if warmup_pool is not None:
-        _seed_warmup_workspaces(warm, device, warmup_pool)
+    if warmup_storage is not None:
+        _seed_warmup_workspaces(warm, device, warmup_pool, warmup_storage)
     else:
         # Keep the 2-argument call for non-export callers and existing test stubs.
         _seed_warmup_workspaces(warm, device)
@@ -1033,7 +1101,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                 warm.wait_stream(torch.cuda.current_stream(device))
                 warm.wait_stream(stream)
                 retention = nullcontext() if warmup_storage is None else warmup_storage.retain_transient_backing()
-                with retention, warmup_wait(collective, coordinator):
+                with _preserve_forward_error() as invoke, retention, warmup_wait(collective, coordinator):
                     with torch.cuda.stream(warm):
                         prepare_kwargs = dict(progress=progress, coordinator=coordinator,
                                               materialize=materialize, warmup=warmup, before_run=before_run)
@@ -1041,8 +1109,9 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                             prepare_kwargs["stream"] = True
                         if hold_lock:
                             prepare_kwargs["_locked"] = True
-                        compiled = cache.prepare_many(forwards, signatures, **prepare_kwargs)
-                    warm.synchronize()
+                        compiled = invoke(cache.prepare_many, forwards, signatures, **prepare_kwargs)
+                    with guard_cuda_backing(warm, session, functions, compiled, storage=warmup_storage):
+                        warm.synchronize()
                     if trim_cublas:
                         compile_snapshot = _cuda_memory_snapshot(device)
                         side_streams.update(_explicit_side_stream_handles(session, (warm, stream)))
@@ -1096,13 +1165,16 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                         coordinator.barrier(f"capture warmup {name}", coordinator.ranks)
                     warm.wait_stream(torch.cuda.current_stream(device))
                     warm.wait_stream(stream)
-                    with warmup(), torch.cuda.stream(warm):
+                    with (_preserve_forward_error() as invoke, warmup(),
+                          guard_cuda_backing(warm, session, functions, compiled, storage=warmup_storage),
+                          torch.cuda.stream(warm)):
                         if before_run is not None:
                             before_run(name)
                         if name not in compiled:
-                            function()
+                            invoke(function)
                             ran_uncompiled_warmup = True
-                    warm.synchronize()
+                    with guard_cuda_backing(warm, session, functions, compiled, storage=warmup_storage):
+                        warm.synchronize()
                     stage.update(advance=1)
             stream.wait_stream(warm)
             seal_low = os.name != "nt" and getattr(warmup_storage, "integrated", False)
@@ -1146,7 +1218,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                 if cleared:
                     seed_streams = tuple(sorted(side_streams))
                     _seed_capture_cublas_workspaces(
-                        stream, seed_streams, device, target_ws_pool, scratch_pool=scratch_pool,
+                        stream, seed_streams, device, target_ws_pool, scratch_pool=scratch_pool, storage=warmup_storage,
                     )
                 else:
                     # Storage already holds captured workspaces from an earlier capture_forwards call:
@@ -1165,7 +1237,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                     if cap_stream_to_seed is not None or new_sides:
                         _seed_capture_cublas_workspaces(
                             cap_stream_to_seed, new_sides, device, target_ws_pool,
-                            scratch_pool=scratch_pool,
+                            scratch_pool=scratch_pool, storage=warmup_storage,
                         )
             ordered_names = _capture_order(names, compiled, coordinator)
             has_staged = any(getattr(fwd, "carry_allocation_bytes", 0) > 0 for fwd in compiled.values())
@@ -1216,8 +1288,15 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                                 before_run(name)
                             stream.wait_stream(warm)
                         _check_capture_stream_available(device=device, stream=stream)
-                        with _track_capture_min_compute_sms() as sm_tracker, _track_capture_cooperative_policies() as coop_policies:
-                            with communication, session.capture(), torch.cuda.graph(graph, pool=pool, stream=stream):
+                        with (_preserve_forward_error() as invoke,
+                              _track_capture_min_compute_sms() as sm_tracker,
+                              _track_capture_cooperative_policies() as coop_policies):
+                            # Graph entry itself drains CUDA. An entry or exit failure
+                            # gives no proof that it is safe to tear down the pool.
+                            with (communication, session.capture(),
+                                  guard_cuda_backing(graph, tuple(graphs.values()), graphs, compiled, functions,
+                                                     session, stream, pool, storage=warmup_storage),
+                                  torch.cuda.graph(graph, pool=pool, stream=stream)):
                                 if not pool_primed:
                                     # Prime the shared graph pool with separate work, carry, and 32 MiB
                                     # stream-workspace segments so ascending stage pools reuse one work
@@ -1228,7 +1307,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                                     _aux = torch.empty((32 << 20,), dtype=torch.uint8, device=device)
                                     del _work, _carry, _aux
                                     pool_primed = True
-                                function()
+                                invoke(function)
                         min_compute_sms = int(sm_tracker.get("min_compute_sms", 0))
                         if exporting:
                             graph = record_export_graph(graph, warmup_storage, owners=(function,))
@@ -1245,8 +1324,16 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                         _register_captured_graph(graph, name=name, device=device, stream=stream)
                         graphs[name] = graph
                         graph = None
-                    except Exception as error:
-                        error.add_note(f"Graph {name!r} on {device}: {memory_detail()}")
+                    except BaseException as error:
+                        if lifecycle.cuda_work_quarantined():
+                            lifecycle.quarantine_cuda_work(graph, function, session, stream, pool, warmup_storage)
+                            detail = "process quarantined"
+                        else:
+                            try:
+                                detail = memory_detail()
+                            except BaseException as diagnostic:
+                                detail = f"memory query failed: {diagnostic!r}"
+                        error.add_note(f"Graph {name!r} on {device}: {detail}")
                         raise
                     if name in compiled and not retain_forwards:
                         function.retire_after_capture()
@@ -1265,8 +1352,10 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                     _record_captured_pool(device, ws_pool)
         if retired:
             release_unused()
-        torch.cuda.synchronize(device)
+        with guard_cuda_backing(tuple(graphs.values()), graphs, compiled, functions, session, stream, pool,
+                                storage=warmup_storage):
+            torch.cuda.synchronize(device)
     except BaseException as error:
-        _cleanup_partial_capture(graphs, device=device, stream=stream, error=error)
+        _cleanup_partial_capture(graphs, device=device, stream=stream, error=error, storage=warmup_storage)
         raise
     return graphs, compiled
