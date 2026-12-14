@@ -3187,6 +3187,41 @@ impl RequestScheduler {
         }
     }
 
+    pub(super) fn cohort_kv(&self, mask: u64) -> u64 {
+        bits(mask)
+            .map(|slot| self.slots[slot].request.as_ref().unwrap().scheduled_consumed)
+            .fold(0u64, u64::saturating_add)
+    }
+
+    pub(super) fn estimated_cohort_kv(&self, mask: u64, batch: usize) -> u64 {
+        let count = mask.count_ones() as u64;
+        if count == 0 {
+            return 0;
+        }
+        self.cohort_kv(mask)
+            .saturating_mul((batch as u64).min(count))
+            / count
+    }
+
+    pub(super) fn adjust_decode_duration_value(
+        &self,
+        mask: u64,
+        values: &[LaneValue; REQUEST_LANES],
+        value: f64,
+        old_ns: u64,
+        new_ns: u64,
+    ) -> f64 {
+        if old_ns == new_ns {
+            return value;
+        }
+        let old_ms = old_ns as f64 / 1e6;
+        let new_ms = new_ns as f64 / 1e6;
+        value
+            + bits(mask)
+                .map(|slot| values[slot].decode(0.0, new_ms) - values[slot].decode(0.0, old_ms))
+                .sum::<f64>()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn add_candidate(
         &self,
@@ -3200,7 +3235,16 @@ impl RequestScheduler {
         discovery: cost::PrefillDiscoveryAvailability,
         curves: &mut CurveCache,
     ) {
-        let Some(duration_ns) = self.costs.duration(kind, batch, capacity) else {
+        let drafts = if kind == GraphKind::Speculative { capacity - 1 } else { 0 };
+        let packed = if kind == GraphKind::Speculative { batch * capacity } else { 0 };
+        let key = cost::Key { drafts, kind, batch, tokens: capacity, prefill: 0, packed };
+        let is_decode_family = matches!(kind, GraphKind::Decode | GraphKind::Speculative);
+        let Some(mut duration_ns) = (if is_decode_family {
+            let est_kv = self.estimated_cohort_kv(mask, batch);
+            self.costs.decode_duration_key(key, est_kv)
+        } else {
+            self.costs.duration(kind, batch, capacity)
+        }) else {
             return;
         };
         let mut offers = [(0usize, 0.0); REQUEST_LANES];
@@ -3220,16 +3264,23 @@ impl RequestScheduler {
             return;
         }
         let selected = best_cohort::<REQUEST_LANES>(&offers[..count], batch);
-        let expected = offers[..count]
+        let mut expected: f64 = offers[..count]
             .iter()
             .filter(|(s, _)| selected & (1 << s) != 0)
             .map(|(_, v)| v)
             .sum();
-        let drafts = if kind == GraphKind::Speculative { capacity - 1 } else { 0 };
-        let packed = if kind == GraphKind::Speculative { batch * capacity } else { 0 };
-        let feedback = !self.costs.is_fresh(cost::Key { drafts,
-            kind, batch, tokens: capacity, prefill: 0, packed,
-        })
+        if is_decode_family {
+            let cohort_kv = self.cohort_kv(selected);
+            if let Some(exact_ns) = self.costs.decode_duration_key(key, cohort_kv)
+                && exact_ns != duration_ns
+            {
+                expected = self.adjust_decode_duration_value(
+                    selected, values, expected, duration_ns, exact_ns,
+                );
+                duration_ns = exact_ns;
+            }
+        }
+        let feedback = !self.costs.is_fresh(key)
             || !kind.pipelines()
             || bits(selected).any(|slot| {
                 self.slots[slot].request.as_ref().unwrap().grammar_constrained

@@ -37,7 +37,7 @@ JSON timings (`[{"name", "duration_ms", "prefill_capacity", "decode_capacity", "
 | Dimension | Helios (`helios/src/scheduler/`) | Simulator (`scripts/scheduling_sim/`) |
 |---|---|---|
 | Price rebasing | `ServicePrice::rebase` preserves `p * m` across prefill chunks; `ServicePrice::rebase_upward` caps upward jumps into decode (`utility.rs`, `service.rs`) | `ServicePrice.rebase` in `utility.py` unconditionally preserves physical price on every normalizer change |
-| Timing estimator | 9-sample rolling medians; 6+1 stratified 3-parameter NNLS with upward floor and deep-context slope borrowing (`cost.rs`) | `retained-refresh` uses a 1/8 EMA over scalar graph costs (`learning_policy.py`) |
+| Timing estimator | 9-sample rolling medians; 3-stratum total-KV decode/speculative medians (`<6144`, `6144..24576`, `>=24576`); 6+1 stratified 3-parameter NNLS with upward floor and deep-context slope borrowing (`cost.rs`) | `retained-refresh` uses a 1/8 EMA over scalar graph costs (`learning_policy.py`) |
 | Execution pipeline | Up to two queued frames with projected service and deferred `published_output` delivery correction | Single graph in flight; output published immediately at completion |
 | Operations and resources | `Init`, `Restore`, `Vision`, `Snapshot`, two-stage lookahead, terminal retirement, `TERMINAL_PREFILL`, admission/preemption, cache pages, `B/D/W/P` packed rounds | Pure prefill, decode, and mixed graphs only; no prerequisites, terminal retirement, cache capacity, or packed GPU allocation |
 | Waiting-cost model | Excluded-only waiting (`sigma_i = (K - b) * T / b`) | `utility.py` matches excluded-only waiting; `oracle.py` and `continuation.py` charge all live decoders during every graph |
