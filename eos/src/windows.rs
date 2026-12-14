@@ -185,6 +185,42 @@ pub fn map_host(bytes: usize) -> io::Result<usize> {
     Ok(ptr as usize)
 }
 
+/// Explicit 2 MiB Linux `MAP_HUGETLB` page size (`2,097,152` bytes).
+pub const HUGETLB_2MB: usize = 2 << 20;
+
+/// Round `bytes` up to a non-zero multiple of [`HUGETLB_2MB`].
+pub fn align_up_hugetlb_2mb(bytes: usize) -> Option<usize> {
+    if bytes == 0 {
+        return None;
+    }
+    bytes.checked_next_multiple_of(HUGETLB_2MB)
+}
+
+/// Reports whether Linux 2 MiB `MAP_HUGETLB` host backing is active; always `false` on Windows.
+pub fn host_hugetlb_enabled() -> bool {
+    false
+}
+
+/// Returns the actual mapped length for a host buffer returned by [`map_host`].
+pub fn host_mapping_len(_address: usize, requested_bytes: usize) -> usize {
+    requested_bytes
+}
+
+/// Reports whether `address` is a tracked 2 MiB `MAP_HUGETLB` mapping; always `false` on Windows.
+pub fn is_hugetlb_mapping(_address: usize) -> bool {
+    false
+}
+
+/// Explicit 2 MiB `MAP_HUGETLB` mapping is Linux-only; always returns `None` on Windows.
+pub fn try_map_hugetlb_2mb(_bytes: usize) -> Option<(usize, usize)> {
+    None
+}
+
+/// Fixed 2 MiB `MAP_HUGETLB` mapping is Linux-only; always returns `None` on Windows.
+pub fn try_map_fixed_hugetlb_2mb(_address: usize, _bytes: usize) -> Option<usize> {
+    None
+}
+
 /// Reports whether Linux transparent huge page faults are non-blocking; always `false` on Windows.
 pub fn thp_prefault_is_nonblocking() -> bool {
     false

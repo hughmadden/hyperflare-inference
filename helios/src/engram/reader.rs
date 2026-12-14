@@ -302,10 +302,22 @@ pub(crate) struct Resident {
 struct ResidentMapping {
     address: usize,
     nbytes: usize,
+    #[cfg(target_os = "linux")]
+    hugetlb: bool,
 }
 
 #[cfg(unix)]
 impl ResidentMapping {
+    fn is_hugetlb(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.hugetlb
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
     #[cfg(target_os = "linux")]
     fn open_readonly_view(file: &File) -> std::io::Result<File> {
         File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))
@@ -366,7 +378,12 @@ impl ResidentMapping {
             }
             format!("map resident embedding table: {error}")
         })?;
-        let mapping = Self { address, nbytes };
+        let mapping = Self {
+            address,
+            nbytes,
+            #[cfg(target_os = "linux")]
+            hugetlb: false,
+        };
         if writable {
             mapping.apply_thp_advice(thp)?;
         }
@@ -387,13 +404,30 @@ impl ResidentMapping {
         Ok(mapping)
     }
 
-    /// Process-private anonymous memory of `nbytes`, applying the requested `thp` advice.
-    /// Avoids memfd shmem page-fault lock contention across parallel reader threads during
-    /// single-process loading while preserving host-probed THP policy.
+    /// Process-private anonymous memory of `nbytes`, applying explicit 2 MiB `MAP_HUGETLB`
+    /// backing when opted in via `FLARE_HOST_HUGETLB=1` and supported by the host driver, or
+    /// otherwise falling back to standard anonymous memory with the requested `thp` advice.
+    #[cfg(test)]
     fn anonymous(nbytes: usize, thp: ThpAdvice) -> Result<Self> {
+        Self::anonymous_with_hugetlb(nbytes, thp, crate::os::host_hugetlb_enabled())
+    }
+
+    fn anonymous_with_hugetlb(nbytes: usize, thp: ThpAdvice, use_hugetlb: bool) -> Result<Self> {
         if nbytes == 0 {
             return Err("map private embedding table: mapping length must be non-zero".into());
         }
+        #[cfg(target_os = "linux")]
+        if use_hugetlb
+            && let Some((address, rounded)) = crate::os::try_map_hugetlb_2mb(nbytes)
+        {
+            return Ok(Self {
+                address,
+                nbytes: rounded,
+                hugetlb: true,
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = use_hugetlb;
         let nbytes = nbytes
             .checked_next_multiple_of(crate::os::page_size())
             .ok_or("map private embedding table: size overflows host range")?;
@@ -417,6 +451,8 @@ impl ResidentMapping {
         let mapping = Self {
             address: address as usize,
             nbytes,
+            #[cfg(target_os = "linux")]
+            hugetlb: false,
         };
         mapping.apply_thp_advice(thp)?;
         Ok(mapping)
@@ -871,8 +907,24 @@ impl Resident {
         private: bool,
         fill: impl FnOnce(usize, usize, usize) -> Result<()>,
     ) -> Result<Self> {
+        Self::initialize_with_backing_and_hugetlb(
+            plane,
+            thp,
+            private,
+            crate::os::host_hugetlb_enabled(),
+            fill,
+        )
+    }
+
+    fn initialize_with_backing_and_hugetlb(
+        plane: &Plane,
+        thp: ThpAdvice,
+        private: bool,
+        use_hugetlb: bool,
+        fill: impl FnOnce(usize, usize, usize) -> Result<()>,
+    ) -> Result<Self> {
         #[cfg(windows)]
-        let _ = (thp, private);
+        let _ = (thp, private, use_hugetlb);
         let skip = plane.resident_skip();
         let required = skip
             .checked_add(plane.nbytes)
@@ -880,7 +932,7 @@ impl Resident {
         let extent = plane.resident_bytes()?;
         #[cfg(unix)]
         let (storage, backing) = if private {
-            (ResidentMapping::anonymous(extent, thp)?, None)
+            (ResidentMapping::anonymous_with_hugetlb(extent, thp, use_hugetlb)?, None)
         } else {
             let descriptor = unsafe {
                 libc::memfd_create(
@@ -913,7 +965,11 @@ impl Resident {
         #[cfg(unix)]
         match backing {
             None => {
-                storage.make_read_only()?;
+                // Keep explicit 2 MiB MAP_HUGETLB VMAs writable: NVIDIA cuMemHostRegister_v2
+                // pins user pages with FOLL_WRITE and fails on read-only VMAs.
+                if !storage.is_hugetlb() {
+                    storage.make_read_only()?;
+                }
                 Ok(Self {
                     storage,
                     file: None,
@@ -4918,5 +4974,64 @@ mod tests {
     fn anonymous_resident_mapping_rejects_zero_and_overflow_lengths() {
         assert!(ResidentMapping::anonymous(0, ThpAdvice::Default).is_err());
         assert!(ResidentMapping::anonymous(usize::MAX, ThpAdvice::Default).is_err());
+        assert!(ResidentMapping::anonymous_with_hugetlb(0, ThpAdvice::Default, true).is_err());
+        assert!(
+            ResidentMapping::anonymous_with_hugetlb(usize::MAX, ThpAdvice::Default, true).is_err()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_resident_hugetlb_keeps_rw_or_falls_back_cleanly() {
+        let payload: Vec<u8> = (0..8192).map(|i| ((i * 19 + 5) & 0xff) as u8).collect();
+        let plane = Plane::single(0, 0, payload.len(), 128);
+        let resident = Resident::initialize_with_backing_and_hugetlb(
+            &plane,
+            ThpAdvice::Huge,
+            true,
+            true,
+            |address, extent, _| {
+                assert!(extent >= payload.len());
+                unsafe {
+                    std::ptr::copy_nonoverlapping(payload.as_ptr(), address as *mut u8, payload.len());
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(resident.descriptor().is_none());
+        assert_eq!(resident.bytes(), payload.as_slice());
+
+        let maps = std::fs::read_to_string("/proc/self/maps").expect("read /proc/self/maps");
+        let addr = resident.storage.address;
+        let end = addr + resident.storage.nbytes;
+        let perms = maps
+            .lines()
+            .find_map(|line| {
+                let mut fields = line.split_whitespace();
+                let (s, e) = fields.next()?.split_once('-')?;
+                let vma_start = usize::from_str_radix(s, 16).ok()?;
+                let vma_end = usize::from_str_radix(e, 16).ok()?;
+                (vma_start <= addr && end <= vma_end).then(|| fields.next().unwrap_or(""))
+            })
+            .expect("resident VMA present in /proc/self/maps");
+
+        if resident.storage.is_hugetlb() {
+            assert_eq!(resident.storage.nbytes, crate::os::HUGETLB_2MB);
+            assert_eq!(addr % crate::os::HUGETLB_2MB, 0);
+            assert!(
+                perms.starts_with("rw-"),
+                "HugeTLB resident VMA must remain writable for cuMemHostRegister FOLL_WRITE, got {perms}"
+            );
+        } else {
+            assert_eq!(
+                resident.storage.nbytes,
+                payload.len().next_multiple_of(crate::os::page_size())
+            );
+            assert!(
+                perms.starts_with("r--"),
+                "Fallback anonymous resident VMA must be read-only, got {perms}"
+            );
+        }
     }
 }

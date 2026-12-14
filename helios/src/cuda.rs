@@ -562,13 +562,14 @@ pub(crate) unsafe fn register_host(
         ));
     }
     let driver = Driver::load()?;
+    let register_bytes = crate::os::host_mapping_len(address, nbytes);
     // SAFETY: The context handle was produced by the driver, and the caller
     // guarantees the range stays mapped until the registration is dropped.
     unsafe {
         driver.check("cuCtxSetCurrent", (driver.set_context)(context as Handle))?;
         driver.check(
             "cuMemHostRegister_v2",
-            (driver.host_register)(address as Handle, nbytes, HOST_REGISTER_PORTABLE),
+            (driver.host_register)(address as Handle, register_bytes, HOST_REGISTER_PORTABLE),
         )?;
     }
     // Own the registration before querying its device alias so a failed query
