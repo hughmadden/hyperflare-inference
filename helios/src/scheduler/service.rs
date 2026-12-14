@@ -341,6 +341,12 @@ impl RequestScheduler {
             } else {
                 self.prefill_requires_terminal_completion_from(request, start, cut)
             };
+            // Padding dominance offers the planner only the smallest capacity for a given
+            // kind and prefill work, so only the smallest measured capacity may set the
+            // normalizer. A larger graph can predict a much shorter time for the same small
+            // fill than the graph the planner runs. The catalog is ascending and work does not
+            // decrease with capacity, so the last counted work per kind identifies repeats.
+            let mut counted_work = [0usize; 3];
             for &capacity in catalog {
                 let work = self.prefill_work_from(request, start, capacity, cut);
                 if work == 0 {
@@ -351,11 +357,20 @@ impl RequestScheduler {
                 if terminal_only && kind == GraphKind::Prefill {
                     continue;
                 }
+                let counted = &mut counted_work[match kind {
+                    GraphKind::TerminalPrefill => 1,
+                    GraphKind::ScoredPrefill => 2,
+                    _ => 0,
+                }];
+                if *counted == work {
+                    continue;
+                }
                 if let Some(ns) = self
                     .costs
                     .prefill_duration(kind, capacity, work, request.consumed_tokens)
                     .filter(|n| *n > 0)
                 {
+                    *counted = work;
                     let per_ms = 1e6 / ns as f64;
                     token_rate = token_rate.max((work as f64 + f64::from(first_output)) * per_ms);
                 }
@@ -392,6 +407,10 @@ impl RequestScheduler {
         }
         if !policy::terminal_cleanup(request) {
             let mut mixed_curve = None;
+            // Mixed shapes follow the same rule: among shapes with equal rows and decode width,
+            // padding dominance offers only the smallest prompt capacity for a given prefill
+            // work. `mixed_catalog` is sorted by rows, decode width, then prompt capacity.
+            let mut counted_mixed = None;
             for &(batch, width, capacity) in &self.mixed_catalog {
                 let Some(predictor) = self
                     .costs
@@ -411,9 +430,10 @@ impl RequestScheduler {
                 {
                     let start = request.consumed_tokens as usize;
                     let work = self.prefill_work_from(request, start, capacity, cut);
-                    if work > 0 {
+                    if work > 0 && counted_mixed != Some((batch, width, work)) {
                         let ns = predictor.predict(work, request.consumed_tokens);
                         if ns > 0 {
+                            counted_mixed = Some((batch, width, work));
                             let per_ms = 1e6 / ns as f64;
                             let first = request.prefill_emits_token(start + work);
                             token_rate = token_rate.max((work as f64 + f64::from(first)) * per_ms);
