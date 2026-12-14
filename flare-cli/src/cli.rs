@@ -995,6 +995,9 @@ pub struct StageOptions {
         help_heading = "Layer pipeline"
     )]
     pub stage_rdma_min_bytes: Option<usize>,
+    /// RoCEv2 GRH traffic class (IP TOS / DSCP<<2 | ECN, e.g. `106` for DSCP 26 / AF31).
+    #[arg(long, value_name = "0..=255", help_heading = "Layer pipeline")]
+    pub stage_rdma_tclass: Option<u8>,
     /// Disable downstream Stage B single-H2D CUDA P2P broadcast and keep per-rank uploads.
     #[arg(
         long,
@@ -1064,6 +1067,7 @@ impl StageOptions {
             || self.stage_rdma.is_some()
             || !self.stage_rdma_devs.is_empty()
             || self.stage_rdma_min_bytes.is_some()
+            || self.stage_rdma_tclass.is_some()
             || self.no_stage_p2p
             || self.stage_p2p_min_bytes.is_some()
     }
@@ -1075,6 +1079,7 @@ impl StageOptions {
             min_bytes: self
                 .stage_rdma_min_bytes
                 .unwrap_or(DEFAULT_STAGE_RDMA_MIN_BYTES),
+            traffic_class: self.stage_rdma_tclass,
         }
     }
 
@@ -2121,6 +2126,8 @@ mod tests {
             "mlx5_0,mlx5_1",
             "--stage-rdma-min-bytes",
             "256K",
+            "--stage-rdma-tclass",
+            "106",
         ]);
         assert_eq!(
             rdma_up.stage.rdma_config(),
@@ -2128,6 +2135,7 @@ mod tests {
                 mode: StageRdmaMode::On,
                 devs: vec!["mlx5_0".to_string(), "mlx5_1".to_string()],
                 min_bytes: 256 * 1024,
+                traffic_class: Some(106),
             }
         );
         let up_opts = rdma_up.load_options();
@@ -2155,6 +2163,7 @@ mod tests {
                 mode: StageRdmaMode::Off,
                 devs: Vec::new(),
                 min_bytes: DEFAULT_STAGE_RDMA_MIN_BYTES,
+                traffic_class: None,
             }
         );
         assert_eq!(
@@ -2211,6 +2220,22 @@ mod tests {
                 "deadbeef",
                 "--stage-rdma-devs",
                 "mlx5_0,,mlx5_1",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "flare",
+                "run",
+                "model.safetensors",
+                "--stage-listen",
+                "10.210.0.119:19924",
+                "--stage-key-file",
+                "/tmp/stage.key",
+                "--stage-peer-identity",
+                "deadbeef",
+                "--stage-rdma-tclass",
+                "256",
             ])
             .is_err()
         );

@@ -134,6 +134,7 @@ pub struct StageRdmaConfig {
     pub mode: StageRdmaMode,
     pub devs: Vec<String>,
     pub min_bytes: usize,
+    pub traffic_class: Option<u8>,
 }
 
 impl Default for StageRdmaConfig {
@@ -142,6 +143,7 @@ impl Default for StageRdmaConfig {
             mode: StageRdmaMode::Auto,
             devs: Vec::new(),
             min_bytes: DEFAULT_STAGE_RDMA_MIN_BYTES,
+            traffic_class: None,
         }
     }
 }
@@ -2192,7 +2194,7 @@ impl StageChannel {
         self.send_step_ok_for_slot(seq, graph_index, upstream_ns, upstream_gpu_ns, boundary, None)
     }
 
-    #[cfg_attr(not(any(feature = "server", test)), allow(dead_code))]
+    #[cfg(test)]
     pub(super) fn send_step_ok_for_slot(
         &mut self,
         seq: u64,

@@ -159,11 +159,12 @@ impl LocalRankBackend {
     /// # Safety
     /// Prepared graphs, contexts, buffers, and b12x IPC allocations in `manifest` and `peers`
     /// must remain retained until `close` confirms `drained == true`.
-    pub(crate) unsafe fn new(
+    pub(crate) unsafe fn new_stage_a(
         manifest: ExecutionManifest,
         peers: Vec<ExecutionManifest>,
+        output_readback_numa: Option<usize>,
     ) -> Result<Self> {
-        unsafe { Self::new_inner(manifest, peers, None) }
+        unsafe { Self::new_inner(manifest, peers, None, output_readback_numa) }
     }
 
     pub(crate) unsafe fn new_stage_b(
@@ -172,13 +173,14 @@ impl LocalRankBackend {
         p2p: StageP2pConfig,
         receive_nic_numa: Option<usize>,
     ) -> Result<Self> {
-        unsafe { Self::new_inner(manifest, peers, Some((p2p, receive_nic_numa))) }
+        unsafe { Self::new_inner(manifest, peers, Some((p2p, receive_nic_numa)), None) }
     }
 
     unsafe fn new_inner(
         manifest: ExecutionManifest,
         peers: Vec<ExecutionManifest>,
         stage_b_p2p: Option<(StageP2pConfig, Option<usize>)>,
+        output_readback_numa: Option<usize>,
     ) -> Result<Self> {
         let copy = manifest.clone();
         let mut graphs = manifest.peer_copy_graphs.clone();
@@ -207,7 +209,9 @@ impl LocalRankBackend {
             None => None,
         };
         let inner = if peers.is_empty() {
-            LocalRankInner::Local(Box::new(unsafe { GraphExecutor::new(manifest)? }))
+            LocalRankInner::Local(Box::new(unsafe {
+                GraphExecutor::new_with_output_numa(manifest, output_readback_numa)?
+            }))
         } else if let Some((p2p, receive_nic_numa)) = effective_stage_b_p2p {
             LocalRankInner::Threaded(Box::new(unsafe {
                 super::threaded::ThreadedExecutor::new_stage_b(
@@ -219,7 +223,11 @@ impl LocalRankBackend {
             }))
         } else {
             LocalRankInner::Threaded(Box::new(unsafe {
-                super::threaded::ThreadedExecutor::new(manifest, peers)?
+                super::threaded::ThreadedExecutor::new_stage_a(
+                    manifest,
+                    peers,
+                    output_readback_numa,
+                )?
             }))
         };
         Ok(Self {
@@ -1596,7 +1604,8 @@ pub unsafe fn serve_upstream(
             };
         }
     };
-    let mut backend = match unsafe { LocalRankBackend::new(root, manifests) } {
+    let stage_numa = numa::detect_stage_numa_node(&all_listen, &config.rdma.devs);
+    let mut backend = match unsafe { LocalRankBackend::new_stage_a(root, manifests, stage_numa) } {
         Ok(backend) => backend,
         Err(error) => {
             let shutdown = Shutdown {

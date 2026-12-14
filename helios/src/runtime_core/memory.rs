@@ -5574,6 +5574,7 @@ SwapTotal:              0 kB
             mode: StageRdmaMode::Off,
             devs: Vec::new(),
             min_bytes: 1,
+            traffic_class: None,
         });
         let reserve_off = NativeModel::stage_boundary_slab_reserve_bytes(&stage_b, &opts);
         assert_eq!(reserve_off, 3 * boundary);
@@ -5586,6 +5587,7 @@ SwapTotal:              0 kB
             mode: StageRdmaMode::Auto,
             devs: Vec::new(),
             min_bytes: (boundary as usize) + 1,
+            traffic_class: None,
         });
         let reserve_high = NativeModel::stage_boundary_slab_reserve_bytes(&stage_b, &opts);
         assert_eq!(reserve_high, 3 * boundary);

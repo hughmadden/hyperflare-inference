@@ -683,7 +683,15 @@ impl GraphExecutor {
     /// until close confirms both streams drained. No other executor may mutate
     /// these inputs, graph executables, scratch or completion rows concurrently.
     pub unsafe fn new(manifest: ExecutionManifest) -> Result<Self> {
-        let mut executor = unsafe { Self::new_unstarted(manifest)? };
+        unsafe { Self::new_with_output_numa(manifest, None) }
+    }
+
+    pub(super) unsafe fn new_with_output_numa(
+        manifest: ExecutionManifest,
+        output_readback_numa: Option<usize>,
+    ) -> Result<Self> {
+        let mut executor =
+            unsafe { Self::new_unstarted_for_rank(manifest, true, output_readback_numa)? };
         for index in executor.manifest.referenced_tuning_graphs() {
             executor.run_tuning_graph(index)?;
         }
@@ -693,17 +701,26 @@ impl GraphExecutor {
 
     /// Construct rank-local streams without launching any collective graphs.
     pub(super) unsafe fn new_unstarted(manifest: ExecutionManifest) -> Result<Self> {
-        unsafe { Self::new_unstarted_for_rank(manifest, true) }
+        unsafe { Self::new_unstarted_for_rank(manifest, true, None) }
+    }
+
+    pub(super) unsafe fn new_unstarted_with_output_numa(
+        manifest: ExecutionManifest,
+        output_readback_numa: Option<usize>,
+    ) -> Result<Self> {
+        unsafe { Self::new_unstarted_for_rank(manifest, true, output_readback_numa) }
     }
 
     /// Construct peer rank streams without allocating rank-0-only readback storage.
     pub(super) unsafe fn new_unstarted_peer(manifest: ExecutionManifest) -> Result<Self> {
-        unsafe { Self::new_unstarted_for_rank(manifest, false) }
+        unsafe { Self::new_unstarted_for_rank(manifest, false, None) }
     }
 
     unsafe fn new_unstarted_for_rank(
         manifest: ExecutionManifest,
         rank_zero: bool,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+        output_readback_numa: Option<usize>,
     ) -> Result<Self> {
         manifest.validate()?;
         let mut max_output_bytes = 0usize;
@@ -820,7 +837,7 @@ impl GraphExecutor {
         let output_readback = if max_output_bytes > 0 {
             #[cfg(target_os = "linux")]
             let allocated = if rank_zero {
-                let mut buf = super::pipeline::BoundaryBuffer::new(None);
+                let mut buf = super::pipeline::BoundaryBuffer::new(output_readback_numa);
                 match buf.ensure_capacity(max_output_bytes) {
                     Ok(()) => {
                         let slab = std::sync::Arc::clone(

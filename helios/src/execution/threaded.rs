@@ -1028,7 +1028,15 @@ pub(crate) struct ThreadedExecutor(ThreadedCoordinator<GraphExecutor>);
 
 impl ThreadedExecutor {
     pub unsafe fn new(manifest: ExecutionManifest, ranks: Vec<ExecutionManifest>) -> Result<Self> {
-        unsafe { Self::new_inner(manifest, ranks, None) }
+        unsafe { Self::new_inner(manifest, ranks, None, None) }
+    }
+
+    pub(crate) unsafe fn new_stage_a(
+        manifest: ExecutionManifest,
+        ranks: Vec<ExecutionManifest>,
+        output_readback_numa: Option<usize>,
+    ) -> Result<Self> {
+        unsafe { Self::new_inner(manifest, ranks, None, output_readback_numa) }
     }
 
     pub(crate) unsafe fn new_stage_b(
@@ -1038,13 +1046,14 @@ impl ThreadedExecutor {
         preferred_numa: Option<usize>,
     ) -> Result<Self> {
         let stage_b_p2p = p2p.enabled.then_some((p2p.min_bytes, preferred_numa));
-        unsafe { Self::new_inner(manifest, ranks, stage_b_p2p) }
+        unsafe { Self::new_inner(manifest, ranks, stage_b_p2p, None) }
     }
 
     unsafe fn new_inner(
         manifest: ExecutionManifest,
         ranks: Vec<ExecutionManifest>,
         stage_b_p2p: Option<(usize, Option<usize>)>,
+        output_readback_numa: Option<usize>,
     ) -> Result<Self> {
         if ranks.len() >= MAX_RANKS {
             return Err(invalid("tensor parallelism supports at most sixteen ranks"));
@@ -1087,7 +1096,9 @@ impl ThreadedExecutor {
             rank_layouts.push(extract_rank_layout(idx + 1, r));
         }
         let ring = Arc::new(DispatchRing::new(manifest.input_frame_bytes, max_uploads));
-        let local = unsafe { GraphExecutor::new_unstarted(manifest)? };
+        let local = unsafe {
+            GraphExecutor::new_unstarted_with_output_numa(manifest, output_readback_numa)?
+        };
         let watchdog_state = Arc::new(WatchdogState::new());
         let mut result = ThreadedCoordinator {
             local,

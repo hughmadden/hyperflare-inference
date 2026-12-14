@@ -163,6 +163,7 @@ pub(crate) trait RdmaFabric: Send + Sync {
         dest_qp_num: u32,
         dlid: u16,
         dgid: [u8; 16],
+        traffic_class: u8,
     ) -> Result<()>;
     fn destroy_qp(&self, qp_id: u64) -> Result<()>;
     fn close_hca(&self, hca_id: u64) -> Result<()>;
@@ -441,6 +442,33 @@ fn sysfs_gid_is_rocev2(dev_name: &str, port: u8, idx: usize) -> bool {
         Ok(raw) => raw.trim().eq_ignore_ascii_case("RoCE v2"),
         Err(_) => false,
     }
+}
+
+fn parse_sysfs_traffic_class(raw: &str) -> Option<u8> {
+    let trimmed = raw.trim();
+    let after_prefix = trimmed.strip_prefix("tclass=").unwrap_or(trimmed);
+    let token = after_prefix.split_whitespace().next()?;
+    token.parse::<u8>().ok()
+}
+
+fn resolve_roce_traffic_class(explicit: Option<u8>, dev_name: &str, port_num: u8) -> u8 {
+    if let Some(tc) = explicit {
+        return tc;
+    }
+    let configfs_path =
+        format!("/sys/kernel/config/rdma_cm/{dev_name}/ports/{port_num}/default_roce_tos");
+    if let Ok(raw) = std::fs::read_to_string(configfs_path)
+        && let Some(tc) = parse_sysfs_traffic_class(&raw)
+    {
+        return tc;
+    }
+    let sysfs_path = format!("/sys/class/infiniband/{dev_name}/tc/{port_num}/traffic_class");
+    if let Ok(raw) = std::fs::read_to_string(sysfs_path)
+        && let Some(tc) = parse_sysfs_traffic_class(&raw)
+    {
+        return tc;
+    }
+    0
 }
 
 struct LiveHcaSlot {
@@ -765,6 +793,7 @@ impl RdmaFabric for LiveRdmaFabric {
         dest_qp_num: u32,
         dlid: u16,
         dgid: [u8; 16],
+        traffic_class: u8,
     ) -> Result<()> {
         let api = ensure_stage_verbs()?;
         let qp = *self
@@ -787,7 +816,7 @@ impl RdmaFabric for LiveRdmaFabric {
                 flow_label: 0,
                 sgid_index,
                 hop_limit: 64,
-                traffic_class: 0,
+                traffic_class,
                 _pad: 0,
             },
             dlid,
@@ -1538,6 +1567,7 @@ pub(crate) struct PendingRdmaRx {
     rails: Vec<RxRailHandle>,
     slabs: Option<[Arc<MappedSlab>; 3]>,
     configured_stage_ips: Vec<IpAddr>,
+    traffic_class: Option<u8>,
     session_key: [u8; 32],
     client_challenge: [u8; 32],
     offer_bytes: Vec<u8>,
@@ -1779,6 +1809,7 @@ impl PendingRdmaRx {
                 rails,
                 slabs,
                 configured_stage_ips: configured_stage_ips.to_vec(),
+                traffic_class: config.traffic_class,
                 session_key: *session_key,
                 client_challenge: *client_challenge,
                 offer_bytes,
@@ -1845,10 +1876,16 @@ impl PendingRdmaRx {
 
         // Connect QPs and post initial recv WRs; if a local verbs op fails after the TCP session
         // is established, clean up partial verbs state and fall back cleanly to TCP (HFI-08).
+        let mut connected_tclasses = Vec::with_capacity(replies.len());
         for r in &replies {
             let idx = usize::from(r.downstream_rail_index);
             let rail = &self.rails[idx];
             let mtu = rail.spec.mtu.min(r.mtu).max(1);
+            let tc = resolve_roce_traffic_class(
+                self.traffic_class,
+                &rail.spec.dev_name,
+                rail.spec.port_num,
+            );
             if let Err(err) = self.fabric.connect_qp(
                 rail.qp_id,
                 rail.spec.port_num,
@@ -1857,6 +1894,7 @@ impl PendingRdmaRx {
                 r.qp_num,
                 r.lid,
                 r.gid,
+                tc,
             ) {
                 eprintln!(
                     "warning: downstream RoCEv2 connect_qp failed on {} ({err}); falling back to TCP",
@@ -1865,6 +1903,7 @@ impl PendingRdmaRx {
                 self.release_pending()?;
                 return Ok(None);
             }
+            connected_tclasses.push(tc);
             for wr_i in 0..INITIAL_RECV_WR_DEPTH {
                 if let Err(err) = self.fabric.post_recv_empty(rail.qp_id, wr_i as u64) {
                     eprintln!(
@@ -1909,6 +1948,17 @@ impl PendingRdmaRx {
             }
         }
         let slabs = self.slabs.take();
+        let rail_names: Vec<&str> = active_rails
+            .iter()
+            .map(|r| r.spec.dev_name.as_str())
+            .collect();
+        let tc_strs: Vec<String> = connected_tclasses.iter().map(u8::to_string).collect();
+        eprintln!(
+            "info: downstream stage RoCEv2 active: {} rail(s) [{}], tclass=[{}]",
+            active_rails.len(),
+            rail_names.join(", "),
+            tc_strs.join(", "),
+        );
         Ok(Some(StageRdmaRx {
             fabric: Arc::clone(&self.fabric),
             rails: active_rails,
@@ -2050,6 +2100,7 @@ impl Drop for StageRdmaRx {
 
 struct TxRailHandle {
     spec: DiscoveredHca,
+    traffic_class: u8,
     hca_id: u64,
     send_cq: u64,
     recv_cq: u64,
@@ -2233,6 +2284,7 @@ impl StageRdmaTx {
         pairs: &[(DiscoveredHca, usize, &RailOffer)],
         max_boundary_bytes: usize,
         numa_hint: Option<usize>,
+        traffic_class: Option<u8>,
         external_tx_slab: Option<Arc<MappedSlab>>,
         session_key: &[u8; 32],
         client_challenge: &[u8; 32],
@@ -2440,6 +2492,8 @@ impl StageRdmaTx {
                 }
             };
             let mtu = spec.mtu.min(offer.mtu).max(1);
+            let resolved_tc =
+                resolve_roce_traffic_class(traffic_class, &spec.dev_name, spec.port_num);
             if let Err(err) = fabric.connect_qp(
                 qp.qp_id,
                 spec.port_num,
@@ -2448,6 +2502,7 @@ impl StageRdmaTx {
                 offer.qp_num,
                 offer.lid,
                 offer.gid,
+                resolved_tc,
             ) {
                 if let Err(rb_err) = rollback_tx_setup(
                     fabric,
@@ -2490,6 +2545,7 @@ impl StageRdmaTx {
             });
             rails.push(TxRailHandle {
                 spec: spec.clone(),
+                traffic_class: resolved_tc,
                 hca_id,
                 send_cq,
                 recv_cq,
@@ -2648,6 +2704,7 @@ impl StageRdmaTx {
             &pairs,
             max_boundary_bytes,
             numa_hint,
+            config.traffic_class,
             eligible_external,
             session_key,
             client_challenge,
@@ -2667,6 +2724,7 @@ impl StageRdmaTx {
                     &pairs,
                     max_boundary_bytes,
                     numa_hint,
+                    config.traffic_class,
                     None,
                     session_key,
                     client_challenge,
@@ -2699,6 +2757,15 @@ impl StageRdmaTx {
             offer_bytes,
             effective_min,
             &replies,
+        );
+        let rail_names: Vec<&str> = rails.iter().map(|r| r.spec.dev_name.as_str()).collect();
+        let tc_strs: Vec<String> = rails.iter().map(|r| r.traffic_class.to_string()).collect();
+        let zero_copy = matches!(tx_buf, TxSlab::External(_));
+        eprintln!(
+            "info: upstream stage RoCEv2 active: {} rail(s) [{}], tclass=[{}], zero_copy={zero_copy}",
+            rails.len(),
+            rail_names.join(", "),
+            tc_strs.join(", "),
         );
         Ok((
             reply_bytes,
@@ -3022,6 +3089,7 @@ pub(crate) mod testing {
         init_qp_calls: usize,
         reg_mr_calls: usize,
         connect_calls: usize,
+        connect_traffic_classes: Vec<u8>,
         post_recv_calls: usize,
         destroy_qp_calls: usize,
         destroy_cq_calls: usize,
@@ -3121,6 +3189,10 @@ pub(crate) mod testing {
 
         pub(crate) fn connect_calls(&self) -> usize {
             self.ctl.lock().unwrap().connect_calls
+        }
+
+        pub(crate) fn connect_traffic_classes(&self) -> Vec<u8> {
+            self.ctl.lock().unwrap().connect_traffic_classes.clone()
         }
 
         pub(crate) fn recv_posts_on_qp_index(&self, idx: usize) -> usize {
@@ -3423,6 +3495,7 @@ pub(crate) mod testing {
             dest_qp_num: u32,
             _dlid: u16,
             _dgid: [u8; 16],
+            traffic_class: u8,
         ) -> Result<()> {
             let mut c = self.ctl.lock().unwrap();
             let call_idx = c.connect_calls;
@@ -3437,6 +3510,7 @@ pub(crate) mod testing {
             {
                 return Err(stage_err(format!("simulated connect_qp failure on {target_dev}")));
             }
+            c.connect_traffic_classes.push(traffic_class);
             let mut s = self.state.lock().unwrap();
             let peer_id = *s
                 .qpn_to_qp
@@ -3602,6 +3676,7 @@ pub(crate) mod testing {
             mode: StageRdmaMode::On,
             devs: Vec::new(),
             min_bytes: DEFAULT_RDMA_MIN_BYTES,
+            traffic_class: None,
         }
     }
 
@@ -3796,11 +3871,13 @@ pub(crate) mod testing {
             mode: StageRdmaMode::On,
             devs: vec!["mlx5_0".into()],
             min_bytes: DEFAULT_RDMA_MIN_BYTES,
+            traffic_class: None,
         };
         let cfg_a = StageRdmaConfig {
             mode: StageRdmaMode::On,
             devs: vec!["mlx5_1".into()],
             min_bytes: DEFAULT_RDMA_MIN_BYTES,
+            traffic_class: None,
         };
         let (offer_d, pending_d, _) = PendingRdmaRx::prepare(
             f_dn_disjoint.clone(),
@@ -4225,6 +4302,7 @@ pub(crate) mod testing {
             mode: StageRdmaMode::On,
             devs: vec!["mlx5_0".into()],
             min_bytes: DEFAULT_RDMA_MIN_BYTES,
+            traffic_class: None,
         };
         let (offer, pending, _) = PendingRdmaRx::prepare(
             f_down.clone(),
@@ -4646,6 +4724,70 @@ pub(crate) mod testing {
             "unconfirmed external slab MR teardown must retain MappedSlab mapping indefinitely"
         );
         drop(pending);
+        drop(rx_bufs);
+    }
+
+    #[test]
+    fn parse_sysfs_traffic_class_handles_configfs_and_ofed_formats() {
+        assert_eq!(parse_sysfs_traffic_class("106\n"), Some(106));
+        assert_eq!(parse_sysfs_traffic_class("tclass=106\n"), Some(106));
+        assert_eq!(parse_sysfs_traffic_class("0\n"), Some(0));
+        assert_eq!(parse_sysfs_traffic_class("-1\n"), None);
+        assert_eq!(parse_sysfs_traffic_class("256\n"), None);
+        assert_eq!(parse_sysfs_traffic_class("garbage"), None);
+    }
+
+    #[test]
+    fn explicit_rdma_traffic_class_propagates_to_upstream_and_downstream_qps() {
+        let (f_up, f_dn) = MockStageRdmaFabric::dual_rail_rocev2_pair();
+        let cap = 256 * 1024;
+        let cfg = StageRdmaConfig {
+            mode: StageRdmaMode::On,
+            devs: Vec::new(),
+            min_bytes: DEFAULT_RDMA_MIN_BYTES,
+            traffic_class: Some(106),
+        };
+        let key = [0x91u8; 32];
+        let c_chal = [0x92u8; 32];
+        let s_chal = [0x93u8; 32];
+        let mut rx_bufs = [
+            Arc::new(BoundaryBuffer::new(None)),
+            Arc::new(BoundaryBuffer::new(None)),
+            Arc::new(BoundaryBuffer::new(None)),
+        ];
+        let (offer, pending, _) = PendingRdmaRx::prepare(
+            f_dn.clone(),
+            &mut rx_bufs,
+            cap,
+            None,
+            &cfg,
+            &[],
+            &key,
+            &c_chal,
+        )
+        .unwrap();
+        let (reply, tx_opt, _) = StageRdmaTx::setup_from_offer(
+            f_up.clone(),
+            &offer,
+            cap,
+            None,
+            &cfg,
+            &[],
+            &key,
+            &c_chal,
+            &s_chal,
+        )
+        .unwrap();
+        let tx = tx_opt.expect("dual-rail RDMA TX must initialize");
+        let rx = pending
+            .unwrap()
+            .finalize(&reply, &s_chal)
+            .unwrap()
+            .expect("dual-rail RDMA RX must finalize");
+        assert_eq!(f_up.connect_traffic_classes(), vec![106, 106]);
+        assert_eq!(f_dn.connect_traffic_classes(), vec![106, 106]);
+        drop(tx);
+        drop(rx);
         drop(rx_bufs);
     }
 }
