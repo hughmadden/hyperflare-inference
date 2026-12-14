@@ -31,8 +31,6 @@ Complete(before, after, window, rank, failed) ==
     LET job == before.windows[window]
         done == job.done \cup {rank}
     IN /\ rank \in job.accepted \ job.done
-       /\ \A earlier \in 1..(window - 1) :
-              rank \in before.windows[earlier].accepted => rank \in before.windows[earlier].done
        /\ after = [before EXCEPT
               !.windows[window].done = done,
               !.windows[window].pending = done # job.accepted,
@@ -68,7 +66,8 @@ AggregateRequiresEveryAcceptedRankAt(st) ==
 EveryAcceptedJobRepliesOnceAt(st) ==
     \A w \in Windows : st.windows[w].accepted # {} /\ ~st.windows[w].pending => st.windows[w].replies = 1
 PartialAcceptanceReturnsErrorAt(st) ==
-    \A w \in Windows : st.windows[w].accepted # {} /\ st.windows[w].accepted # Active(st) => st.windows[w].error # 0
+    \A w \in Windows : LET job == st.windows[w] IN
+        job.accepted # {} /\ job.accepted # Active(st) => job.error = FirstRefusal(job.accepted, Active(st))
 OutstandingCountsAcceptedRanksAt(st) ==
     \A r \in Ranks : st.outstanding[r] = Cardinality({w \in Windows : r \in st.windows[w].accepted \ st.windows[w].done})
 
