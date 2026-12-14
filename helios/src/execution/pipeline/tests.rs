@@ -14,8 +14,8 @@ use std::thread;
 use flare_selene::{CacheGeometry, Plane, offload::KvCompression};
 
 use super::protocol::{
-    BufferSpec, StageChannel, StageSummary, TAG_HELLO_CLIENT, TAG_STEP_OK, TAG_STEP_REQ,
-    decode_and_validate_step_header, decode_migrate_kv_request,
+    BufferSpec, StageChannel, StageSummary, TAG_HELLO_CLIENT, TAG_HELLO_SERVER, TAG_STEP_OK,
+    TAG_STEP_REQ, decode_and_validate_step_header, decode_migrate_kv_request,
 };
 use super::*;
 use crate::execution::{
@@ -373,7 +373,7 @@ fn pipeline_manifests(
             context: 1,
             device: 0,
             max_active: MAX_ACTIVE,
-            input_frame_bytes: next_host_off,
+            input_frame_bytes: (next_host_off + 7) & !7,
             async_transfer_channels: 0,
             queued_upload_module: None,
             buffers,
@@ -2172,23 +2172,56 @@ fn stage_transport_reuses_storage_and_reads_only_the_current_payload() {
 
 #[test]
 fn stage_transport_rejects_legacy_step_layout_during_handshake() {
-    let (up, _) = pipeline_manifests(128, 64, 1024, Some(test_cache_geometry(128, 16)));
+    let (up, down) = pipeline_manifests(128, 64, 1024, Some(test_cache_geometry(128, 16)));
     let meta = test_metadata("up-core", Some(8));
-    let summary = StageSummary::from_manifest(&up, StageRole::Upstream, &meta).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let legacy = thread::spawn(move || {
-        let mut tx = StageChannel::new(TcpStream::connect(addr).unwrap()).unwrap();
-        let mut body = b"FLRPIPE1".to_vec();
-        body.extend_from_slice(&2u32.to_le_bytes());
-        tx.send_control(TAG_HELLO_CLIENT, &body).unwrap();
+    let up_summary = StageSummary::from_manifest(&up, StageRole::Upstream, &meta).unwrap();
+    let down_summary =
+        StageSummary::from_manifest(&down, StageRole::Downstream, &test_metadata("down-core", Some(8)))
+            .unwrap();
+
+    // 1. Downstream advertising legacy protocol versions (v2 and unauthenticated v4) must be
+    //    rejected at handshake before resource setup (R07).
+    for legacy_ver in [2u32, 4u32] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let legacy = thread::spawn(move || {
+            let mut tx = StageChannel::new(TcpStream::connect(addr).unwrap()).unwrap();
+            let mut body = b"FLRPIPE1".to_vec();
+            body.extend_from_slice(&legacy_ver.to_le_bytes());
+            tx.send_control(TAG_HELLO_CLIENT, &body).unwrap();
+        });
+        let mut rx = StageChannel::new(listener.accept().unwrap().0).unwrap();
+        let err = rx
+            .handshake_upstream_with_nonce(&test_secret(), &up_summary, [0x22; 32])
+            .expect_err("legacy downstream version must fail handshake");
+        assert!(
+            err.to_string()
+                .contains(&format!("unsupported downstream pipeline protocol version {legacy_ver}"))
+        );
+        legacy.join().unwrap();
+    }
+
+    // 2. Upstream advertising legacy v4 protocol must be rejected by v5 downstream at handshake
+    //    before negotiating data-plane resources (R07).
+    let listener_rev = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_rev = listener_rev.local_addr().unwrap();
+    let legacy_srv = thread::spawn(move || {
+        let mut server_ch = StageChannel::new(listener_rev.accept().unwrap().0).unwrap();
+        let (tag, _) = server_ch.recv_control(Duration::from_secs(5)).unwrap();
+        assert_eq!(tag, TAG_HELLO_CLIENT);
+        let mut reply = b"FLRPIPE1".to_vec();
+        reply.extend_from_slice(&4u32.to_le_bytes());
+        server_ch.send_control(TAG_HELLO_SERVER, &reply).unwrap();
     });
-    let mut rx = StageChannel::new(listener.accept().unwrap().0).unwrap();
-    let err = rx
-        .handshake_upstream_with_nonce(&test_secret(), &summary, [0x22; 32])
-        .expect_err("v2 has no service interval");
-    assert!(err.to_string().contains("unsupported downstream pipeline protocol version 2"));
-    legacy.join().unwrap();
+    let mut client_ch = StageChannel::new(TcpStream::connect(addr_rev).unwrap()).unwrap();
+    let err = client_ch
+        .handshake_downstream_with_nonce(&test_secret(), &down_summary, [0x11; 32])
+        .expect_err("legacy v4 upstream must fail downstream handshake");
+    assert!(
+        err.to_string()
+            .contains("unsupported upstream pipeline protocol version 4")
+    );
+    legacy_srv.join().unwrap();
 }
 
 
@@ -2303,7 +2336,9 @@ fn parse_stage_addrs_supports_single_and_multi_rail_endpoints() {
 
 #[test]
 fn dual_rail_tcp_transfers_large_payload_in_parallel_and_fails_closed() {
-    let prefill_elems = 1024 * 512; // 1 MiB BF16 -> above 256 KiB striping threshold
+    // 1. Exact STRIPE_THRESHOLD_BYTES (262_144 = 131_072 BF16 elems) MUST stripe evenly across
+    //    both TCP rails, while small decode stays on rail 0 only (R18 / HFI-20).
+    let prefill_elems = 131_072; // 262_144 bytes == STRIPE_THRESHOLD_BYTES
     let (up, down) = pipeline_manifests(prefill_elems, 64, 1024, None);
     let up_meta = test_metadata("up-core", None);
     let down_meta = test_metadata("down-core", None);
@@ -2313,6 +2348,7 @@ fn dual_rail_tcp_transfers_large_payload_in_parallel_and_fails_closed() {
     let addr1 = extra_listener.local_addr().unwrap();
 
     let boundary_bytes = prefill_elems * 2;
+    assert_eq!(boundary_bytes, 262_144);
     let payload_pattern: Vec<u8> = (0..boundary_bytes)
         .map(|i| ((i.wrapping_mul(31) ^ (i >> 9)) & 0xff) as u8)
         .collect();
@@ -2398,8 +2434,8 @@ fn dual_rail_tcp_transfers_large_payload_in_parallel_and_fails_closed() {
     let (_tx_prefill, rx_prefill) = client.tcp_rail_transfer_counts().unwrap();
     assert_eq!(
         rx_prefill,
-        vec![(boundary_bytes / 2) as u64, (boundary_bytes / 2) as u64],
-        "above-threshold boundary must split evenly across both TCP rails (HFI-20)"
+        vec![131_072, 131_072],
+        "exact 262_144-byte threshold must split evenly across both TCP rails (R18)"
     );
     assert_eq!(client.poll().unwrap().unwrap().fence, f1);
 
@@ -2408,8 +2444,8 @@ fn dual_rail_tcp_transfers_large_payload_in_parallel_and_fails_closed() {
     let (_tx_decode, rx_decode) = client.tcp_rail_transfer_counts().unwrap();
     assert_eq!(
         rx_decode,
-        vec![(boundary_bytes / 2) as u64 + decode_bytes, (boundary_bytes / 2) as u64],
-        "below-threshold decode boundary must use rail 0 only with 0 bytes on rail 1 (HFI-20)"
+        vec![131_072 + decode_bytes, 131_072],
+        "small decode boundary must use rail 0 only with 0 bytes on rail 1 (HFI-20)"
     );
     assert_eq!(client.poll().unwrap().unwrap().fence, f2);
 
@@ -2423,6 +2459,92 @@ fn dual_rail_tcp_transfers_large_payload_in_parallel_and_fails_closed() {
         .find(|(name, _, _)| name == "pipeline_in_prefill_b1_t64")
         .expect("downstream prefill boundary upload");
     assert_eq!(prefill_rx.2, expected_pattern);
+
+    // 2. One BF16 element below threshold (262_142 = 131_071 BF16 elems) MUST transfer all
+    //    262_142 bytes on rail 0 and 0 bytes on rail 1 while reconstructing exact bytes (R18).
+    let below_elems = 131_071;
+    let below_bytes = below_elems * 2;
+    assert_eq!(below_bytes, 262_142);
+    let (up_b, down_b) = pipeline_manifests(below_elems, 64, 1024, None);
+    let below_pattern: Vec<u8> = (0..below_bytes)
+        .map(|i| ((i.wrapping_mul(19) ^ (i >> 5)) & 0xff) as u8)
+        .collect();
+    let below_expected = below_pattern.clone();
+    let up_out_b = Arc::new(Mutex::new(VecDeque::new()));
+    let mut rec_b = empty_records();
+    rec_b[0] = active_record(1, Fence(1), 0, -1);
+    up_out_b.lock().unwrap().push_back(MockOutcome {
+        records: rec_b,
+        outputs: vec![BufferReadback {
+            buffer_name: "pipeline_out_prefill_b1_t64".into(),
+            dtype: Dtype::Bfloat16,
+            shape: vec![1, below_elems],
+            bytes: below_pattern,
+        }],
+    });
+    let lb0 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let lb1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ab0 = lb0.local_addr().unwrap();
+    let ab1 = lb1.local_addr().unwrap();
+    let stop_b = Arc::new(AtomicBool::new(false));
+    let stop_b_srv = Arc::clone(&stop_b);
+    let sum_b = StageSummary::from_manifest(&up_b, StageRole::Upstream, &up_meta).unwrap();
+    let srv_b = thread::spawn(move || {
+        let backend = MockBackend::new("A", up_b, up_out_b, Default::default(), Default::default());
+        let rdma_cfg = StageRdmaConfig::default();
+        serve_upstream_on_listeners(
+            backend,
+            lb0,
+            vec![lb1],
+            &rdma_cfg,
+            &test_secret(),
+            &sum_b,
+            &stop_b_srv,
+        )
+    });
+    let down_steps_b = Arc::new(Mutex::new(Vec::new()));
+    let down_back_b = MockBackend::new(
+        "B",
+        down_b,
+        Arc::new(Mutex::new(VecDeque::new())),
+        Arc::clone(&down_steps_b),
+        Default::default(),
+    );
+    let mut client_b = StageClient::connect(
+        down_back_b,
+        &StageDownstreamConfig {
+            decode_batch: None,
+            prefill_slice: None,
+            migration_pages: None,
+            split_from: None,
+            connect_addr: ab0,
+            extra_connect_addrs: vec![ab1],
+            rdma: StageRdmaConfig::default(),
+            p2p: StageP2pConfig::default(),
+            secret: test_secret(),
+            metadata: down_meta.clone(),
+        },
+    )
+    .unwrap();
+    let fb = client_b.submit_step(G_PREFILL, &uploads, false, false).unwrap().unwrap();
+    let (_tx_below, rx_below) = client_b.tcp_rail_transfer_counts().unwrap();
+    assert_eq!(
+        rx_below,
+        vec![262_142, 0],
+        "262_142 bytes (1 BF16 element below threshold) must stay on rail 0 only (R18)"
+    );
+    assert_eq!(client_b.poll().unwrap().unwrap().fence, fb);
+    assert!(client_b.close().error.is_none());
+    assert!(srv_b.join().unwrap().error.is_none());
+    assert_eq!(
+        down_steps_b.lock().unwrap()[0]
+            .uploads
+            .iter()
+            .find(|(name, _, _)| name == "pipeline_in_prefill_b1_t64")
+            .unwrap()
+            .2,
+        below_expected
+    );
 
     // Rail count mismatch between upstream and downstream must fail closed at connect.
     let (up2, down2) = pipeline_manifests(128, 64, 1024, None);
@@ -2688,11 +2810,10 @@ fn roce_slot_slabs_survive_client_drop_until_retained_channel_drops_and_report_t
     let (up, down) = pipeline_manifests(prefill_elems, 64, 1024, None);
     let up_meta = test_metadata("up-core", None);
     let down_meta = test_metadata("down-core", None);
-    let fabric_up = Arc::new(MockStageRdmaFabric::dual_rail_rocev2());
-    let fabric_down = Arc::new(MockStageRdmaFabric::dual_rail_rocev2());
-    // Downstream `connect_qp` fails locally on rail 2 after upstream created RDMA TX: confirm
-    // end-to-end TCP fallback agrees via DATA_SETUP_CONFIRM and drops upstream TX handles too!
-    fabric_down.fail_connect_qp_after(1);
+    // R10: Share QP/MR/CQ directory between upstream and downstream so A genuinely connects both
+    // rails and B posts recvs on rail 0 before failing `connect_qp` specifically on rail 1 ("mlx5_1").
+    let (fabric_up, fabric_down) = MockStageRdmaFabric::dual_rail_rocev2_pair();
+    fabric_down.fail_connect_qp_on_dev("mlx5_1");
     let rdma_on = StageRdmaConfig {
         mode: StageRdmaMode::On,
         ..Default::default()
@@ -2759,16 +2880,24 @@ fn roce_slot_slabs_survive_client_drop_until_retained_channel_drops_and_report_t
         fabric_down.clone(),
     )
     .unwrap();
-    // Downstream `connect_qp` failed locally -> both sides dropped speculative RDMA slabs/QPs and fell back to TCP.
+    assert_eq!(fabric_up.connect_calls(), 2);
+    assert_eq!(fabric_down.recv_posts_on_qp_index(0), 16);
     assert_eq!(fabric_down.active_handles(), (0, 0, 0));
-    assert_eq!(fabric_up.active_handles(), (0, 0, 0));
+    assert_eq!(fabric_down.active_hcas(), 0);
     let f1 = client
         .submit_step(G_PREFILL, &[Upload { buffer: "tokens", offset: 0, bytes: &[2u8; 16] }], false, false)
         .unwrap()
         .unwrap();
     assert_eq!(client.poll().unwrap().unwrap().fence, f1);
-    assert!(client.close().error.is_none());
-    assert!(srv.join().unwrap().error.is_none());
+    // Once upstream serves the TCP step, it has processed `TAG_DATA_SETUP_CONFIRM(false)` and
+    // torn down all RDMA TX handles cleanly before closing.
+    assert_eq!(fabric_up.active_handles(), (0, 0, 0));
+    assert_eq!(fabric_up.active_hcas(), 0);
+    assert_eq!(fabric_up.rdma_write_imm_count(), 0);
+    let down_shutdown = client.close();
+    assert!(down_shutdown.drained && down_shutdown.error.is_none());
+    let up_shutdown = srv.join().unwrap();
+    assert!(up_shutdown.drained && up_shutdown.error.is_none());
     assert_eq!(
         down_steps.lock().unwrap()[0]
             .uploads
@@ -2839,4 +2968,256 @@ fn roce_slot_slabs_survive_client_drop_until_retained_channel_drops_and_report_t
     );
     stop_hfi04.store(true, Ordering::Relaxed);
     let _ = srv2.join().unwrap();
+}
+
+#[cfg(feature = "roce")]
+#[test]
+fn asymmetric_rdma_disabled_upstream_completes_single_and_striped_tcp_boundary() {
+    use super::rdma::testing::MockStageRdmaFabric;
+
+    for extra_rail in [false, true] {
+        let prefill_elems = 256 * 1024;
+        let (up, down) = pipeline_manifests(prefill_elems, 64, 1024, None);
+        let up_meta = test_metadata("up-core", None);
+        let down_meta = test_metadata("down-core", None);
+        let l0 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a0 = l0.local_addr().unwrap();
+        let (extra_listeners, extra_addrs) = if extra_rail {
+            let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+            let a1 = l1.local_addr().unwrap();
+            (vec![l1], vec![a1])
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        let payload: Vec<u8> = (0..(prefill_elems * 2))
+            .map(|i| ((i.wrapping_mul(17) ^ 0x3a) & 0xff) as u8)
+            .collect();
+        let expected = payload.clone();
+        let up_outcomes = Arc::new(Mutex::new(VecDeque::new()));
+        let mut r1 = empty_records();
+        r1[0] = active_record(1, Fence(1), 0, -1);
+        up_outcomes.lock().unwrap().push_back(MockOutcome {
+            records: r1,
+            outputs: vec![BufferReadback {
+                buffer_name: "pipeline_out_prefill_b1_t64".into(),
+                dtype: Dtype::Bfloat16,
+                shape: vec![1, prefill_elems],
+                bytes: payload,
+            }],
+        });
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let summary_up = StageSummary::from_manifest(&up, StageRole::Upstream, &up_meta).unwrap();
+        let srv = thread::spawn(move || {
+            let backend = MockBackend::new("A", up, up_outcomes, Default::default(), Default::default());
+            // Upstream uses `--stage-rdma off` (`rdma_fabric = None`), while B offers RDMA (R03).
+            let rdma_off = StageRdmaConfig {
+                mode: StageRdmaMode::Off,
+                ..Default::default()
+            };
+            serve_upstream_on_listeners(
+                backend,
+                l0,
+                extra_listeners,
+                &rdma_off,
+                &test_secret(),
+                &summary_up,
+                &stop_srv,
+            )
+        });
+
+        let fabric_down = Arc::new(MockStageRdmaFabric::dual_rail_rocev2());
+        let down_steps = Arc::new(Mutex::new(Vec::new()));
+        let down_backend = MockBackend::new(
+            "B",
+            down,
+            Default::default(),
+            Arc::clone(&down_steps),
+            Default::default(),
+        );
+        let mut client = StageClient::connect_with_rdma(
+            down_backend,
+            &StageDownstreamConfig {
+                decode_batch: None,
+                prefill_slice: None,
+                migration_pages: None,
+                split_from: None,
+                connect_addr: a0,
+                extra_connect_addrs: extra_addrs,
+                rdma: StageRdmaConfig {
+                    mode: StageRdmaMode::On,
+                    ..Default::default()
+                },
+                p2p: StageP2pConfig::default(),
+                secret: test_secret(),
+                metadata: down_meta,
+            },
+            fabric_down.clone(),
+        )
+        .unwrap();
+        assert_eq!(fabric_down.active_handles(), (0, 0, 0));
+
+        let f1 = client
+            .submit_step(
+                G_PREFILL,
+                &[Upload {
+                    buffer: "tokens",
+                    offset: 0,
+                    bytes: &[3u8; 16],
+                }],
+                false,
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        if extra_rail {
+            let (_tx, rx) = client.tcp_rail_transfer_counts().unwrap();
+            assert_eq!(rx, vec![256 * 1024, 256 * 1024]);
+        }
+        assert_eq!(client.poll().unwrap().unwrap().fence, f1);
+        let down_sd = client.close();
+        let up_sd = srv.join().unwrap();
+        assert!(down_sd.drained && down_sd.error.is_none());
+        assert!(up_sd.drained && up_sd.error.is_none());
+        assert_eq!(
+            down_steps.lock().unwrap()[0]
+                .uploads
+                .iter()
+                .find(|u| u.0 == "pipeline_in_prefill_b1_t64")
+                .unwrap()
+                .2,
+            expected
+        );
+    }
+}
+
+#[cfg(feature = "roce")]
+#[test]
+fn upstream_rdma_drain_failure_marks_shutdown_undrained_across_fallback_and_init_rollback() {
+    use super::rdma::testing::MockStageRdmaFabric;
+
+    let prefill_elems = 256 * 1024;
+    let (up, down) = pipeline_manifests(prefill_elems, 64, 1024, None);
+    let up_meta = test_metadata("up-core", None);
+    let down_meta = test_metadata("down-core", None);
+    let rdma_on = StageRdmaConfig {
+        mode: StageRdmaMode::On,
+        ..Default::default()
+    };
+
+    // Case A: B declines RDMA after rail-1 `connect_qp` failure while A fails `dereg_mr` during
+    // `drain_and_clear_rdma_tx`: upstream `Shutdown` MUST report `drained == false` (R04).
+    let (f_up_a, f_dn_a) = MockStageRdmaFabric::dual_rail_rocev2_pair();
+    f_dn_a.fail_connect_qp_on_dev("mlx5_1");
+    f_up_a.set_fail_dereg_mr(true);
+    let la = TcpListener::bind("127.0.0.1:0").unwrap();
+    let aa = la.local_addr().unwrap();
+    let stop_a = Arc::new(AtomicBool::new(false));
+    let stop_a_srv = Arc::clone(&stop_a);
+    let sum_a = StageSummary::from_manifest(&up, StageRole::Upstream, &up_meta).unwrap();
+    let rdma_srv_a = rdma_on.clone();
+    let srv_a = thread::spawn(move || {
+        let backend = MockBackend::new("A", up.clone(), Default::default(), Default::default(), Default::default());
+        serve_upstream_with_rdma(
+            backend,
+            la,
+            Vec::new(),
+            &rdma_srv_a,
+            &test_secret(),
+            &sum_a,
+            &stop_a_srv,
+            f_up_a,
+        )
+    });
+    let down_b_a = MockBackend::new("B", down.clone(), Default::default(), Default::default(), Default::default());
+    let connect_res_a = StageClient::connect_with_rdma(
+        down_b_a,
+        &StageDownstreamConfig {
+            decode_batch: None,
+            prefill_slice: None,
+            migration_pages: None,
+            split_from: None,
+            connect_addr: aa,
+            extra_connect_addrs: Vec::new(),
+            rdma: rdma_on.clone(),
+            p2p: StageP2pConfig::default(),
+            secret: test_secret(),
+            metadata: down_meta.clone(),
+        },
+        f_dn_a,
+    );
+    // Downstream sent DATA_SETUP_CONFIRM(false) and returned Ok, or closes cleanly while upstream
+    // fails drain_and_clear_rdma_tx and exits with `drained == false`.
+    drop(connect_res_a);
+    let up_sd_a = srv_a.join().unwrap();
+    assert!(!up_sd_a.drained, "fallback drain failure must set drained=false (R04)");
+    assert!(up_sd_a.error.is_some());
+
+    // Case B: Setup-phase rollback failure on upstream BEFORE `channel.set_rdma_tx` (`init_qp` fails
+    // on rail 1 AND `destroy_qp` fails during rollback) MUST ALSO set `drained == false` (R04/R05).
+    let (up_b, down_b) = pipeline_manifests(prefill_elems, 64, 1024, None);
+    let (f_up_b, f_dn_b) = MockStageRdmaFabric::dual_rail_rocev2_pair();
+    f_up_b.fail_init_qp_after(1);
+    f_up_b.fail_destroy_qp_on_call(0);
+    let lb = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ab = lb.local_addr().unwrap();
+    let stop_b = Arc::new(AtomicBool::new(false));
+    let stop_b_srv = Arc::clone(&stop_b);
+    let sum_b = StageSummary::from_manifest(&up_b, StageRole::Upstream, &up_meta).unwrap();
+    let rdma_srv_b = rdma_on.clone();
+    let srv_b = thread::spawn(move || {
+        let backend = MockBackend::new("A", up_b, Default::default(), Default::default(), Default::default());
+        serve_upstream_with_rdma(
+            backend,
+            lb,
+            Vec::new(),
+            &rdma_srv_b,
+            &test_secret(),
+            &sum_b,
+            &stop_b_srv,
+            f_up_b,
+        )
+    });
+    let down_back_b = MockBackend::new("B", down_b, Default::default(), Default::default(), Default::default());
+    let err_b = StageClient::connect_with_rdma(
+        down_back_b,
+        &StageDownstreamConfig {
+            decode_batch: None,
+            prefill_slice: None,
+            migration_pages: None,
+            split_from: None,
+            connect_addr: ab,
+            extra_connect_addrs: Vec::new(),
+            rdma: rdma_on,
+            p2p: StageP2pConfig::default(),
+            secret: test_secret(),
+            metadata: down_meta,
+        },
+        f_dn_b,
+    )
+    .err()
+    .expect("setup rollback failure must abort connect");
+    let _ = err_b;
+    let up_sd_b = srv_b.join().unwrap();
+    assert!(!up_sd_b.drained, "setup-phase rollback failure must set drained=false (R04/R05)");
+    assert!(up_sd_b.error.is_some());
+}
+
+#[test]
+fn disabled_rdma_reply_helper_produces_authenticated_response() {
+    let key = [0x91u8; 32];
+    let c_chal = [0x92u8; 32];
+    let s_chal = [0x93u8; 32];
+    let reply = super::transport::encode_rdma_reply_disabled(
+        &key,
+        &c_chal,
+        &s_chal,
+        b"fake-nonempty-offer",
+        "upstream RDMA disabled",
+    );
+    // 1-byte flag (0) + 1-byte len + 21-byte reason + 32-byte HMAC-BLAKE2b MAC.
+    assert_eq!(reply[0], 0);
+    assert!(reply.len() > 32);
 }

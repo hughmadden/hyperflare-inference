@@ -140,9 +140,19 @@ pub(crate) fn build_broadcast_tree(
 }
 
 pub(crate) enum HostRegHandle {
-    Cuda(#[allow(dead_code)] crate::cuda::HostRegistration),
+    Cuda(crate::cuda::HostRegistration),
     #[cfg(test)]
     Mock(testing::MockHostReg),
+}
+
+impl HostRegHandle {
+    pub(crate) fn try_unregister(self) -> Result<()> {
+        match self {
+            Self::Cuda(reg) => reg.try_unregister(),
+            #[cfg(test)]
+            Self::Mock(mock) => mock.try_unregister(),
+        }
+    }
 }
 
 impl std::fmt::Debug for HostRegHandle {
@@ -560,16 +570,31 @@ pub(crate) struct BoundaryP2pBroadcaster {
     undrained: bool,
 }
 
+fn has_any_eligible_binding(ranks: &[RankDeviceLayout], min_bytes: usize) -> bool {
+    let Some((first, rest)) = ranks.split_first() else {
+        return false;
+    };
+    first.buffers.iter().any(|(name, &(_, cap0))| {
+        cap0 >= min_bytes
+            && rest
+                .iter()
+                .all(|r| r.buffers.get(name).is_some_and(|&(_, cap)| cap >= min_bytes))
+    })
+}
+
 impl BoundaryP2pBroadcaster {
     pub(crate) fn new_cuda(
         mut ranks: Vec<RankDeviceLayout>,
         preferred_numa: Option<usize>,
         min_bytes: usize,
     ) -> Result<Option<Self>> {
-        if ranks.len() <= 1 || ranks.iter().any(|r| r.context == 0 || r.buffers.is_empty()) {
+        let min_bytes = min_bytes.max(4096);
+        if ranks.len() <= 1
+            || ranks.iter().any(|r| r.context == 0 || r.buffers.is_empty())
+            || !has_any_eligible_binding(&ranks, min_bytes)
+        {
             return Ok(None);
         }
-        let min_bytes = min_bytes.max(4096);
         let ops = match CudaP2pOps::try_load() {
             Ok(ops) => Arc::new(ops),
             Err(err) => {
@@ -591,7 +616,10 @@ impl BoundaryP2pBroadcaster {
         ops: Arc<dyn P2pOps>,
         min_bytes: usize,
     ) -> Result<Option<Self>> {
-        if ranks.len() <= 1 || ranks.iter().any(|r| r.context == 0 || r.buffers.is_empty()) {
+        if ranks.len() <= 1
+            || ranks.iter().any(|r| r.context == 0 || r.buffers.is_empty())
+            || !has_any_eligible_binding(&ranks, min_bytes)
+        {
             return Ok(None);
         }
         for r in &mut ranks {
@@ -910,8 +938,38 @@ pub(crate) mod testing {
     pub(crate) struct MockHostReg {
         addr: usize,
         nbytes: usize,
+        active: bool,
+        fail_unregister: Arc<std::sync::atomic::AtomicBool>,
         events: Arc<Mutex<Vec<HostRegEvent>>>,
         unreg_count: Arc<AtomicUsize>,
+    }
+
+    impl MockHostReg {
+        fn unregister_inner(&mut self) -> Result<()> {
+            if !self.active {
+                return Ok(());
+            }
+            self.active = false;
+            if self.fail_unregister.load(Ordering::Acquire) {
+                return Err(Error::execution(
+                    ExecutionError::State,
+                    "simulated cuMemHostUnregister failure",
+                ));
+            }
+            self.unreg_count.fetch_add(1, Ordering::Relaxed);
+            self.events
+                .lock()
+                .unwrap()
+                .push(HostRegEvent::Unregister {
+                    addr: self.addr,
+                    nbytes: self.nbytes,
+                });
+            Ok(())
+        }
+
+        pub(crate) fn try_unregister(mut self) -> Result<()> {
+            self.unregister_inner()
+        }
     }
 
     impl std::fmt::Debug for MockHostReg {
@@ -925,14 +983,7 @@ pub(crate) mod testing {
 
     impl Drop for MockHostReg {
         fn drop(&mut self) {
-            self.unreg_count.fetch_add(1, Ordering::Relaxed);
-            self.events
-                .lock()
-                .unwrap()
-                .push(HostRegEvent::Unregister {
-                    addr: self.addr,
-                    nbytes: self.nbytes,
-                });
+            let _ = self.unregister_inner();
         }
     }
 
@@ -941,8 +992,14 @@ pub(crate) mod testing {
         dev_a: Vec<Vec<u8>>,
         dev_b: Vec<Vec<u8>>,
         htod_owners: Vec<usize>,
+        htod_slices: Vec<(usize, usize, usize)>,
         recorded_events: Vec<u64>,
+        stream_last_write: HashMap<u64, (usize, usize, usize)>,
+        event_producer: HashMap<u64, (usize, usize, usize)>,
+        stream_waited_writes: HashMap<u64, Vec<(usize, usize, usize)>>,
+        verified_parent_waits: usize,
         peer_hops: Vec<(usize, usize)>,
+        peer_copies: Vec<(usize, usize, usize, usize)>,
         synced_streams: Vec<u64>,
         destroyed_streams: Vec<u64>,
         destroyed_events: Vec<u64>,
@@ -964,6 +1021,7 @@ pub(crate) mod testing {
         peer_calls: AtomicUsize,
         host_regs: AtomicUsize,
         host_unregs: Arc<AtomicUsize>,
+        fail_host_unreg: Arc<std::sync::atomic::AtomicBool>,
         host_reg_events: Arc<Mutex<Vec<HostRegEvent>>>,
         state: Mutex<MockState>,
     }
@@ -977,14 +1035,21 @@ pub(crate) mod testing {
                 peer_calls: AtomicUsize::new(0),
                 host_regs: AtomicUsize::new(0),
                 host_unregs: Arc::new(AtomicUsize::new(0)),
+                fail_host_unreg: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 host_reg_events: Arc::new(Mutex::new(Vec::new())),
                 state: Mutex::new(MockState {
                     next_id: 1,
                     dev_a: vec![vec![0u8; buf_bytes]; world_size],
                     dev_b: vec![vec![0u8; buf_bytes]; world_size],
                     htod_owners: Vec::new(),
+                    htod_slices: Vec::new(),
                     recorded_events: Vec::new(),
+                    stream_last_write: HashMap::new(),
+                    event_producer: HashMap::new(),
+                    stream_waited_writes: HashMap::new(),
+                    verified_parent_waits: 0,
                     peer_hops: Vec::new(),
+                    peer_copies: Vec::new(),
                     synced_streams: Vec::new(),
                     destroyed_streams: Vec::new(),
                     destroyed_events: Vec::new(),
@@ -1010,8 +1075,24 @@ pub(crate) mod testing {
             self.htod_calls.load(Ordering::Relaxed)
         }
 
+        pub(crate) fn htod_slices(&self) -> Vec<(usize, usize, usize)> {
+            self.state.lock().unwrap().htod_slices.clone()
+        }
+
         pub(crate) fn peer_copy_count(&self) -> usize {
             self.peer_calls.load(Ordering::Relaxed)
+        }
+
+        pub(crate) fn peer_copies(&self) -> Vec<(usize, usize, usize, usize)> {
+            self.state.lock().unwrap().peer_copies.clone()
+        }
+
+        pub(crate) fn verified_parent_waits(&self) -> usize {
+            self.state.lock().unwrap().verified_parent_waits
+        }
+
+        pub(crate) fn set_fail_host_unregister(&self, fail: bool) {
+            self.fail_host_unreg.store(fail, Ordering::Release);
         }
 
         pub(crate) fn host_reg_events(&self) -> Vec<HostRegEvent> {
@@ -1068,14 +1149,15 @@ pub(crate) mod testing {
             self.state.lock().unwrap().dev_b[rank][..len].to_vec()
         }
 
-        fn locate_ptr<'a>(state: &'a mut MockState, ptr: u64) -> &'a mut [u8] {
+        fn locate_ptr<'a>(state: &'a mut MockState, ptr: u64) -> (&'a mut [u8], usize) {
             let rank = ((ptr / 0x1_0000_0000) - 1) as usize;
             let rem = ptr % 0x1_0000_0000;
             if rem >= 0x1000_0000 {
                 let off = (rem - 0x1000_0000) as usize;
-                &mut state.dev_b[rank][off..]
+                (&mut state.dev_b[rank][off..], off)
             } else {
-                &mut state.dev_a[rank][(rem as usize)..]
+                let off = rem as usize;
+                (&mut state.dev_a[rank][off..], off)
             }
         }
     }
@@ -1107,6 +1189,8 @@ pub(crate) mod testing {
             Ok(HostRegHandle::Mock(MockHostReg {
                 addr,
                 nbytes,
+                active: true,
+                fail_unregister: Arc::clone(&self.fail_host_unreg),
                 events: Arc::clone(&self.host_reg_events),
                 unreg_count: Arc::clone(&self.host_unregs),
             }))
@@ -1156,15 +1240,17 @@ pub(crate) mod testing {
             dst_dev_ptr: u64,
             host_ptr: *const u8,
             len: usize,
-            _stream: u64,
+            stream: u64,
         ) -> Result<()> {
             let rank = dst_ctx - 100;
             let mut s = self.state.lock().unwrap();
             if !s.htod_owners.contains(&rank) {
                 s.htod_owners.push(rank);
             }
-            let dst = Self::locate_ptr(&mut s, dst_dev_ptr);
+            let (dst, off) = Self::locate_ptr(&mut s, dst_dev_ptr);
             unsafe { std::ptr::copy_nonoverlapping(host_ptr, dst.as_mut_ptr(), len) };
+            s.htod_slices.push((rank, off, len));
+            s.stream_last_write.insert(stream, (rank, off, len));
             self.htod_calls.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
@@ -1176,20 +1262,34 @@ pub(crate) mod testing {
             src_ptr: u64,
             src_ctx: usize,
             len: usize,
-            _src_stream: u64,
+            src_stream: u64,
         ) -> Result<()> {
             let src_rank = src_ctx - 100;
             let dst_rank = dst_ctx - 100;
             let mut s = self.state.lock().unwrap();
+            let (bytes, off) = {
+                let (src, off) = Self::locate_ptr(&mut s, src_ptr);
+                (src[..len].to_vec(), off)
+            };
+            let waited = s
+                .stream_waited_writes
+                .get(&src_stream)
+                .is_some_and(|w| w.contains(&(src_rank, off, len)));
+            assert!(
+                waited,
+                "memcpy_peer_async on edge {src_rank}->{dst_rank} (off={off}, len={len}) lacked parent stream_wait_event dependency"
+            );
+            s.verified_parent_waits += 1;
             s.peer_hops.push((src_rank, dst_rank));
-            let bytes = Self::locate_ptr(&mut s, src_ptr)[..len].to_vec();
-            let dst = Self::locate_ptr(&mut s, dst_ptr);
+            s.peer_copies.push((src_rank, dst_rank, off, len));
+            let (dst, _) = Self::locate_ptr(&mut s, dst_ptr);
             dst[..len].copy_from_slice(&bytes);
+            s.stream_last_write.insert(src_stream, (dst_rank, off, len));
             self.peer_calls.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
 
-        fn event_record(&self, _ctx: usize, event: u64, _stream: u64) -> Result<()> {
+        fn event_record(&self, _ctx: usize, event: u64, stream: u64) -> Result<()> {
             let mut s = self.state.lock().unwrap();
             let attempt = s.event_record_attempts;
             s.event_record_attempts += 1;
@@ -1200,15 +1300,24 @@ pub(crate) mod testing {
                 ));
             }
             s.recorded_events.push(event);
+            if let Some(write) = s.stream_last_write.get(&stream).copied() {
+                s.event_producer.insert(event, write);
+            }
             Ok(())
         }
 
-        fn stream_wait_event(&self, _ctx: usize, _stream: u64, event: u64) -> Result<()> {
-            let s = self.state.lock().unwrap();
+        fn stream_wait_event(&self, _ctx: usize, stream: u64, event: u64) -> Result<()> {
+            let mut s = self.state.lock().unwrap();
             assert!(
                 s.recorded_events.contains(&event),
                 "stream_wait_event waited on unrecorded event {event}"
             );
+            if let Some(write) = s.event_producer.get(&event).copied() {
+                s.stream_waited_writes
+                    .entry(stream)
+                    .or_default()
+                    .push(write);
+            }
             Ok(())
         }
 
@@ -1486,5 +1595,109 @@ pub(crate) mod testing {
             let _g = CtxGuard::push(&api, 0x5678).unwrap();
         }
         assert!(api.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn unregister_failure_retains_slab_mapping_on_drop_and_replacement() {
+        use std::sync::atomic::AtomicBool;
+
+        let page = crate::os::page_size().max(4096);
+        let ops = Arc::new(MockP2pBackend::new(2, vec![Some(0), Some(0)], page * 16));
+        let mut broadcaster = BoundaryP2pBroadcaster::try_with_ops_and_min_bytes(
+            mock_layouts(&ops, 2, page * 16),
+            None,
+            Arc::clone(&ops) as Arc<dyn P2pOps>,
+            512,
+        )
+        .unwrap()
+        .expect("P2P enabled");
+
+        // Preallocate a multipage slab (4 pages) and register a short 512-byte payload:
+        // full slab capacity must be registered, and unregister failure on Drop must skip munmap.
+        let mut buf = BoundaryBuffer::new(None);
+        buf.ensure_capacity(page * 4).unwrap();
+        buf.copy_from_slice(&vec![0x4au8; 512]).unwrap();
+        let cap1 = buf.capacity();
+        assert!(cap1 >= page * 4);
+        let addr1 = buf.as_ptr() as usize;
+        let unmapped1 = Arc::new(AtomicBool::new(false));
+        buf.slab().unwrap().set_unmapped_flag(Arc::clone(&unmapped1));
+
+        broadcaster.broadcast_boundary(&buf, "a", 512).unwrap();
+        assert_eq!(
+            ops.host_reg_events(),
+            vec![HostRegEvent::Register {
+                addr: addr1,
+                nbytes: cap1
+            }]
+        );
+        ops.set_fail_host_unregister(true);
+        drop(buf);
+        assert!(
+            !unmapped1.load(Ordering::Acquire),
+            "MappedSlab::drop must retain mapping when cuMemHostUnregister fails (R02)"
+        );
+        assert_eq!(ops.host_unreg_count(), 0);
+
+        // Replacement failure in `ensure_host_registered` also retains the mapping cleanly.
+        let ops_ok = Arc::new(MockP2pBackend::new(2, vec![Some(0), Some(0)], page * 8));
+        let ops_next = Arc::new(MockP2pBackend::new(2, vec![Some(0), Some(0)], page * 8));
+        let mut bcast_a = BoundaryP2pBroadcaster::try_with_ops_and_min_bytes(
+            mock_layouts(&ops_ok, 2, page * 8),
+            None,
+            Arc::clone(&ops_ok) as Arc<dyn P2pOps>,
+            512,
+        )
+        .unwrap()
+        .unwrap();
+        let bcast_b = BoundaryP2pBroadcaster::try_with_ops_and_min_bytes(
+            mock_layouts(&ops_next, 2, page * 8),
+            None,
+            Arc::clone(&ops_next) as Arc<dyn P2pOps>,
+            512,
+        )
+        .unwrap()
+        .unwrap();
+        let mut buf2 = BoundaryBuffer::new(None);
+        buf2.copy_from_slice(&vec![0x7bu8; 1024]).unwrap();
+        let unmapped2 = Arc::new(AtomicBool::new(false));
+        buf2.slab().unwrap().set_unmapped_flag(Arc::clone(&unmapped2));
+        bcast_a.broadcast_boundary(&buf2, "a", 1024).unwrap();
+        ops_ok.set_fail_host_unregister(true);
+        let err = bcast_b.ensure_host_registered(&buf2).unwrap_err();
+        assert!(err.to_string().contains("simulated cuMemHostUnregister failure"));
+        assert!(bcast_b.ensure_host_registered(&buf2).is_err());
+        drop(buf2);
+        assert!(
+            !unmapped2.load(Ordering::Acquire),
+            "replacement unregister failure must keep mapping retained on subsequent drop"
+        );
+    }
+
+    #[test]
+    fn below_threshold_manifest_creates_no_cuda_resources() {
+        let ops = Arc::new(MockP2pBackend::new(4, vec![Some(0); 4], 2 << 20));
+        ops.fail_create_stream_after(0);
+        ops.deny_peer_access(0, 1);
+
+        // Largest common boundary is 1 MiB while threshold is 4 MiB: must disable cleanly before
+        // peer access checks or stream/event creation (R17).
+        let layouts = mock_layouts(&ops, 4, 1 << 20);
+        assert!(
+            BoundaryP2pBroadcaster::try_with_ops_and_min_bytes(
+                layouts.clone(),
+                None,
+                Arc::clone(&ops) as Arc<dyn P2pOps>,
+                4 << 20,
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(ops.created_counts(), (0, 0));
+        assert!(
+            BoundaryP2pBroadcaster::new_cuda(layouts, None, 4 << 20)
+                .unwrap()
+                .is_none()
+        );
     }
 }

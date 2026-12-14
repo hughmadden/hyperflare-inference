@@ -182,9 +182,21 @@ impl LocalRankBackend {
             .offload
             .as_ref()
             .and_then(|binding| binding.copy_gate());
+        let effective_stage_b_p2p = match stage_b_p2p {
+            Some((mut p2p, numa)) => {
+                if p2p.enabled
+                    && super::threaded::resolve_stage_b_p2p(&manifest, Some((p2p.min_bytes, numa)))
+                        .is_none()
+                {
+                    p2p.enabled = false;
+                }
+                Some((p2p, numa))
+            }
+            None => None,
+        };
         let inner = if peers.is_empty() {
             LocalRankInner::Local(Box::new(unsafe { GraphExecutor::new(manifest)? }))
-        } else if let Some((p2p, receive_nic_numa)) = stage_b_p2p {
+        } else if let Some((p2p, receive_nic_numa)) = effective_stage_b_p2p {
             LocalRankInner::Threaded(Box::new(unsafe {
                 super::threaded::ThreadedExecutor::new_stage_b(
                     manifest,
@@ -683,9 +695,10 @@ fn handle_upstream_data_setup(
     summary: &StageSummary,
     stop: &AtomicBool,
     #[cfg_attr(not(feature = "roce"), allow(unused_mut))] mut numa_node: Option<usize>,
+    base_allowed_cpus: Option<&[usize]>,
     #[cfg(feature = "roce")] rdma_config: &StageRdmaConfig,
     #[cfg(feature = "roce")] rdma_fabric: Option<Arc<dyn rdma::RdmaFabric>>,
-) -> Result<()> {
+) -> Result<Option<usize>> {
     let session_key = *channel.session_key()?;
     let (client_challenge, requested_extra_tcp, rdma_offer) =
         transport::decode_data_setup_req(&session_key, header)?;
@@ -717,7 +730,8 @@ fn handle_upstream_data_setup(
                     .filter_map(|l| l.local_addr().ok().map(|a| a.ip())),
             )
             .collect();
-        let (reply, tx, detected_numa) = rdma::StageRdmaTx::setup_from_offer(
+        let mut teardown_failed = false;
+        let (reply, tx, detected_numa) = match rdma::StageRdmaTx::setup_from_offer_checked(
             fabric,
             rdma_offer,
             max_boundary_bytes,
@@ -727,21 +741,47 @@ fn handle_upstream_data_setup(
             &session_key,
             &client_challenge,
             &server_challenge,
-        )?;
-        if let Some(node) = detected_numa
-            && numa_node.is_none()
-        {
-            numa_node = Some(node);
-            let _ = numa::pin_current_thread_to_numa(node);
+            &mut teardown_failed,
+        ) {
+            Ok(ok) => ok,
+            Err(err) => {
+                if teardown_failed {
+                    channel.record_rdma_drain_error(err.to_string());
+                }
+                return Err(err);
+            }
+        };
+        if numa_node.is_none() {
+            numa_node = detected_numa;
         }
         (reply, tx)
     } else {
-        (Vec::new(), None)
+        (
+            transport::encode_rdma_reply_disabled(
+                &session_key,
+                &client_challenge,
+                &server_challenge,
+                rdma_offer,
+                "upstream RDMA disabled",
+            ),
+            None,
+        )
     };
+    #[cfg(feature = "roce")]
+    if let Some(tx) = rdma_tx {
+        // Attach TX immediately so any subsequent error in setup still flows through channel drain (R04).
+        channel.set_rdma_tx(tx);
+    }
     #[cfg(not(feature = "roce"))]
     let rdma_reply: Vec<u8> = {
-        let _ = (rdma_offer, max_boundary_bytes);
-        Vec::new()
+        let _ = max_boundary_bytes;
+        transport::encode_rdma_reply_disabled(
+            &session_key,
+            &client_challenge,
+            &server_challenge,
+            rdma_offer,
+            "upstream built without RoCE support",
+        )
     };
     let reply = transport::encode_data_setup_ok(
         &session_key,
@@ -759,12 +799,12 @@ fn handle_upstream_data_setup(
             HANDSHAKE_TIMEOUT,
             stop,
         )?;
-        let striped = transport::StripedTcpTransport::from_extra_streams(extra_streams, numa_node)?;
+        let striped = transport::StripedTcpTransport::from_extra_streams_with_cpus(
+            extra_streams,
+            numa_node,
+            base_allowed_cpus,
+        )?;
         channel.set_striped_tcp(striped);
-    }
-    #[cfg(feature = "roce")]
-    if let Some(tx) = rdma_tx {
-        channel.set_rdma_tx(tx);
     }
     let (confirm_tag, confirm_body) = channel.recv_control(HANDSHAKE_TIMEOUT)?;
     if confirm_tag == protocol::TAG_ERROR {
@@ -787,13 +827,8 @@ fn handle_upstream_data_setup(
     )?;
     #[cfg(feature = "roce")]
     if !rdma_confirmed {
-        if let Some(mut tx) = channel.take_rdma_tx() {
-            tx.drain_teardown()?;
-        }
-    } else if !channel.take_rdma_tx().is_some_and(|tx| {
-        channel.set_rdma_tx(tx);
-        true
-    }) {
+        channel.drain_and_clear_rdma_tx()?;
+    } else if !channel.has_rdma_tx() {
         return Err(stage_err(
             "downstream confirmed RDMA when upstream did not enable RDMA",
         ));
@@ -804,7 +839,7 @@ fn handle_upstream_data_setup(
             "downstream confirmed RDMA on build without RoCE support",
         ));
     }
-    Ok(())
+    Ok(numa_node)
 }
 
 /// Durations use the monotonic clock on the host performing each operation.
@@ -1777,10 +1812,9 @@ fn serve_upstream_session_loop<B: StageBackend>(
         rdma::rdma_enabled_for_endpoints(rdma_config, &local_ips)
             .then(|| Arc::new(rdma::LiveRdmaFabric::default()) as Arc<dyn rdma::RdmaFabric>)
     });
-    let numa_node = numa::detect_stage_numa_node(&local_addrs, &[]);
-    if let Some(node) = numa_node {
-        let _ = numa::pin_current_thread_to_numa(node);
-    }
+    let base_allowed_cpus = numa::current_thread_allowed_cpus();
+    let mut numa_node = numa::detect_stage_numa_node(&local_addrs, &[]);
+    let mut numa_pinned = false;
 
     let mut extra_listeners = Some(extra_listeners);
     let mut data_setup_done = false;
@@ -1804,19 +1838,29 @@ fn serve_upstream_session_loop<B: StageBackend>(
                     return Err(stage_err(msg));
                 }
                 let listeners = extra_listeners.take().unwrap_or_default();
-                handle_upstream_data_setup(
+                let resolved_numa = handle_upstream_data_setup(
                     channel,
                     &header,
                     &listeners,
                     summary,
                     stop,
                     numa_node,
+                    base_allowed_cpus.as_deref(),
                     #[cfg(feature = "roce")]
                     rdma_config,
                     #[cfg(feature = "roce")]
                     rdma_fabric.take(),
                 )?;
                 drop(listeners);
+                // Pin coordinator NUMA only AFTER extra rail workers have spawned so workers inherit
+                // the full base CPU mask rather than a narrowed NUMA mask (R16).
+                numa_node = resolved_numa;
+                if let Some(node) = numa_node
+                    && !numa_pinned
+                {
+                    let _ = numa::pin_current_thread_to_numa(node);
+                    numa_pinned = true;
+                }
                 data_setup_done = true;
             }
             TAG_STEP_REQ => {
@@ -1830,6 +1874,12 @@ fn serve_upstream_session_loop<B: StageBackend>(
                     );
                     let _ = channel.send_error(&msg);
                     return Err(stage_err(msg));
+                }
+                if !numa_pinned {
+                    if let Some(node) = numa_node {
+                        let _ = numa::pin_current_thread_to_numa(node);
+                    }
+                    numa_pinned = true;
                 }
                 let step_result = (|| -> Result<()> {
                     let session_key = *channel.session_key()?;

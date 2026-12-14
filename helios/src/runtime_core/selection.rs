@@ -48,7 +48,10 @@ pub struct LoadOptions {
     pub stage_peer_identity: Option<String>,
     /// Explicit stage RoCEv2 RDMA configuration when paired as a two-stage pipeline.
     pub stage_rdma: Option<crate::execution::pipeline::StageRdmaConfig>,
-    /// True when downstream Stage B single-H2D CUDA P2P broadcast is enabled.
+    /// True when downstream Stage B single-H2D CUDA P2P broadcast is enabled so
+    /// `CopyEngineGate` is provisioned whenever prefix offload is active (if false on a
+    /// Stage B core loaded with offload without another gate trigger, Stage B P2P fails closed
+    /// at execution startup, R08).
     pub stage_b_p2p: bool,
     /// Optional gated background D2H Copy Engine batch quantum in bytes (`1M..=16M`).
     /// When absent, defaults to `GATED_BACKGROUND_BATCH_BYTES` (4 MiB).

@@ -3337,6 +3337,22 @@ mod tests {
         assert_eq!(copy_gate_policy(1, false, false, false, true), (false, false));
         // Single-rank / multi-host RoCE rank does not enable PCIe peer-access gating.
         assert_eq!(copy_gate_policy(1, false, false, false, false), (false, false));
+
+        // LoadOptions::default() defaults `stage_b_p2p` to false, so a multi-rank NVLink model
+        // without Copy/PeerAccess graphs does not allocate a CopyEngineGate unless `stage_b_p2p`
+        // is enabled; runtime Stage B execution fails closed when offload lacks a gate (R08).
+        let default_opts = super::LoadOptions::default();
+        assert!(!default_opts.stage_b_p2p);
+        assert_eq!(
+            copy_gate_policy(4, true, false, false, default_opts.stage_b_p2p),
+            (false, false)
+        );
+        let mut p2p_opts = default_opts;
+        p2p_opts.stage_b_p2p = true;
+        assert_eq!(
+            copy_gate_policy(4, true, false, false, p2p_opts.stage_b_p2p),
+            (false, true)
+        );
     }
 
     #[test]

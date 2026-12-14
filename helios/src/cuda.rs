@@ -492,6 +492,7 @@ pub(crate) struct HostRegistration {
     context: usize,
     address: usize,
     device_address: u64,
+    active: bool,
     #[cfg(all(test, feature = "runtime-core"))]
     nbytes: usize,
 }
@@ -508,12 +509,14 @@ impl HostRegistration {
     pub(crate) fn device_address(&self) -> u64 {
         self.device_address
     }
-}
 
-impl Drop for HostRegistration {
-    fn drop(&mut self) {
-        // SAFETY: The registration's context and mapped range outlive this drop.
-        let result = unsafe {
+    fn unregister_inner(&mut self) -> Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        self.active = false;
+        // SAFETY: The registration's context and mapped range remain live through unregister.
+        unsafe {
             let mut previous: Handle = std::ptr::null_mut();
             let had_previous = (self.driver.get_context)(&mut previous) == 0;
             let outcome = self
@@ -532,8 +535,22 @@ impl Drop for HostRegistration {
                 let _ = (self.driver.set_context)(previous);
             }
             outcome
-        };
-        if let Err(error) = result {
+        }
+    }
+
+    /// Attempt to unregister this host memory range, returning any CUDA driver error so callers
+    /// can retain the backing mapping rather than unmapping still-registered memory (R02).
+    pub(crate) fn try_unregister(mut self) -> Result<()> {
+        self.unregister_inner()
+    }
+}
+
+impl Drop for HostRegistration {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Err(error) = self.unregister_inner() {
             eprintln!(
                 "warning: cannot unregister host memory at {:#x}: {error}",
                 self.address
@@ -579,6 +596,7 @@ pub(crate) unsafe fn register_host(
         context,
         address,
         device_address: 0,
+        active: true,
         #[cfg(all(test, feature = "runtime-core"))]
         nbytes,
     };

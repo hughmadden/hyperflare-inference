@@ -88,8 +88,8 @@ pub(in crate::execution) fn resolve_output<'a>(
 }
 
 const MAGIC: [u8; 8] = *b"FLRPIPE1";
-// Version 4 separates upstream GPU execution time and multi-rail wire timing.
-pub(super) const PROTOCOL_VERSION: u32 = 4;
+// Version 5 binds authenticated setup challenges/MACs, RDMA confirmation, and step headers.
+pub(super) const PROTOCOL_VERSION: u32 = 5;
 pub const MAX_STAGE_RAILS: usize = 4;
 
 pub(super) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1697,8 +1697,38 @@ impl StageChannel {
     }
 
     #[cfg(feature = "roce")]
-    pub(super) fn take_rdma_tx(&mut self) -> Option<super::rdma::StageRdmaTx> {
-        self.rdma_tx.take()
+    pub(super) fn has_rdma_tx(&self) -> bool {
+        self.rdma_tx.is_some()
+    }
+
+    #[cfg(feature = "roce")]
+    pub(super) fn record_rdma_drain_error(&mut self, reason: impl Into<String>) {
+        if self.rdma_drain_error.is_none() {
+            self.rdma_drain_error = Some(reason.into());
+        }
+    }
+
+    /// Tear down `rdma_tx` cleanly when TCP fallback is confirmed, recording any failure on this
+    /// channel so session close never reports `drained = true` after an unconfirmed teardown (R04).
+    #[cfg(feature = "roce")]
+    pub(super) fn drain_and_clear_rdma_tx(&mut self) -> Result<()> {
+        if let Some(reason) = &self.rdma_drain_error {
+            return Err(stage_err(reason.clone()));
+        }
+        let res = self
+            .rdma_tx
+            .as_mut()
+            .map_or(Ok(()), super::rdma::StageRdmaTx::drain_teardown);
+        match res {
+            Ok(()) => {
+                self.rdma_tx = None;
+                Ok(())
+            }
+            Err(err) => {
+                self.rdma_drain_error = Some(err.to_string());
+                Err(err)
+            }
+        }
     }
 
     #[cfg(feature = "roce")]

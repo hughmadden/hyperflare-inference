@@ -277,13 +277,20 @@ impl RankExecutor {
                     .offload
                     .as_ref()
                     .and_then(|binding| binding.copy_gate());
+                let mut p2p_cfg = config.p2p;
+                if p2p_cfg.enabled
+                    && super::threaded::resolve_stage_b_p2p(&manifest, Some((p2p_cfg.min_bytes, None)))
+                        .is_none()
+                {
+                    p2p_cfg.enabled = false;
+                }
                 let connected = super::pipeline::connect_downstream(&manifest, &config)?;
                 let receive_nic_numa = connected.receive_numa_node();
                 let local = unsafe {
                     super::pipeline::LocalRankBackend::new_stage_b(
                         manifest,
                         peer_manifests,
-                        config.p2p,
+                        p2p_cfg,
                         receive_nic_numa,
                     )?
                 };

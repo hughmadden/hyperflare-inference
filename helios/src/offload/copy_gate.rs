@@ -558,6 +558,24 @@ impl CopyEngineGate {
             .poisoned
     }
 
+    #[cfg(test)]
+    pub(crate) fn wait_for_peer_waiter(&self, timeout: Duration) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = Instant::now() + timeout;
+        while inner.state.peer_graphs_waiting == 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, _) = self
+                .changed
+                .wait_timeout(inner, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            inner = next;
+        }
+        true
+    }
+
     /// Promote or demote waiting background D2H captures between the background
     /// streak budget and the urgent streak budget (for GPU cache unpin pressure).
     pub fn set_background_urgent(&self, urgent: bool) {
@@ -609,6 +627,7 @@ impl CopyEngineGate {
         // a single-threaded pipelined caller can never self-deadlock on its own frame.
         if inner.state.peer_needs_wait() {
             inner.state.peer_graphs_waiting += 1;
+            self.changed.notify_all();
             let deadline = Instant::now() + timeout;
             while !inner.state.poisoned && inner.state.peer_needs_wait() {
                 let remaining = deadline.saturating_duration_since(Instant::now());

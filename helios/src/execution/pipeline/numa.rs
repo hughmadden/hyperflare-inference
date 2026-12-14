@@ -338,20 +338,40 @@ pub(crate) fn detect_stage_numa_node(addrs: &[SocketAddr], ib_devs: &[String]) -
     None
 }
 
+/// Compute the target CPU list for `node` intersected with `base_allowed` (or the current
+/// thread's allowed mask when `base_allowed` is `None`).
+pub(crate) fn target_cpus_for_numa(
+    node: usize,
+    base_allowed: Option<&[usize]>,
+) -> Option<Vec<usize>> {
+    let node_cpus = sysfs_numa_cpulist(node)?;
+    let target = match base_allowed {
+        Some(allowed) => intersect_cpu_sets(&node_cpus, allowed),
+        None => match current_thread_allowed_cpus() {
+            Some(allowed) => intersect_cpu_sets(&node_cpus, &allowed),
+            None => node_cpus,
+        },
+    };
+    (!target.is_empty()).then_some(target)
+}
+
+/// Pin the current OS thread to CPUs on `node` intersected with `base_allowed` (or current
+/// allowed affinity mask when `base_allowed` is `None`). Returns `true` if `sched_setaffinity`
+/// succeeded.
+pub(crate) fn pin_current_thread_to_numa_with_allowed(
+    node: usize,
+    base_allowed: Option<&[usize]>,
+) -> bool {
+    let Some(target) = target_cpus_for_numa(node, base_allowed) else {
+        return false;
+    };
+    pin_current_thread_to_cpus(&target).is_ok()
+}
+
 /// Pin the current OS thread to CPUs on `node` intersected with current allowed affinity mask.
 /// Returns `true` if `sched_setaffinity` succeeded.
 pub(crate) fn pin_current_thread_to_numa(node: usize) -> bool {
-    let Some(node_cpus) = sysfs_numa_cpulist(node) else {
-        return false;
-    };
-    let target = match current_thread_allowed_cpus() {
-        Some(allowed) => intersect_cpu_sets(&node_cpus, &allowed),
-        None => node_cpus,
-    };
-    if target.is_empty() {
-        return false;
-    }
-    pin_current_thread_to_cpus(&target).is_ok()
+    pin_current_thread_to_numa_with_allowed(node, None)
 }
 
 /// Page-aligned, optionally NUMA-preferred and `mlock`-pinned reusable boundary buffer.
@@ -366,22 +386,29 @@ pub(crate) struct SlabHostReg {
     pub(crate) addr: usize,
     pub(crate) capacity: usize,
     pub(crate) generation: u64,
-    #[allow(dead_code)]
     pub(crate) handle: HostRegHandle,
+}
+
+#[derive(Debug, Default)]
+struct SlabHostRegSlot {
+    reg: Option<SlabHostReg>,
+    unconfirmed: bool,
 }
 
 /// Reference-counted owner for a page-aligned anonymous mapping and any bound CUDA host registration.
 ///
-/// Unregistering CUDA host memory happens in `Drop` strictly before `munlock`/`munmap`, and any
-/// `Arc<MappedSlab>` retained by an undrained CUDA broadcast or active RDMA MR keeps the backing
-/// virtual address valid until all hardware references release it.
+/// Unregistering CUDA host memory happens in `Drop` strictly before `munlock`/`munmap`. If host
+/// unregistration returns an error, `MappedSlab` skips `munlock`/`munmap` and leaks the mapping
+/// safely until process exit so CUDA never observes an unmapped or reused virtual address (R02).
 #[derive(Debug)]
 pub(crate) struct MappedSlab {
     ptr: NonNull<u8>,
     capacity: usize,
     generation: u64,
     mlocked: bool,
-    host_reg: Mutex<Option<SlabHostReg>>,
+    host_reg: Mutex<SlabHostRegSlot>,
+    #[cfg(test)]
+    unmapped_flag: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
 }
 
 // SAFETY: `MappedSlab` owns its immutable virtual mapping for its entire lifetime and synchronizes
@@ -399,8 +426,17 @@ impl MappedSlab {
         self.generation
     }
 
+    #[cfg_attr(not(any(feature = "roce", test)), allow(dead_code))]
     pub(crate) fn as_ptr(&self) -> *const u8 {
         self.ptr.as_ptr()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_unmapped_flag(&self, flag: Arc<std::sync::atomic::AtomicBool>) {
+        *self
+            .unmapped_flag
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(flag);
     }
 
     pub(crate) fn ensure_host_registered<F>(&self, ops_id: u64, register_fn: F) -> Result<()>
@@ -414,7 +450,12 @@ impl MappedSlab {
             .host_reg
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(existing) = guard.as_ref()
+        if guard.unconfirmed {
+            return Err(stage_err(format!(
+                "retaining mapping at {addr:#x} ({capacity} bytes) after failed CUDA host unregistration"
+            )));
+        }
+        if let Some(existing) = guard.reg.as_ref()
             && existing.ops_id == ops_id
             && existing.addr == addr
             && existing.capacity == capacity
@@ -422,10 +463,16 @@ impl MappedSlab {
         {
             return Ok(());
         }
-        // Always drop any stale registration on this mapping before installing a new one.
-        drop(guard.take());
+        // Always unregister any stale registration before installing a new one; on failure retain
+        // the mapping (`unconfirmed = true`) and refuse reuse (R02).
+        if let Some(stale) = guard.reg.take()
+            && let Err(err) = stale.handle.try_unregister()
+        {
+            guard.unconfirmed = true;
+            return Err(err);
+        }
         let handle = register_fn(self.ptr.as_ptr(), capacity)?;
-        *guard = Some(SlabHostReg {
+        guard.reg = Some(SlabHostReg {
             ops_id,
             addr,
             capacity,
@@ -438,14 +485,41 @@ impl MappedSlab {
 
 impl Drop for MappedSlab {
     fn drop(&mut self) {
-        // Always unregister CUDA host memory strictly BEFORE munlock/munmap (HFI-01/HFI-04).
-        let stale = self
+        // Always unregister CUDA host memory strictly BEFORE munlock/munmap; if unregistration
+        // fails or is already unconfirmed, retain the raw mapping safely until process exit (R02).
+        let slot = self
             .host_reg
             .get_mut()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        drop(stale);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.unconfirmed {
+            eprintln!(
+                "warning: retaining mapped stage boundary slab at {:p} ({} bytes) due to unconfirmed CUDA host unregistration",
+                self.ptr.as_ptr(),
+                self.capacity
+            );
+            return;
+        }
+        if let Some(stale) = slot.reg.take()
+            && let Err(err) = stale.handle.try_unregister()
+        {
+            slot.unconfirmed = true;
+            eprintln!(
+                "warning: cannot unregister CUDA host memory at {:p} ({} bytes): {err}; retaining host mapping",
+                self.ptr.as_ptr(),
+                self.capacity
+            );
+            return;
+        }
         release_raw_mapping(self.ptr, self.capacity, self.mlocked);
+        #[cfg(test)]
+        if let Some(flag) = self
+            .unmapped_flag
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+        {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 
@@ -554,6 +628,7 @@ impl BoundaryBuffer {
         self.slab.as_ref().is_some_and(|s| s.mlocked)
     }
 
+    #[cfg_attr(not(any(feature = "roce", test)), allow(dead_code))]
     pub(crate) fn as_ptr(&self) -> *const u8 {
         self.slab
             .as_ref()
@@ -577,8 +652,17 @@ impl BoundaryBuffer {
         Ok(buf)
     }
 
-    pub(crate) fn copy_from_slice(&mut self, src: &[u8]) -> Result<()> {
-        self.ensure_capacity(src.len())?;
+    /// Copy `src` into the already-allocated slab without growing or replacing the backing
+    /// mapping (fails cleanly if `src.len() > self.capacity()`, R14).
+    #[cfg_attr(not(feature = "roce"), allow(dead_code))]
+    pub(crate) fn copy_into_existing(&mut self, src: &[u8]) -> Result<()> {
+        if src.len() > self.capacity() {
+            return Err(stage_err(format!(
+                "boundary length {} exceeds pre-allocated slab capacity {}",
+                src.len(),
+                self.capacity()
+            )));
+        }
         if !src.is_empty()
             && let Some(slab) = self.slab.as_ref()
         {
@@ -588,6 +672,12 @@ impl BoundaryBuffer {
         }
         self.len = src.len();
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn copy_from_slice(&mut self, src: &[u8]) -> Result<()> {
+        self.ensure_capacity(src.len())?;
+        self.copy_into_existing(src)
     }
 
     /// Ensure at least `min_bytes` of mapped page-aligned backing capacity, retaining `0..self.len`.
@@ -684,7 +774,9 @@ impl BoundaryBuffer {
             capacity: new_cap,
             generation: next_gen,
             mlocked,
-            host_reg: Mutex::new(None),
+            host_reg: Mutex::new(SlabHostRegSlot::default()),
+            #[cfg(test)]
+            unmapped_flag: Mutex::new(None),
         });
         // Dropping `old_slab` runs `MappedSlab::drop`, which unregisters CUDA host memory
         // strictly before `munlock`/`munmap`.
@@ -818,6 +910,42 @@ mod tests {
         );
         if let Some(allowed) = current_thread_allowed_cpus() {
             assert!(!allowed.is_empty());
+        }
+    }
+
+    #[test]
+    fn copy_into_existing_rejects_oversize_without_growing_slab() {
+        let mut buf = BoundaryBuffer::new(None);
+        buf.ensure_capacity(4096).unwrap();
+        let ptr_before = buf.as_ptr();
+        let cap_before = buf.capacity();
+        let gen_before = buf.generation();
+
+        buf.copy_into_existing(&vec![0x42u8; 256]).unwrap();
+        assert_eq!(buf.len(), 256);
+        assert_eq!(buf.as_ptr(), ptr_before);
+        assert_eq!(buf.generation(), gen_before);
+
+        let err = buf.copy_into_existing(&vec![0x99u8; cap_before + 1]).unwrap_err();
+        assert!(err.to_string().contains("exceeds pre-allocated slab capacity"));
+        assert_eq!(buf.as_ptr(), ptr_before);
+        assert_eq!(buf.capacity(), cap_before);
+        assert_eq!(buf.generation(), gen_before);
+        assert_eq!(buf.len(), 256);
+    }
+
+    #[test]
+    fn target_cpus_for_numa_preserves_multi_node_base_mask() {
+        let node0: Vec<usize> = (0..48).collect();
+        let node1: Vec<usize> = (48..96).collect();
+        let both: Vec<usize> = (0..96).collect();
+        assert!(intersect_cpu_sets(&node1, &node0).is_empty());
+        assert_eq!(intersect_cpu_sets(&node1, &both), node1);
+        if let (Some(n0), Some(n1)) = (sysfs_numa_cpulist(0), sysfs_numa_cpulist(1)) {
+            let mut combined = n0.clone();
+            combined.extend_from_slice(&n1);
+            assert!(target_cpus_for_numa(1, Some(&n0)).is_none());
+            assert_eq!(target_cpus_for_numa(1, Some(&combined)).unwrap(), n1);
         }
     }
 }

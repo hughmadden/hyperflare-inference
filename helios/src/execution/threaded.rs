@@ -980,6 +980,26 @@ fn extract_rank_layout(
     }
 }
 
+pub(crate) fn resolve_stage_b_p2p(
+    manifest: &ExecutionManifest,
+    stage_b_p2p: Option<(usize, Option<usize>)>,
+) -> Option<(usize, Option<usize>)> {
+    let has_offload = manifest.offload.is_some();
+    let has_gate = manifest
+        .offload
+        .as_ref()
+        .is_some_and(|b| b.copy_gate().is_some());
+    match stage_b_p2p {
+        Some(_cfg) if has_offload && !has_gate => {
+            eprintln!(
+                "warning: disabling Stage B single-H2D CUDA P2P broadcast because prefix offload is active without a CopyEngineGate"
+            );
+            None
+        }
+        other => other,
+    }
+}
+
 pub(crate) struct ThreadedExecutor(ThreadedCoordinator<GraphExecutor>);
 
 impl ThreadedExecutor {
@@ -1036,6 +1056,7 @@ impl ThreadedExecutor {
             .unwrap_or(0)
             .max(16);
         let copy_gate = manifest.offload.as_ref().and_then(|b| b.copy_gate());
+        let effective_stage_b_p2p = resolve_stage_b_p2p(&manifest, stage_b_p2p);
         let mut rank_layouts = Vec::with_capacity(1 + ranks.len());
         rank_layouts.push(extract_rank_layout(0, &manifest));
         for (idx, r) in ranks.iter().enumerate() {
@@ -1173,7 +1194,7 @@ impl ThreadedExecutor {
             return Err(error);
         }
         result.started = true;
-        result.p2p = match stage_b_p2p {
+        result.p2p = match effective_stage_b_p2p {
             Some((min_bytes, preferred_numa)) => {
                 super::pipeline::p2p::BoundaryP2pBroadcaster::new_cuda(
                     rank_layouts,
@@ -1482,7 +1503,11 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         {
             return Ok(None);
         }
-        let p2p_match = match (self.p2p.as_ref(), boundary) {
+        let p2p_allowed = !(self.local.manifest().offload.is_some() && self.copy_gate.is_none());
+        let p2p_match = match (
+            self.p2p.as_ref().filter(|_| p2p_allowed),
+            boundary,
+        ) {
             (Some(bcast), Some(buf)) => uploads.iter().enumerate().find_map(|(u_idx, up)| {
                 (up.offset == 0
                     && bcast.can_accelerate_upload(up.buffer, up.offset, up.bytes.len())

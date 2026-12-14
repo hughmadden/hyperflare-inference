@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use crate::{Error, Result};
 
-use super::numa::{detect_ip_numa_node, pin_current_thread_to_numa};
+use super::numa::{detect_ip_numa_node, pin_current_thread_to_numa_with_allowed};
 use super::protocol::{
     ACCEPT_POLL_INTERVAL_PROTOCOL, HANDSHAKE_TIMEOUT, MAX_STAGE_RAILS, STEP_TIMEOUT, SliceReader,
     constant_time_eq, generate_nonce, hmac_blake2b_256_bytes, io_err, is_allowed_stage_ip,
@@ -261,6 +261,7 @@ impl TcpRailWorker {
         rail_index: u32,
         mut stream: TcpStream,
         numa_node: Option<usize>,
+        base_allowed_cpus: Option<Vec<usize>>,
         #[cfg(test)] test_hook: RailTestHook,
     ) -> Result<Self> {
         configure_data_socket(&stream)?;
@@ -271,7 +272,10 @@ impl TcpRailWorker {
             .name(format!("stage-tcp-rail-{rail_index}"))
             .spawn(move || {
                 if let Some(node) = numa_node {
-                    let _ = pin_current_thread_to_numa(node);
+                    let _ = pin_current_thread_to_numa_with_allowed(
+                        node,
+                        base_allowed_cpus.as_deref(),
+                    );
                 }
                 while let Ok(task) = rx.recv() {
                     match task {
@@ -405,9 +409,18 @@ pub(super) struct StripedTcpTransport {
 }
 
 impl StripedTcpTransport {
+    #[allow(dead_code)]
     pub(super) fn from_extra_streams(
         streams: Vec<TcpStream>,
         fallback_numa: Option<usize>,
+    ) -> Result<Self> {
+        Self::from_extra_streams_with_cpus(streams, fallback_numa, None)
+    }
+
+    pub(super) fn from_extra_streams_with_cpus(
+        streams: Vec<TcpStream>,
+        fallback_numa: Option<usize>,
+        base_allowed_cpus: Option<&[usize]>,
     ) -> Result<Self> {
         let total = 1 + streams.len();
         let mut workers = Vec::with_capacity(streams.len());
@@ -421,6 +434,7 @@ impl StripedTcpTransport {
                 (i + 1) as u32,
                 stream,
                 rail_numa,
+                base_allowed_cpus.map(ToOwned::to_owned),
                 #[cfg(test)]
                 Arc::clone(&test_hook),
             )?);
@@ -816,6 +830,33 @@ pub(super) fn decode_data_setup_confirm(
     }
 }
 
+fn write_fixed_str(dst: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    let len = bytes.len().min(64);
+    dst.push(len as u8);
+    dst.extend_from_slice(&bytes[..len]);
+}
+
+/// Encode an authenticated disabled-RDMA setup reply shared across all builds and modes (R03).
+pub(super) fn encode_rdma_reply_disabled(
+    session_key: &[u8; 32],
+    client_challenge: &[u8; 32],
+    server_challenge: &[u8; 32],
+    offer_bytes: &[u8],
+    reason: &str,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + reason.len().min(64) + 32);
+    out.push(0u8);
+    write_fixed_str(&mut out, reason);
+    let mac = hmac_blake2b_256_bytes(
+        session_key,
+        b"flare-stage-rdma-reply-v1",
+        &[client_challenge, server_challenge, offer_bytes, &out],
+    );
+    out.extend_from_slice(&mac);
+    out
+}
+
 pub(super) fn new_rail_challenge() -> Result<[u8; 32]> {
     generate_nonce()
 }
@@ -980,5 +1021,60 @@ mod tests {
         let confirm = encode_data_setup_confirm(&key, &c_chal, &s_chal, true);
         assert!(decode_data_setup_confirm(&key, &c_chal, &s_chal, &confirm).unwrap());
         assert!(decode_data_setup_confirm(&other, &c_chal, &s_chal, &confirm).is_err());
+    }
+
+    #[test]
+    fn rail_worker_spawn_uses_preserved_base_allowed_cpus() {
+        use super::super::numa::{
+            current_thread_allowed_cpus, pin_current_thread_to_cpus, sysfs_numa_cpulist,
+            target_cpus_for_numa,
+        };
+
+        let original_mask = current_thread_allowed_cpus();
+        let srv_mask = original_mask.clone();
+        let l0 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a0 = l0.local_addr().unwrap();
+        let a1 = l1.local_addr().unwrap();
+
+        let srv = thread::spawn(move || {
+            let mut p0 = l0.accept().unwrap().0;
+            let p1 = l1.accept().unwrap().0;
+            let tr = StripedTcpTransport::from_extra_streams_with_cpus(
+                vec![p1],
+                Some(1),
+                srv_mask.as_deref(),
+            )
+            .unwrap();
+            let data = vec![0x6du8; 8192];
+            tr.send_striped(&mut p0, 1, &data).unwrap();
+        });
+
+        let mut c0 = TcpStream::connect(a0).unwrap();
+        let c1 = TcpStream::connect(a1).unwrap();
+        let tr_c = StripedTcpTransport::from_extra_streams_with_cpus(
+            vec![c1],
+            Some(0),
+            original_mask.as_deref(),
+        )
+        .unwrap();
+        let mut rx = vec![0u8; 8192];
+        tr_c.recv_striped(&mut c0, 1, &mut rx).unwrap();
+        assert!(rx.iter().all(|&b| b == 0x6d));
+        srv.join().unwrap();
+
+        if let (Some(base), Some(n0), Some(n1)) = (
+            original_mask.clone(),
+            sysfs_numa_cpulist(0),
+            sysfs_numa_cpulist(1),
+        ) && pin_current_thread_to_cpus(&n0).is_ok()
+        {
+            assert!(
+                target_cpus_for_numa(1, None).is_none(),
+                "pinning coordinator to node 0 masks out node 1 without base mask"
+            );
+            assert_eq!(target_cpus_for_numa(1, Some(&base)).unwrap(), n1);
+            let _ = pin_current_thread_to_cpus(&base);
+        }
     }
 }
