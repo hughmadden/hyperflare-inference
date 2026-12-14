@@ -256,9 +256,10 @@ fn hugetlb_mappings() -> &'static std::sync::Mutex<std::collections::HashMap<usi
     HUGETLB_MAPPINGS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-/// Returns the actual mapped length for a host buffer returned by [`map_host`].
-/// For 2 MiB `MAP_HUGETLB` mappings this is the 2 MiB-rounded length required by
-/// `cuMemHostRegister_v2` and `munmap`; otherwise `requested_bytes` is returned unchanged.
+/// Returns the actual mapped length for a host buffer returned by [`map_host`] or
+/// [`try_map_hugetlb_2mb`]. For 2 MiB `MAP_HUGETLB` mappings this is the 2 MiB-rounded
+/// length required by `cuMemHostRegister_v2` and `munmap`; otherwise `requested_bytes`
+/// is returned unchanged.
 pub fn host_mapping_len(address: usize, requested_bytes: usize) -> usize {
     #[cfg(target_os = "linux")]
     {
@@ -277,7 +278,7 @@ pub fn host_mapping_len(address: usize, requested_bytes: usize) -> usize {
 }
 
 /// Reports whether `address` is currently tracked as an explicit 2 MiB `MAP_HUGETLB`
-/// mapping created by [`map_host`].
+/// mapping created by [`map_host`] or [`try_map_hugetlb_2mb`].
 pub fn is_hugetlb_mapping(address: usize) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -385,15 +386,16 @@ impl InterleavePolicyGuard {
                 &mut prev_mode as *mut libc::c_int,
                 guard.prev_mask.as_mut_ptr(),
                 query_maxnode,
-                0usize,
+                0 as libc::c_ulong,
                 0 as libc::c_ulong,
             ) == 0
         };
         // SAFETY: `mask` holds at least `ceil((maxnode - 1) / bits_per_long)` words.
+        // Widen integer variadic arguments to `c_long` / `c_ulong` for LP64 `syscall(2)` ABI.
         let set_rc = unsafe {
             libc::syscall(
                 libc::SYS_set_mempolicy,
-                MPOL_INTERLEAVE,
+                MPOL_INTERLEAVE as libc::c_long,
                 mask.as_ptr(),
                 *maxnode,
             )
@@ -422,7 +424,7 @@ impl Drop for InterleavePolicyGuard {
             unsafe {
                 libc::syscall(
                     libc::SYS_set_mempolicy,
-                    MPOL_DEFAULT,
+                    MPOL_DEFAULT as libc::c_long,
                     std::ptr::null::<libc::c_ulong>(),
                     0 as libc::c_ulong,
                 );
@@ -431,7 +433,7 @@ impl Drop for InterleavePolicyGuard {
             unsafe {
                 libc::syscall(
                     libc::SYS_set_mempolicy,
-                    self.prev_mode,
+                    self.prev_mode as libc::c_long,
                     self.prev_mask.as_ptr(),
                     self.prev_maxnode,
                 );
@@ -451,12 +453,14 @@ fn apply_mbind_interleave(
     };
     // Best-effort VMA-level interleave so parallel faulting threads and later reads
     // distribute 2 MiB pages deterministically across all online NUMA nodes.
+    // Cast every integer argument explicitly to `c_ulong` so variadic `libc::syscall`
+    // populates full 64-bit argument registers on x86_64 and aarch64.
     unsafe {
         let _ = libc::syscall(
             libc::SYS_mbind,
             ptr,
-            len,
-            MPOL_INTERLEAVE,
+            len as libc::c_ulong,
+            MPOL_INTERLEAVE as libc::c_ulong,
             mask.as_ptr(),
             *maxnode,
             0 as libc::c_ulong,
@@ -553,16 +557,39 @@ fn try_map_hugetlb_2mb_raw(bytes: usize) -> Option<(*mut libc::c_void, usize)> {
     Some((ptr, rounded))
 }
 
+#[cfg(target_os = "linux")]
+fn record_hugetlb_mapping(address: usize, rounded: usize) {
+    hugetlb_mappings()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(address, rounded);
+}
+
+#[cfg(target_os = "linux")]
+fn try_map_hugetlb_2mb_with(
+    bytes: usize,
+    mapper: impl FnOnce(usize) -> Option<(*mut libc::c_void, usize)>,
+) -> Option<(usize, usize)> {
+    mapper(bytes).map(|(ptr, rounded)| {
+        let address = ptr as usize;
+        record_hugetlb_mapping(address, rounded);
+        (address, rounded)
+    })
+}
+
 /// Attempt to allocate a private anonymous 2 MiB `MAP_HUGETLB` mapping of `bytes`
 /// rounded up to [`HUGETLB_2MB`], interleaved across online NUMA nodes and pre-faulted
 /// in parallel. Returns `Some((address, rounded_bytes))` on success, or `None` if
 /// HugeTLB is unsupported or allocation fails.
 ///
-/// The caller owns the returned mapping and must release it with `munmap(address, rounded_bytes)`.
+/// On Linux, successful mappings are recorded in the HugeTLB length table so
+/// [`is_hugetlb_mapping`] and [`host_mapping_len`] return `true` and `rounded_bytes`.
+/// The caller owns the returned mapping and must release it with [`unmap_host`] so
+/// the tracking entry is cleared before virtual-address reuse.
 pub fn try_map_hugetlb_2mb(bytes: usize) -> Option<(usize, usize)> {
     #[cfg(target_os = "linux")]
     {
-        try_map_hugetlb_2mb_raw(bytes).map(|(ptr, rounded)| (ptr as usize, rounded))
+        try_map_hugetlb_2mb_with(bytes, try_map_hugetlb_2mb_raw)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -678,10 +705,7 @@ impl MappingGuard {
         let address = self.ptr as usize;
         #[cfg(target_os = "linux")]
         if self.hugetlb {
-            hugetlb_mappings()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(address, self.bytes);
+            record_hugetlb_mapping(address, self.bytes);
         }
         std::mem::forget(self);
         address
@@ -1585,8 +1609,9 @@ unsafe fn unmap_host_checked(address: usize, bytes: usize) -> io::Result<()> {
 
 /// # Safety
 ///
-/// `address` and `bytes` must describe a mapping made by `map_host` that nothing else
-/// references any longer, such as one the driver has already unregistered.
+/// `address` and `bytes` must describe a mapping made by [`map_host`],
+/// [`try_map_hugetlb_2mb`], or an untracked `mmap` that nothing else references
+/// any longer, such as one the driver has already unregistered.
 pub unsafe fn unmap_host(address: usize, bytes: usize) {
     let _ = unsafe { unmap_host_checked(address, bytes) };
 }
@@ -3694,5 +3719,146 @@ VmFlags: rd wr mr mw me ac hg sd
         unsafe { unmap_host_checked(address, requested) }.expect("unmap succeeds");
         assert!(!is_hugetlb_mapping(address));
         assert_eq!(host_mapping_len(address, requested), requested);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn try_map_hugetlb_2mb_tracks_rounded_length_and_clears_on_unmap() {
+        let requested = page_size().max(4096) + 4096;
+        let expected_rounded = align_up_hugetlb_2mb(requested).unwrap();
+
+        // Exercise the live 2 MiB MAP_HUGETLB allocator when hugepages are available.
+        if let Some((address, rounded)) = try_map_hugetlb_2mb(requested) {
+            assert_eq!(rounded, expected_rounded);
+            assert_eq!(address % HUGETLB_2MB, 0);
+            assert!(is_hugetlb_mapping(address));
+            assert_eq!(host_mapping_len(address, requested), rounded);
+            assert_eq!(host_mapping_len(address, 4096), rounded);
+
+            unsafe { unmap_host_checked(address, rounded) }.expect("unmap HugeTLB succeeds");
+            assert!(!is_hugetlb_mapping(address));
+            assert_eq!(host_mapping_len(address, requested), requested);
+        }
+
+        // Exercise the exact tracking and unmap cleanup path deterministically even on
+        // hosts with zero pre-allocated 2 MiB hugepages.
+        let (address, rounded) = try_map_hugetlb_2mb_with(requested, |bytes| {
+            let rounded = align_up_hugetlb_2mb(bytes)?;
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    rounded,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            (ptr != libc::MAP_FAILED).then_some((ptr, rounded))
+        })
+        .expect("anonymous backing for HugeTLB tracking check succeeds");
+        assert_eq!(rounded, expected_rounded);
+        assert!(is_hugetlb_mapping(address));
+        assert_eq!(host_mapping_len(address, requested), rounded);
+        assert_eq!(host_mapping_len(address, 4096), rounded);
+
+        unsafe { unmap_host_checked(address, requested) }.expect("unmap clears tracked length");
+        assert!(!is_hugetlb_mapping(address));
+        assert_eq!(host_mapping_len(address, requested), requested);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn interleave_policy_guard_and_mbind_accept_widened_syscall_args() {
+        const MPOL_F_ADDR: libc::c_ulong = 1 << 1;
+
+        let len = page_size().max(4096);
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED);
+        struct Unmap(*mut libc::c_void, usize);
+        impl Drop for Unmap {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::munmap(self.0, self.1);
+                }
+            }
+        }
+        let _unmap = Unmap(ptr, len);
+
+        // Node 0 is always present on Linux hosts; exercising a single-node interleave mask
+        // validates the widened `libc::syscall` ABI for `set_mempolicy` and `mbind`.
+        let mut initial_mode: libc::c_int = MPOL_DEFAULT;
+        let mut mask_out = [0 as libc::c_ulong; NUMA_MASK_WORDS];
+        let query_maxnode =
+            (NUMA_MASK_WORDS * std::mem::size_of::<libc::c_ulong>() * 8) as libc::c_ulong;
+        let got_initial = unsafe {
+            libc::syscall(
+                libc::SYS_get_mempolicy,
+                &mut initial_mode as *mut libc::c_int,
+                mask_out.as_mut_ptr(),
+                query_maxnode,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            ) == 0
+        };
+
+        let single_node = (vec![1 as libc::c_ulong], 2 as libc::c_ulong);
+        let guard = InterleavePolicyGuard::enter(Some(&single_node));
+        if guard.active {
+            let mut active_mode: libc::c_int = -1;
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_get_mempolicy,
+                    &mut active_mode as *mut libc::c_int,
+                    mask_out.as_mut_ptr(),
+                    query_maxnode,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                )
+            };
+            assert_eq!(rc, 0);
+            assert_eq!(active_mode & 0xff, MPOL_INTERLEAVE);
+
+            apply_mbind_interleave(ptr, len, Some(&single_node));
+            let mut vma_mode: libc::c_int = -1;
+            let rc_vma = unsafe {
+                libc::syscall(
+                    libc::SYS_get_mempolicy,
+                    &mut vma_mode as *mut libc::c_int,
+                    mask_out.as_mut_ptr(),
+                    query_maxnode,
+                    ptr as libc::c_ulong,
+                    MPOL_F_ADDR,
+                )
+            };
+            assert_eq!(rc_vma, 0);
+            assert_eq!(vma_mode & 0xff, MPOL_INTERLEAVE);
+        }
+        drop(guard);
+
+        if got_initial {
+            let mut restored_mode: libc::c_int = -1;
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_get_mempolicy,
+                    &mut restored_mode as *mut libc::c_int,
+                    mask_out.as_mut_ptr(),
+                    query_maxnode,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                )
+            };
+            assert_eq!(rc, 0);
+            assert_eq!(restored_mode & 0xff, initial_mode & 0xff);
+        }
     }
 }

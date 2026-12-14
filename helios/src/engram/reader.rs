@@ -506,7 +506,7 @@ impl ResidentMapping {
 #[cfg(unix)]
 impl Drop for ResidentMapping {
     fn drop(&mut self) {
-        unsafe { libc::munmap(self.address as *mut libc::c_void, self.nbytes) };
+        unsafe { crate::os::unmap_host(self.address, self.nbytes) };
     }
 }
 
@@ -5019,11 +5019,21 @@ mod tests {
         if resident.storage.is_hugetlb() {
             assert_eq!(resident.storage.nbytes, crate::os::HUGETLB_2MB);
             assert_eq!(addr % crate::os::HUGETLB_2MB, 0);
+            assert!(crate::os::is_hugetlb_mapping(addr));
+            assert_eq!(
+                crate::os::host_mapping_len(addr, payload.len()),
+                crate::os::HUGETLB_2MB
+            );
             assert!(
                 perms.starts_with("rw-"),
                 "HugeTLB resident VMA must remain writable for cuMemHostRegister FOLL_WRITE, got {perms}"
             );
         } else {
+            assert!(!crate::os::is_hugetlb_mapping(addr));
+            assert_eq!(
+                crate::os::host_mapping_len(addr, payload.len()),
+                payload.len()
+            );
             assert_eq!(
                 resident.storage.nbytes,
                 payload.len().next_multiple_of(crate::os::page_size())
@@ -5033,5 +5043,75 @@ mod tests {
                 "Fallback anonymous resident VMA must be read-only, got {perms}"
             );
         }
+
+        drop(resident);
+        assert!(
+            !crate::os::is_hugetlb_mapping(addr),
+            "ResidentMapping::drop must remove HugeTLB tracking entry before VA reuse"
+        );
+        assert_eq!(
+            crate::os::host_mapping_len(addr, payload.len()),
+            payload.len()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_resident_hugetlb_with_nonzero_skip_tracks_base_and_clears_on_drop() {
+        let payload: Vec<u8> = (0..8192).map(|i| ((i * 23 + 11) & 0xff) as u8).collect();
+        let skip = 113usize;
+        let plane = Plane::single(0, skip as u64, payload.len(), 128);
+        assert_eq!(plane.resident_skip(), skip);
+        let unrounded_extent = plane.resident_bytes().unwrap();
+        assert_ne!(unrounded_extent % crate::os::HUGETLB_2MB, 0);
+
+        let resident = Resident::initialize_with_backing_and_hugetlb(
+            &plane,
+            ThpAdvice::Huge,
+            true,
+            true,
+            |address, extent, required| {
+                assert_eq!(extent, unrounded_extent);
+                assert_eq!(required, skip + payload.len());
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        payload.as_ptr(),
+                        (address + skip) as *mut u8,
+                        payload.len(),
+                    );
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(resident.bytes(), payload.as_slice());
+
+        let base_addr = resident.storage.address;
+        if resident.storage.is_hugetlb() {
+            assert_eq!(base_addr % crate::os::HUGETLB_2MB, 0);
+            assert_eq!(resident.storage.nbytes, crate::os::HUGETLB_2MB);
+            assert!(crate::os::is_hugetlb_mapping(base_addr));
+            assert_eq!(
+                crate::os::host_mapping_len(base_addr, unrounded_extent),
+                crate::os::HUGETLB_2MB
+            );
+            assert_eq!(
+                crate::os::host_mapping_len(base_addr, payload.len()),
+                crate::os::HUGETLB_2MB
+            );
+        } else {
+            assert!(!crate::os::is_hugetlb_mapping(base_addr));
+            assert_eq!(
+                crate::os::host_mapping_len(base_addr, unrounded_extent),
+                unrounded_extent
+            );
+        }
+
+        drop(resident);
+        assert!(!crate::os::is_hugetlb_mapping(base_addr));
+        assert_eq!(
+            crate::os::host_mapping_len(base_addr, unrounded_extent),
+            unrounded_extent
+        );
     }
 }
