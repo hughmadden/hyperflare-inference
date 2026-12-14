@@ -465,6 +465,11 @@ fn complete_timed(
             s.published_output(token.request, fence).unwrap();
         }
     }
+    finish_idle(s);
+}
+
+/// Retires every request that is finishing with no pending work.
+fn finish_idle(s: &mut RequestScheduler) {
     let finished: Vec<_> = s
         .slots
         .iter()
@@ -13632,16 +13637,7 @@ fn normalizer_step(s: &mut RequestScheduler) -> ScheduledPlan {
     for token in output {
         s.published_output(token.request, fence).unwrap();
     }
-    let finished: Vec<_> = s
-        .slots
-        .iter()
-        .filter_map(|slot| slot.request.as_ref())
-        .filter(|r| r.phase == RequestPhase::Finishing && r.pending == 0)
-        .map(|r| r.handle)
-        .collect();
-    for handle in finished {
-        s.finish(handle).unwrap();
-    }
+    finish_idle(s);
     plan
 }
 
@@ -13684,15 +13680,14 @@ fn short_prompt_behind_decoder(large_graph: bool, prompt: usize, boundaries: &[u
                 let kept = s.prune_padding(&mut candidates);
                 let offered = candidates[..kept]
                     .iter()
-                    .filter(|c| c.kind == GraphKind::Prefill && c.mask == 1u64 << short.slot)
+                    .filter(|c| c.kind.is_prefill() && c.mask == 1u64 << short.slot)
                     .map(|c| {
                         let first_output = r.consumed_tokens as usize + c.work == r.prompt_tokens;
                         (c.work as f64 + f64::from(first_output)) / (c.duration_ns as f64 / 1e6)
                     })
                     .fold(0.0f64, f64::max);
-                if offered > 0.0 {
-                    worst_ratio = worst_ratio.max(normalizer / offered);
-                }
+                assert!(offered > 0.0, "a priced prefill should have an offered prefill candidate");
+                worst_ratio = worst_ratio.max(normalizer / offered);
             }
         }
         normalizer_step(&mut s);
@@ -13729,4 +13724,57 @@ fn larger_unoffered_prefill_graph_does_not_delay_a_short_prompt_behind_a_decoder
             "prompt {prompt}, boundaries {boundaries:?}: first output after {with} ms with the 16384 graph registered, {without} ms without it"
         );
     }
+}
+
+#[test]
+fn mixed_prefill_normalizer_counts_the_smallest_measured_capacity_for_equal_work() {
+    // A 16-token chunk up to a message anchor is the same prefill work for a 128-token and a
+    // 2048-token mixed shape with equal rows and decode width. With `large`, the 2048 shape is
+    // observed only at fill 1.0 (38 ms, position 0) and fill 0.916 (34.78 ms, position 8192),
+    // so its duration fit predicts the 16-token fill in 0.3 ms against 8 ms on the 128 shape.
+    let rate = |large: bool| {
+        let shapes: &[(usize, usize, usize, u64)] =
+            if large { &[(2, 1, 128, 8 * MS), (2, 1, 2048, 38 * MS)] } else { &[(2, 1, 128, 8 * MS)] };
+        let mut s = mixed_engine(4, false, shapes);
+        let prompt = s
+            .admit(RequestSpec {
+                prompt: vec![1; 300],
+                message_boundaries: vec![16],
+                conditioning: vec![],
+                max_new_tokens: 16,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                preserve_message_anchor: true,
+            })
+            .unwrap();
+        initialize(&mut s, prompt);
+        // Startup estimates are constant per graph; once they expire, observations fit each
+        // shape's duration model.
+        s.advance_to(s.now_ns + s.policy.estimate_ttl_ns + 1).unwrap();
+        let mut observe = |capacity: usize, start_position: u64, tokens: usize, ns: u64| {
+            let observed = ScheduledStep {
+                draft_tokens: 0,
+                kind: GraphKind::Mixed,
+                batch_capacity: 2,
+                token_capacity: 1,
+                packed_token_capacity: 0,
+                mixed: Some(MixedStep { prefill_capacity: capacity, prefill_row: Some(0), speculative: false }),
+                lanes: vec![ScheduledLane { request: prompt, start_position, tokens }],
+                requires_feedback: true,
+            };
+            s.costs.observe(&observed, gpu_time(ns));
+        };
+        observe(128, 0, 16, 8 * MS);
+        if large {
+            observe(2048, 0, 2048, 38 * MS);
+            observe(2048, 8192, 1876, 34_780_000);
+        }
+        s.service_rates(s.request(prompt).unwrap()).0.unwrap()
+    };
+    let (without, with) = (rate(false), rate(true));
+    assert!(
+        (with - without).abs() < 1e-9,
+        "the 2048-token mixed shape changed the 16-token prefill normalizer from {without} to {with} tok/ms"
+    );
 }
