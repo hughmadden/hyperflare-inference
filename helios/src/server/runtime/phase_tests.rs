@@ -5132,6 +5132,7 @@ fn http_state_for(
         context_hint: String::new(),
         capacity_hint: String::new(),
         response_model,
+        aliases: Arc::new(super::super::models::AliasBindings::default()),
         started: std::time::Instant::now(),
         generated: Default::default(),
         accepting: Mutex::new(true),
@@ -15410,6 +15411,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         context_hint: String::new(),
         capacity_hint: String::new(),
         response_model: "test-model".into(),
+        aliases: Arc::new(super::super::models::AliasBindings::default()),
         started: std::time::Instant::now(),
         generated: Default::default(),
         accepting: Mutex::new(true),
@@ -15751,6 +15753,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         context_hint: String::new(),
         capacity_hint: String::new(),
         response_model: "test-model".into(),
+        aliases: Arc::new(super::super::models::AliasBindings::default()),
         started: std::time::Instant::now(),
         generated: Default::default(),
         accepting: Mutex::new(true),
@@ -16546,6 +16549,7 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
         context_hint: String::new(),
         capacity_hint: String::new(),
         response_model: "test-model".into(),
+        aliases: Arc::new(super::super::models::AliasBindings::default()),
         started: Instant::now(),
         generated: Default::default(),
         accepting: Mutex::new(true),
@@ -16860,6 +16864,7 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
         context_hint: String::new(),
         capacity_hint: String::new(),
         response_model: "test-model".into(),
+        aliases: Arc::new(super::super::models::AliasBindings::default()),
         started: Instant::now() - Duration::from_secs(10),
         generated: Default::default(),
         accepting: Mutex::new(false),
@@ -17040,6 +17045,7 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
         context_hint: String::new(),
         capacity_hint: String::new(),
         response_model: "test-model".into(),
+        aliases: Arc::new(super::super::models::AliasBindings::default()),
         started: Instant::now() - Duration::from_secs(5),
         generated: Default::default(),
         accepting: Mutex::new(true),
@@ -17341,6 +17347,7 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
         context_hint: String::new(),
         capacity_hint: String::new(),
         response_model: "test-model".into(),
+        aliases: Arc::new(super::super::models::AliasBindings::default()),
         started: Instant::now() - Duration::from_secs(5),
         generated: Default::default(),
         accepting: Mutex::new(true),
@@ -17949,6 +17956,7 @@ impl ControlledWakeHarness {
             context_hint: String::new(),
             capacity_hint: String::new(),
             response_model: "test-model".into(),
+            aliases: Arc::new(super::super::models::AliasBindings::default()),
             started: Instant::now(),
             generated: Default::default(),
             accepting: Mutex::new(true),
@@ -18779,4 +18787,514 @@ async fn http_sampling_clamps_record_only_after_admission_and_once_per_request()
         let _ = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
         assert_eq!(clamp_counts(&state), vec![1, 0, 1, 0, 0, 0, 0], "path={path}");
     }
+}
+
+fn enable_steering_core_parameter(config: &mut ModelConfig) {
+    config.contract.core_parameters = vec![crate::model::contract::CoreParameter {
+        name: "steering_scale".into(),
+        default_value: 0.0,
+        range: Some(crate::model::contract::CoreParameterRange {
+            min: 0.0,
+            max: 2.0,
+        }),
+    }];
+    for graph in &mut config.contract.graphs {
+        if !matches!(
+            graph.kind,
+            crate::model::contract::GraphOperation::Prefill
+                | crate::model::contract::GraphOperation::TerminalPrefill
+                | crate::model::contract::GraphOperation::ScoredPrefill
+                | crate::model::contract::GraphOperation::Resume
+                | crate::model::contract::GraphOperation::Decode
+                | crate::model::contract::GraphOperation::Speculative
+                | crate::model::contract::GraphOperation::Mixed
+        ) {
+            continue;
+        }
+        let mut binding = crate::model::testing::binding(
+            "request_steering_scale",
+            crate::model::contract::ValueSource::CoreParameter,
+            crate::model::contract::InputIndexing::RequestRow,
+            0,
+            0,
+        );
+        binding.parameter = "steering_scale".into();
+        graph.inputs.push(binding);
+    }
+}
+
+fn http_state_with_aliases(
+    fixture: Fixture,
+    sender: mpsc::SyncSender<WorkerMessage>,
+    aliases: &[super::super::models::ModelAlias],
+) -> Arc<super::super::HttpState> {
+    let resolved = super::super::models::validate_and_resolve_aliases(
+        &fixture.config.contract,
+        aliases,
+    )
+    .unwrap();
+    let alias_bindings = Arc::new(super::super::models::AliasBindings::from_resolved(resolved));
+    let mut state = Arc::try_unwrap(http_state_for(fixture, sender, None, &[]))
+        .unwrap_or_else(|_| panic!("fresh state has single owner"));
+    if let Some(first) = alias_bindings.aliases().first() {
+        state.response_model = first.name.clone();
+    }
+    state.aliases = alias_bindings;
+    Arc::new(state)
+}
+
+fn http_json_request(
+    address: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> (u16, serde_json::Value) {
+    use std::io::{Read, Write};
+    let mut socket = std::net::TcpStream::connect(address).unwrap();
+    socket
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let payload = body.unwrap_or("");
+    let mut raw = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+    for (name, value) in extra_headers {
+        raw.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if body.is_some() {
+        raw.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            payload.len()
+        ));
+    }
+    raw.push_str("\r\n");
+    raw.push_str(payload);
+    socket.write_all(raw.as_bytes()).unwrap();
+    let mut response = Vec::new();
+    socket.read_to_end(&mut response).unwrap();
+    let text = String::from_utf8(response).unwrap();
+    let (head, rest) = text.split_once("\r\n\r\n").unwrap();
+    let status: u16 = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let chunked = head
+        .lines()
+        .any(|line| line.to_ascii_lowercase().starts_with("transfer-encoding:") && line.to_ascii_lowercase().contains("chunked"));
+    let body_text = if chunked {
+        let mut cursor = rest;
+        let mut out = String::new();
+        loop {
+            let (size_line, after_size) = cursor.split_once("\r\n").unwrap();
+            let size = usize::from_str_radix(size_line.split(';').next().unwrap().trim(), 16).unwrap();
+            if size == 0 {
+                break;
+            }
+            out.push_str(&after_size[..size]);
+            cursor = &after_size[size + 2..];
+        }
+        out
+    } else {
+        rest.to_owned()
+    };
+    (status, serde_json::from_str(&body_text).unwrap())
+}
+
+#[tokio::test]
+async fn model_aliases_bind_locked_core_parameters_isolate_prefixes_and_reject_client_overrides() {
+    let mut fixture = Fixture::new();
+    fixture.config.contract = crate::model::testing::metadata();
+    enable_steering_core_parameter(&mut fixture.config);
+    let identity = fixture.config.identity;
+    let model_id = fixture.config.model_id.clone();
+
+    let stock_alias = "DeepSeek-V4.1-Flash-1214";
+    let uncensored_alias = "DeepSeek-V4.1-Flash-1214-Uncensored";
+    let aliases = vec![
+        super::super::parse_model_alias(&format!("{stock_alias}=steering_scale=0.0")).unwrap(),
+        super::super::parse_model_alias(&format!("{uncensored_alias}=steering_scale=1.0")).unwrap(),
+    ];
+
+    let (sender, receiver) = mpsc::sync_channel(16);
+    let state = http_state_with_aliases(fixture, sender, &aliases);
+    let app = super::super::router(state.clone(), &[], 65536);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let serving = tokio::spawn(async move { axum::serve(listener, app).await });
+
+    // 1. /v1/models advertises both aliases with locked core_parameters.
+    let (status, list_json) =
+        tokio::task::spawn_blocking(move || http_json_request(address, "GET", "/v1/models", &[], None))
+            .await
+            .unwrap();
+    assert_eq!(status, 200);
+    let advertised: Vec<&str> = list_json["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|card| card["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(advertised, vec![stock_alias, uncensored_alias]);
+    assert_eq!(
+        list_json["data"][0]["flare"]["core_parameters"][0]["default"],
+        0.0
+    );
+    assert_eq!(
+        list_json["data"][0]["flare"]["core_parameters"][0]["locked"],
+        true
+    );
+    assert_eq!(
+        list_json["data"][1]["flare"]["core_parameters"][0]["default"],
+        1.0
+    );
+    assert_eq!(
+        list_json["data"][1]["flare"]["core_parameters"][0]["locked"],
+        true
+    );
+
+    // 2. Every generation protocol resolves each alias, binds its locked steering_scale,
+    //    and echoes the requested alias in the response `model` field.
+    let receiver = Arc::new(Mutex::new(receiver));
+    let mut chat_prompts: Vec<(Vec<u32>, crate::model::CoreParameters)> = Vec::new();
+    for (alias, expected_scale) in [(stock_alias, 0.0f32), (uncensored_alias, 1.0f32)] {
+        let requests = [
+            (
+                "/v1/chat/completions",
+                false,
+                serde_json::json!({
+                    "model": alias,
+                    "messages": [{"role": "user", "content": "a"}],
+                    "max_tokens": 2,
+                    "stream": false,
+                }),
+            ),
+            (
+                "/v1/completions",
+                false,
+                serde_json::json!({
+                    "model": alias,
+                    "prompt": "a",
+                    "max_tokens": 2,
+                    "stream": false,
+                }),
+            ),
+            (
+                "/v1/responses",
+                false,
+                serde_json::json!({
+                    "model": alias,
+                    "input": "a",
+                    "max_output_tokens": 2,
+                    "stream": false,
+                }),
+            ),
+            (
+                "/v1/messages",
+                true,
+                serde_json::json!({
+                    "model": alias,
+                    "messages": [{"role": "user", "content": "a"}],
+                    "max_tokens": 2,
+                    "stream": false,
+                }),
+            ),
+        ];
+        for (path, anthropic, body) in requests {
+            let body_str = body.to_string();
+            let path_owned = path.to_owned();
+            let handle = tokio::task::spawn_blocking(move || {
+                let headers: &[(&str, &str)] = if anthropic {
+                    &[("anthropic-version", "2023-06-01")]
+                } else {
+                    &[]
+                };
+                http_json_request(address, "POST", &path_owned, headers, Some(&body_str))
+            });
+            let rx = receiver.clone();
+            let incoming = tokio::task::spawn_blocking(move || {
+                rx.lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap()
+                    .into_text()
+            })
+            .await
+            .unwrap();
+            assert_eq!(incoming.len(), 1);
+            assert_eq!(
+                incoming[0].prompt.core_parameters["steering_scale"].to_bits(),
+                expected_scale.to_bits(),
+                "path={path} alias={alias}"
+            );
+            if path == "/v1/chat/completions" {
+                chat_prompts.push((
+                    incoming[0].prompt.tokens.clone(),
+                    incoming[0].prompt.core_parameters.clone(),
+                ));
+            }
+            incoming[0].notify_admission(Ok(()));
+            incoming[0].emit_token(1);
+            incoming[0].emit(GenerationEvent::Finished {
+                prompt_tokens: incoming[0].prompt.tokens.len(),
+                generated_tokens: 1,
+                reused_prompt_tokens: 0,
+                reason: "length",
+                stop_sequence: None,
+                termination: crate::output::Termination::OutputLimit,
+            });
+            let (status, payload) = handle.await.unwrap();
+            assert_eq!(status, 200, "path={path} alias={alias}");
+            assert_eq!(payload["model"], alias, "path={path} alias={alias}");
+        }
+    }
+
+    // 3. Identical prompts across the two aliases produce distinct PrefixHistory keys and
+    //    distinct AdmissionPlan core_parameters, preventing cross-alias KV cache reuse.
+    assert_eq!(chat_prompts.len(), 2);
+    assert_eq!(chat_prompts[0].0, chat_prompts[1].0);
+    let (stock_tokens, stock_params) = &chat_prompts[0];
+    let (_, uncensored_params) = &chat_prompts[1];
+
+    let mut stock_history = crate::cache::PrefixHistory::with_core_parameters(
+        identity,
+        stock_params.iter().map(|(k, v)| (k.as_str(), *v)),
+    );
+    let mut uncensored_history = crate::cache::PrefixHistory::with_core_parameters(
+        identity,
+        uncensored_params.iter().map(|(k, v)| (k.as_str(), *v)),
+    );
+    let padded_prompt: Vec<u32> = stock_tokens
+        .iter()
+        .copied()
+        .chain(std::iter::repeat_n(7u32, 70))
+        .take(70)
+        .collect();
+    stock_history.append(&padded_prompt, &[]).unwrap();
+    uncensored_history.append(&padded_prompt, &[]).unwrap();
+    assert_ne!(
+        stock_history.key_at(64),
+        uncensored_history.key_at(64),
+        "identical prompts under 0.0 vs 1.0 aliases must hash to distinct prefix keys"
+    );
+
+    let mut sched_fixture = Fixture::new();
+    sched_fixture.config.contract = crate::model::testing::metadata();
+    enable_steering_core_parameter(&mut sched_fixture.config);
+    let (_s_tx, s_rx) = mpsc::channel();
+    let mut worker = sched_fixture.worker(s_rx);
+    let spec = RequestSpec {
+        prompt: padded_prompt.clone(),
+        message_boundaries: vec![],
+        conditioning: vec![],
+        max_new_tokens: 1,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        growable_output: true,
+        preserve_message_anchor: false,
+    };
+    let stock_plan = worker
+        .scheduler
+        .plan_admission_with_core_parameters(&spec, stock_params)
+        .unwrap();
+    let uncensored_plan = worker
+        .scheduler
+        .plan_admission_with_core_parameters(&spec, uncensored_params)
+        .unwrap();
+    assert_ne!(
+        stock_plan.history().key_at(64),
+        uncensored_plan.history().key_at(64),
+        "AdmissionPlan must carry distinct prefix keys for 0.0 vs 1.0 aliases"
+    );
+    let stock_handle = worker
+        .scheduler
+        .admit_planned(spec.clone(), stock_plan, None)
+        .unwrap()
+        .handle;
+    let uncensored_handle = worker
+        .scheduler
+        .admit_planned(spec, uncensored_plan, None)
+        .unwrap()
+        .handle;
+    assert_eq!(
+        worker
+            .scheduler
+            .request(stock_handle)
+            .unwrap()
+            .core_parameters()["steering_scale"],
+        0.0
+    );
+    assert_eq!(
+        worker
+            .scheduler
+            .request(uncensored_handle)
+            .unwrap()
+            .core_parameters()["steering_scale"],
+        1.0
+    );
+
+    // 4. Client-supplied core_parameters are unconditionally rejected with HTTP 400
+    //    across all four protocols (including same value, empty object, and null).
+    for (path, anthropic, base_body) in [
+        (
+            "/v1/chat/completions",
+            false,
+            serde_json::json!({
+                "model": stock_alias,
+                "messages": [{"role": "user", "content": "a"}],
+                "max_tokens": 2,
+            }),
+        ),
+        (
+            "/v1/completions",
+            false,
+            serde_json::json!({
+                "model": stock_alias,
+                "prompt": "a",
+                "max_tokens": 2,
+            }),
+        ),
+        (
+            "/v1/responses",
+            false,
+            serde_json::json!({
+                "model": stock_alias,
+                "input": "a",
+                "max_output_tokens": 2,
+            }),
+        ),
+        (
+            "/v1/messages",
+            true,
+            serde_json::json!({
+                "model": stock_alias,
+                "messages": [{"role": "user", "content": "a"}],
+                "max_tokens": 2,
+            }),
+        ),
+    ] {
+        for override_value in [
+            serde_json::json!({"steering_scale": 1.0}),
+            serde_json::json!({"steering_scale": 0.0}),
+            serde_json::json!({}),
+            serde_json::Value::Null,
+        ] {
+            let mut body = base_body.clone();
+            body["core_parameters"] = override_value.clone();
+            let body_str = body.to_string();
+            let path_owned = path.to_owned();
+            let (status, err_json) = tokio::task::spawn_blocking(move || {
+                let headers: &[(&str, &str)] = if anthropic {
+                    &[("anthropic-version", "2023-06-01")]
+                } else {
+                    &[]
+                };
+                http_json_request(address, "POST", &path_owned, headers, Some(&body_str))
+            })
+            .await
+            .unwrap();
+            assert_eq!(status, 400, "path={path} override={override_value}");
+            assert!(
+                err_json["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("core_parameters"),
+                "unexpected error body: {err_json}"
+            );
+        }
+    }
+
+    // 5. Missing model returns HTTP 400; unknown model (including bare underlying model_id) returns HTTP 404.
+    let (missing_status, _) = tokio::task::spawn_blocking(move || {
+        http_json_request(
+            address,
+            "POST",
+            "/v1/chat/completions",
+            &[],
+            Some(
+                &serde_json::json!({
+                    "messages": [{"role": "user", "content": "a"}],
+                    "max_tokens": 2,
+                })
+                .to_string(),
+            ),
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(missing_status, 400);
+
+    for unknown in [model_id, "nonexistent-alias".to_owned()] {
+        let body_str = serde_json::json!({
+            "model": unknown,
+            "messages": [{"role": "user", "content": "a"}],
+            "max_tokens": 2,
+        })
+        .to_string();
+        let (status, err_json) = tokio::task::spawn_blocking(move || {
+            http_json_request(address, "POST", "/v1/chat/completions", &[], Some(&body_str))
+        })
+        .await
+        .unwrap();
+        assert_eq!(status, 404);
+        assert_eq!(err_json["error"]["code"], "model_not_found");
+    }
+
+    // Confirm no rejected request reached the model worker channel.
+    assert!(receiver.lock().unwrap().try_recv().is_err());
+    serving.abort();
+}
+
+#[tokio::test]
+async fn without_model_aliases_client_core_parameters_and_default_model_behave_unchanged() {
+    let mut fixture = Fixture::new();
+    fixture.config.contract = crate::model::testing::metadata();
+    enable_steering_core_parameter(&mut fixture.config);
+    let expected_model = fixture.config.model_id.clone();
+
+    let (sender, receiver) = mpsc::sync_channel(4);
+    let state = http_state_for(fixture, sender, None, &[]);
+    let app = super::super::router(state, &[], 65536);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let serving = tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let body_str = serde_json::json!({
+        "model": "any-client-label",
+        "messages": [{"role": "user", "content": "a"}],
+        "max_tokens": 2,
+        "stream": false,
+        "core_parameters": {"steering_scale": 0.5},
+    })
+    .to_string();
+    let handle = tokio::task::spawn_blocking(move || {
+        http_json_request(address, "POST", "/v1/chat/completions", &[], Some(&body_str))
+    });
+    let incoming = tokio::task::spawn_blocking(move || {
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .into_text()
+    })
+    .await
+    .unwrap();
+    assert_eq!(incoming.len(), 1);
+    assert_eq!(incoming[0].prompt.core_parameters["steering_scale"], 0.5);
+    incoming[0].notify_admission(Ok(()));
+    incoming[0].emit_token(1);
+    incoming[0].emit(GenerationEvent::Finished {
+        prompt_tokens: incoming[0].prompt.tokens.len(),
+        generated_tokens: 1,
+        reused_prompt_tokens: 0,
+        reason: "length",
+        stop_sequence: None,
+        termination: crate::output::Termination::OutputLimit,
+    });
+    let (status, payload) = handle.await.unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(payload["model"], expected_model);
+    serving.abort();
 }

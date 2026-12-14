@@ -162,6 +162,7 @@ pub(super) enum PreparationError {
     Http(StatusCode, String),
     Failure(Error),
     PreviousResponseNotFound(String),
+    Alias(models::AliasRejection),
 }
 
 impl PreparationError {
@@ -172,6 +173,7 @@ impl PreparationError {
             Self::PreviousResponseNotFound(id) => {
                 (StatusCode::BAD_REQUEST, previous_response_not_found_body(&id))
             }
+            Self::Alias(rejection) => rejection.into_http_parts(protocol),
         }
     }
 }
@@ -312,6 +314,17 @@ pub(super) async fn start_generation(
         let _ingress = preparation_ingress;
         let mut decoded =
             decode_request(protocol, &bytes, &encoding, prepare_state.max_body_bytes, count)?;
+        let (response_model, locked_core_parameters) = prepare_state
+            .aliases
+            .resolve_request(
+                decoded.model.as_deref(),
+                decoded.core_parameters_supplied,
+                &prepare_state.response_model,
+            )
+            .map_err(PreparationError::Alias)?;
+        if let Some(locked) = locked_core_parameters {
+            decoded.request.options.core_parameters = locked;
+        }
         if is_websocket {
             decoded.stream = true;
         }
@@ -431,6 +444,7 @@ pub(super) async fn start_generation(
         }
         Ok((
             decoded,
+            response_model,
             prepared,
             extra,
             tool_grammars,
@@ -442,6 +456,7 @@ pub(super) async fn start_generation(
     .await;
     let (
         decoded,
+        response_model,
         mut prepared,
         extra,
         tool_grammars,
@@ -598,7 +613,7 @@ pub(super) async fn start_generation(
     let mut encoder = Encoder::new(
         protocol,
         id.clone(),
-        state.response_model.clone(),
+        response_model.clone(),
         created,
         decoded.request.choices,
         prompt_usage,
@@ -825,7 +840,7 @@ pub(super) async fn start_generation(
                     }
                     if protocol == Protocol::Chat && observation.token_ids {
                         let mut data = super::observed_chunk(
-                            &id, created, &state.response_model,
+                            &id, created, &response_model,
                             token, timestamp_ns, observation.include_usage);
                         if continuous_usage {
                             data["usage"] = encoder.usage_value();
@@ -1223,6 +1238,9 @@ mod tests {
                 PreparationError::PreviousResponseNotFound(id) => {
                     panic!("unexpected previous_response_not_found: {id}");
                 }
+                PreparationError::Alias(rejection) => {
+                    panic!("unexpected alias rejection: {rejection:?}");
+                }
             }
         }
         for (input, expected_message) in [
@@ -1247,6 +1265,9 @@ mod tests {
                 }
                 PreparationError::PreviousResponseNotFound(id) => {
                     panic!("unexpected previous_response_not_found: {id}");
+                }
+                PreparationError::Alias(rejection) => {
+                    panic!("unexpected alias rejection: {rejection:?}");
                 }
             }
         }
@@ -1343,6 +1364,9 @@ mod tests {
                 Err(PreparationError::PreviousResponseNotFound(id)) => {
                     panic!("unexpected previous_response_not_found: {id}");
                 }
+                Err(PreparationError::Alias(rejection)) => {
+                    panic!("unexpected alias rejection: {rejection:?}");
+                }
                 Ok(_) => panic!("unrepresentable raw decimal bound must be rejected"),
             }
         }
@@ -1402,6 +1426,9 @@ mod tests {
             }
             PreparationError::PreviousResponseNotFound(id) => {
                 panic!("unexpected previous_response_not_found: {id}");
+            }
+            PreparationError::Alias(rejection) => {
+                panic!("unexpected alias rejection: {rejection:?}");
             }
         }
     }

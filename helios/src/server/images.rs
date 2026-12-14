@@ -328,11 +328,57 @@ fn resolve_diffusion_core_parameters(
         .map_err(|e| Error::admission(AdmissionError::Invalid, e.to_string()))
 }
 
+fn image_body_supplies_core_parameters(
+    contract: &PreparedContract,
+    object: &Map<String, Value>,
+) -> bool {
+    if object.contains_key("core_parameters") {
+        return true;
+    }
+    for decl in &contract.core_parameters {
+        if !RESERVED_IMAGE_REQUEST_FIELDS.contains(&decl.name.as_str())
+            && !UNSUPPORTED_STANDARD_IMAGE_FIELDS.contains(&decl.name.as_str())
+            && object.contains_key(&decl.name)
+        {
+            return true;
+        }
+    }
+    ["guidance_scale", "true_cfg_scale"]
+        .into_iter()
+        .any(|field| object.contains_key(field))
+}
+
+fn resolve_image_alias(
+    state: &HttpState,
+    body: &Value,
+    id: &str,
+) -> std::result::Result<Option<CoreParameters>, Response> {
+    if !state.aliases.is_configured() {
+        return Ok(None);
+    }
+    let Some(object) = body.as_object() else {
+        return Ok(None);
+    };
+    let supplied = image_body_supplies_core_parameters(&state.runtime.config().contract, object);
+    let requested_model = object.get("model").and_then(Value::as_str);
+    match state
+        .aliases
+        .resolve_request(requested_model, supplied, &state.response_model)
+    {
+        Ok((_, locked)) => Ok(locked),
+        Err(rejection) => {
+            let (status, body) = rejection.into_http_parts(Protocol::Chat);
+            Err(with_request_id((status, Json(body)).into_response(), id))
+        }
+    }
+}
+
 fn decode_request(
     body: Value,
     contract: &PreparedContract,
     capabilities: &CoreCapabilities,
     max_n: usize,
+    locked_core_parameters: Option<CoreParameters>,
 ) -> Result<DecodedImageRequest> {
     if !capabilities.produces(crate::model::Modality::Image) {
         return Err(Error::admission(
@@ -539,7 +585,10 @@ fn decode_request(
         }
     };
 
-    let core_parameters = resolve_diffusion_core_parameters(contract, object)?;
+    let core_parameters = match locked_core_parameters {
+        Some(locked) => locked,
+        None => resolve_diffusion_core_parameters(contract, object)?,
+    };
 
     Ok(DecodedImageRequest {
         prompt,
@@ -779,11 +828,16 @@ pub(super) async fn generate(
         }
     };
 
+    let locked_core_parameters = match resolve_image_alias(&state, &body, &id) {
+        Ok(locked) => locked,
+        Err(response) => return response,
+    };
     let decoded = match decode_request(
         body,
         &state.runtime.config().contract,
         &state.capabilities,
         state.ingress_capacity,
+        locked_core_parameters,
     ) {
         Ok(decoded) => decoded,
         Err(failure) => return rejection(&state, &id, "decode", failure),
@@ -1630,11 +1684,16 @@ pub(super) async fn edit(
         );
     }
 
+    let locked_core_parameters = match resolve_image_alias(&state, &body_value, &id) {
+        Ok(locked) => locked,
+        Err(response) => return response,
+    };
     let decoded = match decode_request(
         body_value,
         &config.contract,
         &state.capabilities,
         state.ingress_capacity,
+        locked_core_parameters,
     ) {
         Ok(decoded) => decoded,
         Err(failure) => return rejection(&state, &id, "decode", failure),
@@ -2255,6 +2314,7 @@ mod tests {
             context_hint: String::new(),
             capacity_hint: String::new(),
             response_model,
+            aliases: Arc::new(crate::server::models::AliasBindings::default()),
             started: std::time::Instant::now(),
             generated: Default::default(),
             accepting: Mutex::new(true),
@@ -3964,6 +4024,7 @@ mod tests {
             context_hint: String::new(),
             capacity_hint: String::new(),
             response_model,
+            aliases: Arc::new(crate::server::models::AliasBindings::default()),
             started: std::time::Instant::now(),
             generated: Default::default(),
             accepting: Mutex::new(true),
@@ -4499,6 +4560,7 @@ mod tests {
             context_hint: String::new(),
             capacity_hint: String::new(),
             response_model,
+            aliases: Arc::new(crate::server::models::AliasBindings::default()),
             started: std::time::Instant::now(),
             generated: Default::default(),
             accepting: Mutex::new(true),
@@ -5180,6 +5242,7 @@ mod tests {
             context_hint: String::new(),
             capacity_hint: String::new(),
             response_model,
+            aliases: Arc::new(crate::server::models::AliasBindings::default()),
             started: std::time::Instant::now(),
             generated: Default::default(),
             accepting: Mutex::new(true),
@@ -5614,6 +5677,7 @@ mod tests {
             context_hint: String::new(),
             capacity_hint: String::new(),
             response_model,
+            aliases: Arc::new(crate::server::models::AliasBindings::default()),
             started: std::time::Instant::now(),
             generated: Default::default(),
             accepting: Mutex::new(true),
@@ -5941,6 +6005,7 @@ mod tests {
             context_hint: String::new(),
             capacity_hint: String::new(),
             response_model,
+            aliases: Arc::new(crate::server::models::AliasBindings::default()),
             started: std::time::Instant::now(),
             generated: Default::default(),
             accepting: Mutex::new(true),
@@ -6117,6 +6182,7 @@ mod tests {
             context_hint: String::new(),
             capacity_hint: String::new(),
             response_model,
+            aliases: Arc::new(crate::server::models::AliasBindings::default()),
             started: std::time::Instant::now(),
             generated: Default::default(),
             accepting: Mutex::new(true),
@@ -6514,6 +6580,7 @@ mod tests {
             context_hint: String::new(),
             capacity_hint: String::new(),
             response_model,
+            aliases: Arc::new(crate::server::models::AliasBindings::default()),
             started: std::time::Instant::now(),
             generated: Default::default(),
             accepting: Mutex::new(true),
@@ -6755,6 +6822,7 @@ mod tests {
             context_hint: String::new(),
             capacity_hint: String::new(),
             response_model,
+            aliases: Arc::new(crate::server::models::AliasBindings::default()),
             started: Instant::now(),
             generated: Default::default(),
             accepting: Mutex::new(true),
@@ -7000,6 +7068,7 @@ mod tests {
             context_hint: String::new(),
             capacity_hint: String::new(),
             response_model,
+            aliases: Arc::new(crate::server::models::AliasBindings::default()),
             started: Instant::now(),
             generated: Default::default(),
             accepting: Mutex::new(true),

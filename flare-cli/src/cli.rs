@@ -731,6 +731,7 @@ impl OrbitPush {
             host: "127.0.0.1".parse().unwrap(),
             port: 8000,
             served_model_name: None,
+            model_alias: Vec::new(),
             no_advertise: false,
             roce_ring: self.roce_ring,
             roce_chain: self.roce_chain,
@@ -853,6 +854,17 @@ pub struct OrbitRun {
     #[arg(long, value_name = "ALIAS", value_parser = served_model_name, help_heading = "Serving options")]
     pub served_model_name: Option<String>,
 
+    /// Expose a model alias bound to locked core parameters, as ALIAS=key=value[,key=value...];
+    /// repeatable. When configured, requests must name an alias and cannot supply core_parameters.
+    #[arg(
+        long,
+        value_name = "ALIAS=KEY=VAL[,...]",
+        value_parser = flare_helios::server::parse_model_alias,
+        action = clap::ArgAction::Append,
+        help_heading = "Serving options"
+    )]
+    pub model_alias: Vec<flare_helios::server::ModelAlias>,
+
     /// Do not advertise rank zero's HTTP server over mDNS; a non-loopback --host is
     /// advertised unless rank zero's server.advertise is false.
     #[arg(long, help_heading = "Serving options")]
@@ -932,6 +944,9 @@ impl OrbitRun {
         if let Some(name) = &self.served_model_name {
             options.extend(["--served-model-name".into(), name.clone()]);
         }
+        for alias in &self.model_alias {
+            options.extend(["--model-alias".into(), alias.to_cli_spec()]);
+        }
         if self.no_advertise {
             options.push("--no-advertise".into());
         }
@@ -976,6 +991,7 @@ impl OrbitRun {
             host: self.host.unwrap_or_else(|| "127.0.0.1".parse().unwrap()),
             port: self.port.unwrap_or(8000),
             served_model_name: self.served_model_name.clone(),
+            model_alias: self.model_alias.clone(),
             no_advertise: self.no_advertise,
             roce_ring: self.roce_ring,
             roce_chain: self.roce_chain,
@@ -1050,6 +1066,17 @@ pub struct Run {
     /// Replace the core's serving alias; the canonical model ID remains accepted.
     #[arg(long, value_name = "ALIAS", value_parser = served_model_name, help_heading = "Serving options")]
     pub served_model_name: Option<String>,
+
+    /// Expose a model alias bound to locked core parameters, as ALIAS=key=value[,key=value...];
+    /// repeatable. When configured, requests must name an alias and cannot supply core_parameters.
+    #[arg(
+        long,
+        value_name = "ALIAS=KEY=VAL[,...]",
+        value_parser = flare_helios::server::parse_model_alias,
+        action = clap::ArgAction::Append,
+        help_heading = "Serving options"
+    )]
+    pub model_alias: Vec<flare_helios::server::ModelAlias>,
 
     /// Do not advertise the HTTP server over mDNS; a non-loopback --host is advertised
     /// unless server.advertise is false.
@@ -1481,6 +1508,7 @@ impl Run {
             host: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             port: 8000,
             served_model_name: None,
+            model_alias: Vec::new(),
             no_advertise: false,
             roce_ring: false,
             roce_chain: false,
@@ -2704,6 +2732,82 @@ mod tests {
                     name
                 ])
                 .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn model_alias_is_repeatable_forwards_on_rank_zero_and_rejects_invalid_specs() {
+        let args = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--model-alias",
+            "DeepSeek-V4.1-Flash-1214=steering_scale=0.0",
+            "--model-alias",
+            "DeepSeek-V4.1-Flash-1214-Uncensored=steering_scale=1.0",
+        ]);
+        assert_eq!(args.model_alias.len(), 2);
+        assert_eq!(args.model_alias[0].name, "DeepSeek-V4.1-Flash-1214");
+        assert_eq!(args.model_alias[0].core_parameters["steering_scale"], 0.0);
+        assert_eq!(
+            args.model_alias[1].name,
+            "DeepSeek-V4.1-Flash-1214-Uncensored"
+        );
+        assert_eq!(args.model_alias[1].core_parameters["steering_scale"], 1.0);
+
+        let Command::Orbit(orbit_args) = Cli::try_parse_from([
+            "flare",
+            "orbit",
+            "run",
+            "model.safetensors",
+            "--model-alias",
+            "DeepSeek-V4.1-Flash-1214=steering_scale=0.0",
+            "--model-alias",
+            "DeepSeek-V4.1-Flash-1214-Uncensored=steering_scale=1.0",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!()
+        };
+        let OrbitCommand::Run(orbit) = orbit_args.command else {
+            panic!()
+        };
+        let forwarded = orbit.rank_zero_options();
+        assert_eq!(
+            forwarded,
+            vec![
+                "--model-alias",
+                "DeepSeek-V4.1-Flash-1214=steering_scale=0",
+                "--model-alias",
+                "DeepSeek-V4.1-Flash-1214-Uncensored=steering_scale=1",
+            ]
+        );
+        let mut reparsed_argv = vec!["flare".to_owned(), "run".into(), "model.safetensors".into()];
+        reparsed_argv.extend(forwarded);
+        let reparsed_refs: Vec<_> = reparsed_argv.iter().map(String::as_str).collect();
+        let reparsed = run(&reparsed_refs);
+        assert_eq!(reparsed.model_alias, args.model_alias);
+        assert_eq!(orbit.run_args().model_alias, args.model_alias);
+
+        for invalid in [
+            "missing-equals",
+            "=steering_scale=0.0",
+            "alias=",
+            "alias=steering_scale=nan",
+            "alias=steering_scale=0.0,steering_scale=1.0",
+        ] {
+            assert!(
+                Cli::try_parse_from([
+                    "flare",
+                    "run",
+                    "model.safetensors",
+                    "--model-alias",
+                    invalid,
+                ])
+                .is_err(),
+                "expected rejection for {invalid:?}"
             );
         }
     }

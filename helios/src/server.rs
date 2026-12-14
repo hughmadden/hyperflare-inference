@@ -40,6 +40,7 @@ pub use diffusion_runtime::{
     DecodedImage, DiffusionEvent, DiffusionGeneration, DiffusionRequest, DiffusionRuntime,
 };
 pub use metrics::Snapshot;
+pub use models::{ModelAlias, parse_model_alias};
 pub use runtime::{Generation, GenerationEvent, ModelRuntime, Prompt, SleepReport, WakeReport};
 pub use crate::execution::{
     CacheResetReport, IdleSleepLevel, PersistentWorkerSnapshot, SleepController, SleepLevel,
@@ -135,6 +136,8 @@ pub struct ServerConfig {
     pub api_key: Option<String>,
     /// Names requests may use for the model in addition to its identifier.
     pub served_names: Vec<String>,
+    /// Server-side model aliases binding each advertised model name to locked `core_parameters`.
+    pub model_aliases: Vec<ModelAlias>,
     /// Default reasoning-token cap for conversational requests without a budget.
     pub thinking_token_budget: Option<u32>,
     /// Setting that raises the per-request context, appended to context rejections.
@@ -162,6 +165,7 @@ impl Default for ServerConfig {
             max_body_bytes: 32 * 1024 * 1024,
             api_key: None,
             served_names: Vec::new(),
+            model_aliases: Vec::new(),
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -376,6 +380,7 @@ struct HttpState {
     context_hint: String,
     capacity_hint: String,
     response_model: String,
+    aliases: Arc<models::AliasBindings>,
     started: Instant,
     generated: Mutex<VecDeque<(Instant, u64)>>,
     accepting: Mutex<bool>,
@@ -594,6 +599,9 @@ impl Server {
             &manifest,
         )?);
         config.validate_thinking_budget(&frontend, &model)?;
+        let resolved_aliases =
+            models::validate_and_resolve_aliases(&model.contract, &config.model_aliases)?;
+        let aliases = Arc::new(models::AliasBindings::from_resolved(resolved_aliases));
         let ingress_capacity = config
             .queue_capacity
             .checked_add(model.limits.max_active)
@@ -662,7 +670,14 @@ impl Server {
             thinking_token_budget: config.thinking_token_budget,
             context_hint: config.context_hint.clone(),
             capacity_hint: config.capacity_hint.clone(),
-            response_model: models::response_name(runtime.config(), &config.served_names).to_owned(),
+            response_model: aliases
+                .aliases()
+                .first()
+                .map(|alias| alias.name.clone())
+                .unwrap_or_else(|| {
+                    models::response_name(runtime.config(), &config.served_names).to_owned()
+                }),
+            aliases,
             started: Instant::now(),
             generated: Mutex::new(VecDeque::new()),
             accepting: Mutex::new(true),
@@ -976,6 +991,7 @@ fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize)
             state.runtime.config(),
             &state.capabilities,
             served_names,
+            state.aliases.aliases(),
             state.thinking_token_budget,
         ))
         .route("/v1/images/generations", post(images::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))

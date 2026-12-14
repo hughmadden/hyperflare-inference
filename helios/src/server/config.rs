@@ -437,6 +437,59 @@ impl Bootstrap {
                 .ok_or("served_names must contain strings")?,
             Some(_) => return Err("served_names must be an array".into()),
         };
+        let model_aliases = match object.get("model_aliases").filter(|v| !v.is_null()) {
+            None => Vec::new(),
+            Some(Value::Array(entries)) => {
+                let mut parsed = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    let map = entry
+                        .as_object()
+                        .ok_or("model_aliases entries must be JSON objects")?;
+                    let name = map
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .ok_or("model_aliases entry requires string name")?
+                        .to_owned();
+                    let params = map
+                        .get("core_parameters")
+                        .and_then(Value::as_object)
+                        .ok_or("model_aliases entry requires object core_parameters")?;
+                    let mut core_parameters = crate::model::CoreParameters::new();
+                    for (key, value) in params {
+                        if key.is_empty() {
+                            return Err(
+                                "model_aliases core_parameters names must be nonempty".into(),
+                            );
+                        }
+                        let wide = value
+                            .as_f64()
+                            .filter(|v| v.is_finite() && v.abs() <= f32::MAX as f64)
+                            .ok_or_else(|| {
+                                format!(
+                                    "model_aliases.{name}.core_parameters.{key} must be a finite FP32 number"
+                                )
+                            })?;
+                        let narrowed = wide as f32;
+                        if !narrowed.is_finite() || (wide != 0.0 && narrowed == 0.0) {
+                            return Err(format!(
+                                "model_aliases.{name}.core_parameters.{key} is outside the finite FP32 range"
+                            )
+                            .into());
+                        }
+                        core_parameters.insert(
+                            key.clone(),
+                            crate::model::contract::canonical_core_parameter(narrowed),
+                        );
+                    }
+                    parsed.push(super::models::ModelAlias {
+                        name,
+                        core_parameters,
+                    });
+                }
+                super::models::validate_and_resolve_aliases(&model.contract, &parsed)?
+            }
+            Some(_) => return Err("model_aliases must be an array".into()),
+        };
         let (mut scheduling_policy, diffusion_scheduling_policy) = match object.get("scheduler_policy") {
             None => (
                 crate::scheduler::PolicyConfig::default(),
@@ -538,6 +591,7 @@ impl Bootstrap {
                 .transpose()?,
             api_key: Some(optional_text("api_key")?).filter(|key| !key.is_empty()),
             served_names,
+            model_aliases,
             context_hint: optional_text("context_hint")?,
             capacity_hint: optional_text("capacity_hint")?,
             bind: object
@@ -1050,6 +1104,74 @@ mod tests {
         legacy["assets"]["chat_template"] = template_asset.clone();
         let loaded = Bootstrap::load(&legacy.to_string(), &manifest).unwrap();
         assert_eq!(loaded.frontend.prompt_encoder(), PromptEncoder::Jinja);
+        assert!(loaded.server.model_aliases.is_empty());
+        {
+            let mut aliased_model = model.clone();
+            aliased_model.contract.core_parameters = vec![crate::model::contract::CoreParameter {
+                name: "steering_scale".into(),
+                default_value: 0.0,
+                range: Some(crate::model::contract::CoreParameterRange { min: 0.0, max: 1.0 }),
+            }];
+            for graph in &mut aliased_model.contract.graphs {
+                if !matches!(
+                    graph.kind,
+                    GraphOperation::Prefill
+                        | GraphOperation::TerminalPrefill
+                        | GraphOperation::ScoredPrefill
+                        | GraphOperation::Resume
+                        | GraphOperation::Decode
+                        | GraphOperation::Speculative
+                        | GraphOperation::Mixed
+                ) {
+                    continue;
+                }
+                let mut binding = crate::model::testing::binding(
+                    "request_steering_scale",
+                    crate::model::contract::ValueSource::CoreParameter,
+                    crate::model::contract::InputIndexing::RequestRow,
+                    0,
+                    0,
+                );
+                binding.parameter = "steering_scale".into();
+                graph.inputs.push(binding);
+            }
+            let mut aliased_manifest = crate::model::testing::manifest(&aliased_model);
+            for (index, graph) in aliased_manifest.graphs.iter_mut().enumerate() {
+                graph.handle = index + 1;
+            }
+            let mut aliased = legacy.clone();
+            aliased["model_contract"] = json!(aliased_model.contract);
+            aliased["model_aliases"] = json!([
+                {"name": "DeepSeek-V4.1-Flash-1214", "core_parameters": {"steering_scale": 0.0}},
+                {"name": "DeepSeek-V4.1-Flash-1214-Uncensored", "core_parameters": {"steering_scale": 1.0}}
+            ]);
+            let loaded_aliased = Bootstrap::load(&aliased.to_string(), &aliased_manifest).unwrap();
+            assert_eq!(loaded_aliased.server.model_aliases.len(), 2);
+            assert_eq!(
+                loaded_aliased.server.model_aliases[0].name,
+                "DeepSeek-V4.1-Flash-1214"
+            );
+            assert_eq!(
+                loaded_aliased.server.model_aliases[0].core_parameters["steering_scale"],
+                0.0
+            );
+            assert_eq!(
+                loaded_aliased.server.model_aliases[1].core_parameters["steering_scale"],
+                1.0
+            );
+
+            let mut out_of_range = aliased.clone();
+            out_of_range["model_aliases"] = json!([
+                {"name": "bad", "core_parameters": {"steering_scale": 2.0}}
+            ]);
+            assert!(Bootstrap::load(&out_of_range.to_string(), &aliased_manifest).is_err());
+
+            let mut undeclared = aliased.clone();
+            undeclared["model_aliases"] = json!([
+                {"name": "bad", "core_parameters": {"unknown_param": 0.5}}
+            ]);
+            assert!(Bootstrap::load(&undeclared.to_string(), &aliased_manifest).is_err());
+        }
         assert_eq!(loaded.server.scheduling_policy.adaptive_verification_alpha, 1.0);
         for preference in ["balanced", "throughput"] {
             let mut configured = legacy.clone();

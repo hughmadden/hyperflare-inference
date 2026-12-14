@@ -407,6 +407,17 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if let Some(name) = args.served_model_name {
         config["served_names"] = serde_json::json!([name]);
     }
+    if !args.model_alias.is_empty() {
+        config["model_aliases"] = serde_json::json!(
+            args.model_alias
+                .iter()
+                .map(|alias| serde_json::json!({
+                    "name": alias.name,
+                    "core_parameters": alias.core_parameters,
+                }))
+                .collect::<Vec<_>>()
+        );
+    }
     config["api_key"] = key.into();
     config["thinking_token_budget"] = serde_json::json!(configuration.thinking_token_budget());
     phase.finish(config["model_id"].as_str().unwrap_or_default());
