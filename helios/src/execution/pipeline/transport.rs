@@ -8,14 +8,17 @@
 
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
+#[cfg(test)]
+use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::Result;
+use crate::{Error, Result};
 
-use super::numa::pin_current_thread_to_numa;
+use super::numa::{detect_ip_numa_node, pin_current_thread_to_numa};
 use super::protocol::{
     ACCEPT_POLL_INTERVAL_PROTOCOL, HANDSHAKE_TIMEOUT, MAX_STAGE_RAILS, STEP_TIMEOUT, SliceReader,
     constant_time_eq, generate_nonce, hmac_blake2b_256_bytes, io_err, is_allowed_stage_ip,
@@ -250,8 +253,16 @@ struct TcpRailWorker {
     join: Option<JoinHandle<()>>,
 }
 
+#[cfg(test)]
+type RailTestHook = Arc<Mutex<Option<Arc<dyn Fn(u32) + Send + Sync>>>>;
+
 impl TcpRailWorker {
-    fn spawn(rail_index: u32, mut stream: TcpStream, numa_node: Option<usize>) -> Result<Self> {
+    fn spawn(
+        rail_index: u32,
+        mut stream: TcpStream,
+        numa_node: Option<usize>,
+        #[cfg(test)] test_hook: RailTestHook,
+    ) -> Result<Self> {
         configure_data_socket(&stream)?;
         stream.set_read_timeout(Some(STEP_TIMEOUT)).map_err(io_err)?;
         stream.set_write_timeout(Some(STEP_TIMEOUT)).map_err(io_err)?;
@@ -277,6 +288,10 @@ impl TcpRailWorker {
                                 // SAFETY: Parent synchronously waits on `reply` while immutable slice lives.
                                 unsafe { std::slice::from_raw_parts(ptr as *const u8, len) }
                             };
+                            #[cfg(test)]
+                            if let Some(hook) = test_hook.lock().unwrap().clone() {
+                                hook(rail_index);
+                            }
                             let res = send_rail_chunk(&mut stream, seq, rail_index, slice);
                             let _ = reply.send(res);
                         }
@@ -293,6 +308,10 @@ impl TcpRailWorker {
                                 // SAFETY: Parent splits disjoint mutable slices and waits on `reply`.
                                 unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, len) }
                             };
+                            #[cfg(test)]
+                            if let Some(hook) = test_hook.lock().unwrap().clone() {
+                                hook(rail_index);
+                            }
                             let res = recv_rail_chunk(&mut stream, seq, rail_index, slice);
                             let _ = reply.send(res);
                         }
@@ -321,25 +340,143 @@ impl Drop for TcpRailWorker {
     }
 }
 
+/// RAII collector that ALWAYS waits for every dispatched worker's `reply_rx` before returning
+/// or unwinding so no worker can keep dereferencing caller slice pointers on partial failure (HFI-03).
+struct PendingRailReplies(Vec<mpsc::Receiver<Result<()>>>);
+
+impl PendingRailReplies {
+    fn with_capacity(cap: usize) -> Self {
+        Self(Vec::with_capacity(cap))
+    }
+
+    fn push(&mut self, rx: mpsc::Receiver<Result<()>>) {
+        self.0.push(rx);
+    }
+
+    fn finish(mut self, first_err: Option<Error>) -> Result<()> {
+        let mut outcome = match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        };
+        for rx in self.0.drain(..) {
+            let worker_res = rx
+                .recv()
+                .map_err(|_| stage_err("stage TCP rail worker disconnected"))
+                .and_then(|r| r);
+            if outcome.is_ok() {
+                outcome = worker_res;
+            }
+        }
+        outcome
+    }
+}
+
+impl Drop for PendingRailReplies {
+    fn drop(&mut self) {
+        for rx in self.0.drain(..) {
+            let _ = rx.recv();
+        }
+    }
+}
+
+/// Resolve the NIC NUMA node bound to this specific TCP socket's interface (HFI-18).
+fn rail_socket_numa_node(stream: &TcpStream, fallback_numa: Option<usize>) -> Option<usize> {
+    stream
+        .local_addr()
+        .ok()
+        .and_then(|addr| detect_ip_numa_node(addr.ip()))
+        .or_else(|| {
+            stream
+                .peer_addr()
+                .ok()
+                .and_then(|addr| detect_ip_numa_node(addr.ip()))
+        })
+        .or(fallback_numa)
+}
+
 /// Persistent worker pool owning extra authenticated TCP rails (`1..R`) alongside primary `stream_0`.
 pub(super) struct StripedTcpTransport {
     workers: Vec<TcpRailWorker>,
+    rail_numa_nodes: Vec<Option<usize>>,
+    rail_tx_bytes: Vec<Arc<AtomicU64>>,
+    rail_rx_bytes: Vec<Arc<AtomicU64>>,
+    #[cfg(test)]
+    test_hook: RailTestHook,
 }
 
 impl StripedTcpTransport {
     pub(super) fn from_extra_streams(
         streams: Vec<TcpStream>,
-        numa_node: Option<usize>,
+        fallback_numa: Option<usize>,
     ) -> Result<Self> {
+        let total = 1 + streams.len();
         let mut workers = Vec::with_capacity(streams.len());
+        let mut rail_numa_nodes = Vec::with_capacity(streams.len());
+        #[cfg(test)]
+        let test_hook: RailTestHook = Arc::new(Mutex::new(None));
         for (i, stream) in streams.into_iter().enumerate() {
-            workers.push(TcpRailWorker::spawn((i + 1) as u32, stream, numa_node)?);
+            let rail_numa = rail_socket_numa_node(&stream, fallback_numa);
+            rail_numa_nodes.push(rail_numa);
+            workers.push(TcpRailWorker::spawn(
+                (i + 1) as u32,
+                stream,
+                rail_numa,
+                #[cfg(test)]
+                Arc::clone(&test_hook),
+            )?);
         }
-        Ok(Self { workers })
+        let rail_tx_bytes = (0..total).map(|_| Arc::new(AtomicU64::new(0))).collect();
+        let rail_rx_bytes = (0..total).map(|_| Arc::new(AtomicU64::new(0))).collect();
+        Ok(Self {
+            workers,
+            rail_numa_nodes,
+            rail_tx_bytes,
+            rail_rx_bytes,
+            #[cfg(test)]
+            test_hook,
+        })
     }
 
     pub(super) fn total_rails(&self) -> usize {
         1 + self.workers.len()
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn worker_numa_nodes(&self) -> &[Option<usize>] {
+        &self.rail_numa_nodes
+    }
+
+    pub(super) fn record_primary_tx(&self, bytes: usize) {
+        self.rail_tx_bytes[0].fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_primary_rx(&self, bytes: usize) {
+        self.rail_rx_bytes[0].fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn transfer_byte_counts(&self) -> (Vec<u64>, Vec<u64>) {
+        let tx = self
+            .rail_tx_bytes
+            .iter()
+            .map(|c| c.load(Ordering::Relaxed))
+            .collect();
+        let rx = self
+            .rail_rx_bytes
+            .iter()
+            .map(|c| c.load(Ordering::Relaxed))
+            .collect();
+        (tx, rx)
+    }
+
+    #[cfg(test)]
+    fn set_test_hook(&self, hook: Arc<dyn Fn(u32) + Send + Sync>) {
+        *self.test_hook.lock().unwrap() = Some(hook);
+    }
+
+    #[cfg(test)]
+    fn simulate_worker_exit(&mut self, worker_idx: usize) {
+        self.workers[worker_idx].shutdown();
     }
 
     pub(super) fn send_striped(
@@ -350,12 +487,13 @@ impl StripedTcpTransport {
     ) -> Result<()> {
         let total = self.total_rails();
         let ranges = split_stripe_ranges(payload.len(), total);
-        let mut replies = Vec::with_capacity(self.workers.len());
+        let mut replies = PendingRailReplies::with_capacity(self.workers.len());
+        let mut dispatch_err = None;
         for (idx, worker) in self.workers.iter().enumerate() {
             let r = idx + 1;
             let slice = &payload[ranges[r].clone()];
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-            worker
+            if worker
                 .tx
                 .send(RailWork::Send {
                     seq,
@@ -368,17 +506,22 @@ impl StripedTcpTransport {
                     len: slice.len(),
                     reply: reply_tx,
                 })
-                .map_err(|_| stage_err("stage TCP rail worker exited unexpectedly"))?;
+                .is_err()
+            {
+                dispatch_err = Some(stage_err("stage TCP rail worker exited unexpectedly"));
+                break;
+            }
             replies.push(reply_rx);
         }
-        let mut outcome = send_rail_chunk(primary, seq, 0, &payload[ranges[0].clone()]);
-        for rx in replies {
-            let worker_res = rx
-                .recv()
-                .map_err(|_| stage_err("stage TCP rail worker disconnected"))
-                .and_then(|r| r);
-            if outcome.is_ok() {
-                outcome = worker_res;
+        let primary_err = if dispatch_err.is_none() {
+            send_rail_chunk(primary, seq, 0, &payload[ranges[0].clone()]).err()
+        } else {
+            None
+        };
+        let outcome = replies.finish(dispatch_err.or(primary_err));
+        if outcome.is_ok() {
+            for (r, range) in ranges.iter().enumerate() {
+                self.rail_tx_bytes[r].fetch_add(range.len() as u64, Ordering::Relaxed);
             }
         }
         outcome
@@ -394,7 +537,8 @@ impl StripedTcpTransport {
         let ranges = split_stripe_ranges(dst.len(), total);
         let (first_slice, mut rest) = dst.split_at_mut(ranges[0].end);
         let mut base = ranges[0].end;
-        let mut replies = Vec::with_capacity(self.workers.len());
+        let mut replies = PendingRailReplies::with_capacity(self.workers.len());
+        let mut dispatch_err = None;
         for (idx, worker) in self.workers.iter().enumerate() {
             let r = idx + 1;
             let range = &ranges[r];
@@ -403,7 +547,7 @@ impl StripedTcpTransport {
             rest = next_rest;
             base = range.end;
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-            worker
+            if worker
                 .tx
                 .send(RailWork::Recv {
                     seq,
@@ -416,17 +560,22 @@ impl StripedTcpTransport {
                     len: chunk.len(),
                     reply: reply_tx,
                 })
-                .map_err(|_| stage_err("stage TCP rail worker exited unexpectedly"))?;
+                .is_err()
+            {
+                dispatch_err = Some(stage_err("stage TCP rail worker exited unexpectedly"));
+                break;
+            }
             replies.push(reply_rx);
         }
-        let mut outcome = recv_rail_chunk(primary, seq, 0, first_slice);
-        for rx in replies {
-            let worker_res = rx
-                .recv()
-                .map_err(|_| stage_err("stage TCP rail worker disconnected"))
-                .and_then(|r| r);
-            if outcome.is_ok() {
-                outcome = worker_res;
+        let primary_err = if dispatch_err.is_none() {
+            recv_rail_chunk(primary, seq, 0, first_slice).err()
+        } else {
+            None
+        };
+        let outcome = replies.finish(dispatch_err.or(primary_err));
+        if outcome.is_ok() {
+            for (r, range) in ranges.iter().enumerate() {
+                self.rail_rx_bytes[r].fetch_add(range.len() as u64, Ordering::Relaxed);
             }
         }
         outcome
@@ -522,16 +671,40 @@ pub(super) fn accept_extra_tcp_rails(
     Ok(streams)
 }
 
-pub(super) fn encode_data_setup_req_tcp(extra_tcp_rails: usize, rdma_payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(1 + 4 + rdma_payload.len());
+pub(super) fn encode_data_setup_req_tcp(
+    session_key: &[u8; 32],
+    client_challenge: &[u8; 32],
+    extra_tcp_rails: usize,
+    rdma_payload: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(32 + 1 + 4 + rdma_payload.len() + 32);
+    out.extend_from_slice(client_challenge);
     out.push(extra_tcp_rails as u8);
     write_u32(&mut out, rdma_payload.len() as u32);
     out.extend_from_slice(rdma_payload);
+    let mac = hmac_blake2b_256_bytes(session_key, b"flare-stage-data-setup-req-v1", &[&out]);
+    out.extend_from_slice(&mac);
     out
 }
 
-pub(super) fn decode_data_setup_req(body: &[u8]) -> Result<(usize, &[u8])> {
-    let mut reader = SliceReader::new(body);
+pub(super) fn decode_data_setup_req<'a>(
+    session_key: &[u8; 32],
+    body: &'a [u8],
+) -> Result<([u8; 32], usize, &'a [u8])> {
+    if body.len() < 32 {
+        return Err(stage_err("truncated stage DATA_SETUP_REQ"));
+    }
+    let (payload, rx_mac) = body.split_at(body.len() - 32);
+    let rx_arr: &[u8; 32] = rx_mac
+        .try_into()
+        .map_err(|_| stage_err("invalid stage DATA_SETUP_REQ MAC length"))?;
+    let expected_mac =
+        hmac_blake2b_256_bytes(session_key, b"flare-stage-data-setup-req-v1", &[payload]);
+    if !constant_time_eq(rx_arr, &expected_mac) {
+        return Err(stage_err("stage DATA_SETUP_REQ authentication failed"));
+    }
+    let mut reader = SliceReader::new(payload);
+    let client_challenge = reader.read_array_32()?;
     let extra_tcp_rails = reader.read_u8()? as usize;
     if extra_tcp_rails >= MAX_STAGE_RAILS {
         return Err(stage_err("requested TCP rails exceed limit"));
@@ -539,33 +712,108 @@ pub(super) fn decode_data_setup_req(body: &[u8]) -> Result<(usize, &[u8])> {
     let rdma_len = reader.read_u32()? as usize;
     let rdma_bytes = reader.read_bytes(rdma_len)?;
     reader.finish()?;
-    Ok((extra_tcp_rails, rdma_bytes))
+    Ok((client_challenge, extra_tcp_rails, rdma_bytes))
 }
 
 pub(super) fn encode_data_setup_ok(
+    session_key: &[u8; 32],
+    client_challenge: &[u8; 32],
     agreed_extra_tcp: usize,
-    challenge: &[u8; 32],
+    server_challenge: &[u8; 32],
     rdma_payload: &[u8],
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(1 + 32 + 4 + rdma_payload.len());
+    let mut out = Vec::with_capacity(1 + 32 + 4 + rdma_payload.len() + 32);
     out.push(agreed_extra_tcp as u8);
-    out.extend_from_slice(challenge);
+    out.extend_from_slice(server_challenge);
     write_u32(&mut out, rdma_payload.len() as u32);
     out.extend_from_slice(rdma_payload);
+    let mac = hmac_blake2b_256_bytes(
+        session_key,
+        b"flare-stage-data-setup-ok-v1",
+        &[client_challenge, &out],
+    );
+    out.extend_from_slice(&mac);
     out
 }
 
-pub(super) fn decode_data_setup_ok(body: &[u8]) -> Result<(usize, [u8; 32], &[u8])> {
-    let mut reader = SliceReader::new(body);
+pub(super) fn decode_data_setup_ok<'a>(
+    session_key: &[u8; 32],
+    client_challenge: &[u8; 32],
+    body: &'a [u8],
+) -> Result<(usize, [u8; 32], &'a [u8])> {
+    if body.len() < 32 {
+        return Err(stage_err("truncated stage DATA_SETUP_OK"));
+    }
+    let (payload, rx_mac) = body.split_at(body.len() - 32);
+    let rx_arr: &[u8; 32] = rx_mac
+        .try_into()
+        .map_err(|_| stage_err("invalid stage DATA_SETUP_OK MAC length"))?;
+    let expected_mac = hmac_blake2b_256_bytes(
+        session_key,
+        b"flare-stage-data-setup-ok-v1",
+        &[client_challenge, payload],
+    );
+    if !constant_time_eq(rx_arr, &expected_mac) {
+        return Err(stage_err("stage DATA_SETUP_OK authentication failed"));
+    }
+    let mut reader = SliceReader::new(payload);
     let agreed_extra_tcp = reader.read_u8()? as usize;
     if agreed_extra_tcp >= MAX_STAGE_RAILS {
         return Err(stage_err("upstream TCP rail count exceeds limit"));
     }
-    let challenge = reader.read_array_32()?;
+    let server_challenge = reader.read_array_32()?;
     let rdma_len = reader.read_u32()? as usize;
     let rdma_bytes = reader.read_bytes(rdma_len)?;
     reader.finish()?;
-    Ok((agreed_extra_tcp, challenge, rdma_bytes))
+    Ok((agreed_extra_tcp, server_challenge, rdma_bytes))
+}
+
+pub(super) fn encode_data_setup_confirm(
+    session_key: &[u8; 32],
+    client_challenge: &[u8; 32],
+    server_challenge: &[u8; 32],
+    rdma_active: bool,
+) -> Vec<u8> {
+    let flag = [u8::from(rdma_active)];
+    let mac = hmac_blake2b_256_bytes(
+        session_key,
+        b"flare-stage-data-setup-confirm-v1",
+        &[client_challenge, server_challenge, &flag],
+    );
+    let mut out = Vec::with_capacity(1 + 32);
+    out.push(flag[0]);
+    out.extend_from_slice(&mac);
+    out
+}
+
+pub(super) fn decode_data_setup_confirm(
+    session_key: &[u8; 32],
+    client_challenge: &[u8; 32],
+    server_challenge: &[u8; 32],
+    body: &[u8],
+) -> Result<bool> {
+    if body.len() != 33 {
+        return Err(stage_err("invalid stage DATA_SETUP_CONFIRM length"));
+    }
+    let flag = &body[..1];
+    let rx_mac: &[u8; 32] = body[1..33]
+        .try_into()
+        .map_err(|_| stage_err("invalid stage DATA_SETUP_CONFIRM MAC length"))?;
+    let expected_mac = hmac_blake2b_256_bytes(
+        session_key,
+        b"flare-stage-data-setup-confirm-v1",
+        &[client_challenge, server_challenge, flag],
+    );
+    if !constant_time_eq(rx_mac, &expected_mac) {
+        return Err(stage_err("stage DATA_SETUP_CONFIRM authentication failed"));
+    }
+    match flag[0] {
+        0 => Ok(false),
+        1 => Ok(true),
+        other => Err(stage_err(format!(
+            "invalid stage DATA_SETUP_CONFIRM flag {other}"
+        ))),
+    }
 }
 
 pub(super) fn new_rail_challenge() -> Result<[u8; 32]> {
@@ -637,5 +885,100 @@ mod tests {
         write_all_slices(&mut rogue, &[&bad_hello]).unwrap();
         let err = srv.join().unwrap().unwrap_err();
         assert!(err.to_string().contains("authentication failed"));
+    }
+
+    #[test]
+    fn send_and_recv_striped_drain_earlier_worker_when_later_rail_exits() {
+        let l0 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a0 = l0.local_addr().unwrap();
+        let a1 = l1.local_addr().unwrap();
+        let a2 = l2.local_addr().unwrap();
+
+        let peer = thread::spawn(move || {
+            let p0 = l0.accept().unwrap().0;
+            let mut p1 = l1.accept().unwrap().0;
+            let _p2 = l2.accept().unwrap().0;
+
+            let mut hdr = [0u8; RAIL_CHUNK_HDR_BYTES];
+            read_exact_retry(&mut p1, &mut hdr).unwrap();
+            let mut buf = vec![0u8; 4096];
+            read_exact_retry(&mut p1, &mut buf).unwrap();
+
+            let payload = vec![0x7au8; 4096];
+            send_rail_chunk(&mut p1, 2, 1, &payload).unwrap();
+            drop(p0);
+        });
+
+        let mut primary = TcpStream::connect(a0).unwrap();
+        let s1 = TcpStream::connect(a1).unwrap();
+        let s2 = TcpStream::connect(a2).unwrap();
+        let mut transport = StripedTcpTransport::from_extra_streams(vec![s1, s2], None).unwrap();
+
+        let worker1_entered = Arc::new(AtomicBool::new(false));
+        let worker1_finished = Arc::new(AtomicBool::new(false));
+        let w_entered = Arc::clone(&worker1_entered);
+        let w_finished = Arc::clone(&worker1_finished);
+        transport.set_test_hook(Arc::new(move |rail_idx| {
+            if rail_idx == 1 {
+                w_entered.store(true, Ordering::Release);
+                thread::sleep(Duration::from_millis(60));
+                w_finished.store(true, Ordering::Release);
+            }
+        }));
+
+        // Force the SECOND worker (rail 2) to exit while worker 0 (rail 1) remains live.
+        transport.simulate_worker_exit(1);
+
+        let src = vec![0x3cu8; 12288];
+        let err = transport
+            .send_striped(&mut primary, 1, &src)
+            .expect_err("exited second worker must fail send_striped");
+        assert!(err.to_string().contains("exited unexpectedly"));
+        assert!(worker1_entered.load(Ordering::Acquire));
+        assert!(
+            worker1_finished.load(Ordering::Acquire),
+            "send_striped returned while worker 0 still held slice pointer"
+        );
+        drop(src);
+
+        worker1_entered.store(false, Ordering::Release);
+        worker1_finished.store(false, Ordering::Release);
+        let mut dst = vec![0u8; 12288];
+        let err = transport
+            .recv_striped(&mut primary, 2, &mut dst)
+            .expect_err("exited second worker must fail recv_striped");
+        assert!(err.to_string().contains("exited unexpectedly"));
+        assert!(worker1_entered.load(Ordering::Acquire));
+        assert!(
+            worker1_finished.load(Ordering::Acquire),
+            "recv_striped returned while worker 0 still held slice pointer"
+        );
+        assert!(dst[4096..8192].iter().all(|&b| b == 0x7a));
+        drop(dst);
+
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn data_setup_messages_reject_tampered_macs() {
+        let key = [0x99u8; 32];
+        let other = [0x11u8; 32];
+        let c_chal = [0x22u8; 32];
+        let s_chal = [0x33u8; 32];
+
+        let mut req = encode_data_setup_req_tcp(&key, &c_chal, 1, b"offer");
+        assert!(decode_data_setup_req(&other, &req).is_err());
+        req[34] ^= 0x01;
+        assert!(decode_data_setup_req(&key, &req).is_err());
+
+        let ok = encode_data_setup_ok(&key, &c_chal, 1, &s_chal, b"reply");
+        assert!(decode_data_setup_ok(&key, &c_chal, &ok).is_ok());
+        assert!(decode_data_setup_ok(&key, &[0x44u8; 32], &ok).is_err());
+
+        let confirm = encode_data_setup_confirm(&key, &c_chal, &s_chal, true);
+        assert!(decode_data_setup_confirm(&key, &c_chal, &s_chal, &confirm).unwrap());
+        assert!(decode_data_setup_confirm(&other, &c_chal, &s_chal, &confirm).is_err());
     }
 }

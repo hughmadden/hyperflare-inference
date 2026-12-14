@@ -272,15 +272,19 @@ fn all_nvlink_p2p(pci_bus_ids: &[String]) -> bool {
 }
 
 /// Decides whether `CopyEngineGate` is required and whether single-host PCIe multi-rank
-/// kernel peer-access graphs must be gated alongside Copy Engine `Node::Copy(Memory::Peer)` graphs.
+/// kernel peer-access graphs or Stage B single-H2D P2P boundary broadcasts must be gated
+/// alongside Copy Engine `Node::Copy(Memory::Peer)` graphs.
 fn copy_gate_policy(
     local_ranks: usize,
     all_nvlink: bool,
     has_peer_copy_nodes: bool,
     has_peer_access_graphs: bool,
+    has_stage_b_p2p: bool,
 ) -> (bool, bool) {
     let gate_peer_access = local_ranks > 1 && !all_nvlink;
-    let enable_gate = has_peer_copy_nodes || (gate_peer_access && has_peer_access_graphs);
+    let stage_b_p2p_gate = local_ranks > 1 && has_stage_b_p2p;
+    let enable_gate =
+        has_peer_copy_nodes || stage_b_p2p_gate || (gate_peer_access && has_peer_access_graphs);
     (gate_peer_access, enable_gate)
 }
 
@@ -1743,11 +1747,20 @@ impl NativeModel {
                     .ranks
                     .iter()
                     .any(NativeResources::has_any_peer_access_graphs);
+                let has_stage_b_p2p = options.stage_b_p2p
+                    && cores.iter().any(|core| {
+                        core.execution.as_ref().is_some_and(|exec| {
+                            exec.buffers
+                                .iter()
+                                .any(|b| b.name.starts_with(crate::execution::pipeline::PIPELINE_IN_PREFIX))
+                        })
+                    });
                 let (gate_peer_access, enable_copy_gate) = copy_gate_policy(
                     model.ranks.len(),
                     all_nvlink_p2p(&pci_bus_ids),
                     has_peer_copy_nodes,
                     has_peer_access_graphs,
+                    has_stage_b_p2p,
                 );
                 if gate_peer_access {
                     for rank in &mut model.ranks {
@@ -3308,17 +3321,22 @@ mod tests {
     fn copy_gate_policy_gates_pcie_kernel_peer_access_without_blocking_nvlink_or_single_rank() {
         // Single-host PCIe TP>=2 with kernel-only Memory::Peer access (no Node::Copy(Peer))
         // must enable CopyEngineGate and gate all peer-access graphs.
-        assert_eq!(copy_gate_policy(4, false, false, true), (true, true));
+        assert_eq!(copy_gate_policy(4, false, false, true, false), (true, true));
         // Single-host PCIe TP>=2 with both Node::Copy(Peer) and kernel peer access.
-        assert_eq!(copy_gate_policy(4, false, true, true), (true, true));
+        assert_eq!(copy_gate_policy(4, false, true, true, false), (true, true));
         // Single-host PCIe TP>=2 with no peer-touching graphs does not enable the gate.
-        assert_eq!(copy_gate_policy(4, false, false, false), (true, false));
+        assert_eq!(copy_gate_policy(4, false, false, false, false), (true, false));
         // All-NVLink TP>=2 with SM kernel P2P (no Node::Copy(Peer)) skips PCIe gating.
-        assert_eq!(copy_gate_policy(4, true, false, true), (false, false));
+        assert_eq!(copy_gate_policy(4, true, false, true, false), (false, false));
         // All-NVLink TP>=2 with explicit Node::Copy(Peer) still gates those copy graphs.
-        assert_eq!(copy_gate_policy(4, true, true, true), (false, true));
+        assert_eq!(copy_gate_policy(4, true, true, true, false), (false, true));
+        // Stage B multi-GPU single-H2D P2P boundary broadcast requires CopyEngineGate exclusion
+        // when prefix offload is active (both PCIe and NVLink H2D DMA).
+        assert_eq!(copy_gate_policy(4, false, false, false, true), (true, true));
+        assert_eq!(copy_gate_policy(4, true, false, false, true), (false, true));
+        assert_eq!(copy_gate_policy(1, false, false, false, true), (false, false));
         // Single-rank / multi-host RoCE rank does not enable PCIe peer-access gating.
-        assert_eq!(copy_gate_policy(1, false, false, false), (false, false));
+        assert_eq!(copy_gate_policy(1, false, false, false, false), (false, false));
     }
 
     #[test]

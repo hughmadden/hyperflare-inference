@@ -6,10 +6,12 @@
 
 //! NUMA topology discovery, NIC/worker thread affinity, and page-aligned host buffers.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::Deref;
 use std::ptr::NonNull;
+use std::sync::{Arc, Mutex};
 
+use super::p2p::HostRegHandle;
 use super::protocol::stage_err;
 use crate::Result;
 
@@ -102,21 +104,10 @@ mod linux {
             if ifa.ifa_addr.is_null() || ifa.ifa_name.is_null() {
                 continue;
             }
-            let family = unsafe { (*ifa.ifa_addr).sa_family } as libc::c_int;
-            let matched = match (ip, family) {
-                (IpAddr::V4(target), libc::AF_INET) => {
-                    let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
-                    let addr = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-                    addr == target
-                }
-                (IpAddr::V6(target), libc::AF_INET6) => {
-                    let sin6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
-                    let addr = std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr);
-                    addr == target
-                }
-                _ => false,
+            let Some(addr) = sockaddr_to_ip(ifa.ifa_addr) else {
+                continue;
             };
-            if matched {
+            if addr == ip {
                 return Some(
                     unsafe { CStr::from_ptr(ifa.ifa_name) }
                         .to_string_lossy()
@@ -125,6 +116,55 @@ mod linux {
             }
         }
         None
+    }
+
+    pub(crate) fn resolve_net_iface_entries() -> Vec<(String, IpAddr, Option<IpAddr>)> {
+        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+        if unsafe { libc::getifaddrs(&mut head) } != 0 || head.is_null() {
+            return Vec::new();
+        }
+        let _guard = IfAddrsGuard(head);
+        let mut out = Vec::new();
+        let mut cur = head;
+        while !cur.is_null() {
+            let ifa = unsafe { &*cur };
+            cur = ifa.ifa_next;
+            if ifa.ifa_addr.is_null() || ifa.ifa_name.is_null() {
+                continue;
+            }
+            let Some(addr) = sockaddr_to_ip(ifa.ifa_addr) else {
+                continue;
+            };
+            let mask = if ifa.ifa_netmask.is_null() {
+                None
+            } else {
+                sockaddr_to_ip(ifa.ifa_netmask)
+            };
+            let name = unsafe { CStr::from_ptr(ifa.ifa_name) }
+                .to_string_lossy()
+                .into_owned();
+            out.push((name, addr, mask));
+        }
+        out
+    }
+
+    unsafe fn sockaddr_to_ip_inner(sa: *const libc::sockaddr) -> Option<IpAddr> {
+        let family = unsafe { (*sa).sa_family } as libc::c_int;
+        match family {
+            libc::AF_INET => {
+                let sin = unsafe { &*(sa as *const libc::sockaddr_in) };
+                Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr))))
+            }
+            libc::AF_INET6 => {
+                let sin6 = unsafe { &*(sa as *const libc::sockaddr_in6) };
+                Some(IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.s6_addr)))
+            }
+            _ => None,
+        }
+    }
+
+    fn sockaddr_to_ip(sa: *const libc::sockaddr) -> Option<IpAddr> {
+        unsafe { sockaddr_to_ip_inner(sa) }
     }
 
     pub(crate) fn sysfs_net_numa_node(iface: &str) -> Option<usize> {
@@ -219,6 +259,9 @@ mod linux {
     pub(crate) fn resolve_net_iface_for_ip(_ip: IpAddr) -> Option<String> {
         None
     }
+    pub(crate) fn resolve_net_iface_entries() -> Vec<(String, IpAddr, Option<IpAddr>)> {
+        Vec::new()
+    }
     pub(crate) fn sysfs_net_numa_node(_iface: &str) -> Option<usize> {
         None
     }
@@ -238,9 +281,47 @@ mod linux {
 }
 
 pub(crate) use linux::{
-    current_thread_allowed_cpus, pin_current_thread_to_cpus, resolve_net_iface_for_ip,
-    sysfs_ib_numa_node, sysfs_net_numa_node, sysfs_numa_cpulist,
+    current_thread_allowed_cpus, pin_current_thread_to_cpus, resolve_net_iface_entries,
+    resolve_net_iface_for_ip, sysfs_ib_numa_node, sysfs_net_numa_node, sysfs_numa_cpulist,
 };
+
+pub(crate) fn ip_in_subnet(candidate: IpAddr, iface_ip: IpAddr, mask: IpAddr) -> bool {
+    match (candidate, iface_ip, mask) {
+        (IpAddr::V4(c), IpAddr::V4(a), IpAddr::V4(m)) => {
+            let m = u32::from(m);
+            (u32::from(c) & m) == (u32::from(a) & m)
+        }
+        (IpAddr::V6(c), IpAddr::V6(a), IpAddr::V6(m)) => {
+            let m = u128::from(m);
+            (u128::from(c) & m) == (u128::from(a) & m)
+        }
+        _ => false,
+    }
+}
+
+/// Detect the local NUMA node for one specific local IP or matching L2 subnet peer IP.
+pub(crate) fn detect_ip_numa_node(ip: IpAddr) -> Option<usize> {
+    if ip.is_loopback() || ip.is_unspecified() {
+        return None;
+    }
+    if let Some(iface) = resolve_net_iface_for_ip(ip)
+        && let Some(node) = sysfs_net_numa_node(&iface)
+    {
+        return Some(node);
+    }
+    for (iface, iface_ip, mask) in resolve_net_iface_entries() {
+        if iface_ip.is_loopback() {
+            continue;
+        }
+        if let Some(mask) = mask
+            && ip_in_subnet(ip, iface_ip, mask)
+            && let Some(node) = sysfs_net_numa_node(&iface)
+        {
+            return Some(node);
+        }
+    }
+    None
+}
 
 /// Detect the local NUMA node for the active RoCE HCA(s) or non-loopback network endpoint(s).
 pub(crate) fn detect_stage_numa_node(addrs: &[SocketAddr], ib_devs: &[String]) -> Option<usize> {
@@ -250,12 +331,7 @@ pub(crate) fn detect_stage_numa_node(addrs: &[SocketAddr], ib_devs: &[String]) -
         }
     }
     for addr in addrs {
-        if addr.ip().is_loopback() {
-            continue;
-        }
-        if let Some(iface) = resolve_net_iface_for_ip(addr.ip())
-            && let Some(node) = sysfs_net_numa_node(&iface)
-        {
+        if let Some(node) = detect_ip_numa_node(addr.ip()) {
             return Some(node);
         }
     }
@@ -283,16 +359,130 @@ pub(crate) fn pin_current_thread_to_numa(node: usize) -> bool {
 /// Shrinking logical `len` retains the underlying mapping without zeroing or reallocating.
 /// Growing capacity bumps `generation` so downstream CUDA host registrations and RDMA MRs
 /// can rebind cleanly.
-pub(crate) struct BoundaryBuffer {
-    ptr: NonNull<u8>,
-    len: usize,
-    capacity: usize,
-    generation: u64,
-    numa_node: Option<usize>,
-    mlocked: bool,
+/// CUDA host memory registration bound to the lifetime of one [`MappedSlab`].
+#[derive(Debug)]
+pub(crate) struct SlabHostReg {
+    pub(crate) ops_id: u64,
+    pub(crate) addr: usize,
+    pub(crate) capacity: usize,
+    pub(crate) generation: u64,
+    #[allow(dead_code)]
+    pub(crate) handle: HostRegHandle,
 }
 
-// SAFETY: `BoundaryBuffer` uniquely owns its anonymous mapping; reads/writes follow Rust borrow rules.
+/// Reference-counted owner for a page-aligned anonymous mapping and any bound CUDA host registration.
+///
+/// Unregistering CUDA host memory happens in `Drop` strictly before `munlock`/`munmap`, and any
+/// `Arc<MappedSlab>` retained by an undrained CUDA broadcast or active RDMA MR keeps the backing
+/// virtual address valid until all hardware references release it.
+#[derive(Debug)]
+pub(crate) struct MappedSlab {
+    ptr: NonNull<u8>,
+    capacity: usize,
+    generation: u64,
+    mlocked: bool,
+    host_reg: Mutex<Option<SlabHostReg>>,
+}
+
+// SAFETY: `MappedSlab` owns its immutable virtual mapping for its entire lifetime and synchronizes
+// host registration attachment via `Mutex`.
+unsafe impl Send for MappedSlab {}
+unsafe impl Sync for MappedSlab {}
+
+impl MappedSlab {
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(crate) fn as_ptr(&self) -> *const u8 {
+        self.ptr.as_ptr()
+    }
+
+    pub(crate) fn ensure_host_registered<F>(&self, ops_id: u64, register_fn: F) -> Result<()>
+    where
+        F: FnOnce(*const u8, usize) -> Result<HostRegHandle>,
+    {
+        let addr = self.ptr.as_ptr() as usize;
+        let capacity = self.capacity;
+        let generation = self.generation;
+        let mut guard = self
+            .host_reg
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = guard.as_ref()
+            && existing.ops_id == ops_id
+            && existing.addr == addr
+            && existing.capacity == capacity
+            && existing.generation == generation
+        {
+            return Ok(());
+        }
+        // Always drop any stale registration on this mapping before installing a new one.
+        drop(guard.take());
+        let handle = register_fn(self.ptr.as_ptr(), capacity)?;
+        *guard = Some(SlabHostReg {
+            ops_id,
+            addr,
+            capacity,
+            generation,
+            handle,
+        });
+        Ok(())
+    }
+}
+
+impl Drop for MappedSlab {
+    fn drop(&mut self) {
+        // Always unregister CUDA host memory strictly BEFORE munlock/munmap (HFI-01/HFI-04).
+        let stale = self
+            .host_reg
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        drop(stale);
+        release_raw_mapping(self.ptr, self.capacity, self.mlocked);
+    }
+}
+
+fn release_raw_mapping(ptr: NonNull<u8>, capacity: usize, mlocked: bool) {
+    if capacity == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    unsafe {
+        if mlocked {
+            let _ = libc::munlock(ptr.as_ptr() as *const libc::c_void, capacity);
+        }
+        let _ = libc::munmap(ptr.as_ptr() as *mut libc::c_void, capacity);
+    }
+    #[cfg(not(unix))]
+    unsafe {
+        let page = crate::os::page_size().max(4096);
+        if let Ok(layout) = std::alloc::Layout::from_size_align(capacity, page) {
+            std::alloc::dealloc(ptr.as_ptr(), layout);
+        }
+    }
+}
+
+/// Page-aligned, optionally NUMA-preferred and `mlock`-pinned reusable boundary buffer.
+///
+/// Shrinking logical `len` retains the underlying [`MappedSlab`] without zeroing or reallocating.
+/// Growing capacity replaces the slab with an incremented `generation`, dropping any old CUDA
+/// host registration strictly before unmapping the old backing pages.
+#[derive(Debug)]
+pub(crate) struct BoundaryBuffer {
+    slab: Option<Arc<MappedSlab>>,
+    len: usize,
+    generation: u64,
+    numa_node: Option<usize>,
+}
+
+// SAFETY: `BoundaryBuffer` owns an `Arc<MappedSlab>`; reads/writes follow Rust borrow rules.
 unsafe impl Send for BoundaryBuffer {}
 unsafe impl Sync for BoundaryBuffer {}
 
@@ -313,12 +503,10 @@ impl Deref for BoundaryBuffer {
 impl BoundaryBuffer {
     pub(crate) fn new(numa_node: Option<usize>) -> Self {
         Self {
-            ptr: NonNull::dangling(),
+            slab: None,
             len: 0,
-            capacity: 0,
             generation: 0,
             numa_node,
-            mlocked: false,
         }
     }
 
@@ -341,33 +529,44 @@ impl BoundaryBuffer {
         self.len == 0
     }
 
-    #[cfg(test)]
     pub(crate) fn capacity(&self) -> usize {
-        self.capacity
+        self.slab.as_ref().map_or(0, |s| s.capacity)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
 
+    pub(crate) fn slab(&self) -> Option<&Arc<MappedSlab>> {
+        self.slab.as_ref()
+    }
+
+    /// Release any speculative backing slab (for example when RDMA falls back to TCP).
+    #[cfg_attr(not(feature = "roce"), allow(dead_code))]
+    pub(crate) fn release_speculative(&mut self) {
+        self.len = 0;
+        self.slab = None;
+    }
+
     #[cfg(test)]
     pub(crate) fn is_mlocked(&self) -> bool {
-        self.mlocked
+        self.slab.as_ref().is_some_and(|s| s.mlocked)
     }
 
     pub(crate) fn as_ptr(&self) -> *const u8 {
-        if self.capacity == 0 {
-            std::ptr::null()
-        } else {
-            self.ptr.as_ptr()
-        }
+        self.slab
+            .as_ref()
+            .map_or(std::ptr::null(), |s| s.ptr.as_ptr())
     }
 
     pub(crate) fn as_slice(&self) -> &[u8] {
         if self.len == 0 {
             &[]
+        } else if let Some(slab) = self.slab.as_ref() {
+            unsafe { std::slice::from_raw_parts(slab.ptr.as_ptr(), self.len) }
         } else {
-            unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+            &[]
         }
     }
 
@@ -380,9 +579,11 @@ impl BoundaryBuffer {
 
     pub(crate) fn copy_from_slice(&mut self, src: &[u8]) -> Result<()> {
         self.ensure_capacity(src.len())?;
-        if !src.is_empty() {
+        if !src.is_empty()
+            && let Some(slab) = self.slab.as_ref()
+        {
             unsafe {
-                std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr.as_ptr(), src.len());
+                std::ptr::copy_nonoverlapping(src.as_ptr(), slab.ptr.as_ptr(), src.len());
             }
         }
         self.len = src.len();
@@ -391,7 +592,7 @@ impl BoundaryBuffer {
 
     /// Ensure at least `min_bytes` of mapped page-aligned backing capacity, retaining `0..self.len`.
     pub(crate) fn ensure_capacity(&mut self, min_bytes: usize) -> Result<()> {
-        if min_bytes <= self.capacity {
+        if min_bytes <= self.capacity() {
             return Ok(());
         }
         let page = crate::os::page_size().max(4096);
@@ -430,9 +631,11 @@ impl BoundaryBuffer {
                     libc::madvise(raw as *mut libc::c_void, new_cap, libc::MADV_HUGEPAGE);
                 }
             }
-            if self.len > 0 {
+            if self.len > 0
+                && let Some(old_slab) = self.slab.as_ref()
+            {
                 unsafe {
-                    std::ptr::copy_nonoverlapping(self.ptr.as_ptr(), raw, self.len);
+                    std::ptr::copy_nonoverlapping(old_slab.ptr.as_ptr(), raw, self.len);
                 }
             }
             // Fault uninitialized pages onto the preferred NUMA node before timed steps.
@@ -465,19 +668,29 @@ impl BoundaryBuffer {
             let raw = unsafe { std::alloc::alloc_zeroed(layout) };
             let ptr = NonNull::new(raw)
                 .ok_or_else(|| stage_err("cannot allocate stage boundary buffer"))?;
-            if self.len > 0 {
+            if self.len > 0
+                && let Some(old_slab) = self.slab.as_ref()
+            {
                 unsafe {
-                    std::ptr::copy_nonoverlapping(self.ptr.as_ptr(), ptr.as_ptr(), self.len);
+                    std::ptr::copy_nonoverlapping(old_slab.ptr.as_ptr(), ptr.as_ptr(), self.len);
                 }
             }
             (ptr, false)
         };
 
-        self.release_mapping();
-        self.ptr = new_ptr;
-        self.capacity = new_cap;
-        self.mlocked = mlocked;
-        self.generation = self.generation.wrapping_add(1);
+        let next_gen = self.generation.wrapping_add(1);
+        let new_slab = Arc::new(MappedSlab {
+            ptr: new_ptr,
+            capacity: new_cap,
+            generation: next_gen,
+            mlocked,
+            host_reg: Mutex::new(None),
+        });
+        // Dropping `old_slab` runs `MappedSlab::drop`, which unregisters CUDA host memory
+        // strictly before `munlock`/`munmap`.
+        let old_slab = self.slab.replace(new_slab);
+        drop(old_slab);
+        self.generation = next_gen;
         Ok(())
     }
 
@@ -491,17 +704,21 @@ impl BoundaryBuffer {
         if len == 0 {
             Ok(&mut [])
         } else {
-            Ok(unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), len) })
+            let slab = self
+                .slab
+                .as_ref()
+                .ok_or_else(|| stage_err("missing mapped slab after capacity allocation"))?;
+            Ok(unsafe { std::slice::from_raw_parts_mut(slab.ptr.as_ptr(), len) })
         }
     }
 
     /// Ensure logical length equals `len` after writing bytes externally (e.g., via RDMA WRITE).
     #[cfg_attr(not(feature = "roce"), allow(dead_code))]
     pub(crate) fn commit_external_len(&mut self, len: usize) -> Result<()> {
-        if len > self.capacity {
+        if len > self.capacity() {
             return Err(stage_err(format!(
                 "external boundary length {len} exceeds buffer capacity {}",
-                self.capacity
+                self.capacity()
             )));
         }
         if self.len < len {
@@ -509,34 +726,11 @@ impl BoundaryBuffer {
         }
         Ok(())
     }
-
-    fn release_mapping(&mut self) {
-        if self.capacity == 0 {
-            return;
-        }
-        #[cfg(unix)]
-        unsafe {
-            if self.mlocked {
-                let _ = libc::munlock(self.ptr.as_ptr() as *const libc::c_void, self.capacity);
-            }
-            let _ = libc::munmap(self.ptr.as_ptr() as *mut libc::c_void, self.capacity);
-        }
-        #[cfg(not(unix))]
-        unsafe {
-            let page = crate::os::page_size().max(4096);
-            if let Ok(layout) = std::alloc::Layout::from_size_align(self.capacity, page) {
-                std::alloc::dealloc(self.ptr.as_ptr(), layout);
-            }
-        }
-        self.ptr = NonNull::dangling();
-        self.capacity = 0;
-        self.mlocked = false;
-    }
 }
 
 impl Drop for BoundaryBuffer {
     fn drop(&mut self) {
-        self.release_mapping();
+        self.slab = None;
         self.len = 0;
     }
 }

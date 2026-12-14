@@ -46,6 +46,10 @@ pub struct LoadOptions {
     pub prefix_cache: crate::offload::PrefixCacheOffload,
     /// The expected digest of the other stage when loading one half of a pipeline.
     pub stage_peer_identity: Option<String>,
+    /// Explicit stage RoCEv2 RDMA configuration when paired as a two-stage pipeline.
+    pub stage_rdma: Option<crate::execution::pipeline::StageRdmaConfig>,
+    /// True when downstream Stage B single-H2D CUDA P2P broadcast is enabled.
+    pub stage_b_p2p: bool,
     /// Optional gated background D2H Copy Engine batch quantum in bytes (`1M..=16M`).
     /// When absent, defaults to `GATED_BACKGROUND_BATCH_BYTES` (4 MiB).
     pub prefix_cache_background_batch_bytes: Option<usize>,

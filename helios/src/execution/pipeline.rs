@@ -51,10 +51,11 @@ use protocol::{
 };
 
 pub use protocol::{
-    PIPELINE_IN_PREFIX, PIPELINE_OUT_PREFIX, PIPELINE_PENDING_BUFFER, StageMetadata, StageRole,
-    StageSecret, has_pipeline_bindings, is_allowed_stage_ip, is_boundary_graph_kind,
-    is_pipeline_buffer_name, is_supported_pipeline_graph_kind, parse_stage_addr, parse_stage_addrs,
-    parse_stage_addrs_with_extra,
+    DEFAULT_STAGE_P2P_MIN_BYTES, DEFAULT_STAGE_RDMA_MIN_BYTES, MAX_BOUNDARY_BYTES,
+    PIPELINE_IN_PREFIX, PIPELINE_OUT_PREFIX, PIPELINE_PENDING_BUFFER, StageMetadata,
+    StageP2pConfig, StageRdmaConfig, StageRdmaMode, StageRole, StageSecret,
+    has_pipeline_bindings, is_allowed_stage_ip, is_boundary_graph_kind, is_pipeline_buffer_name,
+    is_supported_pipeline_graph_kind, parse_stage_addr, parse_stage_addrs,
 };
 
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -67,6 +68,7 @@ pub struct StageUpstreamConfig {
     pub listen_addr: SocketAddr,
     /// Optional extra TCP rail listeners (in addition to `listen_addr`).
     pub extra_listen_addrs: Vec<SocketAddr>,
+    pub rdma: StageRdmaConfig,
     pub secret: StageSecret,
     pub metadata: StageMetadata,
 }
@@ -77,6 +79,10 @@ pub struct StageDownstreamConfig {
     pub connect_addr: SocketAddr,
     /// Optional extra TCP rail endpoints (matching upstream's extra listeners).
     pub extra_connect_addrs: Vec<SocketAddr>,
+    /// Explicit RoCEv2 RDMA transport policy.
+    pub rdma: StageRdmaConfig,
+    /// Explicit Stage B single-H2D + CUDA P2P broadcast policy.
+    pub p2p: StageP2pConfig,
     /// Limit the decode cohort to leave independent work for the other stage.
     pub decode_batch: Option<usize>,
     /// Preferred prompt chunk size when competing with interactive work.
@@ -145,6 +151,23 @@ impl LocalRankBackend {
         manifest: ExecutionManifest,
         peers: Vec<ExecutionManifest>,
     ) -> Result<Self> {
+        unsafe { Self::new_inner(manifest, peers, None) }
+    }
+
+    pub(crate) unsafe fn new_stage_b(
+        manifest: ExecutionManifest,
+        peers: Vec<ExecutionManifest>,
+        p2p: StageP2pConfig,
+        receive_nic_numa: Option<usize>,
+    ) -> Result<Self> {
+        unsafe { Self::new_inner(manifest, peers, Some((p2p, receive_nic_numa))) }
+    }
+
+    unsafe fn new_inner(
+        manifest: ExecutionManifest,
+        peers: Vec<ExecutionManifest>,
+        stage_b_p2p: Option<(StageP2pConfig, Option<usize>)>,
+    ) -> Result<Self> {
         let copy = manifest.clone();
         let mut graphs = manifest.peer_copy_graphs.clone();
         for peer in &peers {
@@ -161,6 +184,15 @@ impl LocalRankBackend {
             .and_then(|binding| binding.copy_gate());
         let inner = if peers.is_empty() {
             LocalRankInner::Local(Box::new(unsafe { GraphExecutor::new(manifest)? }))
+        } else if let Some((p2p, receive_nic_numa)) = stage_b_p2p {
+            LocalRankInner::Threaded(Box::new(unsafe {
+                super::threaded::ThreadedExecutor::new_stage_b(
+                    manifest,
+                    peers,
+                    p2p,
+                    receive_nic_numa,
+                )?
+            }))
         } else {
             LocalRankInner::Threaded(Box::new(unsafe {
                 super::threaded::ThreadedExecutor::new(manifest, peers)?
@@ -347,8 +379,15 @@ pub(crate) struct ConnectedDownstream {
     split_from: Option<std::num::NonZeroUsize>,
     channel: StageChannel,
     boundary_bufs: [Arc<BoundaryBuffer>; 3],
+    receive_nic_numa: Option<usize>,
     downstream_summary: StageSummary,
     upstream_summary: StageSummary,
+}
+
+impl ConnectedDownstream {
+    pub(crate) fn receive_numa_node(&self) -> Option<usize> {
+        self.receive_nic_numa
+    }
 }
 
 // Both groups load independent weight sets before they can meet. If B
@@ -403,9 +442,9 @@ pub(crate) fn connect_downstream(
 ) -> Result<ConnectedDownstream> {
     #[cfg(feature = "roce")]
     let fabric = {
-        let mut addrs = vec![config.connect_addr];
-        addrs.extend_from_slice(&config.extra_connect_addrs);
-        (!rdma::rdma_disabled_by_env(&addrs))
+        let mut addrs: Vec<std::net::IpAddr> = vec![config.connect_addr.ip()];
+        addrs.extend(config.extra_connect_addrs.iter().map(SocketAddr::ip));
+        rdma::rdma_enabled_for_endpoints(&config.rdma, &addrs)
             .then(|| Arc::new(rdma::LiveRdmaFabric::default()) as Arc<dyn rdma::RdmaFabric>)
     };
     connect_downstream_with_opt_rdma(
@@ -483,7 +522,7 @@ fn connect_downstream_with_opt_rdma(
     let numa_node = numa::detect_stage_numa_node(&local_ip_addrs, &[]);
     let mut boundary_bufs: [Arc<BoundaryBuffer>; 3] =
         std::array::from_fn(|_| Arc::new(BoundaryBuffer::new(numa_node)));
-    negotiate_downstream_data_plane(
+    let receive_nic_numa = negotiate_downstream_data_plane(
         &mut channel,
         config,
         &upstream_summary,
@@ -499,6 +538,7 @@ fn connect_downstream_with_opt_rdma(
         split_from: config.split_from,
         channel,
         boundary_bufs,
+        receive_nic_numa,
         downstream_summary,
         upstream_summary,
     })
@@ -511,17 +551,36 @@ fn negotiate_downstream_data_plane(
     boundary_bufs: &mut [Arc<BoundaryBuffer>; 3],
     #[cfg_attr(not(feature = "roce"), allow(unused_mut))] mut numa_node: Option<usize>,
     #[cfg(feature = "roce")] rdma_fabric: Option<Arc<dyn rdma::RdmaFabric>>,
-) -> Result<()> {
+) -> Result<Option<usize>> {
     let max_boundary_bytes = upstream_summary
         .graphs
         .iter()
         .filter_map(|g| g.boundary.as_ref().map(|b| b.nbytes))
         .max()
         .unwrap_or(0);
+    let session_key = *channel.session_key()?;
+    let client_challenge = transport::new_rail_challenge()?;
+    #[cfg(feature = "roce")]
+    let mut configured_stage_ips: Vec<std::net::IpAddr> = channel
+        .stream_mut()
+        .local_addr()
+        .into_iter()
+        .map(|a| a.ip())
+        .chain(std::iter::once(config.connect_addr.ip()))
+        .chain(config.extra_connect_addrs.iter().map(SocketAddr::ip))
+        .collect();
     #[cfg(feature = "roce")]
     let (rdma_offer, pending_rdma) = if let Some(fabric) = rdma_fabric {
-        let (offer, pending, detected_numa) =
-            rdma::PendingRdmaRx::prepare(fabric, boundary_bufs, max_boundary_bytes, numa_node)?;
+        let (offer, pending, detected_numa) = rdma::PendingRdmaRx::prepare(
+            fabric,
+            boundary_bufs,
+            max_boundary_bytes,
+            numa_node,
+            &config.rdma,
+            &configured_stage_ips,
+            &session_key,
+            &client_challenge,
+        )?;
         if numa_node.is_none() {
             numa_node = detected_numa;
         }
@@ -534,7 +593,12 @@ fn negotiate_downstream_data_plane(
         let _ = (max_boundary_bytes, boundary_bufs);
         Vec::new()
     };
-    let req_body = transport::encode_data_setup_req_tcp(config.extra_connect_addrs.len(), &rdma_offer);
+    let req_body = transport::encode_data_setup_req_tcp(
+        &session_key,
+        &client_challenge,
+        config.extra_connect_addrs.len(),
+        &rdma_offer,
+    );
     channel.send_control(protocol::TAG_DATA_SETUP_REQ, &req_body)?;
     let (tag, reply_body) = channel.recv_control(HANDSHAKE_TIMEOUT)?;
     if tag == protocol::TAG_ERROR {
@@ -547,35 +611,71 @@ fn negotiate_downstream_data_plane(
             protocol::TAG_DATA_SETUP_OK
         )));
     }
-    let (agreed_extra_tcp, challenge, rdma_reply) = transport::decode_data_setup_ok(&reply_body)?;
+    let (agreed_extra_tcp, server_challenge, rdma_reply) =
+        transport::decode_data_setup_ok(&session_key, &client_challenge, &reply_body)?;
     if agreed_extra_tcp != config.extra_connect_addrs.len() {
         return Err(stage_err(format!(
             "stage TCP rail count mismatch: downstream configured {}, upstream agreed {agreed_extra_tcp}",
             config.extra_connect_addrs.len()
         )));
     }
+    let mut receive_nic_numa = numa_node;
     if agreed_extra_tcp > 0 {
-        let key = *channel.session_key()?;
         let extra_streams = transport::connect_extra_tcp_rails(
             &config.extra_connect_addrs,
-            &key,
-            &challenge,
+            &session_key,
+            &server_challenge,
             HANDSHAKE_TIMEOUT,
         )?;
+        #[cfg(feature = "roce")]
+        for s in &extra_streams {
+            if let Ok(local) = s.local_addr() {
+                configured_stage_ips.push(local.ip());
+            }
+        }
         let striped = transport::StripedTcpTransport::from_extra_streams(extra_streams, numa_node)?;
+        if receive_nic_numa.is_none() {
+            receive_nic_numa = striped.worker_numa_nodes().iter().copied().flatten().next();
+        }
         channel.set_striped_tcp(striped);
     }
     #[cfg(feature = "roce")]
-    if let Some(pending) = pending_rdma
-        && let Some(rdma_rx) = pending.finalize(rdma_reply)?
-    {
-        channel.set_rdma_rx(rdma_rx);
-    }
+    let rdma_active = if let Some(pending) = pending_rdma {
+        if let Some(rdma_rx) = pending.finalize(rdma_reply, &server_challenge)? {
+            if let Some(rdma_numa) = rdma_rx.rx_numa_node() {
+                receive_nic_numa = Some(rdma_numa);
+            }
+            channel.set_rdma_rx(rdma_rx);
+            true
+        } else {
+            // TCP fallback (either upstream declined or local QP setup failed): release
+            // speculative RDMA backing slabs immediately (HFI-14).
+            for buf_arc in boundary_bufs.iter_mut() {
+                if let Some(buf) = Arc::get_mut(buf_arc) {
+                    buf.release_speculative();
+                }
+            }
+            false
+        }
+    } else {
+        false
+    };
     #[cfg(not(feature = "roce"))]
-    let _ = rdma_reply;
-    Ok(())
+    let rdma_active = {
+        let _ = rdma_reply;
+        false
+    };
+    let confirm_body = transport::encode_data_setup_confirm(
+        &session_key,
+        &client_challenge,
+        &server_challenge,
+        rdma_active,
+    );
+    channel.send_control(protocol::TAG_DATA_SETUP_CONFIRM, &confirm_body)?;
+    Ok(receive_nic_numa)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_upstream_data_setup(
     channel: &mut StageChannel,
     header: &[u8],
@@ -583,9 +683,12 @@ fn handle_upstream_data_setup(
     summary: &StageSummary,
     stop: &AtomicBool,
     #[cfg_attr(not(feature = "roce"), allow(unused_mut))] mut numa_node: Option<usize>,
+    #[cfg(feature = "roce")] rdma_config: &StageRdmaConfig,
     #[cfg(feature = "roce")] rdma_fabric: Option<Arc<dyn rdma::RdmaFabric>>,
 ) -> Result<()> {
-    let (requested_extra_tcp, rdma_offer) = transport::decode_data_setup_req(header)?;
+    let session_key = *channel.session_key()?;
+    let (client_challenge, requested_extra_tcp, rdma_offer) =
+        transport::decode_data_setup_req(&session_key, header)?;
     if requested_extra_tcp != extra_listeners.len() {
         let msg = format!(
             "stage TCP rail count mismatch: upstream listens on {} rails, downstream requested {requested_extra_tcp}",
@@ -594,6 +697,7 @@ fn handle_upstream_data_setup(
         let _ = channel.send_error(&msg);
         return Err(stage_err(msg));
     }
+    let server_challenge = transport::new_rail_challenge()?;
     let max_boundary_bytes = summary
         .graphs
         .iter()
@@ -602,11 +706,27 @@ fn handle_upstream_data_setup(
         .unwrap_or(0);
     #[cfg(feature = "roce")]
     let (rdma_reply, rdma_tx) = if let Some(fabric) = rdma_fabric {
+        let configured_ips: Vec<std::net::IpAddr> = channel
+            .stream_mut()
+            .local_addr()
+            .into_iter()
+            .map(|a| a.ip())
+            .chain(
+                extra_listeners
+                    .iter()
+                    .filter_map(|l| l.local_addr().ok().map(|a| a.ip())),
+            )
+            .collect();
         let (reply, tx, detected_numa) = rdma::StageRdmaTx::setup_from_offer(
             fabric,
             rdma_offer,
             max_boundary_bytes,
             numa_node,
+            rdma_config,
+            &configured_ips,
+            &session_key,
+            &client_challenge,
+            &server_challenge,
         )?;
         if let Some(node) = detected_numa
             && numa_node.is_none()
@@ -623,15 +743,19 @@ fn handle_upstream_data_setup(
         let _ = (rdma_offer, max_boundary_bytes);
         Vec::new()
     };
-    let challenge = transport::new_rail_challenge()?;
-    let reply = transport::encode_data_setup_ok(extra_listeners.len(), &challenge, &rdma_reply);
+    let reply = transport::encode_data_setup_ok(
+        &session_key,
+        &client_challenge,
+        extra_listeners.len(),
+        &server_challenge,
+        &rdma_reply,
+    );
     channel.send_control(protocol::TAG_DATA_SETUP_OK, &reply)?;
     if !extra_listeners.is_empty() {
-        let key = *channel.session_key()?;
         let extra_streams = transport::accept_extra_tcp_rails(
             extra_listeners,
-            &key,
-            &challenge,
+            &session_key,
+            &server_challenge,
             HANDSHAKE_TIMEOUT,
             stop,
         )?;
@@ -641,6 +765,44 @@ fn handle_upstream_data_setup(
     #[cfg(feature = "roce")]
     if let Some(tx) = rdma_tx {
         channel.set_rdma_tx(tx);
+    }
+    let (confirm_tag, confirm_body) = channel.recv_control(HANDSHAKE_TIMEOUT)?;
+    if confirm_tag == protocol::TAG_ERROR {
+        return Err(stage_err(format!(
+            "downstream aborted stage data setup: {}",
+            String::from_utf8_lossy(&confirm_body)
+        )));
+    }
+    if confirm_tag != protocol::TAG_DATA_SETUP_CONFIRM {
+        return Err(stage_err(format!(
+            "expected downstream data setup confirm {}, received {confirm_tag}",
+            protocol::TAG_DATA_SETUP_CONFIRM
+        )));
+    }
+    let rdma_confirmed = transport::decode_data_setup_confirm(
+        &session_key,
+        &client_challenge,
+        &server_challenge,
+        &confirm_body,
+    )?;
+    #[cfg(feature = "roce")]
+    if !rdma_confirmed {
+        if let Some(mut tx) = channel.take_rdma_tx() {
+            tx.drain_teardown()?;
+        }
+    } else if !channel.take_rdma_tx().is_some_and(|tx| {
+        channel.set_rdma_tx(tx);
+        true
+    }) {
+        return Err(stage_err(
+            "downstream confirmed RDMA when upstream did not enable RDMA",
+        ));
+    }
+    #[cfg(not(feature = "roce"))]
+    if rdma_confirmed {
+        return Err(stage_err(
+            "downstream confirmed RDMA on build without RoCE support",
+        ));
     }
     Ok(())
 }
@@ -749,6 +911,21 @@ impl<B: StageBackend> StageClient<B> {
     #[cfg(test)]
     pub(super) fn pending_tokens(&self) -> &[i64] {
         &self.pending_tokens
+    }
+
+    #[cfg(test)]
+    pub(super) fn tcp_rail_transfer_counts(&self) -> Option<(Vec<u64>, Vec<u64>)> {
+        self.channel.borrow().tcp_rail_transfer_counts()
+    }
+
+    #[cfg(all(test, feature = "roce"))]
+    fn channel_clone(&self) -> Rc<RefCell<StageChannel>> {
+        Rc::clone(&self.channel)
+    }
+
+    #[cfg(all(test, feature = "roce"))]
+    pub(super) fn boundary_slab_weak(&self, slot: usize) -> Option<std::sync::Weak<numa::MappedSlab>> {
+        self.boundary_bufs.get(slot).and_then(|b| b.slab().map(Arc::downgrade))
     }
 
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
@@ -1124,6 +1301,12 @@ impl<B: StageBackend> StageClient<B> {
         } else if shutdown.error.is_none() {
             shutdown.error = self.poison.clone();
         }
+        if let Err(error) = self.channel.borrow_mut().drain_rdma() {
+            shutdown.drained = false;
+            if shutdown.error.is_none() {
+                shutdown.error = Some(error);
+            }
+        }
         self.channel.borrow_mut().shutdown();
         self.shutdown = Some(shutdown.clone());
         shutdown
@@ -1385,7 +1568,15 @@ pub unsafe fn serve_upstream(
             }
         }
     }
-    serve_upstream_on_listeners(backend, listener, extra_listeners, &config.secret, &summary, stop)
+    serve_upstream_on_listeners(
+        backend,
+        listener,
+        extra_listeners,
+        &config.rdma,
+        &config.secret,
+        &summary,
+        stop,
+    )
 }
 
 #[cfg(test)]
@@ -1396,7 +1587,16 @@ fn serve_upstream_on_listener<B: StageBackend>(
     summary: &StageSummary,
     stop: &AtomicBool,
 ) -> Shutdown {
-    serve_upstream_on_listeners(backend, listener, Vec::new(), secret, summary, stop)
+    let default_rdma = StageRdmaConfig::default();
+    serve_upstream_on_listeners(
+        backend,
+        listener,
+        Vec::new(),
+        &default_rdma,
+        secret,
+        summary,
+        stop,
+    )
 }
 
 #[cfg(all(test, feature = "roce"))]
@@ -1404,6 +1604,7 @@ fn serve_upstream_with_rdma<B: StageBackend>(
     backend: B,
     listener: TcpListener,
     extra_listeners: Vec<TcpListener>,
+    rdma_config: &StageRdmaConfig,
     secret: &StageSecret,
     summary: &StageSummary,
     stop: &AtomicBool,
@@ -1413,6 +1614,7 @@ fn serve_upstream_with_rdma<B: StageBackend>(
         backend,
         listener,
         extra_listeners,
+        rdma_config,
         secret,
         summary,
         stop,
@@ -1424,6 +1626,7 @@ fn serve_upstream_on_listeners<B: StageBackend>(
     backend: B,
     listener: TcpListener,
     extra_listeners: Vec<TcpListener>,
+    rdma_config: &StageRdmaConfig,
     secret: &StageSecret,
     summary: &StageSummary,
     stop: &AtomicBool,
@@ -1432,6 +1635,7 @@ fn serve_upstream_on_listeners<B: StageBackend>(
         backend,
         listener,
         extra_listeners,
+        rdma_config,
         secret,
         summary,
         stop,
@@ -1440,10 +1644,12 @@ fn serve_upstream_on_listeners<B: StageBackend>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_upstream_on_listeners_inner<B: StageBackend>(
     mut backend: B,
     listener: TcpListener,
     extra_listeners: Vec<TcpListener>,
+    #[cfg_attr(not(feature = "roce"), allow(unused_variables))] rdma_config: &StageRdmaConfig,
     secret: &StageSecret,
     summary: &StageSummary,
     stop: &AtomicBool,
@@ -1492,10 +1698,12 @@ fn serve_upstream_on_listeners_inner<B: StageBackend>(
     // Close the listener once the single paired downstream session is accepted.
     drop(listener);
 
-    let session_result = serve_upstream_session(
+    let (session_result, rdma_drained) = serve_upstream_session(
         &mut backend,
         accepted,
         extra_listeners,
+        #[cfg(feature = "roce")]
+        rdma_config,
         secret,
         summary,
         stop,
@@ -1503,22 +1711,59 @@ fn serve_upstream_on_listeners_inner<B: StageBackend>(
         rdma_override,
     );
     let mut shutdown = backend.close();
+    if !rdma_drained {
+        shutdown.drained = false;
+    }
     if shutdown.error.is_none() {
         shutdown.error = session_result.err();
     }
     shutdown
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_upstream_session<B: StageBackend>(
     backend: &mut B,
     stream: TcpStream,
     extra_listeners: Vec<TcpListener>,
+    #[cfg(feature = "roce")] rdma_config: &StageRdmaConfig,
+    secret: &StageSecret,
+    summary: &StageSummary,
+    stop: &AtomicBool,
+    #[cfg(feature = "roce")] rdma_override: Option<Arc<dyn rdma::RdmaFabric>>,
+) -> (Result<()>, bool) {
+    let mut channel = match StageChannel::new(stream) {
+        Ok(channel) => channel,
+        Err(err) => return (Err(err), true),
+    };
+    let result = serve_upstream_session_loop(
+        backend,
+        &mut channel,
+        extra_listeners,
+        #[cfg(feature = "roce")]
+        rdma_config,
+        secret,
+        summary,
+        stop,
+        #[cfg(feature = "roce")]
+        rdma_override,
+    );
+    match channel.drain_rdma() {
+        Ok(()) => (result, true),
+        Err(drain_err) => (Err(result.err().unwrap_or(drain_err)), false),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_upstream_session_loop<B: StageBackend>(
+    backend: &mut B,
+    channel: &mut StageChannel,
+    extra_listeners: Vec<TcpListener>,
+    #[cfg(feature = "roce")] rdma_config: &StageRdmaConfig,
     secret: &StageSecret,
     summary: &StageSummary,
     stop: &AtomicBool,
     #[cfg(feature = "roce")] rdma_override: Option<Arc<dyn rdma::RdmaFabric>>,
 ) -> Result<()> {
-    let mut channel = StageChannel::new(stream)?;
     let _downstream_summary = channel.handshake_upstream(secret, summary)?;
     let local_addrs: Vec<SocketAddr> = channel
         .stream_mut()
@@ -1528,7 +1773,8 @@ fn serve_upstream_session<B: StageBackend>(
         .collect();
     #[cfg(feature = "roce")]
     let mut rdma_fabric = rdma_override.or_else(|| {
-        (!rdma::rdma_disabled_by_env(&local_addrs))
+        let local_ips: Vec<std::net::IpAddr> = local_addrs.iter().map(SocketAddr::ip).collect();
+        rdma::rdma_enabled_for_endpoints(rdma_config, &local_ips)
             .then(|| Arc::new(rdma::LiveRdmaFabric::default()) as Arc<dyn rdma::RdmaFabric>)
     });
     let numa_node = numa::detect_stage_numa_node(&local_addrs, &[]);
@@ -1559,12 +1805,14 @@ fn serve_upstream_session<B: StageBackend>(
                 }
                 let listeners = extra_listeners.take().unwrap_or_default();
                 handle_upstream_data_setup(
-                    &mut channel,
+                    channel,
                     &header,
                     &listeners,
                     summary,
                     stop,
                     numa_node,
+                    #[cfg(feature = "roce")]
+                    rdma_config,
                     #[cfg(feature = "roce")]
                     rdma_fabric.take(),
                 )?;
@@ -1584,8 +1832,13 @@ fn serve_upstream_session<B: StageBackend>(
                     return Err(stage_err(msg));
                 }
                 let step_result = (|| -> Result<()> {
-                    let req =
-                        decode_and_validate_step_header(&header, expected_seq, backend.manifest())?;
+                    let session_key = *channel.session_key()?;
+                    let req = decode_and_validate_step_header(
+                        &header,
+                        &session_key,
+                        expected_seq,
+                        backend.manifest(),
+                    )?;
                     expected_seq = expected_seq
                         .checked_add(1)
                         .ok_or_else(|| stage_err("upstream pipeline sequence overflow"))?;
@@ -1743,6 +1996,9 @@ fn serve_upstream_session<B: StageBackend>(
                     let _ = channel.send_error(&error.to_string());
                     return Err(error);
                 }
+                channel.drain_rdma().inspect_err(|err| {
+                    let _ = channel.send_error(&err.to_string());
+                })?;
                 channel.send_drain_ok(seq)?;
                 return Ok(());
             }

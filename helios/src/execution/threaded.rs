@@ -769,7 +769,6 @@ struct InFlightFrame {
     queued: bool,
     world_size: usize,
     completions: [Option<FrameCompletion>; MAX_RANKS],
-    boundary_target: Option<(u64, usize)>,
 }
 
 impl protocol::PendingFrame for InFlightFrame {
@@ -955,6 +954,7 @@ struct ThreadedCoordinator<E: ThreadedRankEngine> {
     next_epoch: u64,
     pending: VecDeque<InFlightFrame>,
     cached_completions: VecDeque<FrameCompletion>,
+    copy_gate: Option<Arc<crate::offload::CopyEngineGate>>,
     p2p: Option<super::pipeline::p2p::BoundaryP2pBroadcaster>,
     poison: Option<Error>,
     shutdown: Option<Shutdown>,
@@ -984,6 +984,24 @@ pub(crate) struct ThreadedExecutor(ThreadedCoordinator<GraphExecutor>);
 
 impl ThreadedExecutor {
     pub unsafe fn new(manifest: ExecutionManifest, ranks: Vec<ExecutionManifest>) -> Result<Self> {
+        unsafe { Self::new_inner(manifest, ranks, None) }
+    }
+
+    pub(crate) unsafe fn new_stage_b(
+        manifest: ExecutionManifest,
+        ranks: Vec<ExecutionManifest>,
+        p2p: super::pipeline::StageP2pConfig,
+        preferred_numa: Option<usize>,
+    ) -> Result<Self> {
+        let stage_b_p2p = p2p.enabled.then_some((p2p.min_bytes, preferred_numa));
+        unsafe { Self::new_inner(manifest, ranks, stage_b_p2p) }
+    }
+
+    unsafe fn new_inner(
+        manifest: ExecutionManifest,
+        ranks: Vec<ExecutionManifest>,
+        stage_b_p2p: Option<(usize, Option<usize>)>,
+    ) -> Result<Self> {
         if ranks.len() >= MAX_RANKS {
             return Err(invalid("tensor parallelism supports at most sixteen ranks"));
         }
@@ -1017,6 +1035,7 @@ impl ThreadedExecutor {
             .max()
             .unwrap_or(0)
             .max(16);
+        let copy_gate = manifest.offload.as_ref().and_then(|b| b.copy_gate());
         let mut rank_layouts = Vec::with_capacity(1 + ranks.len());
         rank_layouts.push(extract_rank_layout(0, &manifest));
         for (idx, r) in ranks.iter().enumerate() {
@@ -1035,6 +1054,7 @@ impl ThreadedExecutor {
             next_epoch: 1,
             pending: VecDeque::with_capacity(2),
             cached_completions: VecDeque::with_capacity(2),
+            copy_gate,
             p2p: None,
             poison: None,
             shutdown: None,
@@ -1153,7 +1173,16 @@ impl ThreadedExecutor {
             return Err(error);
         }
         result.started = true;
-        result.p2p = super::pipeline::p2p::BoundaryP2pBroadcaster::new_cuda(rank_layouts, None)?;
+        result.p2p = match stage_b_p2p {
+            Some((min_bytes, preferred_numa)) => {
+                super::pipeline::p2p::BoundaryP2pBroadcaster::new_cuda(
+                    rank_layouts,
+                    preferred_numa,
+                    min_bytes,
+                )?
+            }
+            None => None,
+        };
         let ring_for_watchdog = result.ring.clone();
         let ring_for_log = result.ring.clone();
         result.watchdog = Some(RankWedgeWatchdog::spawn(
@@ -1270,6 +1299,11 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
     #[cfg(test)]
     fn set_p2p_broadcaster(&mut self, p2p: super::pipeline::p2p::BoundaryP2pBroadcaster) {
         self.p2p = Some(p2p);
+    }
+
+    #[cfg(test)]
+    fn set_copy_gate(&mut self, gate: Option<Arc<crate::offload::CopyEngineGate>>) {
+        self.copy_gate = gate;
     }
 
     #[cfg(feature = "server")]
@@ -1455,19 +1489,12 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
                     && buf
                         .get(..up.bytes.len())
                         .is_some_and(|prefix| std::ptr::eq(prefix, up.bytes)))
-                .then(|| {
-                    (
-                        u_idx,
-                        up.buffer,
-                        up.bytes.len(),
-                        bcast.buffer_target_key(up.buffer).unwrap(),
-                    )
-                })
+                .then_some((u_idx, up.buffer, up.bytes.len()))
             }),
             _ => None,
         };
         let mut filtered_uploads_buf: Vec<Upload<'_>>;
-        let active_uploads: &[Upload<'_>] = if let Some((skip_idx, _, _, _)) = p2p_match {
+        let active_uploads: &[Upload<'_>] = if let Some((skip_idx, _, _)) = p2p_match {
             filtered_uploads_buf = Vec::with_capacity(uploads.len().saturating_sub(1));
             for (i, up) in uploads.iter().enumerate() {
                 if i != skip_idx {
@@ -1491,9 +1518,11 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         else {
             return Ok(None);
         };
-        if let Some((_, buf_name, data_len, target_key)) = p2p_match {
+        if let Some((_, buf_name, data_len)) = p2p_match {
+            // Drain EVERY in-flight frame across all ranks before issuing an out-of-stream P2P
+            // boundary broadcast so no captured graph still reads from overwritten device memory (HFI-05).
             let wait_start = Instant::now();
-            while self.pending.iter().any(|f| f.boundary_target == Some(target_key)) {
+            while !self.pending.is_empty() {
                 match self.poll_ranks() {
                     Ok(Some(completion)) => {
                         self.cached_completions.push_back(completion);
@@ -1513,6 +1542,24 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
                     }
                 }
             }
+            struct P2pGateLeaseGuard(Option<crate::offload::PeerGraphGuard>);
+            impl Drop for P2pGateLeaseGuard {
+                fn drop(&mut self) {
+                    if let Some(guard) = self.0.take() {
+                        guard.poison("Stage B P2P boundary broadcast unwound abnormally");
+                    }
+                }
+            }
+            let mut gate_guard = P2pGateLeaseGuard(match &self.copy_gate {
+                Some(gate) => match gate.enter_peer_graph() {
+                    Ok(lease) => Some(lease),
+                    Err(error) => {
+                        self.poison = Some(error.clone());
+                        return Err(error);
+                    }
+                },
+                None => None,
+            });
             let buf = boundary.unwrap();
             if let Err(error) = self
                 .p2p
@@ -1520,12 +1567,19 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
                 .unwrap()
                 .broadcast_boundary(buf, buf_name, data_len)
             {
+                let undrained = self.p2p.as_ref().is_some_and(|p| p.is_undrained());
+                if undrained && let Some(lease) = gate_guard.0.take() {
+                    lease.poison(error.to_string());
+                } else {
+                    drop(gate_guard.0.take());
+                }
                 self.poison = Some(error.clone());
                 return Err(error);
             }
+            drop(gate_guard.0.take());
         }
         let dispatch_boundary = if p2p_match.is_some() { None } else { boundary };
-        let queued = self.outstanding() != 0;
+        let queued = !self.pending.is_empty();
         let dispatched = Instant::now();
         let peers = &self.peers;
         let local = &mut self.local;
@@ -1571,7 +1625,6 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
                     queued,
                     world_size: self.peers.len() + 1,
                     completions: std::array::from_fn(|_| None),
-                    boundary_target: p2p_match.map(|(_, _, _, key)| key),
                 });
                 self.watchdog_state.record_progress();
                 wd_guard.keep_busy = true;
@@ -1697,10 +1750,21 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
             );
         }
         self.watchdog_state.record_progress();
-        let shutdown = match result {
+        let mut shutdown = match result {
             Ok(()) => self.local.close(),
             Err(error) => self.local.abandon(error),
         };
+        if self.p2p.as_ref().is_some_and(|p| p.is_undrained()) {
+            shutdown.drained = false;
+            if let Some(gate) = &self.copy_gate {
+                gate.poison("Stage B P2P CUDA stream drain failed during shutdown");
+            }
+            if shutdown.error.is_none() {
+                shutdown.error = Some(invalid(
+                    "Stage B P2P broadcaster left undrained asynchronous CUDA work",
+                ));
+            }
+        }
         drop(self.watchdog.take());
         self.shutdown = Some(shutdown.clone());
         shutdown

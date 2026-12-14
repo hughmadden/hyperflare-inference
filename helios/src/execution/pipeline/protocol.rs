@@ -113,8 +113,54 @@ const MAX_BINDINGS_PER_GRAPH: usize = 1024;
 const MAX_SNAPSHOT_RANGES: usize = 1_048_576;
 pub(super) const MAX_UPLOADS_PER_STEP: usize = 4096;
 pub(super) const MAX_STEP_PAYLOAD_BYTES: usize = 512 * 1024 * 1024;
-pub(super) const MAX_BOUNDARY_BYTES: usize = 512 * 1024 * 1024;
+pub const MAX_BOUNDARY_BYTES: usize = 512 * 1024 * 1024;
 pub(super) const MAX_MIGRATE_PAIRS: usize = 1_048_576;
+
+pub const DEFAULT_STAGE_RDMA_MIN_BYTES: usize = 128 * 1024;
+pub const DEFAULT_STAGE_P2P_MIN_BYTES: usize = 4 * 1024 * 1024;
+
+/// Negotiation mode for RoCEv2 boundary RDMA transport.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum StageRdmaMode {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+/// Explicit RoCEv2 transport configuration (replaces ambient `FLARE_STAGE_RDMA*` env switches).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StageRdmaConfig {
+    pub mode: StageRdmaMode,
+    pub devs: Vec<String>,
+    pub min_bytes: usize,
+}
+
+impl Default for StageRdmaConfig {
+    fn default() -> Self {
+        Self {
+            mode: StageRdmaMode::Auto,
+            devs: Vec::new(),
+            min_bytes: DEFAULT_STAGE_RDMA_MIN_BYTES,
+        }
+    }
+}
+
+/// Explicit Stage B single-H2D + CUDA P2P broadcast configuration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StageP2pConfig {
+    pub enabled: bool,
+    pub min_bytes: usize,
+}
+
+impl Default for StageP2pConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            min_bytes: DEFAULT_STAGE_P2P_MIN_BYTES,
+        }
+    }
+}
 
 pub(super) const TAG_HELLO_CLIENT: u8 = 1;
 pub(super) const TAG_HELLO_SERVER: u8 = 2;
@@ -130,6 +176,7 @@ pub(super) const TAG_PREFIX_REQ: u8 = 11;
 pub(super) const TAG_PREFIX_OK: u8 = 12;
 pub(super) const TAG_DATA_SETUP_REQ: u8 = 13;
 pub(super) const TAG_DATA_SETUP_OK: u8 = 14;
+pub(super) const TAG_DATA_SETUP_CONFIRM: u8 = 15;
 
 const BOUNDARY_MODE_NONE: u8 = 0;
 const BOUNDARY_MODE_TCP_SINGLE: u8 = 1;
@@ -518,29 +565,6 @@ pub fn parse_stage_addrs(raw: &str, allow_ephemeral_port: bool) -> Result<Vec<So
         }
     }
     Ok(out)
-}
-
-/// Merge primary comma-separated addresses with optional `FLARE_STAGE_RAILS` extras.
-pub fn parse_stage_addrs_with_extra(
-    primary_csv: &str,
-    extra_csv: Option<&str>,
-    allow_ephemeral_port: bool,
-) -> Result<Vec<SocketAddr>> {
-    let mut addrs = parse_stage_addrs(primary_csv, allow_ephemeral_port)?;
-    if let Some(extra) = extra_csv.map(str::trim).filter(|s| !s.is_empty()) {
-        for addr in parse_stage_addrs(extra, allow_ephemeral_port)? {
-            if !addrs.contains(&addr) {
-                addrs.push(addr);
-                if addrs.len() > MAX_STAGE_RAILS {
-                    return Err(Error::execution(
-                        ExecutionError::State,
-                        format!("at most {MAX_STAGE_RAILS} pipeline stage rails are supported"),
-                    ));
-                }
-            }
-        }
-    }
-    Ok(addrs)
 }
 
 /// True when `name` uses any reserved two-stage pipeline buffer naming convention.
@@ -1625,6 +1649,8 @@ pub(super) struct StageChannel {
     rdma_tx: Option<super::rdma::StageRdmaTx>,
     #[cfg(feature = "roce")]
     rdma_rx: Option<super::rdma::StageRdmaRx>,
+    #[cfg(feature = "roce")]
+    rdma_drain_error: Option<String>,
 }
 
 impl StageChannel {
@@ -1645,6 +1671,8 @@ impl StageChannel {
             rdma_tx: None,
             #[cfg(feature = "roce")]
             rdma_rx: None,
+            #[cfg(feature = "roce")]
+            rdma_drain_error: None,
         })
     }
 
@@ -1669,8 +1697,43 @@ impl StageChannel {
     }
 
     #[cfg(feature = "roce")]
+    pub(super) fn take_rdma_tx(&mut self) -> Option<super::rdma::StageRdmaTx> {
+        self.rdma_tx.take()
+    }
+
+    #[cfg(feature = "roce")]
     pub(super) fn has_rdma_rx(&self) -> bool {
         self.rdma_rx.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn tcp_rail_transfer_counts(&self) -> Option<(Vec<u64>, Vec<u64>)> {
+        self.striped_tcp
+            .as_ref()
+            .map(super::transport::StripedTcpTransport::transfer_byte_counts)
+    }
+
+    /// Explicitly tear down RDMA QPs and MRs in dependency order so failures report `drained = false`.
+    pub(super) fn drain_rdma(&mut self) -> Result<()> {
+        #[cfg(feature = "roce")]
+        {
+            if let Some(reason) = &self.rdma_drain_error {
+                return Err(stage_err(reason.clone()));
+            }
+            let rx_res = self
+                .rdma_rx
+                .as_mut()
+                .map_or(Ok(()), super::rdma::StageRdmaRx::drain_teardown);
+            let tx_res = self
+                .rdma_tx
+                .as_mut()
+                .map_or(Ok(()), super::rdma::StageRdmaTx::drain_teardown);
+            if let Err(err) = rx_res.and(tx_res) {
+                self.rdma_drain_error = Some(err.to_string());
+                return Err(err);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn stream_mut(&mut self) -> &mut TcpStream {
@@ -1998,8 +2061,18 @@ impl StageChannel {
             write_u64(&mut self.tx_buf, upload.bytes.len() as u64);
         }
         if let Some(slot) = dst_slot {
+            self.tx_buf.push(1);
             self.tx_buf.push(slot);
+        } else {
+            self.tx_buf.push(0);
         }
+        let session_key = self.session_key()?.to_owned();
+        let step_mac = hmac_blake2b_256_bytes(
+            &session_key,
+            b"flare-stage-step-req-v1",
+            &[&self.tx_buf[5..]],
+        );
+        self.tx_buf.extend_from_slice(&step_mac);
         let header_len = self.tx_buf.len() - 5;
         if header_len > MAX_STEP_HEADER_BYTES {
             return Err(stage_err(format!(
@@ -2161,11 +2234,19 @@ impl StageChannel {
             }
             (_, Some(bytes)) if bytes.len() <= COALESCE_THRESHOLD_BYTES => {
                 self.tx_buf.extend_from_slice(bytes);
-                self.stream.write_all(&self.tx_buf).map_err(io_err)
+                self.stream.write_all(&self.tx_buf).map_err(io_err)?;
+                if let Some(striped) = self.striped_tcp.as_ref() {
+                    striped.record_primary_tx(bytes.len());
+                }
+                Ok(())
             }
             (_, Some(bytes)) => {
                 let slices = [self.tx_buf.as_slice(), bytes];
-                write_all_slices(&mut self.stream, &slices).map_err(io_err)
+                write_all_slices(&mut self.stream, &slices).map_err(io_err)?;
+                if let Some(striped) = self.striped_tcp.as_ref() {
+                    striped.record_primary_tx(bytes.len());
+                }
+                Ok(())
             }
         }
     }
@@ -2173,6 +2254,7 @@ impl StageChannel {
     /// Receive a `STEP_OK` reply, validating sequence, graph, and boundary metadata before
     /// reading bulk bytes. Only the first `boundary_bytes` of the reusable buffer
     /// belong to this frame, even if the previous frame was larger.
+    #[cfg(test)]
     pub(super) fn recv_step_ok(
         &mut self,
         expected_seq: u64,
@@ -2265,8 +2347,9 @@ impl StageChannel {
                 if data_len > MAX_BOUNDARY_BYTES {
                     return Err(stage_err("upstream boundary exceeds protocol size limit"));
                 }
-                let start = Instant::now();
+                // Prepare/fault the host target BEFORE starting the wire timing clock (HFI-21).
                 let dst = boundary_dst.as_mut_for_write(data_len)?;
+                let start = Instant::now();
                 if let Some(expected_rails) = striped_rails {
                     let striped = self.striped_tcp.as_ref().ok_or_else(|| {
                         stage_err("upstream sent striped TCP boundary on single-rail link")
@@ -2280,6 +2363,9 @@ impl StageChannel {
                     striped.recv_striped(&mut self.stream, seq, dst)?;
                 } else {
                     read_exact_retry(&mut self.stream, dst).map_err(io_err)?;
+                    if let Some(striped) = self.striped_tcp.as_ref() {
+                        striped.record_primary_rx(data_len);
+                    }
                 }
                 let elapsed = super::elapsed_ns(start);
                 timing.boundary_read_ns = elapsed;
@@ -2302,7 +2388,7 @@ impl StageChannel {
                 let data_len = reader.read_usize()?;
                 let rx_slot = reader.read_u8()?;
                 let tx_wire_ns = reader.read_u64()?;
-                let expected_imm = reader.read_u32()?;
+                let wire_imm = reader.read_u32()?;
                 reader.finish()?;
                 if name != expected.name
                     || dtype != expected.dtype
@@ -2326,6 +2412,13 @@ impl StageChannel {
                         "upstream RDMA slot mismatch: expected {expected_slot}, got {rx_slot}"
                     )));
                 }
+                // Cross-check the wire tag against locally derived `(expected_seq, rx_slot)`.
+                let local_imm = super::rdma::encode_rdma_imm(expected_seq, rx_slot);
+                if wire_imm != local_imm {
+                    return Err(stage_err(format!(
+                        "upstream RDMA immediate tag mismatch for step {expected_seq} slot {rx_slot}: expected {local_imm:#x}, got {wire_imm:#x}"
+                    )));
+                }
                 let buf = boundary_dst
                     .as_boundary_buffer_mut()
                     .ok_or_else(|| stage_err("RDMA boundary receive requires BoundaryBuffer"))?;
@@ -2333,7 +2426,7 @@ impl StageChannel {
                     .rdma_rx
                     .as_mut()
                     .ok_or_else(|| stage_err("upstream sent RDMA boundary on non-RDMA channel"))?;
-                let rx_poll_ns = rdma.wait_boundary_slot(seq, rx_slot, expected_imm, data_len, buf)?;
+                let rx_poll_ns = rdma.wait_boundary_slot(seq, rx_slot, data_len, buf)?;
                 timing.boundary_read_ns = rx_poll_ns;
                 timing.wire_ns = tx_wire_ns.max(rx_poll_ns);
                 timing.boundary_bytes = data_len;
@@ -2553,10 +2646,22 @@ impl StageChannel {
 /// any bulk upload bytes off the wire.
 pub(super) fn decode_and_validate_step_header(
     header: &[u8],
+    session_key: &[u8; 32],
     expected_seq: u64,
     manifest: &ExecutionManifest,
 ) -> Result<StepRequestHeader> {
-    let mut reader = SliceReader::new(header);
+    if header.len() < 32 {
+        return Err(stage_err("truncated stage step request header"));
+    }
+    let (body, rx_mac) = header.split_at(header.len() - 32);
+    let rx_arr: &[u8; 32] = rx_mac
+        .try_into()
+        .map_err(|_| stage_err("invalid step request MAC length"))?;
+    let expected_mac = hmac_blake2b_256_bytes(session_key, b"flare-stage-step-req-v1", &[body]);
+    if !constant_time_eq(rx_arr, &expected_mac) {
+        return Err(stage_err("stage step request authentication failed"));
+    }
+    let mut reader = SliceReader::new(body);
     let seq = reader.read_u64()?;
     if seq != expected_seq {
         return Err(stage_err(format!(
@@ -2672,14 +2777,22 @@ pub(super) fn decode_and_validate_step_header(
             end: payload_end,
         });
     }
-    let dst_slot = if reader.is_empty() {
-        None
-    } else {
-        let slot = reader.read_u8()?;
-        if slot >= 3 {
-            return Err(stage_err(format!("invalid downstream RDMA boundary slot {slot}")));
+    let dst_slot = match reader.read_u8()? {
+        0 => None,
+        1 => {
+            let slot = reader.read_u8()?;
+            if slot >= 3 {
+                return Err(stage_err(format!(
+                    "invalid downstream RDMA boundary slot {slot}"
+                )));
+            }
+            Some(slot)
         }
-        Some(slot)
+        other => {
+            return Err(stage_err(format!(
+                "invalid step request dst_slot presence byte {other}"
+            )));
+        }
     };
     reader.finish()?;
 
@@ -2818,6 +2931,7 @@ fn max_header_len_for_tag(tag: u8) -> Result<usize> {
         TAG_MIGRATE_KV_REQ => Ok(MAX_MIGRATE_HEADER_BYTES),
         TAG_PREFIX_REQ | TAG_PREFIX_OK => Ok(MAX_STEP_HEADER_BYTES),
         TAG_DATA_SETUP_REQ | TAG_DATA_SETUP_OK => Ok(65_536),
+        TAG_DATA_SETUP_CONFIRM => Ok(33),
         TAG_MIGRATE_KV_OK | TAG_DRAIN_REQ | TAG_DRAIN_OK => Ok(8),
         TAG_ERROR => Ok(MAX_ERROR_MESSAGE_BYTES),
         _ => Err(stage_err(format!("unknown pipeline protocol tag {tag}"))),

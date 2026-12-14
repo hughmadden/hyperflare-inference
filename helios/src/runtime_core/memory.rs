@@ -1799,6 +1799,43 @@ pub(super) fn capacities(
 }
 
 impl NativeModel {
+    /// Host RAM bytes reserved by pinned stage RoCEv2 RDMA boundary slabs (3 RX slots on Stage B,
+    /// 1 TX slab on Stage A) when paired and above threshold.
+    fn stage_rdma_slab_reserve_bytes(cores: &[Core], options: &LoadOptions) -> u64 {
+        use crate::execution::pipeline::{
+            DEFAULT_STAGE_RDMA_MIN_BYTES, PIPELINE_IN_PREFIX, PIPELINE_OUT_PREFIX, StageRdmaMode,
+        };
+        if options.stage_peer_identity.is_none() {
+            return 0;
+        }
+        let (mode, min_bytes) = match options.stage_rdma.as_ref() {
+            Some(cfg) => (cfg.mode, cfg.min_bytes),
+            None => (StageRdmaMode::Auto, DEFAULT_STAGE_RDMA_MIN_BYTES),
+        };
+        if mode == StageRdmaMode::Off {
+            return 0;
+        }
+        let mut max_in = 0u64;
+        let mut max_out = 0u64;
+        for core in cores {
+            if let Some(exec) = core.execution.as_ref() {
+                for buf in &exec.buffers {
+                    if buf.name.starts_with(PIPELINE_IN_PREFIX) {
+                        max_in = max_in.max(buf.nbytes);
+                    } else if buf.name.starts_with(PIPELINE_OUT_PREFIX) {
+                        max_out = max_out.max(buf.nbytes);
+                    }
+                }
+            }
+        }
+        let max_boundary = max_in.max(max_out);
+        if max_boundary == 0 || max_boundary < min_bytes as u64 {
+            return 0;
+        }
+        let slab_count = if max_in > 0 { 3u64 } else { 1u64 };
+        max_boundary.saturating_mul(slab_count)
+    }
+
     /// Refuse an occupied limit smaller than the known fixed model storage before loading it.
     pub(super) unsafe fn check_memory_limit(
         &self,
@@ -2151,7 +2188,8 @@ impl NativeModel {
         let codec_profile = prefix_plan.codec_profile;
         let offload_bytes = prefix_plan.device_bytes;
         let tier_host = prefix_plan.tier_host;
-        let host_future = prefix_plan.host_future;
+        let stage_rdma_bytes = Self::stage_rdma_slab_reserve_bytes(cores, options);
+        let host_future = prefix_plan.host_future.saturating_add(stage_rdma_bytes);
         let mut available = Vec::new();
         let mut loaded_bytes = Vec::new();
         for (index, (rank, core)) in self.ranks.iter().zip(cores.iter()).enumerate() {
@@ -5477,5 +5515,57 @@ SwapTotal:              0 kB
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn stage_rdma_slab_reserve_accounts_for_stage_role_and_threshold() {
+        use super::super::protobuf::wire::{Buffer, Execution};
+        use crate::execution::pipeline::{StageRdmaConfig, StageRdmaMode};
+
+        let boundary = 64u64 << 20;
+        let make_core = |name: &str| {
+            let mut c = core(65536, 32768, 1024);
+            c.execution = Some(Execution {
+                buffers: vec![Buffer {
+                    name: name.into(),
+                    nbytes: boundary,
+                    dtype: "uint8".into(),
+                    shape: vec![boundary],
+                    strides: vec![1],
+                    reference: None,
+                }],
+                ..Default::default()
+            });
+            c
+        };
+        let stage_a = [make_core("pipeline_out_a")];
+        let stage_b = [make_core("pipeline_in_b")];
+
+        let mut opts = LoadOptions::default();
+        assert_eq!(NativeModel::stage_rdma_slab_reserve_bytes(&stage_b, &opts), 0);
+
+        opts.stage_peer_identity = Some("01".repeat(32));
+        assert_eq!(
+            NativeModel::stage_rdma_slab_reserve_bytes(&stage_a, &opts),
+            boundary
+        );
+        assert_eq!(
+            NativeModel::stage_rdma_slab_reserve_bytes(&stage_b, &opts),
+            3 * boundary
+        );
+
+        opts.stage_rdma = Some(StageRdmaConfig {
+            mode: StageRdmaMode::Off,
+            devs: Vec::new(),
+            min_bytes: 1,
+        });
+        assert_eq!(NativeModel::stage_rdma_slab_reserve_bytes(&stage_b, &opts), 0);
+
+        opts.stage_rdma = Some(StageRdmaConfig {
+            mode: StageRdmaMode::Auto,
+            devs: Vec::new(),
+            min_bytes: (boundary as usize) + 1,
+        });
+        assert_eq!(NativeModel::stage_rdma_slab_reserve_bytes(&stage_b, &opts), 0);
     }
 }

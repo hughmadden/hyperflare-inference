@@ -451,6 +451,7 @@ fn spawn_coordinator(
         next_epoch: 1,
         pending: VecDeque::with_capacity(2),
         cached_completions: VecDeque::with_capacity(2),
+        copy_gate: None,
         p2p: None,
         poison: None,
         shutdown: None,
@@ -946,6 +947,7 @@ fn poll_ranks_rejects_peer_error_unexpected_reply_disconnect_and_deadline_expiry
             next_epoch: 1,
             pending: VecDeque::new(),
             cached_completions: VecDeque::new(),
+            copy_gate: None,
             p2p: None,
             poison: None,
             shutdown: None,
@@ -984,6 +986,7 @@ fn poll_ranks_rejects_peer_error_unexpected_reply_disconnect_and_deadline_expiry
             next_epoch: 1,
             pending: VecDeque::new(),
             cached_completions: VecDeque::new(),
+            copy_gate: None,
             p2p: None,
             poison: None,
             shutdown: None,
@@ -1248,6 +1251,7 @@ fn close_peers_preserves_shutdown_error_after_drained_reply_and_submit_catches_i
             next_epoch: 1,
             pending: VecDeque::new(),
             cached_completions: VecDeque::new(),
+            copy_gate: None,
             p2p: None,
             poison: None,
             shutdown: None,
@@ -1296,6 +1300,7 @@ fn close_peers_preserves_shutdown_error_after_drained_reply_and_submit_catches_i
             next_epoch: 1,
             pending: VecDeque::new(),
             cached_completions: VecDeque::new(),
+            copy_gate: None,
             p2p: None,
             poison: None,
             shutdown: None,
@@ -1394,6 +1399,7 @@ fn close_peers_preserves_shutdown_error_after_drained_reply_and_submit_catches_i
             next_epoch: 1,
             pending: VecDeque::new(),
             cached_completions: VecDeque::new(),
+            copy_gate: None,
             p2p: None,
             poison: None,
             shutdown: None,
@@ -1749,12 +1755,13 @@ fn submit_stage_step_uses_single_h2d_and_p2p_tree_and_strips_boundary_upload_acr
             buffers,
         });
     }
-    let broadcaster = BoundaryP2pBroadcaster::with_ops_and_min_bytes(
+    let broadcaster = BoundaryP2pBroadcaster::try_with_ops_and_min_bytes(
         rank_layouts,
         Some(1), // NIC on NUMA1 -> root must be rank 4
         mock_p2p.clone(),
         16 * 1024,
     )
+    .unwrap()
     .unwrap();
 
     let release = Arc::new(AtomicU64::new(0));
@@ -1822,7 +1829,9 @@ fn submit_stage_step_uses_single_h2d_and_p2p_tree_and_strips_boundary_upload_acr
         vec!["input_ids".to_owned()]
     );
 
-    // 3. Pipelining a DIFFERENT boundary buffer (`terminal_b`) runs immediately without waiting for Fence(2).
+    // 3. Pipelining a P2P-accelerated step while ANY prior frame (`Fence(2)`) is held at the
+    //    barrier MUST drain `self.pending` first so no running captured graph sees overwritten
+    //    scratch, keep old bytes intact until release, and record `queued == false` (HFI-05/16/22).
     let pattern_b: Vec<u8> = (0..boundary_bytes)
         .map(|i| ((i.wrapping_mul(41) ^ 0x55) & 0xff) as u8)
         .collect();
@@ -1839,21 +1848,38 @@ fn submit_stage_step_uses_single_h2d_and_p2p_tree_and_strips_boundary_upload_acr
             bytes: &buf_b[..boundary_bytes],
         },
     ];
+    let htod_before_fence3 = mock_p2p.htod_count();
+    let check_p2p_a = Arc::clone(&mock_p2p);
+    let check_release_2 = Arc::clone(&release);
+    let check_pattern_a = pattern_a.clone();
+    let barrier_2 = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(35));
+        assert_eq!(
+            check_p2p_a.htod_count(),
+            htod_before_fence3,
+            "Fence(3) P2P broadcast started early before prior Fence(2) drained"
+        );
+        for r in 0..8 {
+            assert_eq!(check_p2p_a.read_rank_a(r, boundary_bytes), check_pattern_a);
+        }
+        check_release_2.store(2, Ordering::Release);
+    });
     assert_eq!(
         coord
             .submit_stage_step(2, &uploads_b, false, false, Some(&buf_b))
             .unwrap(),
         Some(Fence(3))
     );
+    barrier_2.join().unwrap();
+    // Fence(2) retired into `cached_completions`, so `outstanding() == 2` while Fence(3) ran
+    // with `queued == false` (not overlapping any running GPU frame).
     assert_eq!(coord.outstanding(), 2);
     for r in 0..8 {
         assert_eq!(mock_p2p.read_rank_b(r, boundary_bytes), pattern_b);
     }
 
-    // Release Fence(2) cleanly; keep Fence(3) in flight. Once Fence(2) completes, all 7 peer threads
-    // have definitely run Fence(2)'s `submit_step` and stripped `pipeline_in_prefill_a`.
-    release.store(2, Ordering::Release);
-    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(2));
+    let c2 = poll_until(&mut coord, TEST_TIMEOUT).unwrap();
+    assert_eq!(c2.fence, Fence(2));
     assert_eq!(coord.outstanding(), 1);
     for pt in &peer_traces {
         let history = pt.submitted_uploads.lock().unwrap();
@@ -1863,8 +1889,10 @@ fn submit_stage_step_uses_single_h2d_and_p2p_tree_and_strips_boundary_upload_acr
         );
     }
 
-    // 4. Pipelining the SAME boundary buffer (`terminal_b` while Fence(3) still running) waits safely
-    //    for Fence(3) completion before P2P overwrite, preserves outstanding() == 2, and yields FIFO completions.
+    // 4. Holding Fence(3) at a barrier while submitting Fence(4) (same buffer `terminal_b`):
+    //    old bytes (`pattern_b`) stay intact across all ranks and Fence(4)'s P2P write cannot
+    //    start early until the barrier releases Fence(3); both Fence(3) and Fence(4) report
+    //    `queued == false` after draining `self.pending` (HFI-16 / HFI-22).
     let pattern_b2 = vec![0x99u8; boundary_bytes];
     let buf_b2 = Arc::new(BoundaryBuffer::from_slice(&pattern_b2).unwrap());
     let uploads_b2 = [Upload {
@@ -1872,9 +1900,24 @@ fn submit_stage_step_uses_single_h2d_and_p2p_tree_and_strips_boundary_upload_acr
         offset: 0,
         bytes: &buf_b2[..boundary_bytes],
     }];
+    let htod_before_fence4 = mock_p2p.htod_count();
+    let check_p2p_b = Arc::clone(&mock_p2p);
+    let check_pattern_b = pattern_b.clone();
     let release_trigger = Arc::clone(&release);
     let waiter = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(25));
+        thread::sleep(Duration::from_millis(35));
+        assert_eq!(
+            check_p2p_b.htod_count(),
+            htod_before_fence4,
+            "Fence(4) P2P broadcast started early before held Fence(3) completed"
+        );
+        for r in 0..8 {
+            assert_eq!(
+                check_p2p_b.read_rank_b(r, boundary_bytes),
+                check_pattern_b,
+                "old boundary bytes on rank {r} overwritten before prior frame released"
+            );
+        }
         release_trigger.store(4, Ordering::Release);
     });
     assert_eq!(
@@ -1888,8 +1931,111 @@ fn submit_stage_step_uses_single_h2d_and_p2p_tree_and_strips_boundary_upload_acr
     for r in 0..8 {
         assert_eq!(mock_p2p.read_rank_b(r, boundary_bytes), pattern_b2);
     }
-    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(3));
-    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(4));
+    let c3 = poll_until(&mut coord, TEST_TIMEOUT).unwrap();
+    assert_eq!(c3.fence, Fence(3));
+    assert!(!c3.timing.queued);
+    let c4 = poll_until(&mut coord, TEST_TIMEOUT).unwrap();
+    assert_eq!(c4.fence, Fence(4));
+    assert!(!c4.timing.queued);
     assert_eq!(coord.outstanding(), 0);
     assert!(coord.close().drained);
+}
+
+#[test]
+fn stage_b_p2p_broadcast_acquires_copy_gate_and_poisons_on_undrained_failure() {
+    use super::super::pipeline::BoundaryBuffer;
+    use super::super::pipeline::p2p::{BoundaryP2pBroadcaster, RankDeviceLayout, testing::MockP2pBackend};
+    use crate::execution::{BufferDescriptor, Dtype};
+    use crate::offload::{CopyEngineGate, OffloadPriority};
+    use std::collections::HashMap;
+
+    let boundary_bytes = 64 * 1024;
+    let mut base = super::super::tests::manifest();
+    let mut prefill = base.graphs[0].clone();
+    prefill.name = "prefill_a".to_owned();
+    prefill.kind = GraphKind::Prefill;
+    base.graphs = vec![prefill];
+    base.buffers.push(BufferDescriptor {
+        name: "pipeline_in_prefill_a".to_owned(),
+        address: 0x1000_0000,
+        nbytes: boundary_bytes,
+        dtype: Dtype::Bfloat16,
+        shape: vec![1, boundary_bytes / 2],
+        strides: vec![boundary_bytes / 2, 1],
+    });
+
+    let mock_p2p = Arc::new(MockP2pBackend::new(2, vec![Some(0), Some(0)], boundary_bytes * 2));
+    let rank_layouts: Vec<RankDeviceLayout> = (0..2)
+        .map(|r| {
+            let (addr_a, _) = mock_p2p.rank_addrs(r);
+            let mut buffers = HashMap::new();
+            buffers.insert("pipeline_in_prefill_a".to_owned(), (addr_a, boundary_bytes));
+            RankDeviceLayout {
+                rank: r,
+                context: r + 100,
+                device: r as i32,
+                numa_node: Some(0),
+                buffers,
+            }
+        })
+        .collect();
+    let broadcaster = BoundaryP2pBroadcaster::try_with_ops_and_min_bytes(
+        rank_layouts,
+        None,
+        mock_p2p.clone(),
+        16 * 1024,
+    )
+    .unwrap()
+    .unwrap();
+
+    let release = Arc::new(AtomicU64::new(10));
+    let (local, _) = FakeRankEngine::new(base.clone(), Arc::clone(&release));
+    let (peer, _) = FakeRankEngine::new(base, Arc::clone(&release));
+    let mut coord = spawn_coordinator(local, vec![peer], TEST_TIMEOUT);
+    let gate = Arc::new(CopyEngineGate::new());
+    coord.set_copy_gate(Some(Arc::clone(&gate)));
+    coord.set_p2p_broadcaster(broadcaster);
+
+    // 1. Holding a foreground offload batch blocks Stage B P2P broadcast until released (HFI-06).
+    let (held_tx, held_rx) = mpsc::channel();
+    let gate_bg = Arc::clone(&gate);
+    let p2p_check = Arc::clone(&mock_p2p);
+    let release_gate = thread::spawn(move || {
+        let offload_guard = gate_bg.enter_offload_batch(OffloadPriority::Urgent).unwrap();
+        held_tx.send(()).unwrap();
+        thread::sleep(Duration::from_millis(35));
+        assert_eq!(
+            p2p_check.htod_count(),
+            0,
+            "P2P boundary DMA started while CopyEngineGate offload batch was active"
+        );
+        drop(offload_guard);
+    });
+    held_rx.recv_timeout(TEST_TIMEOUT).unwrap();
+    let buf1 = Arc::new(BoundaryBuffer::from_slice(&vec![0x11u8; boundary_bytes]).unwrap());
+    let up1 = [Upload {
+        buffer: "pipeline_in_prefill_a",
+        offset: 0,
+        bytes: &buf1[..boundary_bytes],
+    }];
+    assert_eq!(
+        coord
+            .submit_stage_step(0, &up1, false, false, Some(&buf1))
+            .unwrap(),
+        Some(Fence(1))
+    );
+    release_gate.join().unwrap();
+    assert!(mock_p2p.htod_count() > 0);
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(1));
+
+    // 2. Undrained P2P stream failure permanently poisons CopyEngineGate and marks close undrained.
+    mock_p2p.fail_stream_sync_on_attempt(mock_p2p.synced_stream_count());
+    assert!(
+        coord
+            .submit_stage_step(0, &up1, false, false, Some(&buf1))
+            .is_err()
+    );
+    assert!(gate.is_poisoned());
+    let shutdown = coord.close();
+    assert!(!shutdown.drained);
 }

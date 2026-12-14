@@ -12,9 +12,10 @@ use std::sync::{Arc, OnceLock};
 
 use crate::{Error, ExecutionError, Result};
 
-use super::numa::{BoundaryBuffer, parse_numa_node};
+use super::numa::{BoundaryBuffer, MappedSlab, parse_numa_node};
 use super::transport::split_stripe_ranges;
 
+#[allow(dead_code)]
 pub(crate) const DEFAULT_P2P_MIN_BYTES: usize = 4 * 1024 * 1024;
 const PIPELINED_P2P_SLICES: usize = 4;
 const MIN_MULTI_SLICE_BYTES: usize = 16 * 1024;
@@ -141,10 +142,26 @@ pub(crate) fn build_broadcast_tree(
 pub(crate) enum HostRegHandle {
     Cuda(#[allow(dead_code)] crate::cuda::HostRegistration),
     #[cfg(test)]
-    Mock(#[allow(dead_code)] usize),
+    Mock(testing::MockHostReg),
 }
 
+impl std::fmt::Debug for HostRegHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cuda(_) => f.write_str("HostRegHandle::Cuda(..)"),
+            #[cfg(test)]
+            Self::Mock(mock) => f.debug_tuple("Mock").field(mock).finish(),
+        }
+    }
+}
+
+// SAFETY: `HostRegistration` owns an immutable CUDA driver host registration; unregistering
+// is safe once guarded by `MappedSlab`'s mutex/drop exclusivity.
+unsafe impl Send for HostRegHandle {}
+unsafe impl Sync for HostRegHandle {}
+
 pub(crate) trait P2pOps: Send + Sync {
+    fn ops_id(&self) -> u64;
     fn detect_numa(&self, device: i32, context: usize) -> Option<usize>;
     fn enable_peer_access(&self, src_ctx: usize, src_dev: i32, dst_ctx: usize, dst_dev: i32) -> Result<bool>;
     unsafe fn register_host(&self, context: usize, addr: usize, nbytes: usize) -> Result<HostRegHandle>;
@@ -246,31 +263,55 @@ fn load_cuda_p2p_api() -> std::result::Result<&'static CudaP2pApi, Error> {
         .map_err(|msg| Error::execution(ExecutionError::State, msg.clone()))
 }
 
-struct CtxGuard<'a> {
-    api: &'a CudaP2pApi,
+trait CtxApi {
+    fn get_current(&self, pctx: *mut Handle) -> u32;
+    fn set_current(&self, ctx: Handle) -> u32;
+    fn ctx_error(&self, what: &str, code: u32) -> Error;
+}
+
+impl CtxApi for CudaP2pApi {
+    fn get_current(&self, pctx: *mut Handle) -> u32 {
+        unsafe { (self.ctx_get_current)(pctx) }
+    }
+
+    fn set_current(&self, ctx: Handle) -> u32 {
+        unsafe { (self.ctx_set_current)(ctx) }
+    }
+
+    fn ctx_error(&self, what: &str, code: u32) -> Error {
+        cuda_err(what, code, Some(self))
+    }
+}
+
+struct CtxGuard<'a, A: CtxApi> {
+    api: &'a A,
     prev: Handle,
     active: Handle,
 }
 
-impl<'a> CtxGuard<'a> {
-    fn push(api: &'a CudaP2pApi, target_ctx: usize) -> Result<Self> {
+impl<'a, A: CtxApi> CtxGuard<'a, A> {
+    fn push(api: &'a A, target_ctx: usize) -> Result<Self> {
         let mut prev: Handle = std::ptr::null_mut();
-        let _ = unsafe { (api.ctx_get_current)(&mut prev) };
+        let rc = api.get_current(&mut prev);
+        if rc != 0 {
+            return Err(api.ctx_error("cuCtxGetCurrent", rc));
+        }
         let active = target_ctx as Handle;
         if prev != active {
-            let rc = unsafe { (api.ctx_set_current)(active) };
+            let rc = api.set_current(active);
             if rc != 0 {
-                return Err(cuda_err("cuCtxSetCurrent", rc, Some(api)));
+                return Err(api.ctx_error("cuCtxSetCurrent", rc));
             }
         }
         Ok(Self { api, prev, active })
     }
 }
 
-impl Drop for CtxGuard<'_> {
+impl<A: CtxApi> Drop for CtxGuard<'_, A> {
     fn drop(&mut self) {
-        if !self.prev.is_null() && self.prev != self.active {
-            let _ = unsafe { (self.api.ctx_set_current)(self.prev) };
+        // Restore the prior context even if it was null (`cuCtxSetCurrent(NULL)` unbinds it).
+        if self.prev != self.active {
+            let _ = self.api.set_current(self.prev);
         }
     }
 }
@@ -288,6 +329,10 @@ impl CudaP2pOps {
 }
 
 impl P2pOps for CudaP2pOps {
+    fn ops_id(&self) -> u64 {
+        0
+    }
+
     fn detect_numa(&self, device: i32, _context: usize) -> Option<usize> {
         let mut node: c_int = -1;
         if unsafe { (self.api.device_get_attribute)(&mut node, CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, device) } == 0
@@ -443,18 +488,64 @@ impl P2pOps for CudaP2pOps {
     }
 }
 
-pub(crate) fn p2p_min_bytes_from_env() -> Option<usize> {
-    if let Ok(v) = std::env::var("FLARE_STAGE_P2P")
-        && matches!(v.trim(), "0" | "false" | "FALSE" | "no" | "off")
-    {
-        return None;
+struct OwnedStream {
+    ops: Arc<dyn P2pOps>,
+    ctx: usize,
+    handle: u64,
+}
+
+impl OwnedStream {
+    fn create(ops: &Arc<dyn P2pOps>, ctx: usize) -> Result<Self> {
+        Ok(Self {
+            ops: Arc::clone(ops),
+            ctx,
+            handle: ops.create_stream(ctx)?,
+        })
     }
-    let min_bytes = std::env::var("FLARE_STAGE_P2P_MIN_BYTES")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|&v| v >= 4096)
-        .unwrap_or(DEFAULT_P2P_MIN_BYTES);
-    Some(min_bytes)
+
+    fn into_raw(mut self) -> u64 {
+        let h = self.handle;
+        self.handle = 0;
+        h
+    }
+}
+
+impl Drop for OwnedStream {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            self.ops.destroy_stream(self.ctx, self.handle);
+        }
+    }
+}
+
+struct OwnedEvent {
+    ops: Arc<dyn P2pOps>,
+    ctx: usize,
+    handle: u64,
+}
+
+impl OwnedEvent {
+    fn create(ops: &Arc<dyn P2pOps>, ctx: usize) -> Result<Self> {
+        Ok(Self {
+            ops: Arc::clone(ops),
+            ctx,
+            handle: ops.create_event(ctx)?,
+        })
+    }
+
+    fn into_raw(mut self) -> u64 {
+        let h = self.handle;
+        self.handle = 0;
+        h
+    }
+}
+
+impl Drop for OwnedEvent {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            self.ops.destroy_event(self.ctx, self.handle);
+        }
+    }
 }
 
 pub(crate) struct BoundaryP2pBroadcaster {
@@ -466,20 +557,19 @@ pub(crate) struct BoundaryP2pBroadcaster {
     edge_streams: Vec<u64>,
     h2d_events: [u64; PIPELINED_P2P_SLICES],
     edge_events: Vec<[u64; PIPELINED_P2P_SLICES]>,
-    host_regs: HashMap<usize, (u64, HostRegHandle)>,
+    undrained: bool,
 }
 
 impl BoundaryP2pBroadcaster {
     pub(crate) fn new_cuda(
         mut ranks: Vec<RankDeviceLayout>,
         preferred_numa: Option<usize>,
+        min_bytes: usize,
     ) -> Result<Option<Self>> {
-        let Some(min_bytes) = p2p_min_bytes_from_env() else {
-            return Ok(None);
-        };
-        if ranks.len() <= 1 || ranks.iter().any(|r| r.context == 0) {
+        if ranks.len() <= 1 || ranks.iter().any(|r| r.context == 0 || r.buffers.is_empty()) {
             return Ok(None);
         }
+        let min_bytes = min_bytes.max(4096);
         let ops = match CudaP2pOps::try_load() {
             Ok(ops) => Arc::new(ops),
             Err(err) => {
@@ -492,19 +582,18 @@ impl BoundaryP2pBroadcaster {
                 r.numa_node = ops.detect_numa(r.device, r.context);
             }
         }
-        let effective_numa = preferred_numa.or_else(|| {
-            super::numa::sysfs_ib_numa_node("mlx5_0")
-                .or_else(|| super::numa::sysfs_ib_numa_node("mlx5_1"))
-        });
-        Self::with_ops_and_min_bytes(ranks, effective_numa, ops, min_bytes).map(Some)
+        Self::try_with_ops_and_min_bytes(ranks, preferred_numa, ops, min_bytes)
     }
 
-    pub(crate) fn with_ops_and_min_bytes(
+    pub(crate) fn try_with_ops_and_min_bytes(
         mut ranks: Vec<RankDeviceLayout>,
         preferred_numa: Option<usize>,
         ops: Arc<dyn P2pOps>,
         min_bytes: usize,
-    ) -> Result<Self> {
+    ) -> Result<Option<Self>> {
+        if ranks.len() <= 1 || ranks.iter().any(|r| r.context == 0 || r.buffers.is_empty()) {
+            return Ok(None);
+        }
         for r in &mut ranks {
             if r.numa_node.is_none() {
                 r.numa_node = ops.detect_numa(r.device, r.context);
@@ -512,48 +601,90 @@ impl BoundaryP2pBroadcaster {
         }
         let numa_ids: Vec<Option<usize>> = ranks.iter().map(|r| r.numa_node).collect();
         let plan = build_broadcast_tree(&numa_ids, preferred_numa);
-        let root_ctx = ranks[plan.root].context;
-        let h2d_stream = ops.create_stream(root_ctx)?;
 
-        let mut h2d_events = [0u64; PIPELINED_P2P_SLICES];
-        for slot in &mut h2d_events {
-            *slot = ops.create_event(root_ctx)?;
-        }
-
-        let mut edge_streams = Vec::with_capacity(plan.edges.len());
-        let mut edge_events = Vec::with_capacity(plan.edges.len());
+        // Require direct peer access on every tree edge before creating streams or events (HFI-13).
         for edge in &plan.edges {
             let src = &ranks[edge.parent];
             let dst = &ranks[edge.child];
-            let _ = ops.enable_peer_access(src.context, src.device, dst.context, dst.device);
-            edge_streams.push(ops.create_stream(src.context)?);
-            let mut evs = [0u64; PIPELINED_P2P_SLICES];
-            for e in &mut evs {
-                *e = ops.create_event(src.context)?;
+            match ops.enable_peer_access(src.context, src.device, dst.context, dst.device) {
+                Ok(true) => {}
+                Ok(false) => {
+                    eprintln!(
+                        "info: Stage B P2P edge rank {} -> rank {} lacks direct peer access; disabling single-H2D P2P",
+                        edge.parent, edge.child
+                    );
+                    return Ok(None);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "info: Stage B P2P peer access check failed on edge rank {} -> rank {} ({err}); disabling single-H2D P2P",
+                        edge.parent, edge.child
+                    );
+                    return Ok(None);
+                }
             }
-            edge_events.push(evs);
         }
 
-        Ok(Self {
+        let root_ctx = ranks[plan.root].context;
+        let h2d_stream_guard = OwnedStream::create(&ops, root_ctx)?;
+        let mut h2d_event_guards = Vec::with_capacity(PIPELINED_P2P_SLICES);
+        for _ in 0..PIPELINED_P2P_SLICES {
+            h2d_event_guards.push(OwnedEvent::create(&ops, root_ctx)?);
+        }
+
+        let mut edge_stream_guards = Vec::with_capacity(plan.edges.len());
+        let mut edge_event_guards = Vec::with_capacity(plan.edges.len());
+        for edge in &plan.edges {
+            let src_ctx = ranks[edge.parent].context;
+            edge_stream_guards.push(OwnedStream::create(&ops, src_ctx)?);
+            let mut evs = Vec::with_capacity(PIPELINED_P2P_SLICES);
+            for _ in 0..PIPELINED_P2P_SLICES {
+                evs.push(OwnedEvent::create(&ops, src_ctx)?);
+            }
+            edge_event_guards.push(evs);
+        }
+
+        let h2d_events: [u64; PIPELINED_P2P_SLICES] = h2d_event_guards
+            .into_iter()
+            .map(OwnedEvent::into_raw)
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("fixed P2P slice count");
+        let edge_streams: Vec<u64> = edge_stream_guards
+            .into_iter()
+            .map(OwnedStream::into_raw)
+            .collect();
+        let edge_events: Vec<[u64; PIPELINED_P2P_SLICES]> = edge_event_guards
+            .into_iter()
+            .map(|evs| {
+                evs.into_iter()
+                    .map(OwnedEvent::into_raw)
+                    .collect::<Vec<_>>()
+                    .try_into()
+                    .expect("fixed P2P slice count")
+            })
+            .collect();
+
+        Ok(Some(Self {
             ranks,
             plan,
             ops,
             min_bytes,
-            h2d_stream,
+            h2d_stream: h2d_stream_guard.into_raw(),
             edge_streams,
             h2d_events,
             edge_events,
-            host_regs: HashMap::new(),
-        })
+            undrained: false,
+        }))
+    }
+
+    pub(crate) fn is_undrained(&self) -> bool {
+        self.undrained
     }
 
     #[allow(dead_code)]
     pub(crate) fn min_bytes(&self) -> usize {
         self.min_bytes
-    }
-
-    pub(crate) fn buffer_target_key(&self, buffer_name: &str) -> Option<(u64, usize)> {
-        self.ranks[0].buffers.get(buffer_name).copied()
     }
 
     pub(crate) fn can_accelerate_upload(&self, buffer_name: &str, offset: usize, len: usize) -> bool {
@@ -565,33 +696,26 @@ impl BoundaryP2pBroadcaster {
                 .all(|r| r.buffers.get(buffer_name).is_some_and(|&(_, cap)| len <= cap))
     }
 
-    fn ensure_host_registered(&mut self, buf: &BoundaryBuffer) -> Result<()> {
-        let addr = buf.as_ptr() as usize;
-        let cap = buf.len().max(1);
-        if addr == 0 {
+    fn ensure_host_registered(&self, buf: &BoundaryBuffer) -> Result<Arc<MappedSlab>> {
+        let slab = buf.slab().cloned().ok_or_else(|| {
+            Error::execution(
+                ExecutionError::State,
+                "cannot register empty BoundaryBuffer without MappedSlab for single-H2D",
+            )
+        })?;
+        if slab.capacity() == 0 || slab.as_ptr().is_null() {
             return Err(Error::execution(
                 ExecutionError::State,
-                "cannot register null BoundaryBuffer for single-H2D",
+                "cannot register zero-capacity BoundaryBuffer for single-H2D",
             ));
         }
-        let buf_gen = buf.generation();
-        if self
-            .host_regs
-            .get(&addr)
-            .is_some_and(|(cur_gen, _)| *cur_gen == buf_gen)
-        {
-            return Ok(());
-        }
-        self.host_regs.remove(&addr);
-        if self.host_regs.len() >= 8 {
-            self.host_regs.clear();
-        }
-        let page = crate::os::page_size().max(4096);
-        let aligned_len = ((cap + page - 1) / page) * page;
         let root_ctx = self.ranks[self.plan.root].context;
-        let reg = unsafe { self.ops.register_host(root_ctx, addr, aligned_len)? };
-        self.host_regs.insert(addr, (buf_gen, reg));
-        Ok(())
+        let ops_id = self.ops.ops_id();
+        let ops = &self.ops;
+        slab.ensure_host_registered(ops_id, |ptr, cap| unsafe {
+            ops.register_host(root_ctx, ptr as usize, cap)
+        })?;
+        Ok(slab)
     }
 
     pub(crate) fn broadcast_boundary(
@@ -600,7 +724,34 @@ impl BoundaryP2pBroadcaster {
         buffer_name: &str,
         len: usize,
     ) -> Result<()> {
-        self.ensure_host_registered(buf)?;
+        if self.undrained {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "Stage B P2P broadcaster has undrained asynchronous CUDA work",
+            ));
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        if len > buf.len() {
+            return Err(Error::execution(
+                ExecutionError::State,
+                format!(
+                    "P2P boundary broadcast length {len} exceeds buffer len {}",
+                    buf.len()
+                ),
+            ));
+        }
+        let slab_arc = self.ensure_host_registered(buf)?;
+        if len > slab_arc.capacity() {
+            return Err(Error::execution(
+                ExecutionError::State,
+                format!(
+                    "P2P boundary broadcast length {len} exceeds slab capacity {}",
+                    slab_arc.capacity()
+                ),
+            ));
+        }
         let dev_ptrs: Vec<u64> = self
             .ranks
             .iter()
@@ -629,54 +780,94 @@ impl BoundaryP2pBroadcaster {
         let ranges = split_stripe_ranges(len, slice_count);
         let root = self.plan.root;
         let root_ctx = self.ranks[root].context;
-        let host_base = buf.as_ptr();
+        let host_base = slab_arc.as_ptr();
 
-        let mut ready_ev = vec![0u64; self.ranks.len()];
-        for (slice_idx, range) in ranges.iter().enumerate() {
-            let off = range.start;
-            let slen = range.len();
-            if slen == 0 {
-                continue;
-            }
-            unsafe {
-                self.ops.memcpy_htod_async(
-                    root_ctx,
-                    dev_ptrs[root] + off as u64,
-                    host_base.add(off),
-                    slen,
-                    self.h2d_stream,
-                )?;
-            }
-            self.ops
-                .event_record(root_ctx, self.h2d_events[slice_idx], self.h2d_stream)?;
-            ready_ev[root] = self.h2d_events[slice_idx];
+        let mut h2d_active = false;
+        let mut edge_active = vec![false; self.plan.edges.len()];
 
-            for (edge_idx, edge) in self.plan.edges.iter().enumerate() {
-                let parent_ctx = self.ranks[edge.parent].context;
-                let child_ctx = self.ranks[edge.child].context;
-                let stream = self.edge_streams[edge_idx];
-                self.ops
-                    .stream_wait_event(parent_ctx, stream, ready_ev[edge.parent])?;
+        let enqueue_res: Result<()> = (|| {
+            let mut ready_ev = vec![0u64; self.ranks.len()];
+            for (slice_idx, range) in ranges.iter().enumerate() {
+                let off = range.start;
+                let slen = range.len();
+                if slen == 0 {
+                    continue;
+                }
+                h2d_active = true;
                 unsafe {
-                    self.ops.memcpy_peer_async(
-                        dev_ptrs[edge.child] + off as u64,
-                        child_ctx,
-                        dev_ptrs[edge.parent] + off as u64,
-                        parent_ctx,
+                    self.ops.memcpy_htod_async(
+                        root_ctx,
+                        dev_ptrs[root] + off as u64,
+                        host_base.add(off),
                         slen,
-                        stream,
+                        self.h2d_stream,
                     )?;
                 }
-                let ev = self.edge_events[edge_idx][slice_idx];
-                self.ops.event_record(parent_ctx, ev, stream)?;
-                ready_ev[edge.child] = ev;
+                self.ops
+                    .event_record(root_ctx, self.h2d_events[slice_idx], self.h2d_stream)?;
+                ready_ev[root] = self.h2d_events[slice_idx];
+
+                for (edge_idx, edge) in self.plan.edges.iter().enumerate() {
+                    let parent_ctx = self.ranks[edge.parent].context;
+                    let child_ctx = self.ranks[edge.child].context;
+                    let stream = self.edge_streams[edge_idx];
+                    edge_active[edge_idx] = true;
+                    self.ops
+                        .stream_wait_event(parent_ctx, stream, ready_ev[edge.parent])?;
+                    unsafe {
+                        self.ops.memcpy_peer_async(
+                            dev_ptrs[edge.child] + off as u64,
+                            child_ctx,
+                            dev_ptrs[edge.parent] + off as u64,
+                            parent_ctx,
+                            slen,
+                            stream,
+                        )?;
+                    }
+                    let ev = self.edge_events[edge_idx][slice_idx];
+                    self.ops.event_record(parent_ctx, ev, stream)?;
+                    ready_ev[edge.child] = ev;
+                }
+            }
+            Ok(())
+        })();
+
+        // Always synchronize every active stream without short-circuiting (HFI-02).
+        let mut all_drained = true;
+        let mut sync_err: Option<Error> = None;
+        if h2d_active
+            && let Err(err) = self.ops.stream_synchronize(root_ctx, self.h2d_stream)
+        {
+            all_drained = false;
+            sync_err = Some(err);
+        }
+        for (edge_idx, edge) in self.plan.edges.iter().enumerate() {
+            if edge_active[edge_idx]
+                && let Err(err) = self
+                    .ops
+                    .stream_synchronize(self.ranks[edge.parent].context, self.edge_streams[edge_idx])
+            {
+                all_drained = false;
+                if sync_err.is_none() {
+                    sync_err = Some(err);
+                }
             }
         }
 
-        self.ops.stream_synchronize(root_ctx, self.h2d_stream)?;
-        for (edge_idx, edge) in self.plan.edges.iter().enumerate() {
-            self.ops
-                .stream_synchronize(self.ranks[edge.parent].context, self.edge_streams[edge_idx])?;
+        if !all_drained {
+            // Active streams did not drain cleanly: keep MappedSlab, HostRegistration, streams,
+            // and events pinned through process exit so CUDA never touches freed memory (HFI-02).
+            self.undrained = true;
+            std::mem::forget(slab_arc);
+            return Err(enqueue_res
+                .err()
+                .or(sync_err)
+                .expect("undrained path must carry an error"));
+        }
+
+        enqueue_res?;
+        if let Some(err) = sync_err {
+            return Err(err);
         }
         Ok(())
     }
@@ -684,7 +875,9 @@ impl BoundaryP2pBroadcaster {
 
 impl Drop for BoundaryP2pBroadcaster {
     fn drop(&mut self) {
-        self.host_regs.clear();
+        if self.undrained {
+            return;
+        }
         for (edge_idx, edge) in self.plan.edges.iter().enumerate() {
             let ctx = self.ranks[edge.parent].context;
             for &ev in &self.edge_events[edge_idx] {
@@ -704,7 +897,44 @@ impl Drop for BoundaryP2pBroadcaster {
 pub(crate) mod testing {
     use super::*;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    static NEXT_MOCK_OPS_ID: AtomicU64 = AtomicU64::new(1);
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub(crate) enum HostRegEvent {
+        Register { addr: usize, nbytes: usize },
+        Unregister { addr: usize, nbytes: usize },
+    }
+
+    pub(crate) struct MockHostReg {
+        addr: usize,
+        nbytes: usize,
+        events: Arc<Mutex<Vec<HostRegEvent>>>,
+        unreg_count: Arc<AtomicUsize>,
+    }
+
+    impl std::fmt::Debug for MockHostReg {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("MockHostReg")
+                .field("addr", &self.addr)
+                .field("nbytes", &self.nbytes)
+                .finish()
+        }
+    }
+
+    impl Drop for MockHostReg {
+        fn drop(&mut self) {
+            self.unreg_count.fetch_add(1, Ordering::Relaxed);
+            self.events
+                .lock()
+                .unwrap()
+                .push(HostRegEvent::Unregister {
+                    addr: self.addr,
+                    nbytes: self.nbytes,
+                });
+        }
+    }
 
     struct MockState {
         next_id: u64,
@@ -713,23 +943,41 @@ pub(crate) mod testing {
         htod_owners: Vec<usize>,
         recorded_events: Vec<u64>,
         peer_hops: Vec<(usize, usize)>,
+        synced_streams: Vec<u64>,
+        destroyed_streams: Vec<u64>,
+        destroyed_events: Vec<u64>,
+        fail_peer_access_edge: Option<(usize, usize)>,
+        fail_create_stream_after: Option<usize>,
+        fail_create_event_after: Option<usize>,
+        fail_event_record_at: Option<usize>,
+        fail_stream_sync_for_stream_idx: Option<usize>,
+        created_streams: usize,
+        created_events: usize,
+        event_record_attempts: usize,
+        sync_attempts: usize,
     }
 
     pub(crate) struct MockP2pBackend {
+        ops_id: u64,
         numa_ids: Vec<Option<usize>>,
         htod_calls: AtomicUsize,
         peer_calls: AtomicUsize,
         host_regs: AtomicUsize,
+        host_unregs: Arc<AtomicUsize>,
+        host_reg_events: Arc<Mutex<Vec<HostRegEvent>>>,
         state: Mutex<MockState>,
     }
 
     impl MockP2pBackend {
         pub(crate) fn new(world_size: usize, numa_ids: Vec<Option<usize>>, buf_bytes: usize) -> Self {
             Self {
+                ops_id: NEXT_MOCK_OPS_ID.fetch_add(1, Ordering::Relaxed),
                 numa_ids,
                 htod_calls: AtomicUsize::new(0),
                 peer_calls: AtomicUsize::new(0),
                 host_regs: AtomicUsize::new(0),
+                host_unregs: Arc::new(AtomicUsize::new(0)),
+                host_reg_events: Arc::new(Mutex::new(Vec::new())),
                 state: Mutex::new(MockState {
                     next_id: 1,
                     dev_a: vec![vec![0u8; buf_bytes]; world_size],
@@ -737,6 +985,18 @@ pub(crate) mod testing {
                     htod_owners: Vec::new(),
                     recorded_events: Vec::new(),
                     peer_hops: Vec::new(),
+                    synced_streams: Vec::new(),
+                    destroyed_streams: Vec::new(),
+                    destroyed_events: Vec::new(),
+                    fail_peer_access_edge: None,
+                    fail_create_stream_after: None,
+                    fail_create_event_after: None,
+                    fail_event_record_at: None,
+                    fail_stream_sync_for_stream_idx: None,
+                    created_streams: 0,
+                    created_events: 0,
+                    event_record_attempts: 0,
+                    sync_attempts: 0,
                 }),
             }
         }
@@ -752,6 +1012,48 @@ pub(crate) mod testing {
 
         pub(crate) fn peer_copy_count(&self) -> usize {
             self.peer_calls.load(Ordering::Relaxed)
+        }
+
+        pub(crate) fn host_reg_events(&self) -> Vec<HostRegEvent> {
+            self.host_reg_events.lock().unwrap().clone()
+        }
+
+        pub(crate) fn host_unreg_count(&self) -> usize {
+            self.host_unregs.load(Ordering::Relaxed)
+        }
+
+        pub(crate) fn synced_stream_count(&self) -> usize {
+            self.state.lock().unwrap().synced_streams.len()
+        }
+
+        pub(crate) fn destroyed_counts(&self) -> (usize, usize) {
+            let s = self.state.lock().unwrap();
+            (s.destroyed_streams.len(), s.destroyed_events.len())
+        }
+
+        pub(crate) fn created_counts(&self) -> (usize, usize) {
+            let s = self.state.lock().unwrap();
+            (s.created_streams, s.created_events)
+        }
+
+        pub(crate) fn deny_peer_access(&self, src_rank: usize, dst_rank: usize) {
+            self.state.lock().unwrap().fail_peer_access_edge = Some((src_rank, dst_rank));
+        }
+
+        pub(crate) fn fail_create_stream_after(&self, count: usize) {
+            self.state.lock().unwrap().fail_create_stream_after = Some(count);
+        }
+
+        pub(crate) fn fail_create_event_after(&self, count: usize) {
+            self.state.lock().unwrap().fail_create_event_after = Some(count);
+        }
+
+        pub(crate) fn fail_event_record_on_attempt(&self, attempt: usize) {
+            self.state.lock().unwrap().fail_event_record_at = Some(attempt);
+        }
+
+        pub(crate) fn fail_stream_sync_on_attempt(&self, attempt: usize) {
+            self.state.lock().unwrap().fail_stream_sync_for_stream_idx = Some(attempt);
         }
 
         pub(crate) fn htod_owners(&self) -> Vec<usize> {
@@ -779,34 +1081,74 @@ pub(crate) mod testing {
     }
 
     impl P2pOps for MockP2pBackend {
+        fn ops_id(&self) -> u64 {
+            self.ops_id
+        }
+
         fn detect_numa(&self, device: i32, _context: usize) -> Option<usize> {
             self.numa_ids.get(device as usize).copied().flatten()
         }
 
-        fn enable_peer_access(&self, _sc: usize, _sd: i32, _dc: usize, _dd: i32) -> Result<bool> {
+        fn enable_peer_access(&self, sc: usize, _sd: i32, dc: usize, _dd: i32) -> Result<bool> {
+            let src_rank = sc.saturating_sub(100);
+            let dst_rank = dc.saturating_sub(100);
+            if self.state.lock().unwrap().fail_peer_access_edge == Some((src_rank, dst_rank)) {
+                return Ok(false);
+            }
             Ok(true)
         }
 
-        unsafe fn register_host(&self, _ctx: usize, _addr: usize, _nbytes: usize) -> Result<HostRegHandle> {
-            let id = self.host_regs.fetch_add(1, Ordering::Relaxed) + 1;
-            Ok(HostRegHandle::Mock(id))
+        unsafe fn register_host(&self, _ctx: usize, addr: usize, nbytes: usize) -> Result<HostRegHandle> {
+            self.host_regs.fetch_add(1, Ordering::Relaxed);
+            self.host_reg_events
+                .lock()
+                .unwrap()
+                .push(HostRegEvent::Register { addr, nbytes });
+            Ok(HostRegHandle::Mock(MockHostReg {
+                addr,
+                nbytes,
+                events: Arc::clone(&self.host_reg_events),
+                unreg_count: Arc::clone(&self.host_unregs),
+            }))
         }
 
         fn create_stream(&self, _context: usize) -> Result<u64> {
             let mut s = self.state.lock().unwrap();
+            if let Some(limit) = s.fail_create_stream_after
+                && s.created_streams >= limit
+            {
+                return Err(Error::execution(
+                    ExecutionError::State,
+                    "simulated create_stream failure",
+                ));
+            }
+            s.created_streams += 1;
             s.next_id += 1;
             Ok(s.next_id)
         }
 
-        fn destroy_stream(&self, _context: usize, _stream: u64) {}
+        fn destroy_stream(&self, _context: usize, stream: u64) {
+            self.state.lock().unwrap().destroyed_streams.push(stream);
+        }
 
         fn create_event(&self, _context: usize) -> Result<u64> {
             let mut s = self.state.lock().unwrap();
+            if let Some(limit) = s.fail_create_event_after
+                && s.created_events >= limit
+            {
+                return Err(Error::execution(
+                    ExecutionError::State,
+                    "simulated create_event failure",
+                ));
+            }
+            s.created_events += 1;
             s.next_id += 1;
             Ok(s.next_id)
         }
 
-        fn destroy_event(&self, _context: usize, _event: u64) {}
+        fn destroy_event(&self, _context: usize, event: u64) {
+            self.state.lock().unwrap().destroyed_events.push(event);
+        }
 
         unsafe fn memcpy_htod_async(
             &self,
@@ -848,7 +1190,16 @@ pub(crate) mod testing {
         }
 
         fn event_record(&self, _ctx: usize, event: u64, _stream: u64) -> Result<()> {
-            self.state.lock().unwrap().recorded_events.push(event);
+            let mut s = self.state.lock().unwrap();
+            let attempt = s.event_record_attempts;
+            s.event_record_attempts += 1;
+            if s.fail_event_record_at == Some(attempt) {
+                return Err(Error::execution(
+                    ExecutionError::State,
+                    "simulated event_record failure",
+                ));
+            }
+            s.recorded_events.push(event);
             Ok(())
         }
 
@@ -861,9 +1212,36 @@ pub(crate) mod testing {
             Ok(())
         }
 
-        fn stream_synchronize(&self, _ctx: usize, _stream: u64) -> Result<()> {
+        fn stream_synchronize(&self, _ctx: usize, stream: u64) -> Result<()> {
+            let mut s = self.state.lock().unwrap();
+            let attempt = s.sync_attempts;
+            s.sync_attempts += 1;
+            s.synced_streams.push(stream);
+            if s.fail_stream_sync_for_stream_idx == Some(attempt) {
+                return Err(Error::execution(
+                    ExecutionError::State,
+                    "simulated stream_synchronize failure",
+                ));
+            }
             Ok(())
         }
+    }
+
+    fn mock_layouts(ops: &MockP2pBackend, world: usize, cap: usize) -> Vec<RankDeviceLayout> {
+        (0..world)
+            .map(|rank| {
+                let (ptr_a, _) = ops.rank_addrs(rank);
+                let mut buffers = HashMap::new();
+                buffers.insert("a".to_string(), (ptr_a, cap));
+                RankDeviceLayout {
+                    rank,
+                    context: 100 + rank,
+                    device: rank as i32,
+                    numa_node: None,
+                    buffers,
+                }
+            })
+            .collect()
     }
 
     #[test]
@@ -889,5 +1267,224 @@ pub(crate) mod testing {
                 e.child
             );
         }
+    }
+
+    #[test]
+    fn host_registration_tracks_mapped_capacity_and_unregisters_before_growth() {
+        let page = crate::os::page_size().max(4096);
+        let ops = Arc::new(MockP2pBackend::new(2, vec![Some(0), Some(0)], page * 32));
+        let mut broadcaster = BoundaryP2pBroadcaster::try_with_ops_and_min_bytes(
+            mock_layouts(&ops, 2, page * 32),
+            None,
+            Arc::clone(&ops) as Arc<dyn P2pOps>,
+            512,
+        )
+        .unwrap()
+        .expect("P2P enabled");
+
+        let mut buf = BoundaryBuffer::new(None);
+        buf.copy_from_slice(&vec![0x11u8; 512]).unwrap();
+        let cap1 = buf.capacity();
+        assert!(cap1 >= page);
+        let addr1 = buf.as_ptr() as usize;
+
+        broadcaster.broadcast_boundary(&buf, "a", 512).unwrap();
+        assert_eq!(
+            ops.host_reg_events(),
+            vec![HostRegEvent::Register {
+                addr: addr1,
+                nbytes: cap1
+            }]
+        );
+
+        // Growing payload within the same mapping reuses the full-capacity registration.
+        buf.copy_from_slice(&vec![0x22u8; page]).unwrap();
+        assert_eq!(buf.as_ptr() as usize, addr1);
+        assert_eq!(buf.capacity(), cap1);
+        broadcaster.broadcast_boundary(&buf, "a", page).unwrap();
+        assert_eq!(
+            ops.host_reg_events(),
+            vec![HostRegEvent::Register {
+                addr: addr1,
+                nbytes: cap1
+            }]
+        );
+
+        // Growing beyond `cap1` drops the old MappedSlab -> unregisters `addr1` BEFORE `addr2`
+        // is registered.
+        let grown_len = page * 16;
+        buf.copy_from_slice(&vec![0x33u8; grown_len]).unwrap();
+        let addr2 = buf.as_ptr() as usize;
+        let cap2 = buf.capacity();
+        assert!(cap2 >= grown_len);
+        assert_eq!(
+            ops.host_reg_events(),
+            vec![
+                HostRegEvent::Register {
+                    addr: addr1,
+                    nbytes: cap1
+                },
+                HostRegEvent::Unregister {
+                    addr: addr1,
+                    nbytes: cap1
+                },
+            ]
+        );
+
+        broadcaster.broadcast_boundary(&buf, "a", grown_len).unwrap();
+        assert_eq!(ops.read_rank_a(1, grown_len), vec![0x33u8; grown_len]);
+        assert_eq!(
+            ops.host_reg_events(),
+            vec![
+                HostRegEvent::Register {
+                    addr: addr1,
+                    nbytes: cap1
+                },
+                HostRegEvent::Unregister {
+                    addr: addr1,
+                    nbytes: cap1
+                },
+                HostRegEvent::Register {
+                    addr: addr2,
+                    nbytes: cap2
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn partial_error_drains_all_active_streams_and_sync_failure_pins_slab_and_handles() {
+        let ops = Arc::new(MockP2pBackend::new(4, vec![Some(0); 4], 8192));
+        // Slice 0 enqueues H2D + 3 edges; fail on edge 1's event_record so H2D and edges 0..=1
+        // already accepted GPU work. Also fail stream sync on attempt 1 so streams are undrained.
+        ops.fail_event_record_on_attempt(2);
+        ops.fail_stream_sync_on_attempt(1);
+
+        let mut broadcaster = BoundaryP2pBroadcaster::try_with_ops_and_min_bytes(
+            mock_layouts(&ops, 4, 8192),
+            None,
+            Arc::clone(&ops) as Arc<dyn P2pOps>,
+            512,
+        )
+        .unwrap()
+        .expect("P2P enabled");
+
+        let buf = BoundaryBuffer::from_slice(&vec![0x5a; 4096]).unwrap();
+        let err = broadcaster
+            .broadcast_boundary(&buf, "a", 4096)
+            .expect_err("partial GPU enqueue/sync failure must error");
+        assert!(err.to_string().contains("simulated"), "unexpected: {err}");
+        assert!(broadcaster.is_undrained());
+        // H2D stream + edge 0 + edge 1 were all synchronized without short-circuiting.
+        assert_eq!(ops.synced_stream_count(), 3);
+
+        // Even after both `buf` and `broadcaster` drop, host registration, streams, and events
+        // remain retained until process exit so CUDA cannot touch freed state.
+        drop(buf);
+        drop(broadcaster);
+        assert_eq!(ops.host_unreg_count(), 0);
+        assert_eq!(ops.destroyed_counts(), (0, 0));
+    }
+
+    #[test]
+    fn denied_peer_access_and_partial_stream_init_do_not_leak_handles() {
+        // 1. Peer access failure cleanly disables P2P with zero created streams/events.
+        let ops_no_peer = Arc::new(MockP2pBackend::new(4, vec![Some(0); 4], 4096));
+        ops_no_peer.deny_peer_access(0, 2);
+        assert!(
+            BoundaryP2pBroadcaster::try_with_ops_and_min_bytes(
+                mock_layouts(&ops_no_peer, 4, 4096),
+                None,
+                Arc::clone(&ops_no_peer) as Arc<dyn P2pOps>,
+                512,
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(ops_no_peer.created_counts(), (0, 0));
+
+        // 2. Partial stream creation error destroys all prior streams/events via RAII guards.
+        let ops_fail_stream = Arc::new(MockP2pBackend::new(4, vec![Some(0); 4], 4096));
+        ops_fail_stream.fail_create_stream_after(2);
+        assert!(
+            BoundaryP2pBroadcaster::try_with_ops_and_min_bytes(
+                mock_layouts(&ops_fail_stream, 4, 4096),
+                None,
+                Arc::clone(&ops_fail_stream) as Arc<dyn P2pOps>,
+                512,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            ops_fail_stream.created_counts(),
+            ops_fail_stream.destroyed_counts()
+        );
+
+        // 3. Partial event creation error destroys all prior streams/events via RAII guards.
+        let ops_fail_event = Arc::new(MockP2pBackend::new(4, vec![Some(0); 4], 4096));
+        ops_fail_event.fail_create_event_after(5);
+        assert!(
+            BoundaryP2pBroadcaster::try_with_ops_and_min_bytes(
+                mock_layouts(&ops_fail_event, 4, 4096),
+                None,
+                Arc::clone(&ops_fail_event) as Arc<dyn P2pOps>,
+                512,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            ops_fail_event.created_counts(),
+            ops_fail_event.destroyed_counts()
+        );
+    }
+
+    #[test]
+    fn ctx_guard_restores_null_and_nonnull_prior_contexts() {
+        use std::cell::{Cell, RefCell};
+        struct FakeCtxApi {
+            current: Cell<Handle>,
+            calls: RefCell<Vec<usize>>,
+        }
+        impl CtxApi for FakeCtxApi {
+            fn get_current(&self, pctx: *mut Handle) -> u32 {
+                unsafe { *pctx = self.current.get() };
+                0
+            }
+            fn set_current(&self, ctx: Handle) -> u32 {
+                self.current.set(ctx);
+                self.calls.borrow_mut().push(ctx as usize);
+                0
+            }
+            fn ctx_error(&self, what: &str, code: u32) -> Error {
+                cuda_err(what, code, None)
+            }
+        }
+
+        let api = FakeCtxApi {
+            current: Cell::new(std::ptr::null_mut()),
+            calls: RefCell::new(Vec::new()),
+        };
+        {
+            let _g = CtxGuard::push(&api, 0x1234).unwrap();
+            assert_eq!(api.current.get() as usize, 0x1234);
+        }
+        assert!(api.current.get().is_null());
+        assert_eq!(*api.calls.borrow(), vec![0x1234, 0]);
+
+        api.calls.borrow_mut().clear();
+        api.current.set(0x5678 as Handle);
+        {
+            let _g = CtxGuard::push(&api, 0x1234).unwrap();
+            assert_eq!(api.current.get() as usize, 0x1234);
+        }
+        assert_eq!(api.current.get() as usize, 0x5678);
+        assert_eq!(*api.calls.borrow(), vec![0x1234, 0x5678]);
+
+        // Matching target context is a no-op on both push and drop.
+        api.calls.borrow_mut().clear();
+        {
+            let _g = CtxGuard::push(&api, 0x5678).unwrap();
+        }
+        assert!(api.calls.borrow().is_empty());
     }
 }

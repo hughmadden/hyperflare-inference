@@ -986,6 +986,8 @@ fn handshake_rejects_secret_mismatch_replay_and_schema_or_tier_mismatches() {
             split_from: None,
             connect_addr: addr,
             extra_connect_addrs: Vec::new(),
+            rdma: StageRdmaConfig::default(),
+            p2p: StageP2pConfig::default(),
             secret: other_secret(),
             metadata: down_meta.clone(),
         },
@@ -1322,6 +1324,8 @@ fn run_generation(overlap: bool) {
             split_from: None,
             connect_addr: addr,
             extra_connect_addrs: Vec::new(),
+            rdma: StageRdmaConfig::default(),
+            p2p: StageP2pConfig::default(),
             secret: test_secret(),
             metadata: down_meta,
         },
@@ -1583,6 +1587,8 @@ fn exercise_migration_failure(fail_local: bool) {
             split_from: None,
             connect_addr: addr,
             extra_connect_addrs: Vec::new(),
+            rdma: StageRdmaConfig::default(),
+            p2p: StageP2pConfig::default(),
             secret: test_secret(),
             metadata: down_meta,
         },
@@ -1683,6 +1689,8 @@ fn upstream_device_error_poisons_downstream_and_halts_step() {
             split_from: None,
             connect_addr: addr,
             extra_connect_addrs: Vec::new(),
+            rdma: StageRdmaConfig::default(),
+            p2p: StageP2pConfig::default(),
             secret: test_secret(),
             metadata: down_meta,
         },
@@ -1722,39 +1730,69 @@ fn protocol_overflow_replay_out_of_order_and_eof_fail_closed() {
     let up_meta = test_metadata("up-core", Some(8));
     let down_meta = test_metadata("down-core", Some(8));
 
+    let session_key = [0x5au8; 32];
     // Helper to build a raw STEP_REQ header for decode_and_validate_step_header tests.
-    let build_step_header =
-        |seq: u64, graph_index: u32, graph_name: &str, uploads: &[(&str, u64, u64)]| -> Vec<u8> {
-            let mut h = Vec::new();
-            h.extend_from_slice(&seq.to_le_bytes());
-            h.extend_from_slice(&graph_index.to_le_bytes());
-            h.extend_from_slice(&(graph_name.len() as u32).to_le_bytes());
-            h.extend_from_slice(graph_name.as_bytes());
-            h.extend_from_slice(&(uploads.len() as u32).to_le_bytes());
-            for &(name, offset, len) in uploads {
-                h.extend_from_slice(&(name.len() as u32).to_le_bytes());
-                h.extend_from_slice(name.as_bytes());
-                h.extend_from_slice(&offset.to_le_bytes());
-                h.extend_from_slice(&len.to_le_bytes());
-            }
-            h
-        };
+    let build_step_header = |seq: u64,
+                             graph_index: u32,
+                             graph_name: &str,
+                             uploads: &[(&str, u64, u64)],
+                             dst_slot: Option<u8>|
+     -> Vec<u8> {
+        let mut h = Vec::new();
+        h.extend_from_slice(&seq.to_le_bytes());
+        h.extend_from_slice(&graph_index.to_le_bytes());
+        h.extend_from_slice(&(graph_name.len() as u32).to_le_bytes());
+        h.extend_from_slice(graph_name.as_bytes());
+        h.extend_from_slice(&(uploads.len() as u32).to_le_bytes());
+        for &(name, offset, len) in uploads {
+            h.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            h.extend_from_slice(name.as_bytes());
+            h.extend_from_slice(&offset.to_le_bytes());
+            h.extend_from_slice(&len.to_le_bytes());
+        }
+        if let Some(slot) = dst_slot {
+            h.push(1);
+            h.push(slot);
+        } else {
+            h.push(0);
+        }
+        let mac = super::protocol::hmac_blake2b_256_bytes(
+            &session_key,
+            b"flare-stage-step-req-v1",
+            &[&h],
+        );
+        h.extend_from_slice(&mac);
+        h
+    };
 
     // Out-of-order / replayed sequence rejected.
-    let bad_seq = build_step_header(2, G_INIT as u32, "init", &[("tokens", 0, 16)]);
-    assert!(decode_and_validate_step_header(&bad_seq, 1, &up).is_err());
+    let bad_seq = build_step_header(2, G_INIT as u32, "init", &[("tokens", 0, 16)], None);
+    assert!(decode_and_validate_step_header(&bad_seq, &session_key, 1, &up).is_err());
+
+    // Tampered destination slot or wrong session key rejected before accepting request (HFI-07).
+    let mut signed_slot = build_step_header(1, G_INIT as u32, "init", &[("tokens", 0, 16)], Some(1));
+    assert_eq!(
+        decode_and_validate_step_header(&signed_slot, &session_key, 1, &up)
+            .unwrap()
+            .dst_slot,
+        Some(1)
+    );
+    assert!(decode_and_validate_step_header(&signed_slot, &[0x7bu8; 32], 1, &up).is_err());
+    let tamper_idx = signed_slot.len() - 33;
+    signed_slot[tamper_idx] = 2; // tamper slot byte after signing
+    assert!(decode_and_validate_step_header(&signed_slot, &session_key, 1, &up).is_err());
 
     // Graph name mismatch rejected.
-    let bad_name = build_step_header(1, G_INIT as u32, "restore", &[("tokens", 0, 16)]);
-    assert!(decode_and_validate_step_header(&bad_name, 1, &up).is_err());
+    let bad_name = build_step_header(1, G_INIT as u32, "restore", &[("tokens", 0, 16)], None);
+    assert!(decode_and_validate_step_header(&bad_name, &session_key, 1, &up).is_err());
 
     // Reserved input override rejected.
-    let reserved = build_step_header(1, G_INIT as u32, "init", &[("frame_index", 0, 4)]);
-    assert!(decode_and_validate_step_header(&reserved, 1, &up).is_err());
+    let reserved = build_step_header(1, G_INIT as u32, "init", &[("frame_index", 0, 4)], None);
+    assert!(decode_and_validate_step_header(&reserved, &session_key, 1, &up).is_err());
 
     // Offset + length overflow rejected.
-    let overflow = build_step_header(1, G_INIT as u32, "init", &[("tokens", u64::MAX - 4, 8)]);
-    assert!(decode_and_validate_step_header(&overflow, 1, &up).is_err());
+    let overflow = build_step_header(1, G_INIT as u32, "init", &[("tokens", u64::MAX - 4, 8)], None);
+    assert!(decode_and_validate_step_header(&overflow, &session_key, 1, &up).is_err());
 
     // Overlapping spans within the same buffer rejected.
     let overlap = build_step_header(
@@ -1762,19 +1800,21 @@ fn protocol_overflow_replay_out_of_order_and_eof_fail_closed() {
         G_INIT as u32,
         "init",
         &[("tokens", 0, 16), ("tokens", 8, 16)],
+        None,
     );
-    assert!(decode_and_validate_step_header(&overlap, 1, &up).is_err());
+    assert!(decode_and_validate_step_header(&overlap, &session_key, 1, &up).is_err());
 
     // Decode without pipeline_pending rejected; Prefill with pipeline_pending rejected.
-    let no_pend = build_step_header(1, G_DECODE as u32, "decode_b4", &[("tokens", 0, 16)]);
-    assert!(decode_and_validate_step_header(&no_pend, 1, &up).is_err());
+    let no_pend = build_step_header(1, G_DECODE as u32, "decode_b4", &[("tokens", 0, 16)], None);
+    assert!(decode_and_validate_step_header(&no_pend, &session_key, 1, &up).is_err());
     let stray_pend = build_step_header(
         1,
         G_PREFILL as u32,
         "prefill_b1_t64",
         &[("pipeline_pending", 0, (MAX_ACTIVE * 8) as u64)],
+        None,
     );
-    assert!(decode_and_validate_step_header(&stray_pend, 1, &up).is_err());
+    assert!(decode_and_validate_step_header(&stray_pend, &session_key, 1, &up).is_err());
 
     // KV migration decode rejects duplicate destination pages and out-of-range page IDs.
     let mut bad_mig = Vec::new();
@@ -1983,6 +2023,8 @@ fn run_disjoint_decode(with_prefill: bool) {
     let mut client = StageClient::connect(backend, &StageDownstreamConfig {
         connect_addr: addr,
         extra_connect_addrs: Vec::new(),
+        rdma: StageRdmaConfig::default(),
+        p2p: StageP2pConfig::default(),
         secret: test_secret(),
         metadata: test_metadata("down-core", Some(8)),
         decode_batch: Some(1),
@@ -2194,6 +2236,49 @@ fn stage_timing_propagates_upstream_gpu_and_wire_durations() {
     assert_eq!(timing.boundary_bytes, size);
     assert!(timing.wire_ns > 0);
     peer.join().unwrap();
+
+    // HFI-21: Target buffer allocation/mlock/page-fault delay inside `BoundaryTarget::as_mut_for_write`
+    // MUST happen before the `wire_ns` clock starts.
+    struct SlowAllocTarget {
+        inner: Vec<u8>,
+        alloc_delay: Duration,
+    }
+    impl protocol::BoundaryTarget for SlowAllocTarget {
+        fn as_mut_for_write(&mut self, data_len: usize) -> Result<&mut [u8]> {
+            thread::sleep(self.alloc_delay);
+            protocol::BoundaryTarget::as_mut_for_write(&mut self.inner, data_len)
+        }
+        #[cfg(feature = "roce")]
+        fn as_boundary_buffer_mut(&mut self) -> Option<&mut super::numa::BoundaryBuffer> {
+            None
+        }
+    }
+    let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let peer2 = thread::spawn(move || {
+        let mut tx = StageChannel::new(listener2.accept().unwrap().0).unwrap();
+        let data = BufferReadback {
+            buffer_name: "pipeline_out_test".into(),
+            dtype: Dtype::Bfloat16,
+            shape: vec![size / 2],
+            bytes: vec![0x5b; size],
+        };
+        tx.send_step_ok_with_gpu(1, 0, 1000, 500, Some(&data)).unwrap();
+    });
+    let mut rx2 = StageChannel::new(TcpStream::connect(addr2).unwrap()).unwrap();
+    let mut slow_target = SlowAllocTarget {
+        inner: Vec::new(),
+        alloc_delay: Duration::from_millis(80),
+    };
+    let t2 = rx2
+        .recv_step_ok(1, 0, Some(&spec), &mut slow_target)
+        .unwrap();
+    assert!(
+        t2.wire_ns < 40_000_000,
+        "wire_ns ({}) included 80ms buffer allocation time",
+        t2.wire_ns
+    );
+    peer2.join().unwrap();
 }
 
 #[test]
@@ -2264,10 +2349,12 @@ fn dual_rail_tcp_transfers_large_payload_in_parallel_and_fails_closed() {
     let summary_up = StageSummary::from_manifest(&up, StageRole::Upstream, &up_meta).unwrap();
     let server_handle = thread::spawn(move || {
         let backend = MockBackend::new("A", up, up_outcomes, up_steps, Default::default());
+        let rdma_cfg = StageRdmaConfig::default();
         serve_upstream_on_listeners(
             backend,
             primary_listener,
             vec![extra_listener],
+            &rdma_cfg,
             &test_secret(),
             &summary_up,
             &stop_srv,
@@ -2290,6 +2377,8 @@ fn dual_rail_tcp_transfers_large_payload_in_parallel_and_fails_closed() {
             split_from: None,
             connect_addr: addr0,
             extra_connect_addrs: vec![addr1],
+            rdma: StageRdmaConfig::default(),
+            p2p: StageP2pConfig::default(),
             secret: test_secret(),
             metadata: down_meta.clone(),
         },
@@ -2306,9 +2395,22 @@ fn dual_rail_tcp_transfers_large_payload_in_parallel_and_fails_closed() {
     let prefill_timing = client.last_stage_timing().unwrap();
     assert_eq!(prefill_timing.boundary_bytes, boundary_bytes);
     assert!(prefill_timing.wire_ns > 0);
+    let (_tx_prefill, rx_prefill) = client.tcp_rail_transfer_counts().unwrap();
+    assert_eq!(
+        rx_prefill,
+        vec![(boundary_bytes / 2) as u64, (boundary_bytes / 2) as u64],
+        "above-threshold boundary must split evenly across both TCP rails (HFI-20)"
+    );
     assert_eq!(client.poll().unwrap().unwrap().fence, f1);
 
     let f2 = client.submit_step(G_DECODE, &uploads, false, false).unwrap().unwrap();
+    let decode_bytes = (MAX_ACTIVE * 64 * 2) as u64;
+    let (_tx_decode, rx_decode) = client.tcp_rail_transfer_counts().unwrap();
+    assert_eq!(
+        rx_decode,
+        vec![(boundary_bytes / 2) as u64 + decode_bytes, (boundary_bytes / 2) as u64],
+        "below-threshold decode boundary must use rail 0 only with 0 bytes on rail 1 (HFI-20)"
+    );
     assert_eq!(client.poll().unwrap().unwrap().fence, f2);
 
     assert!(client.close().error.is_none());
@@ -2331,7 +2433,8 @@ fn dual_rail_tcp_transfers_large_payload_in_parallel_and_fails_closed() {
     let summary2 = StageSummary::from_manifest(&up2, StageRole::Upstream, &up_meta).unwrap();
     let srv2 = thread::spawn(move || {
         let backend = MockBackend::new("A", up2, Default::default(), Default::default(), Default::default());
-        serve_upstream_on_listeners(backend, l0, vec![l1], &test_secret(), &summary2, &stop2)
+        let rdma_cfg = StageRdmaConfig::default();
+        serve_upstream_on_listeners(backend, l0, vec![l1], &rdma_cfg, &test_secret(), &summary2, &stop2)
     });
     let down_b2 = MockBackend::new("B", down2, Default::default(), Default::default(), Default::default());
     let mismatch_err = StageClient::connect(
@@ -2343,6 +2446,8 @@ fn dual_rail_tcp_transfers_large_payload_in_parallel_and_fails_closed() {
             split_from: None,
             connect_addr: a0,
             extra_connect_addrs: Vec::new(),
+            rdma: StageRdmaConfig::default(),
+            p2p: StageP2pConfig::default(),
             secret: test_secret(),
             metadata: down_meta,
         },
@@ -2365,6 +2470,10 @@ fn roce_dual_rail_transfers_boundary_with_imm_and_pre_registered_mrs() {
     let up_meta = test_metadata("up-core", None);
     let down_meta = test_metadata("down-core", None);
     let fabric = Arc::new(MockStageRdmaFabric::dual_rail_rocev2());
+    let rdma_on = StageRdmaConfig {
+        mode: StageRdmaMode::On,
+        ..Default::default()
+    };
 
     let l0 = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr0 = l0.local_addr().unwrap();
@@ -2406,12 +2515,14 @@ fn roce_dual_rail_transfers_boundary_with_imm_and_pre_registered_mrs() {
     let stop_srv = Arc::clone(&stop);
     let summary_up = StageSummary::from_manifest(&up, StageRole::Upstream, &up_meta).unwrap();
     let fabric_srv = Arc::clone(&fabric);
+    let rdma_srv = rdma_on.clone();
     let server_handle = thread::spawn(move || {
         let backend = MockBackend::new("A", up, up_outcomes, Default::default(), Default::default());
         serve_upstream_with_rdma(
             backend,
             l0,
             Vec::new(),
+            &rdma_srv,
             &test_secret(),
             &summary_up,
             &stop_srv,
@@ -2436,6 +2547,8 @@ fn roce_dual_rail_transfers_boundary_with_imm_and_pre_registered_mrs() {
             split_from: None,
             connect_addr: addr0,
             extra_connect_addrs: Vec::new(),
+            rdma: rdma_on,
+            p2p: StageP2pConfig::default(),
             secret: test_secret(),
             metadata: down_meta,
         },
@@ -2483,6 +2596,10 @@ fn roce_falls_back_cleanly_to_striped_tcp_when_hca_unavailable() {
     let up_meta = test_metadata("up-core", None);
     let down_meta = test_metadata("down-core", None);
     let fabric = Arc::new(MockStageRdmaFabric::unavailable());
+    let rdma_on = StageRdmaConfig {
+        mode: StageRdmaMode::On,
+        ..Default::default()
+    };
 
     let l0 = TcpListener::bind("127.0.0.1:0").unwrap();
     let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2508,12 +2625,14 @@ fn roce_falls_back_cleanly_to_striped_tcp_when_hca_unavailable() {
     let stop_srv = Arc::clone(&stop);
     let summary_up = StageSummary::from_manifest(&up, StageRole::Upstream, &up_meta).unwrap();
     let fabric_srv = Arc::clone(&fabric);
+    let rdma_srv = rdma_on.clone();
     let server_handle = thread::spawn(move || {
         let backend = MockBackend::new("A", up, up_outcomes, Default::default(), Default::default());
         serve_upstream_with_rdma(
             backend,
             l0,
             vec![l1],
+            &rdma_srv,
             &test_secret(),
             &summary_up,
             &stop_srv,
@@ -2538,6 +2657,8 @@ fn roce_falls_back_cleanly_to_striped_tcp_when_hca_unavailable() {
             split_from: None,
             connect_addr: a0,
             extra_connect_addrs: vec![a1],
+            rdma: rdma_on,
+            p2p: StageP2pConfig::default(),
             secret: test_secret(),
             metadata: down_meta,
         },
@@ -2557,4 +2678,165 @@ fn roce_falls_back_cleanly_to_striped_tcp_when_hca_unavailable() {
         recorded[0].uploads.iter().find(|u| u.0 == "pipeline_in_prefill_b1_t64").unwrap().2,
         expected
     );
+}
+
+#[cfg(feature = "roce")]
+#[test]
+fn roce_slot_slabs_survive_client_drop_until_retained_channel_drops_and_report_teardown_failure() {
+    use super::rdma::testing::MockStageRdmaFabric;
+    let prefill_elems = 256 * 1024;
+    let (up, down) = pipeline_manifests(prefill_elems, 64, 1024, None);
+    let up_meta = test_metadata("up-core", None);
+    let down_meta = test_metadata("down-core", None);
+    let fabric_up = Arc::new(MockStageRdmaFabric::dual_rail_rocev2());
+    let fabric_down = Arc::new(MockStageRdmaFabric::dual_rail_rocev2());
+    // Downstream `connect_qp` fails locally on rail 2 after upstream created RDMA TX: confirm
+    // end-to-end TCP fallback agrees via DATA_SETUP_CONFIRM and drops upstream TX handles too!
+    fabric_down.fail_connect_qp_after(1);
+    let rdma_on = StageRdmaConfig {
+        mode: StageRdmaMode::On,
+        ..Default::default()
+    };
+
+    let l0 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a0 = l0.local_addr().unwrap();
+    let payload: Vec<u8> = (0..(prefill_elems * 2)).map(|i| ((i * 13) & 0xff) as u8).collect();
+    let expected = payload.clone();
+    let up_outcomes = Arc::new(Mutex::new(VecDeque::new()));
+    let mut r1 = empty_records();
+    r1[0] = active_record(1, Fence(1), 0, -1);
+    up_outcomes.lock().unwrap().push_back(MockOutcome {
+        records: r1,
+        outputs: vec![BufferReadback {
+            buffer_name: "pipeline_out_prefill_b1_t64".into(),
+            dtype: Dtype::Bfloat16,
+            shape: vec![1, prefill_elems],
+            bytes: payload,
+        }],
+    });
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let summary_up = StageSummary::from_manifest(&up, StageRole::Upstream, &up_meta).unwrap();
+    let f_up_srv = Arc::clone(&fabric_up);
+    let rdma_srv = rdma_on.clone();
+    let srv = thread::spawn(move || {
+        let backend = MockBackend::new("A", up, up_outcomes, Default::default(), Default::default());
+        serve_upstream_with_rdma(
+            backend,
+            l0,
+            Vec::new(),
+            &rdma_srv,
+            &test_secret(),
+            &summary_up,
+            &stop_srv,
+            f_up_srv,
+        )
+    });
+
+    let down_steps = Arc::new(Mutex::new(Vec::new()));
+    let down_backend = MockBackend::new(
+        "B",
+        down.clone(),
+        Arc::new(Mutex::new(VecDeque::new())),
+        Arc::clone(&down_steps),
+        Default::default(),
+    );
+    let mut client = StageClient::connect_with_rdma(
+        down_backend,
+        &StageDownstreamConfig {
+            decode_batch: None,
+            prefill_slice: None,
+            migration_pages: None,
+            split_from: None,
+            connect_addr: a0,
+            extra_connect_addrs: Vec::new(),
+            rdma: rdma_on.clone(),
+            p2p: StageP2pConfig::default(),
+            secret: test_secret(),
+            metadata: down_meta.clone(),
+        },
+        fabric_down.clone(),
+    )
+    .unwrap();
+    // Downstream `connect_qp` failed locally -> both sides dropped speculative RDMA slabs/QPs and fell back to TCP.
+    assert_eq!(fabric_down.active_handles(), (0, 0, 0));
+    assert_eq!(fabric_up.active_handles(), (0, 0, 0));
+    let f1 = client
+        .submit_step(G_PREFILL, &[Upload { buffer: "tokens", offset: 0, bytes: &[2u8; 16] }], false, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(client.poll().unwrap().unwrap().fence, f1);
+    assert!(client.close().error.is_none());
+    assert!(srv.join().unwrap().error.is_none());
+    assert_eq!(
+        down_steps.lock().unwrap()[0]
+            .uploads
+            .iter()
+            .find(|u| u.0 == "pipeline_in_prefill_b1_t64")
+            .unwrap()
+            .2,
+        expected
+    );
+
+    // Part 2 (HFI-04 / HFI-11): Dropping StageClient while an external holder (like PeerStore)
+    // still holds `Rc<RefCell<StageChannel>>` keeps RDMA slabs alive until channel drops; and
+    // if dereg_mr fails at teardown, close() reports drained=false and retains slabs.
+    let fabric_hfi04 = Arc::new(MockStageRdmaFabric::dual_rail_rocev2());
+    let l_hfi04 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a_hfi04 = l_hfi04.local_addr().unwrap();
+    let (up2, down2) = pipeline_manifests(prefill_elems, 64, 1024, None);
+    let summary_up2 = StageSummary::from_manifest(&up2, StageRole::Upstream, &up_meta).unwrap();
+    let f_hfi04_srv = Arc::clone(&fabric_hfi04);
+    let stop_hfi04 = Arc::new(AtomicBool::new(false));
+    let stop_hfi04_srv = Arc::clone(&stop_hfi04);
+    let rdma_srv2 = rdma_on.clone();
+    let srv2 = thread::spawn(move || {
+        let backend = MockBackend::new("A", up2, Default::default(), Default::default(), Default::default());
+        serve_upstream_with_rdma(
+            backend,
+            l_hfi04,
+            Vec::new(),
+            &rdma_srv2,
+            &test_secret(),
+            &summary_up2,
+            &stop_hfi04_srv,
+            f_hfi04_srv,
+        )
+    });
+    let down_b2 = MockBackend::new("B", down2, Default::default(), Default::default(), Default::default());
+    let mut client2 = StageClient::connect_with_rdma(
+        down_b2,
+        &StageDownstreamConfig {
+            decode_batch: None,
+            prefill_slice: None,
+            migration_pages: None,
+            split_from: None,
+            connect_addr: a_hfi04,
+            extra_connect_addrs: Vec::new(),
+            rdma: rdma_on,
+            p2p: StageP2pConfig::default(),
+            secret: test_secret(),
+            metadata: down_meta,
+        },
+        fabric_hfi04.clone(),
+    )
+    .unwrap();
+    let retained_channel = client2.channel_clone();
+    let slab0_weak = client2.boundary_slab_weak(0).unwrap();
+    fabric_hfi04.set_fail_dereg_mr(true);
+    let shutdown2 = client2.close();
+    assert!(!shutdown2.drained, "dereg_mr failure must mark close undrained (HFI-11)");
+    drop(client2);
+    assert!(
+        slab0_weak.upgrade().is_some(),
+        "unconfirmed dereg_mr + retained channel must keep MappedSlab mapped (HFI-04/11)"
+    );
+    drop(retained_channel);
+    assert!(
+        slab0_weak.upgrade().is_some(),
+        "unconfirmed dereg_mr keeps MappedSlab leaked even after channel drops"
+    );
+    stop_hfi04.store(true, Ordering::Relaxed);
+    let _ = srv2.join().unwrap();
 }

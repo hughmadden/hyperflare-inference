@@ -11,9 +11,15 @@ use std::{
     path::PathBuf,
 };
 
-use clap::{Args, Parser, Subcommand, builder::PossibleValuesParser, builder::TypedValueParser};
+use clap::{
+    Args, Parser, Subcommand, ValueEnum, builder::PossibleValuesParser, builder::TypedValueParser,
+};
 use flare_helios::{
     engram::Storage,
+    execution::pipeline::{
+        DEFAULT_STAGE_P2P_MIN_BYTES, DEFAULT_STAGE_RDMA_MIN_BYTES, MAX_BOUNDARY_BYTES,
+        StageP2pConfig, StageRdmaConfig, StageRdmaMode,
+    },
     offload::{
         KvCompression, PoolOptions, PrefixCacheOffload, parse_drain_on_shutdown, parse_max_age,
         parse_pool_address, parse_size,
@@ -914,6 +920,51 @@ pub enum TrustCommand {
     },
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum StageRdmaModeArg {
+    Auto,
+    On,
+    Off,
+}
+
+impl From<StageRdmaModeArg> for StageRdmaMode {
+    fn from(mode: StageRdmaModeArg) -> Self {
+        match mode {
+            StageRdmaModeArg::Auto => Self::Auto,
+            StageRdmaModeArg::On => Self::On,
+            StageRdmaModeArg::Off => Self::Off,
+        }
+    }
+}
+
+fn parse_stage_rdma_dev(value: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err("stage RDMA device name must not be empty".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_stage_min_bytes(value: &str, flag: &str) -> Result<usize, String> {
+    let bytes = parse_size(value).map_err(|e| e.to_string())?;
+    let limit = usize::try_from(bytes)
+        .map_err(|_| format!("{flag} value {bytes} exceeds host address space"))?;
+    if !(4096..=MAX_BOUNDARY_BYTES).contains(&limit) {
+        return Err(format!(
+            "{flag} must be between 4096 and {MAX_BOUNDARY_BYTES} bytes, got {limit}"
+        ));
+    }
+    Ok(limit)
+}
+
+pub(crate) fn parse_stage_rdma_min_bytes(value: &str) -> Result<usize, String> {
+    parse_stage_min_bytes(value, "--stage-rdma-min-bytes")
+}
+
+pub(crate) fn parse_stage_p2p_min_bytes(value: &str) -> Result<usize, String> {
+    parse_stage_min_bytes(value, "--stage-p2p-min-bytes")
+}
+
 #[derive(Debug, Args, Default)]
 pub struct StageOptions {
     /// Serve the first layer range on one or more comma-separated private TCP addresses (control + optional striped data rails), without HTTP.
@@ -924,6 +975,44 @@ pub struct StageOptions {
     #[arg(long, value_name = "IP:PORT[,IP:PORT,...]", help_heading = "Layer pipeline",
         requires_all = ["stage_key_file", "stage_peer_identity"])]
     pub stage_connect: Option<String>,
+    /// RoCEv2 RDMA boundary transport mode (`auto` skips loopback-only endpoints, `on` forces RDMA discovery, `off` forces TCP).
+    #[arg(long, value_enum, value_name = "MODE", help_heading = "Layer pipeline")]
+    pub stage_rdma: Option<StageRdmaModeArg>,
+    /// Restrict stage RoCEv2 discovery to comma-separated InfiniBand HCA names (e.g. `mlx5_0,mlx5_1`).
+    #[arg(
+        long,
+        value_name = "DEV[,DEV,...]",
+        value_delimiter = ',',
+        value_parser = parse_stage_rdma_dev,
+        help_heading = "Layer pipeline"
+    )]
+    pub stage_rdma_devs: Vec<String>,
+    /// Minimum boundary payload bytes to send over RoCEv2 RDMA instead of TCP (e.g. `128K`, `1M`).
+    #[arg(
+        long,
+        value_name = "BYTES",
+        value_parser = parse_stage_rdma_min_bytes,
+        help_heading = "Layer pipeline"
+    )]
+    pub stage_rdma_min_bytes: Option<usize>,
+    /// Disable downstream Stage B single-H2D CUDA P2P broadcast and keep per-rank uploads.
+    #[arg(
+        long,
+        help_heading = "Layer pipeline",
+        requires = "stage_connect",
+        conflicts_with = "stage_listen"
+    )]
+    pub no_stage_p2p: bool,
+    /// Minimum boundary payload bytes to accelerate with downstream Stage B single-H2D P2P broadcast.
+    #[arg(
+        long,
+        value_name = "BYTES",
+        value_parser = parse_stage_p2p_min_bytes,
+        help_heading = "Layer pipeline",
+        requires = "stage_connect",
+        conflicts_with_all = ["stage_listen", "no_stage_p2p"]
+    )]
+    pub stage_p2p_min_bytes: Option<usize>,
     /// Overlap independent decode batches of at most N requests on a paired core.
     #[arg(
         long,
@@ -966,6 +1055,37 @@ pub struct StageOptions {
     /// Require this signed model identity on the other end of the link.
     #[arg(long, value_name = "HEX", help_heading = "Layer pipeline")]
     pub stage_peer_identity: Option<String>,
+}
+
+impl StageOptions {
+    pub fn has_any_non_role_option(&self) -> bool {
+        self.stage_key_file.is_some()
+            || self.stage_peer_identity.is_some()
+            || self.stage_rdma.is_some()
+            || !self.stage_rdma_devs.is_empty()
+            || self.stage_rdma_min_bytes.is_some()
+            || self.no_stage_p2p
+            || self.stage_p2p_min_bytes.is_some()
+    }
+
+    pub fn rdma_config(&self) -> StageRdmaConfig {
+        StageRdmaConfig {
+            mode: self.stage_rdma.map_or(StageRdmaMode::Auto, Into::into),
+            devs: self.stage_rdma_devs.clone(),
+            min_bytes: self
+                .stage_rdma_min_bytes
+                .unwrap_or(DEFAULT_STAGE_RDMA_MIN_BYTES),
+        }
+    }
+
+    pub fn p2p_config(&self) -> StageP2pConfig {
+        StageP2pConfig {
+            enabled: !self.no_stage_p2p,
+            min_bytes: self
+                .stage_p2p_min_bytes
+                .unwrap_or(DEFAULT_STAGE_P2P_MIN_BYTES),
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -1448,7 +1568,15 @@ impl Run {
     }
 
     pub fn load_options(&self) -> LoadOptions {
-        self.serving.load_options(self.rank)
+        let mut options = self.serving.load_options(self.rank);
+        if self.stage.stage_listen.is_some() || self.stage.stage_connect.is_some() {
+            options
+                .stage_peer_identity
+                .clone_from(&self.stage.stage_peer_identity);
+            options.stage_rdma = Some(self.stage.rdma_config());
+            options.stage_b_p2p = self.stage.stage_connect.is_some() && self.stage.p2p_config().enabled;
+        }
+        options
     }
 }
 
@@ -1636,6 +1764,8 @@ impl ServingOptions {
             },
             device_labels: (!self.gpus.is_empty()).then(|| self.gpus.clone()),
             stage_peer_identity: None,
+            stage_rdma: None,
+            stage_b_p2p: false,
             prefix_cache: PrefixCacheOffload {
                 compression: self.lossless_kv_compression.unwrap_or_default(),
                 memory_bytes: self.prefix_cache_memory,
@@ -1973,6 +2103,149 @@ mod tests {
             args.extend(["--stage-connect", "127.0.0.1:18099", "--stage-listen", "127.0.0.1:18099"]);
             assert!(Cli::try_parse_from(&args).is_err());
         }
+
+        // Verify explicit stage RDMA and Stage B P2P flags replace ambient FLARE_STAGE_* env vars.
+        let rdma_up = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--stage-listen",
+            "10.210.0.119:19924,10.210.1.119:19925",
+            "--stage-key-file",
+            "/tmp/stage.key",
+            "--stage-peer-identity",
+            "deadbeef",
+            "--stage-rdma",
+            "on",
+            "--stage-rdma-devs",
+            "mlx5_0,mlx5_1",
+            "--stage-rdma-min-bytes",
+            "256K",
+        ]);
+        assert_eq!(
+            rdma_up.stage.rdma_config(),
+            StageRdmaConfig {
+                mode: StageRdmaMode::On,
+                devs: vec!["mlx5_0".to_string(), "mlx5_1".to_string()],
+                min_bytes: 256 * 1024,
+            }
+        );
+        let up_opts = rdma_up.load_options();
+        assert_eq!(up_opts.stage_rdma, Some(rdma_up.stage.rdma_config()));
+        assert!(!up_opts.stage_b_p2p);
+
+        let p2p_down = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--stage-connect",
+            "10.210.0.119:19924",
+            "--stage-key-file",
+            "/tmp/stage.key",
+            "--stage-peer-identity",
+            "deadbeef",
+            "--stage-rdma",
+            "off",
+            "--stage-p2p-min-bytes",
+            "8M",
+        ]);
+        assert_eq!(
+            p2p_down.stage.rdma_config(),
+            StageRdmaConfig {
+                mode: StageRdmaMode::Off,
+                devs: Vec::new(),
+                min_bytes: DEFAULT_STAGE_RDMA_MIN_BYTES,
+            }
+        );
+        assert_eq!(
+            p2p_down.stage.p2p_config(),
+            StageP2pConfig {
+                enabled: true,
+                min_bytes: 8 * 1024 * 1024,
+            }
+        );
+        assert!(p2p_down.load_options().stage_b_p2p);
+
+        let no_p2p_down = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--stage-connect",
+            "10.210.0.119:19924",
+            "--stage-key-file",
+            "/tmp/stage.key",
+            "--stage-peer-identity",
+            "deadbeef",
+            "--no-stage-p2p",
+        ]);
+        assert!(!no_p2p_down.stage.p2p_config().enabled);
+        assert!(!no_p2p_down.load_options().stage_b_p2p);
+
+        // Reject invalid thresholds, empty dev names, listen+P2P flags, and conflicting P2P flags.
+        assert!(
+            Cli::try_parse_from([
+                "flare",
+                "run",
+                "model.safetensors",
+                "--stage-listen",
+                "10.210.0.119:19924",
+                "--stage-key-file",
+                "/tmp/stage.key",
+                "--stage-peer-identity",
+                "deadbeef",
+                "--stage-rdma-min-bytes",
+                "1024",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "flare",
+                "run",
+                "model.safetensors",
+                "--stage-listen",
+                "10.210.0.119:19924",
+                "--stage-key-file",
+                "/tmp/stage.key",
+                "--stage-peer-identity",
+                "deadbeef",
+                "--stage-rdma-devs",
+                "mlx5_0,,mlx5_1",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "flare",
+                "run",
+                "model.safetensors",
+                "--stage-listen",
+                "10.210.0.119:19924",
+                "--stage-key-file",
+                "/tmp/stage.key",
+                "--stage-peer-identity",
+                "deadbeef",
+                "--no-stage-p2p",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "flare",
+                "run",
+                "model.safetensors",
+                "--stage-connect",
+                "10.210.0.119:19924",
+                "--stage-key-file",
+                "/tmp/stage.key",
+                "--stage-peer-identity",
+                "deadbeef",
+                "--no-stage-p2p",
+                "--stage-p2p-min-bytes",
+                "8M",
+            ])
+            .is_err()
+        );
     }
 
     #[test]

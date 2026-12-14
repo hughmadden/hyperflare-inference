@@ -278,8 +278,15 @@ impl RankExecutor {
                     .as_ref()
                     .and_then(|binding| binding.copy_gate());
                 let connected = super::pipeline::connect_downstream(&manifest, &config)?;
-                let local =
-                    unsafe { super::pipeline::LocalRankBackend::new(manifest, peer_manifests)? };
+                let receive_nic_numa = connected.receive_numa_node();
+                let local = unsafe {
+                    super::pipeline::LocalRankBackend::new_stage_b(
+                        manifest,
+                        peer_manifests,
+                        config.p2p,
+                        receive_nic_numa,
+                    )?
+                };
                 let client = super::pipeline::StageClient::from_connected(local, connected);
                 return Ok(Self {
                     inner: RankExecutorInner::Pipeline(Box::new(client)),

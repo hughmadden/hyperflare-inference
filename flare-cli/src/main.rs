@@ -216,7 +216,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if paired && (!args.hosts.is_empty() || args.rank.is_some() || args.rendezvous.is_some()) {
         return Err("each pipeline stage must use a local rank group".into());
     }
-    if !paired && (stage.stage_key_file.is_some() || stage.stage_peer_identity.is_some()) {
+    if !paired && stage.has_any_non_role_option() {
         return Err("stage options require --stage-listen or --stage-connect".into());
     }
     let bind = args.bind_address();
@@ -334,9 +334,13 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         cluster::require_transport()?;
     }
     let mut options = args.load_options();
-    options
-        .stage_peer_identity
-        .clone_from(&stage.stage_peer_identity);
+    if paired {
+        options
+            .stage_peer_identity
+            .clone_from(&stage.stage_peer_identity);
+        options.stage_rdma = Some(stage.rdma_config());
+        options.stage_b_p2p = stage.stage_connect.is_some() && stage.p2p_config().enabled;
+    }
     if paired && options.prefix_cache.pool.is_some() {
         return Err("a pipeline stage requires local prefix tiers".into());
     }
@@ -894,9 +898,11 @@ fn serve_local(
     stage: cli::StageOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use flare_helios::execution::pipeline::{
-        StageDownstreamConfig, StageSecret, StageUpstreamConfig, parse_stage_addrs_with_extra,
+        StageDownstreamConfig, StageSecret, StageUpstreamConfig, parse_stage_addrs,
     };
     let mut downstream = None;
+    let rdma = stage.rdma_config();
+    let p2p = stage.p2p_config();
     if let Some(path) = stage.stage_key_file {
         let metadata = stage_metadata_from_config(&config)?;
         let local = metadata
@@ -908,13 +914,13 @@ fn serve_local(
             .as_deref()
             .ok_or("missing peer identity")?;
         let secret = StageSecret::load_file(&path)?;
-        let env_rails = std::env::var("FLARE_STAGE_RAILS").ok();
         if let Some(addr) = stage.stage_listen {
-            let mut addrs = parse_stage_addrs_with_extra(&addr, env_rails.as_deref(), false)?;
+            let mut addrs = parse_stage_addrs(&addr, false)?;
             let listen_addr = addrs.remove(0);
             let upstream = StageUpstreamConfig {
                 listen_addr,
                 extra_listen_addrs: addrs,
+                rdma,
                 secret: secret.for_pair(local, peer)?,
                 metadata,
             };
@@ -958,11 +964,13 @@ fn serve_local(
                 None => Ok(()),
             };
         } else if let Some(addr) = stage.stage_connect {
-            let mut addrs = parse_stage_addrs_with_extra(&addr, env_rails.as_deref(), false)?;
+            let mut addrs = parse_stage_addrs(&addr, false)?;
             let connect_addr = addrs.remove(0);
             downstream = Some(StageDownstreamConfig {
                 connect_addr,
                 extra_connect_addrs: addrs,
+                rdma,
+                p2p,
                 decode_batch: stage.stage_decode_batch.map(std::num::NonZeroUsize::get),
                 prefill_slice: stage.stage_prefill_slice,
                 migration_pages: stage.stage_migration_pages,

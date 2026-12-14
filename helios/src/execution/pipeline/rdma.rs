@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -23,29 +23,38 @@ use crate::execution::roce_proxy::verbs::{
 };
 use crate::Result;
 
-use super::numa::{BoundaryBuffer, sysfs_ib_numa_node};
+use super::numa::{
+    BoundaryBuffer, MappedSlab, ip_in_subnet, resolve_net_iface_entries, sysfs_ib_numa_node,
+};
 use super::protocol::{
-    MAX_STAGE_RAILS, STEP_TIMEOUT, SliceReader, is_allowed_stage_ip, stage_err, write_u32,
-    write_u64,
+    MAX_BOUNDARY_BYTES, MAX_STAGE_RAILS, STEP_TIMEOUT, SliceReader, StageRdmaConfig,
+    StageRdmaMode, constant_time_eq, hmac_blake2b_256_bytes, is_allowed_stage_ip, stage_err,
+    write_u32, write_u64,
 };
 use super::transport::split_stripe_ranges;
 
-pub(super) const DEFAULT_RDMA_MIN_BYTES: usize = 128 * 1024;
+#[cfg(test)]
+pub(super) const DEFAULT_RDMA_MIN_BYTES: usize = super::protocol::DEFAULT_STAGE_RDMA_MIN_BYTES;
 const ROCE_PORT: u8 = 1;
 const PREFERRED_ROCE_GID_INDEX: u8 = 3;
 const INITIAL_RECV_WR_DEPTH: usize = 16;
 const MAX_RDMA_SEND_WR: u32 = 64;
 const MAX_RDMA_RECV_WR: u32 = 32;
 const RDMA_CHUNK_FALLBACK_BYTES: usize = 32 * 1024 * 1024;
+const RDMA_HOST_HEADROOM_BYTES: usize = 64 * 1024 * 1024;
 const IBV_LINK_LAYER_ETHERNET: u8 = 2;
 const IBV_WR_RDMA_WRITE_WITH_IMM: u32 = 1;
+const IBV_WC_RDMA_WRITE: u32 = 1;
 const IBV_WC_RECV_RDMA_WITH_IMM: u32 = 129;
 
-#[repr(C)]
+#[repr(C, align(8))]
 #[derive(Clone, Copy)]
 struct IbvGid {
     raw: [u8; 16],
 }
+
+const _: () = assert!(std::mem::size_of::<IbvGid>() == 16);
+const _: () = assert!(std::mem::align_of::<IbvGid>() >= 8);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -128,9 +137,9 @@ pub(crate) trait RdmaFabric: Send + Sync {
     /// # Safety
     /// Caller guarantees `addr..addr+len` stays mapped and unmodified in location until `dereg_mr`.
     unsafe fn reg_mr(&self, hca_id: u64, addr: *mut u8, len: usize) -> Result<RdmaMrInfo>;
-    fn dereg_mr(&self, hca_id: u64, mr_id: u64);
+    fn dereg_mr(&self, hca_id: u64, mr_id: u64) -> Result<()>;
     fn create_cq(&self, hca_id: u64, cqe: i32) -> Result<u64>;
-    fn destroy_cq(&self, hca_id: u64, cq_id: u64);
+    fn destroy_cq(&self, hca_id: u64, cq_id: u64) -> Result<()>;
     fn create_qp(
         &self,
         hca_id: u64,
@@ -150,8 +159,8 @@ pub(crate) trait RdmaFabric: Send + Sync {
         dlid: u16,
         dgid: [u8; 16],
     ) -> Result<()>;
-    fn destroy_qp(&self, qp_id: u64);
-    fn close_hca(&self, hca_id: u64);
+    fn destroy_qp(&self, qp_id: u64) -> Result<()>;
+    fn close_hca(&self, hca_id: u64) -> Result<()>;
     fn post_recv_empty(&self, qp_id: u64, wr_id: u64) -> Result<()>;
     fn post_rdma_write_imm(
         &self,
@@ -257,14 +266,92 @@ fn gid_ipv4(gid: &[u8; 16]) -> Option<Ipv4Addr> {
     }
 }
 
+fn gid_to_ip(gid: &[u8; 16]) -> IpAddr {
+    if let Some(v4) = gid_ipv4(gid) {
+        IpAddr::V4(v4)
+    } else {
+        IpAddr::V6(Ipv6Addr::from(*gid))
+    }
+}
+
 fn is_valid_roce_gid(gid: &[u8; 16]) -> bool {
-    if gid.iter().all(|&b| b == 0) {
+    let v6 = Ipv6Addr::from(*gid);
+    if v6.is_unspecified() || v6.is_loopback() {
         return false;
     }
     if let Some(v4) = gid_ipv4(gid) {
-        return !v4.is_unspecified() && is_allowed_stage_ip(IpAddr::V4(v4));
+        return !v4.is_unspecified()
+            && !v4.is_loopback()
+            && is_allowed_stage_ip(IpAddr::V4(v4));
     }
-    true
+    is_allowed_stage_ip(IpAddr::V6(v6))
+}
+
+#[derive(Clone, Debug)]
+enum StageSubnetScope {
+    Unconstrained,
+    Ifaces(Vec<(IpAddr, IpAddr)>),
+    EndpointPrefixes(Vec<IpAddr>),
+}
+
+impl StageSubnetScope {
+    fn from_stage_ips(configured_ips: &[IpAddr]) -> Self {
+        let active: Vec<IpAddr> = configured_ips
+            .iter()
+            .copied()
+            .filter(|ip| !ip.is_loopback() && !ip.is_unspecified() && is_allowed_stage_ip(*ip))
+            .collect();
+        if active.is_empty() {
+            return Self::Unconstrained;
+        }
+        let entries = resolve_net_iface_entries();
+        let mut ifaces = Vec::new();
+        for (_name, iface_ip, mask) in entries {
+            if iface_ip.is_loopback() || !is_allowed_stage_ip(iface_ip) {
+                continue;
+            }
+            if let Some(mask) = mask
+                && active
+                    .iter()
+                    .any(|&ep| ep == iface_ip || ip_in_subnet(ep, iface_ip, mask))
+            {
+                ifaces.push((iface_ip, mask));
+            }
+        }
+        if !ifaces.is_empty() {
+            Self::Ifaces(ifaces)
+        } else {
+            Self::EndpointPrefixes(active)
+        }
+    }
+
+    fn allows_gid(&self, gid: &[u8; 16]) -> bool {
+        if !is_valid_roce_gid(gid) {
+            return false;
+        }
+        let ip = gid_to_ip(gid);
+        match self {
+            Self::Unconstrained => true,
+            Self::Ifaces(subnets) => subnets
+                .iter()
+                .any(|&(iface_ip, mask)| ip_in_subnet(ip, iface_ip, mask)),
+            Self::EndpointPrefixes(eps) => eps.iter().any(|&ep| match (ip, ep) {
+                (IpAddr::V4(a), IpAddr::V4(b)) => a.octets()[0..3] == b.octets()[0..3],
+                (IpAddr::V6(a), IpAddr::V6(b)) => a.octets()[0..8] == b.octets()[0..8],
+                _ => false,
+            }),
+        }
+    }
+}
+
+fn filter_hcas_for_stage(
+    hcas: Vec<DiscoveredHca>,
+    configured_stage_ips: &[IpAddr],
+) -> Vec<DiscoveredHca> {
+    let scope = StageSubnetScope::from_stage_ips(configured_stage_ips);
+    hcas.into_iter()
+        .filter(|hca| scope.allows_gid(&hca.gid))
+        .collect()
 }
 
 fn sysfs_gid_is_rocev2(dev_name: &str, port: u8, idx: usize) -> bool {
@@ -441,11 +528,21 @@ impl RdmaFabric for LiveRdmaFabric {
         })
     }
 
-    fn dereg_mr(&self, _hca_id: u64, mr_id: u64) {
-        let mr = self.handles.lock().unwrap().mrs.remove(&mr_id);
-        if let (Some(mr), Ok(api)) = (mr, ensure_stage_verbs()) {
-            unsafe { (api.dereg_mr)(mr) };
+    fn dereg_mr(&self, _hca_id: u64, mr_id: u64) -> Result<()> {
+        let mr = {
+            let reg = self.handles.lock().unwrap();
+            reg.mrs.get(&mr_id).copied()
+        };
+        let Some(mr) = mr else {
+            return Ok(());
+        };
+        let api = ensure_stage_verbs()?;
+        let rc = unsafe { (api.dereg_mr)(mr) };
+        if rc != 0 {
+            return Err(stage_err(format!("ibv_dereg_mr failed with rc={rc}")));
         }
+        self.handles.lock().unwrap().mrs.remove(&mr_id);
+        Ok(())
     }
 
     fn create_cq(&self, hca_id: u64, cqe: i32) -> Result<u64> {
@@ -470,11 +567,21 @@ impl RdmaFabric for LiveRdmaFabric {
         Ok(cq_id)
     }
 
-    fn destroy_cq(&self, _hca_id: u64, cq_id: u64) {
-        let cq = self.handles.lock().unwrap().cqs.remove(&cq_id);
-        if let (Some(cq), Ok(api)) = (cq, ensure_stage_verbs()) {
-            unsafe { (api.destroy_cq)(cq) };
+    fn destroy_cq(&self, _hca_id: u64, cq_id: u64) -> Result<()> {
+        let cq = {
+            let reg = self.handles.lock().unwrap();
+            reg.cqs.get(&cq_id).copied()
+        };
+        let Some(cq) = cq else {
+            return Ok(());
+        };
+        let api = ensure_stage_verbs()?;
+        let rc = unsafe { (api.destroy_cq)(cq) };
+        if rc != 0 {
+            return Err(stage_err(format!("ibv_destroy_cq failed with rc={rc}")));
         }
+        self.handles.lock().unwrap().cqs.remove(&cq_id);
+        Ok(())
     }
 
     fn create_qp(
@@ -635,21 +742,44 @@ impl RdmaFabric for LiveRdmaFabric {
         Ok(())
     }
 
-    fn destroy_qp(&self, qp_id: u64) {
-        let qp = self.handles.lock().unwrap().qps.remove(&qp_id);
-        if let (Some(qp), Ok(api)) = (qp, ensure_stage_verbs()) {
-            unsafe { (api.destroy_qp)(qp) };
+    fn destroy_qp(&self, qp_id: u64) -> Result<()> {
+        let qp = {
+            let reg = self.handles.lock().unwrap();
+            reg.qps.get(&qp_id).copied()
+        };
+        let Some(qp) = qp else {
+            return Ok(());
+        };
+        let api = ensure_stage_verbs()?;
+        let rc = unsafe { (api.destroy_qp)(qp) };
+        if rc != 0 {
+            return Err(stage_err(format!("ibv_destroy_qp failed with rc={rc}")));
         }
+        self.handles.lock().unwrap().qps.remove(&qp_id);
+        Ok(())
     }
 
-    fn close_hca(&self, hca_id: u64) {
-        let slot = self.handles.lock().unwrap().hcas.remove(&hca_id);
-        if let (Some(slot), Ok(api)) = (slot, ensure_stage_verbs()) {
-            unsafe {
-                (api.dealloc_pd)(slot.pd);
-                (api.close_device)(slot.ctx);
-            }
+    fn close_hca(&self, hca_id: u64) -> Result<()> {
+        let slot = {
+            let reg = self.handles.lock().unwrap();
+            reg.hcas.get(&hca_id).map(|s| (s.ctx, s.pd))
+        };
+        let Some((ctx, pd)) = slot else {
+            return Ok(());
+        };
+        let api = ensure_stage_verbs()?;
+        let pd_rc = unsafe { (api.dealloc_pd)(pd) };
+        if pd_rc != 0 {
+            return Err(stage_err(format!("ibv_dealloc_pd failed with rc={pd_rc}")));
         }
+        let dev_rc = unsafe { (api.close_device)(ctx) };
+        if dev_rc != 0 {
+            return Err(stage_err(format!(
+                "ibv_close_device failed with rc={dev_rc}"
+            )));
+        }
+        self.handles.lock().unwrap().hcas.remove(&hca_id);
+        Ok(())
     }
 
     fn post_recv_empty(&self, qp_id: u64, wr_id: u64) -> Result<()> {
@@ -827,6 +957,9 @@ struct PairedRailReply {
 }
 
 fn subnet_match_score(a: &[u8; 16], b: &[u8; 16]) -> u8 {
+    if !is_valid_roce_gid(a) || !is_valid_roce_gid(b) {
+        return 0;
+    }
     match (gid_ipv4(a), gid_ipv4(b)) {
         (Some(va), Some(vb)) => {
             let ao = va.octets();
@@ -836,49 +969,59 @@ fn subnet_match_score(a: &[u8; 16], b: &[u8; 16]) -> u8 {
             } else if ao[0..2] == bo[0..2] {
                 2
             } else {
-                1
+                0
             }
         }
-        _ => {
+        (None, None) => {
             if a[0..8] == b[0..8] {
                 2
             } else {
-                1
+                0
             }
         }
+        _ => 0,
     }
 }
 
-pub(crate) fn rdma_disabled_by_env(connect_addrs: &[SocketAddr]) -> bool {
-    if let Ok(v) = std::env::var("FLARE_STAGE_RDMA")
-        && matches!(v.trim(), "0" | "false" | "FALSE" | "no" | "off")
-    {
+pub(crate) fn rdma_enabled_for_endpoints(config: &StageRdmaConfig, addrs: &[IpAddr]) -> bool {
+    match config.mode {
+        StageRdmaMode::Off => false,
+        StageRdmaMode::On => true,
+        StageRdmaMode::Auto => !addrs
+            .iter()
+            .all(|ip| ip.is_loopback() || ip.is_unspecified()),
+    }
+}
+
+fn host_ram_allows_rdma_slabs_with_meminfo(
+    slab_bytes: usize,
+    slab_count: usize,
+    meminfo: Option<&str>,
+    total_ram: u64,
+) -> bool {
+    let Some(needed) = slab_bytes.checked_mul(slab_count) else {
+        return false;
+    };
+    if needed == 0 {
         return true;
     }
-    let force_loopback = std::env::var("FLARE_STAGE_RDMA")
-        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "on"));
-    !force_loopback && connect_addrs.iter().all(|a| a.ip().is_loopback())
+    let Some(raw) = meminfo else {
+        return true;
+    };
+    let Ok(avail) = flare_selene::offload::available_memory(raw, total_ram as usize) else {
+        return true;
+    };
+    let headroom = RDMA_HOST_HEADROOM_BYTES.min(avail / 4) as u64;
+    (needed as u64).saturating_add(headroom) <= avail as u64
 }
 
-fn rdma_dev_hints() -> Vec<String> {
-    std::env::var("FLARE_STAGE_RDMA_DEVS")
-        .ok()
-        .map(|v| {
-            v.split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-pub(crate) fn rdma_min_bytes_from_env() -> usize {
-    std::env::var("FLARE_STAGE_RDMA_MIN_BYTES")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|&v| v >= 4096)
-        .unwrap_or(DEFAULT_RDMA_MIN_BYTES)
+fn rdma_fits_host_memory(slab_bytes: usize, slab_count: usize) -> bool {
+    #[cfg(target_os = "linux")]
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok();
+    #[cfg(not(target_os = "linux"))]
+    let meminfo: Option<String> = None;
+    let total = crate::os::total_host_memory().unwrap_or(0) as u64;
+    host_ram_allows_rdma_slabs_with_meminfo(slab_bytes, slab_count, meminfo.as_deref(), total)
 }
 
 fn write_fixed_str(dst: &mut Vec<u8>, s: &str) {
@@ -896,8 +1039,24 @@ fn read_short_str(reader: &mut SliceReader<'_>) -> Result<String> {
         .map_err(|_| stage_err("invalid UTF-8 in RDMA setup frame"))
 }
 
-fn encode_rdma_offer(min_bytes: usize, offers: &[RailOffer]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 + offers.len() * 112);
+fn validate_wire_lid(lid: u32) -> Result<u16> {
+    u16::try_from(lid).map_err(|_| stage_err(format!("RDMA wire LID {lid} exceeds u16::MAX")))
+}
+
+fn validate_wire_mtu(mtu: u32) -> Result<u32> {
+    if !(1..=5).contains(&mtu) {
+        return Err(stage_err(format!("invalid RDMA MTU enum {mtu}")));
+    }
+    Ok(mtu)
+}
+
+fn encode_rdma_offer(
+    session_key: &[u8; 32],
+    client_challenge: &[u8; 32],
+    min_bytes: usize,
+    offers: &[RailOffer],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + offers.len() * 112 + 32);
     out.push(1u8); // offer active flag
     write_u64(&mut out, min_bytes as u64);
     out.push(offers.len() as u8);
@@ -914,19 +1073,54 @@ fn encode_rdma_offer(min_bytes: usize, offers: &[RailOffer]) -> Vec<u8> {
             write_u64(&mut out, slot.cap as u64);
         }
     }
+    let mac = hmac_blake2b_256_bytes(
+        session_key,
+        b"flare-stage-rdma-offer-v1",
+        &[client_challenge, &out],
+    );
+    out.extend_from_slice(&mac);
     out
 }
 
-fn decode_rdma_offer(bytes: &[u8]) -> Result<Option<(usize, Vec<RailOffer>)>> {
+fn decode_rdma_offer(
+    session_key: &[u8; 32],
+    client_challenge: &[u8; 32],
+    bytes: &[u8],
+) -> Result<Option<(usize, Vec<RailOffer>)>> {
     if bytes.is_empty() {
         return Ok(None);
     }
-    let mut reader = SliceReader::new(bytes);
-    if reader.read_u8()? == 0 {
-        reader.finish()?;
-        return Ok(None);
+    if bytes.len() < 32 {
+        return Err(stage_err("truncated RDMA offer payload"));
+    }
+    let (payload, rx_mac) = bytes.split_at(bytes.len() - 32);
+    let rx_arr: &[u8; 32] = rx_mac
+        .try_into()
+        .map_err(|_| stage_err("invalid RDMA offer MAC length"))?;
+    let expected_mac = hmac_blake2b_256_bytes(
+        session_key,
+        b"flare-stage-rdma-offer-v1",
+        &[client_challenge, payload],
+    );
+    if !constant_time_eq(rx_arr, &expected_mac) {
+        return Err(stage_err("RDMA offer descriptor authentication failed"));
+    }
+    let mut reader = SliceReader::new(payload);
+    let active = reader.read_u8()?;
+    match active {
+        0 => {
+            reader.finish()?;
+            return Ok(None);
+        }
+        1 => {}
+        other => return Err(stage_err(format!("invalid RDMA offer flag {other}"))),
     }
     let min_bytes = reader.read_usize()?;
+    if !(4096..=MAX_BOUNDARY_BYTES).contains(&min_bytes) {
+        return Err(stage_err(format!(
+            "RDMA offer min_bytes {min_bytes} out of range 4096..={MAX_BOUNDARY_BYTES}"
+        )));
+    }
     let count = reader.read_u8()? as usize;
     if count > MAX_STAGE_RAILS {
         return Err(stage_err("RDMA rail offer exceeds MAX_STAGE_RAILS"));
@@ -935,8 +1129,14 @@ fn decode_rdma_offer(bytes: &[u8]) -> Result<Option<(usize, Vec<RailOffer>)>> {
     for _ in 0..count {
         let dev_name = read_short_str(&mut reader)?;
         let gid: [u8; 16] = reader.read_bytes(16)?.try_into().unwrap();
-        let lid = reader.read_u32()? as u16;
-        let mtu = reader.read_u32()?;
+        if !is_valid_roce_gid(&gid) {
+            return Err(stage_err(format!(
+                "RDMA offer GID {} violates stage IP policy",
+                gid_to_ip(&gid)
+            )));
+        }
+        let lid = validate_wire_lid(reader.read_u32()?)?;
+        let mtu = validate_wire_mtu(reader.read_u32()?)?;
         let max_msg_sz = reader.read_u32()?;
         let qp_num = reader.read_u32()?;
         let mut slots = Vec::with_capacity(3);
@@ -944,6 +1144,12 @@ fn decode_rdma_offer(bytes: &[u8]) -> Result<Option<(usize, Vec<RailOffer>)>> {
             let remote_addr = reader.read_u64()?;
             let rkey = reader.read_u32()?;
             let cap = reader.read_usize()?;
+            if remote_addr == 0 || cap == 0 || cap > MAX_BOUNDARY_BYTES {
+                return Err(stage_err("RDMA offer slot address or capacity out of range"));
+            }
+            if remote_addr.checked_add(cap as u64).is_none() {
+                return Err(stage_err("RDMA offer slot remote_addr + cap overflow"));
+            }
             slots.push(SlotMrSpec {
                 remote_addr,
                 rkey,
@@ -964,15 +1170,34 @@ fn decode_rdma_offer(bytes: &[u8]) -> Result<Option<(usize, Vec<RailOffer>)>> {
     Ok(Some((min_bytes, offers)))
 }
 
-fn encode_rdma_reply_disabled(reason: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(2 + reason.len().min(64));
+fn encode_rdma_reply_disabled(
+    session_key: &[u8; 32],
+    client_challenge: &[u8; 32],
+    server_challenge: &[u8; 32],
+    offer_bytes: &[u8],
+    reason: &str,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + reason.len().min(64) + 32);
     out.push(0u8);
     write_fixed_str(&mut out, reason);
+    let mac = hmac_blake2b_256_bytes(
+        session_key,
+        b"flare-stage-rdma-reply-v1",
+        &[client_challenge, server_challenge, offer_bytes, &out],
+    );
+    out.extend_from_slice(&mac);
     out
 }
 
-fn encode_rdma_reply_enabled(min_bytes: usize, replies: &[PairedRailReply]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(16 + replies.len() * 32);
+fn encode_rdma_reply_enabled(
+    session_key: &[u8; 32],
+    client_challenge: &[u8; 32],
+    server_challenge: &[u8; 32],
+    offer_bytes: &[u8],
+    min_bytes: usize,
+    replies: &[PairedRailReply],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + replies.len() * 32 + 32);
     out.push(1u8);
     write_u64(&mut out, min_bytes as u64);
     out.push(replies.len() as u8);
@@ -983,21 +1208,57 @@ fn encode_rdma_reply_enabled(min_bytes: usize, replies: &[PairedRailReply]) -> V
         write_u32(&mut out, r.mtu);
         write_u32(&mut out, r.qp_num);
     }
+    let mac = hmac_blake2b_256_bytes(
+        session_key,
+        b"flare-stage-rdma-reply-v1",
+        &[client_challenge, server_challenge, offer_bytes, &out],
+    );
+    out.extend_from_slice(&mac);
     out
 }
 
-fn decode_rdma_reply(bytes: &[u8]) -> Result<std::result::Result<(usize, Vec<PairedRailReply>), String>> {
-    if bytes.is_empty() {
+fn decode_rdma_reply(
+    session_key: &[u8; 32],
+    client_challenge: &[u8; 32],
+    server_challenge: &[u8; 32],
+    offer_bytes: &[u8],
+    bytes: &[u8],
+) -> Result<std::result::Result<(usize, Vec<PairedRailReply>), String>> {
+    if bytes.is_empty() && offer_bytes.is_empty() {
         return Ok(Err("RDMA not negotiated".into()));
     }
-    let mut reader = SliceReader::new(bytes);
+    if bytes.len() < 32 {
+        return Err(stage_err("truncated RDMA reply payload"));
+    }
+    let (payload, rx_mac) = bytes.split_at(bytes.len() - 32);
+    let rx_arr: &[u8; 32] = rx_mac
+        .try_into()
+        .map_err(|_| stage_err("invalid RDMA reply MAC length"))?;
+    let expected_mac = hmac_blake2b_256_bytes(
+        session_key,
+        b"flare-stage-rdma-reply-v1",
+        &[client_challenge, server_challenge, offer_bytes, payload],
+    );
+    if !constant_time_eq(rx_arr, &expected_mac) {
+        return Err(stage_err("RDMA reply descriptor authentication failed"));
+    }
+    let mut reader = SliceReader::new(payload);
     let enabled = reader.read_u8()?;
-    if enabled == 0 {
-        let reason = read_short_str(&mut reader)?;
-        reader.finish()?;
-        return Ok(Err(reason));
+    match enabled {
+        0 => {
+            let reason = read_short_str(&mut reader)?;
+            reader.finish()?;
+            return Ok(Err(reason));
+        }
+        1 => {}
+        other => return Err(stage_err(format!("invalid RDMA reply flag {other}"))),
     }
     let min_bytes = reader.read_usize()?;
+    if !(4096..=MAX_BOUNDARY_BYTES).contains(&min_bytes) {
+        return Err(stage_err(format!(
+            "RDMA reply min_bytes {min_bytes} out of range 4096..={MAX_BOUNDARY_BYTES}"
+        )));
+    }
     let count = reader.read_u8()? as usize;
     if count == 0 || count > MAX_STAGE_RAILS {
         return Err(stage_err("RDMA reply rail count invalid"));
@@ -1006,8 +1267,14 @@ fn decode_rdma_reply(bytes: &[u8]) -> Result<std::result::Result<(usize, Vec<Pai
     for _ in 0..count {
         let downstream_rail_index = reader.read_u8()?;
         let gid: [u8; 16] = reader.read_bytes(16)?.try_into().unwrap();
-        let lid = reader.read_u32()? as u16;
-        let mtu = reader.read_u32()?;
+        if !is_valid_roce_gid(&gid) {
+            return Err(stage_err(format!(
+                "RDMA reply GID {} violates stage IP policy",
+                gid_to_ip(&gid)
+            )));
+        }
+        let lid = validate_wire_lid(reader.read_u32()?)?;
+        let mtu = validate_wire_mtu(reader.read_u32()?)?;
         let qp_num = reader.read_u32()?;
         replies.push(PairedRailReply {
             downstream_rail_index,
@@ -1021,6 +1288,60 @@ fn decode_rdma_reply(bytes: &[u8]) -> Result<std::result::Result<(usize, Vec<Pai
     Ok(Ok((min_bytes, replies)))
 }
 
+/// Tear down one RDMA rail's verbs handles in strict dependency order:
+/// `destroy_qp` -> `dereg_mr` -> `destroy_cq` -> `close_hca`.
+///
+/// Returns `(slabs_unconfirmed, result)` where `slabs_unconfirmed == true` means a live QP or
+/// un-deregistered MR may still reference backing host memory and callers MUST retain/forget the
+/// backing `MappedSlab`s until process exit (HFI-04 / HFI-11).
+fn release_rail_handles(
+    fabric: &dyn RdmaFabric,
+    hca_id: u64,
+    qp_id: u64,
+    mr_ids: &[u64],
+    send_cq: u64,
+    recv_cq: u64,
+) -> (bool, Result<()>) {
+    if let Err(err) = fabric.destroy_qp(qp_id) {
+        return (true, Err(err));
+    }
+    let mut first_err = None;
+    let mut mr_failed = false;
+    for &mr_id in mr_ids {
+        if let Err(err) = fabric.dereg_mr(hca_id, mr_id) {
+            mr_failed = true;
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+    }
+    if mr_failed {
+        return (
+            true,
+            Err(first_err.expect("mr_failed implies first_err is Some")),
+        );
+    }
+    let mut cq_failed = false;
+    for cq_id in [recv_cq, send_cq] {
+        if let Err(err) = fabric.destroy_cq(hca_id, cq_id) {
+            cq_failed = true;
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+    }
+    if !cq_failed
+        && let Err(err) = fabric.close_hca(hca_id)
+        && first_err.is_none()
+    {
+        first_err = Some(err);
+    }
+    match first_err {
+        Some(err) => (false, Err(err)),
+        None => (false, Ok(())),
+    }
+}
+
 struct RxRailHandle {
     spec: DiscoveredHca,
     hca_id: u64,
@@ -1029,42 +1350,106 @@ struct RxRailHandle {
     qp_id: u64,
     slot_mrs: [RdmaMrInfo; 3],
     slot_gens: [u64; 3],
+    next_rx_wr_id: u64,
+    next_post_wr_id: u64,
     active: bool,
+}
+
+fn teardown_rx_rails(
+    fabric: &Arc<dyn RdmaFabric>,
+    rails: &mut Vec<RxRailHandle>,
+    slabs: &mut Option<[Arc<MappedSlab>; 3]>,
+) -> Result<()> {
+    let mut first_err = None;
+    let mut slabs_unconfirmed = false;
+    for r in rails.drain(..) {
+        let mr_ids = [
+            r.slot_mrs[0].mr_id,
+            r.slot_mrs[1].mr_id,
+            r.slot_mrs[2].mr_id,
+        ];
+        let (unconfirmed, res) = release_rail_handles(
+            fabric.as_ref(),
+            r.hca_id,
+            r.qp_id,
+            &mr_ids,
+            r.send_cq,
+            r.recv_cq,
+        );
+        slabs_unconfirmed |= unconfirmed;
+        if let Err(err) = res
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+    }
+    if slabs_unconfirmed {
+        if let Some(retained) = slabs.take() {
+            std::mem::forget(retained);
+        }
+    } else {
+        drop(slabs.take());
+    }
+    if let Some(err) = first_err {
+        std::mem::forget(Arc::clone(fabric));
+        return Err(err);
+    }
+    Ok(())
 }
 
 pub(crate) struct PendingRdmaRx {
     fabric: Arc<dyn RdmaFabric>,
     rails: Vec<RxRailHandle>,
+    slabs: Option<[Arc<MappedSlab>; 3]>,
+    session_key: [u8; 32],
+    client_challenge: [u8; 32],
+    offer_bytes: Vec<u8>,
 }
 
 impl PendingRdmaRx {
     /// Prepare downstream RDMA resources (`BoundaryBuffer` allocations + MR registrations + RC QPs in INIT).
-    /// Returns `(Some((pending_rx, offer_bytes)), numa_node_override)` on success, or `(None, None)`
-    /// after logging an explicit fallback reason when RoCE hardware/libibverbs is absent.
+    /// Returns `(offer_bytes, Some(pending_rx), detected_numa)` on success, or `(Vec::new(), None, None)`
+    /// without leaving speculative slab allocations behind when RDMA is skipped or unavailable.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare(
         fabric: Arc<dyn RdmaFabric>,
         boundary_bufs: &mut [Arc<BoundaryBuffer>; 3],
         max_boundary_bytes: usize,
         numa_hint: Option<usize>,
+        config: &StageRdmaConfig,
+        configured_stage_ips: &[IpAddr],
+        session_key: &[u8; 32],
+        client_challenge: &[u8; 32],
     ) -> Result<(Vec<u8>, Option<Self>, Option<usize>)> {
-        if max_boundary_bytes == 0 {
+        if config.mode == StageRdmaMode::Off || !rdma_enabled_for_endpoints(config, configured_stage_ips) {
             return Ok((Vec::new(), None, None));
         }
-        let min_bytes = rdma_min_bytes_from_env();
-        let hints = rdma_dev_hints();
-        let hcas = match fabric.discover_rails(&hints) {
-            Ok(list) if !list.is_empty() => list,
-            Ok(_) => {
-                eprintln!(
-                    "info: stage RoCEv2 discovery found no active RoCEv2 Ethernet HCA; using TCP boundary transport"
-                );
-                return Ok((Vec::new(), None, None));
-            }
+        let min_bytes = config.min_bytes.max(4096);
+        // HFI-14: Skip speculative RDMA slab allocation and MR registration when max payload < threshold.
+        if max_boundary_bytes == 0 || max_boundary_bytes < min_bytes {
+            return Ok((Vec::new(), None, None));
+        }
+        let hcas = match fabric.discover_rails(&config.devs) {
+            Ok(list) => filter_hcas_for_stage(list, configured_stage_ips),
             Err(err) => {
                 eprintln!("warning: stage RoCEv2 initialization unavailable ({err}); using TCP");
                 return Ok((Vec::new(), None, None));
             }
         };
+        if hcas.is_empty() {
+            eprintln!(
+                "info: stage RoCEv2 discovery found no active Ethernet HCA matching stage subnet policy; using TCP boundary transport"
+            );
+            return Ok((Vec::new(), None, None));
+        }
+        if !rdma_fits_host_memory(max_boundary_bytes, 3) {
+            eprintln!(
+                "warning: stage RoCEv2 boundary slabs ({} bytes x 3) exceed available host memory headroom; using TCP",
+                max_boundary_bytes
+            );
+            return Ok((Vec::new(), None, None));
+        }
+
         let detected_numa = numa_hint.or_else(|| hcas.iter().find_map(|h| h.numa_node));
         for buf_arc in boundary_bufs.iter_mut() {
             let buf = Arc::get_mut(buf_arc)
@@ -1072,50 +1457,72 @@ impl PendingRdmaRx {
             buf.set_numa_node(detected_numa);
             buf.ensure_capacity(max_boundary_bytes)?;
         }
+        let slab_arr: [Arc<MappedSlab>; 3] = [
+            Arc::clone(
+                boundary_bufs[0]
+                    .slab()
+                    .ok_or_else(|| stage_err("missing slab 0 after RDMA capacity allocation"))?,
+            ),
+            Arc::clone(
+                boundary_bufs[1]
+                    .slab()
+                    .ok_or_else(|| stage_err("missing slab 1 after RDMA capacity allocation"))?,
+            ),
+            Arc::clone(
+                boundary_bufs[2]
+                    .slab()
+                    .ok_or_else(|| stage_err("missing slab 2 after RDMA capacity allocation"))?,
+            ),
+        ];
+        let mut slabs = Some(slab_arr);
 
         let mut rails = Vec::with_capacity(hcas.len());
         let mut offers = Vec::with_capacity(hcas.len());
-        let cleanup = |fabric: &dyn RdmaFabric, built: Vec<RxRailHandle>| {
-            for r in built {
-                fabric.destroy_qp(r.qp_id);
-                for mr in r.slot_mrs {
-                    fabric.dereg_mr(r.hca_id, mr.mr_id);
+        let rollback_slabs = |bufs: &mut [Arc<BoundaryBuffer>; 3]| {
+            for buf_arc in bufs.iter_mut() {
+                if let Some(buf) = Arc::get_mut(buf_arc) {
+                    buf.release_speculative();
                 }
-                fabric.destroy_cq(r.hca_id, r.recv_cq);
-                fabric.destroy_cq(r.hca_id, r.send_cq);
-                fabric.close_hca(r.hca_id);
             }
         };
 
         for spec in hcas {
             let Ok(hca_id) = fabric.open_hca(&spec) else {
-                cleanup(fabric.as_ref(), rails);
+                teardown_rx_rails(&fabric, &mut rails, &mut slabs)?;
+                rollback_slabs(boundary_bufs);
                 return Ok((Vec::new(), None, detected_numa));
             };
             let send_cq = match fabric.create_cq(hca_id, 16) {
                 Ok(c) => c,
                 Err(_) => {
-                    fabric.close_hca(hca_id);
-                    cleanup(fabric.as_ref(), rails);
+                    if let Err(err) = fabric.close_hca(hca_id) {
+                        std::mem::forget(slabs.take());
+                        std::mem::forget(Arc::clone(&fabric));
+                        return Err(err);
+                    }
+                    teardown_rx_rails(&fabric, &mut rails, &mut slabs)?;
+                    rollback_slabs(boundary_bufs);
                     return Ok((Vec::new(), None, detected_numa));
                 }
             };
             let recv_cq = match fabric.create_cq(hca_id, MAX_RDMA_RECV_WR as i32 * 2) {
                 Ok(c) => c,
                 Err(_) => {
-                    fabric.destroy_cq(hca_id, send_cq);
-                    fabric.close_hca(hca_id);
-                    cleanup(fabric.as_ref(), rails);
+                    let _ = fabric.destroy_cq(hca_id, send_cq);
+                    let _ = fabric.close_hca(hca_id);
+                    teardown_rx_rails(&fabric, &mut rails, &mut slabs)?;
+                    rollback_slabs(boundary_bufs);
                     return Ok((Vec::new(), None, detected_numa));
                 }
             };
             let qp = match fabric.create_qp(hca_id, send_cq, recv_cq, 4, MAX_RDMA_RECV_WR) {
                 Ok(q) => q,
                 Err(_) => {
-                    fabric.destroy_cq(hca_id, recv_cq);
-                    fabric.destroy_cq(hca_id, send_cq);
-                    fabric.close_hca(hca_id);
-                    cleanup(fabric.as_ref(), rails);
+                    let _ = fabric.destroy_cq(hca_id, recv_cq);
+                    let _ = fabric.destroy_cq(hca_id, send_cq);
+                    let _ = fabric.close_hca(hca_id);
+                    teardown_rx_rails(&fabric, &mut rails, &mut slabs)?;
+                    rollback_slabs(boundary_bufs);
                     return Ok((Vec::new(), None, detected_numa));
                 }
             };
@@ -1137,14 +1544,18 @@ impl PendingRdmaRx {
                 }
             }
             if !reg_ok {
-                fabric.destroy_qp(qp.qp_id);
-                for mr in slot_mrs {
-                    fabric.dereg_mr(hca_id, mr.mr_id);
+                let mr_ids: Vec<u64> = slot_mrs.iter().map(|m| m.mr_id).collect();
+                let (unconfirmed, res) =
+                    release_rail_handles(fabric.as_ref(), hca_id, qp.qp_id, &mr_ids, send_cq, recv_cq);
+                if unconfirmed || res.is_err() {
+                    if unconfirmed {
+                        std::mem::forget(slabs.take());
+                    }
+                    std::mem::forget(Arc::clone(&fabric));
+                    return Err(res.err().unwrap_or_else(|| stage_err("RDMA cleanup failed")));
                 }
-                fabric.destroy_cq(hca_id, recv_cq);
-                fabric.destroy_cq(hca_id, send_cq);
-                fabric.close_hca(hca_id);
-                cleanup(fabric.as_ref(), rails);
+                teardown_rx_rails(&fabric, &mut rails, &mut slabs)?;
+                rollback_slabs(boundary_bufs);
                 return Ok((Vec::new(), None, detected_numa));
             }
             let mr_arr: [RdmaMrInfo; 3] = slot_mrs.try_into().unwrap();
@@ -1181,37 +1592,78 @@ impl PendingRdmaRx {
                 qp_id: qp.qp_id,
                 slot_mrs: mr_arr,
                 slot_gens,
+                next_rx_wr_id: 0,
+                next_post_wr_id: INITIAL_RECV_WR_DEPTH as u64,
                 active: false,
             });
         }
-        let offer_bytes = encode_rdma_offer(min_bytes, &offers);
+        let offer_bytes = encode_rdma_offer(session_key, client_challenge, min_bytes, &offers);
         Ok((
-            offer_bytes,
-            Some(Self { fabric, rails }),
+            offer_bytes.clone(),
+            Some(Self {
+                fabric,
+                rails,
+                slabs,
+                session_key: *session_key,
+                client_challenge: *client_challenge,
+                offer_bytes,
+            }),
             detected_numa,
         ))
     }
 
-    pub(crate) fn finalize(mut self, reply_bytes: &[u8]) -> Result<Option<StageRdmaRx>> {
-        let parsed = match decode_rdma_reply(reply_bytes)? {
-            Ok(v) => v,
-            Err(reason) => {
+    fn release_pending(&mut self) -> Result<()> {
+        teardown_rx_rails(&self.fabric, &mut self.rails, &mut self.slabs)
+    }
+
+    pub(crate) fn finalize(
+        mut self,
+        reply_bytes: &[u8],
+        server_challenge: &[u8; 32],
+    ) -> Result<Option<StageRdmaRx>> {
+        let parsed = match decode_rdma_reply(
+            &self.session_key,
+            &self.client_challenge,
+            server_challenge,
+            &self.offer_bytes,
+            reply_bytes,
+        ) {
+            Ok(Ok(v)) => v,
+            Ok(Err(reason)) => {
                 eprintln!("info: stage RoCEv2 falling back to TCP: {reason}");
+                self.release_pending()?;
                 return Ok(None);
+            }
+            Err(err) => {
+                self.release_pending()?;
+                return Err(err);
             }
         };
         let (_min_bytes, replies) = parsed;
-        let mut active_rails = Vec::with_capacity(replies.len());
         let mut used = vec![false; self.rails.len()];
-        for r in replies {
+        for r in &replies {
             let idx = usize::from(r.downstream_rail_index);
             if idx >= self.rails.len() || used[idx] {
+                self.release_pending()?;
                 return Err(stage_err("invalid or duplicate downstream RDMA rail index"));
             }
+            if subnet_match_score(&self.rails[idx].spec.gid, &r.gid) == 0 {
+                self.release_pending()?;
+                return Err(stage_err(format!(
+                    "RDMA reply rail {idx} GID {} does not match offered subnet",
+                    gid_to_ip(&r.gid)
+                )));
+            }
             used[idx] = true;
+        }
+
+        // Connect QPs and post initial recv WRs; if a local verbs op fails after the TCP session
+        // is established, clean up partial verbs state and fall back cleanly to TCP (HFI-08).
+        for r in &replies {
+            let idx = usize::from(r.downstream_rail_index);
             let rail = &self.rails[idx];
             let mtu = rail.spec.mtu.min(r.mtu).max(1);
-            self.fabric.connect_qp(
+            if let Err(err) = self.fabric.connect_qp(
                 rail.qp_id,
                 rail.spec.port_num,
                 rail.spec.gid_index,
@@ -1219,53 +1671,60 @@ impl PendingRdmaRx {
                 r.qp_num,
                 r.lid,
                 r.gid,
-            )?;
+            ) {
+                eprintln!(
+                    "warning: downstream RoCEv2 connect_qp failed on {} ({err}); falling back to TCP",
+                    rail.spec.dev_name
+                );
+                self.release_pending()?;
+                return Ok(None);
+            }
             for wr_i in 0..INITIAL_RECV_WR_DEPTH {
-                self.fabric.post_recv_empty(rail.qp_id, wr_i as u64)?;
+                if let Err(err) = self.fabric.post_recv_empty(rail.qp_id, wr_i as u64) {
+                    eprintln!(
+                        "warning: downstream RoCEv2 post_recv failed on {} ({err}); falling back to TCP",
+                        rail.spec.dev_name
+                    );
+                    self.release_pending()?;
+                    return Ok(None);
+                }
             }
         }
+
         // Take active rails in upstream's striping order so rail indexes match 0..R.
         let mut taken: Vec<Option<RxRailHandle>> = self.rails.drain(..).map(Some).collect();
-        for reply_bytes_idx in decode_rdma_reply(reply_bytes)?.unwrap().1 {
-            let mut h = taken[usize::from(reply_bytes_idx.downstream_rail_index)]
+        let mut active_rails = Vec::with_capacity(replies.len());
+        for r in &replies {
+            let mut h = taken[usize::from(r.downstream_rail_index)]
                 .take()
-                .unwrap();
+                .expect("validated unique rail index");
             h.active = true;
             active_rails.push(h);
         }
-        for unused in taken.into_iter().flatten() {
-            Self::release_handle(self.fabric.as_ref(), unused);
+        let mut unused_rails: Vec<RxRailHandle> = taken.into_iter().flatten().collect();
+        if !unused_rails.is_empty() {
+            let mut dummy_slabs = None;
+            teardown_rx_rails(&self.fabric, &mut unused_rails, &mut dummy_slabs)?;
         }
+        let slabs = self.slabs.take();
         Ok(Some(StageRdmaRx {
             fabric: Arc::clone(&self.fabric),
             rails: active_rails,
-            wr_seq: INITIAL_RECV_WR_DEPTH as u64,
+            slabs,
         }))
-    }
-
-    fn release_handle(fabric: &dyn RdmaFabric, r: RxRailHandle) {
-        fabric.destroy_qp(r.qp_id);
-        for mr in r.slot_mrs {
-            fabric.dereg_mr(r.hca_id, mr.mr_id);
-        }
-        fabric.destroy_cq(r.hca_id, r.recv_cq);
-        fabric.destroy_cq(r.hca_id, r.send_cq);
-        fabric.close_hca(r.hca_id);
     }
 }
 
 impl Drop for PendingRdmaRx {
     fn drop(&mut self) {
-        for r in self.rails.drain(..) {
-            Self::release_handle(self.fabric.as_ref(), r);
-        }
+        let _ = self.release_pending();
     }
 }
 
 pub(crate) struct StageRdmaRx {
     fabric: Arc<dyn RdmaFabric>,
     rails: Vec<RxRailHandle>,
-    wr_seq: u64,
+    slabs: Option<[Arc<MappedSlab>; 3]>,
 }
 
 impl StageRdmaRx {
@@ -1274,11 +1733,19 @@ impl StageRdmaRx {
         self.rails.len()
     }
 
+    pub(crate) fn rx_numa_node(&self) -> Option<usize> {
+        self.rails.iter().find_map(|r| r.spec.numa_node)
+    }
+
+    /// Tear down all QPs/MRs/CQs/HCAs in dependency order before dropping backing slabs.
+    pub(crate) fn drain_teardown(&mut self) -> Result<()> {
+        teardown_rx_rails(&self.fabric, &mut self.rails, &mut self.slabs)
+    }
+
     pub(crate) fn wait_boundary_slot(
         &mut self,
         expected_seq: u64,
         slot: u8,
-        expected_imm: u32,
         data_len: usize,
         dst: &mut BoundaryBuffer,
     ) -> Result<u64> {
@@ -1286,6 +1753,9 @@ impl StageRdmaRx {
         if slot_idx >= 3 {
             return Err(stage_err(format!("invalid RDMA boundary slot {slot}")));
         }
+        // Derive expected immediate locally from (expected_seq, slot) instead of trusting
+        // any sender-supplied immediate echo on the control frame (HFI-10).
+        let expected_imm = encode_rdma_imm(expected_seq, slot);
         for rail in &self.rails {
             if dst.generation() != rail.slot_gens[slot_idx]
                 || data_len > rail.slot_mrs[slot_idx].len
@@ -1302,7 +1772,7 @@ impl StageRdmaRx {
         let mut spins = 0u32;
         while completed.iter().any(|&done| !done) {
             let mut progressed = false;
-            for (r_idx, rail) in self.rails.iter().enumerate() {
+            for (r_idx, rail) in self.rails.iter_mut().enumerate() {
                 if completed[r_idx] {
                     continue;
                 }
@@ -1324,17 +1794,25 @@ impl StageRdmaRx {
                                 wc.opcode, rail.spec.dev_name
                             )));
                         }
+                        if wc.wr_id != rail.next_rx_wr_id {
+                            return Err(stage_err(format!(
+                                "RDMA recv wr_id mismatch on rail {}: expected {}, got {}",
+                                rail.spec.dev_name, rail.next_rx_wr_id, wc.wr_id
+                            )));
+                        }
                         if wc.imm_data != expected_imm {
                             return Err(stage_err(format!(
-                                "RDMA immediate sequence mismatch on step {expected_seq}: expected {expected_imm:#x}, got {:#x}",
+                                "RDMA immediate sequence mismatch on step {expected_seq} slot {slot}: expected {expected_imm:#x}, got {:#x}",
                                 wc.imm_data
                             )));
                         }
-                        self.wr_seq += 1;
-                        self.fabric.post_recv_empty(rail.qp_id, self.wr_seq)?;
                         if completed[r_idx] {
                             return Err(stage_err("duplicate RDMA recv completion for one step"));
                         }
+                        rail.next_rx_wr_id += 1;
+                        let post_id = rail.next_post_wr_id;
+                        rail.next_post_wr_id += 1;
+                        self.fabric.post_recv_empty(rail.qp_id, post_id)?;
                         completed[r_idx] = true;
                     }
                 }
@@ -1364,9 +1842,7 @@ impl StageRdmaRx {
 
 impl Drop for StageRdmaRx {
     fn drop(&mut self) {
-        for r in self.rails.drain(..) {
-            PendingRdmaRx::release_handle(self.fabric.as_ref(), r);
-        }
+        let _ = self.drain_teardown();
     }
 }
 
@@ -1381,51 +1857,140 @@ struct TxRailHandle {
     max_chunk_bytes: usize,
 }
 
+fn teardown_tx_rails(
+    fabric: &Arc<dyn RdmaFabric>,
+    rails: &mut Vec<TxRailHandle>,
+    tx_buf: &mut Option<BoundaryBuffer>,
+) -> Result<()> {
+    let mut first_err = None;
+    let mut slabs_unconfirmed = false;
+    for r in rails.drain(..) {
+        let mr_ids = [r.tx_mr.mr_id];
+        let (unconfirmed, res) = release_rail_handles(
+            fabric.as_ref(),
+            r.hca_id,
+            r.qp_id,
+            &mr_ids,
+            r.send_cq,
+            r.recv_cq,
+        );
+        slabs_unconfirmed |= unconfirmed;
+        if let Err(err) = res
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+    }
+    if slabs_unconfirmed {
+        if let Some(buf) = tx_buf.take() {
+            std::mem::forget(buf);
+        }
+    } else {
+        drop(tx_buf.take());
+    }
+    if let Some(err) = first_err {
+        std::mem::forget(Arc::clone(fabric));
+        return Err(err);
+    }
+    Ok(())
+}
+
 pub(crate) struct StageRdmaTx {
     fabric: Arc<dyn RdmaFabric>,
     min_bytes: usize,
-    tx_buf: BoundaryBuffer,
+    tx_buf: Option<BoundaryBuffer>,
     rails: Vec<TxRailHandle>,
     wr_seq: u64,
 }
 
 impl StageRdmaTx {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn setup_from_offer(
         fabric: Arc<dyn RdmaFabric>,
         offer_bytes: &[u8],
         max_boundary_bytes: usize,
         numa_hint: Option<usize>,
+        config: &StageRdmaConfig,
+        configured_stage_ips: &[IpAddr],
+        session_key: &[u8; 32],
+        client_challenge: &[u8; 32],
+        server_challenge: &[u8; 32],
     ) -> Result<(Vec<u8>, Option<Self>, Option<usize>)> {
-        let Some((min_bytes, offers)) = decode_rdma_offer(offer_bytes)? else {
-            return Ok((encode_rdma_reply_disabled("downstream offered TCP only"), None, None));
+        let Some((min_bytes, offers)) = decode_rdma_offer(session_key, client_challenge, offer_bytes)? else {
+            return Ok((
+                encode_rdma_reply_disabled(
+                    session_key,
+                    client_challenge,
+                    server_challenge,
+                    offer_bytes,
+                    "downstream offered TCP only",
+                ),
+                None,
+                None,
+            ));
         };
-        if offers.is_empty() || max_boundary_bytes == 0 {
-            return Ok((encode_rdma_reply_disabled("no active downstream RDMA rails"), None, None));
+        if config.mode == StageRdmaMode::Off || !rdma_enabled_for_endpoints(config, configured_stage_ips) {
+            return Ok((
+                encode_rdma_reply_disabled(
+                    session_key,
+                    client_challenge,
+                    server_challenge,
+                    offer_bytes,
+                    "upstream RDMA disabled by configuration",
+                ),
+                None,
+                None,
+            ));
         }
-        let hints = rdma_dev_hints();
-        let mut local_hcas = match fabric.discover_rails(&hints) {
-            Ok(list) if !list.is_empty() => list,
-            Ok(_) => {
-                eprintln!(
-                    "info: upstream RoCEv2 discovery found no active Ethernet HCA; using TCP"
-                );
+        let effective_min = min_bytes.max(config.min_bytes).max(4096);
+        if offers.is_empty() || max_boundary_bytes == 0 || max_boundary_bytes < effective_min {
+            return Ok((
+                encode_rdma_reply_disabled(
+                    session_key,
+                    client_challenge,
+                    server_challenge,
+                    offer_bytes,
+                    "boundary below RDMA threshold",
+                ),
+                None,
+                None,
+            ));
+        }
+        let mut local_hcas = match fabric.discover_rails(&config.devs) {
+            Ok(list) => filter_hcas_for_stage(list, configured_stage_ips),
+            Err(err) => {
+                eprintln!("warning: upstream RoCEv2 initialization failed ({err}); using TCP");
                 return Ok((
-                    encode_rdma_reply_disabled("upstream has no active RoCEv2 Ethernet HCA"),
+                    encode_rdma_reply_disabled(
+                        session_key,
+                        client_challenge,
+                        server_challenge,
+                        offer_bytes,
+                        &err.to_string(),
+                    ),
                     None,
                     None,
                 ));
             }
-            Err(err) => {
-                eprintln!("warning: upstream RoCEv2 initialization failed ({err}); using TCP");
-                return Ok((encode_rdma_reply_disabled(&err.to_string()), None, None));
-            }
         };
+        if local_hcas.is_empty() {
+            eprintln!(
+                "info: upstream RoCEv2 discovery found no active Ethernet HCA matching stage subnet policy; using TCP"
+            );
+            return Ok((
+                encode_rdma_reply_disabled(
+                    session_key,
+                    client_challenge,
+                    server_challenge,
+                    offer_bytes,
+                    "upstream has no active RoCEv2 Ethernet HCA",
+                ),
+                None,
+                None,
+            ));
+        }
 
-        let detected_numa = numa_hint.or_else(|| local_hcas.iter().find_map(|h| h.numa_node));
-        let mut tx_buf = BoundaryBuffer::new(detected_numa);
-        tx_buf.ensure_capacity(max_boundary_bytes)?;
-
-        // Pair each local HCA greedily with best-matching subnet downstream offer.
+        // Pair local HCAs with downstream offers BEFORE allocating TX slabs (HFI-12/HFI-14).
         let mut pairs: Vec<(DiscoveredHca, usize, &RailOffer)> = Vec::new();
         let mut used_offers = vec![false; offers.len()];
         while !local_hcas.is_empty() {
@@ -1436,7 +2001,7 @@ impl StageRdmaTx {
                         continue;
                     }
                     let score = subnet_match_score(&lh.gid, &ro.gid);
-                    if best.is_none_or(|(bscore, _, _)| score > bscore) {
+                    if score > 0 && best.is_none_or(|(bscore, _, _)| score > bscore) {
                         best = Some((score, li, ri));
                     }
                 }
@@ -1450,21 +2015,49 @@ impl StageRdmaTx {
         }
         if pairs.is_empty() {
             return Ok((
-                encode_rdma_reply_disabled("no matching upstream/downstream RoCEv2 rails"),
+                encode_rdma_reply_disabled(
+                    session_key,
+                    client_challenge,
+                    server_challenge,
+                    offer_bytes,
+                    "no matching upstream/downstream RoCEv2 subnets",
+                ),
                 None,
-                detected_numa,
+                numa_hint,
             ));
         }
+        if !rdma_fits_host_memory(max_boundary_bytes, 1) {
+            return Ok((
+                encode_rdma_reply_disabled(
+                    session_key,
+                    client_challenge,
+                    server_challenge,
+                    offer_bytes,
+                    "insufficient host memory headroom for RDMA TX slab",
+                ),
+                None,
+                numa_hint,
+            ));
+        }
+
+        let detected_numa = numa_hint.or_else(|| pairs.iter().find_map(|(h, _, _)| h.numa_node));
+        let mut buf = BoundaryBuffer::new(detected_numa);
+        buf.ensure_capacity(max_boundary_bytes)?;
+        let mut tx_buf = Some(buf);
 
         let mut rails: Vec<TxRailHandle> = Vec::with_capacity(pairs.len());
         let mut replies = Vec::with_capacity(pairs.len());
         for (spec, down_idx, offer) in pairs {
             let Ok(hca_id) = fabric.open_hca(&spec) else {
-                for r in rails.drain(..) {
-                    Self::release_handle(fabric.as_ref(), r);
-                }
+                teardown_tx_rails(&fabric, &mut rails, &mut tx_buf)?;
                 return Ok((
-                    encode_rdma_reply_disabled("upstream cannot open HCA"),
+                    encode_rdma_reply_disabled(
+                        session_key,
+                        client_challenge,
+                        server_challenge,
+                        offer_bytes,
+                        "upstream cannot open HCA",
+                    ),
                     None,
                     detected_numa,
                 ));
@@ -1472,12 +2065,16 @@ impl StageRdmaTx {
             let send_cq = match fabric.create_cq(hca_id, 64) {
                 Ok(c) => c,
                 Err(_) => {
-                    fabric.close_hca(hca_id);
-                    for r in rails.drain(..) {
-                        Self::release_handle(fabric.as_ref(), r);
-                    }
+                    let _ = fabric.close_hca(hca_id);
+                    teardown_tx_rails(&fabric, &mut rails, &mut tx_buf)?;
                     return Ok((
-                        encode_rdma_reply_disabled("upstream ibv_create_cq failed"),
+                        encode_rdma_reply_disabled(
+                            session_key,
+                            client_challenge,
+                            server_challenge,
+                            offer_bytes,
+                            "upstream ibv_create_cq failed",
+                        ),
                         None,
                         detected_numa,
                     ));
@@ -1486,13 +2083,17 @@ impl StageRdmaTx {
             let recv_cq = match fabric.create_cq(hca_id, 8) {
                 Ok(c) => c,
                 Err(_) => {
-                    fabric.destroy_cq(hca_id, send_cq);
-                    fabric.close_hca(hca_id);
-                    for r in rails.drain(..) {
-                        Self::release_handle(fabric.as_ref(), r);
-                    }
+                    let _ = fabric.destroy_cq(hca_id, send_cq);
+                    let _ = fabric.close_hca(hca_id);
+                    teardown_tx_rails(&fabric, &mut rails, &mut tx_buf)?;
                     return Ok((
-                        encode_rdma_reply_disabled("upstream ibv_create_cq failed"),
+                        encode_rdma_reply_disabled(
+                            session_key,
+                            client_challenge,
+                            server_challenge,
+                            offer_bytes,
+                            "upstream ibv_create_cq failed",
+                        ),
                         None,
                         detected_numa,
                     ));
@@ -1501,33 +2102,46 @@ impl StageRdmaTx {
             let qp = match fabric.create_qp(hca_id, send_cq, recv_cq, MAX_RDMA_SEND_WR, 1) {
                 Ok(q) => q,
                 Err(_) => {
-                    fabric.destroy_cq(hca_id, recv_cq);
-                    fabric.destroy_cq(hca_id, send_cq);
-                    fabric.close_hca(hca_id);
-                    for r in rails.drain(..) {
-                        Self::release_handle(fabric.as_ref(), r);
-                    }
+                    let _ = fabric.destroy_cq(hca_id, recv_cq);
+                    let _ = fabric.destroy_cq(hca_id, send_cq);
+                    let _ = fabric.close_hca(hca_id);
+                    teardown_tx_rails(&fabric, &mut rails, &mut tx_buf)?;
                     return Ok((
-                        encode_rdma_reply_disabled("upstream ibv_create_qp failed"),
+                        encode_rdma_reply_disabled(
+                            session_key,
+                            client_challenge,
+                            server_challenge,
+                            offer_bytes,
+                            "upstream ibv_create_qp failed",
+                        ),
                         None,
                         detected_numa,
                     ));
                 }
             };
-            let tx_mr = match unsafe {
-                fabric.reg_mr(hca_id, tx_buf.as_ptr() as *mut u8, max_boundary_bytes)
-            } {
+            let tx_ptr = tx_buf
+                .as_ref()
+                .expect("tx_buf initialized")
+                .as_ptr() as *mut u8;
+            let tx_mr = match unsafe { fabric.reg_mr(hca_id, tx_ptr, max_boundary_bytes) } {
                 Ok(mr) => mr,
                 Err(_) => {
-                    fabric.destroy_qp(qp.qp_id);
-                    fabric.destroy_cq(hca_id, recv_cq);
-                    fabric.destroy_cq(hca_id, send_cq);
-                    fabric.close_hca(hca_id);
-                    for r in rails.drain(..) {
-                        Self::release_handle(fabric.as_ref(), r);
+                    let (_, res) =
+                        release_rail_handles(fabric.as_ref(), hca_id, qp.qp_id, &[], send_cq, recv_cq);
+                    if res.is_err() {
+                        std::mem::forget(tx_buf.take());
+                        std::mem::forget(Arc::clone(&fabric));
+                        return Err(res.unwrap_err());
                     }
+                    teardown_tx_rails(&fabric, &mut rails, &mut tx_buf)?;
                     return Ok((
-                        encode_rdma_reply_disabled("upstream ibv_reg_mr failed"),
+                        encode_rdma_reply_disabled(
+                            session_key,
+                            client_challenge,
+                            server_challenge,
+                            offer_bytes,
+                            "upstream ibv_reg_mr failed",
+                        ),
                         None,
                         detected_numa,
                     ));
@@ -1543,16 +2157,30 @@ impl StageRdmaTx {
                 offer.lid,
                 offer.gid,
             ) {
-                fabric.destroy_qp(qp.qp_id);
-                fabric.dereg_mr(hca_id, tx_mr.mr_id);
-                fabric.destroy_cq(hca_id, recv_cq);
-                fabric.destroy_cq(hca_id, send_cq);
-                fabric.close_hca(hca_id);
-                for r in rails.drain(..) {
-                    Self::release_handle(fabric.as_ref(), r);
+                let (unconfirmed, res) = release_rail_handles(
+                    fabric.as_ref(),
+                    hca_id,
+                    qp.qp_id,
+                    &[tx_mr.mr_id],
+                    send_cq,
+                    recv_cq,
+                );
+                if unconfirmed || res.is_err() {
+                    if unconfirmed {
+                        std::mem::forget(tx_buf.take());
+                    }
+                    std::mem::forget(Arc::clone(&fabric));
+                    return Err(res.err().unwrap_or(err));
                 }
+                teardown_tx_rails(&fabric, &mut rails, &mut tx_buf)?;
                 return Ok((
-                    encode_rdma_reply_disabled(&err.to_string()),
+                    encode_rdma_reply_disabled(
+                        session_key,
+                        client_challenge,
+                        server_challenge,
+                        offer_bytes,
+                        &err.to_string(),
+                    ),
                     None,
                     detected_numa,
                 ));
@@ -1581,8 +2209,14 @@ impl StageRdmaTx {
             });
         }
 
-        let effective_min = min_bytes.max(rdma_min_bytes_from_env());
-        let reply_bytes = encode_rdma_reply_enabled(effective_min, &replies);
+        let reply_bytes = encode_rdma_reply_enabled(
+            session_key,
+            client_challenge,
+            server_challenge,
+            offer_bytes,
+            effective_min,
+            &replies,
+        );
         Ok((
             reply_bytes,
             Some(Self {
@@ -1605,6 +2239,11 @@ impl StageRdmaTx {
         self.rails.len()
     }
 
+    /// Tear down all TX QPs/MRs/CQs/HCAs in dependency order before dropping `tx_buf`.
+    pub(crate) fn drain_teardown(&mut self) -> Result<()> {
+        teardown_tx_rails(&self.fabric, &mut self.rails, &mut self.tx_buf)
+    }
+
     pub(crate) fn send_boundary_slot(
         &mut self,
         seq: u64,
@@ -1615,37 +2254,80 @@ impl StageRdmaTx {
         if slot_idx >= 3 {
             return Err(stage_err(format!("invalid RDMA boundary slot {slot}")));
         }
-        let tx_gen = self.tx_buf.generation();
-        self.tx_buf.copy_from_slice(payload)?;
-        if self.tx_buf.generation() != tx_gen {
+        let tx_buf = self
+            .tx_buf
+            .as_mut()
+            .ok_or_else(|| stage_err("upstream RDMA TX buffer already torn down"))?;
+        let tx_gen = tx_buf.generation();
+        tx_buf.copy_from_slice(payload)?;
+        if tx_buf.generation() != tx_gen {
             return Err(stage_err(
                 "upstream boundary exceeded pre-registered RDMA TX buffer capacity",
             ));
         }
         let imm = encode_rdma_imm(seq, slot);
         let ranges = split_stripe_ranges(payload.len(), self.rails.len());
-        let start = Instant::now();
-        let mut wrs_posted = 0usize;
+
+        // Preflight ALL rails, ranges, checked end-addresses, and WR counts BEFORE posting any
+        // RDMA WR to any rail (HFI-09).
+        let mut prepared_chunks: Vec<Vec<RdmaWriteChunk>> = Vec::with_capacity(self.rails.len());
         for (r_idx, rail) in self.rails.iter().enumerate() {
             let range = &ranges[r_idx];
-            if payload.len() > rail.remote_slots[slot_idx].cap {
+            let remote_slot = &rail.remote_slots[slot_idx];
+            if payload.len() > remote_slot.cap || range.end > remote_slot.cap {
                 return Err(stage_err(format!(
                     "boundary length {} exceeds remote RDMA slot capacity {}",
                     payload.len(),
-                    rail.remote_slots[slot_idx].cap
+                    remote_slot.cap
                 )));
             }
+            let local_slot_end = rail
+                .tx_mr
+                .local_addr
+                .checked_add(rail.tx_mr.len as u64)
+                .ok_or_else(|| stage_err("RDMA local MR address overflow"))?;
+            let local_write_end = rail
+                .tx_mr
+                .local_addr
+                .checked_add(range.end as u64)
+                .ok_or_else(|| stage_err("RDMA local stripe address overflow"))?;
+            if local_write_end > local_slot_end {
+                return Err(stage_err("RDMA local stripe exceeds registered MR"));
+            }
+            let remote_slot_end = remote_slot
+                .remote_addr
+                .checked_add(remote_slot.cap as u64)
+                .ok_or_else(|| stage_err("RDMA remote slot end-address overflow"))?;
+            let remote_write_end = remote_slot
+                .remote_addr
+                .checked_add(range.end as u64)
+                .ok_or_else(|| stage_err("RDMA remote stripe end-address overflow"))?;
+            if remote_write_end > remote_slot_end {
+                return Err(stage_err("RDMA remote stripe exceeds registered slot"));
+            }
+
             let chunk_cap = rail.max_chunk_bytes.max(4096);
             let mut chunks = Vec::new();
             let mut off = range.start;
             while off < range.end {
                 let len = (range.end - off).min(chunk_cap);
+                let len_u32 = u32::try_from(len)
+                    .map_err(|_| stage_err(format!("RDMA chunk length {len} exceeds u32::MAX")))?;
+                let local_addr = rail
+                    .tx_mr
+                    .local_addr
+                    .checked_add(off as u64)
+                    .ok_or_else(|| stage_err("RDMA local chunk address overflow"))?;
+                let remote_addr = remote_slot
+                    .remote_addr
+                    .checked_add(off as u64)
+                    .ok_or_else(|| stage_err("RDMA remote chunk address overflow"))?;
                 chunks.push(RdmaWriteChunk {
-                    local_addr: rail.tx_mr.local_addr + off as u64,
-                    length: len as u32,
+                    local_addr,
+                    length: len_u32,
                     lkey: rail.tx_mr.lkey,
-                    remote_addr: rail.remote_slots[slot_idx].remote_addr + off as u64,
-                    rkey: rail.remote_slots[slot_idx].rkey,
+                    remote_addr,
+                    rkey: remote_slot.rkey,
                 });
                 off += len;
             }
@@ -1654,18 +2336,31 @@ impl StageRdmaTx {
                     local_addr: rail.tx_mr.local_addr,
                     length: 0,
                     lkey: rail.tx_mr.lkey,
-                    remote_addr: rail.remote_slots[slot_idx].remote_addr,
-                    rkey: rail.remote_slots[slot_idx].rkey,
+                    remote_addr: remote_slot.remote_addr,
+                    rkey: remote_slot.rkey,
                 });
             }
+            if chunks.len() > MAX_RDMA_SEND_WR as usize {
+                return Err(stage_err(format!(
+                    "RDMA chunk chain {} exceeds MAX_RDMA_SEND_WR ({MAX_RDMA_SEND_WR})",
+                    chunks.len()
+                )));
+            }
+            prepared_chunks.push(chunks);
+        }
+
+        let start = Instant::now();
+        let mut expected_wr_ids = Vec::with_capacity(self.rails.len());
+        for (rail, chunks) in self.rails.iter().zip(prepared_chunks.iter()) {
             self.wr_seq += 1;
+            let wr_id = self.wr_seq;
             self.fabric
-                .post_rdma_write_imm(rail.qp_id, &chunks, imm, self.wr_seq)?;
-            wrs_posted += 1;
+                .post_rdma_write_imm(rail.qp_id, chunks, imm, wr_id)?;
+            expected_wr_ids.push(wr_id);
         }
 
         let deadline = start + STEP_TIMEOUT;
-        let mut completed = vec![false; wrs_posted];
+        let mut completed = vec![false; expected_wr_ids.len()];
         let mut wcs = [RdmaWc::default(); 8];
         let mut spins = 0u32;
         while completed.iter().any(|&c| !c) {
@@ -1685,6 +2380,21 @@ impl StageRdmaTx {
                                 self.fabric.wc_status_str(wc.status),
                                 wc.vendor_err
                             )));
+                        }
+                        if wc.opcode != IBV_WC_RDMA_WRITE {
+                            return Err(stage_err(format!(
+                                "unexpected RDMA send completion opcode {} on rail {}",
+                                wc.opcode, rail.spec.dev_name
+                            )));
+                        }
+                        if wc.wr_id != expected_wr_ids[r_idx] {
+                            return Err(stage_err(format!(
+                                "RDMA send completion wr_id mismatch on rail {}: expected {}, got {}",
+                                rail.spec.dev_name, expected_wr_ids[r_idx], wc.wr_id
+                            )));
+                        }
+                        if completed[r_idx] {
+                            return Err(stage_err("duplicate RDMA send completion for one step"));
                         }
                         completed[r_idx] = true;
                     }
@@ -1710,21 +2420,11 @@ impl StageRdmaTx {
         let wire_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         Ok((wire_ns, imm))
     }
-
-    fn release_handle(fabric: &dyn RdmaFabric, r: TxRailHandle) {
-        fabric.destroy_qp(r.qp_id);
-        fabric.dereg_mr(r.hca_id, r.tx_mr.mr_id);
-        fabric.destroy_cq(r.hca_id, r.recv_cq);
-        fabric.destroy_cq(r.hca_id, r.send_cq);
-        fabric.close_hca(r.hca_id);
-    }
 }
 
 impl Drop for StageRdmaTx {
     fn drop(&mut self) {
-        for r in self.rails.drain(..) {
-            Self::release_handle(self.fabric.as_ref(), r);
-        }
+        let _ = self.drain_teardown();
     }
 }
 
@@ -1732,7 +2432,7 @@ impl Drop for StageRdmaTx {
 pub(crate) mod testing {
     use super::*;
     use std::collections::VecDeque;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     struct MockMr {
         addr: u64,
@@ -1755,13 +2455,21 @@ pub(crate) mod testing {
         cqs: HashMap<u64, VecDeque<RdmaWc>>,
         qps: HashMap<u64, MockQp>,
         qpn_to_qp: HashMap<u32, u64>,
+        custom_hcas: Option<Vec<DiscoveredHca>>,
+        send_opcode_override: Option<u32>,
+        send_wr_id_override: Option<u64>,
+        fail_connect_qp_after: Option<usize>,
+        connect_calls: usize,
     }
 
     pub(crate) struct MockStageRdmaFabric {
         available: bool,
         mr_regs: AtomicUsize,
         write_imm_count: AtomicUsize,
-        inject_send_err: std::sync::atomic::AtomicBool,
+        inject_send_err: AtomicBool,
+        inject_post_recv_err: AtomicBool,
+        inject_destroy_qp_err: AtomicBool,
+        inject_dereg_mr_err: AtomicBool,
         state: Mutex<MockState>,
     }
 
@@ -1771,7 +2479,10 @@ pub(crate) mod testing {
                 available: true,
                 mr_regs: AtomicUsize::new(0),
                 write_imm_count: AtomicUsize::new(0),
-                inject_send_err: std::sync::atomic::AtomicBool::new(false),
+                inject_send_err: AtomicBool::new(false),
+                inject_post_recv_err: AtomicBool::new(false),
+                inject_destroy_qp_err: AtomicBool::new(false),
+                inject_dereg_mr_err: AtomicBool::new(false),
                 state: Mutex::new(MockState::default()),
             }
         }
@@ -1781,11 +2492,21 @@ pub(crate) mod testing {
                 available: false,
                 mr_regs: AtomicUsize::new(0),
                 write_imm_count: AtomicUsize::new(0),
-                inject_send_err: std::sync::atomic::AtomicBool::new(false),
+                inject_send_err: AtomicBool::new(false),
+                inject_post_recv_err: AtomicBool::new(false),
+                inject_destroy_qp_err: AtomicBool::new(false),
+                inject_dereg_mr_err: AtomicBool::new(false),
                 state: Mutex::new(MockState::default()),
             }
         }
 
+        pub(crate) fn with_custom_hcas(hcas: Vec<DiscoveredHca>) -> Self {
+            let fabric = Self::dual_rail_rocev2();
+            fabric.state.lock().unwrap().custom_hcas = Some(hcas);
+            fabric
+        }
+
+        #[allow(dead_code)]
         pub(crate) fn mr_registrations(&self) -> usize {
             self.mr_regs.load(Ordering::Relaxed)
         }
@@ -1794,7 +2515,34 @@ pub(crate) mod testing {
             self.write_imm_count.load(Ordering::Relaxed)
         }
 
-        fn make_ipv4_gid(a: u8, b: u8, c: u8, d: u8) -> [u8; 16] {
+        pub(crate) fn active_handles(&self) -> (usize, usize, usize) {
+            let s = self.state.lock().unwrap();
+            (s.qps.len(), s.mrs.len(), s.cqs.len())
+        }
+
+        pub(crate) fn fail_connect_qp_after(&self, count: usize) {
+            self.state.lock().unwrap().fail_connect_qp_after = Some(count);
+        }
+
+        pub(crate) fn set_fail_post_recv(&self, fail: bool) {
+            self.inject_post_recv_err.store(fail, Ordering::Relaxed);
+        }
+
+        pub(crate) fn set_fail_destroy_qp(&self, fail: bool) {
+            self.inject_destroy_qp_err.store(fail, Ordering::Relaxed);
+        }
+
+        pub(crate) fn set_fail_dereg_mr(&self, fail: bool) {
+            self.inject_dereg_mr_err.store(fail, Ordering::Relaxed);
+        }
+
+        pub(crate) fn set_send_wc_override(&self, opcode: Option<u32>, wr_id: Option<u64>) {
+            let mut s = self.state.lock().unwrap();
+            s.send_opcode_override = opcode;
+            s.send_wr_id_override = wr_id;
+        }
+
+        pub(crate) fn make_ipv4_gid(a: u8, b: u8, c: u8, d: u8) -> [u8; 16] {
             let mut g = [0u8; 16];
             g[10] = 0xff;
             g[11] = 0xff;
@@ -1807,11 +2555,17 @@ pub(crate) mod testing {
     }
 
     impl RdmaFabric for MockStageRdmaFabric {
-        fn discover_rails(&self, _hint_devs: &[String]) -> Result<Vec<DiscoveredHca>> {
+        fn discover_rails(&self, hint_devs: &[String]) -> Result<Vec<DiscoveredHca>> {
             if !self.available {
                 return Ok(Vec::new());
             }
-            Ok(vec![
+            if let Some(custom) = self.state.lock().unwrap().custom_hcas.clone() {
+                return Ok(custom
+                    .into_iter()
+                    .filter(|h| hint_devs.is_empty() || hint_devs.contains(&h.dev_name))
+                    .collect());
+            }
+            let hcas = vec![
                 DiscoveredHca {
                     dev_name: "mlx5_0".into(),
                     numa_node: Some(1),
@@ -1832,7 +2586,11 @@ pub(crate) mod testing {
                     mtu: 5,
                     max_msg_sz: 64 * 1024 * 1024,
                 },
-            ])
+            ];
+            Ok(hcas
+                .into_iter()
+                .filter(|h| hint_devs.is_empty() || hint_devs.contains(&h.dev_name))
+                .collect())
         }
 
         fn open_hca(&self, _spec: &DiscoveredHca) -> Result<u64> {
@@ -1864,8 +2622,12 @@ pub(crate) mod testing {
             })
         }
 
-        fn dereg_mr(&self, _hca_id: u64, mr_id: u64) {
+        fn dereg_mr(&self, _hca_id: u64, mr_id: u64) -> Result<()> {
+            if self.inject_dereg_mr_err.load(Ordering::Relaxed) {
+                return Err(stage_err("simulated ibv_dereg_mr failure"));
+            }
             self.state.lock().unwrap().mrs.remove(&mr_id);
+            Ok(())
         }
 
         fn create_cq(&self, _hca_id: u64, _cqe: i32) -> Result<u64> {
@@ -1876,8 +2638,9 @@ pub(crate) mod testing {
             Ok(cq_id)
         }
 
-        fn destroy_cq(&self, _hca_id: u64, cq_id: u64) {
+        fn destroy_cq(&self, _hca_id: u64, cq_id: u64) -> Result<()> {
             self.state.lock().unwrap().cqs.remove(&cq_id);
+            Ok(())
         }
 
         fn create_qp(
@@ -1917,6 +2680,13 @@ pub(crate) mod testing {
             _dgid: [u8; 16],
         ) -> Result<()> {
             let mut s = self.state.lock().unwrap();
+            let call_idx = s.connect_calls;
+            s.connect_calls += 1;
+            if let Some(limit) = s.fail_connect_qp_after
+                && call_idx >= limit
+            {
+                return Err(stage_err("simulated connect_qp failure"));
+            }
             let peer_id = *s
                 .qpn_to_qp
                 .get(&dest_qp_num)
@@ -1927,13 +2697,22 @@ pub(crate) mod testing {
             Ok(())
         }
 
-        fn destroy_qp(&self, qp_id: u64) {
+        fn destroy_qp(&self, qp_id: u64) -> Result<()> {
+            if self.inject_destroy_qp_err.load(Ordering::Relaxed) {
+                return Err(stage_err("simulated ibv_destroy_qp failure"));
+            }
             self.state.lock().unwrap().qps.remove(&qp_id);
+            Ok(())
         }
 
-        fn close_hca(&self, _hca_id: u64) {}
+        fn close_hca(&self, _hca_id: u64) -> Result<()> {
+            Ok(())
+        }
 
         fn post_recv_empty(&self, qp_id: u64, wr_id: u64) -> Result<()> {
+            if self.inject_post_recv_err.load(Ordering::Relaxed) {
+                return Err(stage_err("simulated post_recv_empty failure"));
+            }
             let mut s = self.state.lock().unwrap();
             let qp = s
                 .qps
@@ -1965,7 +2744,7 @@ pub(crate) mod testing {
                 s.cqs.get_mut(&send_cq).unwrap().push_back(RdmaWc {
                     wr_id,
                     status: 12,
-                    opcode: 0,
+                    opcode: IBV_WC_RDMA_WRITE,
                     vendor_err: 0xde,
                     imm_data: 0,
                 });
@@ -1998,10 +2777,12 @@ pub(crate) mod testing {
                     .ok_or_else(|| stage_err("mock peer RQ underflow (no RECV WR posted)"))?;
                 (peer.recv_cq, rw)
             };
+            let send_opcode = s.send_opcode_override.unwrap_or(IBV_WC_RDMA_WRITE);
+            let send_wr_id = s.send_wr_id_override.unwrap_or(wr_id);
             s.cqs.get_mut(&send_cq).unwrap().push_back(RdmaWc {
-                wr_id,
+                wr_id: send_wr_id,
                 status: IBV_WC_SUCCESS,
-                opcode: 0,
+                opcode: send_opcode,
                 vendor_err: 0,
                 imm_data: 0,
             });
@@ -2038,19 +2819,168 @@ pub(crate) mod testing {
         }
     }
 
+    fn test_rdma_cfg() -> StageRdmaConfig {
+        StageRdmaConfig {
+            mode: StageRdmaMode::On,
+            devs: Vec::new(),
+            min_bytes: DEFAULT_RDMA_MIN_BYTES,
+        }
+    }
+
     #[test]
-    fn subnet_pairing_prefers_exact_ipv4_slash24_match() {
+    fn subnet_pairing_prefers_exact_ipv4_slash24_and_rejects_unrelated_or_global() {
         let g0 = MockStageRdmaFabric::make_ipv4_gid(10, 210, 0, 119);
         let g1 = MockStageRdmaFabric::make_ipv4_gid(10, 210, 1, 119);
         let r0 = MockStageRdmaFabric::make_ipv4_gid(10, 210, 0, 120);
         let r1 = MockStageRdmaFabric::make_ipv4_gid(10, 210, 1, 120);
+        let unrelated = MockStageRdmaFabric::make_ipv4_gid(192, 168, 99, 5);
+        let global_v6: [u8; 16] = "2001:db8::1".parse::<Ipv6Addr>().unwrap().octets();
+        let ula_v6_a: [u8; 16] = "fd00:210::1".parse::<Ipv6Addr>().unwrap().octets();
+        let ula_v6_b: [u8; 16] = "fd00:210::2".parse::<Ipv6Addr>().unwrap().octets();
+
         assert_eq!(subnet_match_score(&g0, &r0), 3);
         assert_eq!(subnet_match_score(&g1, &r1), 3);
         assert_eq!(subnet_match_score(&g0, &r1), 2);
+        assert_eq!(subnet_match_score(&g0, &unrelated), 0);
+        assert!(!is_valid_roce_gid(&global_v6));
+        assert_eq!(subnet_match_score(&global_v6, &global_v6), 0);
+        assert!(is_valid_roce_gid(&ula_v6_a));
+        assert_eq!(subnet_match_score(&ula_v6_a, &ula_v6_b), 2);
+        assert_eq!(subnet_match_score(&g0, &ula_v6_a), 0);
     }
 
     #[test]
-    fn rdma_cq_error_and_imm_mismatch_fail_closed() {
+    fn rdma_discovery_rejects_global_ipv6_and_unrelated_subnets() {
+        let hcas = vec![
+            DiscoveredHca {
+                dev_name: "mlx5_global".into(),
+                numa_node: Some(0),
+                port_num: 1,
+                gid_index: 3,
+                gid: "2001:db8::1".parse::<Ipv6Addr>().unwrap().octets(),
+                lid: 0,
+                mtu: 5,
+                max_msg_sz: 1 << 30,
+            },
+            DiscoveredHca {
+                dev_name: "mlx5_unrelated".into(),
+                numa_node: Some(0),
+                port_num: 1,
+                gid_index: 3,
+                gid: MockStageRdmaFabric::make_ipv4_gid(172, 16, 42, 9),
+                lid: 0,
+                mtu: 5,
+                max_msg_sz: 1 << 30,
+            },
+            DiscoveredHca {
+                dev_name: "mlx5_stage".into(),
+                numa_node: Some(1),
+                port_num: 1,
+                gid_index: 3,
+                gid: MockStageRdmaFabric::make_ipv4_gid(10, 210, 0, 120),
+                lid: 0,
+                mtu: 5,
+                max_msg_sz: 1 << 30,
+            },
+        ];
+        let stage_ips = ["10.210.0.119".parse::<IpAddr>().unwrap()];
+        let filtered = filter_hcas_for_stage(hcas.clone(), &stage_ips);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].dev_name, "mlx5_stage");
+
+        // Verify PendingRdmaRx::prepare ignores global IPv6 and unrelated subnets when none match.
+        let non_matching_only = vec![hcas[0].clone(), hcas[1].clone()];
+        let bad_fabric = Arc::new(MockStageRdmaFabric::with_custom_hcas(non_matching_only));
+        let mut rx_bufs = [
+            Arc::new(BoundaryBuffer::new(None)),
+            Arc::new(BoundaryBuffer::new(None)),
+            Arc::new(BoundaryBuffer::new(None)),
+        ];
+        let (offer, pending, _) = PendingRdmaRx::prepare(
+            bad_fabric,
+            &mut rx_bufs,
+            256 * 1024,
+            None,
+            &test_rdma_cfg(),
+            &stage_ips,
+            &[0x11u8; 32],
+            &[0x22u8; 32],
+        )
+        .unwrap();
+        assert!(offer.is_empty());
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    fn rdma_cq_error_imm_and_tx_wc_validation_fail_closed() {
+        let fabric = Arc::new(MockStageRdmaFabric::dual_rail_rocev2());
+        let cap = 256 * 1024;
+        let cfg = test_rdma_cfg();
+        let key = [0x44u8; 32];
+        let c_chal = [0x55u8; 32];
+        let s_chal = [0x66u8; 32];
+        let mut rx_bufs = [
+            Arc::new(BoundaryBuffer::new(None)),
+            Arc::new(BoundaryBuffer::new(None)),
+            Arc::new(BoundaryBuffer::new(None)),
+        ];
+        let (offer, pending, _) = PendingRdmaRx::prepare(
+            fabric.clone(),
+            &mut rx_bufs,
+            cap,
+            None,
+            &cfg,
+            &[],
+            &key,
+            &c_chal,
+        )
+        .unwrap();
+        let (reply, tx_opt, _) = StageRdmaTx::setup_from_offer(
+            fabric.clone(),
+            &offer,
+            cap,
+            None,
+            &cfg,
+            &[],
+            &key,
+            &c_chal,
+            &s_chal,
+        )
+        .unwrap();
+        let mut tx = tx_opt.unwrap();
+        let mut rx = pending.unwrap().finalize(&reply, &s_chal).unwrap().unwrap();
+        assert_eq!(tx.rail_count(), 2);
+        assert_eq!(rx.rail_count(), 2);
+
+        // 1. Stale/wrong immediate detected locally on RX without trusting peer-supplied imm (HFI-10).
+        let payload = vec![0x5a; cap];
+        let (_ns, _imm) = tx.send_boundary_slot(10, 1, &payload).unwrap();
+        let buf = Arc::get_mut(&mut rx_bufs[1]).unwrap();
+        let err = rx.wait_boundary_slot(9, 1, cap, buf).unwrap_err();
+        assert!(err.to_string().contains("immediate sequence mismatch"));
+
+        // 2. Wrong TX completion opcode fails closed (HFI-10).
+        fabric.set_send_wc_override(Some(0), None);
+        let err = tx.send_boundary_slot(11, 0, &payload).unwrap_err();
+        assert!(err.to_string().contains("unexpected RDMA send completion opcode"));
+        fabric.set_send_wc_override(None, Some(999_999));
+        let err = tx.send_boundary_slot(12, 0, &payload).unwrap_err();
+        assert!(err.to_string().contains("wr_id mismatch"));
+        fabric.set_send_wc_override(None, None);
+
+        // 3. Active send CQ error fails closed cleanly.
+        fabric.inject_send_err.store(true, Ordering::Relaxed);
+        let err = tx.send_boundary_slot(13, 0, &payload).unwrap_err();
+        assert!(err.to_string().contains("RDMA send failed"));
+    }
+
+    #[test]
+    fn rdma_offer_reply_authentication_and_wire_checks_reject_tampering_and_overflow() {
+        let key = [0x12u8; 32];
+        let other = [0x34u8; 32];
+        let c_chal = [0x56u8; 32];
+        let s_chal = [0x78u8; 32];
+        let cfg = test_rdma_cfg();
         let fabric = Arc::new(MockStageRdmaFabric::dual_rail_rocev2());
         let cap = 256 * 1024;
         let mut rx_bufs = [
@@ -2058,25 +2988,322 @@ pub(crate) mod testing {
             Arc::new(BoundaryBuffer::new(None)),
             Arc::new(BoundaryBuffer::new(None)),
         ];
-        let (offer, pending, _) =
-            PendingRdmaRx::prepare(fabric.clone(), &mut rx_bufs, cap, None).unwrap();
-        let (reply, tx_opt, _) =
-            StageRdmaTx::setup_from_offer(fabric.clone(), &offer, cap, None).unwrap();
+        let (offer, _pending, _) = PendingRdmaRx::prepare(
+            fabric.clone(),
+            &mut rx_bufs,
+            cap,
+            None,
+            &cfg,
+            &[],
+            &key,
+            &c_chal,
+        )
+        .unwrap();
+
+        // Wrong key rejects offer before pairing or slab allocation.
+        assert!(decode_rdma_offer(&other, &c_chal, &offer).is_err());
+
+        // Wire LID overflow (`> u16::MAX`) and checked remote_addr + cap overflow fail before QP ops.
+        let overflow_offer = encode_rdma_offer(
+            &key,
+            &c_chal,
+            DEFAULT_RDMA_MIN_BYTES,
+            &[RailOffer {
+                dev_name: "mlx5_0".into(),
+                gid: MockStageRdmaFabric::make_ipv4_gid(10, 210, 0, 120),
+                lid: 0,
+                mtu: 5,
+                max_msg_sz: 1 << 30,
+                qp_num: 10,
+                slots: [
+                    SlotMrSpec {
+                        remote_addr: u64::MAX - 1024,
+                        rkey: 1,
+                        cap: 4096,
+                    },
+                    SlotMrSpec {
+                        remote_addr: 0x1000,
+                        rkey: 2,
+                        cap: 4096,
+                    },
+                    SlotMrSpec {
+                        remote_addr: 0x2000,
+                        rkey: 3,
+                        cap: 4096,
+                    },
+                ],
+            }],
+        );
+        assert!(decode_rdma_offer(&key, &c_chal, &overflow_offer).is_err());
+
+        // Construct an offer with u32 LID exceeding u16::MAX manually and sign it.
+        let mut bad_lid_payload = Vec::new();
+        bad_lid_payload.push(1u8);
+        write_u64(&mut bad_lid_payload, DEFAULT_RDMA_MIN_BYTES as u64);
+        bad_lid_payload.push(1u8);
+        write_fixed_str(&mut bad_lid_payload, "mlx5_0");
+        bad_lid_payload.extend_from_slice(&MockStageRdmaFabric::make_ipv4_gid(10, 210, 0, 120));
+        write_u32(&mut bad_lid_payload, u32::from(u16::MAX) + 1);
+        write_u32(&mut bad_lid_payload, 5);
+        write_u32(&mut bad_lid_payload, 1 << 20);
+        write_u32(&mut bad_lid_payload, 42);
+        for s in 0..3u64 {
+            write_u64(&mut bad_lid_payload, 0x1_0000 + s * 0x1_0000);
+            write_u32(&mut bad_lid_payload, (s + 1) as u32);
+            write_u64(&mut bad_lid_payload, 4096);
+        }
+        let mac = hmac_blake2b_256_bytes(&key, b"flare-stage-rdma-offer-v1", &[&c_chal, &bad_lid_payload]);
+        bad_lid_payload.extend_from_slice(&mac);
+        assert!(decode_rdma_offer(&key, &c_chal, &bad_lid_payload).is_err());
+
+        // Reply bound to offer rejects mismatched server_challenge / wrong offer.
+        let (reply, _tx, _) = StageRdmaTx::setup_from_offer(
+            fabric,
+            &offer,
+            cap,
+            None,
+            &cfg,
+            &[],
+            &key,
+            &c_chal,
+            &s_chal,
+        )
+        .unwrap();
+        assert!(decode_rdma_reply(&key, &c_chal, &[0x99u8; 32], &offer, &reply).is_err());
+        assert!(decode_rdma_reply(&key, &c_chal, &s_chal, b"other-offer", &reply).is_err());
+    }
+
+    #[test]
+    fn rdma_preflight_rejects_oversized_or_wrapping_descriptors_with_zero_writes() {
+        let fabric = Arc::new(MockStageRdmaFabric::dual_rail_rocev2());
+        let cap = 1024 * 1024;
+        let cfg = test_rdma_cfg();
+        let key = [0x21u8; 32];
+        let c_chal = [0x22u8; 32];
+        let s_chal = [0x23u8; 32];
+        let mut rx_bufs = [
+            Arc::new(BoundaryBuffer::new(None)),
+            Arc::new(BoundaryBuffer::new(None)),
+            Arc::new(BoundaryBuffer::new(None)),
+        ];
+        let (offer, pending, _) = PendingRdmaRx::prepare(
+            fabric.clone(),
+            &mut rx_bufs,
+            cap,
+            None,
+            &cfg,
+            &[],
+            &key,
+            &c_chal,
+        )
+        .unwrap();
+        let (reply, tx_opt, _) = StageRdmaTx::setup_from_offer(
+            fabric.clone(),
+            &offer,
+            cap,
+            None,
+            &cfg,
+            &[],
+            &key,
+            &c_chal,
+            &s_chal,
+        )
+        .unwrap();
         let mut tx = tx_opt.unwrap();
-        let mut rx = pending.unwrap().finalize(&reply).unwrap().unwrap();
-        assert_eq!(tx.rail_count(), 2);
-        assert_eq!(rx.rail_count(), 2);
+        let _rx = pending.unwrap().finalize(&reply, &s_chal).unwrap().unwrap();
 
-        // 1. Mismatched immediate tag detected on RX CQ fails closed.
-        let payload = vec![0x5a; cap];
-        let (_ns, imm) = tx.send_boundary_slot(10, 1, &payload).unwrap();
-        let buf = Arc::get_mut(&mut rx_bufs[1]).unwrap();
-        let err = rx.wait_boundary_slot(10, 1, imm ^ 1, cap, buf).unwrap_err();
-        assert!(err.to_string().contains("immediate sequence mismatch"));
+        // Force rail 1's remote slot 0 to reject range check AFTER rail 0 passes: preflight MUST
+        // reject BEFORE rail 0 posts any WR (zero RDMA writes).
+        tx.rails[1].remote_slots[0].cap = 16 * 1024;
+        let payload = vec![0x77u8; cap];
+        let err = tx.send_boundary_slot(1, 0, &payload).unwrap_err();
+        assert!(err.to_string().contains("exceeds remote RDMA slot capacity"));
+        assert_eq!(fabric.rdma_write_imm_count(), 0);
 
-        // 2. Active send CQ error fails closed cleanly.
-        fabric.inject_send_err.store(true, Ordering::Relaxed);
-        let err = tx.send_boundary_slot(11, 0, &payload).unwrap_err();
-        assert!(err.to_string().contains("RDMA send failed"));
+        // With 1 MiB split across 2 rails (512 KiB each) and 4096-byte chunking, rail 1 needs
+        // 128 chunks (> MAX_RDMA_SEND_WR = 64) after rail 0 passes -> must reject with zero writes.
+        tx.rails[1].remote_slots[0].cap = cap;
+        tx.rails[1].max_chunk_bytes = 4096;
+        let err = tx.send_boundary_slot(2, 0, &payload).unwrap_err();
+        assert!(err.to_string().contains("MAX_RDMA_SEND_WR"));
+        assert_eq!(fabric.rdma_write_imm_count(), 0);
+    }
+
+    #[test]
+    fn rdma_local_finalize_failure_releases_handles_and_falls_back_to_tcp() {
+        let fabric = Arc::new(MockStageRdmaFabric::dual_rail_rocev2());
+        let cap = 256 * 1024;
+        let cfg = test_rdma_cfg();
+        let key = [0x31u8; 32];
+        let c_chal = [0x32u8; 32];
+        let s_chal = [0x33u8; 32];
+        let mut rx_bufs = [
+            Arc::new(BoundaryBuffer::new(None)),
+            Arc::new(BoundaryBuffer::new(None)),
+            Arc::new(BoundaryBuffer::new(None)),
+        ];
+        let (offer, pending, _) = PendingRdmaRx::prepare(
+            fabric.clone(),
+            &mut rx_bufs,
+            cap,
+            None,
+            &cfg,
+            &[],
+            &key,
+            &c_chal,
+        )
+        .unwrap();
+        let (reply, tx_opt, _) = StageRdmaTx::setup_from_offer(
+            fabric.clone(),
+            &offer,
+            cap,
+            None,
+            &cfg,
+            &[],
+            &key,
+            &c_chal,
+            &s_chal,
+        )
+        .unwrap();
+        drop(tx_opt);
+
+        // Fail local connect_qp on the SECOND rail during downstream finalize (HFI-08).
+        fabric.fail_connect_qp_after(1);
+        let rx_opt = pending.unwrap().finalize(&reply, &s_chal).unwrap();
+        assert!(rx_opt.is_none(), "local connect_qp failure must fall back cleanly");
+        assert_eq!(fabric.active_handles(), (0, 0, 0));
+
+        // Same for post_recv_empty failure during downstream finalize.
+        let fabric2 = Arc::new(MockStageRdmaFabric::dual_rail_rocev2());
+        let (offer2, pending2, _) = PendingRdmaRx::prepare(
+            fabric2.clone(),
+            &mut rx_bufs,
+            cap,
+            None,
+            &cfg,
+            &[],
+            &key,
+            &c_chal,
+        )
+        .unwrap();
+        let (reply2, tx2, _) = StageRdmaTx::setup_from_offer(
+            fabric2.clone(),
+            &offer2,
+            cap,
+            None,
+            &cfg,
+            &[],
+            &key,
+            &c_chal,
+            &s_chal,
+        )
+        .unwrap();
+        drop(tx2);
+        fabric2.set_fail_post_recv(true);
+        let rx_opt2 = pending2.unwrap().finalize(&reply2, &s_chal).unwrap();
+        assert!(rx_opt2.is_none(), "local post_recv failure must fall back cleanly");
+        assert_eq!(fabric2.active_handles(), (0, 0, 0));
+    }
+
+    #[test]
+    fn rdma_skips_below_threshold_and_respects_memory_budget() {
+        let fabric = Arc::new(MockStageRdmaFabric::dual_rail_rocev2());
+        let cfg = test_rdma_cfg();
+        let key = [0x51u8; 32];
+        let c_chal = [0x52u8; 32];
+        let mut rx_bufs = [
+            Arc::new(BoundaryBuffer::new(None)),
+            Arc::new(BoundaryBuffer::new(None)),
+            Arc::new(BoundaryBuffer::new(None)),
+        ];
+        let small_cap = DEFAULT_RDMA_MIN_BYTES - 4096;
+        let (offer, pending, _) = PendingRdmaRx::prepare(
+            fabric.clone(),
+            &mut rx_bufs,
+            small_cap,
+            None,
+            &cfg,
+            &[],
+            &key,
+            &c_chal,
+        )
+        .unwrap();
+        assert!(offer.is_empty());
+        assert!(pending.is_none());
+        assert_eq!(fabric.mr_registrations(), 0);
+        assert!(rx_bufs.iter().all(|b| b.capacity() == 0));
+
+        // Host memory budget guard rejects slabs exceeding MemAvailable headroom.
+        let low_mem = "MemAvailable:    16384 kB\n";
+        assert!(!host_ram_allows_rdma_slabs_with_meminfo(
+            16 * 1024 * 1024,
+            3,
+            Some(low_mem),
+            64 * 1024 * 1024,
+        ));
+        let high_mem = "MemAvailable:    1048576 kB\n";
+        assert!(host_ram_allows_rdma_slabs_with_meminfo(
+            16 * 1024 * 1024,
+            3,
+            Some(high_mem),
+            2 * 1024 * 1024 * 1024,
+        ));
+    }
+
+    #[test]
+    fn rdma_teardown_retains_slabs_and_handles_when_verbs_destroy_fails() {
+        let fabric = Arc::new(MockStageRdmaFabric::dual_rail_rocev2());
+        let cap = 256 * 1024;
+        let cfg = test_rdma_cfg();
+        let key = [0x71u8; 32];
+        let c_chal = [0x72u8; 32];
+        let s_chal = [0x73u8; 32];
+        let mut rx_bufs = [
+            Arc::new(BoundaryBuffer::new(None)),
+            Arc::new(BoundaryBuffer::new(None)),
+            Arc::new(BoundaryBuffer::new(None)),
+        ];
+        let (offer, pending, _) = PendingRdmaRx::prepare(
+            fabric.clone(),
+            &mut rx_bufs,
+            cap,
+            None,
+            &cfg,
+            &[],
+            &key,
+            &c_chal,
+        )
+        .unwrap();
+        let (reply, tx_opt, _) = StageRdmaTx::setup_from_offer(
+            fabric.clone(),
+            &offer,
+            cap,
+            None,
+            &cfg,
+            &[],
+            &key,
+            &c_chal,
+            &s_chal,
+        )
+        .unwrap();
+        drop(tx_opt);
+
+        let mut rx = pending.unwrap().finalize(&reply, &s_chal).unwrap().unwrap();
+        // Grab a Weak ref to slot 0's MappedSlab, then drop `rx_bufs` (simulating StageClient drop
+        // while PeerStore/StageChannel survives).
+        let slab0_weak = Arc::downgrade(rx_bufs[0].slab().unwrap());
+        drop(rx_bufs);
+        assert!(slab0_weak.upgrade().is_some(), "StageRdmaRx must retain MappedSlab");
+
+        // Failing `destroy_qp` prevents dereg_mr and keeps MappedSlab alive through drain_teardown.
+        fabric.set_fail_destroy_qp(true);
+        let err = rx.drain_teardown().expect_err("destroy_qp failure must surface");
+        assert!(err.to_string().contains("ibv_destroy_qp failure"));
+        assert!(
+            slab0_weak.upgrade().is_some(),
+            "unconfirmed QP teardown must keep MappedSlab mapped"
+        );
+        let (qps, mrs, cqs) = fabric.active_handles();
+        assert!(qps > 0 && mrs > 0 && cqs > 0);
     }
 }
