@@ -238,7 +238,16 @@ complete page chain, tail count, bucket digest, and row slot.
   Completed stores, fetches, and `Present` confirmations attach host-restore
   cost hints so already-offloaded idle checkpoints yield VRAM before
   un-offloaded prefixes, and host eviction or expiry clears those hints. Local
-  stores implement `reused` to refresh recency on GPU reuse or completion.
+  DRAM and NVMe stores use the same GDSF-Clock priority family
+  (`Index::select_gdsf`: `clock_base_l + mult * marginal_prefill_saved_ns /
+  reclaimed_units` with `4x` reuse multiplier, priority-0 single-child redundant
+  row compaction, and eligibility-gated heap branch-and-bound selection,
+  `O(log N)` when the minimum heap entry is unkept), implement `reused` to mark
+  demonstrated cross-request reuse and refresh each node's base clock on GPU
+  admission hits or host restore completion (walking flat-DRAM ancestors in
+  `CompositeStore`), and implement `touched` for completion recency refreshes so
+  1-shot requests update LRU recency and TTL without receiving the `4x` reuse
+  multiplier.
 
 ### 2.3 Index and lookup
 
@@ -355,8 +364,20 @@ contiguous VMA before CUDA registration.
   Memory-only split pools and pooled records stay per-rank (memory stores with
   replicated records refuse pool announcement; recovered replicated files remain
   local).
-- **Maintenance floors.** Allocation preserves `intake_slots` free slots by
-  evicting coldest eligible durable records. Composite maintenance starts disk
+- **Maintenance floors and host eviction.** Capacity eviction in `MemoryStore`
+  and `DiskStore` preserves `intake_slots` (or the disk byte limit) via
+  `Index::select_gdsf`, scoring leaves by marginal `prefill_saved_ns` per
+  actual reclaimed physical unit (deduplicated slab count in DRAM, file bytes on
+  NVMe) and compacting redundant single-child interior rows at priority 0. In
+  `CompositeStore`, flat DRAM scales delta children to their marginal
+  `prefill_saved_ns` and propagates marginal pricing, capture role, and reuse on
+  disk-to-DRAM promotions so shared ancestors and rowless promoted roots are not
+  inverted or starved. If any eligible usable candidate lacks a consistent price
+  estimate (for example, unpriced `.ckpt` records recovered across a restart
+  before fresh captures replace them), `select_gdsf` falls back conservatively
+  to LRU order without advancing the inflation clock. Background pool-spill
+  retirement (`retire_for`) and unprofitable drain pruning
+  (`prune_unprofitable_drain_leaves`) remain LRU-ordered and unchanged. Composite maintenance starts disk
   writes when `free + clean < 2 × intake_slots + compressing_slots` (bounding
   write-ahead to `2 × intake + 1 largest record`). Warm memory-plus-pool
   maintenance starts pool retirements when
@@ -530,8 +551,11 @@ scanning disk records, then attaching one shared `Binding` to each rank's
   reports the terminal's direct parent first, then the terminal; completion or
   client stop after progress without terminal publication reports only the
   retained prefix (preemption, errors, and zero-progress cancels emit no
-  completion notice). Notices update only the named key's LRU position without
-  recreating evicted copies or blocking compaction.
+  completion notice). GPU admission hits and host restores call `reused` to
+  update recency, base clock, and demonstrated-reuse state (`4x` GDSF
+  multiplier), whereas completion notices call `touched` to refresh LRU recency
+  and TTL only (walking flat-DRAM ancestors in `CompositeStore`) without
+  awarding reuse credit, recreating evicted copies, or blocking compaction.
 - **Inbound profitability and initial rates.** Restores run when transfer time
   (bytes / tier rate) is below half of replaced prefill time. Initial seeds
   before three completed transfers set the rolling median are `20e9` bytes/s

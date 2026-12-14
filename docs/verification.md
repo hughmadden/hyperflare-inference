@@ -33,7 +33,7 @@ Derive actions from actual ownership, message, enqueue, completion, and retireme
 
 State safety invariants independently of transitions; check liveness only with explicit fairness assumptions. Stop allocation at finite bounds without inventing identity wraparound. When a model yields a counterexample, replay it against actual Rust before revising a model error; preserve valid failing properties.
 
-A TLC pass verifies only the bounded abstract specification. Connect it via Rust conformance tests calling production coordinator entry points (not only atomic/channel primitives) and checking observed edges against the specification's transition relation. Unbounded theorems or full refinement require proof beyond finite trace checking. Tooling, models, and commands live in [verification/helios-lifecycle/README.md](../verification/helios-lifecycle/README.md) and [helios-lifecycle/SKILL.md](../.agents/skills/helios-lifecycle/SKILL.md).
+A TLC pass verifies only the bounded abstract specification. Connect it via Rust conformance tests calling production coordinator entry points (not only atomic/channel primitives) and checking observed edges against the specification's transition relation. Unbounded theorems or full refinement require proof beyond finite trace checking. Tooling, models, and commands live in [verification/helios-lifecycle/README.md](../verification/helios-lifecycle/README.md), [verification/selene-gdsf/README.md](../verification/selene-gdsf/README.md), and [helios-lifecycle/SKILL.md](../.agents/skills/helios-lifecycle/SKILL.md).
 
 ## Mutation testing
 

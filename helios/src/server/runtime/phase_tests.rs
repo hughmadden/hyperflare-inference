@@ -2966,6 +2966,7 @@ fn completion_reuse_follows_copy_settlement_and_precedes_store_submission() {
         fn stats(&self) -> StoreStats { self.0.stats() }
         fn close(&mut self) -> StoreResult<()> { self.0.close() }
         fn reused(&mut self, k: PrefixKey) { self.1.send(("reuse", k)).unwrap(); self.0.reused(k); }
+        fn touched(&mut self, k: PrefixKey) { self.1.send(("touch", k)).unwrap(); self.0.touched(k); }
         fn store(&mut self, p: &PublishedCheckpoint) -> StoreResult<StoreOutcome> {
             self.1.send(("store", p.key)).unwrap(); self.0.store(p)
         }
@@ -2991,8 +2992,50 @@ fn completion_reuse_follows_copy_settlement_and_precedes_store_submission() {
     assert!(worker.service_store().unwrap());
     let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
     history.append(&[4; 64], &[]).unwrap();
-    assert_eq!(calls.try_iter().collect::<Vec<_>>(), [("settled", first), ("reuse", first), ("store", history.key_at(64).unwrap())]);
+    assert_eq!(calls.try_iter().collect::<Vec<_>>(), [("settled", first), ("touch", first), ("store", history.key_at(64).unwrap())]);
     assert!(worker.service_store().unwrap());
+}
+
+#[test]
+fn admission_prefix_hit_calls_reused_while_one_shot_completion_only_calls_touched() {
+    use flare_selene::{History, HostHit, HostStore, InboundTicket, PrefixKey, PublishedCheckpoint, Result as StoreResult, StoreEvent, StoreOutcome, StoreStats, memory::MemoryStore};
+    struct EventStore(MemoryStore, mpsc::Sender<(&'static str, PrefixKey)>);
+    impl HostStore for EventStore {
+        fn lookup(&mut self, h: &dyn History, r: u64, b: u64) -> Option<HostHit> { self.0.lookup(h, r, b) }
+        fn can_fetch(&self, h: &HostHit) -> bool { self.0.can_fetch(h) }
+        fn fetch(&mut self, h: HostHit, t: InboundTicket) -> StoreResult<()> { self.0.fetch(h, t) }
+        fn stats(&self) -> StoreStats { self.0.stats() }
+        fn close(&mut self) -> StoreResult<()> { self.0.close() }
+        fn reused(&mut self, k: PrefixKey) { self.1.send(("reuse", k)).unwrap(); self.0.reused(k); }
+        fn touched(&mut self, k: PrefixKey) { self.1.send(("touch", k)).unwrap(); self.0.touched(k); }
+        fn store(&mut self, p: &PublishedCheckpoint) -> StoreResult<StoreOutcome> { self.0.store(p) }
+        fn poll(&mut self, events: &mut Vec<StoreEvent>) -> StoreResult<()> { self.0.poll(events) }
+    }
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let (log, calls) = mpsc::channel();
+    let mut worker = prompt_capture_worker(&fixture, receiver);
+    worker.attach_store(Some(Box::new(EventStore(two_prompt_store(fixture.config.identity), log))));
+
+    // Request 1: 1-shot prompt -> stores checkpoint, settles, completes.
+    let _first = capture_store_prompt(&fixture, &mut worker, &sender, 3, 1, 1);
+    assert!(worker.service_store().unwrap()); // submit
+    assert!(worker.service_store().unwrap()); // settle
+    assert!(worker.publish().unwrap());       // complete request 1
+    worker.service_store().unwrap();          // flush completion touch
+
+    let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
+    history.append(&[3; 64], &[]).unwrap();
+    let first_key = history.key_at(64).unwrap();
+    let after_one_shot: Vec<_> = calls.try_iter().collect();
+    assert_eq!(after_one_shot, [("touch", first_key)]);
+
+    // Request 2: extends the exact cached GPU prefix -> genuine cross-request admission hit.
+    let (incoming, _gen2) = fixture.incoming(vec![3; 65], 1);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let after_hit: Vec<_> = calls.try_iter().collect();
+    assert_eq!(after_hit, [("reuse", first_key)]);
 }
 
 #[test]
