@@ -231,16 +231,16 @@ mod linux {
         Ok(())
     }
 
-    pub(crate) fn bind_memory_prefer_numa(ptr: *mut u8, len: usize, node: usize) {
+    pub(crate) fn bind_memory_prefer_numa(ptr: *mut u8, len: usize, node: usize) -> bool {
         const MPOL_PREFERRED: libc::c_int = 1;
         const MPOL_MF_MOVE: libc::c_uint = 1 << 1;
         if node >= std::mem::size_of::<libc::c_ulong>() * 8 || len == 0 {
-            return;
+            return false;
         }
         let nodemask: libc::c_ulong = 1 << node;
         let maxnode: libc::c_ulong = (std::mem::size_of::<libc::c_ulong>() * 8) as libc::c_ulong;
         unsafe {
-            let _ = libc::syscall(
+            libc::syscall(
                 libc::SYS_mbind,
                 ptr as *mut libc::c_void,
                 len as libc::size_t,
@@ -248,7 +248,7 @@ mod linux {
                 &nodemask as *const libc::c_ulong,
                 maxnode,
                 MPOL_MF_MOVE,
-            );
+            ) == 0
         }
     }
 }
@@ -277,7 +277,9 @@ mod linux {
     pub(crate) fn pin_current_thread_to_cpus(_cpus: &[usize]) -> std::io::Result<()> {
         Ok(())
     }
-    pub(crate) fn bind_memory_prefer_numa(_ptr: *mut u8, _len: usize, _node: usize) {}
+    pub(crate) fn bind_memory_prefer_numa(_ptr: *mut u8, _len: usize, _node: usize) -> bool {
+        false
+    }
 }
 
 pub(crate) use linux::{
@@ -709,11 +711,28 @@ impl BoundaryBuffer {
                     std::io::Error::last_os_error()
                 )));
             }
+            struct AffinityRestoreGuard(Option<Vec<usize>>);
+            impl Drop for AffinityRestoreGuard {
+                fn drop(&mut self) {
+                    if let Some(cpus) = self.0.take() {
+                        let _ = linux::pin_current_thread_to_cpus(&cpus);
+                    }
+                }
+            }
             let raw = mapped as *mut u8;
+            let mut _affinity_guard = AffinityRestoreGuard(None);
             if let Some(node) = self.numa_node
                 && new_cap >= MIN_NUMA_PIN_BUFFER_BYTES
+                && !linux::bind_memory_prefer_numa(raw, new_cap, node)
             {
-                linux::bind_memory_prefer_numa(raw, new_cap, node);
+                // Container seccomp may reject `mbind` with `EPERM`; fall back to Linux
+                // first-touch placement by pinning this thread to `node`'s CPUs while
+                // faulting and locking the slab, then restoring the original mask on drop.
+                if let Some(orig) = linux::current_thread_allowed_cpus()
+                    && pin_current_thread_to_numa_with_allowed(node, Some(&orig))
+                {
+                    _affinity_guard.0 = Some(orig);
+                }
             }
             #[cfg(target_os = "linux")]
             if new_cap >= THP_HINT_THRESHOLD_BYTES {
@@ -947,5 +966,16 @@ mod tests {
             assert!(target_cpus_for_numa(1, Some(&n0)).is_none());
             assert_eq!(target_cpus_for_numa(1, Some(&combined)).unwrap(), n1);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn boundary_buffer_numa_pin_restores_calling_thread_affinity() {
+        let before = current_thread_allowed_cpus().expect("allowed cpu mask");
+        let mut buf = BoundaryBuffer::new(Some(0));
+        buf.ensure_capacity(MIN_NUMA_PIN_BUFFER_BYTES).unwrap();
+        let after = current_thread_allowed_cpus().expect("allowed cpu mask");
+        assert_eq!(after, before);
+        assert!(buf.capacity() >= MIN_NUMA_PIN_BUFFER_BYTES);
     }
 }

@@ -46,6 +46,7 @@ const IBV_LINK_LAYER_ETHERNET: u8 = 2;
 const IBV_WR_RDMA_WRITE_WITH_IMM: u32 = 1;
 const IBV_WC_RDMA_WRITE: u32 = 1;
 const IBV_WC_RECV_RDMA_WITH_IMM: u32 = 129;
+const IBV_ACCESS_RELAXED_ORDERING: c_int = 1 << 20;
 
 #[repr(C, align(8))]
 #[derive(Clone, Copy)]
@@ -621,8 +622,18 @@ impl RdmaFabric for LiveRdmaFabric {
                 .ok_or_else(|| stage_err("invalid HCA handle for ibv_reg_mr"))?
                 .pd
         };
-        let access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
-        let mr = unsafe { (api.reg_mr)(pd, addr.cast(), len, access) };
+        let base_access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
+        let mut mr = unsafe {
+            (api.reg_mr)(
+                pd,
+                addr.cast(),
+                len,
+                base_access | IBV_ACCESS_RELAXED_ORDERING,
+            )
+        };
+        if mr.is_null() {
+            mr = unsafe { (api.reg_mr)(pd, addr.cast(), len, base_access) };
+        }
         if mr.is_null() {
             return Err(stage_err(format!(
                 "ibv_reg_mr({len} bytes) failed: {}",
