@@ -5541,11 +5541,27 @@ fn short_prefill_tail_caps_service_price_on_decode_transition() {
     }
     let req = s.request(handle).unwrap();
     assert_eq!(req.phase, RequestPhase::Decode);
-    assert!(req.accounting.service.prefill_rate.is_some());
+    // The stored prefill normalizer is the padded tail's own rate, so entering decode is an
+    // upward rate jump.
+    let tail_rate = req.accounting.service.prefill_rate.unwrap();
+    assert!(
+        (tail_rate - 0.12).abs() < 1e-9,
+        "prefill normalizer should be the 2-token padded tail rate: got {tail_rate}"
+    );
+    // The share accrued before the transition includes the 2 ms the request waited, unserved,
+    // behind its own anchor snapshot, so it can exceed `token_fairness`.
+    let tail_share = req
+        .accounting
+        .service
+        .tokens
+        .unwrap()
+        .log_price(s.policy.token_fairness)
+        .exp()
+        * tail_rate;
     let (decode_rate, _) = s.service_rates(req);
     let decode_rate = decode_rate.unwrap();
     assert!(
-        decode_rate > 0.12,
+        decode_rate > tail_rate,
         "decode feasible rate should exceed 2-token padded tail rate"
     );
     // lane_values must cap upward rate jumps before the first decode commit.
@@ -5555,9 +5571,8 @@ fn short_prefill_tail_caps_service_price_on_decode_transition() {
         * scale.exp();
     let normalized_share = unscaled_token_price * decode_rate;
     assert!(
-        normalized_share <= s.policy.token_fairness + 1e-6,
-        "lane_values decode transition must not inflate normalized token share: got {normalized_share}, limit {}",
-        s.policy.token_fairness
+        normalized_share <= tail_share + 1e-6,
+        "lane_values decode transition must not inflate normalized token share: got {normalized_share}, limit {tail_share}"
     );
 
     // Committing the first decode step rebases upward in service_participants and clears prefill_rate.
@@ -5571,10 +5586,15 @@ fn short_prefill_tail_caps_service_price_on_decode_transition() {
         - s.policy.output_token_value * (-post_scale).exp())
         * post_scale.exp();
     let post_normalized_share = post_unscaled_price * decode_rate;
+    // After the commit the price also carries the committed step's projected service. Service
+    // over `T` ms raises a normalized price by at most `token_fairness * T / adaptation_ms`, the
+    // unserved growth of `ServicePrice::observe`; an uncapped transition would instead multiply
+    // the share by `decode_rate / tail_rate`.
+    let step_ms = decode_plan.estimated_duration_ns() as f64 / 1e6;
+    let limit = tail_share + s.policy.token_fairness * step_ms / s.policy.adaptation_ms;
     assert!(
-        post_normalized_share <= s.policy.token_fairness + 1e-6,
-        "service_participants decode transition must not inflate normalized token share: got {post_normalized_share}, limit {}",
-        s.policy.token_fairness
+        post_normalized_share <= limit + 1e-6,
+        "service_participants decode transition must not inflate normalized token share: got {post_normalized_share}, limit {limit}"
     );
 }
 
@@ -13502,4 +13522,211 @@ fn bulk_slot_cover_affine_stride_handles_segments_past_2048_chunks() {
     assert!(!has_terminal);
     assert!(rest_ns < best_ns && rest_ns > 0);
     assert!(matches!(cache.slots[0], Some(super::policy::SlotCover::Bulk { .. })));
+}
+
+// ---------------------------------------------------------------------------------------------
+// prefill token-rate normalizer versus padding dominance
+// ---------------------------------------------------------------------------------------------
+
+/// Scheduler under the throughput policy with one plain prefill graph per capacity in `caps`
+/// (estimated at 6 ms plus 1 ms per 64 tokens of capacity) and speculative widths 1 and 8.
+fn normalizer_engine(caps: &[usize]) -> RequestScheduler {
+    let mut s = RequestScheduler::new(
+        [13; 32],
+        SchedulerLimits {
+            max_active: 4,
+            request_slots: 4,
+            max_sequence_tokens: 65536,
+            prefill_chunk_size: *caps.last().unwrap(),
+            pages: 32768,
+            snapshots: 256,
+        },
+        SchedulerCapabilities {
+            completion_token_capacity: 16,
+            vocabulary: 1 << 16,
+            page_tokens: 64,
+            vision: crate::model::VisionCapabilities::disabled(),
+            draft_pages_per_request: 0,
+            completion_inputs: vec![],
+            speculative_allocations: vec![],
+            state_rows_per_request: None,
+            core_parameters: vec![],
+        },
+    )
+    .unwrap();
+    s.prefill_graphs(caps).unwrap();
+    s.enable_speculation(&[1, 8]).unwrap();
+    let mut graphs = super::tests::duration_graphs(4);
+    graphs.retain(|g| g.kind != GraphKind::Prefill);
+    for g in &mut graphs {
+        g.estimated_duration_ns = match g.kind {
+            GraphKind::Speculative => {
+                5_500_000 + g.token_capacity as u64 * 225_000 + (g.batch_capacity as u64 - 1) * 350_000
+            }
+            GraphKind::Decode => 5_500_000,
+            GraphKind::Snapshot => 2 * MS,
+            _ => MS,
+        };
+    }
+    for &capacity in caps {
+        graphs.push(crate::execution::GraphDescriptor {
+            output_bindings: vec![],
+            tuned_bindings: vec![],
+            confidence_width: 0,
+            name: format!("prefill-{capacity}"),
+            kind: GraphKind::Prefill,
+            sampling_mode: SamplingMode::General,
+            draft_tokens: 0,
+            handle: 100 + capacity,
+            batch_capacity: 1,
+            token_capacity: capacity,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: 6 * MS + capacity as u64 * MS / 64,
+            input_bindings: vec![],
+        });
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+    s.configure_policy(PolicyConfig::throughput()).unwrap();
+    s
+}
+
+fn normalizer_spec(token: u32, prompt: usize, boundaries: &[usize], output: u32) -> RequestSpec {
+    RequestSpec {
+        prompt: vec![token; prompt],
+        message_boundaries: boundaries.to_vec(),
+        conditioning: vec![],
+        max_new_tokens: output,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        growable_output: true,
+        preserve_message_anchor: !boundaries.is_empty(),
+    }
+}
+
+/// Plans, commits, and completes one step. A prefill launch takes 6 ms plus 1 ms per 64 tokens
+/// of work, except a 15,000-token launch on the 16384 graph, which takes 236.8 ms (1.5% less).
+/// Every other graph takes its estimate, and every speculative lane accepts all of its drafts.
+fn normalizer_step(s: &mut RequestScheduler) -> ScheduledPlan {
+    let plan = s.plan().expect("a runnable step");
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&plan, fence).unwrap();
+    let work: usize = plan.lanes.iter().map(|l| l.tokens).sum();
+    let ns = if plan.kind != GraphKind::Prefill {
+        plan.estimated_duration_ns().max(1)
+    } else if plan.token_capacity == 16384 && work == 15_000 {
+        236_800_000
+    } else {
+        6 * MS + work as u64 * MS / 64
+    };
+    s.advance_to(s.now_ns + ns).unwrap();
+    let mut records = completion_records(s, &plan, fence, 7);
+    if plan.kind == GraphKind::Speculative {
+        for lane in &plan.lanes {
+            if let Some(v) = records[lane.request.slot as usize].vector.as_mut() {
+                v.offered_drafts = (lane.tokens as i64 - 1).max(0);
+            }
+        }
+    }
+    let output = s.complete(fence, &records, gpu_time(ns)).unwrap();
+    for token in output {
+        s.published_output(token.request, fence).unwrap();
+    }
+    let finished: Vec<_> = s
+        .slots
+        .iter()
+        .filter_map(|slot| slot.request.as_ref())
+        .filter(|r| r.phase == RequestPhase::Finishing && r.pending == 0)
+        .map(|r| r.handle)
+        .collect();
+    for handle in finished {
+        s.finish(handle).unwrap();
+    }
+    plan
+}
+
+/// Admits a short prompt while one request decodes 20,000 tokens and steps until the prompt's
+/// first output. Returns the milliseconds from admission to first output and the largest ratio,
+/// over the steps where the prompt waits in prefill, of its `service_rates` token normalizer to
+/// the best token rate among the prefill candidates that survive padding pruning.
+///
+/// With `large_graph`, the catalog also holds a 16384 graph that an earlier 31,384-token prompt
+/// measured at fills 1.0 and 0.916 only. Its duration fit keeps no intercept, so it predicts a
+/// few-token launch in tens of microseconds, while padding dominance never offers it for work
+/// that fits a smaller graph.
+fn short_prompt_behind_decoder(large_graph: bool, prompt: usize, boundaries: &[usize]) -> (f64, f64) {
+    let caps: &[usize] = if large_graph { &[128, 2048, 16384] } else { &[128, 2048] };
+    let mut s = normalizer_engine(caps);
+    if large_graph {
+        let warm = s.admit(normalizer_spec(1, 31_384, &[], 1)).unwrap();
+        for _ in 0..1000 {
+            if s.request(warm).is_err() {
+                break;
+            }
+            normalizer_step(&mut s);
+        }
+        assert!(s.request(warm).is_err(), "the long prompt should finish");
+    }
+    let decoder = s.admit(normalizer_spec(3, 256, &[], 20_000)).unwrap();
+    while s.request(decoder).unwrap().generated_tokens < 200 {
+        normalizer_step(&mut s);
+    }
+    let short = s.admit(normalizer_spec(4, prompt, boundaries, 16)).unwrap();
+    let arrived = s.now_ns;
+    let mut worst_ratio = 0.0f64;
+    loop {
+        let r = s.request(short).unwrap();
+        if r.phase == RequestPhase::Prefill && r.pending == 0 {
+            if let Some(normalizer) = s.service_rates(r).0 {
+                let (values, age, _) = s.lane_values(s.window_remaining().unwrap_or(0));
+                let mut candidates = Vec::new();
+                s.candidates(&mut candidates, &values, age);
+                let kept = s.prune_padding(&mut candidates);
+                let offered = candidates[..kept]
+                    .iter()
+                    .filter(|c| c.kind == GraphKind::Prefill && c.mask == 1u64 << short.slot)
+                    .map(|c| {
+                        let first_output = r.consumed_tokens as usize + c.work == r.prompt_tokens;
+                        (c.work as f64 + f64::from(first_output)) / (c.duration_ns as f64 / 1e6)
+                    })
+                    .fold(0.0f64, f64::max);
+                if offered > 0.0 {
+                    worst_ratio = worst_ratio.max(normalizer / offered);
+                }
+            }
+        }
+        normalizer_step(&mut s);
+        if s.request(short).map_or(true, |r| r.generated_tokens > 0) {
+            break;
+        }
+        assert!(s.request(decoder).is_ok(), "the short prompt got no output before the decoder ended");
+    }
+    ((s.now_ns - arrived) as f64 / 1e6, worst_ratio)
+}
+
+#[test]
+fn prefill_normalizer_does_not_exceed_the_rate_of_an_offered_prefill_graph() {
+    // A 2-token tail after an interior message anchor, a prompt one token past the smallest
+    // graph, and a 143-token tail after an anchor.
+    for (prompt, boundaries) in [(1483, &[700usize, 1481][..]), (129, &[][..]), (343, &[200][..])] {
+        for large_graph in [false, true] {
+            let (_, worst_ratio) = short_prompt_behind_decoder(large_graph, prompt, boundaries);
+            assert!(
+                worst_ratio > 0.0 && worst_ratio <= 1.0 + 1e-9,
+                "prompt {prompt}, boundaries {boundaries:?}, large_graph {large_graph}: the normalizer is {worst_ratio}x the best offered prefill rate"
+            );
+        }
+    }
+}
+
+#[test]
+fn larger_unoffered_prefill_graph_does_not_delay_a_short_prompt_behind_a_decoder() {
+    for (prompt, boundaries) in [(343, &[][..]), (343, &[200usize][..])] {
+        let (without, _) = short_prompt_behind_decoder(false, prompt, boundaries);
+        let (with, _) = short_prompt_behind_decoder(true, prompt, boundaries);
+        assert!(
+            with <= 2.0 * without,
+            "prompt {prompt}, boundaries {boundaries:?}: first output after {with} ms with the 16384 graph registered, {without} ms without it"
+        );
+    }
 }
