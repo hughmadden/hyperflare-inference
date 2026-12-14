@@ -1637,6 +1637,46 @@ pub(super) struct StepRequestHeader {
 
 /// Framed TCP transport for two-stage pipeline messages.
 ///
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BoundaryPayload<'a> {
+    pub buffer_name: &'a str,
+    pub dtype: Dtype,
+    pub shape: &'a [usize],
+    pub bytes: &'a [u8],
+    #[cfg_attr(not(feature = "roce"), allow(dead_code))]
+    pub slab_ptr: Option<usize>,
+    #[cfg_attr(not(feature = "roce"), allow(dead_code))]
+    pub host_offset: usize,
+}
+
+impl<'a> From<&'a BufferReadback> for BoundaryPayload<'a> {
+    fn from(readback: &'a BufferReadback) -> Self {
+        Self {
+            buffer_name: &readback.buffer_name,
+            dtype: readback.dtype,
+            shape: &readback.shape,
+            bytes: &readback.bytes,
+            slab_ptr: None,
+            host_offset: 0,
+        }
+    }
+}
+
+impl<'a, 'b: 'a> From<&'a crate::execution::transport::BorrowedOutputReadback<'b>>
+    for BoundaryPayload<'a>
+{
+    fn from(readback: &'a crate::execution::transport::BorrowedOutputReadback<'b>) -> Self {
+        Self {
+            buffer_name: readback.buffer_name,
+            dtype: readback.dtype,
+            shape: readback.shape,
+            bytes: readback.bytes,
+            slab_ptr: readback.slab_ptr,
+            host_offset: readback.host_offset,
+        }
+    }
+}
+
 /// Small messages coalesce into a single `write_all` call. Large upload and boundary frames write
 /// headers and payload slices together via `write_vectored` to avoid both small TCP packets and
 /// extra multi-megabyte tensor copies.
@@ -2152,6 +2192,7 @@ impl StageChannel {
         self.send_step_ok_for_slot(seq, graph_index, upstream_ns, upstream_gpu_ns, boundary, None)
     }
 
+    #[cfg_attr(not(any(feature = "server", test)), allow(dead_code))]
     pub(super) fn send_step_ok_for_slot(
         &mut self,
         seq: u64,
@@ -2159,6 +2200,25 @@ impl StageChannel {
         upstream_ns: u64,
         upstream_gpu_ns: u64,
         boundary: Option<&BufferReadback>,
+        dst_slot: Option<u8>,
+    ) -> Result<()> {
+        self.send_step_ok_for_slot_borrowed(
+            seq,
+            graph_index,
+            upstream_ns,
+            upstream_gpu_ns,
+            boundary.map(BoundaryPayload::from),
+            dst_slot,
+        )
+    }
+
+    pub(super) fn send_step_ok_for_slot_borrowed(
+        &mut self,
+        seq: u64,
+        graph_index: usize,
+        upstream_ns: u64,
+        upstream_gpu_ns: u64,
+        boundary: Option<BoundaryPayload<'_>>,
         dst_slot: Option<u8>,
     ) -> Result<()> {
         let graph_index_u32 =
@@ -2179,16 +2239,28 @@ impl StageChannel {
                         readback.bytes.len()
                     )));
                 }
-                let (tx_wire_ns, imm) = rdma.send_boundary_slot(seq, slot, &readback.bytes)?;
+                let (tx_wire_ns, imm) = if readback
+                    .slab_ptr
+                    .is_some_and(|ptr| rdma.matches_external_slab(ptr))
+                {
+                    rdma.send_boundary_slot_inplace(
+                        seq,
+                        slot,
+                        readback.host_offset,
+                        readback.bytes.len(),
+                    )?
+                } else {
+                    rdma.send_boundary_slot(seq, slot, readback.bytes)?
+                };
                 self.tx_buf.push(BOUNDARY_MODE_RDMA);
-                write_str(&mut self.tx_buf, &readback.buffer_name)?;
+                write_str(&mut self.tx_buf, readback.buffer_name)?;
                 self.tx_buf.push(encode_dtype(readback.dtype));
                 write_u32(
                     &mut self.tx_buf,
                     u32::try_from(readback.shape.len())
                         .map_err(|_| stage_err("boundary rank exceeds u32"))?,
                 );
-                for &dim in &readback.shape {
+                for &dim in readback.shape {
                     write_u64(&mut self.tx_buf, dim as u64);
                 }
                 write_u64(&mut self.tx_buf, readback.bytes.len() as u64);
@@ -2224,14 +2296,14 @@ impl StageChannel {
                         BOUNDARY_MODE_TCP_SINGLE
                     };
                     self.tx_buf.push(mode);
-                    write_str(&mut self.tx_buf, &readback.buffer_name)?;
+                    write_str(&mut self.tx_buf, readback.buffer_name)?;
                     self.tx_buf.push(encode_dtype(readback.dtype));
                     write_u32(
                         &mut self.tx_buf,
                         u32::try_from(readback.shape.len())
                             .map_err(|_| stage_err("boundary rank exceeds u32"))?,
                     );
-                    for &dim in &readback.shape {
+                    for &dim in readback.shape {
                         write_u64(&mut self.tx_buf, dim as u64);
                     }
                     write_u64(&mut self.tx_buf, readback.bytes.len() as u64);
@@ -2239,7 +2311,7 @@ impl StageChannel {
                         self.tx_buf
                             .push(striped.unwrap().total_rails() as u8);
                     }
-                    (mode, Some(readback.bytes.as_slice()))
+                    (mode, Some(readback.bytes))
                 }
                 None => {
                     self.tx_buf.push(BOUNDARY_MODE_NONE);

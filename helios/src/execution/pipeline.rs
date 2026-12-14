@@ -116,6 +116,18 @@ pub(crate) trait StageBackend {
         boundary: Option<&Arc<BoundaryBuffer>>,
     ) -> Result<Option<Fence>>;
     fn poll(&mut self) -> Result<Option<FrameCompletion>>;
+    fn poll_borrowed_outputs(&mut self) -> Result<Option<FrameCompletion>> {
+        self.poll()
+    }
+    fn output_readback_slab(&self) -> Option<Arc<numa::MappedSlab>> {
+        None
+    }
+    fn borrowed_output_readbacks(
+        &self,
+        _graph_index: usize,
+    ) -> Result<Option<Vec<crate::execution::transport::BorrowedOutputReadback<'_>>>> {
+        Ok(None)
+    }
     fn park(&self) -> bool;
     fn outstanding(&self) -> usize;
     fn is_poisoned(&self) -> bool;
@@ -221,6 +233,19 @@ impl LocalRankBackend {
     }
 }
 
+impl LocalRankBackend {
+    fn finish_poll(&mut self, result: &Result<Option<FrameCompletion>>) {
+        match result {
+            Ok(Some(frame)) => self.leases.release_through(frame.fence),
+            Err(_) if self.is_poisoned() && !self.leases.is_empty() => {
+                let msg = result.as_ref().unwrap_err().to_string();
+                self.leases.poison(msg);
+            }
+            _ => {}
+        }
+    }
+}
+
 impl StageBackend for LocalRankBackend {
     fn manifest(&self) -> &ExecutionManifest {
         &self.manifest
@@ -280,14 +305,36 @@ impl StageBackend for LocalRankBackend {
             LocalRankInner::Local(executor) => executor.poll(),
             LocalRankInner::Threaded(executor) => executor.poll(),
         };
-        match &result {
-            Ok(Some(frame)) => self.leases.release_through(frame.fence),
-            Err(error) if self.is_poisoned() && !self.leases.is_empty() => {
-                self.leases.poison(error.to_string())
-            }
-            _ => {}
-        }
+        self.finish_poll(&result);
         result
+    }
+
+    fn poll_borrowed_outputs(&mut self) -> Result<Option<FrameCompletion>> {
+        let result = match &mut self.inner {
+            LocalRankInner::Local(executor) => executor.poll_borrowed_outputs(),
+            LocalRankInner::Threaded(executor) => executor.poll_borrowed_outputs(),
+        };
+        self.finish_poll(&result);
+        result
+    }
+
+    fn output_readback_slab(&self) -> Option<Arc<numa::MappedSlab>> {
+        match &self.inner {
+            LocalRankInner::Local(executor) => executor.output_readback_slab(),
+            LocalRankInner::Threaded(executor) => executor.output_readback_slab(),
+        }
+    }
+
+    fn borrowed_output_readbacks(
+        &self,
+        graph_index: usize,
+    ) -> Result<Option<Vec<crate::execution::transport::BorrowedOutputReadback<'_>>>> {
+        match &self.inner {
+            LocalRankInner::Local(executor) => {
+                executor.borrowed_output_readbacks(graph_index).map(Some)
+            }
+            LocalRankInner::Threaded(executor) => executor.borrowed_output_readbacks(graph_index),
+        }
     }
 
     fn park(&self) -> bool {
@@ -696,6 +743,8 @@ fn handle_upstream_data_setup(
     stop: &AtomicBool,
     #[cfg_attr(not(feature = "roce"), allow(unused_mut))] mut numa_node: Option<usize>,
     base_allowed_cpus: Option<&[usize]>,
+    #[cfg_attr(not(feature = "roce"), allow(unused_variables))]
+    external_tx_slab: Option<Arc<numa::MappedSlab>>,
     #[cfg(feature = "roce")] rdma_config: &StageRdmaConfig,
     #[cfg(feature = "roce")] rdma_fabric: Option<Arc<dyn rdma::RdmaFabric>>,
 ) -> Result<Option<usize>> {
@@ -741,6 +790,7 @@ fn handle_upstream_data_setup(
             &session_key,
             &client_challenge,
             &server_challenge,
+            external_tx_slab,
             &mut teardown_failed,
         ) {
             Ok(ok) => ok,
@@ -1846,6 +1896,7 @@ fn serve_upstream_session_loop<B: StageBackend>(
                     stop,
                     numa_node,
                     base_allowed_cpus.as_deref(),
+                    backend.output_readback_slab(),
                     #[cfg(feature = "roce")]
                     rdma_config,
                     #[cfg(feature = "roce")]
@@ -1913,7 +1964,8 @@ fn serve_upstream_session_loop<B: StageBackend>(
                         .ok_or_else(|| {
                             stage_err("upstream local executor refused lock-step submission")
                         })?;
-                    let completion = wait_for_completion(backend, fence, req.graph_index)?;
+                    let completion =
+                        wait_for_completion_borrowed(backend, fence, req.graph_index)?;
                     check_upstream_records(&completion.records)?;
                     let upstream_gpu_ns = completion
                         .timing
@@ -1925,60 +1977,35 @@ fn serve_upstream_session_loop<B: StageBackend>(
                         .unwrap_or(0);
 
                     let expected_boundary = summary.graphs[req.graph_index].boundary.as_ref();
-                    match expected_boundary {
-                        Some(expected) => {
-                            if completion.outputs.len() != 1 {
-                                return Err(stage_err(format!(
-                                    "upstream graph {:?} produced {} outputs; expected 1 ({:?})",
-                                    summary.graphs[req.graph_index].name,
-                                    completion.outputs.len(),
-                                    expected.name
-                                )));
-                            }
-                            let output = &completion.outputs[0];
-                            if output.buffer_name != expected.name
-                                || output.dtype != expected.dtype
-                                || output.shape != expected.shape
-                                || output.bytes.len() != expected.nbytes
-                            {
-                                return Err(stage_err(format!(
-                                    "upstream graph {:?} produced mismatched boundary {:?} {:?}{:?} ({} bytes); expected {:?} {:?}{:?} ({} bytes)",
-                                    summary.graphs[req.graph_index].name,
-                                    output.buffer_name,
-                                    output.dtype,
-                                    output.shape,
-                                    output.bytes.len(),
-                                    expected.name,
-                                    expected.dtype,
-                                    expected.shape,
-                                    expected.nbytes
-                                )));
-                            }
-                            channel.send_step_ok_for_slot(
-                                req.seq,
-                                req.graph_index,
-                                elapsed_ns(service_start),
-                                upstream_gpu_ns,
-                                Some(output),
-                                req.dst_slot,
-                            )
-                        }
-                        None => {
-                            if !completion.outputs.is_empty() {
-                                return Err(stage_err(format!(
-                                    "upstream non-generation graph {:?} produced unexpected output readbacks",
-                                    summary.graphs[req.graph_index].name
-                                )));
-                            }
-                            channel.send_step_ok_for_slot(
-                                req.seq,
-                                req.graph_index,
-                                elapsed_ns(service_start),
-                                upstream_gpu_ns,
-                                None,
-                                None,
-                            )
-                        }
+                    let graph_name = summary.graphs[req.graph_index].name.as_str();
+                    if let Some(borrowed) = backend.borrowed_output_readbacks(req.graph_index)? {
+                        let payload = select_single_boundary(
+                            graph_name,
+                            expected_boundary,
+                            borrowed.iter().map(protocol::BoundaryPayload::from),
+                        )?;
+                        channel.send_step_ok_for_slot_borrowed(
+                            req.seq,
+                            req.graph_index,
+                            elapsed_ns(service_start),
+                            upstream_gpu_ns,
+                            payload,
+                            expected_boundary.and(req.dst_slot),
+                        )
+                    } else {
+                        let payload = select_single_boundary(
+                            graph_name,
+                            expected_boundary,
+                            completion.outputs.iter().map(protocol::BoundaryPayload::from),
+                        )?;
+                        channel.send_step_ok_for_slot_borrowed(
+                            req.seq,
+                            req.graph_index,
+                            elapsed_ns(service_start),
+                            upstream_gpu_ns,
+                            payload,
+                            expected_boundary.and(req.dst_slot),
+                        )
                     }
                 })();
                 if let Err(error) = step_result {
@@ -2061,14 +2088,59 @@ fn serve_upstream_session_loop<B: StageBackend>(
     }
 }
 
-fn wait_for_completion<B: StageBackend>(
+fn select_single_boundary<'a>(
+    graph_name: &str,
+    expected: Option<&protocol::BufferSpec>,
+    mut outputs: impl ExactSizeIterator<Item = protocol::BoundaryPayload<'a>>,
+) -> Result<Option<protocol::BoundaryPayload<'a>>> {
+    match expected {
+        Some(expected) => {
+            if outputs.len() != 1 {
+                return Err(stage_err(format!(
+                    "upstream graph {graph_name:?} produced {} outputs; expected 1 ({:?})",
+                    outputs.len(),
+                    expected.name
+                )));
+            }
+            let output = outputs.next().expect("validated length 1");
+            if output.buffer_name != expected.name
+                || output.dtype != expected.dtype
+                || output.shape != expected.shape.as_slice()
+                || output.bytes.len() != expected.nbytes
+            {
+                return Err(stage_err(format!(
+                    "upstream graph {graph_name:?} produced mismatched boundary {:?} {:?}{:?} ({} bytes); expected {:?} {:?}{:?} ({} bytes)",
+                    output.buffer_name,
+                    output.dtype,
+                    output.shape,
+                    output.bytes.len(),
+                    expected.name,
+                    expected.dtype,
+                    expected.shape,
+                    expected.nbytes
+                )));
+            }
+            Ok(Some(output))
+        }
+        None => {
+            if outputs.len() != 0 {
+                return Err(stage_err(format!(
+                    "upstream non-generation graph {graph_name:?} produced unexpected output readbacks"
+                )));
+            }
+            Ok(None)
+        }
+    }
+}
+
+fn wait_for_completion_borrowed<B: StageBackend>(
     backend: &mut B,
     expected_fence: Fence,
     expected_graph: usize,
 ) -> Result<FrameCompletion> {
     let started = Instant::now();
     loop {
-        if let Some(completion) = backend.poll()? {
+        if let Some(completion) = backend.poll_borrowed_outputs()? {
             if completion.fence != expected_fence || completion.graph_index != expected_graph {
                 return Err(stage_err(format!(
                     "upstream stage completion mismatch: expected fence {} graph {}, got fence {} graph {}",

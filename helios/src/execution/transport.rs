@@ -289,6 +289,17 @@ pub struct PromptLogprobs {
     pub rank: u32,
 }
 
+/// Borrowed reference to one declared graph output buffer readback inside `GraphExecutor`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BorrowedOutputReadback<'a> {
+    pub buffer_name: &'a str,
+    pub dtype: Dtype,
+    pub shape: &'a [usize],
+    pub bytes: &'a [u8],
+    pub host_offset: usize,
+    pub slab_ptr: Option<usize>,
+}
+
 /// Host-copied payload for one declared graph output buffer readback.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BufferReadback {
@@ -592,11 +603,53 @@ impl InputCopyBatches {
     }
 }
 
+enum OutputReadbackBuffer {
+    Pinned(PinnedHost),
+    #[cfg(target_os = "linux")]
+    RegisteredSlab(std::sync::Arc<super::pipeline::numa::MappedSlab>),
+}
+
+impl OutputReadbackBuffer {
+    fn address(&self) -> usize {
+        match self {
+            Self::Pinned(buf) => buf.address(),
+            #[cfg(target_os = "linux")]
+            Self::RegisteredSlab(slab) => slab.as_ptr() as usize,
+        }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Pinned(buf) => buf.bytes(),
+            #[cfg(target_os = "linux")]
+            Self::RegisteredSlab(slab) => unsafe {
+                std::slice::from_raw_parts(slab.as_ptr(), slab.capacity())
+            },
+        }
+    }
+
+    fn slab(&self) -> Option<std::sync::Arc<super::pipeline::numa::MappedSlab>> {
+        match self {
+            Self::Pinned(_) => None,
+            #[cfg(target_os = "linux")]
+            Self::RegisteredSlab(slab) => Some(std::sync::Arc::clone(slab)),
+        }
+    }
+
+    fn slab_ptr(&self) -> Option<usize> {
+        match self {
+            Self::Pinned(_) => None,
+            #[cfg(target_os = "linux")]
+            Self::RegisteredSlab(slab) => Some(slab.as_ptr() as usize),
+        }
+    }
+}
+
 struct Resources {
     model: Stream,
     copy: Stream,
     frames: [Frame; 2],
-    output_readback: Option<PinnedHost>,
+    output_readback: Option<OutputReadbackBuffer>,
     engram: Option<crate::engram::Transfers>,
     input_copies: InputCopyBatches,
     queued_copy: Option<crate::queued_copy::QueuedCopy>,
@@ -765,7 +818,43 @@ impl GraphExecutor {
         };
         let frames = [frame()?, frame()?];
         let output_readback = if max_output_bytes > 0 {
-            Some(copy.host_buffer(max_output_bytes)?)
+            #[cfg(target_os = "linux")]
+            let allocated = if rank_zero {
+                let mut buf = super::pipeline::BoundaryBuffer::new(None);
+                match buf.ensure_capacity(max_output_bytes) {
+                    Ok(()) => {
+                        let slab = std::sync::Arc::clone(
+                            buf.slab().expect("allocated output readback slab"),
+                        );
+                        match slab.ensure_host_registered(0, |ptr, cap| unsafe {
+                            crate::cuda::register_host(manifest.context, ptr as usize, cap)
+                                .map(super::pipeline::p2p::HostRegHandle::Cuda)
+                        }) {
+                            Ok(()) => Some(OutputReadbackBuffer::RegisteredSlab(slab)),
+                            Err(err) => {
+                                eprintln!(
+                                    "warning: cannot CUDA-register output readback slab ({err}); falling back to cuMemHostAlloc"
+                                );
+                                None
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "warning: cannot allocate mapped output readback slab ({err}); falling back to cuMemHostAlloc"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            #[cfg(not(target_os = "linux"))]
+            let allocated: Option<OutputReadbackBuffer> = None;
+            Some(match allocated {
+                Some(buf) => buf,
+                None => OutputReadbackBuffer::Pinned(copy.host_buffer(max_output_bytes)?),
+            })
         } else {
             None
         };
@@ -1529,6 +1618,71 @@ impl GraphExecutor {
     }
 
     pub fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+        self.poll_inner(true)
+    }
+
+    pub(crate) fn poll_borrowed_outputs(&mut self) -> Result<Option<FrameCompletion>> {
+        self.poll_inner(false)
+    }
+
+    pub(crate) fn output_readback_slab(
+        &self,
+    ) -> Option<std::sync::Arc<super::pipeline::numa::MappedSlab>> {
+        self.resources
+            .as_ref()
+            .and_then(|resources| resources.output_readback.as_ref())
+            .and_then(OutputReadbackBuffer::slab)
+    }
+
+    pub(crate) fn borrowed_output_readbacks(
+        &self,
+        graph_index: usize,
+    ) -> Result<Vec<BorrowedOutputReadback<'_>>> {
+        if let Some(error) = &self.poison {
+            return Err(ExecutionError::Poisoned(Failure::caused_by(
+                format!("executor failed: {error}"),
+                error.clone(),
+            ))
+            .into());
+        }
+        let resources = self
+            .resources
+            .as_ref()
+            .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
+        if self.outstanding() != 0 {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "cannot borrow output readback while frames are outstanding",
+            ));
+        }
+        let graph_readbacks = self.output_readbacks.get(graph_index).ok_or_else(|| {
+            Error::execution(ExecutionError::State, "graph index out of range")
+        })?;
+        if graph_readbacks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let host = resources.output_readback.as_ref().ok_or_else(|| {
+            Error::execution(
+                ExecutionError::State,
+                "output readback buffer is not allocated",
+            )
+        })?;
+        let host_bytes = host.bytes();
+        let slab_ptr = host.slab_ptr();
+        Ok(graph_readbacks
+            .iter()
+            .map(|item| BorrowedOutputReadback {
+                buffer_name: &item.buffer_name,
+                dtype: item.dtype,
+                shape: &item.shape,
+                bytes: &host_bytes[item.host_offset..item.host_offset + item.nbytes],
+                host_offset: item.host_offset,
+                slab_ptr,
+            })
+            .collect())
+    }
+
+    fn poll_inner(&mut self, copy_outputs: bool) -> Result<Option<FrameCompletion>> {
         if let Some(error) = &self.poison {
             return Err(ExecutionError::Poisoned(Failure::caused_by(
                 format!("executor failed: {error}"),
@@ -1576,7 +1730,9 @@ impl GraphExecutor {
         }
         // Copy declared output buffers out of the pinned readback buffer while
         // `frame.pending` still guards the slot after `frame.transferred` completes.
-        let outputs = {
+        let outputs = if !copy_outputs {
+            Vec::new()
+        } else {
             let graph_readbacks =
                 &self.output_readbacks[resources.frames[frame_idx].pending.as_ref().unwrap().graph_index];
             if graph_readbacks.is_empty() {

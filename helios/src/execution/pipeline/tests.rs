@@ -448,6 +448,8 @@ struct MockBackend {
     migration_peer: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     closed: bool,
     drained: bool,
+    borrowed_slab: Option<(Arc<numa::MappedSlab>, usize, bool)>,
+    borrowed_meta: Option<(String, Dtype, Vec<usize>, usize)>,
 }
 
 impl MockBackend {
@@ -470,7 +472,20 @@ impl MockBackend {
             migration_peer: None,
             closed: false,
             drained: true,
+            borrowed_slab: None,
+            borrowed_meta: None,
         }
+    }
+
+    fn with_borrowed_slab(mut self, slab_bytes: usize, offset: usize, expose_slab: bool) -> Self {
+        let mut buf = BoundaryBuffer::new(None);
+        buf.ensure_capacity(slab_bytes).unwrap();
+        let slab = Arc::clone(buf.slab().unwrap());
+        unsafe {
+            std::ptr::write_bytes(slab.as_ptr() as *mut u8, 0x5a, slab.capacity());
+        }
+        self.borrowed_slab = Some((slab, offset, expose_slab));
+        self
     }
 }
 
@@ -559,6 +574,66 @@ impl StageBackend for MockBackend {
             return Err(Error::execution(ExecutionError::Closed, "mock closed"));
         }
         Ok(self.pending.pop_front())
+    }
+
+    fn poll_borrowed_outputs(&mut self) -> Result<Option<FrameCompletion>> {
+        let Some((ref slab, offset, _)) = self.borrowed_slab else {
+            return self.poll();
+        };
+        if self.closed {
+            return Err(Error::execution(ExecutionError::Closed, "mock closed"));
+        }
+        let Some(mut comp) = self.pending.pop_front() else {
+            return Ok(None);
+        };
+        if let Some(out) = comp.outputs.pop() {
+            let end = offset + out.bytes.len();
+            assert!(end <= slab.capacity(), "borrowed slab test capacity exceeded");
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    out.bytes.as_ptr(),
+                    (slab.as_ptr() as *mut u8).add(offset),
+                    out.bytes.len(),
+                );
+            }
+            self.borrowed_meta = Some((out.buffer_name, out.dtype, out.shape, out.bytes.len()));
+        } else {
+            self.borrowed_meta = None;
+        }
+        assert!(comp.outputs.is_empty());
+        Ok(Some(comp))
+    }
+
+    fn output_readback_slab(&self) -> Option<Arc<numa::MappedSlab>> {
+        self.borrowed_slab
+            .as_ref()
+            .and_then(|(slab, _, expose)| expose.then(|| Arc::clone(slab)))
+    }
+
+    fn borrowed_output_readbacks(
+        &self,
+        _graph_index: usize,
+    ) -> Result<Option<Vec<crate::execution::transport::BorrowedOutputReadback<'_>>>> {
+        let Some((ref slab, offset, expose)) = self.borrowed_slab else {
+            return Ok(None);
+        };
+        if !self.pending.is_empty() {
+            return Err(stage_err("cannot borrow while frames are pending"));
+        }
+        let Some((ref name, dtype, ref shape, len)) = self.borrowed_meta else {
+            return Ok(Some(Vec::new()));
+        };
+        let bytes = unsafe { std::slice::from_raw_parts(slab.as_ptr().add(offset), len) };
+        Ok(Some(vec![
+            crate::execution::transport::BorrowedOutputReadback {
+                buffer_name: name,
+                dtype,
+                shape,
+                bytes,
+                host_offset: offset,
+                slab_ptr: expose.then(|| slab.as_ptr() as usize),
+            },
+        ]))
     }
 
     fn park(&self) -> bool {
@@ -3220,4 +3295,218 @@ fn disabled_rdma_reply_helper_produces_authenticated_response() {
     // 1-byte flag (0) + 1-byte len + 21-byte reason + 32-byte HMAC-BLAKE2b MAC.
     assert_eq!(reply[0], 0);
     assert!(reply.len() > 32);
+}
+
+#[test]
+fn upstream_borrowed_output_path_transfers_exact_bytes_over_striped_tcp_without_copy() {
+    let prefill_elems = 256 * 1024;
+    let boundary_bytes = prefill_elems * 2;
+    let offset = 4096usize;
+    let (up, down) = pipeline_manifests(prefill_elems, 64, 1024, None);
+    let up_meta = test_metadata("up-core", None);
+    let down_meta = test_metadata("down-core", None);
+    let expected: Vec<u8> = (0..boundary_bytes)
+        .map(|i| ((i.wrapping_mul(37) ^ (i >> 7)) & 0xff) as u8)
+        .collect();
+
+    let up_outcomes = Arc::new(Mutex::new(VecDeque::new()));
+    let mut records = empty_records();
+    records[0] = active_record(1, Fence(1), 0, -1);
+    up_outcomes.lock().unwrap().push_back(MockOutcome {
+        records,
+        outputs: vec![BufferReadback {
+            buffer_name: "pipeline_out_prefill_b1_t64".into(),
+            dtype: Dtype::Bfloat16,
+            shape: vec![1, prefill_elems],
+            bytes: expected.clone(),
+        }],
+    });
+
+    let l0 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a0 = l0.local_addr().unwrap();
+    let a1 = l1.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let sum_up = StageSummary::from_manifest(&up, StageRole::Upstream, &up_meta).unwrap();
+    let srv = thread::spawn(move || {
+        let backend = MockBackend::new("A", up, up_outcomes, Default::default(), Default::default())
+            .with_borrowed_slab(offset + boundary_bytes, offset, false);
+        serve_upstream_on_listeners(
+            backend,
+            l0,
+            vec![l1],
+            &StageRdmaConfig::default(),
+            &test_secret(),
+            &sum_up,
+            &stop_srv,
+        )
+    });
+
+    let down_steps = Arc::new(Mutex::new(Vec::new()));
+    let down_backend = MockBackend::new(
+        "B",
+        down,
+        Default::default(),
+        Arc::clone(&down_steps),
+        Default::default(),
+    );
+    let mut client = StageClient::connect(
+        down_backend,
+        &StageDownstreamConfig {
+            decode_batch: None,
+            prefill_slice: None,
+            migration_pages: None,
+            split_from: None,
+            connect_addr: a0,
+            extra_connect_addrs: vec![a1],
+            rdma: StageRdmaConfig::default(),
+            p2p: StageP2pConfig::default(),
+            secret: test_secret(),
+            metadata: down_meta,
+        },
+    )
+    .unwrap();
+
+    let f1 = client
+        .submit_step(
+            G_PREFILL,
+            &[Upload {
+                buffer: "tokens",
+                offset: 0,
+                bytes: &[9u8; 16],
+            }],
+            false,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    let (_tx, rx) = client.tcp_rail_transfer_counts().unwrap();
+    assert_eq!(rx, vec![256 * 1024, 256 * 1024]);
+    assert_eq!(client.poll().unwrap().unwrap().fence, f1);
+    assert!(client.close().error.is_none());
+    assert!(srv.join().unwrap().error.is_none());
+    assert_eq!(
+        down_steps.lock().unwrap()[0]
+            .uploads
+            .iter()
+            .find(|u| u.0 == "pipeline_in_prefill_b1_t64")
+            .unwrap()
+            .2,
+        expected
+    );
+}
+
+#[cfg(feature = "roce")]
+#[test]
+fn upstream_borrowed_output_path_transfers_exact_bytes_over_rdma_inplace() {
+    use super::rdma::testing::MockStageRdmaFabric;
+
+    let prefill_elems = 256 * 1024;
+    let boundary_bytes = prefill_elems * 2;
+    let offset = 4096usize;
+    let (up, down) = pipeline_manifests(prefill_elems, 64, 1024, None);
+    let up_meta = test_metadata("up-core", None);
+    let down_meta = test_metadata("down-core", None);
+    let expected: Vec<u8> = (0..boundary_bytes)
+        .map(|i| ((i.wrapping_mul(41) ^ (i >> 6)) & 0xff) as u8)
+        .collect();
+
+    let (f_up, f_dn) = MockStageRdmaFabric::dual_rail_rocev2_pair();
+    let up_outcomes = Arc::new(Mutex::new(VecDeque::new()));
+    let mut records = empty_records();
+    records[0] = active_record(1, Fence(1), 0, -1);
+    up_outcomes.lock().unwrap().push_back(MockOutcome {
+        records,
+        outputs: vec![BufferReadback {
+            buffer_name: "pipeline_out_prefill_b1_t64".into(),
+            dtype: Dtype::Bfloat16,
+            shape: vec![1, prefill_elems],
+            bytes: expected.clone(),
+        }],
+    });
+
+    let rdma_on = StageRdmaConfig {
+        mode: StageRdmaMode::On,
+        ..Default::default()
+    };
+    let l0 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a0 = l0.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let sum_up = StageSummary::from_manifest(&up, StageRole::Upstream, &up_meta).unwrap();
+    let f_up_srv = f_up.clone();
+    let rdma_srv = rdma_on.clone();
+    let srv = thread::spawn(move || {
+        let backend = MockBackend::new("A", up, up_outcomes, Default::default(), Default::default())
+            .with_borrowed_slab(offset + boundary_bytes, offset, true);
+        serve_upstream_with_rdma(
+            backend,
+            l0,
+            Vec::new(),
+            &rdma_srv,
+            &test_secret(),
+            &sum_up,
+            &stop_srv,
+            f_up_srv,
+        )
+    });
+
+    let down_steps = Arc::new(Mutex::new(Vec::new()));
+    let down_backend = MockBackend::new(
+        "B",
+        down,
+        Default::default(),
+        Arc::clone(&down_steps),
+        Default::default(),
+    );
+    let mut client = StageClient::connect_with_rdma(
+        down_backend,
+        &StageDownstreamConfig {
+            decode_batch: None,
+            prefill_slice: None,
+            migration_pages: None,
+            split_from: None,
+            connect_addr: a0,
+            extra_connect_addrs: Vec::new(),
+            rdma: rdma_on,
+            p2p: StageP2pConfig::default(),
+            secret: test_secret(),
+            metadata: down_meta,
+        },
+        f_dn.clone(),
+    )
+    .unwrap();
+
+    let f1 = client
+        .submit_step(
+            G_PREFILL,
+            &[Upload {
+                buffer: "tokens",
+                offset: 0,
+                bytes: &[11u8; 16],
+            }],
+            false,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        f_up.rdma_write_imm_count() > 0,
+        "external slab zero-copy RDMA TX must post RDMA writes directly"
+    );
+    assert_eq!(client.poll().unwrap().unwrap().fence, f1);
+    let down_sd = client.close();
+    let up_sd = srv.join().unwrap();
+    assert!(down_sd.drained && down_sd.error.is_none());
+    assert!(up_sd.drained && up_sd.error.is_none());
+    assert_eq!(
+        down_steps.lock().unwrap()[0]
+            .uploads
+            .iter()
+            .find(|u| u.0 == "pipeline_in_prefill_b1_t64")
+            .unwrap()
+            .2,
+        expected
+    );
 }

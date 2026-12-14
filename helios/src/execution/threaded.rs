@@ -842,6 +842,18 @@ trait ThreadedRankEngine {
         self.submit(graph, uploads, requires_empty_queue || blocks_following)
     }
     fn poll(&mut self) -> Result<Option<FrameCompletion>>;
+    fn poll_borrowed_outputs(&mut self) -> Result<Option<FrameCompletion>> {
+        self.poll()
+    }
+    fn output_readback_slab(&self) -> Option<Arc<super::pipeline::numa::MappedSlab>> {
+        None
+    }
+    fn borrowed_output_readbacks(
+        &self,
+        _graph_index: usize,
+    ) -> Result<Option<Vec<super::transport::BorrowedOutputReadback<'_>>>> {
+        Ok(None)
+    }
     fn run_tuning_graph(&mut self, index: usize) -> Result<()>;
     fn finish_startup(&mut self) -> Result<()>;
     fn migrate_kv_pages(
@@ -923,6 +935,18 @@ impl ThreadedRankEngine for GraphExecutor {
     }
     fn poll(&mut self) -> Result<Option<FrameCompletion>> {
         GraphExecutor::poll(self)
+    }
+    fn poll_borrowed_outputs(&mut self) -> Result<Option<FrameCompletion>> {
+        GraphExecutor::poll_borrowed_outputs(self)
+    }
+    fn output_readback_slab(&self) -> Option<Arc<super::pipeline::numa::MappedSlab>> {
+        GraphExecutor::output_readback_slab(self)
+    }
+    fn borrowed_output_readbacks(
+        &self,
+        graph_index: usize,
+    ) -> Result<Option<Vec<super::transport::BorrowedOutputReadback<'_>>>> {
+        GraphExecutor::borrowed_output_readbacks(self, graph_index).map(Some)
     }
     fn run_tuning_graph(&mut self, index: usize) -> Result<()> {
         GraphExecutor::run_tuning_graph(self, index)
@@ -1288,6 +1312,23 @@ impl ThreadedExecutor {
     #[inline]
     pub fn poll(&mut self) -> Result<Option<FrameCompletion>> {
         self.0.poll()
+    }
+    #[inline]
+    pub(crate) fn poll_borrowed_outputs(&mut self) -> Result<Option<FrameCompletion>> {
+        self.0.poll_borrowed_outputs()
+    }
+    #[inline]
+    pub(crate) fn output_readback_slab(
+        &self,
+    ) -> Option<Arc<super::pipeline::numa::MappedSlab>> {
+        self.0.output_readback_slab()
+    }
+    #[inline]
+    pub(crate) fn borrowed_output_readbacks(
+        &self,
+        graph_index: usize,
+    ) -> Result<Option<Vec<super::transport::BorrowedOutputReadback<'_>>>> {
+        self.0.borrowed_output_readbacks(graph_index)
     }
     #[cfg(feature = "server")]
     #[inline]
@@ -1663,6 +1704,32 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         }
     }
     fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+        self.poll_inner(true)
+    }
+    fn poll_borrowed_outputs(&mut self) -> Result<Option<FrameCompletion>> {
+        self.poll_inner(false)
+    }
+    fn output_readback_slab(&self) -> Option<Arc<super::pipeline::numa::MappedSlab>> {
+        self.local.output_readback_slab()
+    }
+    fn borrowed_output_readbacks(
+        &self,
+        graph_index: usize,
+    ) -> Result<Option<Vec<super::transport::BorrowedOutputReadback<'_>>>> {
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if self.shutdown.is_some() {
+            return Err(invalid("rank executor is closed"));
+        }
+        if self.outstanding() != 0 {
+            return Err(invalid(
+                "cannot borrow output readback while frames are outstanding",
+            ));
+        }
+        self.local.borrowed_output_readbacks(graph_index)
+    }
+    fn poll_inner(&mut self, copy_outputs: bool) -> Result<Option<FrameCompletion>> {
         if let Some(error) = &self.poison {
             return Err(error.clone());
         }
@@ -1675,7 +1742,7 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
             wd_guard.keep_busy = self.outstanding() != 0;
             return Ok(Some(cached));
         }
-        let outcome = match self.poll_ranks() {
+        let outcome = match self.poll_ranks_inner(copy_outputs) {
             Ok(None) => Ok(None),
             Ok(Some(completion)) => {
                 self.watchdog_state.record_progress();
@@ -1690,6 +1757,9 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         outcome
     }
     fn poll_ranks(&mut self) -> Result<Option<FrameCompletion>> {
+        self.poll_ranks_inner(true)
+    }
+    fn poll_ranks_inner(&mut self, copy_outputs: bool) -> Result<Option<FrameCompletion>> {
         if let Some((frame, elapsed)) = self.pending.iter().find_map(|frame| {
             let elapsed = frame.dispatched.elapsed();
             (elapsed > self.timeout).then_some((frame, elapsed))
@@ -1701,7 +1771,12 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
                 self.pending.len(),
             )));
         }
-        if let Some(completion) = self.local.poll()? {
+        let local_completion = if copy_outputs {
+            self.local.poll()?
+        } else {
+            self.local.poll_borrowed_outputs()?
+        };
+        if let Some(completion) = local_completion {
             protocol::record_local_completion(&mut self.pending, completion)?;
         }
         for (index, peer) in self.peers.iter_mut().enumerate() {

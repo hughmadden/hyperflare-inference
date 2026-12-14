@@ -2088,7 +2088,7 @@ fn teardown_tx_handles(
 fn teardown_tx_rails(
     fabric: &Arc<dyn RdmaFabric>,
     rails: &mut Vec<TxRailHandle>,
-    tx_buf: &mut Option<BoundaryBuffer>,
+    tx_buf: &mut Option<TxSlab>,
 ) -> Result<()> {
     let (slabs_unconfirmed, first_err) = teardown_tx_handles(fabric, rails);
     if slabs_unconfirmed {
@@ -2109,7 +2109,7 @@ fn rollback_tx_setup(
     fabric: &Arc<dyn RdmaFabric>,
     partial: Option<PartialRailHandles>,
     prior_rails: &mut Vec<TxRailHandle>,
-    tx_buf: &mut Option<BoundaryBuffer>,
+    tx_buf: &mut Option<TxSlab>,
 ) -> Result<()> {
     let (p_unconfirmed, p_err) = match partial {
         Some(p) => {
@@ -2142,10 +2142,57 @@ fn rollback_tx_setup(
     Ok(())
 }
 
+enum TxSlab {
+    Owned(BoundaryBuffer),
+    External(Arc<MappedSlab>),
+}
+
+impl TxSlab {
+    fn as_ptr(&self) -> *const u8 {
+        match self {
+            Self::Owned(buf) => buf.as_ptr(),
+            Self::External(slab) => slab.as_ptr(),
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Owned(buf) => buf.capacity(),
+            Self::External(slab) => slab.capacity(),
+        }
+    }
+
+    #[cfg(test)]
+    fn generation(&self) -> u64 {
+        match self {
+            Self::Owned(buf) => buf.generation(),
+            Self::External(slab) => slab.generation(),
+        }
+    }
+
+    fn matches_external(&self, slab_ptr: usize) -> bool {
+        matches!(self, Self::External(slab) if slab.as_ptr() as usize == slab_ptr)
+    }
+}
+
+enum TxRailSetupOutcome {
+    Enabled {
+        rails: Vec<TxRailHandle>,
+        replies: Vec<PairedRailReply>,
+        tx_buf: TxSlab,
+        detected_numa: Option<usize>,
+    },
+    Disabled {
+        reply_bytes: Vec<u8>,
+        detected_numa: Option<usize>,
+        external_reg_mr_failed: bool,
+    },
+}
+
 pub(crate) struct StageRdmaTx {
     fabric: Arc<dyn RdmaFabric>,
     min_bytes: usize,
-    tx_buf: Option<BoundaryBuffer>,
+    tx_buf: Option<TxSlab>,
     rails: Vec<TxRailHandle>,
     wr_seq: u64,
 }
@@ -2175,8 +2222,290 @@ impl StageRdmaTx {
             session_key,
             client_challenge,
             server_challenge,
+            None,
             &mut teardown_failed,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn setup_rails_with_slab(
+        fabric: &Arc<dyn RdmaFabric>,
+        pairs: &[(DiscoveredHca, usize, &RailOffer)],
+        max_boundary_bytes: usize,
+        numa_hint: Option<usize>,
+        external_tx_slab: Option<Arc<MappedSlab>>,
+        session_key: &[u8; 32],
+        client_challenge: &[u8; 32],
+        server_challenge: &[u8; 32],
+        offer_bytes: &[u8],
+        teardown_failed: &mut bool,
+    ) -> Result<TxRailSetupOutcome> {
+        let detected_numa = numa_hint.or_else(|| pairs.iter().find_map(|(h, _, _)| h.numa_node));
+        let (is_external, reg_len, mut tx_buf) = match external_tx_slab {
+            Some(slab) => (true, slab.capacity(), Some(TxSlab::External(slab))),
+            None => {
+                if !rdma_fits_host_memory(max_boundary_bytes, 1) {
+                    return Ok(TxRailSetupOutcome::Disabled {
+                        reply_bytes: encode_rdma_reply_disabled(
+                            session_key,
+                            client_challenge,
+                            server_challenge,
+                            offer_bytes,
+                            "insufficient host memory headroom for RDMA TX slab",
+                        ),
+                        detected_numa: numa_hint,
+                        external_reg_mr_failed: false,
+                    });
+                }
+                let mut buf = BoundaryBuffer::new(detected_numa);
+                buf.ensure_capacity(max_boundary_bytes)?;
+                (false, max_boundary_bytes, Some(TxSlab::Owned(buf)))
+            }
+        };
+
+        let mut rails: Vec<TxRailHandle> = Vec::with_capacity(pairs.len());
+        let mut replies = Vec::with_capacity(pairs.len());
+        for (spec, down_idx, offer) in pairs {
+            let Ok(hca_id) = fabric.open_hca(spec) else {
+                if let Err(err) = rollback_tx_setup(fabric, None, &mut rails, &mut tx_buf) {
+                    *teardown_failed = true;
+                    return Err(err);
+                }
+                return Ok(TxRailSetupOutcome::Disabled {
+                    reply_bytes: encode_rdma_reply_disabled(
+                        session_key,
+                        client_challenge,
+                        server_challenge,
+                        offer_bytes,
+                        "upstream cannot open HCA",
+                    ),
+                    detected_numa,
+                    external_reg_mr_failed: false,
+                });
+            };
+            let send_cq = match fabric.create_cq(hca_id, 64) {
+                Ok(c) => c,
+                Err(_) => {
+                    if let Err(err) = rollback_tx_setup(
+                        fabric,
+                        Some(PartialRailHandles {
+                            hca_id,
+                            qp_id: None,
+                            mr_ids: Vec::new(),
+                            send_cq: None,
+                            recv_cq: None,
+                        }),
+                        &mut rails,
+                        &mut tx_buf,
+                    ) {
+                        *teardown_failed = true;
+                        return Err(err);
+                    }
+                    return Ok(TxRailSetupOutcome::Disabled {
+                        reply_bytes: encode_rdma_reply_disabled(
+                            session_key,
+                            client_challenge,
+                            server_challenge,
+                            offer_bytes,
+                            "upstream ibv_create_cq failed",
+                        ),
+                        detected_numa,
+                        external_reg_mr_failed: false,
+                    });
+                }
+            };
+            let recv_cq = match fabric.create_cq(hca_id, 8) {
+                Ok(c) => c,
+                Err(_) => {
+                    if let Err(err) = rollback_tx_setup(
+                        fabric,
+                        Some(PartialRailHandles {
+                            hca_id,
+                            qp_id: None,
+                            mr_ids: Vec::new(),
+                            send_cq: Some(send_cq),
+                            recv_cq: None,
+                        }),
+                        &mut rails,
+                        &mut tx_buf,
+                    ) {
+                        *teardown_failed = true;
+                        return Err(err);
+                    }
+                    return Ok(TxRailSetupOutcome::Disabled {
+                        reply_bytes: encode_rdma_reply_disabled(
+                            session_key,
+                            client_challenge,
+                            server_challenge,
+                            offer_bytes,
+                            "upstream ibv_create_cq failed",
+                        ),
+                        detected_numa,
+                        external_reg_mr_failed: false,
+                    });
+                }
+            };
+            let qp = match fabric.create_qp(hca_id, send_cq, recv_cq, MAX_RDMA_SEND_WR, 1) {
+                Ok(q) => q,
+                Err(_) => {
+                    if let Err(err) = rollback_tx_setup(
+                        fabric,
+                        Some(PartialRailHandles {
+                            hca_id,
+                            qp_id: None,
+                            mr_ids: Vec::new(),
+                            send_cq: Some(send_cq),
+                            recv_cq: Some(recv_cq),
+                        }),
+                        &mut rails,
+                        &mut tx_buf,
+                    ) {
+                        *teardown_failed = true;
+                        return Err(err);
+                    }
+                    return Ok(TxRailSetupOutcome::Disabled {
+                        reply_bytes: encode_rdma_reply_disabled(
+                            session_key,
+                            client_challenge,
+                            server_challenge,
+                            offer_bytes,
+                            "upstream ibv_create_qp failed",
+                        ),
+                        detected_numa,
+                        external_reg_mr_failed: false,
+                    });
+                }
+            };
+            if let Err(err) = fabric.init_qp(qp.qp_id, spec.port_num) {
+                if let Err(rb_err) = rollback_tx_setup(
+                    fabric,
+                    Some(PartialRailHandles {
+                        hca_id,
+                        qp_id: Some(qp.qp_id),
+                        mr_ids: Vec::new(),
+                        send_cq: Some(send_cq),
+                        recv_cq: Some(recv_cq),
+                    }),
+                    &mut rails,
+                    &mut tx_buf,
+                ) {
+                    *teardown_failed = true;
+                    return Err(rb_err);
+                }
+                return Ok(TxRailSetupOutcome::Disabled {
+                    reply_bytes: encode_rdma_reply_disabled(
+                        session_key,
+                        client_challenge,
+                        server_challenge,
+                        offer_bytes,
+                        &err.to_string(),
+                    ),
+                    detected_numa,
+                    external_reg_mr_failed: false,
+                });
+            }
+            let tx_ptr = tx_buf
+                .as_ref()
+                .expect("tx_buf initialized")
+                .as_ptr() as *mut u8;
+            let tx_mr = match unsafe { fabric.reg_mr(hca_id, tx_ptr, reg_len) } {
+                Ok(mr) => mr,
+                Err(_) => {
+                    if let Err(rb_err) = rollback_tx_setup(
+                        fabric,
+                        Some(PartialRailHandles {
+                            hca_id,
+                            qp_id: Some(qp.qp_id),
+                            mr_ids: Vec::new(),
+                            send_cq: Some(send_cq),
+                            recv_cq: Some(recv_cq),
+                        }),
+                        &mut rails,
+                        &mut tx_buf,
+                    ) {
+                        *teardown_failed = true;
+                        return Err(rb_err);
+                    }
+                    return Ok(TxRailSetupOutcome::Disabled {
+                        reply_bytes: encode_rdma_reply_disabled(
+                            session_key,
+                            client_challenge,
+                            server_challenge,
+                            offer_bytes,
+                            "upstream ibv_reg_mr failed",
+                        ),
+                        detected_numa,
+                        external_reg_mr_failed: is_external,
+                    });
+                }
+            };
+            let mtu = spec.mtu.min(offer.mtu).max(1);
+            if let Err(err) = fabric.connect_qp(
+                qp.qp_id,
+                spec.port_num,
+                spec.gid_index,
+                mtu,
+                offer.qp_num,
+                offer.lid,
+                offer.gid,
+            ) {
+                if let Err(rb_err) = rollback_tx_setup(
+                    fabric,
+                    Some(PartialRailHandles {
+                        hca_id,
+                        qp_id: Some(qp.qp_id),
+                        mr_ids: vec![tx_mr.mr_id],
+                        send_cq: Some(send_cq),
+                        recv_cq: Some(recv_cq),
+                    }),
+                    &mut rails,
+                    &mut tx_buf,
+                ) {
+                    *teardown_failed = true;
+                    return Err(rb_err);
+                }
+                return Ok(TxRailSetupOutcome::Disabled {
+                    reply_bytes: encode_rdma_reply_disabled(
+                        session_key,
+                        client_challenge,
+                        server_challenge,
+                        offer_bytes,
+                        &err.to_string(),
+                    ),
+                    detected_numa,
+                    external_reg_mr_failed: false,
+                });
+            }
+            let max_chunk_bytes = usize::try_from(spec.max_msg_sz.min(offer.max_msg_sz))
+                .ok()
+                .filter(|&v| v >= 4096)
+                .unwrap_or(RDMA_CHUNK_FALLBACK_BYTES)
+                .min(128 * 1024 * 1024);
+            replies.push(PairedRailReply {
+                downstream_rail_index: *down_idx as u8,
+                gid: spec.gid,
+                lid: spec.lid,
+                mtu,
+                qp_num: qp.qp_num,
+            });
+            rails.push(TxRailHandle {
+                spec: spec.clone(),
+                hca_id,
+                send_cq,
+                recv_cq,
+                qp_id: qp.qp_id,
+                tx_mr,
+                remote_slots: offer.slots.clone(),
+                max_chunk_bytes,
+            });
+        }
+
+        Ok(TxRailSetupOutcome::Enabled {
+            rails,
+            replies,
+            tx_buf: tx_buf.expect("tx_buf retained on success"),
+            detected_numa,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2190,6 +2519,7 @@ impl StageRdmaTx {
         session_key: &[u8; 32],
         client_challenge: &[u8; 32],
         server_challenge: &[u8; 32],
+        external_tx_slab: Option<Arc<MappedSlab>>,
         teardown_failed: &mut bool,
     ) -> Result<(Vec<u8>, Option<Self>, Option<usize>)> {
         let Some((min_bytes, offers)) = decode_rdma_offer(session_key, client_challenge, offer_bytes)? else {
@@ -2311,261 +2641,56 @@ impl StageRdmaTx {
                 numa_hint,
             ));
         }
-        if !rdma_fits_host_memory(max_boundary_bytes, 1) {
-            return Ok((
-                encode_rdma_reply_disabled(
+
+        let eligible_external = external_tx_slab.filter(|slab| slab.capacity() >= max_boundary_bytes);
+        let outcome = match Self::setup_rails_with_slab(
+            &fabric,
+            &pairs,
+            max_boundary_bytes,
+            numa_hint,
+            eligible_external,
+            session_key,
+            client_challenge,
+            server_challenge,
+            offer_bytes,
+            teardown_failed,
+        )? {
+            TxRailSetupOutcome::Disabled {
+                external_reg_mr_failed: true,
+                ..
+            } => {
+                eprintln!(
+                    "warning: upstream ibv_reg_mr failed on CUDA-registered output slab; falling back to internal RDMA TX slab"
+                );
+                Self::setup_rails_with_slab(
+                    &fabric,
+                    &pairs,
+                    max_boundary_bytes,
+                    numa_hint,
+                    None,
                     session_key,
                     client_challenge,
                     server_challenge,
                     offer_bytes,
-                    "insufficient host memory headroom for RDMA TX slab",
-                ),
-                None,
-                numa_hint,
-            ));
-        }
-
-        let detected_numa = numa_hint.or_else(|| pairs.iter().find_map(|(h, _, _)| h.numa_node));
-        let mut buf = BoundaryBuffer::new(detected_numa);
-        buf.ensure_capacity(max_boundary_bytes)?;
-        let mut tx_buf = Some(buf);
-
-        let mut rails: Vec<TxRailHandle> = Vec::with_capacity(pairs.len());
-        let mut replies = Vec::with_capacity(pairs.len());
-        for (spec, down_idx, offer) in pairs {
-            let Ok(hca_id) = fabric.open_hca(&spec) else {
-                if let Err(err) = rollback_tx_setup(&fabric, None, &mut rails, &mut tx_buf) {
-                    *teardown_failed = true;
-                    return Err(err);
-                }
-                return Ok((
-                    encode_rdma_reply_disabled(
-                        session_key,
-                        client_challenge,
-                        server_challenge,
-                        offer_bytes,
-                        "upstream cannot open HCA",
-                    ),
-                    None,
-                    detected_numa,
-                ));
-            };
-            let send_cq = match fabric.create_cq(hca_id, 64) {
-                Ok(c) => c,
-                Err(_) => {
-                    if let Err(err) = rollback_tx_setup(
-                        &fabric,
-                        Some(PartialRailHandles {
-                            hca_id,
-                            qp_id: None,
-                            mr_ids: Vec::new(),
-                            send_cq: None,
-                            recv_cq: None,
-                        }),
-                        &mut rails,
-                        &mut tx_buf,
-                    ) {
-                        *teardown_failed = true;
-                        return Err(err);
-                    }
-                    return Ok((
-                        encode_rdma_reply_disabled(
-                            session_key,
-                            client_challenge,
-                            server_challenge,
-                            offer_bytes,
-                            "upstream ibv_create_cq failed",
-                        ),
-                        None,
-                        detected_numa,
-                    ));
-                }
-            };
-            let recv_cq = match fabric.create_cq(hca_id, 8) {
-                Ok(c) => c,
-                Err(_) => {
-                    if let Err(err) = rollback_tx_setup(
-                        &fabric,
-                        Some(PartialRailHandles {
-                            hca_id,
-                            qp_id: None,
-                            mr_ids: Vec::new(),
-                            send_cq: Some(send_cq),
-                            recv_cq: None,
-                        }),
-                        &mut rails,
-                        &mut tx_buf,
-                    ) {
-                        *teardown_failed = true;
-                        return Err(err);
-                    }
-                    return Ok((
-                        encode_rdma_reply_disabled(
-                            session_key,
-                            client_challenge,
-                            server_challenge,
-                            offer_bytes,
-                            "upstream ibv_create_cq failed",
-                        ),
-                        None,
-                        detected_numa,
-                    ));
-                }
-            };
-            let qp = match fabric.create_qp(hca_id, send_cq, recv_cq, MAX_RDMA_SEND_WR, 1) {
-                Ok(q) => q,
-                Err(_) => {
-                    if let Err(err) = rollback_tx_setup(
-                        &fabric,
-                        Some(PartialRailHandles {
-                            hca_id,
-                            qp_id: None,
-                            mr_ids: Vec::new(),
-                            send_cq: Some(send_cq),
-                            recv_cq: Some(recv_cq),
-                        }),
-                        &mut rails,
-                        &mut tx_buf,
-                    ) {
-                        *teardown_failed = true;
-                        return Err(err);
-                    }
-                    return Ok((
-                        encode_rdma_reply_disabled(
-                            session_key,
-                            client_challenge,
-                            server_challenge,
-                            offer_bytes,
-                            "upstream ibv_create_qp failed",
-                        ),
-                        None,
-                        detected_numa,
-                    ));
-                }
-            };
-            if let Err(err) = fabric.init_qp(qp.qp_id, spec.port_num) {
-                if let Err(rb_err) = rollback_tx_setup(
-                    &fabric,
-                    Some(PartialRailHandles {
-                        hca_id,
-                        qp_id: Some(qp.qp_id),
-                        mr_ids: Vec::new(),
-                        send_cq: Some(send_cq),
-                        recv_cq: Some(recv_cq),
-                    }),
-                    &mut rails,
-                    &mut tx_buf,
-                ) {
-                    *teardown_failed = true;
-                    return Err(rb_err);
-                }
-                return Ok((
-                    encode_rdma_reply_disabled(
-                        session_key,
-                        client_challenge,
-                        server_challenge,
-                        offer_bytes,
-                        &err.to_string(),
-                    ),
-                    None,
-                    detected_numa,
-                ));
+                    teardown_failed,
+                )?
             }
-            let tx_ptr = tx_buf
-                .as_ref()
-                .expect("tx_buf initialized")
-                .as_ptr() as *mut u8;
-            let tx_mr = match unsafe { fabric.reg_mr(hca_id, tx_ptr, max_boundary_bytes) } {
-                Ok(mr) => mr,
-                Err(_) => {
-                    if let Err(rb_err) = rollback_tx_setup(
-                        &fabric,
-                        Some(PartialRailHandles {
-                            hca_id,
-                            qp_id: Some(qp.qp_id),
-                            mr_ids: Vec::new(),
-                            send_cq: Some(send_cq),
-                            recv_cq: Some(recv_cq),
-                        }),
-                        &mut rails,
-                        &mut tx_buf,
-                    ) {
-                        *teardown_failed = true;
-                        return Err(rb_err);
-                    }
-                    return Ok((
-                        encode_rdma_reply_disabled(
-                            session_key,
-                            client_challenge,
-                            server_challenge,
-                            offer_bytes,
-                            "upstream ibv_reg_mr failed",
-                        ),
-                        None,
-                        detected_numa,
-                    ));
-                }
-            };
-            let mtu = spec.mtu.min(offer.mtu).max(1);
-            if let Err(err) = fabric.connect_qp(
-                qp.qp_id,
-                spec.port_num,
-                spec.gid_index,
-                mtu,
-                offer.qp_num,
-                offer.lid,
-                offer.gid,
-            ) {
-                if let Err(rb_err) = rollback_tx_setup(
-                    &fabric,
-                    Some(PartialRailHandles {
-                        hca_id,
-                        qp_id: Some(qp.qp_id),
-                        mr_ids: vec![tx_mr.mr_id],
-                        send_cq: Some(send_cq),
-                        recv_cq: Some(recv_cq),
-                    }),
-                    &mut rails,
-                    &mut tx_buf,
-                ) {
-                    *teardown_failed = true;
-                    return Err(rb_err);
-                }
-                return Ok((
-                    encode_rdma_reply_disabled(
-                        session_key,
-                        client_challenge,
-                        server_challenge,
-                        offer_bytes,
-                        &err.to_string(),
-                    ),
-                    None,
-                    detected_numa,
-                ));
-            }
-            let max_chunk_bytes = usize::try_from(spec.max_msg_sz.min(offer.max_msg_sz))
-                .ok()
-                .filter(|&v| v >= 4096)
-                .unwrap_or(RDMA_CHUNK_FALLBACK_BYTES)
-                .min(128 * 1024 * 1024);
-            replies.push(PairedRailReply {
-                downstream_rail_index: down_idx as u8,
-                gid: spec.gid,
-                lid: spec.lid,
-                mtu,
-                qp_num: qp.qp_num,
-            });
-            rails.push(TxRailHandle {
-                spec,
-                hca_id,
-                send_cq,
-                recv_cq,
-                qp_id: qp.qp_id,
-                tx_mr,
-                remote_slots: offer.slots.clone(),
-                max_chunk_bytes,
-            });
-        }
+            other => other,
+        };
+
+        let (rails, replies, tx_buf, detected_numa) = match outcome {
+            TxRailSetupOutcome::Enabled {
+                rails,
+                replies,
+                tx_buf,
+                detected_numa,
+            } => (rails, replies, tx_buf, detected_numa),
+            TxRailSetupOutcome::Disabled {
+                reply_bytes,
+                detected_numa,
+                ..
+            } => return Ok((reply_bytes, None, detected_numa)),
+        };
 
         let reply_bytes = encode_rdma_reply_enabled(
             session_key,
@@ -2580,7 +2705,7 @@ impl StageRdmaTx {
             Some(Self {
                 fabric,
                 min_bytes: effective_min,
-                tx_buf,
+                tx_buf: Some(tx_buf),
                 rails,
                 wr_seq: 0,
             }),
@@ -2590,6 +2715,12 @@ impl StageRdmaTx {
 
     pub(crate) fn min_bytes(&self) -> usize {
         self.min_bytes
+    }
+
+    pub(crate) fn matches_external_slab(&self, slab_ptr: usize) -> bool {
+        self.tx_buf
+            .as_ref()
+            .is_some_and(|buf| buf.matches_external(slab_ptr))
     }
 
     #[cfg(test)]
@@ -2608,14 +2739,15 @@ impl StageRdmaTx {
         slot: u8,
         payload: &[u8],
     ) -> Result<(u64, u32)> {
-        let slot_idx = usize::from(slot);
-        if slot_idx >= 3 {
-            return Err(stage_err(format!("invalid RDMA boundary slot {slot}")));
-        }
-        let tx_buf = self
-            .tx_buf
-            .as_mut()
-            .ok_or_else(|| stage_err("upstream RDMA TX buffer already torn down"))?;
+        let tx_buf = match self.tx_buf.as_mut() {
+            Some(TxSlab::Owned(buf)) => buf,
+            Some(TxSlab::External(_)) => {
+                return Err(stage_err(
+                    "upstream RDMA TX configured for external slab requires in-place send",
+                ));
+            }
+            None => return Err(stage_err("upstream RDMA TX buffer already torn down")),
+        };
         if payload.len() > tx_buf.capacity() {
             return Err(stage_err(format!(
                 "upstream boundary length {} exceeds pre-registered RDMA TX capacity {}",
@@ -2630,8 +2762,51 @@ impl StageRdmaTx {
                 "upstream boundary changed pre-registered RDMA TX buffer generation",
             ));
         }
+        self.send_boundary_slot_at(seq, slot, 0, payload.len())
+    }
+
+    pub(crate) fn send_boundary_slot_inplace(
+        &mut self,
+        seq: u64,
+        slot: u8,
+        local_offset: usize,
+        len: usize,
+    ) -> Result<(u64, u32)> {
+        match self.tx_buf.as_ref() {
+            Some(TxSlab::External(_)) => self.send_boundary_slot_at(seq, slot, local_offset, len),
+            Some(TxSlab::Owned(_)) => Err(stage_err(
+                "upstream RDMA TX configured for internal buffer cannot send external slab in-place",
+            )),
+            None => Err(stage_err("upstream RDMA TX buffer already torn down")),
+        }
+    }
+
+    fn send_boundary_slot_at(
+        &mut self,
+        seq: u64,
+        slot: u8,
+        local_offset: usize,
+        len: usize,
+    ) -> Result<(u64, u32)> {
+        let slot_idx = usize::from(slot);
+        if slot_idx >= 3 {
+            return Err(stage_err(format!("invalid RDMA boundary slot {slot}")));
+        }
+        let tx_buf = self
+            .tx_buf
+            .as_ref()
+            .ok_or_else(|| stage_err("upstream RDMA TX buffer already torn down"))?;
+        let end_offset = local_offset
+            .checked_add(len)
+            .ok_or_else(|| stage_err("upstream boundary offset overflow"))?;
+        if end_offset > tx_buf.capacity() {
+            return Err(stage_err(format!(
+                "upstream boundary length {len} (offset {local_offset}) exceeds pre-registered RDMA TX capacity {}",
+                tx_buf.capacity()
+            )));
+        }
         let imm = encode_rdma_imm(seq, slot);
-        let ranges = split_stripe_ranges(payload.len(), self.rails.len());
+        let ranges = split_stripe_ranges(len, self.rails.len());
 
         // Preflight ALL rails, ranges, checked end-addresses, and WR counts BEFORE posting any
         // RDMA WR to any rail (HFI-09).
@@ -2639,10 +2814,9 @@ impl StageRdmaTx {
         for (r_idx, rail) in self.rails.iter().enumerate() {
             let range = &ranges[r_idx];
             let remote_slot = &rail.remote_slots[slot_idx];
-            if payload.len() > remote_slot.cap || range.end > remote_slot.cap {
+            if len > remote_slot.cap || range.end > remote_slot.cap {
                 return Err(stage_err(format!(
-                    "boundary length {} exceeds remote RDMA slot capacity {}",
-                    payload.len(),
+                    "boundary length {len} exceeds remote RDMA slot capacity {}",
                     remote_slot.cap
                 )));
             }
@@ -2651,10 +2825,13 @@ impl StageRdmaTx {
                 .local_addr
                 .checked_add(rail.tx_mr.len as u64)
                 .ok_or_else(|| stage_err("RDMA local MR address overflow"))?;
+            let local_rel_end = local_offset
+                .checked_add(range.end)
+                .ok_or_else(|| stage_err("RDMA local stripe offset overflow"))?;
             let local_write_end = rail
                 .tx_mr
                 .local_addr
-                .checked_add(range.end as u64)
+                .checked_add(local_rel_end as u64)
                 .ok_or_else(|| stage_err("RDMA local stripe address overflow"))?;
             if local_write_end > local_slot_end {
                 return Err(stage_err("RDMA local stripe exceeds registered MR"));
@@ -2675,13 +2852,16 @@ impl StageRdmaTx {
             let mut chunks = Vec::new();
             let mut off = range.start;
             while off < range.end {
-                let len = (range.end - off).min(chunk_cap);
-                let len_u32 = u32::try_from(len)
-                    .map_err(|_| stage_err(format!("RDMA chunk length {len} exceeds u32::MAX")))?;
+                let chunk_len = (range.end - off).min(chunk_cap);
+                let len_u32 = u32::try_from(chunk_len)
+                    .map_err(|_| stage_err(format!("RDMA chunk length {chunk_len} exceeds u32::MAX")))?;
+                let src_off = local_offset
+                    .checked_add(off)
+                    .ok_or_else(|| stage_err("RDMA local chunk offset overflow"))?;
                 let local_addr = rail
                     .tx_mr
                     .local_addr
-                    .checked_add(off as u64)
+                    .checked_add(src_off as u64)
                     .ok_or_else(|| stage_err("RDMA local chunk address overflow"))?;
                 let remote_addr = remote_slot
                     .remote_addr
@@ -2694,7 +2874,7 @@ impl StageRdmaTx {
                     remote_addr,
                     rkey: remote_slot.rkey,
                 });
-                off += len;
+                off += chunk_len;
             }
             if chunks.is_empty() {
                 chunks.push(RdmaWriteChunk {
@@ -2851,6 +3031,7 @@ pub(crate) mod testing {
         fail_create_qp_after: Option<usize>,
         fail_init_qp_after: Option<usize>,
         fail_reg_mr_after: Option<usize>,
+        fail_reg_mr_addrs: HashSet<u64>,
         fail_connect_qp_after: Option<usize>,
         fail_connect_qp_on_dev: Option<String>,
         fail_post_recv_on_dev: Option<String>,
@@ -2980,6 +3161,14 @@ pub(crate) mod testing {
 
         pub(crate) fn fail_reg_mr_after(&self, count: usize) {
             self.ctl.lock().unwrap().fail_reg_mr_after = Some(count);
+        }
+
+        pub(crate) fn fail_reg_mr_for_addr(&self, addr: u64) {
+            self.ctl.lock().unwrap().fail_reg_mr_addrs.insert(addr);
+        }
+
+        pub(crate) fn set_inject_dereg_mr_err(&self, fail: bool) {
+            self.inject_dereg_mr_err.store(fail, Ordering::Relaxed);
         }
 
         pub(crate) fn fail_destroy_qp_on_dev(&self, dev: &str) {
@@ -3114,7 +3303,9 @@ pub(crate) mod testing {
             let mut c = self.ctl.lock().unwrap();
             let call = c.reg_mr_calls;
             c.reg_mr_calls += 1;
-            if c.fail_reg_mr_after.is_some_and(|l| call >= l) {
+            if c.fail_reg_mr_after.is_some_and(|l| call >= l)
+                || c.fail_reg_mr_addrs.contains(&(addr as u64))
+            {
                 return Err(stage_err("simulated ibv_reg_mr failure"));
             }
             let mut s = self.state.lock().unwrap();
@@ -4155,6 +4346,7 @@ pub(crate) mod testing {
             &key,
             &c_chal,
             &s_chal,
+            None,
             &mut teardown_failed,
         )
         .err()
@@ -4264,5 +4456,196 @@ pub(crate) mod testing {
         );
         let (qps, mrs, cqs) = fabric.active_handles();
         assert!(qps > 0 && mrs > 0 && cqs > 0);
+    }
+
+    #[test]
+    fn rdma_tx_external_slab_sends_nonzero_offset_in_place() {
+        let (f_up, f_dn) = MockStageRdmaFabric::dual_rail_rocev2_pair();
+        let cap = 256 * 1024;
+        let offset = 4096usize;
+        let cfg = test_rdma_cfg();
+        let key = [0x41u8; 32];
+        let c_chal = [0x42u8; 32];
+        let s_chal = [0x43u8; 32];
+        let mut rx_bufs = [
+            Arc::new(BoundaryBuffer::new(None)),
+            Arc::new(BoundaryBuffer::new(None)),
+            Arc::new(BoundaryBuffer::new(None)),
+        ];
+        let (offer, pending, _) = PendingRdmaRx::prepare(
+            f_dn,
+            &mut rx_bufs,
+            cap,
+            None,
+            &cfg,
+            &[],
+            &key,
+            &c_chal,
+        )
+        .unwrap();
+
+        let mut ext_buf = BoundaryBuffer::new(None);
+        ext_buf.ensure_capacity(offset + cap).unwrap();
+        let ext_slab = Arc::clone(ext_buf.slab().unwrap());
+        let expected: Vec<u8> = (0..cap).map(|i| ((i * 29 + 7) & 0xff) as u8).collect();
+        unsafe {
+            let ptr = ext_slab.as_ptr() as *mut u8;
+            std::ptr::write_bytes(ptr, 0xaa, offset);
+            std::ptr::copy_nonoverlapping(expected.as_ptr(), ptr.add(offset), cap);
+        }
+
+        let mut teardown_failed = false;
+        let (reply, tx_opt, _) = StageRdmaTx::setup_from_offer_checked(
+            f_up.clone(),
+            &offer,
+            cap,
+            None,
+            &cfg,
+            &[],
+            &key,
+            &c_chal,
+            &s_chal,
+            Some(Arc::clone(&ext_slab)),
+            &mut teardown_failed,
+        )
+        .unwrap();
+        assert!(!teardown_failed);
+        let mut tx = tx_opt.expect("external slab RDMA TX must initialize");
+        assert!(tx.matches_external_slab(ext_slab.as_ptr() as usize));
+        let mut rx = pending.unwrap().finalize(&reply, &s_chal).unwrap().unwrap();
+
+        // Ownership contract: internal-only send must reject External mode.
+        assert!(tx.send_boundary_slot(1, 0, &expected).is_err());
+
+        tx.send_boundary_slot_inplace(1, 0, offset, cap).unwrap();
+        let [mut rx0, _rx1, _rx2] = rx_bufs;
+        let target = Arc::get_mut(&mut rx0).expect("unique rx_buf[0]");
+        rx.wait_boundary_slot(1, 0, cap, target).unwrap();
+        assert_eq!(target.as_slice(), expected.as_slice());
+
+        drop(tx);
+        drop(rx);
+        assert_eq!(f_up.active_handles(), (0, 0, 0));
+    }
+
+    #[test]
+    fn rdma_tx_external_reg_mr_failure_falls_back_to_internal_slab() {
+        let (f_up, f_dn) = MockStageRdmaFabric::dual_rail_rocev2_pair();
+        let cap = 256 * 1024;
+        let cfg = test_rdma_cfg();
+        let key = [0x61u8; 32];
+        let c_chal = [0x62u8; 32];
+        let s_chal = [0x63u8; 32];
+        let mut rx_bufs = [
+            Arc::new(BoundaryBuffer::new(None)),
+            Arc::new(BoundaryBuffer::new(None)),
+            Arc::new(BoundaryBuffer::new(None)),
+        ];
+        let (offer, pending, _) = PendingRdmaRx::prepare(
+            f_dn,
+            &mut rx_bufs,
+            cap,
+            None,
+            &cfg,
+            &[],
+            &key,
+            &c_chal,
+        )
+        .unwrap();
+
+        let mut ext_buf = BoundaryBuffer::new(None);
+        ext_buf.ensure_capacity(cap).unwrap();
+        let ext_slab = Arc::clone(ext_buf.slab().unwrap());
+        f_up.fail_reg_mr_for_addr(ext_slab.as_ptr() as u64);
+
+        let mut teardown_failed = false;
+        let (reply, tx_opt, _) = StageRdmaTx::setup_from_offer_checked(
+            f_up.clone(),
+            &offer,
+            cap,
+            None,
+            &cfg,
+            &[],
+            &key,
+            &c_chal,
+            &s_chal,
+            Some(Arc::clone(&ext_slab)),
+            &mut teardown_failed,
+        )
+        .unwrap();
+        assert!(!teardown_failed);
+        let mut tx = tx_opt.expect("fallback to internal BoundaryBuffer must keep RDMA enabled");
+        assert!(!tx.matches_external_slab(ext_slab.as_ptr() as usize));
+        let mut rx = pending.unwrap().finalize(&reply, &s_chal).unwrap().unwrap();
+
+        let expected: Vec<u8> = (0..cap).map(|i| ((i * 17 + 3) & 0xff) as u8).collect();
+        tx.send_boundary_slot(1, 0, &expected).unwrap();
+        let [mut rx0, _rx1, _rx2] = rx_bufs;
+        let rx_buf0 = Arc::get_mut(&mut rx0).expect("unique rx_buf[0]");
+        rx.wait_boundary_slot(1, 0, cap, rx_buf0).unwrap();
+        assert_eq!(rx_buf0.as_slice(), expected.as_slice());
+    }
+
+    #[test]
+    fn rdma_tx_external_slab_unconfirmed_dereg_mr_retains_mapping() {
+        let (f_up, f_dn) = MockStageRdmaFabric::dual_rail_rocev2_pair();
+        let cap = 256 * 1024;
+        let cfg = test_rdma_cfg();
+        let key = [0x81u8; 32];
+        let c_chal = [0x82u8; 32];
+        let s_chal = [0x83u8; 32];
+        let mut rx_bufs = [
+            Arc::new(BoundaryBuffer::new(None)),
+            Arc::new(BoundaryBuffer::new(None)),
+            Arc::new(BoundaryBuffer::new(None)),
+        ];
+        let (offer, pending, _) = PendingRdmaRx::prepare(
+            f_dn,
+            &mut rx_bufs,
+            cap,
+            None,
+            &cfg,
+            &[],
+            &key,
+            &c_chal,
+        )
+        .unwrap();
+
+        let mut ext_buf = BoundaryBuffer::new(None);
+        ext_buf.ensure_capacity(cap).unwrap();
+        let ext_slab = Arc::clone(ext_buf.slab().unwrap());
+        drop(ext_buf);
+        let unmapped = Arc::new(AtomicBool::new(false));
+        ext_slab.set_unmapped_flag(Arc::clone(&unmapped));
+
+        let mut teardown_failed = false;
+        let (_reply, tx_opt, _) = StageRdmaTx::setup_from_offer_checked(
+            f_up.clone(),
+            &offer,
+            cap,
+            None,
+            &cfg,
+            &[],
+            &key,
+            &c_chal,
+            &s_chal,
+            Some(Arc::clone(&ext_slab)),
+            &mut teardown_failed,
+        )
+        .unwrap();
+        assert!(!teardown_failed);
+        let mut tx = tx_opt.expect("external slab RDMA TX must initialize");
+
+        f_up.set_inject_dereg_mr_err(true);
+        let err = tx.drain_teardown().expect_err("dereg_mr failure must surface");
+        assert!(err.to_string().contains("ibv_dereg_mr failure"));
+        drop(tx);
+        drop(ext_slab);
+        assert!(
+            !unmapped.load(std::sync::atomic::Ordering::Acquire),
+            "unconfirmed external slab MR teardown must retain MappedSlab mapping indefinitely"
+        );
+        drop(pending);
+        drop(rx_bufs);
     }
 }
