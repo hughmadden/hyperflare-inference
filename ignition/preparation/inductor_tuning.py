@@ -80,13 +80,13 @@ def _selected(tuner):
 
 
 def _cubin_location(result):
-    from torch._inductor.runtime.triton_heuristics import (
-        GPU_KERNEL_BIN_EXTS,
-        StaticTritonCompileResult,
-        _resolve_load_device,
-        triton_cache_dir,
-        triton_hash_to_path_key,
-    )
+    import torch._inductor.runtime.triton_heuristics as _th
+
+    GPU_KERNEL_BIN_EXTS = _th.GPU_KERNEL_BIN_EXTS
+    StaticTritonCompileResult = _th.StaticTritonCompileResult
+    triton_cache_dir = _th.triton_cache_dir
+    triton_hash_to_path_key = _th.triton_hash_to_path_key
+    resolve_load_device = getattr(_th, "_resolve_load_device", None)
 
     kernel = result.kernel
     if isinstance(result, StaticTritonCompileResult):
@@ -97,12 +97,17 @@ def _cubin_location(result):
         if device_type not in GPU_KERNEL_BIN_EXTS:
             raise ValueError(f"unsupported static Triton kernel device_type {device_type!r}")
         binary_ext = GPU_KERNEL_BIN_EXTS[device_type]
+        if resolve_load_device is not None:
+            cache_device = resolve_load_device(compile_meta.get("device"), device_type)
+            kernel_stem = kernel.name[:150]
+        else:
+            raw_device = compile_meta.get("device", 0)
+            cache_device = 0 if raw_device is None else raw_device
+            kernel_stem = kernel.name
         return os.path.join(
-            triton_cache_dir(
-                _resolve_load_device(compile_meta.get("device"), device_type)
-            ),
+            triton_cache_dir(cache_device),
             triton_hash_to_path_key(kernel.hash),
-            f"{kernel.name[:150]}{binary_ext}",
+            f"{kernel_stem}{binary_ext}",
         )
     path = getattr(kernel, "cubin_path", None)
     if not path:
