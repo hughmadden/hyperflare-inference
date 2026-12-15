@@ -1719,6 +1719,10 @@ impl Transfers {
                         let _exit = WorkerExitGuard {
                             worker: Arc::clone(&shared),
                         };
+                        let _ = crate::numa::pin_current_thread_for_device(
+                            device,
+                            &format!("offload-rank-{rank}"),
+                        );
                         let worker = match RankWorker::open(
                             rank,
                             context,
