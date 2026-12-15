@@ -66,26 +66,21 @@ through the last rank's copy fence.
 
 Locking and routing in `gpu` mode:
 
-- Background captures acquire `CopyEngineGate::enter_offload_batch` **before**
-  locking the per-rank GPU codec mutex so captures blocked behind active
-  peer-copy graphs never hold the codec mutex.
+- Background captures acquire `CopyEngineGate::enter_offload_batch` around
+  worker-owned per-rank GPU codec work (yielding per batch and releasing the
+  gate immediately after D2H sync before CPU slab emission).
 - Matrix-predictor and large-page (`>= 256 KiB`) `GKV1` restores partition
   windows into maximal GPU-batched, CPU-batched, and singleton runs so
   interleaved `Literal` or CPU-routed pages do not disable GPU batching for
   following `GKV1` pages.
-- Foreground GPU restores check `CopyEngineGate::would_wait_offload` and probe
-  `codec.try_lock()` before running CPU CRC32 verification and packet header
-  parsing (`PreparedDecodeUnit`/`PreparedDecodeBatch`) unlocked, stage packet
-  bytes and header tables into pinned host buffers under `codec.try_lock()`
-  without holding `CopyEngineGate`, and acquire
-  `CopyEngineGate::try_enter_offload_batch(OffloadPriority::Urgent)` strictly
-  around CUDA H2D upload, decode kernels, and stream synchronization. When the
-  per-rank GPU codec mutex or `CopyEngineGate` is contended at probe time,
-  restores fall back immediately to the CPU worker pool without blocking,
-  repeating CRC32 work, or consuming a gate wave token (a race that loses
-  `codec.try_lock()` or `try_enter_offload_batch` after `prepare` still falls
-  back safely to CPU decoding). Smaller (`< 256 KiB`) non-matrix `GKV1` and all
-  `ZKV1` restores decode on the CPU pool over async H2D DMA.
+- Foreground GPU restores check `CopyEngineGate::would_wait_offload` before
+  validating CRC32 and packet headers. The rank worker stages validated bytes
+  and header tables in its own pinned buffers without holding the gate. It
+  acquires an urgent lease with `try_enter_offload_batch` only for H2D upload,
+  decode kernels, and stream synchronization. If the initial check or final
+  admission would block, the restore uses the CPU pool. Gate poison is an
+  error, not a reason to fall back. Smaller (`< 256 KiB`) non-matrix `GKV1`
+  and all `ZKV1` restores decode on the CPU pool over async H2D DMA.
 
 Both `cpu` and `gpu` modes advertise `[ZKV1, GKV1]` across single-process local
 tiers, single-process pools (including single-host `TP >= 2`), standalone
@@ -160,12 +155,10 @@ record):
   cores give all warm bytes to checkpoints), plus a separate bounded CPU input
   serialization window even at warm `0`. Cache sizing reserves **1/512 of host
   memory mapped into each GPU** (for CUDA VMM page tables: a rank's share of a
-  split pool, or the whole registered pool including intake) plus a per-owner
-  device margin for transfer streams and driver allocations: **6 MiB per owner**
-  for uncompressed (`off`) and CPU-compressed (`cpu`) offload, and **16 MiB per
-  owner** for GPU-compressed (`gpu`) offload—charged once for local tiers and
-  once for a remote pool (**12 MiB** total for `off`/`cpu` or **32 MiB** total
-  for `gpu` when both are enabled).
+  split pool, or the whole registered pool including intake) plus one device
+  margin for the shared rank worker: **6 MiB** for uncompressed (`off`) or
+  CPU-compressed (`cpu`) offload, **16 MiB** for GPU-compressed (`gpu`)
+  offload. Adding a pool to local tiers does not add another worker margin.
 
 ## 2. Design
 
@@ -328,14 +321,20 @@ in `CompositeStore`.
 
 ### 2.5 Transfers, slabs, and record files
 
-`Transfers` (`helios/src/offload/transfer.rs`) runs one thread per rank on a
-lowest-priority stream with a blocking-sync event, expanding page/slot IDs into
-addresses off the worker thread, sorting and coalescing adjacent contiguous
-`(source, destination)` raw-path descriptors up to the active batch byte limit
-(codec jobs bypass descriptor coalescing), and submitting `cuMemcpyBatchAsync`
-batches capped at **16 MiB and 4,096 entries** (driver bindings and CUDA < 13.0
-per-entry `cuMemcpyAsync` fallback live in `helios/src/cuda.rs`). Failures
-report only after stream synchronization.
+`Transfers` (`helios/src/offload/transfer.rs`) multiplexes every tier attached
+to a model onto one shared worker thread and one lowest-priority CUDA stream
+with a blocking-sync event per GPU rank through `RankHub`. Each tier keeps its
+own admission credits, pending replies, and codec counters while submitting jobs
+over a shared priority queue. The rank worker expands page and slot IDs into
+addresses. For raw transfers it sorts descriptors and merges spans contiguous
+at both source and destination up to the active batch byte limit; codec jobs
+bypass coalescing. `cuMemcpyBatchAsync` batches carry at most **16 MiB and
+4,096 entries** (driver bindings and CUDA < 13.0 per-entry
+`cuMemcpyAsync` fallback live in `helios/src/cuda.rs`). Ordinary per-job errors
+report only after stream synchronization and stay isolated to the failing tier,
+whereas an unexpected rank-worker panic drains the shared CUDA stream, fails
+queued jobs across all tiers attached to that rank, and forces subsequent opens
+to wait for teardown before spawning a replacement worker.
 
 Transfers use 64-page windows plus the multi-slot row from one startup-mapped
 anonymous slab pool (`eos::map_host`). On Linux, `eos::map_host` inspects
@@ -429,8 +428,10 @@ contiguous VMA before CUDA registration.
   preservation once the drain completes. Unreserved records that still do not
   fit are skipped; extending the timeout does not increase the disk budget.
   Size container stop grace as normal stop time plus `DRAM bytes / disk write rate`.
-  On timeout or write error, shutdown still drains accepted transfers before
-  releasing memory.
+  On timeout or write error, shutdown drains accepted transfers up to the
+  transfer drain deadline; any transfer whose GPU drain cannot be confirmed
+  retains its owning pages and buffers rather than releasing memory while GPU
+  work may still be in flight.
 - **Expiry (`--prefix-cache-max-age DURATION|off`).** Off by default; does not
   apply to the GPU tier. When enabled, publication, admission reuse, completion,
   restore, and child publication refresh last-use timestamps for the record and
@@ -539,7 +540,15 @@ scanning disk records, then attaching one shared `Binding` to each rank's
   for remote pool levels (`selene/src/levels.rs`), and 8,000 tokens/s for
   prefill (`INITIAL_PREFILL_RATE`).
 - **Stream, copy-engine, CPU, and I/O isolation.** The model stream never waits
-  on an offload event. When a loaded model contains CUDA graphs with in-graph
+  on an offload event. Memory, disk, and shared-pool tiers multiplex onto one
+  worker and one lowest-priority CUDA stream per GPU rank through `RankHub`.
+  Each rank queue offers a waiting capture a turn after at most four restores.
+  A gated capture can yield before its next Copy Engine batch, including while
+  waiting for a peer graph. It resumes ahead of later captures without returning
+  its queue credit or publishing a partial window. An ineligible capture does
+  not prevent a queued restore from decoding on the CPU or waiting for an urgent
+  H2D lease. Queue depth and codec statistics remain per tier.
+  When a loaded model contains CUDA graphs with in-graph
   peer-to-peer Copy Engine nodes (`Node::Copy` with `Memory::Peer`), or runs on
   a single-host PCIe multi-rank topology (lacking all-pairs NVLink) whose
   kernels, memsets, batch memory operations, globals, or pointer tables access
@@ -622,12 +631,18 @@ Section 4 isolation thresholds hold for derived defaults. Non-obvious rules:
   gauges separate ready records (`disk_records`/`disk_bytes`) from uncommitted
   reservations (`disk_reserved_*`). Terminal `CopyEngineGate::poison` surfaces
   as `ExecutionError::Poisoned` on failing offload or peer-copy operations.
-  Background copy-gate visibility is exposed via
-  `flare_host_cache_background_gate_wait_nanoseconds_total` (contended condvar
-  wait time), `flare_host_cache_background_gate_quanta_total` (executed gated
-  background D2H batch quanta: initial lease acquisitions plus continued
-  urgent-wave quanta), and `flare_host_cache_background_batch_bytes` (configured
-  quantum in bytes; `0` when ungated). Outbound queue retry promotion is
+  Background copy-gate visibility is exposed lock-free via
+  `flare_host_cache_background_gate_wait_nanoseconds_total` (process-local
+  rank-summed contended condvar wait time across completed background gate
+  waits, including earned, withdrawn, and poisoned waits, excluding turns
+  donated to a sibling restore), `flare_host_cache_background_gate_quanta_total`
+  (executed gated background D2H batch quanta: initial lease acquisitions plus
+  continued urgent-wave quanta), `flare_host_cache_capture_payload_bytes_total`
+  (synchronized D2H payload bytes completed on gated background leases: raw
+  staging DMA under CPU codec placement or compressed GKV1/v2 packets including
+  in-packet headers under GPU codec placement, excluding separate metadata and
+  scalars), and `flare_host_cache_background_batch_bytes` (configured quantum
+  in bytes; `0` when ungated). Outbound queue retry promotion is
   covered by the Linux-only `capture_pressure_tests` real-`DiskStore` suite and
   `phase_tests` ancestor-ordering regressions.
 
@@ -772,8 +787,9 @@ under
 [`PROTOCOL.md#86-persistent-shared-regions`](../selene-manager/PROTOCOL.md#86-persistent-shared-regions)).
 A mismatch disables the pool with one warning until instance restart.
 
-**Worker hooks and transfer policy.** `PooledStore` coordinates nonblocking
-worker hooks:
+**Worker hooks and transfer policy.** `PooledStore` attaches its copier to the
+model's shared per-rank `RankHub`, using the same worker thread and CUDA stream
+as any local tiers, and coordinates nonblocking worker hooks:
 
 - **Exports and counterfactual headroom:** `ExportRequested` runs atomically on
   the worker (`Busy`/`NotFound`/`ChainGap`/`NoHeadroom` -> `pin_checkpoint` ->
@@ -883,6 +899,24 @@ change of default disk transport:
 | Speculative round time | the first workload | round GPU time from `/metrics` | within noise |
 | Inbound latency | 8K, 32K, and 100K token prefixes, through each store and transport | admission to `Restore` submission | reported beside the prefill time of the same prefix |
 | Copy-out bandwidth | per rank, each transport | bytes per second from store counters | reported |
+| Multi-tier rank multiplexing | local memory + disk + shared pool active on one model runtime | single `RankHub` worker thread and single lowest-priority CUDA stream per GPU rank; queued restores preempt waiting captures within `MAX_INBOUND_STREAK = 4` | verified per rank |
+
+**Gated capture measurement protocol.** On a single server process with an
+attached peer-copy gate, take two `/metrics` snapshots around a fixed workload,
+core, and concurrency (discarding windows spanning a restart). All four
+background-gate series are process-local and summed over ranks sharing that
+gate (not aggregated across remote peers): divide
+`flare_host_cache_background_gate_quanta_total` and
+`flare_host_cache_capture_payload_bytes_total` deltas by elapsed wall seconds
+for rank quanta/s and synchronized payload B/s, and divide the
+`flare_host_cache_background_gate_wait_nanoseconds_total` delta by `1e9` for
+summed rank-seconds (host observations, not GPU timings or bus utilization).
+Report the same interval's `flare_host_cache_retry_abandoned_total{reason="queue"}`
+delta, `flare_host_cache_hits_total` / `flare_host_cache_lookups_total` delta
+ratio, and client streamed ITL (first to last output token divided by
+`output_tokens - 1`, omitting single-token responses, reporting sample count
+and median/p95). Do not substitute the store's smoothed outbound rate or infer
+capture quanta from a logical byte count.
 
 **Wall-clock vs active-time rate accounting.** Across all stores, observability
 gauges (`StoreStats.inbound_rate`, `StoreStats.pool_inbound_rates`) report
@@ -929,6 +963,15 @@ suppress unprofitable restores and spills.
   by the disk limit; `stored` counts only records that reached disk.
 - Separate-host ranks retain local records on disk only; warm memory is
   unsupported.
+- Unconfirmed GPU transfer drain permanently retains the owning rank worker
+  and backing pages/buffers rather than releasing memory while device work may
+  still be in flight.
+- Unconfirmed drain on a gated offload batch (including gated GPU-codec errors)
+  terminally poisons `CopyEngineGate` (`ExecutionError::Poisoned`), blocking
+  all further offload and peer-copy admissions on that runtime.
+- Jobs accepted without a reply channel that remain in flight when a tier
+  closes cannot be certified drained by `close()`, surfacing an undrained
+  shutdown.
 
 ## 6. Designed, not implemented
 

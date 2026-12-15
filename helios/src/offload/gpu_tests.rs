@@ -583,13 +583,16 @@ mod composite {
     }
 
     fn gpu_transport(
+        model: &crate::runtime_core::NativeModel,
         context: usize,
         device: i32,
         geometry: &[CacheGeometry],
         pool: SlabPool,
     ) -> Staged {
         let transfers = Arc::new(Mutex::new(
-            Copiers::new(Vec::new()).start(&[(context, device)], geometry.to_vec(), Some(&pool)).unwrap(),
+            Copiers::with_gate_and_hub(Vec::new(), model.copy_gate(), model.offload_hub())
+                .start(&[(context, device)], geometry.to_vec(), Some(&pool))
+                .unwrap(),
         ));
         Staged::new(
             Some(pool),
@@ -651,7 +654,9 @@ mod composite {
         .unwrap();
         pool.register(&CudaRegistrar, context).unwrap();
         let transfers = Arc::new(Mutex::new(
-            Copiers::new(Vec::new()).start(&[(context, device)], geometry.clone(), Some(&pool)).unwrap(),
+            Copiers::with_gate_and_hub(Vec::new(), model.copy_gate(), model.offload_hub())
+                .start(&[(context, device)], geometry.clone(), Some(&pool))
+                .unwrap(),
         ));
         let memory = MemoryStore::new_flat(IDENTITY, pool.clone(), transfers.clone()).unwrap();
         let disk = DiskStore::new(
@@ -661,7 +666,13 @@ mod composite {
             1 << 40,
             geometry.clone(),
             Vec::new(),
-            Box::new(gpu_transport(context, device, &geometry, pool)),
+            Box::new(gpu_transport(
+                &model,
+                context,
+                device,
+                &geometry,
+                pool,
+            )),
         )
         .unwrap();
         let mut store = CompositeStore::new(memory, disk).unwrap();
@@ -862,7 +873,9 @@ mod composite {
         .unwrap();
         pool.register(&CudaRegistrar, context).unwrap();
         let transfers = Arc::new(Mutex::new(
-            Copiers::new(Vec::new()).start(&[(context, device)], geometry.clone(), Some(&pool)).unwrap(),
+            Copiers::with_gate_and_hub(Vec::new(), model.copy_gate(), model.offload_hub())
+                .start(&[(context, device)], geometry.clone(), Some(&pool))
+                .unwrap(),
         ));
         let memory = MemoryStore::new_flat(IDENTITY, pool.clone(), transfers.clone()).unwrap();
         let disk = DiskStore::new(
@@ -872,7 +885,13 @@ mod composite {
             1 << 40,
             geometry.clone(),
             scanned,
-            Box::new(gpu_transport(context, device, &geometry, pool)),
+            Box::new(gpu_transport(
+                &model,
+                context,
+                device,
+                &geometry,
+                pool,
+            )),
         )
         .unwrap();
         let mut store = CompositeStore::new(memory, disk).unwrap();
@@ -1010,7 +1029,9 @@ mod composite {
         .unwrap();
         pool.register(&CudaRegistrar, context).unwrap();
         let transfers = Arc::new(Mutex::new(
-            Copiers::new(Vec::new()).start(&[(context, device)], geometry.clone(), Some(&pool)).unwrap(),
+            Copiers::with_gate_and_hub(Vec::new(), model.copy_gate(), model.offload_hub())
+                .start(&[(context, device)], geometry.clone(), Some(&pool))
+                .unwrap(),
         ));
         let memory = MemoryStore::new_flat(IDENTITY, pool.clone(), transfers.clone()).unwrap();
         let disk = DiskStore::new(
@@ -1020,7 +1041,13 @@ mod composite {
             1 << 40,
             geometry.clone(),
             Vec::new(),
-            Box::new(gpu_transport(context, device, &geometry, pool)),
+            Box::new(gpu_transport(
+                &model,
+                context,
+                device,
+                &geometry,
+                pool,
+            )),
         )
         .unwrap();
         let mut store = CompositeStore::new(memory, disk).unwrap();
@@ -1273,12 +1300,16 @@ mod composite {
             .unwrap();
             pool.register(&CudaRegistrar, context).unwrap();
             let transfers = Arc::new(Mutex::new(
-                Copiers::new(Vec::new()).start(&[(context, device)], geometry.clone(), Some(&pool)).unwrap(),
+                Copiers::with_gate_and_hub(Vec::new(), model.copy_gate(), model.offload_hub())
+                    .start(&[(context, device)], geometry.clone(), Some(&pool))
+                    .unwrap(),
             ));
             let memory = MemoryStore::new_flat(IDENTITY, pool, transfers).unwrap();
             let staging_pool = memory.pool().clone();
             let transfers = Arc::new(Mutex::new(
-                Copiers::new(Vec::new()).start(&[(context, device)], geometry.clone(), Some(&staging_pool)).unwrap(),
+                Copiers::with_gate_and_hub(Vec::new(), model.copy_gate(), model.offload_hub())
+                    .start(&[(context, device)], geometry.clone(), Some(&staging_pool))
+                    .unwrap(),
             ));
             let lock = flare_selene::testing::directory_lock(&directory).unwrap();
             let scanned = record::scan(&lock, &IDENTITY, &fingerprint, geometry[0].page_tokens, &record::rank_sizes(&geometry)).unwrap();

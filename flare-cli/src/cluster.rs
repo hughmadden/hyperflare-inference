@@ -292,6 +292,7 @@ pub fn peer(
             owner.gpu_codec_cubins().to_vec(),
             owner.copy_gate(),
             Some(&owner.gpu_codecs()),
+            owner.offload_hub(),
             &mut stream,
             cluster.rank,
             cluster.world,

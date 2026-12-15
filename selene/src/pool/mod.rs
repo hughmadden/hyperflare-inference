@@ -63,3 +63,44 @@ pub use store::PooledStore;
 pub use tiers::{Releases, TierView};
 pub use types::{PoolCandidate, SourceRef};
 pub use crate::shared::Tier;
+
+/// A joined pool thread cannot be asked to drain again. Preserve its verdict for
+/// later close calls, including callers deciding whether to release GPU owners.
+enum DrainThread {
+    Running(std::thread::JoinHandle<crate::Result<()>>),
+    Finished(crate::Result<()>),
+}
+
+impl DrainThread {
+    fn close(&mut self, panic_message: &'static str) -> crate::Result<()> {
+        if let Self::Finished(result) = self {
+            return result.clone();
+        }
+        let Self::Running(thread) = std::mem::replace(self, Self::Finished(Ok(()))) else {
+            unreachable!()
+        };
+        let result = thread.join().unwrap_or_else(|_| Err(crate::Error::new(panic_message)));
+        *self = Self::Finished(result.clone());
+        result
+    }
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::DrainThread;
+
+    #[test]
+    fn repeated_pool_close_preserves_the_worker_drain_result() {
+        for (fail, panic) in [(false, false), (true, false), (false, true)] {
+            let mut worker = DrainThread::Running(std::thread::spawn(move || {
+                assert!(!panic, "pool thread panic");
+                if fail { Err(crate::Error::new("incomplete drain")) } else { Ok(()) }
+            }));
+            for _ in 0..2 {
+                let message = worker.close("worker panicked").err().map(|e| e.to_string());
+                assert_eq!(message.as_deref(), if fail { Some("incomplete drain") }
+                    else if panic { Some("worker panicked") } else { None });
+            }
+        }
+    }
+}

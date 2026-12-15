@@ -6,9 +6,15 @@
 
 //! Per-rank threads that move checkpoint bytes between GPU ids and host slabs.
 //!
-//! Each thread makes its rank's context current, owns one stream at the lowest
-//! priority and one blocking event, and receives jobs naming page ids, a state
-//! slot, and slab addresses. The thread expands ids into device and host
+//! Each GPU rank shares one worker thread, one lowest-priority CUDA stream,
+//! and one blocking event across all prefix-cache tiers (memory, disk, and
+//! pool) through [`RankHub`]. This prevents concurrent host-to-device or
+//! device-to-host Copy Engine streams on the same GPU when composite or pooled
+//! stores operate concurrently, while prioritizing foreground restores ahead of
+//! background captures with bounded anti-starvation.
+//!
+//! Each thread makes its rank's context current and receives jobs naming page
+//! ids, a state slot, and slab addresses. The thread expands ids into device and host
 //! addresses from its rank's geometry and the cross-rank [`Layout`], or from
 //! its [`RankPart`] for the pool's device addresses, issues
 //! batched copies of at most [`BATCH_BYTES`] and [`BATCH_ENTRIES`] per call,
@@ -30,11 +36,13 @@
 //! and only clone the job message per rank on the submitting thread.
 
 use std::{
-    cell::Cell,
-    collections::HashMap,
+    cell::{Cell, RefCell},
+    collections::{HashMap, VecDeque},
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::{
-        Arc,
-        mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError},
+        Arc, Condvar, Mutex, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -50,6 +58,8 @@ use flare_selene::{
 mod codec;
 mod gpu_codec;
 pub(crate) use codec::SharedGpuCodecs;
+#[cfg(test)]
+mod test_backing;
 pub(crate) use gpu_codec::GpuRankCodec;
 use crate::cuda::{Event, Stream};
 
@@ -57,22 +67,536 @@ pub use crate::cuda::{BATCH_BYTES, BATCH_ENTRIES};
 
 pub const NICE: i32 = 10;
 
+/// Maximum consecutive inbound (restore) jobs dequeued ahead of queued
+/// outbound (capture) jobs on a shared rank worker before yielding one
+/// outbound turn so background captures never starve under sustained restores.
+const MAX_INBOUND_STREAK: usize = 4;
+
+type RankKey = (usize, i32, usize);
+
+static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_client_id() -> u64 {
+    NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+struct StartGate {
+    done: Mutex<bool>,
+    wake: Condvar,
+}
+
+impl StartGate {
+    fn new() -> Self {
+        Self {
+            done: Mutex::new(false),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn wait(&self) {
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            done = self.wake.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn finish(&self) {
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        self.wake.notify_all();
+    }
+}
+
+enum HubSlot {
+    Starting(Arc<StartGate>),
+    Live(Weak<SharedRankWorker>),
+}
+
+/// Shares one offload worker thread and one lowest-priority CUDA stream per
+/// `(context, device, rank)` across all prefix-cache tiers (memory, disk, and
+/// pool) attached to a model.
+///
+/// Storing only weak worker references ensures dropping the hub or [`Copiers`]
+/// factory never keeps worker threads or CUDA codec resources alive once every
+/// [`Transfers`] client detaches.
+#[derive(Default)]
+pub struct RankHub {
+    workers: Mutex<HashMap<RankKey, HubSlot>>,
+}
+
+impl std::fmt::Debug for RankHub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = 0usize;
+        let mut starting = 0usize;
+        for slot in workers.values() {
+            match slot {
+                HubSlot::Starting(_) => starting += 1,
+                HubSlot::Live(worker) if worker.strong_count() > 0 => live += 1,
+                HubSlot::Live(_) => {}
+            }
+        }
+        drop(workers);
+        f.debug_struct("RankHub")
+            .field("live_ranks", &live)
+            .field("starting_ranks", &starting)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
+struct RankSpec {
+    geometry: CacheGeometry,
+    layout: RankLayout,
+    has_codec: bool,
+    /// Selected GPU codec cubin when `has_codec` and `KvCompression::Gpu`.
+    gpu_cubin: Option<Arc<Vec<u8>>>,
+    /// Weak identity of the attached `CopyEngineGate` (prevents raw-address ABA reuse).
+    copy_gate: Option<Weak<super::CopyEngineGate>>,
+}
+
+impl RankSpec {
+    fn new(
+        geometry: CacheGeometry,
+        layout: RankLayout,
+        has_codec: bool,
+        gpu_cubin: Option<Arc<Vec<u8>>>,
+        copy_gate: Option<&Arc<super::CopyEngineGate>>,
+    ) -> Self {
+        let gpu_cubin =
+            if has_codec && geometry.placement == flare_selene::offload::KvCompression::Gpu {
+                gpu_cubin
+            } else {
+                None
+            };
+        Self {
+            geometry,
+            layout,
+            has_codec,
+            gpu_cubin,
+            copy_gate: copy_gate.map(Arc::downgrade),
+        }
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        let gate_matches = match (&self.copy_gate, &other.copy_gate) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.upgrade().is_some() && Weak::ptr_eq(a, b),
+            _ => false,
+        };
+        let cubin_matches = match (&self.gpu_cubin, &other.gpu_cubin) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || *a == *b,
+            _ => false,
+        };
+        self.geometry == other.geometry
+            && self.layout == other.layout
+            && self.has_codec == other.has_codec
+            && cubin_matches
+            && gate_matches
+    }
+}
+
+/// Position of a gated capture at a synchronized batch boundary. Only the
+/// front capture can be suspended; later captures cannot use its codec scratch.
+#[derive(Default)]
+struct CaptureCursor {
+    waiter: RefCell<Option<Arc<super::copy_gate::BackgroundWait>>>,
+    pages: Cell<usize>,
+    batch: Cell<usize>,
+    bytes: Cell<u64>,
+    stored: Cell<u64>,
+    transform_ns: Cell<u64>,
+}
+
+struct RankRequest {
+    client_id: u64,
+    job: Job,
+    part: Option<Arc<RankPart>>,
+    decode: Option<flare_selene::codec_copy::DecodeCounters>,
+    reply_to: Sender<RankReply>,
+    cursor: CaptureCursor,
+    active_elapsed: Duration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OfferError {
+    Disconnected,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttachOutcome {
+    Attached,
+    Closing,
+    Exited,
+}
+
+struct RankQueueState {
+    /// Queued restores (`Direction::In`) and captures (`Direction::Out`).
+    /// Selene pins immutable published pages for `Out` and freshly allocated free
+    /// GPU pages / completed slabs for `In`, so in-flight `In` and `Out` jobs
+    /// operate on disjoint pages and slabs, allowing bounded restore priority.
+    inbound: VecDeque<RankRequest>,
+    outbound: VecDeque<RankRequest>,
+    inbound_streak: usize,
+    active_clients: usize,
+    executing_client: Option<u64>,
+    executing_detached: bool,
+    closed: bool,
+    worker_stopped: bool,
+    worker_exited: bool,
+    drain_failure: Option<Error>,
+}
+
+struct SharedRankWorker {
+    rank: usize,
+    spec: RankSpec,
+    state: Mutex<RankQueueState>,
+    wake: Condvar,
+    done_wake: Condvar,
+    thread: Mutex<Option<JoinHandle<()>>>,
+    alive: AtomicBool,
+    panicked: AtomicBool,
+}
+
+impl SharedRankWorker {
+    fn new(rank: usize, spec: RankSpec) -> Self {
+        Self {
+            rank,
+            spec,
+            state: Mutex::new(RankQueueState {
+                inbound: VecDeque::new(),
+                outbound: VecDeque::new(),
+                inbound_streak: 0,
+                active_clients: 1,
+                executing_client: None,
+                executing_detached: false,
+                closed: false,
+                worker_stopped: false,
+                worker_exited: false,
+                drain_failure: None,
+            }),
+            wake: Condvar::new(),
+            done_wake: Condvar::new(),
+            thread: Mutex::new(None),
+            alive: AtomicBool::new(true),
+            panicked: AtomicBool::new(false),
+        }
+    }
+
+    fn set_thread(&self, thread: JoinHandle<()>) {
+        *self.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread);
+    }
+
+    fn try_attach(&self, expected: &RankSpec, rank: usize) -> Result<AttachOutcome> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(error) = &state.drain_failure {
+            return Err(error.clone());
+        }
+        if state.worker_exited {
+            return Ok(AttachOutcome::Exited);
+        }
+        if state.closed || state.worker_stopped || self.panicked.load(Ordering::Acquire) {
+            return Ok(AttachOutcome::Closing);
+        }
+        if !self.spec.matches(expected) {
+            return Err(invalid(format!(
+                "cannot share offload stream on rank {rank} across incompatible cache geometries, codec modules, or copy gates"
+            )));
+        }
+        state.active_clients += 1;
+        Ok(AttachOutcome::Attached)
+    }
+
+    /// Block until the worker thread has finished draining and dropped all CUDA
+    /// resources, ensuring a concurrent reopen never overlaps two streams on one rank.
+    fn wait_for_exit(&self, timeout: Duration) -> Result<()> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (state, _) = self.done_wake.wait_timeout_while(state, timeout, |s| !s.worker_exited && s.drain_failure.is_none())
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(error) = &state.drain_failure {
+            return Err(error.clone());
+        }
+        if !state.worker_exited {
+            return Err(invalid(format!("offload worker for rank {} has not finished teardown", self.rank)));
+        }
+        Ok(())
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    fn offer(&self, request: RankRequest) -> std::result::Result<(), OfferError> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed || state.worker_stopped || state.worker_exited {
+            return Err(OfferError::Disconnected);
+        }
+        let notify_gate = request.job.direction == Direction::In && state.inbound.is_empty()
+            && state.executing_client.is_some();
+        match request.job.direction {
+            Direction::In => state.inbound.push_back(request),
+            Direction::Out => state.outbound.push_back(request),
+        }
+        self.wake.notify_one();
+        drop(state);
+        if notify_gate && let Some(gate) = self.spec.copy_gate.as_ref().and_then(Weak::upgrade) {
+            gate.notify_rank_queue_change();
+        }
+        Ok(())
+    }
+
+    fn pop_next(&self) -> Option<RankRequest> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let next = if !state.inbound.is_empty() && !state.outbound.is_empty() {
+                if state.inbound_streak < MAX_INBOUND_STREAK {
+                    state.inbound_streak += 1;
+                    state.inbound.pop_front()
+                } else {
+                    state.inbound_streak = 0;
+                    state.outbound.pop_front()
+                }
+            } else if !state.inbound.is_empty() {
+                state.inbound_streak = 0;
+                state.inbound.pop_front()
+            } else if !state.outbound.is_empty() {
+                state.inbound_streak = 0;
+                state.outbound.pop_front()
+            } else if state.closed {
+                return None;
+            } else {
+                state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
+            if let Some(mut request) = next {
+                if request.job.direction == Direction::In && let Some(front) = state.outbound.front() {
+                    request.cursor.waiter.get_mut().clone_from(&front.cursor.waiter.borrow());
+                }
+                state.executing_client = Some(request.client_id);
+                state.executing_detached = false;
+                return Some(request);
+            }
+        }
+    }
+
+    /// Non-blocking dequeue of an immediately queued outbound request only when
+    /// no inbound restore is waiting and the front capture does not carry a
+    /// pre-registered `BackgroundWait` ticket. Keeps an active urgent wave lease
+    /// across back-to-back outbound windows without delaying restores or holding
+    /// the gate across `wake.wait()`.
+    fn try_pop_next_outbound(&self) -> Option<RankRequest> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.inbound.is_empty() {
+            return None;
+        }
+        if state
+            .outbound
+            .front()
+            .is_none_or(|r| r.cursor.waiter.borrow().is_some())
+        {
+            return None;
+        }
+        let request = state.outbound.pop_front()?;
+        state.inbound_streak = 0;
+        state.executing_client = Some(request.client_id);
+        state.executing_detached = false;
+        Some(request)
+    }
+
+    fn interrupt_capture(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.executing_detached || !state.inbound.is_empty()
+    }
+
+    fn suspend_capture(&self, request: RankRequest) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.executing_detached {
+            if request.cursor.waiter.borrow().is_some() {
+                // Service one queued restore, then retry this same batch with
+                // its waiter still registered, even if the FIFO was replenished.
+                state.inbound_streak = MAX_INBOUND_STREAK - 1;
+            }
+            state.outbound.push_front(request);
+        }
+        state.executing_client = None;
+        self.done_wake.notify_all();
+    }
+
+    fn clear_executing(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.executing_client = None;
+        self.done_wake.notify_all();
+    }
+
+    /// No fence covers the executing window. Retain its descriptors, codec workspace,
+    /// stream and hub identity, but let close observe disconnection without a reply.
+    fn retain_undrained<W>(self: &Arc<Self>, worker: W, request: RankRequest, error: Error) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        state.drain_failure = Some(error);
+        self.alive.store(false, Ordering::Release);
+        self.done_wake.notify_all();
+        drop(state);
+        std::mem::forget((Arc::clone(self), worker, request.job, request.part));
+    }
+
+    /// Phase 1 of client detach: cancel all not-yet-started queued requests for
+    /// `client_id` and decrement `active_clients`. Returns `true` when this was
+    /// the final client and the caller must join the worker thread.
+    fn begin_detach_client(&self, client_id: u64) -> bool {
+        let (is_last, executing, dropped_in, dropped_out) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut dropped_in = Vec::new();
+            let mut kept_in = VecDeque::with_capacity(state.inbound.len());
+            for req in state.inbound.drain(..) {
+                if req.client_id == client_id {
+                    dropped_in.push(req);
+                } else {
+                    kept_in.push_back(req);
+                }
+            }
+            state.inbound = kept_in;
+            let mut dropped_out = Vec::new();
+            let mut kept_out = VecDeque::with_capacity(state.outbound.len());
+            for req in state.outbound.drain(..) {
+                if req.client_id == client_id {
+                    dropped_out.push(req);
+                } else {
+                    kept_out.push_back(req);
+                }
+            }
+            state.outbound = kept_out;
+            let executing = state.executing_client == Some(client_id);
+            if executing {
+                state.executing_detached = true;
+            }
+            state.active_clients = state.active_clients.saturating_sub(1);
+            let is_last = if state.active_clients == 0 && !state.closed {
+                state.closed = true;
+                self.alive.store(false, Ordering::Release);
+                self.wake.notify_all();
+                true
+            } else {
+                false
+            };
+            (is_last, executing, dropped_in, dropped_out)
+        };
+        if executing && let Some(gate) = self.spec.copy_gate.as_ref().and_then(Weak::upgrade) {
+            gate.notify_rank_queue_change();
+        }
+        drop(dropped_in);
+        drop(dropped_out);
+        is_last
+    }
+
+    /// Phase 2 of client detach: wait until any in-flight request for `client_id`
+    /// is quiescent (and join the worker thread when `is_last` is true).
+    fn finish_detach_client(&self, client_id: u64, is_last: bool, deadline: Instant) -> Result<()> {
+        let thread = self.thread.lock().unwrap_or_else(|e| e.into_inner());
+        if thread.as_ref().is_some_and(|t| t.thread().id() == std::thread::current().id()) {
+            return Err(invalid("offload worker cannot wait for its own exit"));
+        }
+        let join = is_last && thread.is_some();
+        drop(thread);
+        let busy = |s: &RankQueueState| !s.worker_exited && (join || s.executing_client == Some(client_id));
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (state, _) = self.done_wake.wait_timeout_while(state,
+            deadline.saturating_duration_since(Instant::now()), |s| s.drain_failure.is_none() && busy(s))
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(error) = &state.drain_failure {
+            return Err(error.clone());
+        }
+        if busy(&state) {
+            return Err(invalid(format!("offload worker for rank {} did not finish detach", self.rank)));
+        }
+        drop(state);
+        let handle = if join { self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() } else { None };
+        if handle.is_some_and(|thread| thread.join().is_err()) || self.panicked.load(Ordering::Acquire) {
+            return Err(invalid(format!("offload thread for rank {} panicked", self.rank)));
+        }
+        Ok(())
+    }
+
+    /// Mark the worker exited after all CUDA resources have dropped, and publish
+    /// terminal error replies for any remaining queued requests so waiting
+    /// `poll()` and `close()` calls never strand or block until `CLOSE_TIMEOUT`.
+    fn mark_exited(&self, panicked: bool) {
+        self.alive.store(false, Ordering::Release);
+        if panicked {
+            self.panicked.store(true, Ordering::Release);
+        }
+        let (drained_in, drained_out) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.worker_stopped = true;
+            state.worker_exited = true;
+            state.executing_client = None;
+            let drained_in = std::mem::take(&mut state.inbound);
+            let drained_out = std::mem::take(&mut state.outbound);
+            self.wake.notify_all();
+            self.done_wake.notify_all();
+            (drained_in, drained_out)
+        };
+        let reason = if panicked {
+            format!("offload thread for rank {} panicked", self.rank)
+        } else {
+            format!("offload thread for rank {} stopped", self.rank)
+        };
+        for request in drained_in.into_iter().chain(drained_out) {
+            let _ = request.reply_to.send(RankReply {
+                id: request.job.id,
+                window: request.job.window,
+                rank: self.rank,
+                result: Err(invalid(reason.clone())),
+                bytes: 0,
+                active_elapsed: Duration::ZERO,
+            });
+        }
+    }
+}
+
+/// Guard declared at the top of each rank worker thread so `RankWorker` (and
+/// all CUDA streams, events, and GPU codec workspaces) drops before
+/// `worker_exited` wakes waiting reopens or detaching clients.
+struct WorkerExitGuard {
+    worker: Arc<SharedRankWorker>,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        self.worker.mark_exited(std::thread::panicking());
+    }
+}
+
 pub struct Transfers {
+    client_id: u64,
     decode: Option<flare_selene::codec_copy::DecodeCounters>,
     profile: Option<[u8; 32]>,
     receive_profiles: Vec<[u8; 32]>,
     async_host_codec: Option<flare_selene::codec_copy::HostEncoder>,
     layout: Layout,
-    ranks: Vec<RankThread>,
+    ranks: Vec<RankHandle>,
+    reply_sender: Option<Sender<RankReply>>,
     receiver: Receiver<RankReply>,
     pending: HashMap<(JobId, u32), Pending>,
+    detach_error: Option<Error>,
 }
 
-struct RankThread {
-    sender: Option<SyncSender<Job>>,
-    thread: Option<JoinHandle<()>>,
-    /// Jobs sent to this rank whose replies have not been received.
+struct RankHandle {
+    client_id: u64,
+    worker: Option<Arc<SharedRankWorker>>,
+    part: Option<Arc<RankPart>>,
+    /// Jobs sent by this client to this rank whose replies have not been received.
     outstanding: usize,
+}
+
+impl Drop for RankHandle {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let is_last = worker.begin_detach_client(self.client_id);
+            let _ = worker.finish_detach_client(self.client_id, is_last, Instant::now() + CLOSE_TIMEOUT);
+        }
+    }
 }
 
 struct RankReply {
@@ -365,46 +889,129 @@ fn lower_priority() {
 
 /// Wait for every copy issued on `stream` so far, sleeping on `event` where it
 /// can be recorded and spinning on the stream otherwise.
-pub(super) fn drain_stream(stream: &Stream, event: &Event) {
-    if stream.record(event).is_err() || event.synchronize().is_err() {
-        let _ = stream.synchronize();
+pub(super) fn drain_stream(stream: &Stream, event: &Event) -> Result<()> {
+    stream.record(event).and_then(|()| event.synchronize())
+        .or_else(|_| stream.synchronize()).map_err(Into::into)
+}
+
+// Descriptors can be rebuilt from the immutable request after a sibling uses
+// the worker scratch. Resume after the last synchronized batch.
+fn copy_descriptor_batches(
+    descriptors: &[Descriptor],
+    limit: usize,
+    cursor: Option<&CaptureCursor>,
+    mut issue: impl FnMut(&[Descriptor]) -> Result<u64>,
+) -> Result<u64> {
+    let mut start = cursor.map_or(0, |c| c.batch.get());
+    let mut bytes = cursor.map_or(0, |c| c.bytes.get());
+    while start < descriptors.len() {
+        let end = batch_end_with_limit(descriptors, start, limit);
+        if end == start {
+            return Err(invalid("copy descriptor exceeds the batch byte limit"));
+        }
+        bytes += issue(&descriptors[start..end])?;
+        start = end;
+        if let Some(c) = cursor {
+            c.batch.set(end);
+            c.bytes.set(bytes);
+        }
     }
+    Ok(bytes)
 }
 
 /// Per-worker view of [`super::CopyEngineGate`] that accumulates time spent
 /// blocked waiting for peer-copy graphs to yield so active transfer timing
 /// excludes gate wait without changing call-site arity.
-pub(super) struct TimedGate<'a> {
-    gate: &'a super::CopyEngineGate,
+pub(super) struct TimedGate<'g, 'r> {
+    gate: &'g Arc<super::CopyEngineGate>,
+    sibling: Option<&'r super::copy_gate::BackgroundWait>,
     wait: Cell<Duration>,
+    capture: Option<(&'r SharedRankWorker, &'r CaptureCursor)>,
+    admitted: Cell<bool>,
+    paused: Cell<bool>,
 }
 
-impl<'a> TimedGate<'a> {
-    pub(super) fn new(gate: &'a super::CopyEngineGate) -> Self {
+impl<'g, 'r> TimedGate<'g, 'r> {
+    pub(super) fn new(gate: &'g Arc<super::CopyEngineGate>) -> Self {
         Self {
             gate,
+            sibling: None,
             wait: Cell::new(Duration::ZERO),
+            capture: None,
+            admitted: Cell::new(false),
+            paused: Cell::new(false),
         }
+    }
+
+    fn for_request(
+        gate: &'g Arc<super::CopyEngineGate>,
+        shared: &'r SharedRankWorker,
+        direction: Direction,
+        cursor: &'r mut CaptureCursor,
+    ) -> Self {
+        let mut timed = Self::new(gate);
+        match direction {
+            Direction::In => timed.sibling = cursor.waiter.get_mut().as_deref(),
+            Direction::Out => timed.capture = Some((shared, cursor)),
+        }
+        timed
+    }
+
+    fn cursor(&self) -> Option<&CaptureCursor> {
+        self.capture.map(|(_, cursor)| cursor)
+    }
+
+    pub(super) fn should_yield_capture(&self) -> bool {
+        self.capture
+            .is_some_and(|(shared, _)| shared.interrupt_capture())
+    }
+
+    fn mark_admitted(&self) {
+        self.admitted.set(true);
     }
 
     pub(super) fn enter_offload_batch(
         &self,
         priority: super::OffloadPriority,
-    ) -> Result<super::copy_gate::OffloadBatchGuard<'a>> {
+    ) -> Result<super::copy_gate::OffloadBatchGuard<'g>> {
         let wait_started = Instant::now();
-        let guard = self
-            .gate
-            .enter_offload_batch(priority)
-            .map_err(|e| invalid(e.to_string()))?;
+        let lease = if let Some((shared, cursor)) = self.capture {
+            debug_assert_eq!(priority, super::OffloadPriority::Background);
+            if self.admitted.get() && shared.interrupt_capture() && !self.gate.is_poisoned() {
+                None
+            } else if !self.admitted.get() {
+                self.gate.enter_earned_capture(&mut cursor.waiter.borrow_mut(), || shared.interrupt_capture())
+                    .map_err(|e| invalid(e.to_string()))?
+            } else {
+                self.gate.enter_unless(priority, || shared.interrupt_capture())
+                    .map_err(|e| invalid(e.to_string()))?
+            }
+        } else if let Some(waiter) = self.sibling {
+            debug_assert_eq!(priority, super::OffloadPriority::Urgent);
+            Some(
+                waiter
+                    .enter_sibling_batch_on(self.gate)
+                    .map_err(|e| invalid(e.to_string()))?,
+            )
+        } else {
+            Some(self.gate.enter_offload_batch(priority).map_err(|e| invalid(e.to_string()))?)
+        };
         self.wait
             .set(self.wait.get().saturating_add(wait_started.elapsed()));
-        Ok(guard)
+        if let Some(guard) = lease {
+            self.admitted.set(true);
+            Ok(guard)
+        } else {
+            // Unwind the batch builders without a completion reply or a codec failure.
+            self.paused.set(true);
+            Err(invalid("capture yielded before copy engine admission"))
+        }
     }
 
     pub(super) fn try_enter_offload_batch(
         &self,
         priority: super::OffloadPriority,
-    ) -> Result<Option<super::copy_gate::OffloadBatchGuard<'a>>> {
+    ) -> Result<Option<super::copy_gate::OffloadBatchGuard<'g>>> {
         self.gate
             .try_enter_offload_batch(priority)
             .map_err(|e| invalid(e.to_string()))
@@ -429,28 +1036,27 @@ impl<'a> TimedGate<'a> {
 /// coordination and automatic stream drain on error.
 ///
 /// When `copy_gate` is `Some`, each [`Self::batch`] call synchronizes the batch
-/// (draining the stream before releasing the lease on error). Non-urgent batches
-/// acquire and release an offload lease per call; urgent background waves may
-/// retain and carry a single lease across consecutive batches and immediately
-/// queued outbound windows via [`Self::with_lease`] and
-/// [`Self::finish_returning_lease`] while `should_continue_wave()` holds. When
-/// `None`, batches enqueue without intermediate syncs and [`Self::finish`]
-/// performs one sync at window end; dropping before `finish` drains any
-/// already-enqueued ungated batches.
-pub(super) struct GatedCopies<'a, 'g> {
+/// (draining the stream and poisoning the gate before releasing the lease on drain
+/// failure). Non-urgent batches acquire and release an offload lease per call; urgent
+/// background waves may retain and carry a single lease across consecutive batches and
+/// immediately queued outbound windows via [`Self::with_lease`] and
+/// [`Self::finish_returning_lease`] while `should_continue_wave()` holds and no inbound
+/// restore or detach interrupts the capture. When `None`, batches enqueue without
+/// intermediate syncs and [`Self::finish`] performs one sync at window end; the rank
+/// worker drains on error or unwind before completing the request.
+pub(super) struct GatedCopies<'a, 'g, 'r> {
     stream: &'a Stream,
     event: &'a Event,
-    copy_gate: Option<&'a TimedGate<'g>>,
+    copy_gate: Option<&'a TimedGate<'g, 'r>>,
     priority: super::OffloadPriority,
     lease: Option<super::copy_gate::OffloadBatchGuard<'g>>,
-    needs_drain: bool,
 }
 
-impl<'a, 'g> GatedCopies<'a, 'g> {
+impl<'a, 'g, 'r> GatedCopies<'a, 'g, 'r> {
     pub(super) fn new(
         stream: &'a Stream,
         event: &'a Event,
-        copy_gate: Option<&'a TimedGate<'g>>,
+        copy_gate: Option<&'a TimedGate<'g, 'r>>,
         direction: Direction,
     ) -> Self {
         Self::with_lease(stream, event, copy_gate, direction, None)
@@ -459,7 +1065,7 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
     pub(super) fn with_lease(
         stream: &'a Stream,
         event: &'a Event,
-        copy_gate: Option<&'a TimedGate<'g>>,
+        copy_gate: Option<&'a TimedGate<'g, 'r>>,
         direction: Direction,
         lease: Option<super::copy_gate::OffloadBatchGuard<'g>>,
     ) -> Self {
@@ -469,7 +1075,6 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
             copy_gate,
             priority: offload_priority(direction),
             lease,
-            needs_drain: false,
         }
     }
 
@@ -483,8 +1088,14 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
         sizes: &[usize],
     ) -> Result<()> {
         if let Some(gate) = self.copy_gate {
-            super::copy_gate::OffloadBatchGuard::release_unless_continuing(&mut self.lease, true);
+            let can_continue = self.priority == super::OffloadPriority::Background
+                && !gate.should_yield_capture();
+            super::copy_gate::OffloadBatchGuard::release_unless_continuing(
+                &mut self.lease,
+                can_continue,
+            );
             if let Some(lease) = &self.lease {
+                gate.mark_admitted();
                 lease.record_continued_quantum();
             } else {
                 self.lease = Some(gate.enter_offload_batch(self.priority)?);
@@ -497,16 +1108,27 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
                 self.event.synchronize()?;
                 Ok(())
             })();
-            if result.is_err() {
-                drain_stream(self.stream, self.event);
+            if result.is_err() && let Err(error) = drain_stream(self.stream, self.event) {
+                gate.gate.poison(format!("offload batch did not drain: {error}"));
+                return Err(error);
+            }
+            // Count only fully synchronized D2H payload: failed DMA drains above,
+            // a suspended resume skips re-counting via the capture cursor, and an
+            // urgent sibling lease never reaches this branch.
+            if result.is_ok()
+                && self.priority == super::OffloadPriority::Background
+                && let Some(lease) = self.lease.as_mut()
+            {
+                lease.record_capture_payload(sizes.iter().sum());
             }
             super::copy_gate::OffloadBatchGuard::release_unless_continuing(
                 &mut self.lease,
-                result.is_ok(),
+                result.is_ok()
+                    && self.priority == super::OffloadPriority::Background
+                    && !gate.should_yield_capture(),
             );
             result
         } else {
-            self.needs_drain = true;
             unsafe {
                 self.stream.copy_batch(destinations, sources, sizes)?;
             }
@@ -526,17 +1148,7 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
             self.stream.record(self.event)?;
             self.event.synchronize()?;
         }
-        self.needs_drain = false;
         Ok(self.lease.take())
-    }
-}
-
-impl Drop for GatedCopies<'_, '_> {
-    fn drop(&mut self) {
-        if self.needs_drain {
-            drain_stream(self.stream, self.event);
-        }
-        self.lease = None;
     }
 }
 
@@ -545,9 +1157,6 @@ struct RankWorker {
     rank: usize,
     geometry: CacheGeometry,
     layout: RankLayout,
-    /// Resolves slab identities to GPU addresses; without it host addresses are
-    /// already GPU-addressable, as for memory registered with identical addresses.
-    part: Option<RankPart>,
     copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
     stream: Stream,
     event: Event,
@@ -567,24 +1176,23 @@ impl RankWorker {
         device: i32,
         geometry: CacheGeometry,
         layout: RankLayout,
-        decode: Option<flare_selene::codec_copy::DecodeCounters>,
+        has_codec: bool,
         gpu_cubin: Option<std::sync::Arc<Vec<u8>>>,
-        shared_gpu: Option<codec::SharedGpuCodecs>,
+        shared_gpu: Option<&codec::SharedGpuCodecs>,
         copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
     ) -> Result<Self> {
         let stream = Stream::open_lowest_priority(context, device)?;
         let event = stream.blocking_event()?;
-        let codec = decode
-            .map(|counters| {
+        let codec = has_codec
+            .then(|| {
                 codec::RankCodec::new(
                     rank,
                     context,
                     &stream,
                     &event,
                     &geometry,
-                    counters,
                     gpu_cubin.as_deref().map(Vec::as_slice),
-                    shared_gpu.as_ref(),
+                    shared_gpu,
                 )
             })
             .transpose()?;
@@ -602,7 +1210,6 @@ impl RankWorker {
             rank,
             geometry,
             layout,
-            part: None,
             copy_gate,
             stream,
             event,
@@ -617,7 +1224,9 @@ impl RankWorker {
     fn run<'g>(
         &mut self,
         job: &Job,
-        copy_gate: Option<&TimedGate<'g>>,
+        part: Option<&RankPart>,
+        decode: Option<&flare_selene::codec_copy::DecodeCounters>,
+        copy_gate: Option<&TimedGate<'g, '_>>,
         carried_lease: &mut Option<super::copy_gate::OffloadBatchGuard<'g>>,
     ) -> Result<u64> {
         if let Some(window) = &job.codec {
@@ -633,6 +1242,7 @@ impl RankWorker {
                     &self.stream,
                     &self.event,
                     copy_gate,
+                    decode,
                     job,
                     window,
                 );
@@ -641,7 +1251,7 @@ impl RankWorker {
         expand_with_limit(
             &self.geometry,
             &self.layout,
-            self.part.as_ref(),
+            part,
             job,
             batch_limit,
             &mut self.descriptors,
@@ -660,17 +1270,13 @@ impl RankWorker {
             job.direction,
             initial_lease,
         );
-        let mut start = 0;
-        let mut bytes = 0u64;
-        while start < self.descriptors.len() {
-            let end = batch_end_with_limit(&self.descriptors, start, batch_limit);
-            if end == start {
-                return Err(invalid("copy descriptor exceeds the batch byte limit"));
-            }
+        let cursor = copy_gate.and_then(TimedGate::cursor);
+        let bytes = copy_descriptor_batches(&self.descriptors, batch_limit, cursor, |batch| {
+            let mut bytes = 0u64;
             self.destinations.clear();
             self.sources.clear();
             self.sizes.clear();
-            for descriptor in &self.descriptors[start..end] {
+            for descriptor in batch {
                 self.destinations.push(descriptor.destination);
                 self.sources.push(descriptor.source);
                 self.sizes.push(descriptor.bytes);
@@ -682,120 +1288,258 @@ impl RankWorker {
             unsafe {
                 copies.batch(&self.destinations, &self.sources, &self.sizes)?;
             }
-            start = end;
-        }
+            Ok(bytes)
+        })?;
         *carried_lease = copies.finish_returning_lease()?;
         Ok(bytes)
     }
 
     /// Wait for every copy issued so far, sleeping on the blocking event where
     /// it can be recorded and spinning on the stream otherwise.
-    fn drain(&self) {
-        drain_stream(&self.stream, &self.event);
+    fn drain(&self) -> Result<()> {
+        drain_stream(&self.stream, &self.event)
     }
 
-    fn serve(mut self, jobs: Receiver<Job>, replies: Sender<RankReply>) {
+    fn serve(mut self, shared: &Arc<SharedRankWorker>) {
         let rank = self.rank;
         let copy_gate = self.copy_gate.take();
-        serve_jobs_with_lease(rank, copy_gate, jobs, replies, |job, gate, carried| {
-            match self.run(job, gate, carried) {
-                Ok(bytes) => (Ok(()), bytes),
-                Err(error) => {
-                    // Drain the stream before reporting, so destination ids
-                    // are quiescent when the caller frees them.
-                    self.drain();
-                    *carried = None;
-                    (Err(error), 0)
+        serve_rank_requests_with_lease(
+            rank,
+            shared,
+            copy_gate,
+            self,
+            |worker, job, part, decode, gate, carried| {
+                match worker.run(job, part, decode, gate, carried) {
+                    Ok(bytes) => (Ok(()), bytes),
+                    Err(error) => (Err(error), 0),
                 }
-            }
-        });
-        self.drain();
+            },
+            |worker| worker.drain(),
+        );
     }
 }
 
 /// Worker loop shared by production [`RankWorker::serve`] and CPU tests.
 ///
-/// Measures active per-rank execution time starting after `job` is dequeued
-/// from `jobs` and ending before sending [`RankReply`], subtracting any time
-/// spent blocked in [`TimedGate::enter_offload_batch`]. Carries an active
-/// urgent background wave lease only into an immediately queued outbound job;
-/// drops the lease before blocking on `jobs.recv()`, on inbound jobs, or on
-/// errors.
-fn serve_jobs_with_lease<F>(
+/// Measures active per-rank execution time starting after `request` is dequeued
+/// from `shared` and ending before sending [`RankReply`], subtracting any time
+/// spent blocked in [`TimedGate::enter_offload_batch`] and excluding sibling-tier
+/// queue wait. The outer [`WorkerExitGuard`] publishes exit after worker-owned
+/// resources have either dropped or been retained for an unconfirmed drain.
+#[cfg(test)]
+fn serve_rank_requests<W, F, D>(
     rank: usize,
+    shared: &Arc<SharedRankWorker>,
     copy_gate: Option<Arc<super::CopyEngineGate>>,
-    jobs: Receiver<Job>,
-    replies: Sender<RankReply>,
+    worker_state: W,
     mut execute: F,
+    drain: D,
 ) where
-    F: for<'g> FnMut(
+    F: FnMut(
+        &mut W,
         &Job,
-        Option<&TimedGate<'g>>,
+        Option<&RankPart>,
+        Option<&flare_selene::codec_copy::DecodeCounters>,
+        Option<&TimedGate<'_, '_>>,
+    ) -> (Result<()>, u64),
+    W: 'static,
+    D: FnMut(&mut W) -> Result<()>,
+{
+    serve_rank_requests_with_lease(
+        rank,
+        shared,
+        copy_gate,
+        worker_state,
+        |worker, job, part, decode, gate, _carried| execute(worker, job, part, decode, gate),
+        drain,
+    );
+}
+
+/// Worker loop shared by production [`RankWorker::serve`] and lease-carry tests.
+///
+/// Carries an active urgent background wave lease across immediately queued
+/// outbound windows via [`SharedRankWorker::try_pop_next_outbound`], always
+/// dropping it before blocking on [`SharedRankWorker::pop_next`], on inbound
+/// restores, on capture suspension, or on error/unwind (poisoning the gate
+/// before releasing any lease if stream drain fails).
+fn serve_rank_requests_with_lease<W, F, D>(
+    rank: usize,
+    shared: &Arc<SharedRankWorker>,
+    copy_gate: Option<Arc<super::CopyEngineGate>>,
+    mut worker_state: W,
+    mut execute: F,
+    mut drain: D,
+) where
+    F: for<'g, 'r> FnMut(
+        &mut W,
+        &Job,
+        Option<&RankPart>,
+        Option<&flare_selene::codec_copy::DecodeCounters>,
+        Option<&TimedGate<'g, 'r>>,
         &mut Option<super::copy_gate::OffloadBatchGuard<'g>>,
     ) -> (Result<()>, u64),
+    W: 'static,
+    D: FnMut(&mut W) -> Result<()>,
 {
-    let gate_ref = copy_gate.as_deref();
+    let gate_ref = copy_gate.as_ref();
     let mut carried: Option<super::copy_gate::OffloadBatchGuard<'_>> = None;
-    let mut next_job = jobs.recv().ok();
-    while let Some(job) = next_job {
-        if job.direction != Direction::Out {
+    let mut next_request = shared.pop_next();
+    while let Some(mut request) = next_request {
+        if request.job.direction != Direction::Out {
             carried = None;
         }
-        let timed_gate = gate_ref.map(TimedGate::new);
         let started = Instant::now();
-        let (result, bytes) = execute(&job, timed_gate.as_ref(), &mut carried);
-        let gate_wait = timed_gate.as_ref().map_or(Duration::ZERO, TimedGate::wait);
-        let active_elapsed = started.elapsed().saturating_sub(gate_wait);
-        super::copy_gate::OffloadBatchGuard::release_unless_continuing(
-            &mut carried,
-            result.is_ok(),
-        );
-        let reply = RankReply {
-            id: job.id,
-            window: job.window,
-            rank,
-            result,
-            bytes,
-            active_elapsed,
+        let (outcome, paused, gate_wait) = {
+            let timed_gate = gate_ref.map(|gate| {
+                TimedGate::for_request(gate, shared, request.job.direction, &mut request.cursor)
+            });
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                execute(
+                    &mut worker_state,
+                    &request.job,
+                    request.part.as_deref(),
+                    request.decode.as_ref(),
+                    timed_gate.as_ref(),
+                    &mut carried,
+                )
+            }));
+            let paused = timed_gate.as_ref().is_some_and(|g| g.paused.get());
+            let gate_wait = timed_gate.as_ref().map_or(Duration::ZERO, TimedGate::wait);
+            (outcome, paused, gate_wait)
         };
-        if replies.send(reply).is_err() {
-            break;
+        if (outcome.is_err() || (!paused && matches!(&outcome, Ok((Err(_), _)))))
+            && let Err(error) = catch_unwind(AssertUnwindSafe(|| drain(&mut worker_state)))
+                .unwrap_or_else(|_| Err(invalid("offload drain panicked")))
+        {
+            let reason = format!("offload stream for rank {rank} did not drain: {error}");
+            if let Some(gate) = gate_ref {
+                gate.poison(reason.clone());
+            }
+            drop(carried);
+            shared.retain_undrained(worker_state, request, invalid(reason));
+            return;
+        }
+        match outcome {
+            Ok((result, bytes)) => {
+                request.active_elapsed += started.elapsed().saturating_sub(gate_wait);
+                if paused {
+                    carried = None;
+                    shared.suspend_capture(request);
+                    next_request = shared.pop_next();
+                    continue;
+                }
+                let can_carry = result.is_ok()
+                    && request.job.direction == Direction::Out
+                    && !shared.interrupt_capture();
+                super::copy_gate::OffloadBatchGuard::release_unless_continuing(
+                    &mut carried,
+                    can_carry,
+                );
+                let active_elapsed = request.active_elapsed;
+                let reply = RankReply {
+                    id: request.job.id,
+                    window: request.job.window,
+                    rank,
+                    result,
+                    bytes,
+                    active_elapsed,
+                };
+                // A dropped client does not terminate the shared rank worker for
+                // surviving sibling tiers; exit only when all clients have detached.
+                let _ = request.reply_to.send(reply);
+                shared.clear_executing();
+            }
+            Err(payload) => {
+                drop(carried);
+                // Publish panic only after confirmed drain; reopens wait for teardown.
+                shared.alive.store(false, Ordering::Release);
+                shared.panicked.store(true, Ordering::Release);
+                let _ = request.reply_to.send(RankReply {
+                    id: request.job.id,
+                    window: request.job.window,
+                    rank,
+                    result: Err(invalid(format!("offload thread for rank {rank} panicked"))),
+                    bytes: 0,
+                    active_elapsed: Duration::ZERO,
+                });
+                shared.clear_executing();
+                resume_unwind(payload);
+            }
         }
         // Only carry an urgent background wave lease into an immediately queued
-        // outbound job; always drop before blocking on `jobs.recv()`.
-        next_job = if carried.is_some() {
-            match jobs.try_recv() {
-                Ok(queued) if queued.direction == Direction::Out => Some(queued),
-                Ok(queued) => {
-                    carried = None;
-                    Some(queued)
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    carried = None;
-                    jobs.recv().ok()
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    carried = None;
-                    None
-                }
+        // outbound job when no restore is waiting; always drop before blocking
+        // on `shared.pop_next()`.
+        next_request = if carried.is_some() {
+            if let Some(queued) = shared.try_pop_next_outbound() {
+                Some(queued)
+            } else {
+                carried = None;
+                shared.pop_next()
             }
         } else {
-            jobs.recv().ok()
+            shared.pop_next()
         };
     }
     drop(carried);
 }
 
-impl Transfers {
-    fn start_parts(
+struct StartSlotGuard<'a> {
+    workers: &'a Mutex<HashMap<RankKey, HubSlot>>,
+    key: RankKey,
+    gate: Arc<StartGate>,
+    published: bool,
+}
+
+impl StartSlotGuard<'_> {
+    fn publish(mut self, worker: &Arc<SharedRankWorker>) {
+        let mut map = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(self.key, HubSlot::Live(Arc::downgrade(worker)));
+        self.published = true;
+        drop(map);
+        self.gate.finish();
+    }
+}
+
+impl Drop for StartSlotGuard<'_> {
+    fn drop(&mut self) {
+        if !self.published {
+            let mut map = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(HubSlot::Starting(existing)) = map.get(&self.key)
+                && Arc::ptr_eq(existing, &self.gate)
+            {
+                map.remove(&self.key);
+            }
+            drop(map);
+            self.gate.finish();
+        }
+    }
+}
+
+impl RankHub {
+    #[allow(clippy::too_many_arguments)]
+    fn attach_or_spawn<F>(
+        &self,
         contexts: &[(usize, i32)],
         geometry: Vec<CacheGeometry>,
         layout: Layout,
         parts: Vec<Option<RankPart>>,
-        gpu_cubins: &[std::sync::Arc<Vec<u8>>],
-        shared_gpu: Option<codec::SharedGpuCodecs>,
-        copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
-    ) -> Result<Self> {
+        gpu_cubins: &[Arc<Vec<u8>>],
+        copy_gate: Option<Arc<super::CopyEngineGate>>,
+        mut spawn_worker: F,
+    ) -> Result<Transfers>
+    where
+        F: FnMut(
+            usize,
+            usize,
+            i32,
+            CacheGeometry,
+            RankLayout,
+            bool,
+            Option<Arc<Vec<u8>>>,
+            Arc<SharedRankWorker>,
+            Option<Arc<super::CopyEngineGate>>,
+        ) -> Result<JoinHandle<()>>,
+    {
         if contexts.is_empty() || contexts.len() != geometry.len() {
             return Err(invalid(format!(
                 "transfer threads need one context per rank: {} contexts for {} ranks",
@@ -804,6 +1548,7 @@ impl Transfers {
             )));
         }
         debug_assert_eq!(parts.len(), geometry.len());
+        let client_id = next_client_id();
         let (reply_sender, receiver) = mpsc::channel();
         let profile = flare_selene::codec_copy::profile(&geometry);
         let is_gpu = geometry
@@ -814,11 +1559,12 @@ impl Transfers {
             profile.map(|_| Default::default());
         let async_host_codec = if !is_gpu && profile.is_some() {
             geometry.first().and_then(|g| {
-                let ([page, row], cpu_profile) = flare_selene::shared::codec_layout::plans_and_profile(
-                    g,
-                    flare_selene::shared::codec_layout::REVISION_CPU,
-                )
-                .ok()?;
+                let ([page, row], cpu_profile) =
+                    flare_selene::shared::codec_layout::plans_and_profile(
+                        g,
+                        flare_selene::shared::codec_layout::REVISION_CPU,
+                    )
+                    .ok()?;
                 Some(flare_selene::codec_copy::HostEncoder {
                     profile: cpu_profile,
                     page: std::sync::Arc::new(page),
@@ -829,87 +1575,194 @@ impl Transfers {
         } else {
             None
         };
-        let mut transfers = Self {
+        let has_codec = decode.is_some();
+        let mut transfers = Transfers {
+            client_id,
             decode,
             profile,
             receive_profiles,
             async_host_codec,
             layout,
             ranks: Vec::with_capacity(contexts.len()),
+            reply_sender: Some(reply_sender),
             receiver,
             pending: HashMap::new(),
+            detach_error: None,
         };
-        for (rank, ((&(context, device), mut geometry), part)) in
+        for (rank, ((&(context, device), mut rank_geometry), part)) in
             contexts.iter().zip(geometry).zip(parts).enumerate()
         {
-            let layout = transfers.layout.ranks[rank].clone();
-            if transfers.profile.is_none() {
-                geometry.codec_fields.clear();
+            let rank_layout = transfers.layout.ranks[rank].clone();
+            if !has_codec {
+                rank_geometry.codec_fields.clear();
             }
-            let (sender, jobs) = mpsc::sync_channel(QUEUE_DEPTH);
-            let (ready_sender, ready) = mpsc::channel();
-            let decode = transfers.decode.clone();
-            let gpu_cubin = gpu_cubins
-                .get(rank)
-                .or_else(|| gpu_cubins.first())
-                .cloned();
-            let shared_gpu = shared_gpu.clone();
-            let copy_gate = copy_gate.clone();
-            let replies = reply_sender.clone();
-            let thread = std::thread::Builder::new()
-                .name(format!("flare-offload-{rank}"))
-                .spawn(move || {
-                    let worker = match RankWorker::open(
-                        rank,
-                        context,
-                        device,
-                        geometry,
-                        layout,
-                        decode,
-                        gpu_cubin,
-                        shared_gpu,
-                        copy_gate,
-                    ) {
-                        Ok(mut worker) => {
-                            worker.part = part;
-                            worker
+            let gpu_cubin = gpu_cubins.get(rank).or_else(|| gpu_cubins.first()).cloned();
+            let spec = RankSpec::new(
+                rank_geometry.clone(),
+                rank_layout.clone(),
+                has_codec,
+                gpu_cubin.clone(),
+                copy_gate.as_ref(),
+            );
+            let key = (context, device, rank);
+            let shared = loop {
+                enum Action {
+                    Attached(Arc<SharedRankWorker>),
+                    WaitStart(Arc<StartGate>),
+                    WaitExit(Arc<SharedRankWorker>),
+                    Spawn(Arc<StartGate>),
+                }
+                let action = {
+                    let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+                    match workers.get(&key) {
+                        Some(HubSlot::Starting(gate)) => Action::WaitStart(Arc::clone(gate)),
+                        Some(HubSlot::Live(weak)) => match weak.upgrade() {
+                            Some(existing) => match existing.try_attach(&spec, rank)? {
+                                AttachOutcome::Attached => Action::Attached(existing),
+                                AttachOutcome::Closing => Action::WaitExit(existing),
+                                AttachOutcome::Exited => {
+                                    // Old worker already dropped all CUDA resources; replace
+                                    // its slot atomically even if old clients still retain an Arc.
+                                    let gate = Arc::new(StartGate::new());
+                                    workers.insert(key, HubSlot::Starting(Arc::clone(&gate)));
+                                    Action::Spawn(gate)
+                                }
+                            },
+                            None => {
+                                let gate = Arc::new(StartGate::new());
+                                workers.insert(key, HubSlot::Starting(Arc::clone(&gate)));
+                                Action::Spawn(gate)
+                            }
+                        },
+                        None => {
+                            let gate = Arc::new(StartGate::new());
+                            workers.insert(key, HubSlot::Starting(Arc::clone(&gate)));
+                            Action::Spawn(gate)
                         }
-                        Err(error) => {
-                            let _ = ready_sender.send(Err(error));
-                            return;
-                        }
-                    };
-                    lower_priority();
-                    if ready_sender.send(Ok(())).is_err() {
-                        return;
                     }
-                    worker.serve(jobs, replies);
-                })
-                .map_err(|error| {
-                    Error::caused_by(
-                        format!("cannot spawn the offload thread for rank {rank}"),
-                        error,
-                    )
-                })?;
-            let worker = RankThread {
-                sender: Some(sender),
-                thread: Some(thread),
-                outstanding: 0,
+                };
+                match action {
+                    Action::Attached(existing) => break existing,
+                    Action::WaitStart(gate) => gate.wait(),
+                    Action::WaitExit(existing) => existing.wait_for_exit(CLOSE_TIMEOUT)?,
+                    Action::Spawn(gate) => {
+                        let slot_guard = StartSlotGuard {
+                            workers: &self.workers,
+                            key,
+                            gate,
+                            published: false,
+                        };
+                        let created = Arc::new(SharedRankWorker::new(rank, spec.clone()));
+                        let thread = spawn_worker(
+                            rank,
+                            context,
+                            device,
+                            rank_geometry.clone(),
+                            rank_layout.clone(),
+                            has_codec,
+                            gpu_cubin.clone(),
+                            Arc::clone(&created),
+                            copy_gate.clone(),
+                        )?;
+                        created.set_thread(thread);
+                        slot_guard.publish(&created);
+                        break created;
+                    }
+                }
             };
-            match ready.recv() {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    return Err(invalid(format!("rank {rank} restore workspace: {error}")));
-                }
-                Err(_) => {
-                    return Err(invalid(format!(
-                        "offload thread for rank {rank} stopped during startup"
-                    )));
-                }
-            }
-            transfers.ranks.push(worker);
+            transfers.ranks.push(RankHandle {
+                client_id,
+                worker: Some(shared),
+                part: part.map(Arc::new),
+                outstanding: 0,
+            });
         }
         Ok(transfers)
+    }
+}
+
+impl Transfers {
+    #[allow(clippy::too_many_arguments)]
+    fn start_parts(
+        hub: &RankHub,
+        contexts: &[(usize, i32)],
+        geometry: Vec<CacheGeometry>,
+        layout: Layout,
+        parts: Vec<Option<RankPart>>,
+        gpu_cubins: &[std::sync::Arc<Vec<u8>>],
+        shared_gpu: Option<codec::SharedGpuCodecs>,
+        copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
+    ) -> Result<Self> {
+        hub.attach_or_spawn(
+            contexts,
+            geometry,
+            layout,
+            parts,
+            gpu_cubins,
+            copy_gate,
+            |rank,
+             context,
+             device,
+             rank_geometry,
+             rank_layout,
+             has_codec,
+             gpu_cubin,
+             shared,
+             gate| {
+                let shared_gpu_rank = shared_gpu.clone();
+                let (ready_sender, ready) = mpsc::channel();
+                let thread = std::thread::Builder::new()
+                    .name(format!("flare-offload-{rank}"))
+                    .spawn(move || {
+                        // Declared first so RankWorker and all CUDA stream/event/codec
+                        // resources drop before `worker_exited` wakes waiting reopens.
+                        let _exit = WorkerExitGuard {
+                            worker: Arc::clone(&shared),
+                        };
+                        let worker = match RankWorker::open(
+                            rank,
+                            context,
+                            device,
+                            rank_geometry,
+                            rank_layout,
+                            has_codec,
+                            gpu_cubin,
+                            shared_gpu_rank.as_ref(),
+                            gate,
+                        ) {
+                            Ok(worker) => worker,
+                            Err(error) => {
+                                let _ = ready_sender.send(Err(error));
+                                return;
+                            }
+                        };
+                        lower_priority();
+                        if ready_sender.send(Ok(())).is_err() {
+                            return;
+                        }
+                        worker.serve(&shared);
+                    })
+                    .map_err(|error| {
+                        Error::caused_by(
+                            format!("cannot spawn the offload thread for rank {rank}"),
+                            error,
+                        )
+                    })?;
+                match ready.recv() {
+                    Ok(Ok(())) => Ok(thread),
+                    Ok(Err(error)) => {
+                        let _ = thread.join();
+                        Err(invalid(format!("rank {rank} restore workspace: {error}")))
+                    }
+                    Err(_) => {
+                        let _ = thread.join();
+                        Err(invalid(format!(
+                            "offload thread for rank {rank} stopped during startup"
+                        )))
+                    }
+                }
+            },
+        )
     }
 }
 
@@ -936,10 +1789,10 @@ impl PageCopier for Transfers {
     ///
     /// `Err` means no rank accepted the job and no reply follows: a rank's
     /// queue already holds [`QUEUE_DEPTH`] jobs, a thread has stopped, `close`
-    /// ran, or the (id, window) pair is already in flight. After `Ok`, exactly
-    /// one [`Reply`] follows from `poll`. A thread that stops between that
-    /// check and its send counts as a failed rank reply: the ranks that did
-    /// accept the job complete their copies and the reply carries the error.
+    /// ran, or the (id, window) pair is already in flight. After `Ok`, `poll`
+    /// reports one reply once all accepting ranks confirm completion. A refusal
+    /// after partial submission contributes an error, not a completion fence
+    /// for an accepting rank. An undrained job remains pending through close.
     fn submit(&mut self, job: Job) -> Result<()> {
         let key = (job.id, job.window);
         if self.pending.contains_key(&key) {
@@ -948,14 +1801,16 @@ impl PageCopier for Transfers {
                 job.id.0, job.window
             )));
         }
-        for (rank, thread) in self.ranks.iter().enumerate() {
-            if thread.sender.is_none() || thread.thread.as_ref().is_none_or(JoinHandle::is_finished)
-            {
+        let Some(reply_sender) = self.reply_sender.as_ref() else {
+            return Err(invalid("offload client has closed"));
+        };
+        for (rank, handle) in self.ranks.iter().enumerate() {
+            if !handle.is_alive() {
                 return Err(invalid(format!(
                     "offload thread for rank {rank} has stopped"
                 )));
             }
-            if thread.outstanding >= QUEUE_DEPTH {
+            if handle.outstanding >= QUEUE_DEPTH {
                 return Err(invalid(format!(
                     "offload queue for rank {rank} holds {QUEUE_DEPTH} jobs"
                 )));
@@ -971,10 +1826,22 @@ impl PageCopier for Transfers {
         };
         let mut accepted = 0;
         if let Some((last, rest)) = self.ranks.split_last_mut() {
-            for (rank, thread) in rest.iter_mut().enumerate() {
-                accepted += usize::from(thread.offer(rank, job.clone(), &mut pending));
+            for (rank, handle) in rest.iter_mut().enumerate() {
+                accepted += usize::from(handle.offer(
+                    rank,
+                    job.clone(),
+                    self.decode.clone(),
+                    reply_sender.clone(),
+                    &mut pending,
+                ));
             }
-            accepted += usize::from(last.offer(rest.len(), job, &mut pending));
+            accepted += usize::from(last.offer(
+                rest.len(),
+                job,
+                self.decode.clone(),
+                reply_sender.clone(),
+                &mut pending,
+            ));
         }
         if accepted == 0 {
             return Err(pending
@@ -996,11 +1863,16 @@ impl PageCopier for Transfers {
         self.pending.len()
     }
 
-    /// Wait up to [`CLOSE_TIMEOUT`] for outstanding jobs, discarding their
-    /// replies, then stop and join every thread. Jobs still outstanding at
-    /// the timeout leave the threads running and are reported as an error;
-    /// dropping `Transfers` joins the threads once those jobs finish.
+    /// Wait up to [`CLOSE_TIMEOUT`] for this client's outstanding jobs,
+    /// discarding their replies, then detach from every shared rank worker
+    /// (joining the worker thread when this is the final client). Jobs still
+    /// outstanding at the timeout leave the client attached and are reported as
+    /// an error; dropping `Transfers` cancels queued requests for this client,
+    /// waits for any executing request to finish, and joins on final detach.
     fn close(&mut self) -> Result<()> {
+        // Drop this client's reply sender so only in-flight requests hold a
+        // sender; if all workers stop/panic, recv_timeout wakes immediately.
+        self.reply_sender.take();
         let deadline = Instant::now() + CLOSE_TIMEOUT;
         let mut discarded = Vec::new();
         while !self.pending.is_empty() {
@@ -1014,38 +1886,45 @@ impl PageCopier for Transfers {
                         CLOSE_TIMEOUT
                     )));
                 }
-                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(invalid(format!(
+                        "offload reply channel closed with {} transfer jobs outstanding; their windows remain undrained",
+                        self.pending.len()
+                    )));
+                }
             }
         }
-        for rank in &mut self.ranks {
-            rank.sender.take();
-        }
-        let mut stopped = Vec::new();
-        for (rank, thread) in self.ranks.iter_mut().enumerate() {
-            if thread
-                .thread
-                .take()
-                .is_some_and(|thread| thread.join().is_err())
-            {
-                stopped.push(rank);
-            }
-        }
-        if !stopped.is_empty() {
-            return Err(invalid(format!(
-                "offload threads for ranks {stopped:?} panicked"
-            )));
-        }
-        if !self.pending.is_empty() {
-            return Err(invalid(format!(
-                "offload threads stopped with {} transfer jobs outstanding",
-                self.pending.len()
-            )));
-        }
-        Ok(())
+        self.detach_ranks(deadline)
     }
 }
 
 impl Transfers {
+    /// Detach this client from every rank in two phases: first cancel queued
+    /// requests and signal any final-client shutdowns in parallel, then wait
+    /// for in-flight quiescence under a shared deadline. Detach every rank even if one fails.
+    fn detach_ranks(&mut self, deadline: Instant) -> Result<()> {
+        if let Some(error) = &self.detach_error {
+            return Err(error.clone());
+        }
+        let client_id = self.client_id;
+        let detached: Vec<_> = self
+            .ranks
+            .iter_mut()
+            .filter_map(|handle| {
+                let worker = handle.worker.take()?;
+                let is_last = worker.begin_detach_client(client_id);
+                Some((worker, is_last))
+            })
+            .collect();
+        let mut result = Ok(());
+        for (worker, is_last) in detached {
+            result = result.and(worker.finish_detach_client(client_id, is_last, deadline));
+        }
+        // The handles were consumed; a later close cannot independently prove quiescence.
+        self.detach_error = result.as_ref().err().cloned();
+        result
+    }
+
     fn absorb(&mut self, reply: RankReply, replies: &mut Vec<Reply>) {
         if let Some(thread) = self.ranks.get_mut(reply.rank) {
             thread.outstanding = thread.outstanding.saturating_sub(1);
@@ -1086,16 +1965,37 @@ impl Transfers {
     }
 }
 
-impl RankThread {
+impl RankHandle {
+    fn is_alive(&self) -> bool {
+        self.worker
+            .as_deref()
+            .is_some_and(SharedRankWorker::is_alive)
+    }
+
     /// Send without blocking; a refusal is recorded on `pending` as this rank's reply.
-    fn offer(&mut self, rank: usize, job: Job, pending: &mut Pending) -> bool {
-        let refusal = match self.sender.as_ref().map(|sender| sender.try_send(job)) {
+    fn offer(
+        &mut self,
+        rank: usize,
+        job: Job,
+        decode: Option<flare_selene::codec_copy::DecodeCounters>,
+        reply_to: Sender<RankReply>,
+        pending: &mut Pending,
+    ) -> bool {
+        let request = RankRequest {
+            client_id: self.client_id,
+            job,
+            part: self.part.clone(),
+            decode,
+            reply_to,
+            cursor: CaptureCursor::default(),
+            active_elapsed: Duration::ZERO,
+        };
+        let refusal = match self.worker.as_deref().map(|worker| worker.offer(request)) {
             Some(Ok(())) => {
                 self.outstanding += 1;
                 return true;
             }
-            Some(Err(TrySendError::Full(_))) => "its queue is full",
-            Some(Err(TrySendError::Disconnected(_))) | None => "its thread has stopped",
+            Some(Err(OfferError::Disconnected)) | None => "its thread has stopped",
         };
         pending.remaining = pending.remaining.saturating_sub(1);
         pending.error.get_or_insert_with(|| {
@@ -1109,14 +2009,8 @@ impl RankThread {
 
 impl Drop for Transfers {
     fn drop(&mut self) {
-        for rank in &mut self.ranks {
-            rank.sender.take();
-        }
-        for rank in &mut self.ranks {
-            if let Some(thread) = rank.thread.take() {
-                let _ = thread.join();
-            }
-        }
+        self.reply_sender.take();
+        let _ = self.detach_ranks(Instant::now() + CLOSE_TIMEOUT);
     }
 }
 
@@ -1572,23 +2466,28 @@ mod tests {
     }
 
     fn detached(ranks: usize) -> (Transfers, Sender<RankReply>) {
+        let client_id = next_client_id();
         let (sender, receiver) = mpsc::channel();
         let layout = Layout::new(&[geometry(64, &[("k", 8192)], 4096)]).unwrap();
         let transfers = Transfers {
+            client_id,
             decode: None,
             profile: None,
             receive_profiles: Vec::new(),
             async_host_codec: None,
             layout,
             ranks: (0..ranks)
-                .map(|_| RankThread {
-                    sender: None,
-                    thread: None,
+                .map(|_| RankHandle {
+                    client_id,
+                    worker: None,
+                    part: None,
                     outstanding: 1,
                 })
                 .collect(),
+            reply_sender: Some(sender.clone()),
             receiver,
             pending: HashMap::new(),
+            detach_error: None,
         };
         (transfers, sender)
     }
@@ -1699,41 +2598,72 @@ mod tests {
     fn submit_keeps_accepted_ranks_when_a_later_send_fails() {
         let (reply_sender, receiver) = mpsc::channel();
         let geometry = geometry(64, &[("k", 8192)], 4096);
-        let layout = Layout::new(&[geometry.clone(), geometry.clone(), geometry]).unwrap();
-        // Threads parked on a channel stand in for running workers.
-        let mut parks = Vec::new();
-        let mut spawn = || {
-            let (park, parked) = mpsc::channel::<()>();
-            parks.push(park);
-            std::thread::spawn(move || {
-                let _ = parked.recv();
-            })
+        let layout = Layout::new(&[geometry.clone(), geometry.clone(), geometry.clone()]).unwrap();
+        let client_id = next_client_id();
+        let make_worker = |rank_idx: usize, stopped: bool| {
+            let spec = RankSpec::new(
+                geometry.clone(),
+                layout.ranks[rank_idx].clone(),
+                false,
+                None,
+                None,
+            );
+            let worker = Arc::new(SharedRankWorker::new(rank_idx, spec));
+            worker.state.lock().unwrap().worker_stopped = stopped;
+            worker
         };
-        let (accepting, accepted) = mpsc::sync_channel(QUEUE_DEPTH);
-        let (full, _full_receiver) = mpsc::sync_channel(1);
-        full.try_send(job(Direction::In)).unwrap();
-        let (disconnected, gone) = mpsc::sync_channel(1);
-        drop(gone);
-        let mut rank = |sender| RankThread {
-            sender: Some(sender),
-            thread: Some(spawn()),
-            outstanding: 0,
-        };
+        let accepting = make_worker(0, false);
+        let disconnected_1 = make_worker(1, true);
+        let disconnected_2 = make_worker(2, true);
         let mut transfers = Transfers {
+            client_id,
             decode: None,
             profile: None,
             receive_profiles: Vec::new(),
             async_host_codec: None,
             layout,
-            ranks: vec![rank(accepting), rank(full), rank(disconnected)],
+            ranks: vec![
+                RankHandle {
+                    client_id,
+                    worker: Some(Arc::clone(&accepting)),
+                    part: None,
+                    outstanding: 0,
+                },
+                RankHandle {
+                    client_id,
+                    worker: Some(Arc::clone(&disconnected_1)),
+                    part: None,
+                    outstanding: 0,
+                },
+                RankHandle {
+                    client_id,
+                    worker: Some(Arc::clone(&disconnected_2)),
+                    part: None,
+                    outstanding: 0,
+                },
+            ],
+            reply_sender: Some(reply_sender.clone()),
             receiver,
             pending: HashMap::new(),
+            detach_error: None,
         };
+        // Rank 0 accepts while ranks 1 and 2 fail OfferError::Disconnected
+        // after passing the lock-free liveness pre-check.
         transfers.submit(job(Direction::Out)).unwrap();
         assert_eq!(transfers.in_flight(), 1);
-        assert_eq!(accepted.try_recv().unwrap(), job(Direction::Out));
+        let accepted_req = accepting
+            .state
+            .lock()
+            .unwrap()
+            .outbound
+            .pop_front()
+            .unwrap();
+        assert_eq!(accepted_req.job, job(Direction::Out));
+        assert!(disconnected_1.state.lock().unwrap().outbound.is_empty());
+        assert!(disconnected_2.state.lock().unwrap().outbound.is_empty());
         assert_eq!(transfers.ranks[0].outstanding, 1);
         assert_eq!(transfers.ranks[1].outstanding, 0);
+        assert_eq!(transfers.ranks[2].outstanding, 0);
         let pending = &transfers.pending[&(JobId(9), 2)];
         assert_eq!(pending.remaining, 1);
         assert!(
@@ -1741,7 +2671,7 @@ mod tests {
                 .error
                 .as_ref()
                 .is_some_and(|error| error.to_string().contains("rank 1")
-                    && error.to_string().contains("queue is full")),
+                    && error.to_string().contains("thread has stopped")),
             "{:?}",
             pending.error
         );
@@ -1765,26 +2695,102 @@ mod tests {
         assert_eq!(reply.bytes, 40);
         let error = reply.result.as_ref().unwrap_err().to_string();
         assert!(
-            error.contains("rank 1") && error.contains("queue is full"),
+            error.contains("rank 1") && error.contains("thread has stopped"),
             "{error}"
         );
         assert_eq!(transfers.in_flight(), 0);
         assert_eq!(transfers.ranks[0].outstanding, 0);
-        // Every rank refusing leaves nothing in flight and reports the refusal.
-        transfers.ranks[0].sender = Some(disconnected_sender());
-        transfers.ranks[1].sender = Some(disconnected_sender());
-        transfers.ranks[2].sender = Some(disconnected_sender());
+        // Every rank refusing with Disconnected leaves nothing in flight and reports it.
+        accepting.state.lock().unwrap().worker_stopped = true;
         let error = transfers.submit(job(Direction::Out)).unwrap_err();
         assert!(error.to_string().contains("thread has stopped"), "{error}");
         assert_eq!(transfers.in_flight(), 0);
-        drop(parks);
+        // Stopped worker is rejected immediately at pre-check.
+        accepting.mark_exited(false);
+        let error = transfers.submit(job(Direction::Out)).unwrap_err();
+        assert!(error.to_string().contains("has stopped"), "{error}");
+        assert_eq!(transfers.in_flight(), 0);
         drop(transfers);
     }
 
-    fn disconnected_sender() -> SyncSender<Job> {
-        let (sender, receiver) = mpsc::sync_channel(1);
-        drop(receiver);
-        sender
+    pub(super) fn spawn_hub_client<F>(
+        hub: &RankHub,
+        contexts: &[(usize, i32)],
+        geom: &[CacheGeometry],
+        parts: Vec<Option<RankPart>>,
+        copy_gate: Option<Arc<crate::offload::CopyEngineGate>>,
+        work: F,
+    ) -> Result<Transfers>
+    where
+        F: Fn(
+                usize,
+                &Job,
+                Option<&RankPart>,
+                Option<&flare_selene::codec_copy::DecodeCounters>,
+                Option<&TimedGate<'_, '_>>,
+                u64,
+                u64,
+            ) -> (Result<()>, u64)
+            + Send
+            + Sync
+            + 'static,
+    {
+        spawn_hub_client_with_cubins(hub, contexts, geom, parts, &[], copy_gate, work)
+    }
+
+    fn spawn_hub_client_with_cubins<F>(
+        hub: &RankHub,
+        contexts: &[(usize, i32)],
+        geom: &[CacheGeometry],
+        parts: Vec<Option<RankPart>>,
+        gpu_cubins: &[Arc<Vec<u8>>],
+        copy_gate: Option<Arc<crate::offload::CopyEngineGate>>,
+        work: F,
+    ) -> Result<Transfers>
+    where
+        F: Fn(
+                usize,
+                &Job,
+                Option<&RankPart>,
+                Option<&flare_selene::codec_copy::DecodeCounters>,
+                Option<&TimedGate<'_, '_>>,
+                u64,
+                u64,
+            ) -> (Result<()>, u64)
+            + Send
+            + Sync
+            + 'static,
+    {
+        let layout = Layout::new(geom)?;
+        let work = Arc::new(work);
+        hub.attach_or_spawn(
+            contexts,
+            geom.to_vec(),
+            layout,
+            parts,
+            gpu_cubins,
+            copy_gate,
+            |rank, _ctx, _dev, rank_geometry, _rank_layout, _has_codec, _cubin, shared, gate| {
+                let work_rank = Arc::clone(&work);
+                let page_bytes = rank_geometry.page_record_bytes();
+                let row_bytes = rank_geometry.row.unit_bytes;
+                Ok(std::thread::spawn(move || {
+                    let _exit = WorkerExitGuard {
+                        worker: Arc::clone(&shared),
+                    };
+                    serve_rank_requests(
+                        rank,
+                        &shared,
+                        gate,
+                        (),
+                        |_, job, part, decode, timed_gate| {
+                            work_rank(rank, job, part, decode, timed_gate, page_bytes, row_bytes)
+                        },
+                        |_| Ok(()),
+                    );
+                }))
+            },
+        )
     }
 
     fn spawn_test_transfers<F>(
@@ -1793,43 +2799,24 @@ mod tests {
         work: F,
     ) -> Arc<std::sync::Mutex<Transfers>>
     where
-        F: Fn(usize, &Job, Option<&TimedGate<'_>>, u64, u64) -> (Result<()>, u64)
+        F: Fn(usize, &Job, Option<&TimedGate<'_, '_>>, u64, u64) -> (Result<()>, u64)
             + Send
             + Sync
             + 'static,
     {
-        let layout = Layout::new(geom).unwrap();
-        let (reply_sender, receiver) = mpsc::channel();
-        let work = Arc::new(work);
-        let mut ranks = Vec::with_capacity(geom.len());
-        for (rank, rank_geometry) in geom.iter().enumerate() {
-            let (sender, jobs) = mpsc::sync_channel::<Job>(QUEUE_DEPTH);
-            let replies = reply_sender.clone();
-            let gate_rank = copy_gate.clone();
-            let work_rank = Arc::clone(&work);
-            let page_bytes = rank_geometry.page_record_bytes();
-            let row_bytes = rank_geometry.row.unit_bytes;
-            let thread = std::thread::spawn(move || {
-                serve_jobs_with_lease(rank, gate_rank, jobs, replies, |job, gate, _| {
-                    work_rank(rank, job, gate, page_bytes, row_bytes)
-                });
-            });
-            ranks.push(RankThread {
-                sender: Some(sender),
-                thread: Some(thread),
-                outstanding: 0,
-            });
-        }
-        Arc::new(std::sync::Mutex::new(Transfers {
-            decode: None,
-            profile: None,
-            receive_profiles: Vec::new(),
-            async_host_codec: None,
-            layout,
-            ranks,
-            receiver,
-            pending: HashMap::new(),
-        }))
+        let hub = RankHub::default();
+        let contexts: Vec<(usize, i32)> = (0..geom.len()).map(|r| (0x1000 + r, r as i32)).collect();
+        let parts = vec![None; geom.len()];
+        let transfers = spawn_hub_client(
+            &hub,
+            &contexts,
+            geom,
+            parts,
+            copy_gate,
+            move |rank, job, _part, _decode, gate, pb, rb| work(rank, job, gate, pb, rb),
+        )
+        .unwrap();
+        Arc::new(std::sync::Mutex::new(transfers))
     }
 
     fn job_bytes(job: &Job, page_bytes: u64, row_bytes: u64) -> u64 {
@@ -3383,87 +4370,118 @@ mod tests {
     }
 
     #[test]
-    fn serve_jobs_with_lease_carries_urgent_outbound_and_drops_on_empty_inbound_or_error() {
-        use std::sync::Mutex;
+    fn serve_rank_requests_carries_urgent_outbound_and_drops_on_empty_inbound_or_error() {
+        use std::sync::{Barrier, Mutex};
 
         let gate = Arc::new(crate::offload::CopyEngineGate::new());
         gate.set_background_urgent(true);
         gate.set_urgent_wave_deadline_for_test(Some(Duration::from_secs(5)));
 
-        let (job_tx, job_rx) = mpsc::channel::<Job>();
+        let geom = vec![geometry(4, &[("k", 16)], 4)];
+        let layout = Layout::new(&geom).unwrap();
+        let shared = Arc::new(SharedRankWorker::new(
+            0,
+            RankSpec::new(geom[0].clone(), layout.ranks[0].clone(), false, None, Some(&gate)),
+        ));
         let (reply_tx, reply_rx) = mpsc::channel::<RankReply>();
         // Records (window, had_carried_lease_on_entry) for each executed job.
         let observed = Arc::new(Mutex::new(Vec::<(u32, bool)>::new()));
         let obs = Arc::clone(&observed);
         let gate_worker = Arc::clone(&gate);
+        let shared_worker = Arc::clone(&shared);
+        let win2_started = Arc::new(Barrier::new(2));
+        let win2_release = Arc::new(Barrier::new(2));
+        let win2_started_w = Arc::clone(&win2_started);
+        let win2_release_w = Arc::clone(&win2_release);
 
         let worker = std::thread::spawn(move || {
-            serve_jobs_with_lease(0, Some(gate_worker), job_rx, reply_tx, |job, gate, carried| {
-                let had_carried = carried.is_some();
-                obs.lock().unwrap().push((job.window, had_carried));
-                let gate = gate.expect("test attaches CopyEngineGate");
-                if job.window == 4 {
-                    // Simulate error while holding a carried lease: serve_jobs_with_lease
-                    // must drop the lease on Err so waiting peer graphs unblock.
-                    return (Err(invalid("simulated outbound copy failure")), 0);
-                }
-                if job.direction == Direction::Out {
-                    if let Some(lease) = carried.as_ref() {
-                        lease.record_continued_quantum();
-                    } else {
-                        *carried = Some(
-                            gate.enter_offload_batch(crate::offload::OffloadPriority::Background)
-                                .unwrap(),
-                        );
-                        gate.gate()
-                            .set_urgent_wave_deadline_for_test(Some(Duration::from_secs(5)));
+            serve_rank_requests_with_lease(
+                0,
+                &shared_worker,
+                Some(gate_worker),
+                (),
+                |_, job, _, _, gate, carried| {
+                    let had_carried = carried.is_some();
+                    obs.lock().unwrap().push((job.window, had_carried));
+                    let gate = gate.expect("test attaches CopyEngineGate");
+                    if job.window == 4 {
+                        // Simulate error while holding a carried lease: serve_rank_requests_with_lease
+                        // must drop the lease on Err so waiting peer graphs unblock.
+                        return (Err(invalid("simulated outbound copy failure")), 0);
                     }
-                } else {
-                    assert!(
-                        !had_carried,
-                        "inbound job must drop any carried outbound lease before execute"
-                    );
-                    let _urgent = gate
-                        .enter_offload_batch(crate::offload::OffloadPriority::Urgent)
-                        .unwrap();
-                }
-                (Ok(()), 64)
-            });
+                    if job.direction == Direction::Out {
+                        if let Some(lease) = carried.as_ref() {
+                            lease.record_continued_quantum();
+                        } else {
+                            *carried = Some(
+                                gate.enter_offload_batch(crate::offload::OffloadPriority::Background)
+                                    .unwrap(),
+                            );
+                            gate.gate()
+                                .set_urgent_wave_deadline_for_test(Some(Duration::from_secs(5)));
+                        }
+                        if job.window == 2 {
+                            win2_started_w.wait();
+                            win2_release_w.wait();
+                        }
+                    } else {
+                        assert!(
+                            !had_carried,
+                            "inbound job must drop any carried outbound lease before execute"
+                        );
+                        let _urgent = gate
+                            .enter_offload_batch(crate::offload::OffloadPriority::Urgent)
+                            .unwrap();
+                    }
+                    (Ok(()), 64)
+                },
+                |_| Ok(()),
+            );
         });
 
-        let make_job = |window: u32, direction: Direction| {
+        let offer_job = |window: u32, direction: Direction| {
             let mut j = job(direction);
             j.window = window;
-            j
+            shared
+                .offer(RankRequest {
+                    client_id: 1,
+                    job: j,
+                    part: None,
+                    decode: None,
+                    reply_to: reply_tx.clone(),
+                    cursor: Default::default(),
+                    active_elapsed: Duration::ZERO,
+                })
+                .unwrap();
         };
 
         // Case 1: Hold a peer graph while queueing two outbound jobs so job 1 is
         // guaranteed to be queued before job 0 completes. Job 0 acquires the lease,
-        // job 1 receives it via `try_recv()`, then job 1 sees `Empty` and drops the
-        // lease before blocking on `jobs.recv()`.
+        // job 1 receives it via `try_pop_next_outbound()`, then job 1 sees empty
+        // and drops the lease before blocking on `shared.pop_next()`.
         let hold = gate.enter_peer_graph().unwrap();
-        job_tx.send(make_job(0, Direction::Out)).unwrap();
-        job_tx.send(make_job(1, Direction::Out)).unwrap();
+        offer_job(0, Direction::Out);
+        offer_job(1, Direction::Out);
         gate.wait_offload_waiting(1, Duration::from_secs(5));
         drop(hold);
         let r0 = reply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let r1 = reply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(r0.result.is_ok() && r1.result.is_ok());
         assert_eq!((r0.window, r1.window), (0, 1));
-        // Lease MUST have been dropped when `try_recv()` saw Empty, so a peer graph enters
-        // immediately without blocking.
+        // Lease MUST have been dropped when `try_pop_next_outbound()` saw None, so a
+        // peer graph enters immediately without blocking.
         let peer_after_empty = gate.enter_peer_graph().unwrap();
         drop(peer_after_empty);
         // 1 initial lease acquisition (job 0) + 1 continued quantum (job 1) = 2 quanta.
         assert_eq!(gate.stats().background_quanta, 2);
 
-        // Case 2: Queue Out -> In while holding a peer graph; job 2 acquires the
-        // lease, and `try_recv()` drops it when dequeuing inbound job 3.
-        let hold = gate.enter_peer_graph().unwrap();
-        job_tx.send(make_job(2, Direction::Out)).unwrap();
-        job_tx.send(make_job(3, Direction::In)).unwrap();
-        gate.wait_offload_waiting(1, Duration::from_secs(5));
-        drop(hold);
+        // Case 2: While outbound job 2 holds an urgent wave lease, queue an inbound
+        // restore (job 3); job 2 must drop its carried lease on completion so job 3
+        // runs immediately with `had_carried == false`.
+        offer_job(2, Direction::Out);
+        win2_started.wait();
+        offer_job(3, Direction::In);
+        win2_release.wait();
         let r2 = reply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let r3 = reply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(r2.result.is_ok() && r3.result.is_ok());
@@ -3474,8 +4492,8 @@ mod tests {
         // graph; job 5 carries its lease into job 4, and job 4's Err drops the lease
         // cleanly so a subsequent peer graph enters immediately.
         let hold = gate.enter_peer_graph().unwrap();
-        job_tx.send(make_job(5, Direction::Out)).unwrap();
-        job_tx.send(make_job(4, Direction::Out)).unwrap();
+        offer_job(5, Direction::Out);
+        offer_job(4, Direction::Out);
         gate.wait_offload_waiting(1, Duration::from_secs(5));
         drop(hold);
         let r5 = reply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -3486,7 +4504,7 @@ mod tests {
         drop(peer_after_err);
         assert_eq!(gate.stats().background_quanta, 4);
 
-        drop(job_tx);
+        assert!(shared.begin_detach_client(1));
         worker.join().unwrap();
 
         assert_eq!(
@@ -3501,12 +4519,1775 @@ mod tests {
             ]
         );
     }
+
+    pub(super) fn poll_replies(transfers: &mut Transfers, expected: usize, deadline: Instant) -> Vec<Reply> {
+        let mut replies = Vec::new();
+        while replies.len() < expected {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {expected} replies (received {})",
+                replies.len()
+            );
+            transfers.poll(&mut replies);
+            if replies.len() < expected {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        replies
+    }
+
+    pub(super) fn job_with(id: u64, window: u32, direction: Direction) -> Job {
+        Job {
+            codec: None,
+            replication: Default::default(),
+            id: JobId(id),
+            window,
+            direction,
+            pages: vec![(PageId(1), 0x10000)],
+            row: None,
+        }
+    }
+
+    #[test]
+    fn earned_capture_copies_a_batch_under_replenished_restores() {
+        for promote in [false, true] {
+            let geom = geometry(64, &[("kv", 4096)], 4096);
+            let layout = Layout::new(std::slice::from_ref(&geom)).unwrap();
+            let gate = Arc::new(crate::offload::CopyEngineGate::new());
+            let worker = SharedRankWorker::new(0, RankSpec::new(
+                geom, layout.ranks[0].clone(), false, None, Some(&gate),
+            ));
+            let offer = |id, direction| worker.offer(RankRequest {
+                client_id: if direction == Direction::In { 1 } else { 2 },
+                job: job_with(id, 0, direction), part: None, decode: None,
+                reply_to: mpsc::channel().0, cursor: CaptureCursor::default(), active_elapsed: Duration::ZERO,
+            }).unwrap();
+            let urgent = offload_priority(Direction::In);
+            let background = offload_priority(Direction::Out);
+            std::thread::scope(|scope| {
+                let (finish, watch) = mpsc::channel::<()>();
+                let watched = gate.clone();
+                scope.spawn(move || {
+                    if watch.recv_timeout(Duration::from_secs(3)) == Err(RecvTimeoutError::Timeout) {
+                        watched.poison("sibling and capture must drain the reserved wave");
+                    }
+                });
+                offer(0, Direction::Out);
+                offer(1, Direction::In);
+                let mut id = 1;
+                for _ in 0..MAX_INBOUND_STREAK {
+                    let r = worker.pop_next().unwrap();
+                    assert_eq!(r.job.id, JobId(id));
+                    drop(gate.enter_offload_batch(urgent).unwrap());
+                    worker.clear_executing();
+                    id += 1;
+                    offer(id, Direction::In);
+                }
+                let mut captured = [0u8; 3];
+                for round in 0..2 {
+                    let peer = gate.enter_peer_graph().unwrap();
+                    let mut capture = worker.pop_next().unwrap();
+                    assert_eq!(capture.job.direction, Direction::Out, "suspension erased the capture waiter");
+                    let timed = TimedGate::for_request(&gate, &worker, Direction::Out, &mut capture.cursor);
+                    assert!(timed.enter_offload_batch(background).is_err() && timed.paused.get());
+                    worker.suspend_capture(capture);
+
+                    let mut restore = worker.pop_next().unwrap();
+                    assert_eq!(restore.job.id, JobId(id));
+                    let timed = TimedGate::for_request(&gate, &worker, Direction::In, &mut restore.cursor);
+                    assert!(timed.try_enter_offload_batch(urgent).unwrap().is_none());
+                    // CPU staging remains runnable before the H2D gate opens.
+                    let decoded = [0x5au8, 0x39, 0x6c].map(|byte| byte ^ 0xff);
+                    id += 1;
+                    offer(id, Direction::In);
+                    if promote && round == 1 {
+                        gate.set_background_urgent(true);
+                        for _ in 0..super::super::copy_gate::MAX_PEER_STREAK_URGENT {
+                            drop(gate.enter_peer_graph().unwrap());
+                        }
+                        assert!(gate.should_yield_to_offload(), "suspension erased the capture waiter");
+                    }
+                    drop(peer);
+                    if promote && round == 1 {
+                        assert!(gate.would_wait_offload(urgent).unwrap(), "expected a reserved capture wave");
+                    }
+                    let _lease = timed.enter_offload_batch(urgent).unwrap();
+                    captured.copy_from_slice(&decoded);
+                    worker.clear_executing();
+                }
+                assert!(gate.should_yield_to_offload(), "suspension erased the capture waiter");
+                let mut capture = worker.pop_next().unwrap();
+                assert_eq!(capture.job.direction, Direction::Out);
+                let timed = TimedGate::for_request(&gate, &worker, Direction::Out, &mut capture.cursor);
+                let batch = [Descriptor { source: 0, destination: 0, bytes: captured.len() }];
+                let mut host = [0; 3];
+                let copied = copy_descriptor_batches(&batch, 3, timed.cursor(), |descs| {
+                    let _lease = timed.enter_offload_batch(background)?;
+                    host.copy_from_slice(&captured[..descs[0].bytes]);
+                    Ok(descs[0].bytes as u64)
+                }).unwrap();
+                assert_eq!((copied, host), (3, [0xa5, 0xc6, 0x93]));
+                assert!(!gate.should_yield_to_offload());
+                worker.clear_executing();
+                assert_eq!(worker.pop_next().unwrap().job.id, JobId(id));
+                drop(finish);
+            });
+        }
+    }
+
+    #[test]
+    fn poisoned_capture_reports_failure_instead_of_yielding_to_a_restore() {
+        let geom = geometry(64, &[("kv", 4096)], 4096);
+        let layout = Layout::new(std::slice::from_ref(&geom)).unwrap();
+        let gate = Arc::new(crate::offload::CopyEngineGate::new());
+        let worker = SharedRankWorker::new(0, RankSpec::new(
+            geom, layout.ranks[0].clone(), false, None, Some(&gate),
+        ));
+        let request = |id, direction| RankRequest {
+            client_id: id, job: job_with(id, 0, direction), part: None, decode: None,
+            reply_to: mpsc::channel().0, cursor: CaptureCursor::default(),
+            active_elapsed: Duration::ZERO,
+        };
+        worker.offer(request(1, Direction::Out)).unwrap();
+        let capture = worker.pop_next().unwrap();
+        let mut timed = TimedGate::new(&gate);
+        timed.capture = Some((&worker, &capture.cursor));
+        let priority = offload_priority(Direction::Out);
+        drop(timed.enter_offload_batch(priority).unwrap());
+        worker.offer(request(2, Direction::In)).unwrap();
+        gate.poison("unconfirmed peer drain");
+        let err = timed.enter_offload_batch(priority).err().expect("no further DMA");
+        assert!(err.to_string().contains("unconfirmed peer drain"), "{err}");
+        assert!(!timed.paused.get(), "the worker must reply, not requeue");
+    }
+
+    #[test]
+    fn rank_hub_final_detach_withdraws_capture_without_reopening_before_exit() {
+        let hub = RankHub::default();
+        let contexts = [(1, 0)];
+        let geom = [geometry(64, &[("kv", 4096)], 4096)];
+        let gate = Arc::new(crate::offload::CopyEngineGate::new());
+        let mut capture = spawn_hub_client(&hub, &contexts, &geom, vec![None], Some(gate.clone()),
+            |_, _, _, _, timed, _, _| {
+                let result = timed.unwrap().enter_offload_batch(super::super::OffloadPriority::Background);
+                match result { Ok(_) => panic!("detached capture issued DMA"), Err(e) => (Err(e), 0) }
+            }).unwrap();
+        let worker = capture.ranks[0].worker.as_ref().unwrap().clone();
+        let peer = gate.enter_peer_graph().unwrap();
+        capture.submit(job_with(1, 0, Direction::Out)).unwrap();
+        gate.wait_offload_waiting(1, Duration::from_secs(3));
+        assert!(worker.wait_for_exit(Duration::ZERO).is_err());
+        let (joined, complete) = mpsc::channel();
+        let detach = std::thread::spawn(move || { drop(capture); joined.send(()).unwrap(); });
+        complete.recv_timeout(Duration::from_secs(3)).unwrap();
+        detach.join().unwrap();
+        assert!(!worker.panicked.load(Ordering::Acquire));
+        worker.wait_for_exit(Duration::ZERO).unwrap();
+        drop(peer);
+        let replacement = spawn_hub_client(&hub, &contexts, &geom, vec![None], Some(gate),
+            |_, _, _, _, _, _, _| (Ok(()), 1)).unwrap();
+        assert!(!Arc::ptr_eq(&worker, replacement.ranks[0].worker.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn rank_hub_resumes_capture_after_sibling_restore_without_replaying_a_batch() {
+        let hub = RankHub::default();
+        let contexts = [(1, 0)];
+        let geom = [geometry(64, &[("kv", 4096)], 4096)];
+        let gate = Arc::new(crate::offload::CopyEngineGate::new());
+        let (progress, events) = mpsc::channel();
+        let (release, ready) = mpsc::channel();
+        let ready = Mutex::new(ready);
+        let timeout = Duration::from_secs(5);
+        let mut capture = spawn_hub_client(&hub, &contexts, &geom, vec![None], Some(gate.clone()),
+            move |_, job, _, _, timed, _, _| {
+                let timed = timed.unwrap();
+                let result = if job.direction == Direction::Out {
+                    // Rebuild unsorted raw spans on every entry, including resume.
+                    let mut spans = [8, 2, 6, 0, 10, 4].map(|source| Descriptor {
+                        source, destination: 64 + source, bytes: 2,
+                    }).to_vec();
+                    coalesce_descriptors(&mut spans, 4);
+                    copy_descriptor_batches(&spans, 4, timed.cursor(), |batch| {
+                        let _lease = timed.enter_offload_batch(offload_priority(job.direction))?;
+                        assert_eq!(batch.len(), 1);
+                        assert_eq!(batch[0].bytes, 4);
+                        let chunk = batch[0].source / 4;
+                        progress.send(chunk).unwrap();
+                        if chunk == 0 { ready.lock().unwrap().recv_timeout(timeout).unwrap(); }
+                        Ok(4)
+                    })
+                } else {
+                    timed.enter_offload_batch(offload_priority(job.direction)).map(|_lease| {
+                        progress.send(3).unwrap();
+                        8
+                    })
+                };
+                match result { Ok(n) => (Ok(()), n), Err(e) => (Err(e), 0) }
+            }).unwrap();
+        let mut restore = spawn_hub_client(&hub, &contexts, &geom, vec![None], Some(gate),
+            |_, _, _, _, _, _, _| unreachable!("sibling must share the rank")).unwrap();
+        capture.submit(job_with(1, 0, Direction::Out)).unwrap();
+        assert_eq!(events.recv_timeout(timeout).unwrap(), 0);
+        restore.submit(job_with(1, 0, Direction::In)).unwrap();
+        release.send(()).unwrap();
+        for expected in [3, 1, 2] { assert_eq!(events.recv_timeout(timeout).unwrap(), expected); }
+        let deadline = Instant::now() + timeout;
+        for (client, expected) in [(&mut capture, 12), (&mut restore, 8)] {
+            let reply = poll_replies(client, 1, deadline).pop().unwrap();
+            reply.result.unwrap();
+            assert_eq!(reply.bytes, expected);
+            assert_eq!(client.in_flight(), 0);
+            client.close().unwrap();
+            assert!(client.submit(job_with(2, 0, Direction::In)).unwrap_err().to_string().contains("client has closed"));
+        }
+    }
+
+    /// Bounded two-party rendezvous so a failing test never deadlocks inside Drop/join.
+    struct BoundedRendezvous {
+        arrived: Mutex<usize>,
+        wake: Condvar,
+    }
+
+    impl BoundedRendezvous {
+        fn new() -> Self {
+            Self {
+                arrived: Mutex::new(0),
+                wake: Condvar::new(),
+            }
+        }
+
+        fn wait(&self, timeout: Duration) -> bool {
+            let deadline = Instant::now() + timeout;
+            let mut count = self.arrived.lock().unwrap();
+            *count += 1;
+            if *count >= 2 {
+                self.wake.notify_all();
+                return true;
+            }
+            while *count < 2 {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return false;
+                }
+                let (guard, _) = self.wake.wait_timeout(count, remaining).unwrap();
+                count = guard;
+            }
+            true
+        }
+    }
+
+    #[test]
+    fn rank_hub_serializes_concurrent_tiers_per_rank_and_keeps_ranks_parallel() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let rank_geom = geometry(64, &[("kv", 8192)], 4096);
+        let geom = vec![rank_geom.clone(), rank_geom];
+        let contexts = [(0x1000usize, 0i32), (0x2000usize, 1i32)];
+        let hub = RankHub::default();
+
+        let spawned = Arc::new(AtomicUsize::new(0));
+        let active_per_rank = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let max_per_rank = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let active_total = Arc::new(AtomicUsize::new(0));
+        let max_total = Arc::new(AtomicUsize::new(0));
+        let parallel_rendezvous = Arc::new(BoundedRendezvous::new());
+        let parallel_met = Arc::new(AtomicBool::new(true));
+
+        let attach_tier = |parts: Vec<Option<RankPart>>| {
+            let layout = Layout::new(&geom).unwrap();
+            let sp = Arc::clone(&spawned);
+            let apr = Arc::clone(&active_per_rank);
+            let mpr = Arc::clone(&max_per_rank);
+            let at = Arc::clone(&active_total);
+            let mt = Arc::clone(&max_total);
+            let rdv = Arc::clone(&parallel_rendezvous);
+            let met = Arc::clone(&parallel_met);
+            hub.attach_or_spawn(
+                &contexts,
+                geom.clone(),
+                layout,
+                parts,
+                &[],
+                None,
+                |rank, _ctx, _dev, _g, _l, _hc, _cubin, shared, gate| {
+                    sp.fetch_add(1, Ordering::AcqRel);
+                    let apr = Arc::clone(&apr);
+                    let mpr = Arc::clone(&mpr);
+                    let at = Arc::clone(&at);
+                    let mt = Arc::clone(&mt);
+                    let rdv = Arc::clone(&rdv);
+                    let met = Arc::clone(&met);
+                    Ok(std::thread::spawn(move || {
+                        let _exit = WorkerExitGuard {
+                            worker: Arc::clone(&shared),
+                        };
+                        serve_rank_requests(
+                            rank,
+                            &shared,
+                            gate,
+                            (),
+                            |_, job, _part, _dec, _gate| {
+                                let prev_rank = apr[rank].fetch_add(1, Ordering::AcqRel);
+                                mpr[rank].fetch_max(prev_rank + 1, Ordering::AcqRel);
+                                let prev_all = at.fetch_add(1, Ordering::AcqRel);
+                                mt.fetch_max(prev_all + 1, Ordering::AcqRel);
+                                // Bounded rendezvous on JobId(1) proves distinct ranks
+                                // still run in parallel while each rank stays serialized.
+                                if job.id == JobId(1) && job.window == 0 {
+                                    if !rdv.wait(Duration::from_secs(5)) {
+                                        met.store(false, Ordering::Release);
+                                    }
+                                } else {
+                                    std::thread::sleep(Duration::from_millis(2));
+                                }
+                                at.fetch_sub(1, Ordering::AcqRel);
+                                apr[rank].fetch_sub(1, Ordering::AcqRel);
+                                (Ok(()), 8192)
+                            },
+                            |_| Ok(()),
+                        );
+                    }))
+                },
+            )
+            .unwrap()
+        };
+
+        let mut memory = attach_tier(vec![None, None]);
+        let mut disk = attach_tier(vec![None, None]);
+        let mut pool = attach_tier(vec![None, None]);
+        // Only 2 rank workers were spawned across all 3 tiers (not 6).
+        assert_eq!(spawned.load(Ordering::Acquire), 2);
+
+        memory.submit(job_with(1, 0, Direction::Out)).unwrap();
+        for w in 1..4 {
+            memory.submit(job_with(10, w, Direction::Out)).unwrap();
+            disk.submit(job_with(20, w, Direction::In)).unwrap();
+            pool.submit(job_with(30, w, Direction::In)).unwrap();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(poll_replies(&mut memory, 4, deadline).len(), 4);
+        assert_eq!(poll_replies(&mut disk, 3, deadline).len(), 3);
+        assert_eq!(poll_replies(&mut pool, 3, deadline).len(), 3);
+
+        assert!(parallel_met.load(Ordering::Acquire));
+        assert_eq!(max_per_rank[0].load(Ordering::Acquire), 1);
+        assert_eq!(max_per_rank[1].load(Ordering::Acquire), 1);
+        assert_eq!(max_total.load(Ordering::Acquire), 2);
+
+        pool.close().unwrap();
+        disk.close().unwrap();
+        memory.close().unwrap();
+    }
+
+    #[test]
+    fn rank_hub_isolates_duplicate_job_ids_parts_and_decode_counters_across_clients() {
+        use flare_selene::{geometry::CodecField, offload::KvCompression};
+
+        let mut rank_geom = geometry(64, &[("kv", 8192)], 4096);
+        rank_geom.placement = KvCompression::Cpu;
+        rank_geom.codec_fields = vec![
+            CodecField {
+                buffer: "kv".to_owned(),
+                offset: 0,
+                length: 8192,
+                encoding: 2,
+            },
+            CodecField {
+                buffer: "state".to_owned(),
+                offset: 0,
+                length: 4096,
+                encoding: 2,
+            },
+        ];
+        let geom = vec![rank_geom];
+        let contexts = [(0x1000usize, 0i32)];
+        let hub = RankHub::default();
+
+        let part_memory = rank_part(0x1000_0000..0x1001_0000, (8192, 8, 0x2000_0000, 8192));
+        let part_disk = rank_part(0x3000_0000..0x3001_0000, (8192, 8, 0x4000_0000, 8192));
+        let part_memory_cmp = part_memory.clone();
+        let part_disk_cmp = part_disk.clone();
+
+        let work = move |_rank: usize,
+                         _job: &Job,
+                         part: Option<&RankPart>,
+                         decode: Option<&flare_selene::codec_copy::DecodeCounters>,
+                         _gate: Option<&TimedGate<'_, '_>>,
+                         _pb: u64,
+                         _rb: u64| {
+            let tag_bytes = match part {
+                Some(p) if p == &part_memory_cmp => 111u64,
+                Some(p) if p == &part_disk_cmp => 222u64,
+                None => 333u64,
+                Some(_) => 999u64,
+            };
+            if let Some(counters) = decode {
+                let mut totals = counters.lock().unwrap();
+                totals.stored_bytes += tag_bytes;
+            }
+            (Ok(()), tag_bytes)
+        };
+
+        let mut memory =
+            spawn_hub_client(&hub, &contexts, &geom, vec![Some(part_memory)], None, work).unwrap();
+        let mut disk = spawn_hub_client(
+            &hub,
+            &contexts,
+            &geom,
+            vec![Some(part_disk)],
+            None,
+            |_, _, _, _, _, _, _| unreachable!("attaches to shared worker"),
+        )
+        .unwrap();
+        let mut pool = spawn_hub_client(
+            &hub,
+            &contexts,
+            &geom,
+            vec![None],
+            None,
+            |_, _, _, _, _, _, _| unreachable!("attaches to shared worker"),
+        )
+        .unwrap();
+
+        // All 3 clients submit the exact same (JobId(1), window=0) concurrently.
+        memory.submit(job_with(1, 0, Direction::Out)).unwrap();
+        disk.submit(job_with(1, 0, Direction::In)).unwrap();
+        pool.submit(job_with(1, 0, Direction::In)).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let m_rep = poll_replies(&mut memory, 1, deadline);
+        let d_rep = poll_replies(&mut disk, 1, deadline);
+        let p_rep = poll_replies(&mut pool, 1, deadline);
+
+        assert_eq!(m_rep[0].bytes, 111);
+        assert_eq!(d_rep[0].bytes, 222);
+        assert_eq!(p_rep[0].bytes, 333);
+
+        // Per-client DecodeCounters stay strictly isolated (zero cross-tier double-counting).
+        assert_eq!(
+            memory
+                .decode_counters()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .stored_bytes,
+            111
+        );
+        assert_eq!(
+            disk.decode_counters().unwrap().lock().unwrap().stored_bytes,
+            222
+        );
+        assert_eq!(
+            pool.decode_counters().unwrap().lock().unwrap().stored_bytes,
+            333
+        );
+
+        memory.close().unwrap();
+        disk.close().unwrap();
+        pool.close().unwrap();
+    }
+
+    #[test]
+    fn rank_hub_prioritizes_inbound_restores_with_bounded_outbound_anti_starvation() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ReleaseOnDrop(Arc<AtomicBool>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let geom = vec![geometry(64, &[("kv", 8192)], 4096)];
+        let contexts = [(0x1000usize, 0i32)];
+        let hub = RankHub::default();
+
+        let blocker_entered = Arc::new(AtomicBool::new(false));
+        let blocker_release = Arc::new(AtomicBool::new(false));
+        let order = Arc::new(Mutex::new(Vec::<(Direction, u64)>::new()));
+
+        let be = Arc::clone(&blocker_entered);
+        let br = Arc::clone(&blocker_release);
+        let ord = Arc::clone(&order);
+        let mut memory = spawn_hub_client(
+            &hub,
+            &contexts,
+            &geom,
+            vec![None],
+            None,
+            move |_rank, job, _part, _dec, _gate, _pb, _rb| {
+                if job.id == JobId(999) {
+                    be.store(true, Ordering::Release);
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !br.load(Ordering::Acquire) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    return (Ok(()), 0);
+                }
+                ord.lock().unwrap().push((job.direction, job.id.0));
+                (Ok(()), 8192)
+            },
+        )
+        .unwrap();
+        let mut disk_a = spawn_hub_client(
+            &hub,
+            &contexts,
+            &geom,
+            vec![None],
+            None,
+            |_, _, _, _, _, _, _| unreachable!("attaches to shared worker"),
+        )
+        .unwrap();
+        let mut disk_b = spawn_hub_client(
+            &hub,
+            &contexts,
+            &geom,
+            vec![None],
+            None,
+            |_, _, _, _, _, _, _| unreachable!("attaches to shared worker"),
+        )
+        .unwrap();
+        let _guard = ReleaseOnDrop(Arc::clone(&blocker_release));
+
+        // Park the shared rank worker on a blocker job so all queued requests accumulate.
+        memory.submit(job_with(999, 0, Direction::Out)).unwrap();
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while !blocker_entered.load(Ordering::Acquire) {
+            assert!(Instant::now() < wait_deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Queue 2 outbound captures BEFORE 6 inbound restores.
+        memory.submit(job_with(1, 0, Direction::Out)).unwrap();
+        memory.submit(job_with(2, 0, Direction::Out)).unwrap();
+        for id in 101..=104 {
+            disk_a.submit(job_with(id, 0, Direction::In)).unwrap();
+        }
+        for id in 105..=106 {
+            disk_b.submit(job_with(id, 0, Direction::In)).unwrap();
+        }
+
+        blocker_release.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(poll_replies(&mut memory, 3, deadline).len(), 3);
+        assert_eq!(poll_replies(&mut disk_a, 4, deadline).len(), 4);
+        assert_eq!(poll_replies(&mut disk_b, 2, deadline).len(), 2);
+
+        let recorded = order.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                (Direction::In, 101),
+                (Direction::In, 102),
+                (Direction::In, 103),
+                (Direction::In, 104),
+                (Direction::Out, 1),
+                (Direction::In, 105),
+                (Direction::In, 106),
+                (Direction::Out, 2),
+            ]
+        );
+
+        disk_b.close().unwrap();
+        disk_a.close().unwrap();
+        memory.close().unwrap();
+    }
+
+    #[test]
+    fn rank_hub_enforces_independent_per_client_queue_depth_without_cross_tier_blocking() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ReleaseOnDrop(Arc<AtomicBool>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let geom = vec![geometry(64, &[("kv", 8192)], 4096)];
+        let contexts = [(0x1000usize, 0i32)];
+        let hub = RankHub::default();
+
+        let started = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let st = Arc::clone(&started);
+        let rel = Arc::clone(&release);
+        let mut memory = spawn_hub_client(
+            &hub,
+            &contexts,
+            &geom,
+            vec![None],
+            None,
+            move |_rank, job, _part, _dec, _gate, _pb, _rb| {
+                if job.id == JobId(1) {
+                    st.store(true, Ordering::Release);
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !rel.load(Ordering::Acquire) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                (Ok(()), 8192)
+            },
+        )
+        .unwrap();
+        let mut disk = spawn_hub_client(
+            &hub,
+            &contexts,
+            &geom,
+            vec![None],
+            None,
+            |_, _, _, _, _, _, _| unreachable!("attaches to shared worker"),
+        )
+        .unwrap();
+        let _guard = ReleaseOnDrop(Arc::clone(&release));
+
+        for id in 1..=(QUEUE_DEPTH as u64) {
+            memory.submit(job_with(id, 0, Direction::Out)).unwrap();
+        }
+        let err = memory
+            .submit(job_with(99, 0, Direction::Out))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&format!("holds {QUEUE_DEPTH} jobs")), "{err}");
+
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while !started.load(Ordering::Acquire) {
+            assert!(Instant::now() < wait_deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for id in 1..=(QUEUE_DEPTH as u64) {
+            disk.submit(job_with(id, 0, Direction::In)).unwrap();
+        }
+        let err = disk
+            .submit(job_with(99, 0, Direction::In))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&format!("holds {QUEUE_DEPTH} jobs")), "{err}");
+
+        release.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(
+            poll_replies(&mut memory, QUEUE_DEPTH, deadline).len(),
+            QUEUE_DEPTH
+        );
+        assert_eq!(
+            poll_replies(&mut disk, QUEUE_DEPTH, deadline).len(),
+            QUEUE_DEPTH
+        );
+
+        disk.close().unwrap();
+        memory.close().unwrap();
+    }
+
+    #[test]
+    fn rank_hub_staggered_close_keeps_sibling_alive_and_last_close_joins_and_reopens() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let geom = vec![geometry(64, &[("kv", 8192)], 4096)];
+        let contexts = [(0x1000usize, 0i32)];
+        let hub = RankHub::default();
+
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let exits = Arc::new(AtomicUsize::new(0));
+        let worker_exited = Arc::new(AtomicBool::new(false));
+
+        let attach = |sp: &Arc<AtomicUsize>, ex: &Arc<AtomicUsize>, we: &Arc<AtomicBool>| {
+            let layout = Layout::new(&geom).unwrap();
+            let sp = Arc::clone(sp);
+            let ex = Arc::clone(ex);
+            let we = Arc::clone(we);
+            hub.attach_or_spawn(
+                &contexts,
+                geom.clone(),
+                layout,
+                vec![None],
+                &[],
+                None,
+                |rank, _ctx, _dev, _g, _l, _hc, _cubin, shared, gate| {
+                    sp.fetch_add(1, Ordering::AcqRel);
+                    let ex = Arc::clone(&ex);
+                    let we = Arc::clone(&we);
+                    Ok(std::thread::spawn(move || {
+                        let _exit = WorkerExitGuard {
+                            worker: Arc::clone(&shared),
+                        };
+                        serve_rank_requests(
+                            rank,
+                            &shared,
+                            gate,
+                            (),
+                            |_, _, _, _, _| (Ok(()), 8192),
+                            |_| Ok(()),
+                        );
+                        ex.fetch_add(1, Ordering::AcqRel);
+                        we.store(true, Ordering::Release);
+                    }))
+                },
+            )
+            .unwrap()
+        };
+
+        let mut memory = attach(&spawns, &exits, &worker_exited);
+        let mut disk = attach(&spawns, &exits, &worker_exited);
+        assert_eq!(spawns.load(Ordering::Acquire), 1);
+
+        disk.submit(job_with(1, 0, Direction::In)).unwrap();
+        disk.close().unwrap();
+        assert!(!worker_exited.load(Ordering::Acquire));
+
+        memory.submit(job_with(2, 0, Direction::Out)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(poll_replies(&mut memory, 1, deadline).len(), 1);
+
+        memory.close().unwrap();
+        assert!(worker_exited.load(Ordering::Acquire));
+        assert_eq!(exits.load(Ordering::Acquire), 1);
+
+        worker_exited.store(false, Ordering::Release);
+        let mut reopened = attach(&spawns, &exits, &worker_exited);
+        assert_eq!(spawns.load(Ordering::Acquire), 2);
+        reopened.submit(job_with(3, 0, Direction::In)).unwrap();
+        assert_eq!(poll_replies(&mut reopened, 1, deadline).len(), 1);
+        reopened.close().unwrap();
+        assert_eq!(exits.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn rank_hub_non_final_drop_waits_for_executing_job_and_cancels_queued_jobs() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct ReleaseOnDrop(Arc<AtomicBool>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let geom = vec![geometry(64, &[("kv", 8192)], 4096)];
+        let contexts = [(0x1000usize, 0i32)];
+        let hub = RankHub::default();
+
+        let disk_exec_started = Arc::new(AtomicBool::new(false));
+        let disk_exec_release = Arc::new(AtomicBool::new(false));
+        let disk_exec_finished = Arc::new(AtomicBool::new(false));
+        let disk_queued_ran = Arc::new(AtomicUsize::new(0));
+
+        let des = Arc::clone(&disk_exec_started);
+        let der = Arc::clone(&disk_exec_release);
+        let def = Arc::clone(&disk_exec_finished);
+        let dqr = Arc::clone(&disk_queued_ran);
+        let mut memory = spawn_hub_client(
+            &hub,
+            &contexts,
+            &geom,
+            vec![None],
+            None,
+            move |_rank, job, _part, _dec, _gate, _pb, _rb| {
+                if job.id == JobId(10) {
+                    des.store(true, Ordering::Release);
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !der.load(Ordering::Acquire) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    def.store(true, Ordering::Release);
+                } else if job.id == JobId(11) || job.id == JobId(12) {
+                    dqr.fetch_add(1, Ordering::AcqRel);
+                }
+                (Ok(()), 8192)
+            },
+        )
+        .unwrap();
+        let mut disk = spawn_hub_client(
+            &hub,
+            &contexts,
+            &geom,
+            vec![None],
+            None,
+            |_, _, _, _, _, _, _| unreachable!("attaches to shared worker"),
+        )
+        .unwrap();
+        let _guard = ReleaseOnDrop(Arc::clone(&disk_exec_release));
+
+        // Start JobId(10) on disk, then queue JobId(11) and JobId(12) behind it.
+        disk.submit(job_with(10, 0, Direction::In)).unwrap();
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while !disk_exec_started.load(Ordering::Acquire) {
+            assert!(Instant::now() < wait_deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        disk.submit(job_with(11, 0, Direction::In)).unwrap();
+        disk.submit(job_with(12, 0, Direction::Out)).unwrap();
+
+        // Drop disk on a helper thread while memory remains open: drop MUST wait
+        // for executing JobId(10) to finish and MUST cancel queued JobId(11)/(12).
+        let shared_worker = Arc::clone(memory.ranks[0].worker.as_ref().unwrap());
+        let drop_done = Arc::new(AtomicBool::new(false));
+        let dd = Arc::clone(&drop_done);
+        let dropper = std::thread::spawn(move || {
+            drop(disk);
+            dd.store(true, Ordering::Release);
+        });
+        // Synchronize on begin_detach_client having canceled disk's queued requests
+        // and decremented active_clients before checking the executing drain barrier.
+        let detach_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let detached = {
+                let st = shared_worker.state.lock().unwrap();
+                st.active_clients == 1 && st.inbound.is_empty() && st.outbound.is_empty()
+            };
+            if detached {
+                break;
+            }
+            assert!(
+                Instant::now() < detach_deadline,
+                "timed out waiting for non-final drop to cancel queued requests"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            !drop_done.load(Ordering::Acquire),
+            "non-final drop returned while executing job was still active"
+        );
+
+        disk_exec_release.store(true, Ordering::Release);
+        dropper.join().unwrap();
+        assert!(disk_exec_finished.load(Ordering::Acquire));
+
+        // Memory remains healthy on the shared worker, and canceled disk jobs never ran.
+        memory.submit(job_with(20, 0, Direction::Out)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(poll_replies(&mut memory, 1, deadline).len(), 1);
+        assert_eq!(disk_queued_ran.load(Ordering::Acquire), 0);
+
+        memory.close().unwrap();
+    }
+
+    #[test]
+    fn rank_hub_concurrent_reopen_waits_for_draining_worker_exit() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct ReleaseOnDrop(Arc<AtomicBool>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let geom = vec![geometry(64, &[("kv", 8192)], 4096)];
+        let contexts = [(0x1000usize, 0i32)];
+        let hub = Arc::new(RankHub::default());
+
+        let live_workers = Arc::new(AtomicUsize::new(0));
+        let max_live_workers = Arc::new(AtomicUsize::new(0));
+        let first_started = Arc::new(AtomicBool::new(false));
+        let first_release = Arc::new(AtomicBool::new(false));
+
+        let spawn_for = move |hub: &Arc<RankHub>,
+                              lw: &Arc<AtomicUsize>,
+                              mlw: &Arc<AtomicUsize>,
+                              fs: &Arc<AtomicBool>,
+                              fr: &Arc<AtomicBool>| {
+            let layout = Layout::new(&geom).unwrap();
+            let lw = Arc::clone(lw);
+            let mlw = Arc::clone(mlw);
+            let fs = Arc::clone(fs);
+            let fr = Arc::clone(fr);
+            hub.attach_or_spawn(
+                &contexts,
+                geom.clone(),
+                layout,
+                vec![None],
+                &[],
+                None,
+                |rank, _ctx, _dev, _g, _l, _hc, _cubin, shared, gate| {
+                    let lw = Arc::clone(&lw);
+                    let mlw = Arc::clone(&mlw);
+                    let fs = Arc::clone(&fs);
+                    let fr = Arc::clone(&fr);
+                    let (ready_tx, ready_rx) = mpsc::channel();
+                    let thread = std::thread::spawn(move || {
+                        struct LiveCounter(Arc<AtomicUsize>);
+                        impl Drop for LiveCounter {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::AcqRel);
+                            }
+                        }
+                        let _exit = WorkerExitGuard {
+                            worker: Arc::clone(&shared),
+                        };
+                        let prev = lw.fetch_add(1, Ordering::AcqRel);
+                        mlw.fetch_max(prev + 1, Ordering::AcqRel);
+                        let _live = LiveCounter(Arc::clone(&lw));
+                        let _ = ready_tx.send(());
+                        serve_rank_requests(
+                            rank,
+                            &shared,
+                            gate,
+                            (),
+                            |_, job, _part, _dec, _gate| {
+                                if job.id == JobId(1) {
+                                    fs.store(true, Ordering::Release);
+                                    let deadline = Instant::now() + Duration::from_secs(5);
+                                    while !fr.load(Ordering::Acquire) && Instant::now() < deadline {
+                                        std::thread::sleep(Duration::from_millis(1));
+                                    }
+                                }
+                                (Ok(()), 8192)
+                            },
+                            |_| Ok(()),
+                        );
+                    });
+                    ready_rx.recv().unwrap();
+                    Ok(thread)
+                },
+            )
+            .unwrap()
+        };
+
+        let mut first = spawn_for(
+            &hub,
+            &live_workers,
+            &max_live_workers,
+            &first_started,
+            &first_release,
+        );
+        let _guard = ReleaseOnDrop(Arc::clone(&first_release));
+        first.submit(job_with(1, 0, Direction::Out)).unwrap();
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while !first_started.load(Ordering::Acquire) {
+            assert!(Instant::now() < wait_deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Start dropping `first` (sets closed=true while JobId(1) is still draining)
+        // and synchronize on closed=true before starting the concurrent reopen.
+        let first_worker = Arc::clone(first.ranks[0].worker.as_ref().unwrap());
+        let dropper = std::thread::spawn(move || drop(first));
+        let close_deadline = Instant::now() + Duration::from_secs(5);
+        while !first_worker.state.lock().unwrap().closed {
+            assert!(
+                Instant::now() < close_deadline,
+                "timed out waiting for final drop to mark worker closed"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let reopened_done = Arc::new(AtomicBool::new(false));
+        let hub2 = Arc::clone(&hub);
+        let lw2 = Arc::clone(&live_workers);
+        let mlw2 = Arc::clone(&max_live_workers);
+        let fs2 = Arc::clone(&first_started);
+        let fr2 = Arc::clone(&first_release);
+        let rd = Arc::clone(&reopened_done);
+        let reopener = std::thread::spawn(move || {
+            let client = spawn_for(&hub2, &lw2, &mlw2, &fs2, &fr2);
+            rd.store(true, Ordering::Release);
+            client
+        });
+
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            !reopened_done.load(Ordering::Acquire),
+            "reopen spawned a second worker while the closing worker was still draining"
+        );
+
+        first_release.store(true, Ordering::Release);
+        dropper.join().unwrap();
+        let mut second = reopener.join().unwrap();
+        assert_eq!(max_live_workers.load(Ordering::Acquire), 1);
+
+        second.submit(job_with(2, 0, Direction::In)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(poll_replies(&mut second, 1, deadline).len(), 1);
+        second.close().unwrap();
+        assert_eq!(live_workers.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn rank_detach_deadline_and_self_join_do_not_certify_exit() {
+        let geom = geometry(64, &[("kv", 4096)], 4096);
+        let layout = Layout::new(std::slice::from_ref(&geom)).unwrap();
+        let worker = Arc::new(SharedRankWorker::new(0, RankSpec::new(
+            geom, layout.ranks[0].clone(), false, None, None,
+        )));
+        let (release, start) = mpsc::channel();
+        let (done, result) = mpsc::channel();
+        let native = worker.clone();
+        worker.set_thread(std::thread::spawn(move || {
+            let _exit = WorkerExitGuard { worker: native.clone() };
+            start.recv_timeout(Duration::from_secs(3)).unwrap();
+            let error = native.finish_detach_client(1, true, Instant::now()).unwrap_err();
+            done.send(error.to_string()).unwrap();
+        }));
+        let last = worker.begin_detach_client(1);
+        assert!(last);
+        assert!(worker.finish_detach_client(1, last, Instant::now()).is_err());
+        assert_eq!(worker.try_attach(&worker.spec, 0).unwrap(), AttachOutcome::Closing);
+        release.send(()).unwrap();
+        assert!(result.recv_timeout(Duration::from_secs(3)).unwrap().contains("own exit"));
+        worker.finish_detach_client(1, last, Instant::now() + Duration::from_secs(3)).unwrap();
+        assert_eq!(worker.try_attach(&worker.spec, 0).unwrap(), AttachOutcome::Exited);
+    }
+
+    #[test]
+    fn repeated_close_cannot_release_fixture_backing_after_detach_timeout() {
+        struct PacketOwner(Arc<AtomicBool>);
+        impl Drop for PacketOwner {
+            fn drop(&mut self) { self.0.store(true, Ordering::Release); }
+        }
+        for expired in [false, true] {
+            let (mut client, _) = detached(1);
+            let geom = geometry(64, &[("kv", 4096)], 4096);
+            let worker = Arc::new(SharedRankWorker::new(0, RankSpec::new(
+                geom, client.layout.ranks[0].clone(), false, None, None,
+            )));
+            let (release, wait) = mpsc::channel();
+            let (exited, done) = mpsc::channel();
+            let guard = WorkerExitGuard { worker: worker.clone() };
+            worker.set_thread(std::thread::spawn(move || {
+                wait.recv_timeout(Duration::from_secs(3)).unwrap();
+                drop(guard);
+                exited.send(()).unwrap();
+            }));
+            client.ranks[0].worker = Some(worker);
+            client.ranks[0].outstanding = 0;
+            let proof = test_backing::DrainProof::default();
+            let dropped = Arc::new(AtomicBool::new(false));
+            let packet = proof.hold(PacketOwner(dropped.clone()));
+            if expired {
+                let first = client.detach_ranks(Instant::now()).unwrap_err();
+                assert_eq!(client.close().unwrap_err().to_string(), first.to_string());
+                assert_eq!(proof.finish(&mut [&mut client]).unwrap_err().to_string(), first.to_string());
+                drop(packet);
+                assert!(!dropped.load(Ordering::Acquire));
+                release.send(()).unwrap();
+            } else {
+                release.send(()).unwrap();
+                proof.finish(&mut [&mut client]).unwrap();
+                drop(packet);
+                assert!(dropped.load(Ordering::Acquire));
+            }
+            done.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
+    }
+
+    #[test]
+    fn terminal_rank_drain_retains_owners_and_blocks_reopen_without_a_fence() {
+        struct Workspace(Arc<AtomicBool>);
+        impl Drop for Workspace {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        for execution_panics in [false, true] {
+            for drain in [Ok(()), Err(false), Err(true)] {
+                let hub = RankHub::default();
+                let contexts = [(1, 0)];
+                let geom = vec![geometry(64, &[("kv", 4096)], 4096)];
+                let dropped = Arc::new(AtomicBool::new(false));
+                let (finished, exit) = mpsc::channel();
+                let mut client = hub.attach_or_spawn(
+                    &contexts, geom.clone(), Layout::new(&geom).unwrap(), vec![None], &[], None,
+                    |rank, _, _, _, _, _, _, shared, gate| {
+                        let workspace = Workspace(dropped.clone());
+                        let finished = finished.clone();
+                        Ok(std::thread::spawn(move || {
+                            let _exit = WorkerExitGuard { worker: shared.clone() };
+                            let outcome = catch_unwind(AssertUnwindSafe(|| serve_rank_requests(
+                                rank, &shared, gate, workspace,
+                                |_, _, _, _, _| {
+                                    assert!(!execution_panics, "copy panic");
+                                    (Err(invalid("copy error")), 0)
+                                },
+                                |_| match drain {
+                                    Ok(()) => Ok(()),
+                                    Err(false) => Err(invalid("stream error")),
+                                    Err(true) => panic!("drain panic"),
+                                },
+                            )));
+                            drop(_exit);
+                            finished.send(outcome.is_err()).unwrap();
+                        }))
+                    },
+                ).unwrap();
+                let mut job = job_with(1, 0, Direction::In);
+                let window = flare_selene::codec_copy::Window::restore_pinned(0, Vec::new());
+                let request_owner = Arc::downgrade(&window);
+                job.codec = Some(window);
+                client.submit(job).unwrap();
+                let mut replies = Vec::new();
+                if drain.is_ok() {
+                    replies = poll_replies(&mut client, 1, Instant::now() + Duration::from_secs(3));
+                    assert!(replies[0].result.is_err());
+                    assert_eq!(client.in_flight(), 0);
+                    assert_eq!(client.ranks[0].outstanding, 0);
+                    assert_eq!(client.close().is_err(), execution_panics);
+                }
+                assert_eq!(exit.recv_timeout(Duration::from_secs(3)).unwrap(),
+                    execution_panics && drain.is_ok());
+                if drain.is_err() {
+                    client.poll(&mut replies);
+                    assert!(replies.is_empty());
+                    assert_eq!(client.in_flight(), 1);
+                    assert_eq!(client.ranks[0].outstanding, 1);
+                    for _ in 0..2 {
+                        assert!(client.close().unwrap_err().to_string().contains("undrained"));
+                    }
+                }
+                drop(client);
+                assert_eq!(dropped.load(Ordering::Acquire), drain.is_ok());
+                assert_eq!(request_owner.upgrade().is_some(), drain.is_err());
+                let mut spawned = false;
+                let reopen = hub.attach_or_spawn(
+                    &contexts, geom.clone(), Layout::new(&geom).unwrap(), vec![None], &[], None,
+                    |_, _, _, _, _, _, _, _, _| { spawned = true; Err(invalid("spawn control")) },
+                );
+                assert!(reopen.is_err());
+                assert_eq!(spawned, drain.is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn rank_hub_panic_delivers_terminal_errors_to_poll_and_non_final_close() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ReleaseOnDrop(Arc<AtomicBool>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let geom = vec![geometry(64, &[("kv", 8192)], 4096)];
+        let contexts = [(0x1000usize, 0i32)];
+        let hub = RankHub::default();
+
+        let blocker_entered = Arc::new(AtomicBool::new(false));
+        let blocker_release = Arc::new(AtomicBool::new(false));
+        let be = Arc::clone(&blocker_entered);
+        let br = Arc::clone(&blocker_release);
+
+        let mut memory = spawn_hub_client(
+            &hub,
+            &contexts,
+            &geom,
+            vec![None],
+            None,
+            move |_rank, job, _part, _dec, _gate, _pb, _rb| {
+                if job.id == JobId(500) {
+                    return (Err(invalid("simulated copy failure")), 0);
+                }
+                if job.id == JobId(600) {
+                    be.store(true, Ordering::Release);
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !br.load(Ordering::Acquire) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    return (Ok(()), 8192);
+                }
+                if job.id == JobId(666) {
+                    panic!("simulated worker panic");
+                }
+                (Ok(()), 8192)
+            },
+        )
+        .unwrap();
+        let mut disk = spawn_hub_client(
+            &hub,
+            &contexts,
+            &geom,
+            vec![None],
+            None,
+            |_, _, _, _, _, _, _| unreachable!("attaches to shared worker"),
+        )
+        .unwrap();
+        let _guard = ReleaseOnDrop(Arc::clone(&blocker_release));
+
+        // Part A: normal job error in disk does not poison memory.
+        disk.submit(job_with(500, 0, Direction::In)).unwrap();
+        memory.submit(job_with(1, 0, Direction::Out)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let d_rep = poll_replies(&mut disk, 1, deadline);
+        let m_rep = poll_replies(&mut memory, 1, deadline);
+        assert!(
+            d_rep[0]
+                .result
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("simulated copy failure")
+        );
+        assert!(m_rep[0].result.is_ok());
+
+        // Part B: park worker on JobId(600), assert BOTH disk's poison job and
+        // memory's queued job are accepted before releasing the blocker.
+        memory.submit(job_with(600, 0, Direction::Out)).unwrap();
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while !blocker_entered.load(Ordering::Acquire) {
+            assert!(Instant::now() < wait_deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        disk.submit(job_with(666, 0, Direction::In)).unwrap();
+        memory.submit(job_with(2, 0, Direction::Out)).unwrap();
+        blocker_release.store(true, Ordering::Release);
+
+        // Both clients observe terminal panic replies directly through poll()
+        // (zero stranded pending jobs).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mem_replies = poll_replies(&mut memory, 2, deadline);
+        assert!(
+            mem_replies
+                .iter()
+                .any(|r| r.id == JobId(600) && r.result.is_ok())
+        );
+        let mem_panic = mem_replies
+            .iter()
+            .find(|r| r.id == JobId(2))
+            .expect("queued sibling job must receive terminal error reply");
+        assert!(
+            mem_panic
+                .result
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("panicked")
+        );
+
+        // Non-final close() wakes immediately and reports panic even while memory stays open.
+        let started = Instant::now();
+        let disk_err = disk.close().unwrap_err().to_string();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "non-final close must not wait for CLOSE_TIMEOUT"
+        );
+        assert!(disk_err.contains("panicked"), "{disk_err}");
+
+        // Final close() also reports the panicked rank cleanly.
+        let mem_err = memory.close().unwrap_err().to_string();
+        assert!(mem_err.contains("panicked"), "{mem_err}");
+    }
+
+    #[test]
+    fn rank_hub_active_elapsed_excludes_sibling_queue_wait_and_copy_gate_wait() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ReleaseOnDrop(Arc<AtomicBool>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let geom = vec![geometry(64, &[("kv", 8192)], 4096)];
+        let contexts = [(0x1000usize, 0i32)];
+        let hub = RankHub::default();
+        let gate = Arc::new(crate::offload::CopyEngineGate::new());
+
+        let mem_started = Arc::new(AtomicBool::new(false));
+        let mem_release = Arc::new(AtomicBool::new(false));
+        let disk_before_gate = Arc::new(AtomicBool::new(false));
+        let ms = Arc::clone(&mem_started);
+        let mr = Arc::clone(&mem_release);
+        let dbg = Arc::clone(&disk_before_gate);
+        let mut memory = spawn_hub_client(
+            &hub,
+            &contexts,
+            &geom,
+            vec![None],
+            Some(Arc::clone(&gate)),
+            move |_rank, job, _part, _dec, timed_gate, _pb, _rb| {
+                if job.id == JobId(1) {
+                    ms.store(true, Ordering::Release);
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !mr.load(Ordering::Acquire) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    return (Ok(()), 8192);
+                }
+                dbg.store(true, Ordering::Release);
+                let _lease = timed_gate.unwrap().enter_offload_batch(offload_priority(job.direction)).unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+                (Ok(()), 8192)
+            },
+        )
+        .unwrap();
+        let mut disk = spawn_hub_client(
+            &hub,
+            &contexts,
+            &geom,
+            vec![None],
+            Some(Arc::clone(&gate)),
+            |_, _, _, _, _, _, _| unreachable!("attaches to shared worker"),
+        )
+        .unwrap();
+        let _guard = ReleaseOnDrop(Arc::clone(&mem_release));
+
+        // 1. Park memory on the shared worker, queue disk behind it, and hold for 80 ms
+        //    to force genuine sibling queue wait.
+        memory.submit(job_with(1, 0, Direction::Out)).unwrap();
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while !mem_started.load(Ordering::Acquire) {
+            assert!(Instant::now() < wait_deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let peer_guard = gate.enter_peer_graph().unwrap();
+        disk.submit(job_with(2, 0, Direction::In)).unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        mem_release.store(true, Ordering::Release);
+
+        // 2. Wait until disk actually dequeues and enters the CopyEngineGate wait,
+        //    then hold the peer lease another 80 ms before releasing.
+        while !disk_before_gate.load(Ordering::Acquire) {
+            assert!(Instant::now() < wait_deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        drop(peer_guard);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let _ = poll_replies(&mut memory, 1, deadline);
+        let disk_reply = &poll_replies(&mut disk, 1, deadline)[0];
+        assert!(disk_reply.result.is_ok());
+        assert!(
+            disk_reply.elapsed >= Duration::from_millis(140),
+            "expected >= 140 ms combined wait wall elapsed, got {:?}",
+            disk_reply.elapsed
+        );
+        let active = disk_reply.active_elapsed.expect("active_elapsed present");
+        assert!(
+            active < disk_reply.elapsed / 2,
+            "active_elapsed {:?} must exclude sibling queue wait and CopyEngineGate wait (wall {:?})",
+            active,
+            disk_reply.elapsed
+        );
+
+        disk.close().unwrap();
+        memory.close().unwrap();
+    }
+
+    #[test]
+    fn rank_hub_rejects_incompatible_geometry_codec_cubin_or_copy_gate_on_same_rank() {
+        use flare_selene::{geometry::CodecField, offload::KvCompression};
+
+        let geom_a = vec![geometry(64, &[("kv", 8192)], 4096)];
+        let geom_diff_size = vec![geometry(64, &[("kv", 16384)], 4096)];
+        let make_codec_geom = |placement| {
+            let mut g = geometry(64, &[("kv", 8192)], 4096);
+            g.placement = placement;
+            g.codec_fields = vec![
+                CodecField {
+                    buffer: "kv".to_owned(),
+                    offset: 0,
+                    length: 8192,
+                    encoding: 2,
+                },
+                CodecField {
+                    buffer: "state".to_owned(),
+                    offset: 0,
+                    length: 4096,
+                    encoding: 2,
+                },
+            ];
+            vec![g]
+        };
+        let geom_cpu_codec = make_codec_geom(KvCompression::Cpu);
+        let geom_gpu_codec = make_codec_geom(KvCompression::Gpu);
+
+        let contexts = [(0x1000usize, 0i32)];
+        let hub = RankHub::default();
+        let gate_a = Arc::new(crate::offload::CopyEngineGate::new());
+        let gate_b = Arc::new(crate::offload::CopyEngineGate::new());
+
+        let mut client_a = spawn_hub_client(
+            &hub,
+            &contexts,
+            &geom_a,
+            vec![None],
+            Some(Arc::clone(&gate_a)),
+            |_, _, _, _, _, _, _| (Ok(()), 8192),
+        )
+        .unwrap();
+
+        let err = spawn_hub_client(
+            &hub,
+            &contexts,
+            &geom_diff_size,
+            vec![None],
+            Some(Arc::clone(&gate_a)),
+            |_, _, _, _, _, _, _| (Ok(()), 0),
+        )
+        .err()
+        .expect("incompatible geometry must fail")
+        .to_string();
+        assert!(err.contains("incompatible cache geometries"), "{err}");
+
+        let err = spawn_hub_client(
+            &hub,
+            &contexts,
+            &geom_a,
+            vec![None],
+            None,
+            |_, _, _, _, _, _, _| (Ok(()), 0),
+        )
+        .err()
+        .expect("ungated vs gated mismatch must fail")
+        .to_string();
+        assert!(err.contains("incompatible cache geometries"), "{err}");
+
+        let err = spawn_hub_client(
+            &hub,
+            &contexts,
+            &geom_a,
+            vec![None],
+            Some(gate_b),
+            |_, _, _, _, _, _, _| (Ok(()), 0),
+        )
+        .err()
+        .expect("distinct CopyEngineGate mismatch must fail")
+        .to_string();
+        assert!(err.contains("incompatible cache geometries"), "{err}");
+
+        let err = spawn_hub_client(
+            &hub,
+            &contexts,
+            &geom_cpu_codec,
+            vec![None],
+            Some(Arc::clone(&gate_a)),
+            |_, _, _, _, _, _, _| (Ok(()), 0),
+        )
+        .err()
+        .expect("codec mismatch must fail")
+        .to_string();
+        assert!(err.contains("incompatible cache geometries"), "{err}");
+
+        client_a.submit(job_with(1, 0, Direction::In)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(poll_replies(&mut client_a, 1, deadline).len(), 1);
+        client_a.close().unwrap();
+
+        // GPU codec cubin validation: identical cubin bytes share; differing or missing cubin fails closed.
+        let cubin_a = vec![Arc::new(vec![1u8, 2, 3, 4])];
+        let cubin_a_copy = vec![Arc::new(vec![1u8, 2, 3, 4])];
+        let cubin_b = vec![Arc::new(vec![9u8, 8, 7, 6])];
+        let mut gpu_a = spawn_hub_client_with_cubins(
+            &hub,
+            &contexts,
+            &geom_gpu_codec,
+            vec![None],
+            &cubin_a,
+            None,
+            |_, _, _, _, _, _, _| (Ok(()), 8192),
+        )
+        .unwrap();
+        let mut gpu_same = spawn_hub_client_with_cubins(
+            &hub,
+            &contexts,
+            &geom_gpu_codec,
+            vec![None],
+            &cubin_a_copy,
+            None,
+            |_, _, _, _, _, _, _| unreachable!("identical cubin attaches to shared worker"),
+        )
+        .unwrap();
+        let err = spawn_hub_client_with_cubins(
+            &hub,
+            &contexts,
+            &geom_gpu_codec,
+            vec![None],
+            &cubin_b,
+            None,
+            |_, _, _, _, _, _, _| (Ok(()), 0),
+        )
+        .err()
+        .expect("different cubin must fail")
+        .to_string();
+        assert!(err.contains("codec modules"), "{err}");
+        let err = spawn_hub_client_with_cubins(
+            &hub,
+            &contexts,
+            &geom_gpu_codec,
+            vec![None],
+            &[],
+            None,
+            |_, _, _, _, _, _, _| (Ok(()), 0),
+        )
+        .err()
+        .expect("missing cubin must fail")
+        .to_string();
+        assert!(err.contains("codec modules"), "{err}");
+        gpu_same.close().unwrap();
+        gpu_a.close().unwrap();
+    }
+
+    #[test]
+    fn rank_hub_partial_startup_failure_rolls_back_earlier_ranks_cleanly() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let rank_geom = geometry(64, &[("kv", 8192)], 4096);
+        let geom = vec![rank_geom.clone(), rank_geom];
+        let contexts = [(0x1000usize, 0i32), (0x2000usize, 1i32)];
+        let hub = RankHub::default();
+        let exits = Arc::new(AtomicUsize::new(0));
+
+        // Case 1: rank 0 spawns fresh and rank 1 fails -> rank 0 worker shuts down & joins.
+        let layout = Layout::new(&geom).unwrap();
+        let ex1 = Arc::clone(&exits);
+        let err = hub
+            .attach_or_spawn(
+                &contexts,
+                geom.clone(),
+                layout,
+                vec![None, None],
+                &[],
+                None,
+                |rank, _ctx, _dev, _g, _l, _hc, _cubin, shared, gate| {
+                    if rank == 1 {
+                        return Err(invalid("rank 1 init failed"));
+                    }
+                    let ex = Arc::clone(&ex1);
+                    Ok(std::thread::spawn(move || {
+                        let _exit = WorkerExitGuard {
+                            worker: Arc::clone(&shared),
+                        };
+                        serve_rank_requests(
+                            rank,
+                            &shared,
+                            gate,
+                            (),
+                            |_, _, _, _, _| (Ok(()), 8192),
+                            |_| Ok(()),
+                        );
+                        ex.fetch_add(1, Ordering::AcqRel);
+                    }))
+                },
+            )
+            .err()
+            .expect("rank 1 failure must bubble up")
+            .to_string();
+        assert!(err.contains("rank 1 init failed"), "{err}");
+        assert_eq!(exits.load(Ordering::Acquire), 1);
+
+        // Case 2: rank 0 already has a live client, second client attaches rank 0 and
+        // fails on rank 1 -> existing client's active_clients count rolls back cleanly.
+        let ex2 = Arc::clone(&exits);
+        let layout_one = Layout::new(&geom[..1]).unwrap();
+        let mut live_rank0 = hub
+            .attach_or_spawn(
+                &contexts[..1],
+                geom[..1].to_vec(),
+                layout_one,
+                vec![None],
+                &[],
+                None,
+                |rank, _ctx, _dev, _g, _l, _hc, _cubin, shared, gate| {
+                    let ex = Arc::clone(&ex2);
+                    Ok(std::thread::spawn(move || {
+                        let _exit = WorkerExitGuard {
+                            worker: Arc::clone(&shared),
+                        };
+                        serve_rank_requests(
+                            rank,
+                            &shared,
+                            gate,
+                            (),
+                            |_, _, _, _, _| (Ok(()), 8192),
+                            |_| Ok(()),
+                        );
+                        ex.fetch_add(1, Ordering::AcqRel);
+                    }))
+                },
+            )
+            .unwrap();
+
+        let layout_two = Layout::new(&geom).unwrap();
+        let err = hub
+            .attach_or_spawn(
+                &contexts,
+                geom.clone(),
+                layout_two,
+                vec![None, None],
+                &[],
+                None,
+                |rank, _ctx, _dev, _g, _l, _hc, _cubin, _shared, _gate| {
+                    if rank == 1 {
+                        return Err(invalid("rank 1 second init failed"));
+                    }
+                    unreachable!("rank 0 attaches to existing live worker")
+                },
+            )
+            .err()
+            .expect("rank 1 failure must bubble up")
+            .to_string();
+        assert!(err.contains("rank 1 second init failed"), "{err}");
+        assert_eq!(exits.load(Ordering::Acquire), 1);
+        live_rank0.close().unwrap();
+        assert_eq!(exits.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn rank_hub_reopen_after_panic_replaces_exited_worker_while_old_client_retained() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct ReleaseOnDrop(Arc<AtomicBool>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let geom = vec![geometry(64, &[("kv", 8192)], 4096)];
+        let contexts = [(0x1000usize, 0i32)];
+        let hub = Arc::new(RankHub::default());
+        let spawns = Arc::new(AtomicUsize::new(0));
+
+        // Park panic unwind inside a resource Drop guard (after `panicked=true`
+        // and before `WorkerExitGuard` sets `worker_exited=true`) to verify a
+        // concurrent reopen waits for teardown instead of attaching to the doomed worker.
+        let unwind_entered = Arc::new(AtomicBool::new(false));
+        let unwind_release = Arc::new(AtomicBool::new(false));
+        let _release_guard = ReleaseOnDrop(Arc::clone(&unwind_release));
+
+        fn spawn_client(
+            hub: &RankHub,
+            contexts: &[(usize, i32)],
+            geom: &[CacheGeometry],
+            sp: &Arc<AtomicUsize>,
+            panic_on_666: bool,
+            park_unwind: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
+        ) -> Transfers {
+            let layout = Layout::new(geom).unwrap();
+            let sp = Arc::clone(sp);
+            hub.attach_or_spawn(
+                contexts,
+                geom.to_vec(),
+                layout,
+                vec![None],
+                &[],
+                None,
+                |rank, _ctx, _dev, _g, _l, _hc, _cubin, shared, gate| {
+                    sp.fetch_add(1, Ordering::AcqRel);
+                    let park_unwind = park_unwind.clone();
+                    Ok(std::thread::spawn(move || {
+                        struct UnwindPark(Option<(Arc<AtomicBool>, Arc<AtomicBool>)>);
+                        impl Drop for UnwindPark {
+                            fn drop(&mut self) {
+                                if let Some((entered, release)) = &self.0 {
+                                    entered.store(true, Ordering::Release);
+                                    let deadline = Instant::now() + Duration::from_secs(5);
+                                    while !release.load(Ordering::Acquire)
+                                        && Instant::now() < deadline
+                                    {
+                                        std::thread::sleep(Duration::from_millis(1));
+                                    }
+                                }
+                            }
+                        }
+                        let _exit = WorkerExitGuard {
+                            worker: Arc::clone(&shared),
+                        };
+                        let _resource = UnwindPark(park_unwind);
+                        serve_rank_requests(
+                            rank,
+                            &shared,
+                            gate,
+                            (),
+                            |_, job, _part, _dec, _gate| {
+                                if panic_on_666 && job.id == JobId(666) {
+                                    panic!("forced worker panic");
+                                }
+                                (Ok(()), 8192)
+                            },
+                            |_| Ok(()),
+                        );
+                    }))
+                },
+            )
+            .unwrap()
+        }
+
+        // Case 1: Reopen during the mid-unwind panic window (panicked=true, worker_exited=false)
+        // must wait for resource teardown, then replace the exited slot with a healthy worker.
+        let mut old_client = spawn_client(
+            &hub,
+            &contexts,
+            &geom,
+            &spawns,
+            true,
+            Some((Arc::clone(&unwind_entered), Arc::clone(&unwind_release))),
+        );
+        let old_worker = Arc::clone(old_client.ranks[0].worker.as_ref().unwrap());
+        old_client.submit(job_with(666, 0, Direction::In)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let rep = poll_replies(&mut old_client, 1, deadline);
+        assert!(
+            rep[0]
+                .result
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("panicked")
+        );
+        while !unwind_entered.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(old_worker.panicked.load(Ordering::Acquire));
+        assert!(!old_worker.state.lock().unwrap().worker_exited);
+
+        let reopened_done = Arc::new(AtomicBool::new(false));
+        let rd = Arc::clone(&reopened_done);
+        let hub2 = Arc::clone(&hub);
+        let sp2 = Arc::clone(&spawns);
+        let geom2 = geom.clone();
+        let reopener = std::thread::spawn(move || {
+            let client = spawn_client(&hub2, &contexts, &geom2, &sp2, false, None);
+            rd.store(true, Ordering::Release);
+            client
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            !reopened_done.load(Ordering::Acquire),
+            "reopen must wait for unwinding panicked worker to drop resources"
+        );
+
+        // Release unwind teardown while `old_client` remains retained: reopener must
+        // replace the exited slot atomically without spinning and get a fresh worker.
+        unwind_release.store(true, Ordering::Release);
+        let mut replacement = reopener.join().unwrap();
+        assert_eq!(spawns.load(Ordering::Acquire), 2);
+        replacement.submit(job_with(1, 0, Direction::In)).unwrap();
+        let rep = poll_replies(&mut replacement, 1, deadline);
+        assert!(rep[0].result.is_ok());
+
+        // Case 2: Reopen after `worker_exited=true` (while `old_client` is still retained)
+        // attaches to the healthy replacement worker without touching the exited one.
+        let mut sibling = spawn_client(&hub, &contexts, &geom, &spawns, false, None);
+        assert_eq!(spawns.load(Ordering::Acquire), 2);
+        sibling.submit(job_with(2, 0, Direction::In)).unwrap();
+        assert!(poll_replies(&mut sibling, 1, deadline)[0].result.is_ok());
+
+        // Old client still fails closed on submit and reports the panic on close.
+        let err = old_client
+            .submit(job_with(3, 0, Direction::Out))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("has stopped"), "{err}");
+        let old_close = old_client.close().unwrap_err().to_string();
+        assert!(old_close.contains("panicked"), "{old_close}");
+
+        sibling.close().unwrap();
+        replacement.close().unwrap();
+    }
 }
 
 pub(crate) struct Copiers {
     gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
     shared_gpu: codec::SharedGpuCodecs,
     copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
+    hub: std::sync::Arc<RankHub>,
 }
 
 impl Copiers {
@@ -3515,22 +6296,33 @@ impl Copiers {
         Self::with_gate(gpu_cubins, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn with_gate(
         gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
         copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
     ) -> Self {
-        Self::with_shared_gpu_codecs(gpu_cubins, Default::default(), copy_gate)
+        Self::with_gate_and_hub(gpu_cubins, copy_gate, Default::default())
     }
 
-    pub(crate) fn with_shared_gpu_codecs(
+    pub(crate) fn with_gate_and_hub(
+        gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
+        copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
+        hub: std::sync::Arc<RankHub>,
+    ) -> Self {
+        Self::with_shared_gpu_codecs_and_hub(gpu_cubins, Default::default(), copy_gate, hub)
+    }
+
+    pub(crate) fn with_shared_gpu_codecs_and_hub(
         gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
         shared_gpu: codec::SharedGpuCodecs,
         copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
+        hub: std::sync::Arc<RankHub>,
     ) -> Self {
         Self {
             gpu_cubins,
             shared_gpu,
             copy_gate,
+            hub,
         }
     }
 
@@ -3546,6 +6338,7 @@ impl Copiers {
             None => vec![None; contexts.len()],
         };
         Transfers::start_parts(
+            &self.hub,
             contexts,
             geometry,
             layout,
