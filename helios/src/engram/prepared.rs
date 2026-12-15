@@ -314,11 +314,13 @@ impl PreparedTables {
             }
         }
         let stats = Arc::new(super::Stats::default());
+        let numa_node = crate::numa::device_numa_node(manifest.device);
         let readers = self
             .data
             .iter()
             .map(|(weights, scales)| {
                 reader::Reader::resident(weights.clone(), scales.clone(), stats.clone())
+                    .with_numa_node(numa_node)
             })
             .collect();
         Ok(Binding {
@@ -330,6 +332,7 @@ impl PreparedTables {
                 manifest.context,
                 manifest.device,
                 stats,
+                numa_node,
                 None,
                 false,
             )?,

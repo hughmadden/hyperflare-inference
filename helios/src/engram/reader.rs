@@ -560,6 +560,7 @@ fn has_resident_seals(seals: i32) -> bool {
 
 impl Resident {
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn load_plane_cancel(
         files: &[Arc<File>],
         plane: &Plane,
@@ -569,6 +570,31 @@ impl Resident {
         progress_phase: Option<&Phase>,
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Self> {
+        Self::load_plane_cancel_on_node(
+            files,
+            plane,
+            thp,
+            readers,
+            budget,
+            progress_phase,
+            progress_bytes,
+            cancel,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn load_plane_cancel_on_node(
+        files: &[Arc<File>],
+        plane: &Plane,
+        thp: ThpAdvice,
+        readers: usize,
+        budget: Option<&LoaderBudget>,
+        progress_phase: Option<&Phase>,
+        progress_bytes: Option<&std::sync::atomic::AtomicU64>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        numa_node: Option<u32>,
     ) -> Result<Self> {
         let readers = readers.clamp(1, MAX_LOAD_READERS);
         let fill = |address: usize, extent: usize, required: usize| -> Result<()> {
@@ -584,6 +610,7 @@ impl Resident {
                     progress_phase,
                     progress_bytes,
                     cancel,
+                    numa_node,
                 )
             } else {
                 Self::read_multi_segment(
@@ -595,10 +622,11 @@ impl Resident {
                     progress_phase,
                     progress_bytes,
                     cancel,
+                    numa_node,
                 )
             }
         };
-        Self::initialize_private(plane, thp, fill)
+        Self::initialize_private_on_node(plane, thp, numa_node, fill)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -611,6 +639,7 @@ impl Resident {
         progress_phase: Option<&Phase>,
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
+        numa_node: Option<u32>,
     ) -> Result<()> {
         let readers = readers.clamp(1, MAX_LOAD_READERS);
         let mut destination = 0usize;
@@ -689,7 +718,13 @@ impl Resident {
                         workers.push(
                             std::thread::Builder::new()
                                 .name(format!("flare-table-loader-{reader}"))
-                                .spawn_scoped(scope, move || run_worker(reader))
+                                .spawn_scoped(scope, move || {
+                                    crate::numa::pin_current_thread(
+                                        numa_node,
+                                        "flare-table-loader",
+                                    );
+                                    run_worker(reader)
+                                })
                                 .map_err(|e| format!("start resident Engram loader: {e}"))?,
                         );
                     }
@@ -746,6 +781,7 @@ impl Resident {
                 None,
                 None,
                 None,
+                None,
             )
         })
     }
@@ -762,6 +798,7 @@ impl Resident {
         progress_phase: Option<&Phase>,
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
+        numa_node: Option<u32>,
     ) -> Result<()> {
         let skip = (seg_offset % BLOCK as u64) as usize;
         let offset = seg_offset - skip as u64;
@@ -809,7 +846,10 @@ impl Resident {
                 workers.push(
                     std::thread::Builder::new()
                         .name(format!("flare-table-loader-{reader}"))
-                        .spawn_scoped(scope, move || run_worker(reader))
+                        .spawn_scoped(scope, move || {
+                            crate::numa::pin_current_thread(numa_node, "flare-table-loader");
+                            run_worker(reader)
+                        })
                         .map_err(|e| format!("start resident Engram loader: {e}"))?,
                 );
             }
@@ -892,13 +932,22 @@ impl Resident {
         Self::initialize_with_backing(plane, thp, false, fill)
     }
 
-    /// Initialize a process-private resident plane backed by anonymous memory honoring `thp`.
-    fn initialize_private(
+    /// Initialize a process-private resident plane backed by anonymous memory honoring `thp`
+    /// and preferring `numa_node` when not backed by interleaved explicit 2 MiB HugeTLB pages.
+    fn initialize_private_on_node(
         plane: &Plane,
         thp: ThpAdvice,
+        numa_node: Option<u32>,
         fill: impl FnOnce(usize, usize, usize) -> Result<()>,
     ) -> Result<Self> {
-        Self::initialize_with_backing(plane, thp, true, fill)
+        Self::initialize_with_backing_and_hugetlb_on_node(
+            plane,
+            thp,
+            true,
+            crate::os::host_hugetlb_enabled(),
+            numa_node,
+            fill,
+        )
     }
 
     fn initialize_with_backing(
@@ -907,15 +956,17 @@ impl Resident {
         private: bool,
         fill: impl FnOnce(usize, usize, usize) -> Result<()>,
     ) -> Result<Self> {
-        Self::initialize_with_backing_and_hugetlb(
+        Self::initialize_with_backing_and_hugetlb_on_node(
             plane,
             thp,
             private,
             crate::os::host_hugetlb_enabled(),
+            None,
             fill,
         )
     }
 
+    #[cfg(test)]
     fn initialize_with_backing_and_hugetlb(
         plane: &Plane,
         thp: ThpAdvice,
@@ -923,8 +974,26 @@ impl Resident {
         use_hugetlb: bool,
         fill: impl FnOnce(usize, usize, usize) -> Result<()>,
     ) -> Result<Self> {
+        Self::initialize_with_backing_and_hugetlb_on_node(
+            plane,
+            thp,
+            private,
+            use_hugetlb,
+            None,
+            fill,
+        )
+    }
+
+    fn initialize_with_backing_and_hugetlb_on_node(
+        plane: &Plane,
+        thp: ThpAdvice,
+        private: bool,
+        use_hugetlb: bool,
+        numa_node: Option<u32>,
+        fill: impl FnOnce(usize, usize, usize) -> Result<()>,
+    ) -> Result<Self> {
         #[cfg(windows)]
-        let _ = (thp, private, use_hugetlb);
+        let _ = (thp, private, use_hugetlb, numa_node);
         let skip = plane.resident_skip();
         let required = skip
             .checked_add(plane.nbytes)
@@ -957,6 +1026,12 @@ impl Resident {
         };
         #[cfg(unix)]
         let address = storage.address;
+        // Preserve `MPOL_INTERLEAVE` on explicit 2 MiB HugeTLB mappings created by
+        // `try_map_hugetlb_2mb`; bind standard anonymous/memfd mappings to `numa_node`.
+        #[cfg(unix)]
+        if !storage.is_hugetlb() {
+            crate::numa::bind_memory_preferred(address, extent, numa_node);
+        }
         #[cfg(windows)]
         let storage = Aligned::new(extent)?;
         #[cfg(windows)]
@@ -1338,6 +1413,7 @@ pub(crate) struct DiskReader {
     batch_groups: Vec<(usize, usize)>,
     batch_scratch: Vec<u8>,
     stats: Arc<Stats>,
+    numa_node: Option<u32>,
 }
 
 // Accumulate locally so timing does not add atomic operations to each completion.
@@ -1400,6 +1476,7 @@ impl DiskReader {
             batch_groups: Vec::new(),
             batch_scratch: Vec::new(),
             stats,
+            numa_node: None,
         })
     }
 
@@ -1469,6 +1546,7 @@ impl DiskReader {
                         ids,
                         &mut output[base..],
                         default_gather_threads(),
+                        self.numa_node,
                         priority,
                         preemptible,
                     );
@@ -1534,6 +1612,7 @@ impl DiskReader {
             if let Some((active_lanes, chunk)) = lane_fanout(self.reads.len(), self.lanes.len()) {
                 let fragments = &self.fragments;
                 let stats = &self.stats;
+                let numa_node = self.numa_node;
                 std::thread::scope(|scope| {
                     let (local, helpers) = self.lanes[..active_lanes].split_first_mut().unwrap();
                     let mut jobs = self.reads.chunks(chunk);
@@ -1544,7 +1623,12 @@ impl DiskReader {
                             std::thread::Builder::new()
                                 .name(format!("flare-table-io-{}", index + 1))
                                 .spawn_scoped(scope, move || {
-                                    crate::os::unpin_current_thread();
+                                    if !crate::numa::pin_current_thread(
+                                        numa_node,
+                                        "flare-table-io",
+                                    ) {
+                                        crate::os::unpin_current_thread();
+                                    }
                                     lane.gather(reads, fragments, output, stats)
                                 })
                                 .map_err(|e| format!("start embedding read worker: {e}"))?,
@@ -1712,6 +1796,7 @@ fn copy_cached_hits(
     weights: usize,
     scales: usize,
     total_rows: usize,
+    numa_node: Option<u32>,
 ) {
     let scale_base = total_rows * weights;
     let output_base = output.as_mut_ptr() as usize;
@@ -1726,7 +1811,9 @@ fn copy_cached_hits(
         let first = parts.next().unwrap_or(&[]);
         for part in parts {
             scope.spawn(move || {
-                crate::os::unpin_current_thread();
+                if !crate::numa::pin_current_thread(numa_node, "flare-engram-cache-gather") {
+                    crate::os::unpin_current_thread();
+                }
                 copy_cached_hits_slice(part, requests, output_base, scale_base, weights, scales);
             });
         }
@@ -1859,6 +1946,7 @@ impl CachedReader {
             weights,
             scales,
             ids.len(),
+            self.disk.numa_node,
         );
         self.disk.stats.hits.fetch_add(hits, Ordering::Relaxed);
         self.disk
@@ -2299,10 +2387,42 @@ impl Drop for GatherPool {
 impl GatherPool {
     fn global() -> &'static Self {
         static POOL: std::sync::OnceLock<GatherPool> = std::sync::OnceLock::new();
-        POOL.get_or_init(|| Self::new_with_workers(default_gather_threads().saturating_sub(1)))
+        POOL.get_or_init(|| {
+            Self::new_with_workers(default_gather_threads().saturating_sub(1), None)
+        })
     }
 
-    fn new_with_workers(workers: usize) -> Self {
+    fn for_node(numa_node: Option<u32>) -> &'static Self {
+        #[cfg(target_os = "linux")]
+        if let Some(node) = numa_node
+            && crate::numa::is_strict_numa_subset(node)
+        {
+            use std::collections::BTreeMap;
+            use std::sync::{Mutex, OnceLock};
+
+            static NODE_POOLS: OnceLock<Mutex<BTreeMap<u32, &'static GatherPool>>> =
+                OnceLock::new();
+            let pools = NODE_POOLS.get_or_init(|| Mutex::new(BTreeMap::new()));
+            {
+                let guard = pools.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(&pool) = guard.get(&node) {
+                    return pool;
+                }
+            }
+            let workers = crate::numa::domain_cpu_count(Some(node))
+                .clamp(1, MAX_GATHER_THREADS)
+                .saturating_sub(1);
+            let mut guard = pools.lock().unwrap_or_else(|e| e.into_inner());
+            return *guard
+                .entry(node)
+                .or_insert_with(|| Box::leak(Box::new(Self::new_with_workers(workers, Some(node)))));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = numa_node;
+        Self::global()
+    }
+
+    fn new_with_workers(workers: usize, numa_node: Option<u32>) -> Self {
         let shared = Arc::new(GatherShared {
             job: std::sync::Mutex::new(GatherJob {
                 data: std::ptr::null(),
@@ -2328,9 +2448,14 @@ impl GatherPool {
             let worker_id = handles.len();
             let s = shared.clone();
             if let Ok(handle) = std::thread::Builder::new()
-                .name(format!("flare-gather-{}", worker_id + 1))
+                .name(match numa_node {
+                    Some(node) => format!("flare-gather-n{node}-{}", worker_id + 1),
+                    None => format!("flare-gather-{}", worker_id + 1),
+                })
                 .spawn(move || {
-                    crate::os::unpin_current_thread();
+                    if !crate::numa::pin_current_thread(numa_node, "flare-gather") {
+                        crate::os::unpin_current_thread();
+                    }
                     let mut seen = 0u64;
                     loop {
                         let (
@@ -2750,12 +2875,14 @@ fn gather_resident_slice(data: &[u8], row_bytes: usize, ids: &[i64], output: &mu
     copy_rows(data, row_bytes, ids, output);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn gather_resident_with_priority(
     data: &Resident,
     row_bytes: usize,
     ids: &[i64],
     output: &mut [u8],
     max_threads: usize,
+    numa_node: Option<u32>,
     priority: GatherPriority,
     preemptible: bool,
 ) {
@@ -2763,7 +2890,8 @@ fn gather_resident_with_priority(
     let output = &mut output[..ids.len() * row_bytes];
     let threads = gather_threads(output.len(), max_threads);
     if threads > 1 {
-        GatherPool::global().run(data, row_bytes, ids, output, threads, priority, preemptible);
+        GatherPool::for_node(numa_node)
+            .run(data, row_bytes, ids, output, threads, priority, preemptible);
         return;
     }
     copy_rows(data, row_bytes, ids, output);
@@ -2779,12 +2907,13 @@ fn gather_resident_pair_slices(
     out_weights: &mut [u8],
     out_scales: &mut [u8],
     max_threads: usize,
+    numa_node: Option<u32>,
     priority: GatherPriority,
     preemptible: bool,
 ) {
     let threads = gather_threads(out_weights.len() + out_scales.len(), max_threads);
     if threads > 1 {
-        GatherPool::global().run_fused(
+        GatherPool::for_node(numa_node).run_fused(
             weights.bytes(),
             weight_row_bytes,
             scales.bytes(),
@@ -2818,6 +2947,7 @@ fn gather_resident_pair(
     ids: &[i64],
     output: &mut [u8],
     max_threads: usize,
+    numa_node: Option<u32>,
     priority: GatherPriority,
     preemptible: bool,
 ) {
@@ -2834,6 +2964,7 @@ fn gather_resident_pair(
         out_weights,
         out_scales,
         max_threads,
+        numa_node,
         priority,
         preemptible,
     );
@@ -2855,6 +2986,7 @@ pub(crate) struct Reader {
     data: Data,
     stats: Arc<Stats>,
     gather_threads: usize,
+    numa_node: Option<u32>,
     priority_layer: u32,
     preemptible: bool,
 }
@@ -2908,6 +3040,7 @@ impl Reader {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -2940,11 +3073,12 @@ impl Reader {
             None,
             None,
             None,
+            None,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn from_files_with_progress_cancel(
+    pub(super) fn from_files_with_progress_cancel_on_node(
         files: &[Arc<File>],
         planes: &Planes,
         resident: bool,
@@ -2959,6 +3093,7 @@ impl Reader {
         progress_phase: Option<&Phase>,
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
+        numa_node: Option<u32>,
     ) -> Result<Self> {
         Self::from_files_impl(
             files,
@@ -2976,6 +3111,7 @@ impl Reader {
             progress_phase,
             progress_bytes,
             cancel,
+            numa_node,
         )
     }
 
@@ -2996,6 +3132,7 @@ impl Reader {
         progress_phase: Option<&Phase>,
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
+        numa_node: Option<u32>,
     ) -> Result<Self> {
         if resident && cache_bytes != 0 {
             return Err("embedding row cache requires disk table storage".into());
@@ -3018,7 +3155,8 @@ impl Reader {
                         let scale_handle = std::thread::Builder::new()
                             .name("flare-table-scales".into())
                             .spawn_scoped(scope, move || {
-                                Resident::load_plane_cancel(
+                                crate::numa::pin_current_thread(numa_node, "flare-table-scales");
+                                Resident::load_plane_cancel_on_node(
                                     files,
                                     scale_plane,
                                     thp,
@@ -3027,10 +3165,11 @@ impl Reader {
                                     progress_phase,
                                     progress_bytes,
                                     cancel,
+                                    numa_node,
                                 )
                             })
                             .map_err(|e| format!("start resident Engram scales loader: {e}"))?;
-                        let weights = Resident::load_plane_cancel(
+                        let weights = Resident::load_plane_cancel_on_node(
                             files,
                             &planes.weights,
                             thp,
@@ -3039,6 +3178,7 @@ impl Reader {
                             progress_phase,
                             progress_bytes,
                             cancel,
+                            numa_node,
                         );
                         let scales = scale_handle
                             .join()
@@ -3047,7 +3187,7 @@ impl Reader {
                     })?;
                 Data::Ram(Arc::new(weights), Some(Arc::new(scales)))
             } else {
-                let weights = Resident::load_plane_cancel(
+                let weights = Resident::load_plane_cancel_on_node(
                     files,
                     &planes.weights,
                     thp,
@@ -3056,15 +3196,17 @@ impl Reader {
                     progress_phase,
                     progress_bytes,
                     cancel,
+                    numa_node,
                 )?;
                 Data::Ram(Arc::new(weights), None)
             }
         } else {
             let mut disk =
                 DiskReader::from_files_with_depth(files, stats.clone(), workers, total_depth)?;
+            disk.numa_node = numa_node;
             if resident_scales {
                 if let Some(scale_plane) = &planes.scales {
-                    disk.resident_scales = Some(Resident::load_plane_cancel(
+                    disk.resident_scales = Some(Resident::load_plane_cancel_on_node(
                         files,
                         scale_plane,
                         thp,
@@ -3073,6 +3215,7 @@ impl Reader {
                         progress_phase,
                         progress_bytes,
                         cancel,
+                        numa_node,
                     )?);
                     stats.resident_scale_bytes.fetch_add(
                         scale_plane.resident_bytes()? as u64,
@@ -3096,6 +3239,7 @@ impl Reader {
             data,
             stats,
             gather_threads: default_gather_threads(),
+            numa_node,
             priority_layer: 0,
             preemptible: false,
         })
@@ -3103,6 +3247,16 @@ impl Reader {
 
     pub fn with_gather_threads(mut self, threads: usize) -> Self {
         self.gather_threads = threads.max(1);
+        self
+    }
+
+    pub(super) fn with_numa_node(mut self, numa_node: Option<u32>) -> Self {
+        self.numa_node = numa_node;
+        match &mut self.data {
+            Data::Disk(disk) => disk.numa_node = numa_node,
+            Data::Cached(cached) => cached.disk.numa_node = numa_node,
+            Data::Ram(_, _) => {}
+        }
         self
     }
 
@@ -3132,6 +3286,7 @@ impl Reader {
             data: Data::Ram(weights, scales),
             stats,
             gather_threads: default_gather_threads(),
+            numa_node: None,
             priority_layer: 0,
             preemptible: false,
         }
@@ -3238,6 +3393,7 @@ impl Reader {
                         ids,
                         output,
                         self.gather_threads,
+                        self.numa_node,
                         priority,
                         self.preemptible,
                     );
@@ -3248,6 +3404,7 @@ impl Reader {
                         ids,
                         output,
                         self.gather_threads,
+                        self.numa_node,
                         priority,
                         self.preemptible,
                     );
@@ -3305,6 +3462,7 @@ impl Reader {
                     out_weights,
                     out_s,
                     self.gather_threads,
+                    self.numa_node,
                     priority,
                     self.preemptible,
                 );
@@ -3316,6 +3474,7 @@ impl Reader {
                     ids,
                     out_weights,
                     self.gather_threads,
+                    self.numa_node,
                     priority,
                     self.preemptible,
                 );
@@ -3510,6 +3669,7 @@ impl Reader {
                                 out.weights,
                                 out_s,
                                 self.gather_threads,
+                                self.numa_node,
                                 priority,
                                 self.preemptible,
                             );
@@ -3521,6 +3681,7 @@ impl Reader {
                                 ids,
                                 out.weights,
                                 self.gather_threads,
+                                self.numa_node,
                                 priority,
                                 self.preemptible,
                             );
@@ -5113,5 +5274,63 @@ mod tests {
             crate::os::host_mapping_len(base_addr, unrounded_extent),
             unrounded_extent
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn numa_reader_loading_and_gathering_fail_soft_and_preserve_data() {
+        let rows = 512usize;
+        let row_bytes = 256usize;
+        let scale_bytes = 16usize;
+        let payload: Vec<u8> = (0..rows * (row_bytes + scale_bytes))
+            .map(|i| ((i * 29 + 3) & 0xff) as u8)
+            .collect();
+        let file_guard = TempFileGuard::new("helios-engram-numa-reader", &payload);
+        let file = Arc::new(open_file(&file_guard.0).unwrap());
+        let planes = Planes::two(
+            Plane::single(0, 0, rows * row_bytes, row_bytes),
+            Plane::single(0, (rows * row_bytes) as u64, rows * scale_bytes, scale_bytes),
+        );
+        let ids: Vec<i64> = (0..rows).map(|i| if i % 19 == 0 { -1 } else { i as i64 }).collect();
+        let mut expected = vec![0u8; rows * (row_bytes + scale_bytes)];
+        for (slot, &id) in ids.iter().enumerate() {
+            if id >= 0 {
+                let r = id as usize;
+                expected[slot * row_bytes..(slot + 1) * row_bytes]
+                    .copy_from_slice(&payload[r * row_bytes..(r + 1) * row_bytes]);
+                let s_src = rows * row_bytes + r * scale_bytes;
+                let s_dst = rows * row_bytes + slot * scale_bytes;
+                expected[s_dst..s_dst + scale_bytes]
+                    .copy_from_slice(&payload[s_src..s_src + scale_bytes]);
+            }
+        }
+        // Test None, node 0, and non-existent u32::MAX (fail-soft) across RAM and cached disk.
+        for numa_node in [None, Some(0), Some(u32::MAX)] {
+            for (resident, cache_bytes) in [(true, 0), (false, 4 << 20)] {
+                let mut reader = Reader::from_files_with_progress_cancel_on_node(
+                    std::slice::from_ref(&file),
+                    &planes,
+                    resident,
+                    cache_bytes,
+                    ids.len(),
+                    Arc::default(),
+                    2,
+                    false,
+                    ThpAdvice::Default,
+                    2,
+                    None,
+                    None,
+                    None,
+                    None,
+                    numa_node,
+                )
+                .unwrap()
+                .with_gather_threads(4)
+                .with_numa_node(numa_node);
+                let mut out = vec![0x5Au8; expected.len()];
+                reader.gather(&planes, &ids, &mut out).unwrap();
+                assert_eq!(out, expected);
+            }
+        }
     }
 }

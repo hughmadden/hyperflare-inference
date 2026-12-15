@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-use std::{marker::PhantomData, rc::Rc, time::Instant};
+use std::{collections::HashMap, marker::PhantomData, rc::Rc, time::Instant};
 
 use crate::{
     Error, ExecutionError, Failure, Result, Shutdown,
@@ -554,23 +554,30 @@ impl ReadbackCopyBatch {
 }
 
 struct InputCopyBatches {
+    #[cfg_attr(not(test), allow(dead_code))]
     destinations: Vec<u64>,
+    #[cfg_attr(not(test), allow(dead_code))]
     sources: Vec<u64>,
+    #[cfg_attr(not(test), allow(dead_code))]
     sizes: Vec<usize>,
+    #[cfg_attr(not(test), allow(dead_code))]
     bytes: usize,
+    coalesced: Vec<ResolvedUpload>,
 }
 
 impl InputCopyBatches {
     fn new(capacity: usize) -> Self {
-        let capacity = capacity.min(BATCH_ENTRIES);
+        let batch_capacity = capacity.min(BATCH_ENTRIES);
         Self {
-            destinations: Vec::with_capacity(capacity),
-            sources: Vec::with_capacity(capacity),
-            sizes: Vec::with_capacity(capacity),
+            destinations: Vec::with_capacity(batch_capacity),
+            sources: Vec::with_capacity(batch_capacity),
+            sizes: Vec::with_capacity(batch_capacity),
             bytes: 0,
+            coalesced: Vec::with_capacity(capacity),
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn clear(&mut self) {
         self.destinations.clear();
         self.sources.clear();
@@ -578,6 +585,7 @@ impl InputCopyBatches {
         self.bytes = 0;
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn submit(
         &mut self,
         host: usize,
@@ -606,6 +614,120 @@ impl InputCopyBatches {
         self.clear();
         Ok(())
     }
+
+    /// Coalesce copies that are strictly contiguous on both device and host (never bridging
+    /// omitted gaps) and emit each span for direct per-rank `cuMemcpyHtoDAsync_v2` submission.
+    fn submit_direct(
+        &mut self,
+        copies: impl Iterator<Item = ResolvedUpload>,
+        mut emit: impl FnMut(ResolvedUpload) -> Result<()>,
+    ) -> Result<()> {
+        self.coalesced.clear();
+        self.coalesced.extend(copies.filter(|copy| copy.nbytes > 0));
+        if self.coalesced.is_empty() {
+            return Ok(());
+        }
+        self.coalesced.sort_unstable_by_key(|copy| copy.device_address);
+        let mut write = 0usize;
+        for read in 1..self.coalesced.len() {
+            let next = self.coalesced[read];
+            let prev = &mut self.coalesced[write];
+            if prev.device_address.checked_add(prev.nbytes) == Some(next.device_address)
+                && prev.host_offset.checked_add(prev.nbytes) == Some(next.host_offset)
+            {
+                prev.nbytes += next.nbytes;
+            } else {
+                write += 1;
+                self.coalesced[write] = next;
+            }
+        }
+        let count = write + 1;
+        let result = (|| -> Result<()> {
+            for index in 0..count {
+                emit(self.coalesced[index])?;
+            }
+            Ok(())
+        })();
+        self.coalesced.clear();
+        result
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BoundUploadSpec {
+    host_offset: usize,
+    device_address: usize,
+    binding_nbytes: usize,
+    dtype_size: usize,
+}
+
+struct GraphUploadIndex {
+    frame_index: ResolvedUpload,
+    submission_sequence: ResolvedUpload,
+    bindings: HashMap<String, BoundUploadSpec>,
+}
+
+impl GraphUploadIndex {
+    fn build(manifest: &ExecutionManifest) -> Result<Vec<Self>> {
+        let buffers: HashMap<&str, &super::BufferDescriptor> = manifest
+            .buffers
+            .iter()
+            .map(|buffer| (buffer.name.as_str(), buffer))
+            .collect();
+        let mut graphs = Vec::with_capacity(manifest.graphs.len());
+        for graph in &manifest.graphs {
+            let mut bindings = HashMap::with_capacity(graph.input_bindings.len());
+            let mut frame_index = None;
+            let mut submission_sequence = None;
+            for binding in &graph.input_bindings {
+                let buffer = *buffers.get(binding.buffer_name.as_str()).ok_or_else(|| {
+                    Error::execution(
+                        ExecutionError::Manifest,
+                        format!("unknown buffer {:?}", binding.buffer_name),
+                    )
+                })?;
+                if binding.buffer_name == "frame_index" {
+                    frame_index = Some(ResolvedUpload {
+                        host_offset: binding.host_offset,
+                        device_address: buffer.address,
+                        nbytes: buffer.nbytes,
+                    });
+                } else if binding.buffer_name == "submission_sequence" {
+                    submission_sequence = Some(ResolvedUpload {
+                        host_offset: binding.host_offset,
+                        device_address: buffer.address,
+                        nbytes: buffer.nbytes,
+                    });
+                } else {
+                    bindings.insert(
+                        binding.buffer_name.clone(),
+                        BoundUploadSpec {
+                            host_offset: binding.host_offset,
+                            device_address: buffer.address,
+                            binding_nbytes: binding.nbytes,
+                            dtype_size: buffer.dtype.size(),
+                        },
+                    );
+                }
+            }
+            graphs.push(Self {
+                frame_index: frame_index.ok_or_else(|| {
+                    Error::execution(
+                        ExecutionError::Upload,
+                        "graph lacks a reserved input binding",
+                    )
+                })?,
+                submission_sequence: submission_sequence.ok_or_else(|| {
+                    Error::execution(
+                        ExecutionError::Upload,
+                        "graph lacks a reserved input binding",
+                    )
+                })?,
+                bindings,
+            });
+        }
+        Ok(graphs)
+    }
 }
 
 struct Resources {
@@ -622,6 +744,7 @@ struct Resources {
 /// Thread-bound executor over one borrowed prepared model and its CUDA context.
 pub struct GraphExecutor {
     manifest: ExecutionManifest,
+    upload_index: Vec<GraphUploadIndex>,
     output_readbacks: Vec<Vec<ResolvedOutputReadback>>,
     pub(super) copy_logprobs: bool,
     resources: Option<Resources>,
@@ -669,6 +792,7 @@ impl GraphExecutor {
         rank_zero: bool,
     ) -> Result<Self> {
         manifest.validate()?;
+        let upload_index = GraphUploadIndex::build(&manifest)?;
         let mut max_output_bytes = 0usize;
         let mut output_readbacks = Vec::with_capacity(manifest.graphs.len());
         for graph in &manifest.graphs {
@@ -832,6 +956,7 @@ impl GraphExecutor {
             .transpose()?;
         Ok(Self {
             manifest,
+            upload_index,
             output_readbacks,
             copy_logprobs: rank_zero,
             resources: Some(Resources {
@@ -1279,7 +1404,13 @@ impl GraphExecutor {
             self.poison = Some(error.clone());
             return Err(error);
         }
-        validate_uploads(&self.manifest, graph, uploads, &mut self.resolved_uploads)?;
+        validate_uploads_indexed(
+            &self.manifest,
+            self.upload_index.get(graph),
+            graph,
+            uploads,
+            &mut self.resolved_uploads,
+        )?;
         let (must_be_empty, _) =
             self.submission_step_constraints(graph, requires_empty_queue, blocks_following)?;
         if !self.can_submit(must_be_empty) {
@@ -1361,8 +1492,9 @@ impl GraphExecutor {
             .as_mut()
             .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
         let graph = &self.manifest.graphs[graph_index];
-        let mut resolved = validate_uploads(
+        let mut resolved = validate_uploads_indexed(
             &self.manifest,
+            self.upload_index.get(graph_index),
             graph_index,
             uploads,
             &mut self.resolved_uploads,
@@ -1440,9 +1572,22 @@ impl GraphExecutor {
                     }
                 }
             } else {
-                resources.input_copies.submit(frame.input.address(), resolved.copies(), |dst, src, sizes| {
-                    // SAFETY: Destinations are disjoint; CUDA consumes the descriptor slices on submission.
-                    unsafe { resources.model.copy_batch(dst, src, sizes) }
+                // Direct coalesced `cuMemcpyHtoDAsync_v2` enqueues lock-free per context,
+                // avoiding multi-context serialization inside `cuMemcpyBatchAsync_v2` on
+                // single-process multi-GPU hosts.
+                resources.input_copies.submit_direct(resolved.copies(), |copy| {
+                    // SAFETY: Upload validation bounds each range inside the manifest and
+                    // this frame's pinned host buffer (`frame.input`). Pending frames stay
+                    // immutable until `frame.transferred` completes, and enqueue failures
+                    // retain both streams and owners until drain.
+                    unsafe {
+                        resources.model.upload(
+                            copy.device_address,
+                            &frame.input,
+                            copy.host_offset,
+                            copy.nbytes,
+                        )
+                    }
                 })?;
             }
             resources.model.record(&frame.started)?;
@@ -2036,8 +2181,19 @@ impl ResolvedUploads<'_, '_, '_> {
 /// Storage grows only to the fragment-count high-water; valid nonempty disjoint
 /// fragments are bounded by input_frame_bytes. The executor reserves four uploads
 /// per binding for physical request lanes before accepting any submissions.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn validate_uploads<'uploads, 'bytes, 'storage>(
     manifest: &ExecutionManifest,
+    graph_index: usize,
+    uploads: &'uploads [Upload<'bytes>],
+    storage: &'storage mut Vec<ResolvedUpload>,
+) -> Result<ResolvedUploads<'uploads, 'bytes, 'storage>> {
+    validate_uploads_indexed(manifest, None, graph_index, uploads, storage)
+}
+
+fn validate_uploads_indexed<'uploads, 'bytes, 'storage>(
+    manifest: &ExecutionManifest,
+    index: Option<&GraphUploadIndex>,
     graph_index: usize,
     uploads: &'uploads [Upload<'bytes>],
     storage: &'storage mut Vec<ResolvedUpload>,
@@ -2060,26 +2216,29 @@ pub(super) fn validate_uploads<'uploads, 'bytes, 'storage>(
             "upload count exceeds the nonempty input-fragment bound",
         ));
     }
-    let reserved = |name: &str| -> Result<ResolvedUpload> {
-        let binding = graph
-            .input_bindings
-            .iter()
-            .find(|binding| binding.buffer_name == name)
-            .ok_or_else(|| {
-                Error::execution(
-                    ExecutionError::Upload,
-                    "graph lacks a reserved input binding",
-                )
-            })?;
-        let buffer = manifest.buffer(name)?;
-        Ok(ResolvedUpload {
-            host_offset: binding.host_offset,
-            device_address: buffer.address,
-            nbytes: buffer.nbytes,
-        })
+    let (frame_index, submission_sequence) = if let Some(index) = index {
+        (index.frame_index, index.submission_sequence)
+    } else {
+        let reserved = |name: &str| -> Result<ResolvedUpload> {
+            let binding = graph
+                .input_bindings
+                .iter()
+                .find(|binding| binding.buffer_name == name)
+                .ok_or_else(|| {
+                    Error::execution(
+                        ExecutionError::Upload,
+                        "graph lacks a reserved input binding",
+                    )
+                })?;
+            let buffer = manifest.buffer(name)?;
+            Ok(ResolvedUpload {
+                host_offset: binding.host_offset,
+                device_address: buffer.address,
+                nbytes: buffer.nbytes,
+            })
+        };
+        (reserved("frame_index")?, reserved("submission_sequence")?)
     };
-    let frame_index = reserved("frame_index")?;
-    let submission_sequence = reserved("submission_sequence")?;
     for upload in uploads {
         if ["frame_index", "submission_sequence"].contains(&upload.buffer) {
             return Err(Error::execution(
@@ -2087,21 +2246,33 @@ pub(super) fn validate_uploads<'uploads, 'bytes, 'storage>(
                 "reserved executor inputs cannot be overridden",
             ));
         }
-        let binding = graph
-            .input_bindings
-            .iter()
-            .find(|binding| binding.buffer_name == upload.buffer)
-            .ok_or_else(|| {
+        let spec = if let Some(index) = index {
+            *index.bindings.get(upload.buffer).ok_or_else(|| {
                 Error::execution(ExecutionError::Upload, "upload is not bound by this graph")
-            })?;
-        let buffer = manifest.buffer(upload.buffer)?;
+            })?
+        } else {
+            let binding = graph
+                .input_bindings
+                .iter()
+                .find(|binding| binding.buffer_name == upload.buffer)
+                .ok_or_else(|| {
+                    Error::execution(ExecutionError::Upload, "upload is not bound by this graph")
+                })?;
+            let buffer = manifest.buffer(upload.buffer)?;
+            BoundUploadSpec {
+                host_offset: binding.host_offset,
+                device_address: buffer.address,
+                binding_nbytes: binding.nbytes,
+                dtype_size: buffer.dtype.size(),
+            }
+        };
         if upload.bytes.is_empty()
-            || upload.offset % buffer.dtype.size() != 0
-            || upload.bytes.len() % buffer.dtype.size() != 0
+            || upload.offset % spec.dtype_size != 0
+            || upload.bytes.len() % spec.dtype_size != 0
             || upload
                 .offset
                 .checked_add(upload.bytes.len())
-                .is_none_or(|end| end > binding.nbytes)
+                .is_none_or(|end| end > spec.binding_nbytes)
         {
             return Err(Error::execution(
                 ExecutionError::Upload,
@@ -2109,8 +2280,8 @@ pub(super) fn validate_uploads<'uploads, 'bytes, 'storage>(
             ));
         }
         let resolved = ResolvedUpload {
-            host_offset: binding.host_offset + upload.offset,
-            device_address: buffer.address + upload.offset,
+            host_offset: spec.host_offset + upload.offset,
+            device_address: spec.device_address + upload.offset,
             nbytes: upload.bytes.len(),
         };
         // Manifest validation makes different buffers' host spans disjoint.
@@ -2220,34 +2391,39 @@ pub(super) fn decode_records(
         ));
     }
     let mut records = CompletionRecords {
-        records: vec![CompletionRecord::default(); capacity],
+        records: Vec::with_capacity(capacity),
     };
-    for (record, bytes) in records.iter_mut().zip(bytes.chunks_exact(fields * 8)) {
-        let mut fields = vec![0i64; fields];
-        for (field, bytes) in fields.iter_mut().zip(bytes.chunks_exact(8)) {
-            *field = i64::from_le_bytes(bytes.try_into().unwrap());
+    let token_count = fields - COMPLETION_METADATA_FIELDS;
+    for row_bytes in bytes.chunks_exact(fields * 8) {
+        let field = |index: usize| -> i64 {
+            let start = index * 8;
+            i64::from_le_bytes(row_bytes[start..start + 8].try_into().unwrap())
+        };
+        let mut tokens = Vec::with_capacity(token_count);
+        for chunk in row_bytes[COMPLETION_METADATA_FIELDS * 8..].chunks_exact(8) {
+            tokens.push(i64::from_le_bytes(chunk.try_into().unwrap()));
         }
-        *record = CompletionRecord {
-            generation: fields[0],
-            submission_sequence: fields[1],
-            consumed_tokens: fields[2],
-            generated_tokens: fields[3],
-            token_id: fields[4],
-            status: fields[5],
-            error_code: fields[6],
-            reserved: fields[7],
+        let record = CompletionRecord {
+            generation: field(0),
+            submission_sequence: field(1),
+            consumed_tokens: field(2),
+            generated_tokens: field(3),
+            token_id: field(4),
+            status: field(5),
+            error_code: field(6),
+            reserved: field(7),
             vector: Some(TokenVector {
-                emitted_count: fields[8],
-                offered_drafts: fields[9],
-                accepted_drafts: fields[10],
-                copy_offered_mask: fields[11],
-                model_reserved: fields[12],
-                draft_cache_consumed: fields[13],
-                verification_width: fields[15],
-                tokens: fields[COMPLETION_METADATA_FIELDS..].to_vec(),
+                emitted_count: field(8),
+                offered_drafts: field(9),
+                accepted_drafts: field(10),
+                copy_offered_mask: field(11),
+                model_reserved: field(12),
+                draft_cache_consumed: field(13),
+                verification_width: field(15),
+                tokens,
             }),
         };
-        if record.status != 0 && fields[14] != 0 {
+        if record.status != 0 && field(14) != 0 {
             return Err(Error::execution(
                 ExecutionError::Completion,
                 "reserved vector completion field must be zero",
@@ -2269,6 +2445,7 @@ pub(super) fn decode_records(
                 "invalid or stale device completion record",
             ));
         }
+        records.records.push(record);
     }
     Ok(records)
 }
@@ -2529,6 +2706,110 @@ mod input_copy_tests {
             cursor += n;
         }
         assert_eq!(cursor, big);
+    }
+
+    #[test]
+    fn direct_input_htod_coalesces_only_adjacent_host_and_device_spans() {
+        let mut batches = InputCopyBatches::new(4);
+        let copies = [
+            // Contiguous with the 3rd item on both host and device (arriving out of order).
+            ResolvedUpload { host_offset: 32, device_address: 0x2010, nbytes: 16 },
+            // Zero-length entry must be dropped without affecting adjacency.
+            ResolvedUpload { host_offset: 32, device_address: 0x2010, nbytes: 0 },
+            // Separate buffer with a device gap (omitted range must stay untouched).
+            ResolvedUpload { host_offset: 64, device_address: 0x3000, nbytes: 8 },
+            // Immediately precedes item 0 on both host (16..32) and device (0x2000..0x2010).
+            ResolvedUpload { host_offset: 16, device_address: 0x2000, nbytes: 16 },
+            // Adjacent on device (0x3008) to item 2, but has a host gap (80 != 72): must NOT merge.
+            ResolvedUpload { host_offset: 80, device_address: 0x3008, nbytes: 8 },
+            // Adjacent on host (48) to merged item 0+3, but has a device gap (0x2040 != 0x2020): must NOT merge.
+            ResolvedUpload { host_offset: 48, device_address: 0x2040, nbytes: 12 },
+        ];
+        let mut emitted = Vec::new();
+        batches
+            .submit_direct(copies.iter().copied(), |copy| {
+                emitted.push(copy);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            emitted,
+            vec![
+                ResolvedUpload { host_offset: 16, device_address: 0x2000, nbytes: 32 },
+                ResolvedUpload { host_offset: 48, device_address: 0x2040, nbytes: 12 },
+                ResolvedUpload { host_offset: 64, device_address: 0x3000, nbytes: 8 },
+                ResolvedUpload { host_offset: 80, device_address: 0x3008, nbytes: 8 },
+            ]
+        );
+        assert!(batches.coalesced.is_empty());
+
+        // Empty copies emit nothing.
+        batches
+            .submit_direct(std::iter::empty(), |_| panic!("empty input must not enqueue"))
+            .unwrap();
+
+        // Failure clears coalesced scratch so subsequent calls see no stale entries.
+        let mut calls = 0;
+        assert!(
+            batches
+                .submit_direct(copies.iter().copied(), |_| {
+                    calls += 1;
+                    Err("upload failed".into())
+                })
+                .is_err()
+        );
+        assert_eq!(calls, 1);
+        assert!(batches.coalesced.is_empty());
+    }
+
+    #[test]
+    fn graph_upload_index_matches_unindexed_validation() {
+        let manifest = super::super::tests::manifest();
+        let index = GraphUploadIndex::build(&manifest).unwrap();
+        let data = 42i64.to_le_bytes();
+        let uploads = [Upload {
+            buffer: "tokens",
+            offset: 8,
+            bytes: &data,
+        }];
+        let mut unindexed_storage = Vec::new();
+        let mut indexed_storage = Vec::new();
+        let unindexed =
+            validate_uploads(&manifest, 0, &uploads, &mut unindexed_storage).unwrap();
+        let indexed = validate_uploads_indexed(
+            &manifest,
+            index.get(0),
+            0,
+            &uploads,
+            &mut indexed_storage,
+        )
+        .unwrap();
+        assert_eq!(
+            unindexed.copies().collect::<Vec<_>>(),
+            indexed.copies().collect::<Vec<_>>()
+        );
+
+        // Reserved, unbound, and misaligned errors must match identically.
+        for bad in [
+            Upload { buffer: "frame_index", offset: 0, bytes: &[0; 4] },
+            Upload { buffer: "unknown", offset: 0, bytes: &[0; 8] },
+            Upload { buffer: "tokens", offset: 4, bytes: &data },
+        ] {
+            let slice = [bad];
+            let err_plain = validate_uploads(&manifest, 0, &slice, &mut unindexed_storage)
+                .err()
+                .unwrap();
+            let err_idx = validate_uploads_indexed(
+                &manifest,
+                index.get(0),
+                0,
+                &slice,
+                &mut indexed_storage,
+            )
+            .err()
+            .unwrap();
+            assert_eq!(err_plain.to_string(), err_idx.to_string());
+        }
     }
 }
 

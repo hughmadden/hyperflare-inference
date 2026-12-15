@@ -17,6 +17,7 @@ pub mod execution;
 #[cfg(feature = "grammar")]
 pub mod grammar;
 pub mod model;
+mod numa;
 pub mod nvml;
 pub mod offload;
 mod os;

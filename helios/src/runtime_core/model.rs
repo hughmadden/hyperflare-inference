@@ -1245,7 +1245,14 @@ impl NativeModel {
             struct EngramBgGuard {
                 handle: Option<
                     thread::JoinHandle<
-                        Result<Vec<(Vec<usize>, usize, crate::engram::PreparedReaders)>>,
+                        Result<
+                            Vec<(
+                                Vec<usize>,
+                                usize,
+                                Option<u32>,
+                                crate::engram::PreparedReaders,
+                            )>,
+                        >,
                     >,
                 >,
                 cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1259,7 +1266,14 @@ impl NativeModel {
                 }
                 fn finish(
                     &mut self,
-                ) -> Result<Vec<(Vec<usize>, usize, crate::engram::PreparedReaders)>> {
+                ) -> Result<
+                    Vec<(
+                        Vec<usize>,
+                        usize,
+                        Option<u32>,
+                        crate::engram::PreparedReaders,
+                    )>,
+                > {
                     match self.handle.take() {
                         None => Ok(Vec::new()),
                         Some(handle) => handle
@@ -1309,9 +1323,20 @@ impl NativeModel {
                 let bg_loaded_bytes = engram_loaded_bytes.clone();
                 let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let bg_cancel = cancel.clone();
+                let group_numa_node = |ranks: &[usize]| -> Option<u32> {
+                    let first = crate::numa::device_numa_node(devices[*ranks.first()?])?;
+                    ranks
+                        .iter()
+                        .all(|&rank| crate::numa::device_numa_node(devices[rank]) == Some(first))
+                        .then_some(first)
+                };
                 let groups: Vec<_> = std::mem::take(engram_groups)
                     .into_iter()
                     .zip(tokens_vec.iter().copied())
+                    .map(|((index, ranks), tokens)| {
+                        let numa_node = group_numa_node(&ranks);
+                        ((index, ranks), tokens, numa_node)
+                    })
                     .collect();
                 let group_readers =
                     (crate::engram::MAX_LOAD_READERS / groups.len().max(1)).max(1);
@@ -1332,14 +1357,14 @@ impl NativeModel {
                         };
                         thread::scope(|scope| {
                             let mut handles = Vec::with_capacity(groups.len());
-                            for (position, ((index, ranks), tokens)) in
+                            for (position, ((index, ranks), tokens, numa_node)) in
                                 groups.into_iter().enumerate()
                             {
                                 handles.push(
                                     thread::Builder::new()
                                         .name(format!("flare-engram-rank-{position}"))
                                         .spawn_scoped(scope, move || {
-                                            crate::engram::Shared::load_readers_with_progress_cancel(
+                                            crate::engram::Shared::load_readers_with_progress_cancel_on_node(
                                                 index,
                                                 direct_files,
                                                 tokens,
@@ -1354,8 +1379,9 @@ impl NativeModel {
                                                 None,
                                                 Some(loaded_bytes),
                                                 Some(cancel_ref),
+                                                numa_node,
                                             )
-                                            .map(|prepared| (ranks, tokens, prepared))
+                                            .map(|prepared| (ranks, tokens, numa_node, prepared))
                                         })
                                         .map_err(|e| {
                                             invalid(format!("start Engram rank loader: {e}"))
@@ -1586,19 +1612,36 @@ impl NativeModel {
                         phase.advance_bytes(final_loaded.saturating_sub(initial_loaded));
                     }
                     let mut bindings = Vec::new();
-                    // Reserve CPU 0 for OS IRQs and CPUs 1..=devices.len() as headroom for rank
-                    // execution threads; each Engram worker receives a disjoint CPU slot when
-                    // sufficient allowed CPUs are available.
-                    let mut next_engram_cpu = 1 + devices.len();
-                    for (ranks, tokens, prepared) in loaded_groups {
+                    // Reserve CPU 0 for OS IRQs and rank headroom per NUMA domain (or host
+                    // when single-socket); each Engram worker receives a disjoint CPU slot
+                    // inside its owning NUMA socket when sufficient CPUs are available.
+                    let mut devices_per_node = std::collections::BTreeMap::<Option<u32>, usize>::new();
+                    for &device in devices {
+                        *devices_per_node
+                            .entry(crate::numa::device_numa_node(device))
+                            .or_insert(0) += 1;
+                    }
+                    let mut next_engram_cpu_by_node =
+                        std::collections::BTreeMap::<Option<u32>, usize>::new();
+                    for (ranks, tokens, numa_node, prepared) in loaded_groups {
                         let first = ranks[0];
-                        let pin_cpu_base = next_engram_cpu;
-                        let shared = crate::engram::Shared::attach_readers(
+                        let domain_key = numa_node
+                            .filter(|&node| crate::numa::is_strict_numa_subset(node));
+                        let base_headroom = match domain_key {
+                            Some(node) => 1 + devices_per_node.get(&Some(node)).copied().unwrap_or(1),
+                            None => 1 + devices.len(),
+                        };
+                        let slot_entry = next_engram_cpu_by_node
+                            .entry(domain_key)
+                            .or_insert(base_headroom);
+                        let pin_cpu_base = *slot_entry;
+                        let shared = crate::engram::Shared::attach_readers_on_node(
                             prepared,
                             ranks.len(),
                             tokens,
                             model.ranks[first].context as usize,
                             devices[first],
+                            numa_node,
                             Some(pin_cpu_base),
                             embedding_table_prefetch,
                         )?;
@@ -1617,7 +1660,7 @@ impl NativeModel {
                                 }
                             })
                             .sum();
-                        next_engram_cpu += group_workers;
+                        *slot_entry += group_workers;
                         for (delivery_rank, local) in ranks.into_iter().enumerate() {
                             bindings.push((local, shared.clone(), delivery_rank));
                         }
