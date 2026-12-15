@@ -505,6 +505,10 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
         self.inner.reused(key);
     }
 
+    fn touched(&mut self, key: PrefixKey) {
+        self.inner.touched(key);
+    }
+
     fn pooled(&self) -> bool {
         true
     }

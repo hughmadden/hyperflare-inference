@@ -26,6 +26,12 @@ impl HostStore for Tiers {
         }
     }
 
+    fn touched(&mut self, key: PrefixKey) {
+        if let Some(tiers) = &mut self.0 {
+            tiers.touched(key);
+        }
+    }
+
     fn evicted(&mut self, key: PrefixKey, heir: Option<&PublishedCheckpoint>) {
         if let Some(tiers) = &mut self.0 {
             tiers.evicted(key, heir);
