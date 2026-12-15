@@ -99,11 +99,17 @@ def _cubin_location(result):
         binary_ext = GPU_KERNEL_BIN_EXTS[device_type]
         if resolve_load_device is not None:
             cache_device = resolve_load_device(compile_meta.get("device"), device_type)
-            kernel_stem = kernel.name[:150]
         else:
-            raw_device = compile_meta.get("device", 0)
-            cache_device = 0 if raw_device is None else raw_device
-            kernel_stem = kernel.name
+            raw_device = compile_meta.get("device")
+            if raw_device is None:
+                cache_device = (
+                    torch.cuda.current_device()
+                    if device_type == "cuda" and torch.cuda.is_initialized()
+                    else 0
+                )
+            else:
+                cache_device = raw_device
+        kernel_stem = kernel.name[:150]
         return os.path.join(
             triton_cache_dir(cache_device),
             triton_hash_to_path_key(kernel.hash),
