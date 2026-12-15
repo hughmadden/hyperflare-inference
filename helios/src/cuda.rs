@@ -1246,9 +1246,24 @@ impl Stream {
         device: usize,
         nbytes: usize,
     ) -> Result<()> {
+        unsafe { self.download_raw(host.handle, device, nbytes) }
+    }
+
+    /// Issue a direct `cuMemcpyDtoHAsync_v2` into a pinned host virtual address,
+    /// bypassing `cuMemcpyBatchAsync_v2`'s cross-context driver lock on multi-rank TP.
+    ///
+    /// # Safety
+    /// `host_address..host_address + nbytes` must point into a live pinned host
+    /// allocation and remain unread/unreused until this stream passes the transfer.
+    pub(crate) unsafe fn download_raw(
+        &self,
+        host_address: usize,
+        device: usize,
+        nbytes: usize,
+    ) -> Result<()> {
         self.driver.check("cuMemcpyDtoHAsync_v2", unsafe {
             (self.driver.download)(
-                host.handle as Handle,
+                host_address as Handle,
                 device as u64,
                 nbytes,
                 self.handle as Handle,

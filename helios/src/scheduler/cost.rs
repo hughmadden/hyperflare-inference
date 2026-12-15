@@ -85,11 +85,16 @@ impl PackedRoundShape {
 }
 
 /// Number of total active KV-token strata for `Decode` and `Speculative` shapes.
-const DECODE_CTX_STRATA: usize = 3;
-/// Short-context ceiling (~1.5x `PREFILL_CTX_SCALE`), keeping typical 4x1k batches in stratum 0.
-const DECODE_SHORT_KV_LIMIT: u64 = 6_144;
-/// Medium-context ceiling (6x `PREFILL_CTX_SCALE`), separating 8k C=4 / 32k+ batches into stratum 2.
-const DECODE_MEDIUM_KV_LIMIT: u64 = 24_576;
+/// Log-spaced ceilings separate short prompts (<8k), 16k C=1 (8k..32k), 16k C=2..4 (32k..96k),
+/// 128k C=1 / 16k C=8 (96k..256k), 300k C=1..2 (256k..768k), and 300k C=4..8 (>=768k).
+const DECODE_CTX_STRATA: usize = 6;
+const DECODE_KV_STRATUM_LIMITS: [u64; DECODE_CTX_STRATA - 1] = [
+    8_192,
+    32_768,
+    98_304,
+    262_144,
+    786_432,
+];
 
 #[derive(Clone, Default)]
 struct DecodeCostModel {
@@ -117,13 +122,10 @@ impl DecodeCostModel {
     }
 
     fn stratum(total_kv: u64) -> usize {
-        if total_kv < DECODE_SHORT_KV_LIMIT {
-            0
-        } else if total_kv < DECODE_MEDIUM_KV_LIMIT {
-            1
-        } else {
-            2
-        }
+        DECODE_KV_STRATUM_LIMITS
+            .iter()
+            .position(|&limit| total_kv < limit)
+            .unwrap_or(DECODE_CTX_STRATA - 1)
     }
 
     fn observe(&mut self, nanos: u64, total_kv: u64, now_ns: u64, ttl_ns: u64) {
@@ -2900,6 +2902,25 @@ mod tests {
         // Measured shapes never revert to 0 ns (unknown) on unpopulated shorter strata.
         assert_eq!(model.predict(4_096), Some(192_000_000));
         assert_eq!(model.predict(32_768), Some(192_000_000));
+    }
+
+    #[test]
+    fn decode_cost_model_isolates_300k_concurrency_from_16k_and_128k() {
+        let mut model = super::DecodeCostModel::new();
+        let ttl = 30_000_000_000u64;
+        for _ in 0..5 {
+            model.observe(11_000_000, 16_384, 1_000, ttl);     // 16k C=1 -> stratum 1
+            model.observe(14_000_000, 65_536, 1_000, ttl);     // 16k C=4 -> stratum 2
+            model.observe(16_000_000, 131_072, 1_000, ttl);    // 128k C=1 -> stratum 3
+            model.observe(19_000_000, 300_000, 1_000, ttl);    // 300k C=1 -> stratum 4
+            model.observe(28_000_000, 2_400_000, 1_000, ttl);  // 300k C=8 -> stratum 5
+        }
+        assert_eq!(model.predict(16_384), Some(11_000_000));
+        assert_eq!(model.predict(65_536), Some(14_000_000));
+        assert_eq!(model.predict(131_072), Some(16_000_000));
+        assert_eq!(model.predict(300_000), Some(19_000_000));
+        assert_eq!(model.predict(1_200_000), Some(28_000_000));
+        assert_eq!(model.predict(2_400_000), Some(28_000_000));
     }
 
     #[test]

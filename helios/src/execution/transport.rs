@@ -1610,7 +1610,16 @@ impl GraphExecutor {
             unsafe {
                 let mut downloads = ReadbackCopyBatch::new();
                 let mut submit_downloads = |dst: &[u64], src: &[u64], sizes: &[usize]| {
-                    resources.copy.copy_batch(dst, src, sizes)
+                    for ((&destination, &source), &nbytes) in
+                        dst.iter().zip(src.iter()).zip(sizes.iter())
+                    {
+                        resources.copy.download_raw(
+                            destination as usize,
+                            source as usize,
+                            nbytes,
+                        )?;
+                    }
+                    Ok(())
                 };
                 downloads.push_readback(
                     &frame.output,

@@ -260,7 +260,7 @@ impl<'a> ParkedGuard<'a> {
 
 impl Drop for ParkedGuard<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
