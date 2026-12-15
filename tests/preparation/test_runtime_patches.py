@@ -293,3 +293,18 @@ def test_cuda_graph_destroy_callbacks_and_object_retention_are_available_after_a
         assert graph_ref() is None
         assert second_events == ["gc"]
     ''')
+
+
+def test_fx_graph_runnable_repro_is_deferred_when_structured_tracing_is_disabled():
+    _run('''
+        import types
+        import torch
+        from torch._inductor import compile_fx
+        from ignition import runtime_patches
+
+        runtime_patches.apply()
+        code = compile_fx._InProcessFxCompile.codegen_and_compile.__code__
+        nested = {c.co_name for c in code.co_consts if isinstance(c, types.CodeType)}
+        assert "_fx_graph_runnable_payload" in nested
+        assert not torch.cuda.is_initialized()
+    ''')

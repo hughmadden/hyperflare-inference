@@ -114,6 +114,7 @@ def apply() -> None:
                 cuda_graphs,
                 dynamo,
                 functionalization,
+                fx_graph_runnable,
                 memory_planning,
                 operator_layouts,
                 scheduler,
@@ -122,8 +123,9 @@ def apply() -> None:
             )
 
             replacements = (*cuda_graphs.replacements(), *dynamo.replacements(), *functionalization.replacements(),
-                            *scheduler.replacements(), *memory_planning.replacements(),
-                            *operator_layouts.replacements(), *static_triton.replacements(), *workers.replacements())
+                            *fx_graph_runnable.replacements(), *scheduler.replacements(),
+                            *memory_planning.replacements(), *operator_layouts.replacements(),
+                            *static_triton.replacements(), *workers.replacements())
             originals = [(owner, name, vars(owner).get(name, _MISSING)) for owner, name, _ in replacements]
             # Build and check every replacement before publishing any of them.
             for owner, name, replacement in replacements:
