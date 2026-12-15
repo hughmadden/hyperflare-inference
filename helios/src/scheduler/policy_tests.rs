@@ -645,8 +645,8 @@ fn a_plan_keeps_its_duration_when_the_graph_estimate_changes() {
     );
     assert_ne!(s.estimated_duration_ns(&plan), Some(estimate));
     assert_eq!(plan.estimated_duration_ns(), estimate);
-    s.commit(&plan, Fence(1)).unwrap();
-    let timing = s.submitted_timing(Fence(1)).unwrap();
+    s.commit(&plan, Fence(100)).unwrap();
+    let timing = s.submitted_timing(Fence(100)).unwrap();
     assert_eq!(timing.retained_ns, selected.retained_ns);
     assert_eq!(timing.observed_at_ns, selected.observed_at_ns);
     assert_eq!(timing.freshness, selected.freshness);
@@ -743,13 +743,13 @@ fn indeterminate_execution_occupies_the_submission_window_until_completion() {
     let plan = s.plan().unwrap();
     assert_eq!(plan.estimated_duration_ns(), 0);
     assert!(plan.requires_feedback);
-    s.commit(&plan, Fence(1)).unwrap();
+    s.commit(&plan, Fence(100)).unwrap();
     add(&mut s, 2, 1, 64);
     assert!(!s.submission_window_available(0));
     assert!(!s.submission_window_available(MS));
     assert!(s.plan().is_none());
     s.advance_to(MS).unwrap();
-    complete(&mut s, &plan, Fence(1), 0, true);
+    complete(&mut s, &plan, Fence(100), 0, true);
     s.observe_execution(
         &plan,
         ExecutionTiming {
@@ -4029,7 +4029,7 @@ fn incremental_acceptance_probe_charge_avoids_long_lockout_on_slow_rounds() {
     // Probing w=8 (117 ms) over w=4 (72 ms) charges only the 45 ms incremental overhead, not 117 ms.
     let origin = PlanOrigin::AcceptanceStart(72 * MS);
     state.validate(origin).unwrap();
-    state.commit(origin, Fence(1), &round);
+    state.commit(origin, Fence(100), &round);
     state.complete(origin, gpu_time(117 * MS));
     assert_eq!(state.acceptance_credit_ns, -40.0 * MS as f64);
     // Refilling 45 ms takes 4,455 ms of ordinary time (not 11,583 ms).
@@ -4037,7 +4037,7 @@ fn incremental_acceptance_probe_charge_avoids_long_lockout_on_slow_rounds() {
     assert!(state.acceptance_ready());
     // A noisy/overestimated baseline still charges the 5 ms floor so probes cannot spin.
     let noisy = PlanOrigin::AcceptanceStart(80 * MS);
-    state.commit(noisy, Fence(2), &round);
+    state.commit(noisy, Fence(101), &round);
     state.complete(noisy, gpu_time(70 * MS));
     assert_eq!(state.acceptance_credit_ns, 0.0);
     assert!(!state.acceptance_ready());
@@ -4477,7 +4477,7 @@ fn fixed_host_round_selects_complete_request_tails_that_fit_the_physical_budget(
     assert_eq!((plan.token_capacity, plan.packed_token_capacity), (8, 5));
     assert_eq!(plan.lanes.iter().map(|lane| (lane.request, lane.tokens)).collect::<Vec<_>>(),
         vec![(handles[1], 2), (handles[2], 3)]);
-    scheduler.commit(&plan, Fence(1)).unwrap();
+    scheduler.commit(&plan, Fence(100)).unwrap();
     assert_eq!(scheduler.pending_token_ceiling(handles[0]), 0);
     assert_eq!(scheduler.pending_token_ceiling(handles[1]), 2);
     assert_eq!(scheduler.pending_token_ceiling(handles[2]), 3);
@@ -13542,4 +13542,100 @@ fn bulk_slot_cover_affine_stride_handles_segments_past_2048_chunks() {
     assert!(!has_terminal);
     assert!(rest_ns < best_ns && rest_ns > 0);
     assert!(matches!(cache.slots[0], Some(super::policy::SlotCover::Bulk { .. })));
+}
+
+#[test]
+fn stratified_decode_cost_recovers_batch4_after_deep_context_and_supports_pipelined_balanced_commit() {
+    // engine() uses the default balanced policy (non-zero delivery_fairness / decode_age_price).
+    let mut s = engine(4, false);
+    let obs = |s: &mut RequestScheduler, batch: usize, ctx_per_lane: u64, ns: u64| {
+        let step = ScheduledStep {
+            kind: GraphKind::Decode,
+            batch_capacity: batch,
+            token_capacity: 1,
+            draft_tokens: 0,
+            packed_token_capacity: 0,
+            lanes: (0..batch)
+                .map(|slot| ScheduledLane {
+                    request: RequestHandle { slot: slot as u32, generation: 1 },
+                    start_position: ctx_per_lane,
+                    tokens: 1,
+                })
+                .collect(),
+            mixed: None,
+            requires_feedback: false,
+        };
+        s.costs.observe(&step, gpu_time(ns));
+    };
+    // Seed short-context medians then poison batch=4 with sustained 8k C=4 traffic.
+    for _ in 0..5 {
+        obs(&mut s, 1, 1_024, 65 * MS);
+        obs(&mut s, 2, 1_024, 96 * MS);
+        obs(&mut s, 4, 1_024, 127 * MS);
+    }
+    for _ in 0..9 {
+        obs(&mut s, 4, 8_192, 192 * MS);
+    }
+    let handles = (0..4).map(|id| add(&mut s, id, 1_024, 32)).collect::<Vec<_>>();
+    ready(&mut s, &handles);
+    for &h in &handles {
+        let req = s.request_mut(h).unwrap();
+        req.consumed_tokens = 1_024;
+        req.scheduled_consumed = 1_024;
+    }
+    // First plan must pick batch=4 at 127 ms (not locked into batch=2) and match estimated_duration_ns.
+    let plan1 = s.plan().expect("first decode plan");
+    assert_eq!(plan1.kind, GraphKind::Decode);
+    assert_eq!(plan1.batch_capacity, 4);
+    assert_eq!(plan1.estimated_duration_ns(), 127 * MS);
+    assert_eq!(s.estimated_duration_ns(&plan1), Some(127 * MS));
+    s.commit(&plan1, Fence(100)).unwrap();
+    // Second pipelined plan while frame 1 is in flight must also commit cleanly.
+    let plan2 = s.plan().expect("second pipelined decode plan");
+    assert_eq!(plan2.batch_capacity, 4);
+    s.commit(&plan2, Fence(101)).unwrap();
+}
+
+#[test]
+fn deep_only_measured_decode_commits_cleanly_while_pipelined() {
+    let mut s = cold_engine(4, false);
+    let obs = |s: &mut RequestScheduler, batch: usize, ctx_per_lane: u64, ns: u64| {
+        let step = ScheduledStep {
+            kind: GraphKind::Decode,
+            batch_capacity: batch,
+            token_capacity: 1,
+            draft_tokens: 0,
+            packed_token_capacity: 0,
+            lanes: (0..batch)
+                .map(|slot| ScheduledLane {
+                    request: RequestHandle { slot: slot as u32, generation: 1 },
+                    start_position: ctx_per_lane,
+                    tokens: 1,
+                })
+                .collect(),
+            mixed: None,
+            requires_feedback: false,
+        };
+        s.costs.observe(&step, gpu_time(ns));
+    };
+    // Observe all decode shapes ONLY in stratum 2 (32k total KV) on balanced policy.
+    obs(&mut s, 1, 32_768, 120 * MS);
+    obs(&mut s, 2, 16_384, 150 * MS);
+    obs(&mut s, 4, 8_192, 192 * MS);
+    let handles = (0..4).map(|id| add(&mut s, id, 1_024, 32)).collect::<Vec<_>>();
+    ready(&mut s, &handles);
+    for &h in &handles {
+        let req = s.request_mut(h).unwrap();
+        req.consumed_tokens = 1_024;
+        req.scheduled_consumed = 1_024;
+    }
+    let p1 = s.plan().expect("plan1");
+    assert_eq!(p1.batch_capacity, 4);
+    assert_eq!(p1.estimated_duration_ns(), 192 * MS);
+    s.commit(&p1, Fence(100)).unwrap();
+    // Must not fabricate 0 ns or fail pipelined commit!
+    let p2 = s.plan().expect("plan2");
+    assert_eq!(p2.batch_capacity, 4);
+    assert_eq!(p2.estimated_duration_ns(), 192 * MS);
+    s.commit(&p2, Fence(101)).unwrap();
 }

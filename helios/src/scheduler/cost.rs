@@ -72,6 +72,88 @@ pub(super) struct PackedRoundShape {
     pub width: usize,
     pub tokens: usize,
     pub nanos: u64,
+    medians: [Option<u64>; DECODE_CTX_STRATA],
+}
+
+impl PackedRoundShape {
+    pub(super) fn duration_for(&self, total_kv: u64) -> u64 {
+        if self.nanos == 0 {
+            return 0;
+        }
+        DecodeCostModel::predict_from_medians(&self.medians, total_kv).unwrap_or(self.nanos)
+    }
+}
+
+/// Number of total active KV-token strata for `Decode` and `Speculative` shapes.
+const DECODE_CTX_STRATA: usize = 3;
+/// Short-context ceiling (~1.5x `PREFILL_CTX_SCALE`), keeping typical 4x1k batches in stratum 0.
+const DECODE_SHORT_KV_LIMIT: u64 = 6_144;
+/// Medium-context ceiling (6x `PREFILL_CTX_SCALE`), separating 8k C=4 / 32k+ batches into stratum 2.
+const DECODE_MEDIUM_KV_LIMIT: u64 = 24_576;
+
+#[derive(Clone, Default)]
+struct DecodeCostModel {
+    strata: [ReplayTimes; DECODE_CTX_STRATA],
+    medians: [Option<u64>; DECODE_CTX_STRATA],
+    observed_at_ns: [u64; DECODE_CTX_STRATA],
+}
+
+impl DecodeCostModel {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    #[cfg(test)]
+    fn reset_constant(&mut self, nanos: u64, now_ns: u64) {
+        self.strata = Default::default();
+        self.medians = [None; DECODE_CTX_STRATA];
+        self.observed_at_ns = [0; DECODE_CTX_STRATA];
+        if nanos == 0 {
+            return;
+        }
+        self.strata[0].observe(nanos, false);
+        self.medians[0] = Some(nanos);
+        self.observed_at_ns[0] = now_ns;
+    }
+
+    fn stratum(total_kv: u64) -> usize {
+        if total_kv < DECODE_SHORT_KV_LIMIT {
+            0
+        } else if total_kv < DECODE_MEDIUM_KV_LIMIT {
+            1
+        } else {
+            2
+        }
+    }
+
+    fn observe(&mut self, nanos: u64, total_kv: u64, now_ns: u64, ttl_ns: u64) {
+        let s = Self::stratum(total_kv);
+        let stratum_fresh =
+            self.medians[s].is_some() && now_ns.saturating_sub(self.observed_at_ns[s]) < ttl_ns;
+        let med = self.strata[s].observe(nanos, stratum_fresh);
+        self.medians[s] = Some(med);
+        self.observed_at_ns[s] = now_ns;
+    }
+
+    fn predict_from_medians(medians: &[Option<u64>; DECODE_CTX_STRATA], total_kv: u64) -> Option<u64> {
+        let s = Self::stratum(total_kv);
+        if let Some(exact) = medians[s] {
+            return Some(exact);
+        }
+        let lower = (0..s).rev().find_map(|i| medians[i]);
+        let higher = ((s + 1)..DECODE_CTX_STRATA).find_map(|i| medians[i]);
+        match (lower, higher) {
+            (Some(lo), Some(hi)) => Some(((u128::from(lo) + u128::from(hi) + 1) / 2) as u64),
+            (Some(lo), None) => Some(lo),
+            // Preserve the invariant that a measured graph never reverts to 0 ns (unknown).
+            (None, Some(hi)) => Some(hi),
+            (None, None) => None,
+        }
+    }
+
+    fn predict(&self, total_kv: u64) -> Option<u64> {
+        Self::predict_from_medians(&self.medians, total_kv)
+    }
 }
 
 const PREFILL_FILL_STRATA: usize = 2;
@@ -573,11 +655,12 @@ struct Estimate {
     nanos: u64,
     replays: ReplayTimes,
     prefill: Option<PrefillCostModel>,
+    decode: Option<DecodeCostModel>,
     observed_at_ns: u64,
     last_attempt_ns: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ReplayTimes {
     ring: Ring9<u64>,
 }
@@ -875,6 +958,9 @@ impl ActionCosts {
             if let Some(model) = estimate.prefill.as_mut() {
                 model.reset_with_full(nanos);
             }
+            if let Some(model) = estimate.decode.as_mut() {
+                model.reset_constant(nanos, self.now_ns);
+            }
             estimate.observed_at_ns = self.now_ns;
             was
         };
@@ -919,6 +1005,8 @@ impl ActionCosts {
                     } else {
                         None
                     },
+                    decode: matches!(key.kind, GraphKind::Decode | GraphKind::Speculative)
+                        .then(DecodeCostModel::new),
                     observed_at_ns: 0,
                     last_attempt_ns: 0,
                 },
@@ -1426,11 +1514,26 @@ impl ActionCosts {
         self.packed_round_durations.get(batch)?.get(width).copied().flatten()
     }
 
+    pub fn decode_duration_key(&self, key: Key, total_kv: u64) -> Option<u64> {
+        let estimate = self.entry(key)?;
+        if estimate.nanos == 0 {
+            return Some(0);
+        }
+        Some(
+            estimate
+                .decode
+                .as_ref()
+                .and_then(|m| m.predict(total_kv))
+                .unwrap_or(estimate.nanos),
+        )
+    }
+
     pub fn packed_round_shapes(&self) -> impl Iterator<Item = PackedRoundShape> + '_ {
         self.entries.iter().filter(|(key, _)| key.kind == GraphKind::Speculative && key.packed != 0)
             .map(|(key, estimate)| PackedRoundShape {
                 batch: key.batch, drafts: key.drafts, width: key.tokens, tokens: key.packed,
                 nanos: estimate.nanos,
+                medians: estimate.decode.as_ref().map_or([None; DECODE_CTX_STRATA], |m| m.medians),
             })
     }
 
@@ -1529,7 +1632,12 @@ impl ActionCosts {
                 start_position,
             );
         }
-        self.duration_key(Key::from_step(step))
+        let key = Key::from_step(step);
+        if matches!(step.kind, GraphKind::Decode | GraphKind::Speculative) {
+            let total_kv: u64 = step.lanes.iter().map(|lane| lane.start_position).sum();
+            return self.decode_duration_key(key, total_kv);
+        }
+        self.duration_key(key)
     }
 
     pub fn observe(&mut self, step: &ScheduledStep, timing: ExecutionTiming) {
@@ -1582,6 +1690,10 @@ impl ActionCosts {
                     estimate.nanos = model.observe(sample, work, start_position, fresh);
                 } else {
                     estimate.nanos = estimate.replays.observe(sample, fresh);
+                    if let Some(model) = estimate.decode.as_mut() {
+                        let total_kv: u64 = step.lanes.iter().map(|lane| lane.start_position).sum();
+                        model.observe(sample, total_kv, self.now_ns, self.ttl_ns);
+                    }
                 }
                 estimate.observed_at_ns = self.now_ns;
                 (was, estimate.nanos > 0)
@@ -2757,5 +2869,103 @@ mod tests {
         assert_eq!(table.observe(1, timing(200)), Some(200));
         assert!(table.is_fresh(1));
         assert_eq!(table.duration(1), Some(200));
+    }
+
+    #[test]
+    fn decode_cost_model_stratifies_short_and_deep_kv_with_per_stratum_ttl() {
+        let mut model = super::DecodeCostModel::new();
+        let ttl = 30_000_000_000u64;
+        for _ in 0..5 {
+            model.observe(127_000_000, 4_096, 1_000, ttl);
+        }
+        for _ in 0..9 {
+            model.observe(192_000_000, 32_768, 2_000, ttl);
+        }
+        assert_eq!(model.predict(4_096), Some(127_000_000));
+        assert_eq!(model.predict(32_768), Some(192_000_000));
+        assert_eq!(model.predict(12_000), Some(159_500_000));
+        // Expiring stratum 0 resets only stratum 0 while preserving fresh stratum 2.
+        model.observe(110_000_000, 2_048, 1_000 + ttl + 1, ttl);
+        assert_eq!(model.predict(4_096), Some(110_000_000));
+        assert_eq!(model.predict(32_768), Some(192_000_000));
+    }
+
+    #[test]
+    fn decode_cost_model_deep_only_never_fabricates_zero_ns() {
+        let mut model = super::DecodeCostModel::new();
+        let ttl = 30_000_000_000u64;
+        for _ in 0..5 {
+            model.observe(192_000_000, 32_768, 1_000, ttl);
+        }
+        // Measured shapes never revert to 0 ns (unknown) on unpopulated shorter strata.
+        assert_eq!(model.predict(4_096), Some(192_000_000));
+        assert_eq!(model.predict(32_768), Some(192_000_000));
+    }
+
+    #[test]
+    fn action_costs_get_and_packed_shapes_match_on_short_and_deep_kv() {
+        let make = |name: &str, batch: usize| GraphDescriptor {
+            output_bindings: vec![],
+            name: name.into(),
+            kind: GraphKind::Speculative,
+            sampling_mode: SamplingMode::General,
+            confidence_width: 7,
+            draft_tokens: 7,
+            handle: 1,
+            batch_capacity: batch,
+            token_capacity: 8,
+            packed_token_capacity: batch * 8,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        };
+        let graphs = vec![make("spec_b2_w8", 2), make("spec_b4_w8", 4)];
+        let mut costs = ActionCosts::prepared(&graphs, 8).unwrap();
+        let make_step = |batch: usize, ctx_per_lane: u64| ScheduledStep {
+            draft_tokens: 7,
+            kind: GraphKind::Speculative,
+            batch_capacity: batch,
+            token_capacity: 8,
+            packed_token_capacity: batch * 8,
+            mixed: None,
+            lanes: (0..batch)
+                .map(|slot| crate::scheduler::ScheduledLane {
+                    request: crate::scheduler::RequestHandle { slot: slot as u32, generation: 1 },
+                    start_position: ctx_per_lane,
+                    tokens: 8,
+                })
+                .collect(),
+            requires_feedback: false,
+        };
+        let timing = |gpu_ns: u64| {
+            let mut t = crate::execution::ExecutionTiming {
+                wall_ns: gpu_ns,
+                queued: true,
+                ..Default::default()
+            };
+            t.gpu_ns[0] = Some(gpu_ns);
+            t
+        };
+        let b2_short = make_step(2, 1_024);
+        let b4_short = make_step(4, 1_024);
+        let b4_deep = make_step(4, 8_192);
+        for _ in 0..5 {
+            costs.observe(&b2_short, timing(96_000_000));
+            costs.observe(&b4_short, timing(127_000_000));
+        }
+        for _ in 0..9 {
+            costs.observe(&b4_deep, timing(192_000_000));
+        }
+        assert_eq!(costs.get(&b2_short), Some(96_000_000));
+        assert_eq!(costs.get(&b4_short), Some(127_000_000));
+        assert_eq!(costs.get(&b4_deep), Some(192_000_000));
+        let b2_ns = costs.packed_round_shapes().find(|s| s.batch == 2).unwrap().duration_for(2_048);
+        let b4_short_ns = costs.packed_round_shapes().find(|s| s.batch == 4).unwrap().duration_for(4_096);
+        let b4_deep_ns = costs.packed_round_shapes().find(|s| s.batch == 4).unwrap().duration_for(32_768);
+        assert_eq!(b2_ns, 96_000_000);
+        assert_eq!(b4_short_ns, 127_000_000);
+        assert_eq!(b4_deep_ns, 192_000_000);
+        assert!(4.0 / (b4_short_ns as f64) > 2.0 / (b2_ns as f64));
     }
 }

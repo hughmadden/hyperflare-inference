@@ -794,9 +794,11 @@ impl RequestScheduler {
 impl RequestScheduler {
     fn fixed_round_candidate(&self, shape: &cost::PackedRoundShape, prefixes: &[(usize, usize, f64)],
         values: &[LaneValue; REQUEST_LANES], age: f64) -> Option<Candidate> {
+        let pool_mask = prefixes.iter().fold(0u64, |m, &(slot, _, _)| m | (1u64 << slot));
+        let est_nanos = shape.duration_for(self.estimated_cohort_kv(pool_mask, shape.batch));
         let offers: Vec<_> = prefixes.iter().filter_map(|&(slot, length, expected)| {
             (length != 0 && length <= shape.tokens).then(||
-                (slot, length, values[slot].decode(expected, shape.nanos as f64 / 1e6)))
+                (slot, length, values[slot].decode(expected, est_nanos as f64 / 1e6)))
         }).collect();
         let &(_, first_length, _) = offers.first()?;
         let scores: Vec<_> = offers.iter().map(|&(slot, _, value)| (slot, value)).collect();
@@ -853,10 +855,12 @@ impl RequestScheduler {
         for &(slot, length, _) in &offers {
             if mask & (1 << slot) != 0 { host_lengths[slot] = length; }
         }
+        let exact_nanos = shape.duration_for(self.cohort_kv(mask));
+        let value = self.adjust_decode_duration_value(mask, values, value, est_nanos, exact_nanos);
         Some(Candidate { host_lengths: Some(host_lengths), draft_tokens: shape.drafts, kind: GraphKind::Speculative,
             mask, batch: shape.batch, capacity: shape.width, packed_token_capacity: shape.tokens,
-            prefill_capacity: 0, prefill_slot: None, work: 0, duration_ns: shape.nanos,
-            rate: ValueRate::new(shape.nanos, value, age), feedback: false, cold_seed_prefill: false })
+            prefill_capacity: 0, prefill_slot: None, work: 0, duration_ns: exact_nanos,
+            rate: ValueRate::new(exact_nanos, value, age), feedback: false, cold_seed_prefill: false })
     }
 
     #[cfg(test)]
@@ -878,6 +882,10 @@ impl RequestScheduler {
         let mut host_rankings = HashMap::new();
         let mut order = Vec::with_capacity(available.len());
         let mut frontier = std::collections::BinaryHeap::new();
+        let avail_kv_sum: u64 = available
+            .iter()
+            .map(|&slot| self.slots[slot].request.as_ref().unwrap().scheduled_consumed)
+            .fold(0u64, u64::saturating_add);
         for shape in self.costs.packed_round_shapes() {
             if shape.batch > self.limits.request_slots
                 || !self.speculative_widths_for(shape.batch).contains(&shape.width) { continue; }
@@ -943,7 +951,13 @@ impl RequestScheduler {
                 Some(host_rankings.entry((shape.drafts, shape.width)).or_insert_with(||
                     self.host_prefix_ranking(&available, shape.drafts, shape.width, values, optimistic)))
             };
-            let nanos = shape.nanos;
+            let est_kv = if available.is_empty() {
+                0
+            } else {
+                let take = shape.batch.min(shape.tokens).min(available.len()) as u64;
+                avail_kv_sum.saturating_mul(take) / available.len() as u64
+            };
+            let nanos = shape.duration_for(est_kv);
             let mut base = [0.0; REQUEST_LANES];
             let mut full = [0.0; REQUEST_LANES];
             let mut limits = [0; REQUEST_LANES];
@@ -954,7 +968,7 @@ impl RequestScheduler {
                     .map(|&rank| gains[rank]).sum::<f64>();
                 limits[slot] = self.speculative_tokens(request, (shape.drafts + 1).min(shape.width));
             }
-            let mut best: Option<(u64, f64, Option<[usize; REQUEST_LANES]>)> = None;
+            let mut best: Option<(u64, u64, ValueRate, Option<[usize; REQUEST_LANES]>)> = None;
             // Alternate bounded orderings expose long useful prefixes, delivery
             // fairness, and short tails. Every cohort is priced by its causal
             // prefix allocation and the full measured physical B/D/W/P round.
@@ -974,10 +988,13 @@ impl RequestScheduler {
                 let mut host_lengths = [0; REQUEST_LANES];
                 // A lane's value changes only when its host prefix length does.
                 let mut lane_terms = [(0, 0.0); REQUEST_LANES];
-                let (mut mask, mut pending_value, mut draft_value, mut draft_cap, mut total_ceiling_drafts) =
-                    (0u64, 0., 0., 0., 0usize);
+                let (mut mask, mut cohort_kv, mut pending_value, mut draft_value, mut draft_cap, mut total_ceiling_drafts) =
+                    (0u64, 0u64, 0., 0., 0., 0usize);
                 for (count, &(slot, _)) in order.iter().take(shape.batch.min(shape.tokens)).enumerate() {
                     mask |= 1 << slot;
+                    cohort_kv = cohort_kv.saturating_add(
+                        self.slots[slot].request.as_ref().unwrap().scheduled_consumed,
+                    );
                     pending_value += base[slot];
                     let value = if let Some(ranking) = &host_ranking {
                         ranking.extend_cohort(slot, &mut host_lengths, &mut frontier, shape.tokens - count - 1);
@@ -1015,19 +1032,30 @@ impl RequestScheduler {
                         };
                         pending_value + effective_draft
                     };
-                    if best.is_none_or(|(old_mask, old_value, _)|
-                        value > old_value || (value == old_value &&
-                            (mask.count_ones(), std::cmp::Reverse(mask)) >
-                            (old_mask.count_ones(), std::cmp::Reverse(old_mask)))) {
-                        best = Some((mask, value, host_ranking.as_ref().map(|_| host_lengths)));
+                    let exact_nanos = shape.duration_for(cohort_kv);
+                    let exact_value = self.adjust_decode_duration_value(
+                        mask, values, value, nanos, exact_nanos,
+                    );
+                    let rate = ValueRate::new(exact_nanos, exact_value, age);
+                    if best.is_none_or(|(old_mask, _, old_rate, _)| {
+                        match rate.compare(old_rate) {
+                            std::cmp::Ordering::Greater => true,
+                            std::cmp::Ordering::Equal => {
+                                (mask.count_ones(), std::cmp::Reverse(mask))
+                                    > (old_mask.count_ones(), std::cmp::Reverse(old_mask))
+                            }
+                            std::cmp::Ordering::Less => false,
+                        }
+                    }) {
+                        best = Some((mask, exact_nanos, rate, host_ranking.as_ref().map(|_| host_lengths)));
                     }
                 }
             }
-            if let Some((mask, value, host_lengths)) = best {
+            if let Some((mask, exact_nanos, rate, host_lengths)) = best {
                 output.push(Candidate { host_lengths, draft_tokens: shape.drafts, kind: GraphKind::Speculative,
                     mask, batch: shape.batch, capacity: shape.width, packed_token_capacity: shape.tokens,
-                    prefill_capacity: 0, prefill_slot: None, work: 0, duration_ns: nanos,
-                    rate: ValueRate::new(nanos, value, age), feedback: false, cold_seed_prefill: false,
+                    prefill_capacity: 0, prefill_slot: None, work: 0, duration_ns: exact_nanos,
+                    rate, feedback: false, cold_seed_prefill: false,
                     });
             }
         }

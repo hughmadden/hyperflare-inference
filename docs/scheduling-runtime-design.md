@@ -305,8 +305,14 @@ CUDA replay interval minus exposed frame-owned embedding-readiness delay
 host dispatch/polling are excluded, and missing/zero intervals neither update
 nor freshen estimates.
 
-Fixed-work graphs and packed multi-request prefill graphs (`batch >= 2`) take
-the flat 9-sample rolling median (middle-pair mean for even counts `< 9`). Solo
+Fixed-work maintenance graphs and packed multi-request prefill graphs
+(`batch >= 2`) take the flat 9-sample rolling median (middle-pair mean for even
+counts `< 9`). `DECODE` and `SPECULATIVE` graphs additionally stratify 9-sample
+medians across 3 total active KV-token buckets (`< 6144`, `6144..24576`,
+`>= 24576`, summed across active lanes' `start_position`) with per-stratum TTL
+expiry (`estimate_ttl_ns`), interpolating unpopulated middle buckets, falling
+back to the nearest populated bucket so a measured shape never reverts to `0`,
+and retaining the flat all-context rolling median for scalar normalizers. Solo
 (`batch == 1`) pure prefill (`PREFILL`, `TERMINAL_PREFILL`, `SCORED_PREFILL`)
 and `MIXED` graphs define fill fraction `u = clamp(work, 1, capacity) / capacity`
 and context feature `h = u * (start_position / 4096)`, stratifying 9-sample
