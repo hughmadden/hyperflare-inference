@@ -415,6 +415,62 @@ fn official(
     })
 }
 
+/// Prompt rendering marks grounding tokens in assistant content and reasoning,
+/// but tool-call arguments are rendered as DSML parameter text. Mark grounding
+/// tokens in assistant messages there too so replayed calls keep the special
+/// token IDs the model originally generated.
+fn extend_tool_call_argument_grounding(
+    rendered: &mut deepseek_recipe_encoding::RenderedPrompt,
+) {
+    const GROUNDING: [SpecialToken; 8] = [
+        SpecialToken::Ref,
+        SpecialToken::RefEnd,
+        SpecialToken::Box,
+        SpecialToken::BoxEnd,
+        SpecialToken::Point,
+        SpecialToken::PointEnd,
+        SpecialToken::Polygon,
+        SpecialToken::PolygonEnd,
+    ];
+    let assistant = SpecialToken::Assistant.default_str();
+    let mut messages = Vec::new();
+    for bounds in rendered.message_boundaries.windows(2) {
+        let is_assistant = rendered.special_ranges.iter().any(|range| {
+            range.start >= bounds[0]
+                && range.end <= bounds[1]
+                && &rendered.prompt[range.clone()] == assistant
+        });
+        if is_assistant {
+            messages.push((bounds[0], bounds[1]));
+        }
+    }
+    let mut additions = Vec::new();
+    for (start, end) in messages {
+        for token in GROUNDING {
+            let marker = token.default_str();
+            for (offset, _) in rendered.prompt[start..end].match_indices(marker) {
+                let range = start + offset..start + offset + marker.len();
+                let overlaps = rendered
+                    .special_ranges
+                    .iter()
+                    .any(|existing| existing.start < range.end && range.start < existing.end)
+                    || additions
+                        .iter()
+                        .any(|existing: &std::ops::Range<usize>| {
+                            existing.start < range.end && range.start < existing.end
+                        });
+                if !overlaps {
+                    additions.push(range);
+                }
+            }
+        }
+    }
+    if !additions.is_empty() {
+        rendered.special_ranges.extend(additions);
+        rendered.special_ranges.sort_by_key(|range| range.start);
+    }
+}
+
 pub(super) fn render(
     frontend: &Frontend,
     messages: &[Json],
@@ -432,11 +488,12 @@ pub(super) fn render_with_prefix(
 ) -> Result<(RenderedPrompt, Option<super::RenderedPrefix>, usize)> {
     let (conversation, assistant_hints, reasoning_effort_score) =
         conversation(frontend, messages, options)?;
-    let rendered = official(
+    let mut rendered = official(
         frontend.prompt_encoder,
         &conversation,
         reasoning_effort_score,
     )?;
+    extend_tool_call_argument_grounding(&mut rendered);
     let image_sources = rendered
         .image_sources
         .into_iter()
