@@ -380,26 +380,90 @@ fn parse_hugetlb_2mb_page_count_bytes(contents: &str) -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-fn hugetlb_2mb_overcommit_pages() -> u64 {
-    std::fs::read_to_string("/sys/kernel/mm/hugepages/hugepages-2048kB/nr_overcommit_hugepages")
-        .ok()
-        .and_then(|contents| contents.trim().parse::<u64>().ok())
-        .unwrap_or(0)
+fn hugetlb_2mb_sysfs_pages(file: &str) -> Option<u64> {
+    std::fs::read_to_string(format!(
+        "/sys/kernel/mm/hugepages/hugepages-2048kB/{file}"
+    ))
+    .ok()?
+    .trim()
+    .parse::<u64>()
+    .ok()
 }
 
-/// Whether a rounded 2 MiB HugeTLB request fits within the pre-allocated pool
-/// (`free_bytes`) plus the kernel's overcommit allowance. Without this bound,
-/// an overcommitted mapping can succeed while a prefault fault later delivers
-/// SIGBUS once the pool and overcommit quota are exhausted.
 #[cfg(target_os = "linux")]
-fn hugetlb_request_fits(
-    rounded_bytes: usize,
-    free_bytes: u64,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Hugetlb2mbCounters {
+    free_pages: u64,
+    reserved_pages: u64,
     overcommit_pages: u64,
-) -> bool {
-    free_bytes
-        .saturating_add(overcommit_pages.saturating_mul(HUGETLB_2MB as u64))
-        >= rounded_bytes as u64
+    surplus_pages: u64,
+}
+
+/// Huge pages currently usable for a new 2 MiB mapping.
+///
+/// `free_pages` includes pages promised to existing reservations, so subtract
+/// `reserved_pages`; reservations beyond the free pool must come from the
+/// overcommit quota. The overcommit quota is also reduced by already-consumed
+/// surplus pages. This prevents a mapping from passing the precheck while a
+/// later prefault fault delivers SIGBUS because the request exceeds remaining
+/// pool plus overcommit capacity.
+#[cfg(target_os = "linux")]
+fn hugetlb_available_pages(
+    free_pages: u64,
+    reserved_pages: u64,
+    overcommit_pages: u64,
+    surplus_pages: u64,
+) -> u64 {
+    let unreserved_free = free_pages.saturating_sub(reserved_pages);
+    let reserved_beyond_free = reserved_pages.saturating_sub(free_pages);
+    let overcommit_consumed = surplus_pages.max(reserved_beyond_free);
+    unreserved_free.saturating_add(overcommit_pages.saturating_sub(overcommit_consumed))
+}
+
+#[cfg(target_os = "linux")]
+fn hugetlb_global_counters() -> Option<Hugetlb2mbCounters> {
+    Some(Hugetlb2mbCounters {
+        free_pages: hugetlb_2mb_sysfs_pages("free_hugepages")?,
+        reserved_pages: hugetlb_2mb_sysfs_pages("resv_hugepages")?,
+        overcommit_pages: hugetlb_2mb_sysfs_pages("nr_overcommit_hugepages")?,
+        surplus_pages: hugetlb_2mb_sysfs_pages("surplus_hugepages")?,
+    })
+}
+
+/// Available 2 MiB huge pages for the cpuset-allowed pool plus remaining
+/// overcommit capacity.
+#[cfg(target_os = "linux")]
+fn hugetlb_available_pages_current() -> Option<u64> {
+    let counters = hugetlb_global_counters()?;
+    let free_pages = free_hugetlb_2mb_bytes()? / HUGETLB_2MB as u64;
+    Some(hugetlb_available_pages(
+        free_pages,
+        counters.reserved_pages,
+        counters.overcommit_pages,
+        counters.surplus_pages,
+    ))
+}
+
+/// Available 2 MiB huge pages for one NUMA node, using that node's free pages
+/// and the global reservation/surplus/overcommit counters conservatively.
+#[cfg(target_os = "linux")]
+fn hugetlb_available_pages_on_node(node: u32) -> Option<u64> {
+    let counters = hugetlb_global_counters()?;
+    let node_free_pages =
+        free_hugetlb_2mb_bytes_on_node(node)? / HUGETLB_2MB as u64;
+    Some(hugetlb_available_pages(
+        node_free_pages,
+        counters.reserved_pages,
+        counters.overcommit_pages,
+        counters.surplus_pages,
+    ))
+}
+
+/// Whether a rounded 2 MiB HugeTLB request fits within the remaining available
+/// huge pages (unreserved pool free + unconsumed overcommit quota).
+#[cfg(target_os = "linux")]
+fn hugetlb_request_fits(rounded_bytes: usize, available_pages: u64) -> bool {
+    available_pages.saturating_mul(HUGETLB_2MB as u64) >= rounded_bytes as u64
 }
 
 /// Free pre-allocated 2 MiB `MAP_HUGETLB` bytes on NUMA `node`, if readable from Linux sysfs.
@@ -680,30 +744,30 @@ fn try_map_hugetlb_2mb_raw_on_node(
 ) -> io::Result<(*mut libc::c_void, usize)> {
     let rounded = align_up_hugetlb_2mb(bytes)
         .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-    let overcommit_pages = hugetlb_2mb_overcommit_pages();
     let (mode, mask) = if let Some(node) = numa_node {
         let allowed = read_mems_allowed_list();
         if let Some(node_mask) = single_node_numa_mask(node, allowed.as_deref()) {
-            // Check per-node free 2 MiB hugepages plus overcommit quota before
-            // mapping so per-rank allocations fall back locally rather than
-            // spilling across sockets or risking SIGBUS under exhaustion.
-            if let Some(node_free) = free_hugetlb_2mb_bytes_on_node(node)
-                && !hugetlb_request_fits(rounded, node_free, overcommit_pages)
+            // Check per-node available 2 MiB hugepages (unreserved free plus
+            // remaining global overcommit quota) before mapping so per-rank
+            // allocations fall back locally rather than spilling across sockets
+            // or risking SIGBUS under exhaustion.
+            if let Some(node_available) = hugetlb_available_pages_on_node(node)
+                && !hugetlb_request_fits(rounded, node_available)
             {
                 return Err(io::Error::from_raw_os_error(libc::ENOMEM));
             }
             (MPOL_PREFERRED, Some(node_mask))
         } else {
-            if let Some(allowed_free) = free_hugetlb_2mb_bytes()
-                && !hugetlb_request_fits(rounded, allowed_free, overcommit_pages)
+            if let Some(available) = hugetlb_available_pages_current()
+                && !hugetlb_request_fits(rounded, available)
             {
                 return Err(io::Error::from_raw_os_error(libc::ENOMEM));
             }
             (MPOL_INTERLEAVE, online_allowed_numa_interleave_mask())
         }
     } else {
-        if let Some(allowed_free) = free_hugetlb_2mb_bytes()
-            && !hugetlb_request_fits(rounded, allowed_free, overcommit_pages)
+        if let Some(available) = hugetlb_available_pages_current()
+            && !hugetlb_request_fits(rounded, available)
         {
             return Err(io::Error::from_raw_os_error(libc::ENOMEM));
         }
@@ -1816,26 +1880,43 @@ pub unsafe fn advise_hugepage_if_nonblocking(address: usize, bytes: usize, share
     }
 }
 
+#[cfg(target_os = "linux")]
+fn unmap_host_tracked_with(
+    address: usize,
+    bytes: usize,
+    unmap: impl FnOnce(usize, usize) -> io::Result<()>,
+) -> io::Result<()> {
+    // Keep the tracking map locked across munmap and removal so a concurrent
+    // mapping that reuses this address cannot insert its new tracking entry
+    // before the old entry is removed. Removing it afterwards would lose the
+    // new mapping's tracked HugeTLB length.
+    let mut mappings = hugetlb_mappings().lock().unwrap_or_else(|e| e.into_inner());
+    let actual_bytes = mappings.get(&address).copied().unwrap_or(bytes);
+    unmap(address, actual_bytes)?;
+    mappings.remove(&address);
+    Ok(())
+}
+
 unsafe fn unmap_host_checked(address: usize, bytes: usize) -> io::Result<()> {
     #[cfg(target_os = "linux")]
-    let (actual_bytes, tracked) = {
-        let mappings = hugetlb_mappings().lock().unwrap_or_else(|e| e.into_inner());
-        (mappings.get(&address).copied().unwrap_or(bytes), mappings.contains_key(&address))
-    };
+    {
+        unmap_host_tracked_with(address, bytes, |address, actual_bytes| {
+            let rc = unsafe { libc::munmap(address as *mut _, actual_bytes) };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        })
+    }
     #[cfg(not(target_os = "linux"))]
-    let (actual_bytes, tracked) = (bytes, false);
-    let rc = unsafe { libc::munmap(address as *mut _, actual_bytes) };
-    if rc == 0 {
-        #[cfg(target_os = "linux")]
-        if tracked {
-            hugetlb_mappings()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&address);
+    {
+        let rc = unsafe { libc::munmap(address as *mut _, bytes) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
         }
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
     }
 }
 
@@ -3870,12 +3951,62 @@ VmFlags: rd wr mr mw me ac hg sd
     #[test]
     fn t018_hugetlb_overcommit_budget_bounds_pool_plus_overcommit_quota() {
         let page = HUGETLB_2MB;
-        assert!(hugetlb_request_fits(2 * page, page as u64, 1));
-        assert!(!hugetlb_request_fits(3 * page, page as u64, 1));
-        assert!(!hugetlb_request_fits(4 * page, 0, 1));
-        assert!(hugetlb_request_fits(3 * page, 3 * page as u64, 0));
-        assert!(!hugetlb_request_fits(4 * page, 3 * page as u64, 0));
-        assert!(hugetlb_request_fits(usize::MAX, u64::MAX, u64::MAX));
+        // Pool free + full unused overcommit quota.
+        assert_eq!(hugetlb_available_pages(8, 0, 4, 0), 12);
+        // Consumed surplus pages reduce the remaining overcommit quota.
+        assert_eq!(hugetlb_available_pages(8, 0, 4, 3), 9);
+        // Reservations consume free pool pages and are not available.
+        assert_eq!(hugetlb_available_pages(8, 5, 4, 0), 7);
+        // Reservations beyond the free pool must consume overcommit quota.
+        assert_eq!(hugetlb_available_pages(0, 8, 10, 0), 2);
+        assert_eq!(hugetlb_available_pages(2, 5, 10, 0), 7);
+        // Exhaustion clamps at zero instead of wrapping.
+        assert_eq!(hugetlb_available_pages(0, 0, 0, 0), 0);
+        assert_eq!(hugetlb_available_pages(1, 5, 3, 4), 0);
+
+        assert!(hugetlb_request_fits(2 * page, 2));
+        assert!(!hugetlb_request_fits(3 * page, 2));
+        assert!(hugetlb_request_fits(usize::MAX, u64::MAX));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn t018_unmap_holds_tracking_lock_across_munmap_for_address_reuse() {
+        // Exercise the tracking critical section without touching a real mapping.
+        let address = 0x1000usize;
+        let requested = HUGETLB_2MB;
+        let reused_len = 3 * HUGETLB_2MB;
+        assert!(!is_hugetlb_mapping(address));
+        record_hugetlb_mapping(address, HUGETLB_2MB);
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let reuse = std::thread::spawn(move || {
+            record_hugetlb_mapping(address, reused_len);
+            let _ = done_tx.send(());
+        });
+        unmap_host_tracked_with(address, requested, move |_, _| {
+            // If the tracking lock is released before munmap returns, the
+            // concurrent reuse can insert its entry here and be removed by the
+            // unmap cleanup below. The fixed path blocks it until after removal.
+            let _ = done_rx.recv_timeout(std::time::Duration::from_millis(100));
+            Ok(())
+        })
+        .expect("simulated unmap succeeds");
+        reuse.join().unwrap();
+
+        assert!(
+            is_hugetlb_mapping(address),
+            "a concurrent mapping reusing the unmapped address must retain its tracking entry"
+        );
+        assert_eq!(
+            host_mapping_len(address, requested),
+            reused_len,
+            "new mapping length must not be erased by the old unmap"
+        );
+        hugetlb_mappings()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&address);
     }
 
     #[cfg(target_os = "linux")]
