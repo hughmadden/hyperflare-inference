@@ -251,6 +251,32 @@ struct Storage {
     mappings: Vec<(u64, usize)>,
 }
 
+/// Builds a graph memcpy endpoint for an allocation storage slice. Host-registered
+/// (non-VMM) `MappedHost` storage is addressed through the host pointer with
+/// `CU_MEMORYTYPE_HOST`; device, peer, and VMM-backed mapped-host storage use the
+/// device addressable path with `CU_MEMORYTYPE_DEVICE`.
+fn copy_endpoint(
+    storage: &Storage,
+    offset: usize,
+    nbytes: usize,
+    host_vmm: bool,
+) -> CopyEndpoint {
+    let address = storage.address + offset as u64;
+    let host = matches!(storage.memory, Memory::MappedHost) && !host_vmm;
+    CopyEndpoint {
+        memory_type: if host {
+            driver::CU_MEMORYTYPE_HOST as i32
+        } else {
+            driver::CU_MEMORYTYPE_DEVICE as i32
+        },
+        host: if host { address as Handle } else { null_mut() },
+        device: if host { 0 } else { address },
+        pitch: nbytes,
+        height: 1,
+        ..CopyEndpoint::default()
+    }
+}
+
 /// Owns a CUDA context and every allocation, module, and graph loaded into it.
 /// Borrowed handles remain valid until this owner is dropped, after replay drains.
 pub struct NativeResources {
@@ -2550,31 +2576,46 @@ impl NativeResources {
                             destination,
                             nbytes,
                         } => {
-                            let endpoint = |reference| CopyEndpoint {
-                                memory_type: 2,
-                                device: self.address(reference),
-                                pitch: *nbytes,
-                                height: 1,
-                                ..CopyEndpoint::default()
-                            };
+                            let source_storage = &self.allocations[&source.allocation];
+                            let destination_storage = &self.allocations[&destination.allocation];
                             let params = CopyParams {
-                                source: endpoint(source),
-                                destination: endpoint(destination),
+                                source: copy_endpoint(
+                                    source_storage,
+                                    source.offset,
+                                    *nbytes,
+                                    self.host_vmm,
+                                ),
+                                destination: copy_endpoint(
+                                    destination_storage,
+                                    destination.offset,
+                                    *nbytes,
+                                    self.host_vmm,
+                                ),
                                 width: *nbytes,
                                 height: 1,
                                 depth: 1,
                             };
-                            driver.check(
-                                "cuGraphAddMemcpyNode",
-                                (driver.graph_copy)(
-                                    &mut result,
-                                    handle,
-                                    null(),
-                                    0,
-                                    &params,
-                                    graph_context,
-                                ),
-                            )?;
+                            driver
+                                .check(
+                                    "cuGraphAddMemcpyNode",
+                                    (driver.graph_copy)(
+                                        &mut result,
+                                        handle,
+                                        null(),
+                                        0,
+                                        &params,
+                                        graph_context,
+                                    ),
+                                )
+                                .map_err(|error| {
+                                    invalid(format!(
+                                        "graph {:?} copy allocation {:?} -> {:?} ({} bytes): {error}",
+                                        graph.name,
+                                        source.allocation,
+                                        destination.allocation,
+                                        nbytes
+                                    ))
+                                })?;
                         }
                     }
                     nodes.push(result);
@@ -7994,6 +8035,16 @@ where
                 ));
             }
         }
+        let mapped_allocations: Vec<(u64, u64)> = core
+            .allocations
+            .iter()
+            .filter(|allocation| matches!(allocation.memory, Memory::MappedHost) && allocation.nbytes > 0)
+            .filter_map(|allocation| {
+                allocation
+                    .address
+                    .map(|address| (address, allocation.nbytes as u64))
+            })
+            .collect();
         for &(span_addr, span_bytes, flags, _used_hugetlb) in mapped_spans {
             // Registration does not pin host memory for an integrated GPU, and a
             // swapped-out page turns each GPU access during replay into a fault.
@@ -8003,7 +8054,11 @@ where
                     "cannot lock {span_bytes} bytes of mapped host storage: {error}; raise RLIMIT_MEMLOCK"
                 )));
             }
-            for (chunk_addr, chunk_bytes) in registration_chunks(span_addr, span_bytes) {
+            for (chunk_addr, chunk_bytes) in registration_chunks_preserving_allocations(
+                span_addr,
+                span_bytes,
+                mapped_allocations.iter().copied(),
+            ) {
                 pending.chunks.push((chunk_addr, chunk_bytes, flags));
             }
         }
@@ -8214,7 +8269,7 @@ fn prefault_slices(allocations: impl Iterator<Item = (usize, usize)>) -> Vec<(us
     slices
 }
 
-#[cfg(any(unix, test))]
+#[cfg(test)]
 fn registration_chunks(span_addr: u64, span_bytes: usize) -> Vec<(u64, usize)> {
     let mut chunks = Vec::new();
     let Some(span_end) = span_addr.checked_add(span_bytes as u64) else {
@@ -8229,6 +8284,58 @@ fn registration_chunks(span_addr: u64, span_bytes: usize) -> Vec<(u64, usize)> {
         } else {
             span_end
         };
+        chunks.push((cur, (next - cur) as usize));
+        cur = next;
+    }
+    chunks
+}
+
+/// Splits a coalesced host span at 512 MiB PMD boundaries while keeping each
+/// `MappedHost` allocation contained in a single registration chunk. When a PMD
+/// boundary falls inside an allocation, the cut is extended to the page-aligned
+/// end of that allocation instead of splitting its registration.
+#[cfg(any(unix, test))]
+fn registration_chunks_preserving_allocations(
+    span_addr: u64,
+    span_bytes: usize,
+    allocations: impl IntoIterator<Item = (u64, u64)>,
+) -> Vec<(u64, usize)> {
+    let mut chunks = Vec::new();
+    let Some(span_end) = span_addr.checked_add(span_bytes as u64) else {
+        return chunks;
+    };
+    let mut protected: Vec<(u64, u64)> = allocations
+        .into_iter()
+        .filter_map(|(start, nbytes)| {
+            let end = start.checked_add(nbytes)?;
+            (nbytes > 0 && start < span_end && end > span_addr)
+                .then_some((start.max(span_addr), end.min(span_end)))
+        })
+        .collect();
+    protected.sort_unstable();
+    let align = REGISTER_CHUNK_BYTES as u64;
+    let page = 4096u64;
+    let mut cur = span_addr;
+    while cur < span_end {
+        let next_aligned = (cur.saturating_add(align)) & !(align - 1);
+        let mut next = if next_aligned > cur {
+            next_aligned.min(span_end)
+        } else {
+            span_end
+        };
+        if let Some(&(_, end)) = protected
+            .iter()
+            .find(|&&(start, end)| start < next && next < end)
+        {
+            let aligned_end = end
+                .checked_add(page - 1)
+                .map(|value| value & !(page - 1))
+                .unwrap_or(span_end);
+            next = aligned_end.min(span_end).max(cur);
+            if next == cur {
+                next = span_end;
+            }
+        }
         chunks.push((cur, (next - cur) as usize));
         cur = next;
     }
