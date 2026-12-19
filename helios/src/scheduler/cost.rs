@@ -328,7 +328,8 @@ impl DecodeCostModel {
     }
 }
 
-const PREFILL_FILL_STRATA: usize = 2;
+const PREFILL_FILL_STRATA: usize = 4;
+const PREFILL_NEAR_FULL_MIN_FILL: f64 = 0.85;
 const PREFILL_CTX_STRATA: usize = 3;
 const PREFILL_STRATA: usize = PREFILL_FILL_STRATA * PREFILL_CTX_STRATA;
 const PREFILL_CTX_SCALE: f64 = 4096.0;
@@ -360,6 +361,8 @@ pub(super) struct PrefillPredictor {
     pos_u_max: f64,
     t_at_umin: f64,
     pos_t_at_umax: f64,
+    pos_h_at_umax: f64,
+    full_cap_nanos: u64,
     has_zero_fill: bool,
     has_deep_context: bool,
 }
@@ -375,6 +378,8 @@ impl PrefillPredictor {
             pos_u_max: 1.0,
             t_at_umin: nanos_f,
             pos_t_at_umax: nanos_f,
+            pos_h_at_umax: 0.0,
+            full_cap_nanos: 0,
             has_zero_fill: false,
             has_deep_context: false,
         }
@@ -410,6 +415,13 @@ impl PrefillPredictor {
         self
     }
 
+    /// Returns whether positive-fill observations reach the near-full stratum
+    /// (`pos_u_max > PREFILL_NEAR_FULL_MIN_FILL`), anchoring full-chunk duration without
+    /// long-range upward extrapolation.
+    fn has_near_full_observation(&self) -> bool {
+        self.pos_u_max > PREFILL_NEAR_FULL_MIN_FILL
+    }
+
     fn upward_extrapolation_floor(&self, u: f64) -> f64 {
         if self.pos_u_max > 0.0
             && (self.pos_u_max - self.pos_u_min) < 0.15
@@ -419,6 +431,31 @@ impl PrefillPredictor {
         } else {
             0.0
         }
+    }
+
+    fn extrapolation_cap(&self, u: f64) -> Option<f64> {
+        if self.full_cap_nanos == 0 || self.has_near_full_observation() || u <= self.pos_u_max {
+            return None;
+        }
+        // Fixed graph overhead makes zero-intercept or low-fill secant scaling overestimate
+        // full-chunk duration. Hold extrapolation at `full_cap_nanos` while `pos_t_at_umax`
+        // stays within it, and extend continuously above `full_cap_nanos` on genuine slowdowns.
+        let cap = self.full_cap_nanos as f64;
+        let bound = if self.pos_t_at_umax <= cap {
+            cap
+        } else {
+            let scale = (u / self.pos_u_max).min(PREFILL_MAX_UPWARD_EXTRAPOLATION);
+            cap + (self.pos_t_at_umax - cap) * scale
+        };
+        Some(bound.max(self.theta[0] + self.theta[1] * self.pos_u_max))
+    }
+
+    fn base_cost(&self, u: f64) -> f64 {
+        let mut base = (self.theta[0] + self.theta[1] * u).max(self.upward_extrapolation_floor(u));
+        if let Some(cap) = self.extrapolation_cap(u) {
+            base = base.min(cap);
+        }
+        base
     }
 
     /// Affine representation of full-chunk (`work == capacity`) duration as a function of
@@ -438,7 +475,7 @@ impl PrefillPredictor {
                 slope_per_pos_ns: 0.0,
             };
         }
-        let intercept = (self.theta[0] + self.theta[1]).max(self.upward_extrapolation_floor(1.0));
+        let intercept = self.base_cost(1.0);
         let slope = self.theta[2] / PREFILL_CTX_SCALE;
         if slope == 0.0 {
             let nanos = self.predict(self.capacity, 0);
@@ -480,9 +517,10 @@ impl PrefillPredictor {
         let u = work.clamp(1, cap) as f64 / cap as f64;
         let h = u * (start_position as f64 / PREFILL_CTX_SCALE);
         // Bounded constant-throughput upward guard when only a narrow positive-fill regime has
-        // been observed (`pos_u_max - pos_u_min < 0.15`), preventing partial fills from discounting
+        // been observed (`pos_u_max - pos_u_min < 0.15`), capped at the retained near-full
+        // baseline until a near-full observation exists, preventing partial fills from discounting
         // full-chunk cost while avoiding uncapped post-TTL lockout on large capacities.
-        let base = (self.theta[0] + self.theta[1] * u).max(self.upward_extrapolation_floor(u));
+        let base = self.base_cost(u);
         clamp_nanos(base + self.theta[2] * h)
     }
 }
@@ -568,6 +606,10 @@ struct PrefillCostModel {
     zero_fill: PrefillBucket,
     strata: [PrefillBucket; PREFILL_STRATA],
     predictor: Option<PrefillPredictor>,
+    /// Most recent near-full (`pos_u_max > PREFILL_NEAR_FULL_MIN_FILL`) zero-context full-chunk
+    /// duration, de-biased with a borrowed peer context slope when observed in a single context
+    /// stratum at nonzero position.
+    last_measured_full_nanos: u64,
 }
 
 impl PrefillCostModel {
@@ -577,6 +619,7 @@ impl PrefillCostModel {
             zero_fill: PrefillBucket::default(),
             strata: [PrefillBucket::default(); PREFILL_STRATA],
             predictor: None,
+            last_measured_full_nanos: 0,
         }
     }
 
@@ -584,11 +627,13 @@ impl PrefillCostModel {
     fn reset_with_full(&mut self, nanos: u64) {
         self.zero_fill = PrefillBucket::default();
         self.strata = [PrefillBucket::default(); PREFILL_STRATA];
+        self.last_measured_full_nanos = nanos;
         if nanos == 0 {
             self.predictor = None;
             return;
         }
-        self.strata[3].observe(PrefillSample { nanos, u: 1.0, h: 0.0 });
+        self.strata[(PREFILL_FILL_STRATA - 1) * PREFILL_CTX_STRATA]
+            .observe(PrefillSample { nanos, u: 1.0, h: 0.0 });
         self.predictor = Some(PrefillPredictor::constant(self.capacity, nanos));
     }
 
@@ -607,7 +652,15 @@ impl PrefillCostModel {
             let cap = self.capacity.max(1);
             let u = work.clamp(1, cap) as f64 / cap as f64;
             let h = u * (start_position as f64 / PREFILL_CTX_SCALE);
-            let fill_bin = usize::from(u > 0.5);
+            let fill_bin = if u <= 0.0625 {
+                0
+            } else if u <= 0.45 {
+                1
+            } else if u <= PREFILL_NEAR_FULL_MIN_FILL {
+                2
+            } else {
+                3
+            };
             let ctx_bin = if start_position < 4096 {
                 0
             } else if start_position < 32768 {
@@ -621,7 +674,11 @@ impl PrefillCostModel {
         let predictor = self.fit();
         self.predictor = Some(predictor);
         if predictor.has_positive_fill() {
-            predictor.predict(self.capacity, 0)
+            let full = predictor.predict(self.capacity, 0);
+            if predictor.has_near_full_observation() {
+                self.last_measured_full_nanos = full;
+            }
+            full
         } else {
             predictor.predict(0, 0)
         }
@@ -747,6 +804,8 @@ impl PrefillCostModel {
             pos_u_max,
             t_at_umin,
             pos_t_at_umax,
+            pos_h_at_umax: if pos_h_at_umax.is_finite() { pos_h_at_umax } else { 0.0 },
+            full_cap_nanos: self.last_measured_full_nanos,
             has_zero_fill,
             has_deep_context,
         }
@@ -2040,6 +2099,91 @@ impl ActionCosts {
             self.refresh_packed_durations();
             if (key.kind.is_prefill() && key.batch == 1) || key.kind == GraphKind::Mixed {
                 self.refresh_prefill_context_slopes();
+                self.debias_last_measured_full_nanos(index, key);
+            }
+        }
+    }
+
+    /// Like the fresh-peer lookup, but suitable for de-biasing a retained near-full baseline
+    /// after TTL expiry: falls back to the largest measured strictly larger peer even when stale.
+    fn borrowed_prefill_context_slope_for_baseline(&self, kind: GraphKind, capacity: usize) -> Option<f64> {
+        if let Some(theta2) = self.borrowed_prefill_context_slope(kind, capacity) {
+            return Some(theta2);
+        }
+        let slot = prefill_kind_slot(kind)?;
+        if let Some(theta2) = self.prefill_context_slopes[slot]
+            .iter()
+            .find(|&&(peer_cap, slope, _)| peer_cap > capacity && slope > 0.0)
+            .map(|&(_, slope, _)| slope * capacity.max(1) as f64)
+        {
+            return Some(theta2);
+        }
+        if kind == GraphKind::TerminalPrefill {
+            return self.prefill_context_slopes[prefill_kind_slot(GraphKind::Prefill)?]
+                .iter()
+                .find(|&&(peer_cap, slope, _)| peer_cap > capacity && slope > 0.0)
+                .map(|&(_, slope, _)| slope * capacity.max(1) as f64);
+        }
+        None
+    }
+
+    fn borrowed_mixed_context_slope_for_baseline(
+        &self,
+        batch: usize,
+        width: usize,
+        prefill: usize,
+    ) -> Option<f64> {
+        self.borrowed_mixed_context_slope(batch, width, prefill).or_else(|| {
+            self.mixed_context_slopes
+                .iter()
+                .find(|peer| {
+                    peer.batch == batch
+                        && peer.width == width
+                        && peer.prefill > prefill
+                        && peer.slope > 0.0
+                })
+                .map(|peer| peer.slope * prefill.max(1) as f64)
+        })
+    }
+
+    fn borrowed_context_slope_for_baseline(&self, key: Key) -> Option<f64> {
+        if key.kind == GraphKind::Mixed {
+            self.borrowed_mixed_context_slope_for_baseline(key.batch, key.tokens, key.prefill)
+        } else if key.kind.is_prefill() && key.batch == 1 {
+            self.borrowed_prefill_context_slope_for_baseline(key.kind, key.tokens)
+        } else {
+            None
+        }
+    }
+
+    fn debias_last_measured_full_nanos(&mut self, index: usize, key: Key) {
+        let Some(predictor) = self.entries[index]
+            .1
+            .prefill
+            .as_ref()
+            .and_then(|model| model.predictor)
+        else {
+            return;
+        };
+        if !predictor.has_near_full_observation()
+            || predictor.has_deep_context()
+            || predictor.pos_h_at_umax <= 0.0
+        {
+            return;
+        }
+        let Some(theta2) = self.borrowed_context_slope_for_baseline(key) else {
+            return;
+        };
+        let capacity = if key.kind == GraphKind::Mixed {
+            key.prefill
+        } else {
+            key.tokens
+        };
+        let debiased = predictor.with_borrowed_context_slope(theta2).predict(capacity, 0);
+        if let Some(model) = self.entries[index].1.prefill.as_mut() {
+            model.last_measured_full_nanos = debiased;
+            if let Some(stored) = model.predictor.as_mut() {
+                stored.full_cap_nanos = debiased;
             }
         }
     }
