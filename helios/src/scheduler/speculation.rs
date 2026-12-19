@@ -133,19 +133,50 @@ impl AcceptanceProfile {
     }
 
     pub(super) fn curve(&self, generated: u32, optimistic: bool) -> Vec<f64> {
+        if !optimistic {
+            let mut survival = 1.0f64;
+            return self.steps.iter().map(|step| {
+                survival *= step.mean().clamp(0.0, 1.0);
+                survival
+            }).collect();
+        }
+        // The optimistic conditional acceptance must be non-increasing with depth. The posterior
+        // conditional means can increase when seeded from a non-log-concave population, so fit
+        // their non-increasing envelope in log space (pool adjacent violations) before combining
+        // it with the running minimum raw UCB. Both envelopes are non-increasing, so their max is
+        // non-increasing and dominates cumulative mean survival without lifting deeper
+        // conditionals above shallower caps.
+        let mut blocks: Vec<(f64, usize)> = Vec::with_capacity(self.steps.len());
+        for step in &self.steps {
+            let mean = step.mean().clamp(0.0, 1.0);
+            blocks.push(((if mean > 0.0 { mean.ln() } else { f64::NEG_INFINITY }), 1));
+            while blocks.len() >= 2 {
+                let last = blocks[blocks.len() - 1];
+                let previous = blocks[blocks.len() - 2];
+                if previous.0 / previous.1 as f64 >= last.0 / last.1 as f64 {
+                    break;
+                }
+                blocks.pop();
+                blocks.pop();
+                blocks.push((previous.0 + last.0, previous.1 + last.1));
+            }
+        }
+        let mean_envelope: Vec<f64> = blocks
+            .iter()
+            .flat_map(|&(sum_log, len)| {
+                let value = if sum_log == f64::NEG_INFINITY {
+                    0.0
+                } else {
+                    (sum_log / len as f64).exp().clamp(0.0, 1.0)
+                };
+                std::iter::repeat(value).take(len)
+            })
+            .collect();
         let mut survival = 1.0f64;
         let mut cond_cap = 1.0f64;
-        self.steps.iter().map(|step| {
-            let mean = step.mean().clamp(0.0, 1.0);
-            let conditional = if optimistic {
-                // Bound deeper optimistic conditionals by shallower UCBs while flooring at the
-                // conditional mean so optimistic survival never drops below mean survival.
-                cond_cap = cond_cap.min(step.upper(generated));
-                cond_cap.max(mean)
-            } else {
-                mean
-            };
-            survival *= conditional;
+        self.steps.iter().zip(mean_envelope).map(|(step, mean_floor)| {
+            cond_cap = cond_cap.min(step.upper(generated));
+            survival *= cond_cap.max(mean_floor);
             survival
         }).collect()
     }

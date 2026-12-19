@@ -938,6 +938,40 @@ fn t003_speculation_ucb_monotone_forgetting_and_wakeup_probe_value_rate() {
                         ));
                     }
                 }
+
+                // Per-depth conditional acceptance is the ratio of consecutive survival
+                // probabilities. Optimistic conditionals must stay non-increasing; flooring the
+                // UCB cap at a deeper higher mean must not let it rise.
+                let conditionals = |curve: &[f64]| -> Vec<f64> {
+                    let mut prev = 1.0f64;
+                    curve
+                        .iter()
+                        .map(|&survival| {
+                            let conditional = if prev > 1e-12 {
+                                survival / prev
+                            } else {
+                                0.0
+                            };
+                            prev = survival;
+                            conditional
+                        })
+                        .collect()
+                };
+                for (label, curve) in [
+                    ("rejection-optimistic", &ucb),
+                    ("mixture-optimistic", &u),
+                ] {
+                    let conditional = conditionals(curve);
+                    for depth in 1..conditional.len() {
+                        if conditional[depth] > conditional[depth - 1] + 1e-9 {
+                            return Err(format!(
+                                "{label} conditional acceptance increased at depth {depth}: {:.4} -> {:.4} ({conditional:?})",
+                                conditional[depth - 1],
+                                conditional[depth]
+                            ));
+                        }
+                    }
+                }
                 Ok(())
             }),
         ),
