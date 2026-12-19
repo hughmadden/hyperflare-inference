@@ -2076,6 +2076,32 @@ mod tests {
     }
 
     #[test]
+    fn plan_sm_split_gb10_codec_rejects_48_sm_min_compute_floor() {
+        // SM121 GB10: 48 SMs at 2-SM co-scheduled alignment; the GPU KV codec reserves 2 SMs.
+        let sm121 = DevSmResource {
+            sm_count: 48,
+            min_sm_partition_size: 2,
+            sm_coscheduled_alignment: 2,
+            flags: 0,
+        };
+        let err = plan_sm_split(sm121, PartitionRequest::Codec, 48, 8)
+            .err()
+            .expect("46 compute SMs cannot satisfy min_compute_sms=48")
+            .to_string();
+        assert!(err.contains("GPU codec partition (2 SMs)"), "{err}");
+        assert!(
+            err.contains("remaining 46 SMs < required 48 SMs")
+                && err.contains("min_compute_sms=48"),
+            "{err}"
+        );
+        assert!(err.contains("--lossless-kv-compression cpu"), "{err}");
+        let ok = plan_sm_split(sm121, PartitionRequest::Codec, 46, 8).unwrap();
+        assert_eq!(ok.codec_index, Some(0));
+        assert_eq!(ok.primary[0].sm_count, 2);
+        assert_eq!(ok.min_compute_sms, 46);
+    }
+
+    #[test]
     fn split_sm_groups_retries_baseline_alignment_when_driver_rejects_cluster16() {
         let worker = |n| PartitionRequest::Worker(NonZeroU32::new(n).unwrap());
         let worker_codec = |n| PartitionRequest::WorkerAndCodec(NonZeroU32::new(n).unwrap());

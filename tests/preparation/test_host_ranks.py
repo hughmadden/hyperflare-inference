@@ -641,6 +641,7 @@ def test_serve_peer_binds_lcm_export_options_before_prepare_and_during_export(tm
         observed["prep_lcm_shards"] = core_snapshot.current_lcm_shards()
         observed["prep_atom_dir"] = None if active is None else active.lcm_atom_dir
         observed["prep_kernel_cache"] = None if active is None else active.kernel_cache
+        observed["prep_reserve_kv_codec_sms"] = core_snapshot.should_reserve_kv_codec_sms()
         return SimpleNamespace(memory_report={}, manifest=lambda: None, close=lambda: None)
 
     class FakeSource:
@@ -688,6 +689,8 @@ def test_serve_peer_binds_lcm_export_options_before_prepare_and_during_export(tm
         observed["export_atom_dir"] = active.lcm_atom_dir
         observed["export_remote_cache"] = active.remote_cache
         observed["export_kernel_cache"] = active.kernel_cache
+        observed["export_reserve_kv_codec_sms"] = core_snapshot.should_reserve_kv_codec_sms()
+        observed["export_progress"] = kwargs.get("progress")
         return SimpleNamespace(memory_inventory={}, native_output=None)
 
     opts = core_snapshot.ExportOptions(
@@ -697,6 +700,7 @@ def test_serve_peer_binds_lcm_export_options_before_prepare_and_during_export(tm
         remote_cache=True,
         lcm_atom_dir=atom_dir,
         lcm_shards=4,
+        reserve_kv_codec_sms=True,
     )
     assignment = {
         "config": BasePreparationConfig(kernel_cache=rank0_cache),
@@ -725,12 +729,14 @@ def test_serve_peer_binds_lcm_export_options_before_prepare_and_during_export(tm
     monkeypatch.setattr(dist, "init_process_group", lambda *args, **kwargs: None)
     monkeypatch.setattr(dist, "destroy_process_group", lambda: None)
 
+    peer_messages = []
+    peer_progress = peer_messages.append
     previous = signal.getsignal(signal.SIGINT)
     try:
         host_ranks.serve_peer(
             Control(), SimpleNamespace(close=lambda: None), 1, 2,
             hub_cache=tmp_path, export_staging=tmp_path, core_cache=tmp_path / "peer-core",
-            kernel_cache=peer_cache, identity="test",
+            kernel_cache=peer_cache, identity="test", progress=peer_progress,
         )
     finally:
         signal.signal(signal.SIGINT, previous)
@@ -739,10 +745,13 @@ def test_serve_peer_binds_lcm_export_options_before_prepare_and_during_export(tm
         "prep_lcm_shards": 4,
         "prep_atom_dir": atom_dir,
         "prep_kernel_cache": Path(peer_cache),
+        "prep_reserve_kv_codec_sms": True,
         "export_lcm_shards": 4,
         "export_atom_dir": atom_dir,
         "export_remote_cache": True,
         "export_kernel_cache": Path(peer_cache),
+        "export_reserve_kv_codec_sms": True,
+        "export_progress": peer_progress,
     }
 
 

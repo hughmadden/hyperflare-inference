@@ -578,7 +578,8 @@ def export(args) -> int:
                         reuse_weights=reuse_weights,
                         kernel_cache=configuration.directory('kernel_cache'),
                         lcm_atom_dir=getattr(args, 'lcm_atom_dir', None),
-                        lcm_shards=getattr(args, 'lcm_shards', None)):
+                        lcm_shards=getattr(args, 'lcm_shards', None),
+                        reserve_kv_codec_sms=getattr(model.recipe, 'page_tokens', 0) > 0):
         if args.ranks > 1:
             code, result = _export_hosts(args)
         elif destination is not None:
