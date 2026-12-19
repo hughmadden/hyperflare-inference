@@ -3177,6 +3177,14 @@ impl<'a> Worker<'a> {
                     let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
                     return Ok(());
                 }
+                // Drain completed host-store events (releasing outbound GPU pins) and
+                // drop queued publications instead of submitting new transfers during
+                // the reset, so idle outbound pins cannot survive cache reset.
+                let was_draining = self.draining_for_sleep;
+                self.draining_for_sleep = true;
+                let drained = self.service_store();
+                self.draining_for_sleep = was_draining;
+                drained?;
                 let result = self.scheduler.reset_prefix_cache();
                 self.flush_store_evictions();
                 self.update_metrics();
