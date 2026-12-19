@@ -1523,12 +1523,19 @@ impl RequestScheduler {
             GraphKind::Prefill => self.prefill_step_requires_feedback(plan),
             kind => !kind.pipelines(),
         };
+        let key = cost::Key::from_step(plan);
+        let cost_fresh = if matches!(plan.kind, GraphKind::Decode | GraphKind::Speculative) {
+            let total_kv: u64 = plan.lanes.iter().map(|lane| lane.start_position).sum();
+            self.costs.is_fresh_for_kv(key, total_kv)
+        } else {
+            self.costs.is_fresh(key)
+        };
         plan.requires_feedback
             || kind_requires_feedback
             || self.capabilities.completion_inputs.iter().any(|(key, inputs)| *key == geometry && !inputs.is_empty())
             || plan.lanes.iter().any(|lane| self.request(lane.request).is_ok_and(|request|
                 request.grammar_constrained))
-            || !self.costs.is_fresh(cost::Key::from_step(plan))
+            || !cost_fresh
             || plan.origin.is_probe()
     }
 
@@ -1574,8 +1581,15 @@ impl RequestScheduler {
         }
     }
 
-    fn selected_cost(&self, key: cost::Key) -> SelectedCost {
-        let (retained_ns, observed_at_ns, fresh) = self.costs.observation(key).unwrap_or((0, None, false));
+    fn selected_cost(&self, key: cost::Key, total_kv: u64) -> SelectedCost {
+        let (retained_ns, observed_at_ns, fresh) =
+            if matches!(key.kind, GraphKind::Decode | GraphKind::Speculative) {
+                self.costs
+                    .observation_for_kv(key, total_kv)
+                    .unwrap_or((0, None, false))
+            } else {
+                self.costs.observation(key).unwrap_or((0, None, false))
+            };
         SelectedCost { retained_ns, observed_at_ns, selected_at_ns: self.now_ns,
             freshness: if observed_at_ns.is_none() { CostFreshness::Unknown }
                 else if fresh { CostFreshness::Fresh } else { CostFreshness::Stale } }
@@ -3750,7 +3764,13 @@ impl RequestScheduler {
             return Err("acceptance learning requires an adaptive speculative choice".into());
         }
         if let PlanOrigin::RefreshStart(target) = origin {
-            if self.costs.duration_key(target).is_none_or(|duration| duration == 0) || self.costs.is_fresh(target) {
+            let step_kv: u64 = step.lanes.iter().map(|lane| lane.start_position).sum();
+            let target_fresh = if matches!(target.kind, GraphKind::Decode | GraphKind::Speculative) {
+                self.costs.is_fresh_for_kv(target, step_kv)
+            } else {
+                self.costs.is_fresh(target)
+            };
+            if self.costs.duration_key(target).is_none_or(|duration| duration == 0) || target_fresh {
                 return Err("refresh target must have a stale measured cost".into());
             }
             if target != key {

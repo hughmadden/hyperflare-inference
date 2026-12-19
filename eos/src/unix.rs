@@ -297,6 +297,8 @@ pub fn is_hugetlb_mapping(address: usize) -> bool {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const MPOL_DEFAULT: libc::c_int = 0;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const MPOL_PREFERRED: libc::c_int = 1;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const MPOL_INTERLEAVE: libc::c_int = 3;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const MPOL_LOCAL: libc::c_int = 4;
@@ -304,11 +306,13 @@ const MPOL_LOCAL: libc::c_int = 4;
 const MAX_NUMA_INTERLEAVE_NODES: u32 = 1024;
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn numa_interleave_mask(
+fn online_allowed_nodes(
     online: Option<&[(u32, u32)]>,
     allowed: Option<&[(u32, u32)]>,
-) -> Option<(Vec<libc::c_ulong>, libc::c_ulong)> {
-    let source = online.or(allowed)?;
+) -> Vec<u32> {
+    let Some(source) = online.or(allowed) else {
+        return Vec::new();
+    };
     let mut nodes: Vec<u32> = Vec::new();
     for &(start, end) in source {
         let clamped_end = end.min(MAX_NUMA_INTERLEAVE_NODES - 1);
@@ -323,6 +327,15 @@ fn numa_interleave_mask(
     }
     nodes.sort_unstable();
     nodes.dedup();
+    nodes
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn numa_interleave_mask(
+    online: Option<&[(u32, u32)]>,
+    allowed: Option<&[(u32, u32)]>,
+) -> Option<(Vec<libc::c_ulong>, libc::c_ulong)> {
+    let nodes = online_allowed_nodes(online, allowed);
     if nodes.len() < 2 {
         return None;
     }
@@ -339,6 +352,106 @@ fn numa_interleave_mask(
     Some((mask, maxnode))
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn single_node_numa_mask(
+    node: u32,
+    allowed: Option<&[(u32, u32)]>,
+) -> Option<(Vec<libc::c_ulong>, libc::c_ulong)> {
+    if node >= MAX_NUMA_INTERLEAVE_NODES || !node_allowed(node, allowed) {
+        return None;
+    }
+    let bits_per_word = std::mem::size_of::<libc::c_ulong>() * 8;
+    let idx = node as usize;
+    let words = (idx / bits_per_word) + 1;
+    let mut mask = vec![0 as libc::c_ulong; words];
+    mask[idx / bits_per_word] |= (1 as libc::c_ulong) << (idx % bits_per_word);
+    // Linux get_nodes() evaluates `maxnode - 1` bits, so `idx + 2` covers `0..=idx`.
+    let maxnode = (idx + 2) as libc::c_ulong;
+    Some((mask, maxnode))
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_hugetlb_2mb_page_count_bytes(contents: &str) -> Option<u64> {
+    contents
+        .trim()
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(HUGETLB_2MB as u64)
+}
+
+#[cfg(target_os = "linux")]
+fn hugetlb_2mb_overcommit_enabled() -> bool {
+    std::fs::read_to_string("/sys/kernel/mm/hugepages/hugepages-2048kB/nr_overcommit_hugepages")
+        .ok()
+        .and_then(|contents| contents.trim().parse::<u64>().ok())
+        .is_some_and(|pages| pages > 0)
+}
+
+/// Free pre-allocated 2 MiB `MAP_HUGETLB` bytes on NUMA `node`, if readable from Linux sysfs.
+pub fn free_hugetlb_2mb_bytes_on_node(node: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let path = format!(
+            "/sys/devices/system/node/node{node}/hugepages/hugepages-2048kB/free_hugepages"
+        );
+        let contents = std::fs::read_to_string(path).ok()?;
+        parse_hugetlb_2mb_page_count_bytes(&contents)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = node;
+        None
+    }
+}
+
+/// Free pre-allocated 2 MiB `MAP_HUGETLB` bytes for each online, cpuset-allowed NUMA node.
+/// Returns `None` when per-node hugepage sysfs entries are unavailable.
+pub fn allowed_node_free_hugetlb_2mb_bytes() -> Option<Vec<(u32, u64)>> {
+    #[cfg(target_os = "linux")]
+    {
+        let online = std::fs::read_to_string("/sys/devices/system/node/online")
+            .ok()
+            .and_then(|contents| parse_node_ranges(contents.trim()));
+        let allowed = read_mems_allowed_list();
+        let nodes = online_allowed_nodes(online.as_deref(), allowed.as_deref());
+        if nodes.is_empty() {
+            return None;
+        }
+        let mut per_node = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            per_node.push((node, free_hugetlb_2mb_bytes_on_node(node)?));
+        }
+        Some(per_node)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Total free pre-allocated 2 MiB `MAP_HUGETLB` bytes accessible to this process
+/// (summing cpuset-allowed online NUMA nodes when available, or falling back to
+/// the global 2 MiB hugepage pool counter).
+pub fn free_hugetlb_2mb_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(per_node) = allowed_node_free_hugetlb_2mb_bytes() {
+            let total = per_node
+                .into_iter()
+                .fold(0u64, |acc, (_, bytes)| acc.saturating_add(bytes));
+            return Some(total);
+        }
+        let contents =
+            std::fs::read_to_string("/sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages")
+                .ok()?;
+        parse_hugetlb_2mb_page_count_bytes(&contents)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn online_allowed_numa_interleave_mask() -> Option<(Vec<libc::c_ulong>, libc::c_ulong)> {
     let online = std::fs::read_to_string("/sys/devices/system/node/online")
@@ -352,10 +465,10 @@ fn online_allowed_numa_interleave_mask() -> Option<(Vec<libc::c_ulong>, libc::c_
 const NUMA_MASK_WORDS: usize =
     (MAX_NUMA_INTERLEAVE_NODES as usize) / (std::mem::size_of::<libc::c_ulong>() * 8);
 
-/// Scoped best-effort `set_mempolicy(MPOL_INTERLEAVE, ...)` guard that restores the
-/// calling thread's prior NUMA memory policy on drop.
+/// Scoped best-effort `set_mempolicy(...)` guard that restores the calling thread's
+/// prior NUMA memory policy on drop.
 #[cfg(target_os = "linux")]
-struct InterleavePolicyGuard {
+struct MempolicyGuard {
     prev_mode: libc::c_int,
     prev_mask: [libc::c_ulong; NUMA_MASK_WORDS],
     prev_maxnode: libc::c_ulong,
@@ -364,8 +477,18 @@ struct InterleavePolicyGuard {
 }
 
 #[cfg(target_os = "linux")]
-impl InterleavePolicyGuard {
+type InterleavePolicyGuard = MempolicyGuard;
+
+#[cfg(target_os = "linux")]
+impl MempolicyGuard {
     fn enter(interleave: Option<&(Vec<libc::c_ulong>, libc::c_ulong)>) -> Self {
+        Self::enter_mode(MPOL_INTERLEAVE, interleave)
+    }
+
+    fn enter_mode(
+        mode: libc::c_int,
+        policy: Option<&(Vec<libc::c_ulong>, libc::c_ulong)>,
+    ) -> Self {
         let mut guard = Self {
             prev_mode: MPOL_DEFAULT,
             prev_mask: [0; NUMA_MASK_WORDS],
@@ -373,7 +496,7 @@ impl InterleavePolicyGuard {
             has_prev_mask: false,
             active: false,
         };
-        let Some((mask, maxnode)) = interleave else {
+        let Some((mask, maxnode)) = policy else {
             return guard;
         };
         let query_maxnode =
@@ -395,7 +518,7 @@ impl InterleavePolicyGuard {
         let set_rc = unsafe {
             libc::syscall(
                 libc::SYS_set_mempolicy,
-                MPOL_INTERLEAVE as libc::c_long,
+                mode as libc::c_long,
                 mask.as_ptr(),
                 *maxnode,
             )
@@ -414,7 +537,7 @@ impl InterleavePolicyGuard {
 }
 
 #[cfg(target_os = "linux")]
-impl Drop for InterleavePolicyGuard {
+impl Drop for MempolicyGuard {
     fn drop(&mut self) {
         if !self.active {
             return;
@@ -443,16 +566,17 @@ impl Drop for InterleavePolicyGuard {
 }
 
 #[cfg(target_os = "linux")]
-fn apply_mbind_interleave(
+fn apply_mbind_policy(
     ptr: *mut libc::c_void,
     len: usize,
-    interleave: Option<&(Vec<libc::c_ulong>, libc::c_ulong)>,
+    mode: libc::c_int,
+    policy: Option<&(Vec<libc::c_ulong>, libc::c_ulong)>,
 ) {
-    let Some((mask, maxnode)) = interleave else {
+    let Some((mask, maxnode)) = policy else {
         return;
     };
-    // Best-effort VMA-level interleave so parallel faulting threads and later reads
-    // distribute 2 MiB pages deterministically across all online NUMA nodes.
+    // Best-effort VMA-level NUMA placement so parallel faulting threads and later reads
+    // follow the intended node affinity or interleave policy deterministically.
     // Cast every integer argument explicitly to `c_ulong` so variadic `libc::syscall`
     // populates full 64-bit argument registers on x86_64 and aarch64.
     unsafe {
@@ -460,12 +584,21 @@ fn apply_mbind_interleave(
             libc::SYS_mbind,
             ptr,
             len as libc::c_ulong,
-            MPOL_INTERLEAVE as libc::c_ulong,
+            mode as libc::c_ulong,
             mask.as_ptr(),
             *maxnode,
             0 as libc::c_ulong,
         );
     }
+}
+
+#[cfg(target_os = "linux")]
+fn apply_mbind_interleave(
+    ptr: *mut libc::c_void,
+    len: usize,
+    interleave: Option<&(Vec<libc::c_ulong>, libc::c_ulong)>,
+) {
+    apply_mbind_policy(ptr, len, MPOL_INTERLEAVE, interleave);
 }
 
 #[cfg(target_os = "linux")]
@@ -526,15 +659,45 @@ fn parallel_prefault_hugetlb_2mb(ptr: *mut u8, rounded_bytes: usize) {
 }
 
 #[cfg(target_os = "linux")]
-fn try_map_hugetlb_2mb_raw(bytes: usize) -> Option<(*mut libc::c_void, usize)> {
-    let Some(rounded) = align_up_hugetlb_2mb(bytes) else {
-        warn_hugetlb_fallback_once(&format!(
-            "FLARE_HOST_HUGETLB=1 length rounding failed for {bytes} bytes; falling back to standard anonymous mapping"
-        ));
-        return None;
+fn try_map_hugetlb_2mb_raw_on_node(
+    bytes: usize,
+    numa_node: Option<u32>,
+) -> io::Result<(*mut libc::c_void, usize)> {
+    let rounded = align_up_hugetlb_2mb(bytes)
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let overcommit = hugetlb_2mb_overcommit_enabled();
+    let (mode, mask) = if let Some(node) = numa_node {
+        let allowed = read_mems_allowed_list();
+        if let Some(node_mask) = single_node_numa_mask(node, allowed.as_deref()) {
+            // Check per-node free 2 MiB hugepages before mapping (unless overcommit is
+            // active) so per-rank allocations fall back locally rather than spilling
+            // across sockets or risking SIGBUS under per-node exhaustion.
+            if !overcommit
+                && let Some(node_free) = free_hugetlb_2mb_bytes_on_node(node)
+                && node_free < rounded as u64
+            {
+                return Err(io::Error::from_raw_os_error(libc::ENOMEM));
+            }
+            (MPOL_PREFERRED, Some(node_mask))
+        } else {
+            if !overcommit
+                && let Some(allowed_free) = free_hugetlb_2mb_bytes()
+                && allowed_free < rounded as u64
+            {
+                return Err(io::Error::from_raw_os_error(libc::ENOMEM));
+            }
+            (MPOL_INTERLEAVE, online_allowed_numa_interleave_mask())
+        }
+    } else {
+        if !overcommit
+            && let Some(allowed_free) = free_hugetlb_2mb_bytes()
+            && allowed_free < rounded as u64
+        {
+            return Err(io::Error::from_raw_os_error(libc::ENOMEM));
+        }
+        (MPOL_INTERLEAVE, online_allowed_numa_interleave_mask())
     };
-    let interleave = online_allowed_numa_interleave_mask();
-    let _policy = InterleavePolicyGuard::enter(interleave.as_ref());
+    let _policy = MempolicyGuard::enter_mode(mode, mask.as_ref());
     let ptr = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
@@ -546,15 +709,30 @@ fn try_map_hugetlb_2mb_raw(bytes: usize) -> Option<(*mut libc::c_void, usize)> {
         )
     };
     if ptr == libc::MAP_FAILED {
-        let error = io::Error::last_os_error();
+        return Err(io::Error::last_os_error());
+    }
+    apply_mbind_policy(ptr, rounded, mode, mask.as_ref());
+    parallel_prefault_hugetlb_2mb(ptr.cast::<u8>(), rounded);
+    Ok((ptr, rounded))
+}
+
+#[cfg(target_os = "linux")]
+fn try_map_hugetlb_2mb_raw(bytes: usize) -> Option<(*mut libc::c_void, usize)> {
+    let Some(rounded) = align_up_hugetlb_2mb(bytes) else {
         warn_hugetlb_fallback_once(&format!(
-            "FLARE_HOST_HUGETLB=1 2 MiB MAP_HUGETLB mmap({rounded} bytes for requested {bytes} bytes) failed ({error}); falling back to standard anonymous mapping"
+            "FLARE_HOST_HUGETLB=1 length rounding failed for {bytes} bytes; falling back to standard anonymous mapping"
         ));
         return None;
+    };
+    match try_map_hugetlb_2mb_raw_on_node(bytes, None) {
+        Ok(mapped) => Some(mapped),
+        Err(error) => {
+            warn_hugetlb_fallback_once(&format!(
+                "FLARE_HOST_HUGETLB=1 2 MiB MAP_HUGETLB mmap({rounded} bytes for requested {bytes} bytes) failed ({error}); falling back to standard anonymous mapping"
+            ));
+            None
+        }
     }
-    apply_mbind_interleave(ptr, rounded, interleave.as_ref());
-    parallel_prefault_hugetlb_2mb(ptr.cast::<u8>(), rounded);
-    Some((ptr, rounded))
 }
 
 #[cfg(target_os = "linux")]
@@ -595,6 +773,36 @@ pub fn try_map_hugetlb_2mb(bytes: usize) -> Option<(usize, usize)> {
     {
         let _ = bytes;
         None
+    }
+}
+
+/// Attempt to allocate a private anonymous 2 MiB `MAP_HUGETLB` mapping of `bytes`
+/// rounded up to [`HUGETLB_2MB`], preferring `numa_node` when specified and cpuset-allowed
+/// (or interleaving across online allowed NUMA nodes when `numa_node` is `None`), and
+/// pre-fault it in parallel. Returns `Ok((address, rounded_bytes))` on success, or the
+/// underlying `io::Error` (`ENOMEM`, `EINVAL`, `Unsupported`, etc.) on failure so callers
+/// can log exact fallback diagnostics without global once-only suppression.
+///
+/// On Linux, successful mappings are recorded in the HugeTLB length table and must be
+/// released with [`unmap_host`].
+pub fn try_map_hugetlb_2mb_result(
+    bytes: usize,
+    numa_node: Option<u32>,
+) -> io::Result<(usize, usize)> {
+    #[cfg(target_os = "linux")]
+    {
+        let (ptr, rounded) = try_map_hugetlb_2mb_raw_on_node(bytes, numa_node)?;
+        let address = ptr as usize;
+        record_hugetlb_mapping(address, rounded);
+        Ok((address, rounded))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (bytes, numa_node);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "2 MiB MAP_HUGETLB is only supported on Linux",
+        ))
     }
 }
 
@@ -1515,6 +1723,12 @@ fn map_host_mode(bytes: usize, use_hugetlb: bool) -> io::Result<usize> {
 pub fn map_host(bytes: usize) -> io::Result<usize> {
     let use_hugetlb = host_hugetlb_enabled();
     map_host_mode(bytes, use_hugetlb)
+}
+
+/// Allocate a standard private anonymous host mapping populated under the host's THP policy
+/// without attempting explicit 2 MiB `MAP_HUGETLB` backing.
+pub fn map_host_standard(bytes: usize) -> io::Result<usize> {
+    map_host_mode(bytes, false)
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -3695,6 +3909,35 @@ VmFlags: rd wr mr mw me ac hg sd
             assert_eq!(wide.0, vec![1 as libc::c_ulong, 1 as libc::c_ulong]);
             assert_eq!(wide.1, 66 as libc::c_ulong);
         }
+    }
+
+    #[test]
+    fn single_node_numa_mask_and_hugetlb_sysfs_count_parsing() {
+        let node0 = single_node_numa_mask(0, Some(&[(0, 1)])).unwrap();
+        assert_eq!(node0.0, vec![0b01 as libc::c_ulong]);
+        assert_eq!(node0.1, 2 as libc::c_ulong);
+
+        let node1 = single_node_numa_mask(1, Some(&[(0, 1)])).unwrap();
+        assert_eq!(node1.0, vec![0b10 as libc::c_ulong]);
+        assert_eq!(node1.1, 3 as libc::c_ulong);
+
+        assert_eq!(single_node_numa_mask(1, Some(&[(0, 0)])), None);
+        assert_eq!(single_node_numa_mask(MAX_NUMA_INTERLEAVE_NODES, None), None);
+
+        if std::mem::size_of::<libc::c_ulong>() == 8 {
+            let node64 = single_node_numa_mask(64, None).unwrap();
+            assert_eq!(node64.0, vec![0 as libc::c_ulong, 1 as libc::c_ulong]);
+            assert_eq!(node64.1, 66 as libc::c_ulong);
+        }
+
+        assert_eq!(parse_hugetlb_2mb_page_count_bytes("0\n"), Some(0));
+        assert_eq!(
+            parse_hugetlb_2mb_page_count_bytes(" 67136 \n"),
+            Some(67_136u64 * HUGETLB_2MB as u64)
+        );
+        assert_eq!(parse_hugetlb_2mb_page_count_bytes(""), None);
+        assert_eq!(parse_hugetlb_2mb_page_count_bytes("-1"), None);
+        assert_eq!(parse_hugetlb_2mb_page_count_bytes(&u64::MAX.to_string()), None);
     }
 
     #[test]

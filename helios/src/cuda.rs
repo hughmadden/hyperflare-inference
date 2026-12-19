@@ -145,6 +145,11 @@ struct AccessDescriptor {
 const SOURCE_ORDER_STREAM: c_int = 1;
 /// `CU_MEMHOSTREGISTER_PORTABLE`: the registration is visible to every context.
 const HOST_REGISTER_PORTABLE: c_uint = 0x1;
+/// `CU_MEMHOSTREGISTER_DEVICEMAP`: map the host allocation into the current context's
+/// device address space so `cuMemHostGetDevicePointer_v2` returns its device pointer
+/// without registering it across other devices' contexts.
+#[cfg(target_os = "linux")]
+const HOST_REGISTER_DEVICEMAP: c_uint = 0x2;
 
 const CU_STREAM_MEM_OP_WAIT_VALUE_32: c_uint = 1;
 const CU_STREAM_MEM_OP_WRITE_VALUE_32: c_uint = 2;
@@ -616,26 +621,57 @@ pub(crate) unsafe fn register_host(
     Ok(registration)
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn format_slab_bytes(bytes: u64) -> String {
+    const GIB: f64 = (1u64 << 30) as f64;
+    const MIB: f64 = (1u64 << 20) as f64;
+    if bytes >= (1u64 << 30) {
+        format!("{:.2} GiB", bytes as f64 / GIB)
+    } else if bytes >= (1u64 << 20) {
+        format!("{:.1} MiB", bytes as f64 / MIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn split_part_numa_node(node: c_int) -> Option<u32> {
+    (node >= 0).then_some(node as u32)
+}
+
 /// Pinned host memory in one reserved address range, split into parts that
 /// each only one device and the host can access.
 ///
 /// Registering host memory maps it into every device's page tables, which costs
 /// each device about 2 MiB per GiB however little of it the device copies. A
-/// part created through the virtual memory management API and opened to one
-/// device costs only that device.
+/// part created through the virtual memory management API (or per-rank NUMA-local
+/// 2 MiB `MAP_HUGETLB` registered in that rank's context when `FLARE_HOST_HUGETLB=1`
+/// is active) costs only that device, and 2 MiB HugeTLB avoids 4 KiB GMMU PTEs.
 pub(crate) struct DeviceHostParts {
     driver: Arc<Driver>,
     address: u64,
     nbytes: usize,
+    hugetlb_bytes: usize,
+    regular_bytes: usize,
     /// Every part created so far, in request order.
     parts: Vec<HostPart>,
 }
 
-struct HostPart {
-    offset: usize,
-    nbytes: usize,
-    handle: u64,
-    mapped: bool,
+enum HostPart {
+    Vmm {
+        offset: usize,
+        nbytes: usize,
+        handle: u64,
+        mapped: bool,
+    },
+    #[cfg(target_os = "linux")]
+    HugeTlb {
+        context: usize,
+        host_address: usize,
+        rounded_bytes: usize,
+        device_address: u64,
+        registered: bool,
+    },
 }
 
 impl DeviceHostParts {
@@ -648,20 +684,78 @@ impl DeviceHostParts {
     }
     /// Address of the part made for request `index`.
     pub(crate) fn part_address(&self, index: usize) -> usize {
-        self.address as usize + self.parts[index].offset
+        match self.parts[index] {
+            HostPart::Vmm { offset, .. } => self.address as usize + offset,
+            #[cfg(target_os = "linux")]
+            HostPart::HugeTlb { device_address, .. } => device_address as usize,
+        }
+    }
+    /// Backing breakdown as `(hugetlb_2mb_bytes, regular_bytes)`.
+    pub(crate) fn backing_bytes(&self) -> (usize, usize) {
+        (self.hugetlb_bytes, self.regular_bytes)
+    }
+
+    /// Release one part owned by `self`, unregistering or unmapping before freeing host backing.
+    ///
+    /// # Safety
+    ///
+    /// `part` must have been created on `self.driver` and `self.address` and must not be
+    /// released more than once.
+    unsafe fn release_part(&self, part: &HostPart) {
+        match *part {
+            HostPart::Vmm {
+                offset,
+                nbytes,
+                handle,
+                mapped,
+            } => unsafe {
+                if mapped {
+                    (self.driver.memory_unmap)(self.address + offset as u64, nbytes);
+                }
+                (self.driver.memory_release)(handle);
+            },
+            #[cfg(target_os = "linux")]
+            HostPart::HugeTlb {
+                context,
+                host_address,
+                rounded_bytes,
+                registered,
+                ..
+            } => unsafe {
+                if registered {
+                    let mut previous: Handle = std::ptr::null_mut();
+                    let had_previous = (self.driver.get_context)(&mut previous) == 0;
+                    let outcome = self
+                        .driver
+                        .check("cuCtxSetCurrent", (self.driver.set_context)(context as Handle))
+                        .and_then(|()| {
+                            self.driver.check(
+                                "cuMemHostUnregister",
+                                (self.driver.host_unregister)(host_address as Handle),
+                            )
+                        });
+                    if had_previous && previous != context as Handle {
+                        let _ = (self.driver.set_context)(previous);
+                    }
+                    if let Err(error) = outcome {
+                        eprintln!(
+                            "warning: cannot unregister split host memory at {host_address:#x}: {error}"
+                        );
+                    }
+                }
+                crate::os::unmap_host(host_address, rounded_bytes);
+            },
+        }
     }
 }
 
 impl Drop for DeviceHostParts {
     fn drop(&mut self) {
-        // SAFETY: The mappings, handles, and reservation were made by
-        // `map_device_host_parts`; each is released once, mappings first.
+        // SAFETY: Every mapping, registration, handle, and reservation was made by
+        // `try_map_device_host_parts`; each is released once, parts before address_free.
         unsafe {
             for part in &self.parts {
-                if part.mapped {
-                    (self.driver.memory_unmap)(self.address + part.offset as u64, part.nbytes);
-                }
-                (self.driver.memory_release)(part.handle);
+                self.release_part(part);
             }
             (self.driver.address_free)(self.address, self.nbytes);
         }
@@ -741,7 +835,7 @@ pub(crate) fn try_map_device_host_parts(
         };
         total = end;
         alignment = alignment.max(granularity);
-        planned.push((context, device, properties, offset, rounded));
+        planned.push((context, device, node, bytes, properties, offset, rounded));
     }
     let mut address = 0;
     // SAFETY: `address` is a valid output pointer; the range is released on drop.
@@ -752,9 +846,115 @@ pub(crate) fn try_map_device_host_parts(
         driver: driver.clone(),
         address,
         nbytes: total,
+        hugetlb_bytes: 0,
+        regular_bytes: 0,
         parts: Vec::with_capacity(planned.len()),
     };
-    for (context, device, properties, offset, nbytes) in planned {
+    #[cfg(target_os = "linux")]
+    let want_hugetlb = crate::os::host_hugetlb_enabled();
+    #[cfg(target_os = "linux")]
+    let (mut hugetlb_ranks, mut fallback_ranks) = (0usize, 0usize);
+    #[cfg(target_os = "linux")]
+    let mut first_fallback_error: Option<String> = None;
+
+    for (context, device, node, raw_bytes, properties, offset, nbytes) in planned {
+        #[cfg(not(target_os = "linux"))]
+        let _ = (node, raw_bytes);
+        #[cfg(target_os = "linux")]
+        if want_hugetlb {
+            let numa_node = split_part_numa_node(node);
+            match crate::os::try_map_hugetlb_2mb_result(raw_bytes, numa_node) {
+                Ok((host_address, rounded_bytes)) => {
+                    memory.parts.push(HostPart::HugeTlb {
+                        context,
+                        host_address,
+                        rounded_bytes,
+                        device_address: 0,
+                        registered: false,
+                    });
+                    // SAFETY: `context` outlives this call, `[host_address, host_address + rounded_bytes)`
+                    // is a 2 MiB-aligned writable HugeTLB mapping owned by `memory.parts`.
+                    let reg_outcome = unsafe {
+                        driver
+                            .check("cuCtxSetCurrent", (driver.set_context)(context as Handle))
+                            .and_then(|()| {
+                                driver.check(
+                                    "cuMemHostRegister_v2",
+                                    (driver.host_register)(
+                                        host_address as Handle,
+                                        rounded_bytes,
+                                        HOST_REGISTER_DEVICEMAP,
+                                    ),
+                                )
+                            })
+                    };
+                    match reg_outcome {
+                        Ok(()) => {
+                            if let Some(HostPart::HugeTlb { registered, .. }) =
+                                memory.parts.last_mut()
+                            {
+                                *registered = true;
+                            }
+                            let mut device_address = 0u64;
+                            // SAFETY: `context` is current, `host_address` is registered, and
+                            // `device_address` is a valid output pointer.
+                            let ptr_outcome = unsafe {
+                                driver.check(
+                                    "cuMemHostGetDevicePointer_v2",
+                                    (driver.host_pointer)(
+                                        &mut device_address,
+                                        host_address as Handle,
+                                        0,
+                                    ),
+                                )
+                            };
+                            match ptr_outcome {
+                                Ok(()) => {
+                                    if let Some(HostPart::HugeTlb {
+                                        device_address: slot,
+                                        ..
+                                    }) = memory.parts.last_mut()
+                                    {
+                                        *slot = device_address;
+                                    }
+                                    memory.hugetlb_bytes =
+                                        memory.hugetlb_bytes.saturating_add(rounded_bytes);
+                                    hugetlb_ranks += 1;
+                                    continue;
+                                }
+                                Err(error) => {
+                                    if first_fallback_error.is_none() {
+                                        first_fallback_error = Some(error.to_string());
+                                    }
+                                    if let Some(failed) = memory.parts.pop() {
+                                        // SAFETY: `failed` was just popped from `memory.parts`
+                                        // and will not be visited by `Drop`.
+                                        unsafe { memory.release_part(&failed) };
+                                    }
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            if first_fallback_error.is_none() {
+                                first_fallback_error = Some(error.to_string());
+                            }
+                            if let Some(failed) = memory.parts.pop() {
+                                // SAFETY: `failed` was just popped from `memory.parts`
+                                // and will not be visited by `Drop`.
+                                unsafe { memory.release_part(&failed) };
+                            }
+                        }
+                    }
+                    fallback_ranks += 1;
+                }
+                Err(error) => {
+                    if first_fallback_error.is_none() {
+                        first_fallback_error = Some(error.to_string());
+                    }
+                    fallback_ranks += 1;
+                }
+            }
+        }
         let mut handle = 0;
         let access = [
             AccessDescriptor {
@@ -782,15 +982,15 @@ pub(crate) fn try_map_device_host_parts(
                 return Ok(None);
             }
             driver.check("cuMemCreate", create_status)?;
-            memory.parts.push(HostPart {
+            memory.parts.push(HostPart::Vmm {
                 offset,
                 nbytes,
                 handle,
                 mapped: false,
             });
             driver.check("cuMemMap", (driver.memory_map)(start, nbytes, 0, handle, 0))?;
-            if let Some(part) = memory.parts.last_mut() {
-                part.mapped = true;
+            if let Some(HostPart::Vmm { mapped, .. }) = memory.parts.last_mut() {
+                *mapped = true;
             }
             let access_status =
                 (driver.memory_access)(start, nbytes, access.as_ptr(), access.len());
@@ -798,6 +998,27 @@ pub(crate) fn try_map_device_host_parts(
                 return Ok(None);
             }
             driver.check("cuMemSetAccess", access_status)?;
+        }
+        memory.regular_bytes = memory.regular_bytes.saturating_add(nbytes);
+    }
+    #[cfg(target_os = "linux")]
+    if want_hugetlb {
+        let total_ranks = hugetlb_ranks + fallback_ranks;
+        if fallback_ranks == 0 {
+            eprintln!(
+                "selene split host slab: allocated {hugetlb_ranks}/{total_ranks} ranks in 2 MiB MAP_HUGETLB ({} hugepage, 0 B regular)",
+                format_slab_bytes(memory.hugetlb_bytes as u64),
+            );
+        } else {
+            let free = crate::os::free_hugetlb_2mb_bytes()
+                .map(format_slab_bytes)
+                .unwrap_or_else(|| "unknown".to_owned());
+            let reason = first_fallback_error.as_deref().unwrap_or("unavailable");
+            eprintln!(
+                "warning: selene split host slab: {hugetlb_ranks}/{total_ranks} ranks in 2 MiB MAP_HUGETLB ({} hugepage), {fallback_ranks}/{total_ranks} ranks fell back to HOST_NUMA VMM ({} regular; reason: {reason}; remaining free 2 MiB hugepages: {free})",
+                format_slab_bytes(memory.hugetlb_bytes as u64),
+                format_slab_bytes(memory.regular_bytes as u64),
+            );
         }
     }
     Ok(Some(memory))
@@ -2216,5 +2437,18 @@ mod tests {
                 .check("cuCtxDestroy_v2", (loader.context_destroy)(context))
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn split_host_part_numa_node_and_byte_formatting() {
+        assert_eq!(split_part_numa_node(-1), None);
+        assert_eq!(split_part_numa_node(0), Some(0));
+        assert_eq!(split_part_numa_node(1), Some(1));
+        assert_eq!(format_slab_bytes(0), "0 B");
+        assert_eq!(format_slab_bytes(4096), "4096 B");
+        assert_eq!(format_slab_bytes(2 << 20), "2.0 MiB");
+        assert_eq!(format_slab_bytes(112u64 << 30), "112.00 GiB");
+        #[cfg(target_os = "linux")]
+        assert_eq!(HOST_REGISTER_DEVICEMAP, 0x2);
     }
 }

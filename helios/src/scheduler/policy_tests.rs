@@ -13914,3 +13914,147 @@ fn mixed_prefill_normalizer_counts_the_smallest_measured_capacity_for_equal_work
         "the 2048-token mixed shape changed the 16-token prefill normalizer from {without} to {with} tok/ms"
     );
 }
+
+#[test]
+fn per_stratum_observation_feedback_and_coalescing_use_active_kv_stratum() {
+    let mut s = cold_engine(1, false);
+    s.limits.max_sequence_tokens = 4_194_304;
+    let h = add(&mut s, 1, 64, 4096);
+    ready(&mut s, &[h]);
+
+    let key = cost::Key {
+        drafts: 0,
+        kind: GraphKind::Decode,
+        batch: 1,
+        tokens: 1,
+        prefill: 0,
+        packed: 0,
+    };
+    let step_at = |start_position: u64| ScheduledStep {
+        draft_tokens: 0,
+        kind: GraphKind::Decode,
+        batch_capacity: 1,
+        token_capacity: 1,
+        packed_token_capacity: 0,
+        mixed: None,
+        lanes: vec![ScheduledLane {
+            request: h,
+            start_position,
+            tokens: 1,
+        }],
+        requires_feedback: false,
+    };
+
+    // Observe Decode(batch=1) ONLY at total_kv = 256 (stratum 0).
+    s.advance_to(1_000).unwrap();
+    s.costs.observe(&step_at(256), gpu_time(13_500_000));
+    assert!(s.costs.is_fresh(key));
+    assert!(s.costs.is_fresh_for_kv(key, 256));
+    // Unmeasured stratum 6 borrows freshness from fresh sibling stratum 0 so KV stratum
+    // crossings remain pipelined without forcing a feedback stall.
+    assert!(s.costs.is_fresh_for_kv(key, 2_097_152));
+
+    let sc0 = s.selected_cost(key, 256);
+    assert_eq!(sc0.retained_ns, 13_500_000);
+    assert_eq!(sc0.observed_at_ns, Some(1_000));
+    assert_eq!(sc0.freshness, CostFreshness::Fresh);
+
+    {
+        let req = s.request_mut(h).unwrap();
+        req.consumed_tokens = 256;
+        req.scheduled_consumed = 256;
+    }
+    let short_plan = s.phase_plan(GraphKind::Decode, Some(h));
+    assert!(!short_plan.requires_feedback);
+    assert!(!s.plan_requires_feedback(&short_plan));
+
+    // After stratum 6 is observed and later expires while stratum 0 is freshly re-observed,
+    // `selected_cost`, `add_candidate` (`phase_plan`), and `plan_requires_feedback` must all
+    // report stratum-6 staleness (timestamp 1_000, Stale, stratum-6 duration) and require feedback.
+    s.costs.observe(&step_at(2_097_152), gpu_time(26_000_000));
+    let ttl = s.policy.estimate_ttl_ns;
+    s.advance_to(1_000 + ttl + 100).unwrap();
+    s.costs.observe(&step_at(256), gpu_time(14_000_000));
+    assert!(s.costs.is_fresh(key));
+    assert!(s.costs.is_fresh_for_kv(key, 256));
+    assert!(!s.costs.is_fresh_for_kv(key, 2_097_152));
+    let sc6_stale = s.selected_cost(key, 2_097_152);
+    assert_eq!(sc6_stale.observed_at_ns, Some(1_000));
+    assert_eq!(sc6_stale.freshness, CostFreshness::Stale);
+    assert_eq!(sc6_stale.retained_ns, s.costs.decode_duration_key(key, 2_097_152).unwrap());
+
+    {
+        let req = s.request_mut(h).unwrap();
+        req.consumed_tokens = 2_097_152;
+        req.scheduled_consumed = 2_097_152;
+    }
+    let mut deep_plan = s.phase_plan(GraphKind::Decode, Some(h));
+    assert!(deep_plan.requires_feedback);
+    // Clear `step.requires_feedback` to verify `plan_requires_feedback` independently checks
+    // per-stratum freshness rather than relying solely on `add_candidate`.
+    deep_plan.step.requires_feedback = false;
+    assert!(s.plan_requires_feedback(&deep_plan));
+
+    // Verify `coalescing_prefill_log_bonus` prices packed shapes with `shape.duration_for(active_kv)`:
+    // Stratum 6 has B=1 at 20 ms and B=2 at 40 ms (1x scaling -> no coalescing bonus), while
+    // stratum 0 has B=1 at 10 ms and B=2 at 10 ms (2x scaling -> finite coalescing bonus) and
+    // dominates global `shape.nanos`.
+    let mut spec_s = cold_engine(2, true);
+    spec_s.limits.max_sequence_tokens = 4_194_304;
+    let dec = add(&mut spec_s, 10, 64, 4096);
+    ready(&mut spec_s, &[dec]);
+    let pref = add(&mut spec_s, 11, 256, 4096);
+    {
+        let req = spec_s.request_mut(pref).unwrap();
+        req.phase = RequestPhase::Prefill;
+        req.consumed_tokens = 0;
+        req.scheduled_consumed = 0;
+    }
+    let packed_step = |batch: usize, width: usize, lane_kv: u64| ScheduledStep {
+        draft_tokens: width - 1,
+        kind: GraphKind::Speculative,
+        batch_capacity: batch,
+        token_capacity: width,
+        packed_token_capacity: batch * width,
+        mixed: None,
+        lanes: (0..batch)
+            .map(|_| ScheduledLane {
+                request: dec,
+                start_position: lane_kv,
+                tokens: width,
+            })
+            .collect(),
+        requires_feedback: false,
+    };
+    spec_s.advance_to(1_000).unwrap();
+    for width in [1usize, 2, 4, 8] {
+        spec_s.costs.observe(&packed_step(1, width, 2_097_152), gpu_time(20 * MS));
+        spec_s.costs.observe(&packed_step(2, width, 1_048_576), gpu_time(40 * MS));
+        for _ in 0..2 {
+            spec_s.costs.observe(&packed_step(1, width, 256), gpu_time(10 * MS));
+            spec_s.costs.observe(&packed_step(2, width, 128), gpu_time(10 * MS));
+        }
+    }
+    {
+        let req = spec_s.request_mut(dec).unwrap();
+        req.consumed_tokens = 256;
+        req.scheduled_consumed = 256;
+        req.generated_tokens = 1;
+    }
+    let short_bonus = spec_s.coalescing_prefill_log_bonus()[pref.slot as usize];
+    assert!(
+        short_bonus.is_finite(),
+        "stratum-0 2x batch scaling must yield a finite coalescing bonus"
+    );
+    {
+        let req = spec_s.request_mut(dec).unwrap();
+        req.consumed_tokens = 2_097_152;
+        req.scheduled_consumed = 2_097_152;
+    }
+    let deep_bonus = spec_s.coalescing_prefill_log_bonus()[pref.slot as usize];
+    assert_eq!(
+        deep_bonus,
+        f64::NEG_INFINITY,
+        "stratum-6 1x batch scaling must use per-stratum duration and yield no coalescing bonus"
+    );
+}

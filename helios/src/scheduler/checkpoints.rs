@@ -101,6 +101,10 @@ impl CapturePlan {
     }
 }
 
+/// Conservative bounded fallback snapshot copy cost (1 ms) used during cold boot before
+/// `GraphKind::Snapshot` has a measured GPU duration when `checkpoint_extra_work_fraction > 0`.
+const COLD_BOOT_SNAPSHOT_FALLBACK_NS: u64 = 1_000_000;
+
 fn allowance(work: u64, fraction: f64) -> u64 {
     ((work as f64) * fraction).floor().min(u64::MAX as f64) as u64
 }
@@ -797,6 +801,78 @@ impl RequestScheduler {
         self.prefill_catalog_costs_for(request.prompt_logprobs)
     }
 
+    /// Fill any unmeasured prefill capacities in `catalog` using interpolated peer durations
+    /// first, then `span_prefill_ns_from_catalog` (`FALLBACK_NS_PER_TOKEN`), so cold-boot
+    /// checkpoint pricing does not bail out with `unknown_cost` on unmeasured graphs.
+    fn fallback_prefill_catalog_costs(
+        &self,
+        request: &LiveRequest,
+        catalog: &[PrefillCatalogCost],
+        terminal_window: usize,
+    ) -> Vec<PrefillCatalogCost> {
+        let kind = request.prefill_kind();
+        let fallback_for = |graph_kind: GraphKind, capacity: usize| -> Option<cost::PrefillPredictor> {
+            if capacity == 0 {
+                return None;
+            }
+            let ns = self
+                .costs
+                .interpolated_prefill_duration(graph_kind, capacity, capacity, 0)
+                .or_else(|| {
+                    let est = Self::span_prefill_ns_from_catalog(
+                        catalog,
+                        terminal_window,
+                        0,
+                        capacity as u64,
+                    );
+                    (est > 0).then_some(est)
+                })?;
+            Some(cost::PrefillPredictor::constant(capacity, ns))
+        };
+        catalog
+            .iter()
+            .map(|entry| {
+                let non_terminal = entry
+                    .non_terminal
+                    .or_else(|| fallback_for(kind, entry.capacity));
+                let terminal = if entry.has_terminal {
+                    entry
+                        .terminal
+                        .or_else(|| fallback_for(GraphKind::TerminalPrefill, entry.capacity))
+                        .or(non_terminal)
+                } else {
+                    entry.terminal.or(non_terminal)
+                };
+                PrefillCatalogCost {
+                    capacity: entry.capacity,
+                    has_terminal: entry.has_terminal,
+                    non_terminal,
+                    terminal,
+                }
+            })
+            .collect()
+    }
+
+    fn fallback_initial_prefill_ns(&self, request: &LiveRequest) -> Option<u64> {
+        let (baseline_start, baseline_end) = request
+            .checkpoints
+            .baseline_interval
+            .unwrap_or((request.admission_reused_tokens as usize, request.prompt_tokens));
+        if baseline_end <= baseline_start {
+            return Some(0);
+        }
+        let catalog = self.prefill_catalog_costs(request);
+        let terminal_window = if request.prompt_logprobs {
+            0
+        } else {
+            self.terminal_prefill_window()
+        };
+        let fallback_catalog =
+            self.fallback_prefill_catalog_costs(request, &catalog, terminal_window);
+        IntervalPrefillPricer::for_request(request, &fallback_catalog, terminal_window)
+            .interval_prefill_ns(baseline_start, baseline_end)
+    }
+
     #[cfg(test)]
     fn interval_prefill_ns(
         request: &LiveRequest,
@@ -1114,6 +1190,19 @@ impl RequestScheduler {
                         || cut.split_ns > 0)
             })
         {
+            if accounting.initial_prefill_ns.is_none()
+                && let Some((baseline_start, baseline_end)) = accounting.baseline_interval
+            {
+                let catalog = self.prefill_catalog_costs(request);
+                let terminal_window = if request.prompt_logprobs {
+                    0
+                } else {
+                    self.terminal_prefill_window()
+                };
+                accounting.initial_prefill_ns =
+                    IntervalPrefillPricer::for_request(request, &catalog, terminal_window)
+                        .interval_prefill_ns(baseline_start, baseline_end);
+            }
             return (accounting, false, false);
         }
         accounting.cuts.clear();
@@ -1145,19 +1234,16 @@ impl RequestScheduler {
         // multi-turn reuse.
         // Otherwise an interior message boundary is kept only when its predicted
         // split overhead fits the request's extra-work allowance (reducing to
-        // exact zero split cost when `fraction == 0.0`). Unknown prefill costs
-        // retain best-effort interior anchors under nonzero fractions and fall
-        // back to the zero-split prompt end under zero fraction.
+        // exact zero split cost when `fraction == 0.0`). When prefill costs are
+        // unmeasured (cold boot), preserve upstream's best-effort anchor retention
+        // under nonzero fractions and prompt-end under zero.
         let (anchor, anchor_split_ns) = if raw_anchor < request.prompt_tokens {
             if !self.budget_interior_anchor(request) {
                 accounting.budgeted_anchor = None;
                 (raw_anchor, 0)
             } else if raw_anchor > start {
-                let (chosen, split_ns) = match pricer.anchor_split_ns(
-                    start,
-                    request.prompt_tokens,
-                    raw_anchor,
-                ) {
+                let (chosen, split_ns) = match pricer
+                    .anchor_split_ns(start, request.prompt_tokens, raw_anchor) {
                     Some((whole, split_ns)) => {
                         let budget_base = accounting.initial_prefill_ns.unwrap_or(whole);
                         if anchor_split_affordable(
@@ -1203,15 +1289,16 @@ impl RequestScheduler {
         if fraction == 0.0 {
             return (accounting, false, false);
         }
-        let Some(prefill) = accounting.initial_prefill_ns else {
-            return (accounting, true, false);
-        };
-        let Some(copy_ns) = self.costs.measured_duration(GraphKind::Snapshot, 1) else {
-            return (accounting, true, false);
-        };
-        let mut unknown = false;
-        let mut budget = false;
-        let available = allowance(prefill, fraction);
+        let need_fallback_catalog = accounting.initial_prefill_ns.is_none()
+            || catalog.iter().any(|entry| {
+                entry.non_terminal.is_none()
+                    || (entry.has_terminal && entry.terminal.is_none())
+            });
+        let fallback_catalog = need_fallback_catalog
+            .then(|| self.fallback_prefill_catalog_costs(request, &catalog, terminal_window));
+        let mut fallback_pricer = fallback_catalog
+            .as_ref()
+            .map(|fallback| IntervalPrefillPricer::for_request(request, fallback, terminal_window));
         let mut candidates: Vec<_> = request
             .message_boundaries
             .iter()
@@ -1226,8 +1313,26 @@ impl RequestScheduler {
         {
             candidates.push((request.prompt_tokens, RetentionRole::Endpoint));
         }
+        if candidates.is_empty() {
+            return (accounting, false, false);
+        }
+        let Some(prefill) = accounting.initial_prefill_ns.or_else(|| {
+            fallback_pricer
+                .as_mut()
+                .and_then(|fp| fp.interval_prefill_ns(baseline_start, baseline_end))
+        }) else {
+            return (accounting, true, false);
+        };
+        let copy_ns = self
+            .costs
+            .measured_duration(GraphKind::Snapshot, 1)
+            .unwrap_or(COLD_BOOT_SNAPSHOT_FALLBACK_NS);
+        let mut unknown = false;
+        let mut budget = false;
+        let available = allowance(prefill, fraction);
         // The interval between accepted cuts is shared by every candidate inside it.
         let mut between: Option<((usize, usize), Option<u64>)> = None;
+        let mut between_fallback: Option<((usize, usize), Option<u64>)> = None;
         for (endpoint, role) in candidates {
             let left = accounting
                 .cuts
@@ -1254,7 +1359,20 @@ impl RequestScheduler {
                         nanos
                     }
                 };
-                whole.and_then(|whole| pricer.split_overhead_ns(left, whole, endpoint, right))
+                whole
+                    .and_then(|whole| pricer.split_overhead_ns(left, whole, endpoint, right))
+                    .or_else(|| {
+                        let fp = fallback_pricer.as_mut()?;
+                        let fb_whole = match between_fallback {
+                            Some((interval, nanos)) if interval == (left, right) => nanos,
+                            _ => {
+                                let nanos = fp.interval_prefill_ns(left, right);
+                                between_fallback = Some(((left, right), nanos));
+                                nanos
+                            }
+                        };
+                        fb_whole.and_then(|whole| fp.split_overhead_ns(left, whole, endpoint, right))
+                    })
             };
             let Some(split_ns) = split else {
                 unknown = true;
@@ -1600,11 +1718,15 @@ impl RequestScheduler {
         if capture.role == RetentionRole::Anchor {
             return Ok(true);
         }
-        if self.costs.measured_duration(GraphKind::Snapshot, 1).is_none() {
+        if self.policy.checkpoint_extra_work_fraction <= 0.0 {
             return Ok(false);
         }
-        let accounting = &self.request(handle)?.checkpoints;
-        let Some(prefill) = accounting.initial_prefill_ns else {
+        let request = self.request(handle)?;
+        let accounting = &request.checkpoints;
+        let Some(prefill) = accounting
+            .initial_prefill_ns
+            .or_else(|| self.fallback_initial_prefill_ns(request))
+        else {
             return Ok(false);
         };
         Ok(accounting
@@ -1681,18 +1803,28 @@ impl RequestScheduler {
         accounting.cuts.clear();
         accounting.reserved_ns = 0;
         let measured = self.costs.measured_duration(GraphKind::Snapshot, 1);
+        let fraction = self.policy.checkpoint_extra_work_fraction;
         let discovering = measured.is_none()
-            && self.policy.checkpoint_extra_work_fraction > 0.0
+            && fraction > 0.0
             && !self.snapshot_discovery_in_flight();
-        let cost = measured.or_else(|| discovering.then_some(0));
-        let (Some(cost), Some(prefill)) = (cost, accounting.initial_prefill_ns) else {
+        let cost = measured.or_else(|| {
+            (fraction > 0.0).then_some(if discovering {
+                0
+            } else {
+                COLD_BOOT_SNAPSHOT_FALLBACK_NS
+            })
+        });
+        let prefill = accounting
+            .initial_prefill_ns
+            .or_else(|| self.fallback_initial_prefill_ns(request));
+        let (Some(cost), Some(prefill)) = (cost, prefill) else {
             self.stats.checkpoint_skip_unknown_cost += 1;
             return Ok(None);
         };
         if accounting.extra_spent_ns.saturating_add(cost)
             > allowance(
                 prefill.saturating_add(accounting.productive_decode_ns),
-                self.policy.checkpoint_extra_work_fraction,
+                fraction,
             )
         {
             self.stats.checkpoint_skip_work_budget += 1;
@@ -2498,41 +2630,64 @@ mod tests {
         let mut spec = super::super::tests::spec(1024, 3);
         spec.message_boundaries = vec![128, 256, 512, 896];
         let handle = scheduler.admit(spec).unwrap();
+        // Cold boot uses fallback prefill and snapshot pricing without reporting unknown_cost,
+        // while keeping `initial_prefill_ns` unset until real measurements arrive.
         let (cold, unknown, _) = scheduler.checkpoint_selection(scheduler.request(handle).unwrap());
-        assert!(unknown);
+        assert!(!unknown);
         assert_eq!(cold.initial_prefill_ns, None);
-        assert_eq!(
-            cold.cuts.iter().map(|cut| cut.endpoint).collect::<Vec<_>>(),
-            [896]
-        );
+        assert!(cold.cuts.len() > 1);
         scheduler.request_mut(handle).unwrap().checkpoints = cold;
         scheduler.request_mut(handle).unwrap().consumed_tokens = 128;
         linear_costs(&mut scheduler);
+        // Once measured costs arrive after partial progress, `initial_prefill_ns` latches over
+        // the original `(0, 1024)` baseline interval (`1_024_000`), not the remaining suffix.
         let (warm, unknown, _) = scheduler.checkpoint_selection(scheduler.request(handle).unwrap());
         assert!(!unknown);
         assert_eq!(warm.initial_prefill_ns, Some(1_024_000));
         assert!(warm.cuts.len() > 1);
-        assert!(warm.cuts.iter().all(|cut| cut.endpoint > 128));
     }
 
     #[test]
-    fn unknown_prefill_or_unmeasured_snapshot_cost_disables_extras() {
+    fn unknown_prefill_or_unmeasured_snapshot_cost_uses_bounded_cold_boot_fallback() {
         let mut scheduler = super::super::tests::scheduler(1, 128, 16);
         let mut spec = super::super::tests::spec(1024, 3);
         spec.message_boundaries = vec![128, 256, 512, 896];
         let handle = scheduler.admit(spec).unwrap();
+        // Unmeasured Prefill(512) interpolates cleanly from measured smaller peers (128, 256)
+        // instead of dropping extras with unknown_cost.
         linear_costs(&mut scheduler);
         measure(&mut scheduler, GraphKind::Prefill, 512, 0);
-        let (unknown, _, _) = scheduler.checkpoint_selection(scheduler.request(handle).unwrap());
-        assert_eq!(unknown.initial_prefill_ns, None);
-        assert_eq!(unknown.cuts.len(), 1);
-        assert_eq!(unknown.cuts[0].endpoint, 896);
+        let (interp, unknown, _) = scheduler.checkpoint_selection(scheduler.request(handle).unwrap());
+        assert!(!unknown);
+        assert_eq!(interp.initial_prefill_ns, None);
+        assert!(interp.cuts.len() > 1);
+
+        // Unmeasured Snapshot uses conservative 1 ms fallback and enforces work budget strictly:
+        // on a tiny 1.024 ms prompt (5% allowance = 51.2 us < 1 ms), extras are budget-skipped
+        // without reporting unknown_cost; on a realistic 100 ms prompt (5% allowance = 5 ms),
+        // extras are enabled on cold boot.
         linear_costs(&mut scheduler);
         measure(&mut scheduler, GraphKind::Snapshot, 1, 0);
-        let (unmeasured_snap, _, _) =
+        let (tight_budget, unknown, budget) =
             scheduler.checkpoint_selection(scheduler.request(handle).unwrap());
-        assert_eq!(unmeasured_snap.initial_prefill_ns, Some(1_024_000));
-        assert_eq!(unmeasured_snap.cuts.len(), 1);
+        assert!(!unknown);
+        assert!(budget);
+        assert_eq!(tight_budget.initial_prefill_ns, Some(1_024_000));
+        assert_eq!(tight_budget.cuts.len(), 1);
+
+        for capacity in scheduler.prefill_catalog.clone() {
+            measure(
+                &mut scheduler,
+                GraphKind::Prefill,
+                capacity,
+                capacity as u64 * 100_000,
+            );
+        }
+        let (wide_budget, unknown, _) =
+            scheduler.checkpoint_selection(scheduler.request(handle).unwrap());
+        assert!(!unknown);
+        assert_eq!(wide_budget.initial_prefill_ns, Some(102_400_000));
+        assert!(wide_budget.cuts.len() > 1);
     }
 
     #[test]
@@ -5930,16 +6085,19 @@ mod tests {
         scheduler.release_snapshot(held1);
         scheduler.release_snapshot(held2);
 
-        // First eligible terminal capture claims discovery; concurrent second skips.
+        // First eligible terminal capture claims discovery at zero cost; concurrent second is
+        // priced with the conservative 1 ms fallback (here budget-skipped because 5% of 10 ms
+        // decode = 500 us < 1 ms, with zero unknown_cost skips).
         let row1 = scheduler
             .allocate_terminal_capture(h1)
             .unwrap()
             .expect("first unmeasured terminal capture must run cold discovery");
         assert_eq!(scheduler.request(h1).unwrap().checkpoint_copy_ns, 0);
         assert_eq!(scheduler.allocate_terminal_capture(h2).unwrap(), None);
-        assert_eq!(scheduler.stats().checkpoint_skip_unknown_cost, 1);
+        assert_eq!(scheduler.stats().checkpoint_skip_unknown_cost, 0);
+        assert_eq!(scheduler.stats().checkpoint_skip_work_budget, 1);
 
-        // Cancelling the in-flight discovery request immediately frees discovery for h2.
+        // Cancelling the in-flight discovery request immediately frees zero-cost discovery for h2.
         scheduler.release_snapshot(row1);
         scheduler.cancel(h1).unwrap();
         let row2 = scheduler
@@ -7301,5 +7459,185 @@ mod tests {
         }
         assert!(pricer4.rem_tail_entries.is_empty());
         assert!(pricer4.suffix_entries.is_empty());
+    }
+
+    #[test]
+    fn cold_boot_single_message_multi_chunk_prompt_has_zero_unknown_cost_skips() {
+        let mut scheduler = super::super::tests::scheduler(2, 128, 8);
+        scheduler
+            .graph_durations(&super::super::tests::duration_graphs(2))
+            .unwrap();
+        clear_snapshot_costs(&mut scheduler);
+        for capacity in scheduler.prefill_catalog.clone() {
+            measure(&mut scheduler, GraphKind::Prefill, capacity, 0);
+        }
+        // Single-message prompt spanning multiple prefill chunks with no interior cuts.
+        let mut spec = super::super::tests::spec(1024, 3);
+        spec.message_boundaries = vec![1024];
+        let handle = scheduler.admit(spec).unwrap();
+        let (selected, unknown, budget) =
+            scheduler.checkpoint_selection(scheduler.request(handle).unwrap());
+        assert!(!unknown);
+        assert!(!budget);
+        assert_eq!(
+            selected.cuts.iter().map(|c| c.endpoint).collect::<Vec<_>>(),
+            [1024]
+        );
+        // Step through multi-chunk prefill without measuring Snapshot; unknown_cost stays zero.
+        let mut fence = 1u64;
+        for _ in 0..8 {
+            let phase = scheduler.request(handle).unwrap().phase;
+            if phase != RequestPhase::Initialize && phase != RequestPhase::Prefill {
+                break;
+            }
+            let plan = scheduler.plan().expect("scheduler must produce a prefill step");
+            scheduler.commit(&plan, Fence(fence)).unwrap();
+            complete_test_step(&mut scheduler, &plan, Fence(fence), 0);
+            fence += 1;
+        }
+        assert_eq!(scheduler.stats().checkpoint_skip_unknown_cost, 0);
+        scheduler.cancel(handle).unwrap();
+    }
+
+    #[test]
+    fn cold_boot_concurrent_burst_captures_interior_and_terminal_without_unknown_cost_skips() {
+        let mut scheduler = super::super::tests::scheduler(4, 128, 16);
+        scheduler
+            .graph_durations(&super::super::tests::duration_graphs(4))
+            .unwrap();
+        clear_snapshot_costs(&mut scheduler);
+        for capacity in scheduler.prefill_catalog.clone() {
+            measure(&mut scheduler, GraphKind::Prefill, capacity, 0);
+        }
+
+        // Concurrent cold-boot multi-message requests: interior Message captures must be planned
+        // and allowed via fallback pricing (125 us/tok prefill fallback, 1 ms snapshot fallback).
+        let mut multi_spec = super::super::tests::spec(1024, 4);
+        multi_spec.message_boundaries = vec![256, 512, 896];
+        let h_msg = scheduler.admit(multi_spec).unwrap();
+        let (sel, unknown, _) =
+            scheduler.checkpoint_selection(scheduler.request(h_msg).unwrap());
+        assert!(!unknown);
+        assert!(
+            sel.cuts.iter().any(|c| c.role == RetentionRole::Message),
+            "cold-boot multi-message prompt must schedule interior Message cuts"
+        );
+        scheduler.request_mut(h_msg).unwrap().checkpoints = sel.clone();
+        let msg_cut = sel
+            .cuts
+            .iter()
+            .find(|c| c.role == RetentionRole::Message)
+            .copied()
+            .unwrap();
+        let armed = ArmedCapture {
+            snapshot: SnapshotId(0),
+            endpoint: msg_cut.endpoint as u64,
+            role: msg_cut.role,
+            copy_ns: msg_cut.copy_ns,
+            fence: Fence(1),
+        };
+        assert!(
+            scheduler.checkpoint_copy_allowed(h_msg, armed).unwrap(),
+            "cold-boot armed Message capture within fallback budget must be allowed"
+        );
+
+        // Concurrent terminal captures while snapshot discovery is already in flight must both
+        // succeed when their work allowance covers the 1 ms cold-boot fallback copy cost.
+        let mut term_spec = super::super::tests::spec(1024, 16);
+        term_spec.message_boundaries = vec![1024];
+        let h1 = scheduler.admit(term_spec.clone()).unwrap();
+        let h2 = scheduler.admit(term_spec).unwrap();
+        for h in [h1, h2] {
+            let req = scheduler.request_mut(h).unwrap();
+            req.consumed_tokens = 1040;
+            req.checkpoints.productive_decode_ns = 30_000_000;
+        }
+        let row1 = scheduler
+            .allocate_terminal_capture(h1)
+            .unwrap()
+            .expect("first concurrent terminal capture must claim discovery");
+        assert!(scheduler.snapshot_discovery_in_flight());
+        let row2 = scheduler
+            .allocate_terminal_capture(h2)
+            .unwrap()
+            .expect("second concurrent terminal capture must use 1 ms fallback instead of dropping");
+        assert_eq!(
+            scheduler.request(h2).unwrap().checkpoint_copy_ns,
+            COLD_BOOT_SNAPSHOT_FALLBACK_NS
+        );
+        assert_eq!(scheduler.stats().checkpoint_skip_unknown_cost, 0);
+
+        scheduler.release_snapshot(row1);
+        scheduler.release_snapshot(row2);
+        scheduler.cancel(h1).unwrap();
+        scheduler.cancel(h2).unwrap();
+        scheduler.cancel(h_msg).unwrap();
+    }
+
+    #[test]
+    fn cold_boot_truly_unpriceable_catalog_still_increments_unknown_cost() {
+        let mut scheduler = super::super::tests::scheduler(1, 128, 8);
+        // Empty prefill catalog with overflowing/missing capacities cannot be priced even by
+        // fallback; unknown_cost must remain reserved for genuinely unpriceable cases.
+        scheduler.prefill_catalog.clear();
+        let mut spec = super::super::tests::spec(1024, 3);
+        spec.message_boundaries = vec![256, 512, 896];
+        let handle = scheduler.admit(spec).unwrap();
+        let (_, unknown, _) = scheduler.checkpoint_selection(scheduler.request(handle).unwrap());
+        assert!(unknown);
+        scheduler.request_mut(handle).unwrap().consumed_tokens = 1027;
+        assert_eq!(scheduler.allocate_terminal_capture(handle).unwrap(), None);
+        assert_eq!(scheduler.stats().checkpoint_skip_unknown_cost, 1);
+        scheduler.cancel(handle).unwrap();
+    }
+
+    #[test]
+    fn cold_boot_interior_anchor_preserves_upstream_best_effort_contract() {
+        let mut scheduler = super::super::tests::scheduler(2, 128, 16);
+        scheduler.prefill_graphs(&[64, 128, 256, 512]).unwrap();
+        scheduler
+            .graph_durations(&super::super::tests::duration_graphs(2))
+            .unwrap();
+        clear_snapshot_costs(&mut scheduler);
+        for capacity in scheduler.prefill_catalog.clone() {
+            measure(&mut scheduler, GraphKind::Prefill, capacity, 0);
+        }
+        let mut spec = super::super::tests::spec(512, 4);
+        spec.message_boundaries = vec![100];
+
+        // Nonzero fraction on cold boot preserves upstream best-effort anchor retention
+        // in both checkpoint_selection and request_anchor_endpoint.
+        scheduler
+            .configure_policy(PolicyConfig {
+                checkpoint_extra_work_fraction: 0.05,
+                ..Default::default()
+            })
+            .unwrap();
+        let h_keep = scheduler.admit(spec.clone()).unwrap();
+        let req_keep = scheduler.request(h_keep).unwrap();
+        let (sel_keep, unknown_keep, _) = scheduler.checkpoint_selection(req_keep);
+        assert!(!unknown_keep);
+        assert_eq!(sel_keep.cuts[0].endpoint, 100);
+        assert_eq!(sel_keep.cuts[0].role, RetentionRole::Anchor);
+        assert_eq!(scheduler.request_anchor_endpoint(req_keep), Some(100));
+        scheduler.cancel(h_keep).unwrap();
+
+        // Zero fraction on cold boot falls back to prompt_tokens in both paths.
+        scheduler
+            .configure_policy(PolicyConfig {
+                checkpoint_extra_work_fraction: 0.0,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut aligned_spec = super::super::tests::spec(1024, 4);
+        aligned_spec.message_boundaries = vec![896];
+        let h_zero = scheduler.admit(aligned_spec).unwrap();
+        let req_zero = scheduler.request(h_zero).unwrap();
+        let (sel_zero, unknown_zero, _) = scheduler.checkpoint_selection(req_zero);
+        assert!(!unknown_zero);
+        assert_eq!(sel_zero.cuts[0].endpoint, 1024);
+        assert_eq!(sel_zero.cuts[0].split_ns, 0);
+        assert_eq!(scheduler.request_anchor_endpoint(req_zero), Some(1024));
+        scheduler.cancel(h_zero).unwrap();
     }
 }

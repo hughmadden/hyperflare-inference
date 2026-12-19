@@ -1585,27 +1585,57 @@ impl RequestScheduler {
         fn mean_capped(rems: &[usize], cap: f64) -> f64 {
             rems.iter().map(|&rem| (rem as f64).min(cap)).sum::<f64>() / rems.len() as f64
         }
+        let decoder_kv: u64 = decoder_slots[..decoder_count]
+            .iter()
+            .map(|&slot| self.slots[slot].request.as_ref().unwrap().scheduled_consumed)
+            .fold(0u64, u64::saturating_add);
+        let mean_prefiller_kv: u64 = prefillers[..prefiller_count]
+            .iter()
+            .map(|&(slot, _, _)| self.slots[slot].request.as_ref().unwrap().prompt_tokens as u64)
+            .fold(0u64, u64::saturating_add)
+            / prefiller_count as u64;
+        let active_kv_for = |_n_streams: usize, served: usize| -> u64 {
+            if served <= decoder_count {
+                decoder_kv.saturating_mul(served as u64) / decoder_count.max(1) as u64
+            } else {
+                let added = (served - decoder_count) as u64;
+                decoder_kv.saturating_add(mean_prefiller_kv.saturating_mul(added))
+            }
+        };
         let best_decode_rate = |n_streams: usize| -> f64 {
             let mut best = 0.0f64;
             if self.speculative_widths.is_empty() {
                 for &batch in self.costs.batches(GraphKind::Decode) {
-                    if let Some(ns) = self.costs.duration(GraphKind::Decode, batch, 1).filter(|&n| n > 0) {
-                        let served = n_streams.min(batch) as f64;
+                    let served = n_streams.min(batch);
+                    let active_kv = active_kv_for(n_streams, served);
+                    let key = cost::Key {
+                        drafts: 0,
+                        kind: GraphKind::Decode,
+                        batch,
+                        tokens: 1,
+                        prefill: 0,
+                        packed: 0,
+                    };
+                    if let Some(ns) = self.costs.decode_duration_key(key, active_kv).filter(|&n| n > 0) {
                         let ms = ns as f64 / 1e6;
-                        best = best.max(served / ms);
+                        best = best.max(served as f64 / ms);
                     }
                 }
             } else {
                 let mut saw_packed = false;
                 for shape in self.costs.packed_round_shapes() {
                     saw_packed = true;
-                    if shape.nanos == 0
-                        || shape.batch > self.limits.request_slots
+                    if shape.batch > self.limits.request_slots
                         || !self.speculative_widths_for(shape.batch).contains(&shape.width)
                     {
                         continue;
                     }
                     let served = n_streams.min(shape.batch);
+                    let active_kv = active_kv_for(n_streams, served);
+                    let ns = shape.duration_for(active_kv);
+                    if ns == 0 {
+                        continue;
+                    }
                     let max_per_lane = (shape.drafts + 1).min(shape.width) as f64;
                     let packed_per_lane = if shape.tokens > 0 {
                         shape.tokens as f64 / served as f64
@@ -1614,14 +1644,23 @@ impl RequestScheduler {
                     };
                     let eff_width = max_per_lane.min(packed_per_lane).max(1.0);
                     let mean_out = mean_capped(&decoder_rems[..decoder_count], expected_at(eff_width));
-                    let ms = shape.nanos as f64 / 1e6;
+                    let ms = ns as f64 / 1e6;
                     best = best.max(served as f64 * mean_out / ms);
                 }
                 if !saw_packed {
                     for &(batch, ref widths) in &self.speculative_catalog {
+                        let served = n_streams.min(batch);
+                        let active_kv = active_kv_for(n_streams, served);
                         for &width in widths {
-                            if let Some(ns) = self.costs.duration(GraphKind::Speculative, batch, width).filter(|&n| n > 0) {
-                                let served = n_streams.min(batch);
+                            let key = cost::Key {
+                                drafts: width - 1,
+                                kind: GraphKind::Speculative,
+                                batch,
+                                tokens: width,
+                                prefill: 0,
+                                packed: batch * width,
+                            };
+                            if let Some(ns) = self.costs.decode_duration_key(key, active_kv).filter(|&n| n > 0) {
                                 let mean_out = mean_capped(&decoder_rems[..decoder_count], expected_at(width as f64));
                                 let ms = ns as f64 / 1e6;
                                 best = best.max(served as f64 * mean_out / ms);
@@ -3269,8 +3308,9 @@ impl RequestScheduler {
             .filter(|(s, _)| selected & (1 << s) != 0)
             .map(|(_, v)| v)
             .sum();
+        let mut cohort_kv = 0u64;
         if is_decode_family {
-            let cohort_kv = self.cohort_kv(selected);
+            cohort_kv = self.cohort_kv(selected);
             if let Some(exact_ns) = self.costs.decode_duration_key(key, cohort_kv)
                 && exact_ns != duration_ns
             {
@@ -3280,7 +3320,12 @@ impl RequestScheduler {
                 duration_ns = exact_ns;
             }
         }
-        let feedback = !self.costs.is_fresh(key)
+        let cost_fresh = if is_decode_family {
+            self.costs.is_fresh_for_kv(key, cohort_kv)
+        } else {
+            self.costs.is_fresh(key)
+        };
+        let feedback = !cost_fresh
             || !kind.pipelines()
             || bits(selected).any(|slot| {
                 self.slots[slot].request.as_ref().unwrap().grammar_constrained
@@ -3742,71 +3787,81 @@ impl RequestScheduler {
             );
         }
         if self.refresh_ready() {
-            let mut targets: Vec<_> = self.costs.stale_keys().filter(|key| *key != ordinary.cost_key())
-                .map(|key| (self.costs.refresh_order(key), key)).collect();
-            targets.sort_by_key(|(order, _)| *order);
+            let ordinary_key = ordinary.cost_key();
             let mut best: Option<(u64, cost::Key, Candidate)> = None;
-            let mut choices = Vec::new();
-            for (order, target) in targets {
-                if best.is_some_and(|(best_order, _, _)| best_order < order) { break; }
-                choices.clear();
-                choices.extend(candidates.iter().copied().filter(|candidate| {
-                    if candidate.cost_key() != target {
-                        return false;
+            for &candidate in candidates.iter() {
+                let target = candidate.cost_key();
+                if target == ordinary_key {
+                    continue;
+                }
+                let (stale, order) =
+                    if matches!(candidate.kind, GraphKind::Decode | GraphKind::Speculative) {
+                        let cohort_kv = self.cohort_kv(candidate.mask);
+                        let stale = self.costs.duration_key(target).is_some_and(|d| d != 0)
+                            && !self.costs.is_fresh_for_kv(target, cohort_kv);
+                        (stale, self.costs.refresh_order_for_kv(target, cohort_kv))
+                    } else {
+                        let stale = self.costs.duration_key(target).is_some_and(|d| d != 0)
+                            && !self.costs.is_fresh(target);
+                        (stale, self.costs.refresh_order(target))
+                    };
+                if !stale || best.is_some_and(|(best_order, _, _)| best_order < order) {
+                    continue;
+                }
+                if candidate.kind == GraphKind::Prefill && candidate.batch == 1 {
+                    let slot = bits(candidate.mask).next().unwrap();
+                    let request = self.slots[slot].request.as_ref().unwrap();
+                    let cut = self.checkpoint_cut(request);
+                    let work = self.prefill_work_through(request, candidate.capacity, cut);
+                    if self.resolve_prefill_kind(request, candidate.capacity, work, cut)
+                        != GraphKind::Prefill
+                        || self.prefill_requires_terminal_completion_for_age(
+                            request, cut, age_price,
+                        )
+                    {
+                        continue;
                     }
-                    if candidate.kind == GraphKind::Prefill && candidate.batch == 1 {
-                        let slot = bits(candidate.mask).next().unwrap();
+                } else if candidate.kind.is_prefill() && candidate.batch >= 2 {
+                    let non_terminal = self.is_non_terminal_prefill_step(
+                        candidate.kind,
+                        candidate.batch,
+                        candidate.capacity,
+                        candidate.packed_token_capacity,
+                    );
+                    let mut total_work = 0usize;
+                    let mut compatible = true;
+                    for slot in bits(candidate.mask) {
                         let request = self.slots[slot].request.as_ref().unwrap();
                         let cut = self.checkpoint_cut(request);
                         let work = self.prefill_work_through(request, candidate.capacity, cut);
-                        if self.resolve_prefill_kind(request, candidate.capacity, work, cut)
-                            != GraphKind::Prefill
-                            || self.prefill_requires_terminal_completion_for_age(
+                        let terminal_only = self
+                            .prefill_requires_terminal_completion_for_age(
                                 request, cut, age_price,
+                            );
+                        if work == 0
+                            || !self.packed_prefill_lane_compatible(
+                                request,
+                                candidate.kind,
+                                non_terminal,
+                                terminal_only,
+                                work,
+                                cut,
                             )
                         {
-                            return false;
+                            compatible = false;
+                            break;
                         }
-                    } else if candidate.kind.is_prefill() && candidate.batch >= 2 {
-                        let non_terminal = self.is_non_terminal_prefill_step(
-                            candidate.kind,
-                            candidate.batch,
-                            candidate.capacity,
-                            candidate.packed_token_capacity,
-                        );
-                        let mut total_work = 0usize;
-                        for slot in bits(candidate.mask) {
-                            let request = self.slots[slot].request.as_ref().unwrap();
-                            let cut = self.checkpoint_cut(request);
-                            let work = self.prefill_work_through(request, candidate.capacity, cut);
-                            let terminal_only = self
-                                .prefill_requires_terminal_completion_for_age(
-                                    request, cut, age_price,
-                                );
-                            if work == 0
-                                || !self.packed_prefill_lane_compatible(
-                                    request,
-                                    candidate.kind,
-                                    non_terminal,
-                                    terminal_only,
-                                    work,
-                                    cut,
-                                )
-                            {
-                                return false;
-                            }
-                            total_work += work;
-                        }
-                        if total_work > candidate.packed_token_capacity {
-                            return false;
-                        }
+                        total_work += work;
                     }
-                    true
-                }));
-                if let Some(candidate) = choices.iter().copied().max_by(compare) {
-                    if best.is_none_or(|(_, _, previous)| compare(&candidate, &previous).is_gt()) {
-                        best = Some((order, target, candidate));
+                    if !compatible || total_work > candidate.packed_token_capacity {
+                        continue;
                     }
+                }
+                if best.is_none_or(|(best_order, _, previous)| {
+                    order < best_order
+                        || (order == best_order && compare(&candidate, &previous).is_gt())
+                }) {
+                    best = Some((order, target, candidate));
                 }
             }
             if let Some((_, target, candidate)) = best {
@@ -4187,11 +4242,12 @@ impl RequestScheduler {
                 },
             });
         }
+        let total_kv: u64 = lanes.iter().map(|lane| lane.start_position).sum();
         let mut plan = ScheduledPlan {
             checkpoint_plans: Vec::new(),
             cold_seed_prefill: candidate.cold_seed_prefill && origin == PlanOrigin::Discovery,
             origin,
-            selected_cost: self.selected_cost(candidate.cost_key()),
+            selected_cost: self.selected_cost(candidate.cost_key(), total_kv),
             owner: self.plan_owner.clone(),
             epochs,
             estimated_duration_ns: candidate.duration_ns,

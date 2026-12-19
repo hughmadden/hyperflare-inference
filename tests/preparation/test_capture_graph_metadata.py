@@ -77,6 +77,7 @@ class Recorder:
         self.events = []
         self.fail = False
         self.templates = {}
+        self.template_flags = {}
         self.sequence = itertools.count(1)
 
     def record_graph(self, template, executable):
@@ -91,11 +92,12 @@ class Recorder:
         self.events.append("release")
 
     def record_template(self, template, flags):
-        assert template == 11 and flags == 1
+        assert template == 11
         if self.fail:
             raise RuntimeError("native graph copy failed")
         recorded = next(self.sequence)
         self.templates[recorded] = template
+        self.template_flags[recorded] = flags
         self.events.append("record-template")
         return recorded
 
@@ -182,7 +184,7 @@ def test_shared_capture_records_after_all_warmups_without_reinstantiation(monkey
                             memory_reserved=lambda device: 0).items():
         monkeypatch.setattr(torch.cuda, name, value)
     monkeypatch.setattr(capture, "_warmup_stream", lambda device: stream)
-    monkeypatch.setattr(capture, "_seed_warmup_workspaces", lambda stream, device: None)
+    monkeypatch.setattr(capture, "_seed_warmup_workspaces", lambda *args, **kwargs: None)
     functions = {name: lambda name=name: calls.append((name, state["capturing"]))
                  for name in ("first", "second")}
     graphs, compiled = capture.capture_forwards(functions,
@@ -339,7 +341,7 @@ def _patch_export_capture(monkeypatch, stream, *, on_graph=None):
                             memory_reserved=lambda device: 0).items():
         monkeypatch.setattr(torch.cuda, name, value)
     monkeypatch.setattr(capture, "_warmup_stream", lambda device: stream)
-    monkeypatch.setattr(capture, "_seed_warmup_workspaces", lambda stream, device: None)
+    monkeypatch.setattr(capture, "_seed_warmup_workspaces", lambda *args, **kwargs: None)
 
 
 def test_capture_forwards_export_sets_node_priority_instantiation_flag(monkeypatch, recorder):
@@ -723,3 +725,125 @@ def test_capture_forwards_records_cooperative_grid_policies_and_validates(monkey
     graphs["plain"]._flare_cooperative_grid_policies = {123: ["fixed"]}
     with pytest.raises(ValueError, match="unsupported cooperative_grid_policy"):
         _graphs({"plain": graphs["plain"]})
+
+
+def test_export_record_template_preserves_flags_and_releases_on_error(monkeypatch, recorder):
+    import flare_heliopause
+
+    monkeypatch.setenv("FLARE_EXPORT_RECORD_TEMPLATE", "1")
+    monkeypatch.setattr(flare_heliopause, "current_context", lambda: (100, 0))
+    storage = SimpleNamespace(
+        pool=SimpleNamespace(id=(0, 1)),
+        graph_pool=SimpleNamespace(id=(0, 2)),
+        transient=nullcontext,
+        retain_transient_backing=nullcontext,
+    )
+    expected_combined = (
+        CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH
+        | CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY
+    )
+
+    # (a) Default instantiation_flags preserves AUTO_FREE_ON_LAUNCH | USE_NODE_PRIORITY (9)
+    # without instantiating a CUgraphExec during export.
+    default_graph = Graph(keep_graph=True)
+    default_graph.pools = lambda: [(0, 2)]
+    default_graph.capture_end()
+    recorded_default = record_export_graph(default_graph, storage, owners=(SimpleNamespace(),))
+    assert isinstance(recorded_default, RecordedExportGraph)
+    assert default_graph.instantiations == 0
+    assert default_graph.template == 0
+    assert recorder.template_flags[recorded_default.recorded] == expected_combined
+    assert _graphs({"decode": recorded_default}, recorder=recorder) == [
+        dict(name="decode", recorded=recorded_default.recorded)
+    ]
+
+    # End-to-end capture_forwards under FLARE_EXPORT_RECORD_TEMPLATE=1 records flags == 9.
+    stream = SimpleNamespace(wait_stream=lambda other: None, synchronize=lambda: None)
+    _patch_export_capture(monkeypatch, stream)
+    captured_graphs, _ = capture.capture_forwards(
+        {"decode": lambda: None},
+        {"decode": SimpleNamespace(kind="decode")},
+        session=SimpleNamespace(capture=nullcontext),
+        device="cpu",
+        stream=stream,
+        pool=(0, 2),
+        compile_decoder=False,
+        retain_graphs=True,
+        warmup_storage=storage,
+    )
+    assert isinstance(captured_graphs["decode"], RecordedExportGraph)
+    assert recorder.template_flags[captured_graphs["decode"].recorded] == expected_combined
+    assert _graphs(captured_graphs, recorder=recorder) == [
+        dict(name="decode", recorded=captured_graphs["decode"].recorded)
+    ]
+
+    # (b) instantiation_flags=None preserves AUTO_FREE_ON_LAUNCH (1) for uninstantiated graphs,
+    # and reads live executable flags when a graph is already instantiated.
+    none_flags_graph = Graph(keep_graph=True)
+    none_flags_graph.pools = lambda: [(0, 2)]
+    none_flags_graph.capture_end()
+    recorded_none = record_export_graph(none_flags_graph, storage, instantiation_flags=None)
+    assert isinstance(recorded_none, RecordedExportGraph)
+    assert none_flags_graph.instantiations == 0
+    assert recorder.template_flags[recorded_none.recorded] == CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH
+
+    live_exec_zero = Graph(keep_graph=True, exec_flags=0)
+    live_exec_zero.pools = lambda: [(0, 2)]
+    live_exec_zero.capture_end()
+    live_exec_zero.instantiate()
+    recorded_live_default = record_export_graph(live_exec_zero, storage)
+    assert recorder.template_flags[recorded_live_default.recorded] == CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY
+
+    live_exec_zero_none = Graph(keep_graph=True, exec_flags=0)
+    live_exec_zero_none.pools = lambda: [(0, 2)]
+    live_exec_zero_none.capture_end()
+    live_exec_zero_none.instantiate()
+    recorded_live_none = record_export_graph(live_exec_zero_none, storage, instantiation_flags=None)
+    assert recorder.template_flags[recorded_live_none.recorded] == 0
+
+    recorded_default.reset()
+    captured_graphs["decode"].reset()
+    recorded_none.reset()
+    recorded_live_default.reset()
+    recorded_live_none.reset()
+    assert not recorder.templates
+
+    bad_live_exec = Graph(keep_graph=True, exec_flags=2)
+    bad_live_exec.pools = lambda: [(0, 2)]
+    bad_live_exec.capture_end()
+    bad_live_exec.instantiate()
+    with pytest.raises(ValueError, match="unsupported CUDA instantiation flags"):
+        record_export_graph(bad_live_exec, storage)
+    assert not recorder.templates
+
+    # (c) Injected graph.reset() failure releases the recorded template without double-release.
+    failing_reset = Graph(keep_graph=True)
+    failing_reset.pools = lambda: [(0, 2)]
+    failing_reset.capture_end()
+
+    def boom_reset():
+        raise RuntimeError("graph reset failed")
+
+    monkeypatch.setattr(failing_reset, "reset", boom_reset)
+    events_before = len(recorder.events)
+    with pytest.raises(RuntimeError, match="graph reset failed"):
+        record_export_graph(failing_reset, storage)
+    assert not recorder.templates
+    assert recorder.events[events_before:] == ["record-template", "release-template"]
+    gc.collect()
+    assert recorder.events[events_before:] == ["record-template", "release-template"]
+
+    # Injected RecordedExportGraph construction failure also releases the recorded template.
+    failing_owners_graph = Graph(keep_graph=True)
+    failing_owners_graph.pools = lambda: [(0, 2)]
+    failing_owners_graph.capture_end()
+
+    class FailingOwners:
+        def __iter__(self):
+            raise RuntimeError("owners iteration failed")
+
+    events_before = len(recorder.events)
+    with pytest.raises(RuntimeError, match="owners iteration failed"):
+        record_export_graph(failing_owners_graph, storage, owners=FailingOwners())
+    assert not recorder.templates
+    assert recorder.events[events_before:] == ["record-template", "release-template"]

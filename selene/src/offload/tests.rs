@@ -1609,3 +1609,63 @@ fn device_margin_follows_compression_mode_and_is_shared_across_tiers() {
     assert_eq!(STORE_DEVICE_MARGIN_BYTES, 6 << 20);
     assert_eq!(GPU_CODEC_STORE_DEVICE_MARGIN_BYTES, 16 << 20);
 }
+
+#[test]
+fn hugetlb_slab_fit_and_page_table_budget_match_dual_socket_hugepage_limits() {
+    const GIB: u64 = 1u64 << 30;
+    let free_total = 67_136u64 * flare_eos::HUGETLB_2MB as u64; // 131.125 GiB (dual-socket host post-Engram)
+    let free_per_node = [free_total / 2, free_total / 2]; // 65.5625 GiB/node
+
+    // 112 GiB checkpoint slab (from --prefix-cache-memory 128GiB with vision input share):
+    // 14 GiB/rank = 56 GiB/node <= 65.56 GiB/node -> fits 100% in both split and contiguous modes.
+    assert!(hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        true,
+        Some(free_total),
+        Some(&free_per_node),
+    ));
+    assert!(hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        false,
+        Some(free_total),
+        Some(&free_per_node),
+    ));
+
+    // 224 GiB checkpoint slab (from --prefix-cache-memory 256GiB):
+    // 28 GiB/rank = 112 GiB/node > 65.56 GiB/node -> must keep conservative 4K PTE reserve.
+    assert!(!hugetlb_fits_slab_counts(
+        224 * GIB,
+        8,
+        true,
+        Some(free_total),
+        Some(&free_per_node),
+    ));
+    assert!(!hugetlb_fits_slab_counts(
+        224 * GIB,
+        8,
+        false,
+        Some(free_total),
+        Some(&free_per_node),
+    ));
+
+    // Skewed NUMA nodes (100 GiB on node 0, 20 GiB on node 1): 112 GiB split needs 56 GiB/node
+    // so node 1 would fall back to 4K VMM -> must not reduce VRAM PTE reserve.
+    assert!(!hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        true,
+        Some(120 * GIB),
+        Some(&[100 * GIB, 20 * GIB]),
+    ));
+    assert!(!hugetlb_fits_slab_counts(112 * GIB, 8, true, None, None));
+    assert!(!hugetlb_fits_slab_counts(0, 8, true, Some(free_total), Some(&free_per_node)));
+
+    // 2 MiB compound PDEs shrink per-device GMMU page tables by 512x vs 4 KiB PTEs.
+    assert_eq!(slab_page_table_bytes(0, true), 0);
+    assert_eq!(slab_page_table_bytes(112 * GIB, false), 224 << 20);
+    assert_eq!(slab_page_table_bytes(112 * GIB, true), 448 << 10);
+    assert_eq!(slab_page_table_bytes(14 * GIB, false), 28 << 20);
+    assert_eq!(slab_page_table_bytes(14 * GIB, true), 56 << 10);
+}

@@ -2256,6 +2256,68 @@ mod tests {
     }
 
     #[test]
+    fn sleep_shared_cache_plan_handles_unaliased_host_vmm_snapshot_chunks() {
+        use super::super::cache_memory::Layout;
+        use flare_selene::{CacheGeometry, Plane};
+
+        let align = 2u64 << 20;
+        let geo = CacheGeometry {
+            page_tokens: 64,
+            page_capacity: 64,
+            row_capacity: 17,
+            row: Plane {
+                name: "state_pool".into(),
+                address: 0x1_0000_0000,
+                unit_bytes: 3u64 << 20, // Non-2MiB multiple
+            },
+            planes: vec![Plane {
+                name: "kv_0".into(),
+                address: 0x2_0000_0000,
+                unit_bytes: 1u64 << 20,
+            }],
+            placement: Default::default(),
+            codec_fields: Vec::new(),
+            snapshot_pages: Vec::new(),
+        };
+        let layout = Layout::new_host_snapshots(&geo, 5, &[align], align).unwrap();
+        let host_loc = Location { kind: 3, device: 0 };
+        let plan = layout.physical_plan(&geo, &[("kv_0".into(), 64usize << 20)], Some(host_loc));
+        let device_props = AllocationProperties {
+            kind: 1,
+            handles: 0,
+            location: Location { kind: 1, device: 0 },
+            windows: null_mut(),
+            flags: [0; 8],
+        };
+        let mut device_bytes = 0u64;
+        let mut host_bytes = 0u64;
+        for chunk in &plan.chunks {
+            let props = shared_cache_chunk_properties(chunk.tier, &device_props, plan.host_location)
+                .expect("every chunk in unaliased host-snapshot plan must resolve VMM properties");
+            match chunk.tier {
+                ChunkTier::Device => {
+                    assert_eq!(props.location, device_props.location);
+                    device_bytes += chunk.bytes;
+                }
+                ChunkTier::Host => {
+                    assert_eq!(props.location, host_loc);
+                    assert_eq!(chunk.mappings.len(), 1);
+                    assert_eq!(chunk.mappings[0].0, "state_pool");
+                    assert!(
+                        plan.zero_ranges
+                            .contains(&(chunk.mappings[0].1, chunk.mappings[0].2 as usize)),
+                        "wake must zero every remapped host-VMM snapshot chunk"
+                    );
+                    host_bytes += chunk.bytes;
+                }
+            }
+        }
+        assert_eq!((device_bytes, host_bytes), layout.tier_bytes());
+        assert_eq!(host_bytes, layout.host_snapshot_bytes());
+        assert!(host_bytes > 0);
+    }
+
+    #[test]
     fn live_cuda_vmm_sleep_wake_async_transfer_replays_tuning_graph_and_resets_channel() {
         use std::io::Write;
         use std::sync::atomic::{AtomicU64, Ordering};
