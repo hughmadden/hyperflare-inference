@@ -380,11 +380,26 @@ fn parse_hugetlb_2mb_page_count_bytes(contents: &str) -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-fn hugetlb_2mb_overcommit_enabled() -> bool {
+fn hugetlb_2mb_overcommit_pages() -> u64 {
     std::fs::read_to_string("/sys/kernel/mm/hugepages/hugepages-2048kB/nr_overcommit_hugepages")
         .ok()
         .and_then(|contents| contents.trim().parse::<u64>().ok())
-        .is_some_and(|pages| pages > 0)
+        .unwrap_or(0)
+}
+
+/// Whether a rounded 2 MiB HugeTLB request fits within the pre-allocated pool
+/// (`free_bytes`) plus the kernel's overcommit allowance. Without this bound,
+/// an overcommitted mapping can succeed while a prefault fault later delivers
+/// SIGBUS once the pool and overcommit quota are exhausted.
+#[cfg(target_os = "linux")]
+fn hugetlb_request_fits(
+    rounded_bytes: usize,
+    free_bytes: u64,
+    overcommit_pages: u64,
+) -> bool {
+    free_bytes
+        .saturating_add(overcommit_pages.saturating_mul(HUGETLB_2MB as u64))
+        >= rounded_bytes as u64
 }
 
 /// Free pre-allocated 2 MiB `MAP_HUGETLB` bytes on NUMA `node`, if readable from Linux sysfs.
@@ -665,33 +680,30 @@ fn try_map_hugetlb_2mb_raw_on_node(
 ) -> io::Result<(*mut libc::c_void, usize)> {
     let rounded = align_up_hugetlb_2mb(bytes)
         .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-    let overcommit = hugetlb_2mb_overcommit_enabled();
+    let overcommit_pages = hugetlb_2mb_overcommit_pages();
     let (mode, mask) = if let Some(node) = numa_node {
         let allowed = read_mems_allowed_list();
         if let Some(node_mask) = single_node_numa_mask(node, allowed.as_deref()) {
-            // Check per-node free 2 MiB hugepages before mapping (unless overcommit is
-            // active) so per-rank allocations fall back locally rather than spilling
-            // across sockets or risking SIGBUS under per-node exhaustion.
-            if !overcommit
-                && let Some(node_free) = free_hugetlb_2mb_bytes_on_node(node)
-                && node_free < rounded as u64
+            // Check per-node free 2 MiB hugepages plus overcommit quota before
+            // mapping so per-rank allocations fall back locally rather than
+            // spilling across sockets or risking SIGBUS under exhaustion.
+            if let Some(node_free) = free_hugetlb_2mb_bytes_on_node(node)
+                && !hugetlb_request_fits(rounded, node_free, overcommit_pages)
             {
                 return Err(io::Error::from_raw_os_error(libc::ENOMEM));
             }
             (MPOL_PREFERRED, Some(node_mask))
         } else {
-            if !overcommit
-                && let Some(allowed_free) = free_hugetlb_2mb_bytes()
-                && allowed_free < rounded as u64
+            if let Some(allowed_free) = free_hugetlb_2mb_bytes()
+                && !hugetlb_request_fits(rounded, allowed_free, overcommit_pages)
             {
                 return Err(io::Error::from_raw_os_error(libc::ENOMEM));
             }
             (MPOL_INTERLEAVE, online_allowed_numa_interleave_mask())
         }
     } else {
-        if !overcommit
-            && let Some(allowed_free) = free_hugetlb_2mb_bytes()
-            && allowed_free < rounded as u64
+        if let Some(allowed_free) = free_hugetlb_2mb_bytes()
+            && !hugetlb_request_fits(rounded, allowed_free, overcommit_pages)
         {
             return Err(io::Error::from_raw_os_error(libc::ENOMEM));
         }
@@ -1806,15 +1818,21 @@ pub unsafe fn advise_hugepage_if_nonblocking(address: usize, bytes: usize, share
 
 unsafe fn unmap_host_checked(address: usize, bytes: usize) -> io::Result<()> {
     #[cfg(target_os = "linux")]
-    let actual_bytes = hugetlb_mappings()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&address)
-        .unwrap_or(bytes);
+    let (actual_bytes, tracked) = {
+        let mappings = hugetlb_mappings().lock().unwrap_or_else(|e| e.into_inner());
+        (mappings.get(&address).copied().unwrap_or(bytes), mappings.contains_key(&address))
+    };
     #[cfg(not(target_os = "linux"))]
-    let actual_bytes = bytes;
+    let (actual_bytes, tracked) = (bytes, false);
     let rc = unsafe { libc::munmap(address as *mut _, actual_bytes) };
     if rc == 0 {
+        #[cfg(target_os = "linux")]
+        if tracked {
+            hugetlb_mappings()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&address);
+        }
         Ok(())
     } else {
         Err(io::Error::last_os_error())
@@ -3846,6 +3864,43 @@ VmFlags: rd wr mr mw me ac hg sd
         dirfd_unlink_dir(&dir, "sub").unwrap();
         dirfd_unlink_file(&dir, "c.txt").unwrap();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn t018_hugetlb_overcommit_budget_bounds_pool_plus_overcommit_quota() {
+        let page = HUGETLB_2MB;
+        assert!(hugetlb_request_fits(2 * page, page as u64, 1));
+        assert!(!hugetlb_request_fits(3 * page, page as u64, 1));
+        assert!(!hugetlb_request_fits(4 * page, 0, 1));
+        assert!(hugetlb_request_fits(3 * page, 3 * page as u64, 0));
+        assert!(!hugetlb_request_fits(4 * page, 3 * page as u64, 0));
+        assert!(hugetlb_request_fits(usize::MAX, u64::MAX, u64::MAX));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn t018_unmap_failure_retains_hugetlb_mapping_tracking() {
+        // A non-page-aligned address makes munmap fail with EINVAL.
+        let address = 1usize;
+        let requested = 4096;
+        record_hugetlb_mapping(address, HUGETLB_2MB);
+        assert!(is_hugetlb_mapping(address));
+        assert_eq!(host_mapping_len(address, requested), HUGETLB_2MB);
+
+        let error = unsafe { unmap_host_checked(address, requested) }
+            .expect_err("unaligned munmap must fail");
+        assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
+        assert!(
+            is_hugetlb_mapping(address),
+            "failed munmap must retain HugeTLB length tracking"
+        );
+        assert_eq!(host_mapping_len(address, requested), HUGETLB_2MB);
+
+        hugetlb_mappings()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&address);
     }
 
     #[test]
