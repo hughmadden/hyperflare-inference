@@ -45,6 +45,8 @@ struct Outbound {
     /// The disk parent, pinned in the disk index until the record is reserved under it.
     parent: Option<PrefixKey>,
     memory_parent: Option<PrefixKey>,
+    /// All ancestors offered when the publication arrived, for fork-lineage voting.
+    ancestors: Vec<PrefixKey>,
     bucket: [u8; 16],
     tail_pages: usize,
     /// Estimated GPU prefill time saved by restoring from zero resident tokens, in ns.
@@ -351,6 +353,26 @@ impl CompositeStore {
         resident_copy(&self.memory, &self.stale, key, tail_pages, row)
     }
 
+    /// Whether no durable offered ancestor is available, but a resident DRAM-only
+    /// offered ancestor can still link the child record with only its delta pages.
+    fn links_under_dram_only(&self, checkpoint: &PublishedCheckpoint) -> bool {
+        if self.dram_only.is_empty() {
+            return false;
+        }
+        let (durable, _) = self
+            .disk
+            .plan_record_slice_excluding(checkpoint, Some(&self.dram_only));
+        durable.is_none()
+            && checkpoint.offered().any(|key| {
+                self.dram_only.contains(&key)
+                    && self.disk.index().node(&key).is_some()
+                    && !self.disk.is_failed(&key)
+                    && checkpoint
+                        .tail_below(&key, self.disk.layout().page_tokens)
+                        .is_some()
+            })
+    }
+
     fn staged(&mut self) -> Result<&mut Staged> {
         self.disk
             .transport_mut()
@@ -541,6 +563,9 @@ impl CompositeStore {
             .filter(|key| self.dram_only.contains(key))
             .collect();
         if !evicted.is_empty() {
+            for key in &evicted {
+                self.drop_parked_children(*key);
+            }
             let removed = self
                 .disk
                 .remove_uncharged_batch(&evicted)
@@ -575,6 +600,9 @@ impl CompositeStore {
         for key in &removed_keys {
             self.dram_only.remove(key);
             self.dram_only_descendants.remove(key);
+        }
+        for key in &removed_keys {
+            self.drop_parked_children(*key);
         }
         self.remove_copies(&removed_keys);
         !removed_keys.is_empty()
@@ -704,6 +732,42 @@ impl CompositeStore {
         (fork, raw_bytes)
     }
 
+    fn has_dram_only_ancestor(&self, key: PrefixKey) -> bool {
+        let mut cursor = self.disk.index().node(&key).and_then(|node| node.parent);
+        while let Some(parent) = cursor {
+            if self.dram_only.contains(&parent) {
+                return true;
+            }
+            cursor = self.disk.index().node(&parent).and_then(|node| node.parent);
+        }
+        false
+    }
+
+    /// Promote every resident DRAM-only ancestor of `key` before writing it, root first,
+    /// so a linked child never reaches disk ahead of its parent.
+    fn promote_dram_only_ancestors(&mut self, key: PrefixKey) -> bool {
+        let mut chain = Vec::new();
+        let mut cursor = self.disk.index().node(&key).and_then(|node| node.parent);
+        while let Some(parent) = cursor {
+            let Some(node) = self.disk.index().node(&parent) else {
+                break;
+            };
+            cursor = node.parent;
+            if self.dram_only.contains(&parent) {
+                chain.push(parent);
+            } else {
+                break;
+            }
+        }
+        for parent in chain.into_iter().rev() {
+            self.promote_dram_only(parent);
+            if self.dram_only.contains(&parent) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Promote a resident DRAM-only fork prefix into `parked` / `outbound` once
     /// page-deduplication across distinct child branches saves net NVMe write bytes.
     fn promote_dram_only(&mut self, key: PrefixKey) {
@@ -744,6 +808,7 @@ impl CompositeStore {
             Outbound {
                 parent: pinned_parent,
                 memory_parent,
+                ancestors: Vec::new(),
                 bucket,
                 tail_pages,
                 prefill_saved_ns,
@@ -1001,8 +1066,13 @@ impl CompositeStore {
         let mut to_promote = Vec::new();
         let mut direct_child = descendant;
         let mut below = descendant.consumed_tokens;
+        let limit_tokens = if parent.is_some_and(|key| self.dram_only.contains(&key)) {
+            0
+        } else {
+            parent_tokens
+        };
         for &ancestor in offered {
-            if ancestor.consumed_tokens <= parent_tokens {
+            if ancestor.consumed_tokens <= limit_tokens {
                 break;
             }
             if ancestor.consumed_tokens >= below {
@@ -1079,6 +1149,7 @@ impl CompositeStore {
         self.parked_outbound_epoch = self.parked_outbound_epoch.wrapping_add(1);
         let vote_allowed = !self.suppressed_fork_votes.remove(&key);
         let parent = outbound.parent;
+        let ancestors = outbound.ancestors.clone();
         let bytes = match result {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -1157,7 +1228,7 @@ impl CompositeStore {
             self.dram_only.insert(key);
             let _ = self.memory.mark_durable(&key);
             if vote_allowed {
-                self.record_dram_only_descendant(key, parent, &kept);
+                self.record_dram_only_descendant(key, parent, &ancestors);
             }
             let skipped_write_bytes = packed_write_bytes.unwrap_or_else(|| {
                 self.disk
@@ -1220,7 +1291,7 @@ impl CompositeStore {
             .index_mut()
             .set_prefill_saved_ns(&key, outbound.prefill_saved_ns);
         if vote_allowed {
-            self.record_dram_only_descendant(key, parent, &kept);
+            self.record_dram_only_descendant(key, parent, &ancestors);
         }
         if let Some(parent) = parent
             && self
@@ -1552,14 +1623,25 @@ impl CompositeStore {
     }
 
     fn try_spill(&mut self, key: PrefixKey) -> SpillAttempt {
+        self.try_spill_with(key, true)
+    }
+
+    fn try_spill_with(&mut self, key: PrefixKey, promote_dram_only: bool) -> SpillAttempt {
         self.thin_rows();
+        if promote_dram_only {
+            if !self.promote_dram_only_ancestors(key) {
+                return SpillAttempt::Skipped;
+            }
+        } else if self.has_dram_only_ancestor(key) {
+            return SpillAttempt::Skipped;
+        }
         if let Some(ancestor) = self.unwritten_ancestor(&key) {
             let idle = self
                 .parked
                 .get(&ancestor)
                 .is_some_and(|parked| !parked.writing);
             return if idle {
-                self.try_spill(ancestor)
+                self.try_spill_with(ancestor, promote_dram_only)
             } else {
                 SpillAttempt::Skipped
             };
@@ -1849,6 +1931,10 @@ impl CompositeStore {
 
     /// Write cold parked records until their slots can cover the demand.
     fn spill_parked(&mut self, need_slots: usize) {
+        self.spill_parked_with(need_slots, true);
+    }
+
+    fn spill_parked_with(&mut self, need_slots: usize, promote_dram_only: bool) {
         if need_slots == 0 || self.parked.is_empty() {
             return;
         }
@@ -1865,7 +1951,7 @@ impl CompositeStore {
                 if covered >= need_slots || writing >= MAX_SPILLS {
                     break;
                 }
-                match self.try_spill(key) {
+                match self.try_spill_with(key, promote_dram_only) {
                     SpillAttempt::Started(started) => {
                         started_any = true;
                         writing += 1;
@@ -2382,11 +2468,15 @@ impl HostStore for CompositeStore {
                 return Ok(StoreOutcome::Retry(StoreReason::Inflight));
             }
         }
-        if let Some(outcome) = self.disk.store_status_with_row_excluding(
-            checkpoint,
-            !covered,
-            Some(&self.dram_only),
-        )? {
+        let excluded = if self.links_under_dram_only(checkpoint) {
+            None
+        } else {
+            Some(&self.dram_only)
+        };
+        if let Some(outcome) =
+            self.disk
+                .store_status_with_row_excluding(checkpoint, !covered, excluded)?
+        {
             self.stats.store_skipped += 1;
             if outcome == StoreOutcome::Present {
                 self.backfill_prefill_saved_ns(&key, checkpoint.prefill_saved_ns);
@@ -2414,7 +2504,7 @@ impl HostStore for CompositeStore {
         }
         let (parent, tail) = self
             .disk
-            .plan_record_slice_excluding(checkpoint, Some(&self.dram_only));
+            .plan_record_slice_excluding(checkpoint, excluded);
         let needed = if covered {
             0
         } else {
@@ -2501,6 +2591,7 @@ impl HostStore for CompositeStore {
             Outbound {
                 parent,
                 memory_parent: None,
+                ancestors: checkpoint.ancestors.clone(),
                 bucket: checkpoint.bucket,
                 tail_pages: tail.len(),
                 prefill_saved_ns: checkpoint.prefill_saved_ns,
@@ -2551,9 +2642,14 @@ impl HostStore for CompositeStore {
         {
             return true;
         }
+        let excluded = if self.links_under_dram_only(checkpoint) {
+            None
+        } else {
+            Some(&self.dram_only)
+        };
         let (_, tail_pages) = self
             .disk
-            .plan_record_meta_excluding(checkpoint, Some(&self.dram_only));
+            .plan_record_meta_excluding(checkpoint, excluded);
         let needed = self.memory.layout().record_slots(tail_pages, true);
         if needed == 0 || !self.memory.fits(needed) {
             return true;
@@ -2815,7 +2911,7 @@ impl HostStore for CompositeStore {
                 .reserve(2 * self.memory.pool().intake_slots() + self.memory.compressing_slots());
             // A spill moves records to disk with their rows; rows are reclaimed
             // only where an allocation needs room.
-            self.spill_parked(need);
+            self.spill_parked_with(need, false);
             self.disk.maintain();
         }
         polled
@@ -3390,6 +3486,7 @@ mod tests {
             Outbound {
                 parent,
                 memory_parent: None,
+                ancestors: checkpoint.ancestors.clone(),
                 bucket: checkpoint.bucket,
                 tail_pages: tail,
                 prefill_saved_ns: checkpoint.prefill_saved_ns,
@@ -4651,6 +4748,7 @@ mod tests {
             Outbound {
                 parent: Some(root.key),
                 memory_parent: None,
+                ancestors: Vec::new(),
                 bucket: child.bucket,
                 tail_pages: 10,
                 prefill_saved_ns: 0,
@@ -4725,6 +4823,7 @@ mod tests {
             Outbound {
                 parent: Some(root.key),
                 memory_parent: None,
+                ancestors: Vec::new(),
                 bucket: child.bucket,
                 tail_pages: 10,
                 prefill_saved_ns: 0,
@@ -8588,7 +8687,7 @@ mod tests {
     }
 
     #[test]
-    fn unprofitable_turn1_stays_dram_only_and_profitable_turn2_writes_root_without_parent_spill() {
+    fn unprofitable_turn1_stays_dram_only_and_profitable_turn2_links_delta() {
         let Some(directory) = test_directory("composite", "spill-profitability-turn1-turn2") else {
             return;
         };
@@ -8624,7 +8723,7 @@ mod tests {
         assert!(store.dram_only.contains(&turn1.key));
 
         // Turn 2 (256 tokens, 4 pages) offers Turn 1 as ancestor with high prefill_saved_ns:
-        // must plan as an NVMe root carrying all 4 pages + Turn 2's row, with Turn 1 untouched.
+        // must link its 3-page delta under Turn 1 instead of duplicating the whole chain as a root.
         let mut turn2 = checkpoint(
             &mut ids,
             &full,
@@ -8638,20 +8737,23 @@ mod tests {
         assert_eq!(store.store(&turn2).unwrap(), StoreOutcome::Queued);
         poll_until(&mut store, &mut events, |s| s.disk.index().contains(&turn2.key));
         assert!(store.parked.contains_key(&turn2.key));
-        assert_eq!(store.disk.index().node(&turn2.key).unwrap().parent, None);
-        assert_eq!(store.disk.index().node(&turn2.key).unwrap().tail_pages, 4);
+        assert_eq!(
+            store.disk.index().node(&turn2.key).unwrap().parent,
+            Some(turn1.key)
+        );
+        assert_eq!(store.disk.index().node(&turn2.key).unwrap().tail_pages, 3);
 
-        // Spill Turn 2 to NVMe: only Turn 2 is written as a single root file.
+        // Spill Turn 2 to NVMe: the DRAM-only parent is promoted and written first,
+        // then the linked delta commits under it.
         store.spill(turn2.key);
         poll_until(&mut store, &mut events, |s| s.outbound.is_empty());
         assert!(store.disk.index().node(&turn2.key).unwrap().ready);
-        assert!(!store.disk.index().node(&turn1.key).unwrap().ready);
-        assert_eq!(store.stats().disk_records, 1);
+        assert!(store.disk.index().node(&turn1.key).unwrap().ready);
+        assert_eq!(store.stats().disk_records, 2);
 
-        // Shutdown drain skips the remaining DRAM-only Turn 1 record.
         store.drain_on_shutdown = Duration::from_secs(5);
         store.close().unwrap();
-        assert_eq!(store.stats().disk_records, 1);
+        assert_eq!(store.stats().disk_records, 2);
         drop(store);
         fs::remove_dir_all(&directory).unwrap();
     }
@@ -8846,6 +8948,7 @@ mod tests {
             Outbound {
                 parent: None,
                 memory_parent: None,
+                ancestors: Vec::new(),
                 bucket: failed_cp.bucket,
                 tail_pages: 2,
                 prefill_saved_ns: 50_000_000,
