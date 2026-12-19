@@ -1814,6 +1814,88 @@ fn prepare_allocations(
     Ok((allocations, external))
 }
 
+fn device_reservation_range(
+    address: u64,
+    nbytes: u64,
+    reservation_granule: u64,
+) -> ExportResult<(u64, u64)> {
+    let granule = reservation_granule.max(1 << 30);
+    if !granule.is_power_of_two() {
+        return Err(invalid(
+            "device reservation granularity must be a power of two",
+        ));
+    }
+    let end = address
+        .checked_add(nbytes)
+        .ok_or_else(|| invalid("retained allocation address overflow"))?;
+    let start = address & !(granule - 1);
+    let res_end = end
+        .checked_add(granule - 1)
+        .map(|v| v & !(granule - 1))
+        .ok_or_else(|| invalid("retained device reservation overflow"))?;
+    Ok((start, res_end))
+}
+
+fn check_retained_allocation_bounds(
+    allocation: &Allocation,
+    device_address_floor: u64,
+    world_size: usize,
+    device_window: Option<(u64, u64)>,
+    reservation_granule: u64,
+    adapter_va_bits: Option<u32>,
+) -> ExportResult<()> {
+    if !allocation.preserve_address {
+        return Ok(());
+    }
+    if allocation.memory == "device" && allocation.address < device_address_floor {
+        return Err(invalid(format!(
+            "retained device allocation {:?} at {:#x} is below the restorable address floor {:#x}",
+            allocation.name, allocation.address, device_address_floor
+        )));
+    }
+    let portable_bits = crate::allocator::window_fits_portable_va(
+        &allocation.memory,
+        world_size,
+        device_window,
+    )
+    .then_some(crate::allocator::WDDM_PORTABLE_ADDRESS_BITS);
+    let max_bits = adapter_va_bits.into_iter().chain(portable_bits).min();
+    let Some(bits) = max_bits else {
+        return Ok(());
+    };
+    if bits >= 64 {
+        return Ok(());
+    }
+    let limit = 1u64 << bits;
+    if allocation.memory == "device" {
+        let (res_start, res_end) =
+            device_reservation_range(allocation.address, allocation.nbytes, reservation_granule)?;
+        if res_end > limit {
+            return Err(invalid(format!(
+                "retained device allocation {:?} at {:#x}+{:#x} (reservation {res_start:#x}+{:#x}) \
+                 exceeds the {bits}-bit virtual address limit (ends at {limit:#x})",
+                allocation.name,
+                allocation.address,
+                allocation.nbytes,
+                res_end - res_start
+            )));
+        }
+    } else {
+        let end = allocation
+            .address
+            .checked_add(allocation.nbytes)
+            .ok_or_else(|| invalid("retained allocation address overflow"))?;
+        if end > limit {
+            return Err(invalid(format!(
+                "retained {} allocation {:?} at {:#x}+{:#x} exceeds the {bits}-bit \
+                 virtual address limit (ends at {limit:#x})",
+                allocation.memory, allocation.name, allocation.address, allocation.nbytes
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate_allocations(allocations: &[Allocation]) -> ExportResult<()> {
     if allocations.is_empty() {
         return Err(invalid("runtime core requires allocations and kernels"));
@@ -4284,20 +4366,20 @@ pub(crate) fn capture_rank(
             .map(|root| super::blob::BlobStore::new(root, budget))
             .transpose()?
     };
+    let adapter_va_bits = crate::runtime_core::address_space::virtual_address_bits(device);
     let (_, committed_downloads) = with_allocation_commits(
         request.context,
         store.as_ref(),
         |commits| {
             while let Some(allocation) = reach.take()? {
-                if allocation.memory == "device"
-                    && allocation.preserve_address
-                    && allocation.address < request.device_address_floor
-                {
-                    return Err(invalid(format!(
-                        "retained device allocation {:?} at {:#x} is below the restorable address floor {:#x}",
-                        allocation.name, allocation.address, request.device_address_floor
-                    )));
-                }
+                check_retained_allocation_bounds(
+                    &allocation,
+                    request.device_address_floor,
+                    request.world_size,
+                    request.device_window,
+                    request.granularity,
+                    adapter_va_bits,
+                )?;
                 let file = format!("storage-{}.bin", output.allocations.len());
                 let (source, spans) = write_allocation(
                     &mut downloader,
@@ -4406,21 +4488,16 @@ pub(crate) fn capture_rank(
         DeviceIdentity::None => None,
     };
     drop(store);
-    let granule = request.granularity.max(1 << 30);
     let reservations = if request.reservations.is_empty() {
-        merge_ranges(
-            output
-                .allocations
-                .iter()
-                .filter(|a| a.memory == "device")
-                .map(|a| {
-                    (
-                        a.address & !(granule - 1),
-                        (a.address + a.nbytes).div_ceil(granule) * granule,
-                    )
-                })
-                .collect(),
-        )
+        let mut ranges = Vec::new();
+        for a in output.allocations.iter().filter(|a| a.memory == "device") {
+            ranges.push(device_reservation_range(
+                a.address,
+                a.nbytes,
+                request.granularity,
+            )?);
+        }
+        merge_ranges(ranges)
     } else {
         request
             .reservations
@@ -7536,4 +7613,233 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn retained_allocation_bounds_enforce_va_ceiling_relocatability_and_floor() {
+        let make = |name: &str, memory: &str, address: u64, nbytes: u64, preserve_address: bool| {
+            Allocation {
+                name: name.into(),
+                address,
+                nbytes,
+                alignment: 2 << 20,
+                initialize: "snapshot".into(),
+                relocations: vec![],
+                preserve_address,
+                memory: memory.into(),
+                snapshot_spans: None,
+                sizing: None,
+            }
+        };
+        let limit = 1u64 << 44;
+        let granule = 2 << 20;
+
+        // Relocatable device allocations bypass both the floor and VA ceiling.
+        assert!(check_retained_allocation_bounds(
+            &make("reloc-high", "device", 0x7f00_0000_0000, 64 << 20, false),
+            0x40_0000_0000,
+            1,
+            None,
+            granule,
+            Some(40),
+        )
+        .is_ok());
+        assert!(check_retained_allocation_bounds(
+            &make("reloc-low", "device", 0x1_0000_0000, 2 << 20, false),
+            0x40_0000_0000,
+            1,
+            None,
+            granule,
+            None,
+        )
+        .is_ok());
+
+        // Fixed allocations fit right up to the 44-bit boundary (including 1 GiB rounding).
+        assert!(check_retained_allocation_bounds(
+            &make("device-0", "device", 0x800_0000_0000, 1 << 30, true),
+            0,
+            1,
+            None,
+            granule,
+            None,
+        )
+        .is_ok());
+        assert!(check_retained_allocation_bounds(
+            &make("device-top", "device", limit - (1 << 30), 1 << 30, true),
+            0,
+            8,
+            None,
+            granule,
+            None,
+        )
+        .is_ok());
+        assert!(check_retained_allocation_bounds(
+            &make("host-top", "mapped_host", limit - (2 << 20), 2 << 20, true),
+            0,
+            4,
+            None,
+            granule,
+            None,
+        )
+        .is_ok());
+
+        // Discovered external allocations above 44 bits fail for portable rank groups (world <= 8),
+        // whether the default window is implicit (`None`) or passed explicitly as the pre-shift
+        // group window (`(8 TiB, 1 TiB)` on Linux).
+        for world in [1, 4, 8] {
+            for window in [None, Some((0x800_0000_0000, 1u64 << 40))] {
+                let err = check_retained_allocation_bounds(
+                    &make("external-1", "device", 0xf34e_a9c0_0000, 104 << 20, true),
+                    0,
+                    world,
+                    window,
+                    granule,
+                    None,
+                )
+                .unwrap_err()
+                .to_string();
+                assert!(err.contains("44-bit virtual address limit"), "{err}");
+                assert!(err.contains("0xf34e80000000+0x40000000"), "{err}");
+            }
+        }
+
+        // Linux-only rank groups (world > 8) and explicit Linux device windows above 16 TiB
+        // allow device, peer, external, and mapped_host allocations above 44 bits when no
+        // adapter width cap applies.
+        assert!(check_retained_allocation_bounds(
+            &make("external-tp16", "device", 0x7941_2a80_0000, 2 << 20, true),
+            0,
+            16,
+            None,
+            granule,
+            None,
+        )
+        .is_ok());
+        assert!(check_retained_allocation_bounds(
+            &make("device-tp16", "device", 0x1000_0000_0000, 1 << 30, true),
+            0,
+            16,
+            None,
+            granule,
+            None,
+        )
+        .is_ok());
+        let high_window = Some((limit, 1u64 << 40));
+        assert!(check_retained_allocation_bounds(
+            &make("external-high-win", "device", 0x7f00_0000_0000, 64 << 10, true),
+            0,
+            1,
+            high_window,
+            granule,
+            None,
+        )
+        .is_ok());
+        assert!(check_retained_allocation_bounds(
+            &make("device-high-win", "device", limit, 1 << 30, true),
+            0,
+            1,
+            high_window,
+            granule,
+            None,
+        )
+        .is_ok());
+
+        // Explicit low device window still enforces the 44-bit portable ceiling.
+        let low_window = Some((0x40_0000_0000, 1u64 << 36));
+        assert!(check_retained_allocation_bounds(
+            &make("external-low-win", "device", 0x7f00_0000_0000, 64 << 10, true),
+            0,
+            1,
+            low_window,
+            granule,
+            None,
+        )
+        .is_err());
+
+        // Declared device allocation straddling the 44-bit boundary fails for world <= 8.
+        let err = check_retained_allocation_bounds(
+            &make("device-over", "device", limit - (2 << 20), 4 << 20, true),
+            0,
+            1,
+            None,
+            granule,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("44-bit virtual address limit"), "{err}");
+
+        // Declared mapped_host above 44 bits fails for world <= 4, but allows Linux world > 4
+        // 32 TiB host windows.
+        assert!(check_retained_allocation_bounds(
+            &make("host-over", "mapped_host", 0x2000_0000_0000, 2 << 20, true),
+            0,
+            4,
+            None,
+            granule,
+            None,
+        )
+        .is_err());
+        assert!(check_retained_allocation_bounds(
+            &make("host-tp8", "mapped_host", 0x2000_0000_0000, 2 << 20, true),
+            0,
+            8,
+            None,
+            granule,
+            None,
+        )
+        .is_ok());
+
+        // A queried WDDM adapter width enforces its tighter bound even for world > 8 or high windows.
+        let err = check_retained_allocation_bounds(
+            &make("wddm-40bit", "device", 1u64 << 40, 2 << 20, true),
+            0,
+            16,
+            high_window,
+            granule,
+            Some(40),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("40-bit virtual address limit"), "{err}");
+        assert!(check_retained_allocation_bounds(
+            &make("wddm-40bit-ok", "device", (1u64 << 40) - (1 << 30), 1 << 30, true),
+            0,
+            1,
+            low_window,
+            granule,
+            Some(40),
+        )
+        .is_ok());
+
+        // Floor check remains enforced on fixed device allocations, allowing address == floor.
+        assert!(check_retained_allocation_bounds(
+            &make("external-at-floor", "device", 0x40_0000_0000, 2 << 20, true),
+            0x40_0000_0000,
+            1,
+            None,
+            granule,
+            None,
+        )
+        .is_ok());
+        let err = check_retained_allocation_bounds(
+            &make("external-low", "device", 0x1_0000_0000, 2 << 20, true),
+            0x40_0000_0000,
+            1,
+            None,
+            granule,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("restorable address floor"), "{err}");
+
+        // Reservation rounding helper checks power-of-two granule and overflow.
+        assert_eq!(
+            device_reservation_range(0xf34e_a9c0_0000, 104 << 20, 2 << 20).unwrap(),
+            (0xf34e_8000_0000, 0xf34e_c000_0000)
+        );
+        assert!(device_reservation_range(0x800_0000_0000, 2 << 20, (1 << 30) + 1).is_err());
+        assert!(device_reservation_range(u64::MAX - 16, 32, 2 << 20).is_err());
+    }
+
 }

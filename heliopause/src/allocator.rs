@@ -32,11 +32,52 @@ const EXTENT: usize = 1 << 40;
 // Keep small Linux exports within the Windows WDDM address range as well.
 const HOST_BASE: u64 = 0xc0000000000;
 
+/// GPU virtual address width (16 TiB) targeted by Windows-portable fixed layouts.
+pub(crate) const WDDM_PORTABLE_ADDRESS_BITS: u32 = 44;
+
 fn host_base(device_base: u64, world: u32, extent: u64) -> u64 {
     if device_base + u64::from(world) * extent <= HOST_BASE {
         HOST_BASE
     } else {
         0x200000000000
+    }
+}
+
+fn default_host_window(base: u64, extent: u64, world: u32) -> Option<(u64, u64)> {
+    let candidate_base = if cfg!(target_os = "windows") {
+        HOST_BASE
+    } else {
+        host_base(base, world, extent)
+    };
+    let span = u64::from(world).checked_mul(EXTENT as u64)?;
+    candidate_base.checked_add(span)?;
+    Some((candidate_base, span))
+}
+
+/// Returns whether the configured fixed window layout for `world` ranks places
+/// `memory` (`"device"`, `"peer"`, or `"mapped_host"`) within
+/// [`WDDM_PORTABLE_ADDRESS_BITS`].
+pub(crate) fn window_fits_portable_va(
+    memory: &str,
+    world: usize,
+    device_window: Option<(u64, u64)>,
+) -> bool {
+    let Ok(world) = u32::try_from(world.max(1)) else {
+        return false;
+    };
+    let (base, extent) = device_window.unwrap_or((BASE, EXTENT as u64));
+    let limit = 1u64 << WDDM_PORTABLE_ADDRESS_BITS;
+    let Some(device_span) = u64::from(world).checked_mul(extent) else {
+        return false;
+    };
+    let Some(device_end) = base.checked_add(device_span) else {
+        return false;
+    };
+    match memory {
+        "mapped_host" => default_host_window(base, extent, world)
+            .is_some_and(|(host_start, host_span)| host_start + host_span <= limit),
+        "device" | "peer" => device_end <= limit,
+        _ => false,
     }
 }
 
@@ -298,20 +339,13 @@ fn window_host_layout(
         address_space::check_fits("native core device window", start, extent, bits)
             .map_err(invalid)?;
     }
-    let candidate_base = if cfg!(target_os = "windows") {
-        HOST_BASE
-    } else {
-        host_base(base, world, extent)
-    };
     let default_extent = EXTENT as u64;
-    let default_span = u64::from(world).checked_mul(default_extent);
-    let default_end = default_span.and_then(|s| candidate_base.checked_add(s));
-    let default_fits_bits = default_span.is_some_and(|s| {
-        address_space::check_fits("native core host window", candidate_base, s, bits).is_ok()
-    });
-    if let Some(host_end) = default_end
-        && default_fits_bits
+    let default_window = default_host_window(base, extent, world);
+    if let Some((candidate_base, default_span)) = default_window
+        && address_space::check_fits("native core host window", candidate_base, default_span, bits)
+            .is_ok()
     {
+        let host_end = candidate_base + default_span;
         if base < host_end && candidate_base < device_end {
             return Err(invalid(
                 "core host reservations would overlap device reservations",
@@ -347,13 +381,15 @@ fn window_host_layout(
                 return Ok((host_start, per_rank));
             }
         }
-        address_space::check_fits(
-            "native core host window",
-            candidate_base,
-            u64::from(world).saturating_mul(default_extent),
-            Some(bits),
-        )
-        .map_err(invalid)?;
+        if let Some((candidate_base, default_span)) = default_window {
+            address_space::check_fits(
+                "native core host window",
+                candidate_base,
+                default_span,
+                Some(bits),
+            )
+            .map_err(invalid)?;
+        }
     }
     Err(invalid(
         "core host reservations would overlap or overflow the virtual address space",
@@ -1743,6 +1779,59 @@ mod tests {
                 bits.is_some_and(|bits| (32..64).contains(&bits)),
                 "{bits:?}"
             );
+        }
+    }
+
+    #[test]
+    fn portable_va_window_tracks_default_and_explicit_layouts() {
+        for world in [1, 4] {
+            assert!(window_fits_portable_va("device", world, None));
+            assert!(window_fits_portable_va("peer", world, None));
+            assert!(window_fits_portable_va("mapped_host", world, None));
+        }
+        assert!(window_fits_portable_va("device", 8, None));
+        assert!(window_fits_portable_va("peer", 8, None));
+        assert!(!window_fits_portable_va("mapped_host", 5, None));
+        assert!(!window_fits_portable_va("mapped_host", 8, None));
+
+        if cfg!(target_os = "linux") {
+            assert!(!window_fits_portable_va("device", 9, None));
+            assert!(!window_fits_portable_va("peer", 16, None));
+        }
+
+        // Explicit window above 16 TiB opts out of the portable 44-bit layout.
+        let high_window = Some((1u64 << 44, 1u64 << 40));
+        assert!(!window_fits_portable_va("device", 1, high_window));
+        assert!(!window_fits_portable_va("peer", 1, high_window));
+        if cfg!(target_os = "linux") {
+            assert!(!window_fits_portable_va("mapped_host", 1, high_window));
+        }
+
+        // Explicit low window remains within the portable 44-bit layout while 5 ranks of
+        // 1 TiB host ranges starting at HOST_BASE (12 TiB) exceed 16 TiB.
+        let low_window = Some((DEFAULT_EXTERNAL_FLOOR, 1u64 << 36));
+        assert!(window_fits_portable_va("device", 1, low_window));
+        assert!(window_fits_portable_va("mapped_host", 1, low_window));
+        assert!(window_fits_portable_va("mapped_host", 4, low_window));
+        assert!(!window_fits_portable_va("mapped_host", 5, low_window));
+
+        // Explicit pre-shift default group window matches `None` across multi-rank groups,
+        // while a rank-shifted Linux base would overcount past 16 TiB.
+        let group_window = Some((BASE, EXTENT as u64));
+        assert!(window_fits_portable_va("device", 8, group_window));
+        assert!(window_fits_portable_va("peer", 8, group_window));
+        assert!(window_fits_portable_va("mapped_host", 4, group_window));
+        if cfg!(target_os = "linux") {
+            assert!(!window_fits_portable_va(
+                "device",
+                8,
+                Some((BASE + 7 * EXTENT as u64, EXTENT as u64)),
+            ));
+            assert!(!window_fits_portable_va(
+                "mapped_host",
+                4,
+                Some((BASE + 3 * EXTENT as u64, EXTENT as u64)),
+            ));
         }
     }
 }

@@ -4,6 +4,7 @@
 
 """Typed numeric storage and scalar launch arguments available during export."""
 
+from bisect import bisect_right
 from contextvars import ContextVar
 import gc
 import inspect
@@ -149,23 +150,39 @@ def _triton_parameters(kernel):
                  for value in types)
 
 
-def live_metadata(allocations, declared, buffers, *, zero_ranges=()):
+def _clip_to_bounds(spans, bounds, starts):
+    clipped = []
+    for left, right in spans:
+        index = max(0, bisect_right(starts, left) - 1)
+        while index < len(bounds) and bounds[index][0] < right:
+            start, stop = bounds[index]
+            if left < stop:
+                clipped.append((max(left, start), min(right, stop)))
+            index += 1
+    return clipped
+
+
+def live_metadata(allocations, declared, buffers, *, zero_ranges=(), rebuild_weights=None):
     """Collect exact tensor leaves and compiler-declared scalar arguments.
 
     Integer and byte tensors can contain pointers or tensor maps. They remain
-    opaque unless their checkpoint or native-I/O role establishes numeric data.
-    Integer aliases also prevent inferring numeric data from a floating view.
-    Overlapping driver mappings describe coverage, with zero-initialized and
-    declared disposable storage excluded. Views crossing coverage boundaries still classify their covered bytes.
+    opaque unless their checkpoint, declared-weight, or native-I/O role
+    establishes numeric data. Integer aliases also prevent inferring numeric
+    data from a floating view. Overlapping driver mappings describe coverage,
+    with zero-initialized and declared disposable storage excluded. Views
+    crossing coverage boundaries still classify their covered bytes.
     """
-    from bisect import bisect_right
     import torch
     from triton.compiler import CompiledKernel
 
+    exclusions = merge_ranges(
+        [(a.address, a.address + a.nbytes) for a in allocations if a.initialize == "zero"]
+        + [(address, address + size) for address, size in zero_ranges]
+    )
     bounds = subtract_ranges(
         merge_ranges((a.address, a.address + a.nbytes) for a in allocations if a.initialize != "zero"),
-        merge_ranges([(a.address, a.address + a.nbytes) for a in allocations if a.initialize == "zero"]
-                     + [(address, address + size) for address, size in zero_ranges]))
+        exclusions,
+    )
     starts = [start for start, _ in bounds]
     numeric, opaque, arguments = [], [], {}
     seen = set()
@@ -190,13 +207,7 @@ def live_metadata(allocations, declared, buffers, *, zero_ranges=()):
             if not floating and not spans:
                 spans = [(address, end)]
             classified = numeric if floating else opaque
-            for left, right in spans:
-                index = max(0, bisect_right(starts, left) - 1)
-                while index < len(bounds) and bounds[index][0] < right:
-                    start, stop = bounds[index]
-                    if left < stop:
-                        classified.append((max(left, start), min(right, stop)))
-                    index += 1
+            classified.extend(_clip_to_bounds(spans, bounds, starts))
         elif type(value) is CompiledKernel:
             layout = _triton_parameters(value)
             if layout is not None:
@@ -204,4 +215,27 @@ def live_metadata(allocations, declared, buffers, *, zero_ranges=()):
     numeric = subtract_ranges(numeric, merge_ranges(opaque))
     numeric.extend(declared.ranges())
     numeric.extend((tensor.data_ptr(), tensor.data_ptr() + tensor.nbytes) for tensor in buffers.values())
+    if rebuild_weights is not None:
+        from .rebuild_manifest import WeightDeclaration, declared_views, usable_weight_tensor
+
+        if isinstance(rebuild_weights, WeightDeclaration):
+            host_bounds = subtract_ranges(
+                merge_ranges(
+                    (a.address, a.address + a.nbytes)
+                    for a in allocations
+                    if a.initialize != "zero" and a.memory == "mapped_host"
+                ),
+                exclusions,
+            )
+            host_starts = [start for start, _ in host_bounds]
+            for _, _, tensor, _, _ in declared_views(rebuild_weights):
+                if not usable_weight_tensor(tensor):
+                    continue
+                if tensor.device.type == "cuda":
+                    target_bounds, target_starts = bounds, starts
+                elif tensor.device.type == "cpu":
+                    target_bounds, target_starts = host_bounds, host_starts
+                else:
+                    continue
+                numeric.extend(_clip_to_bounds(tensor_ranges(tensor), target_bounds, target_starts))
     return merge_ranges(numeric), arguments
