@@ -823,6 +823,22 @@ fn solve_small_spd(a: &[[f64; 3]; 3], b: &[f64; 3], idx: &[usize]) -> Option<[f6
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ObservationState {
+    /// No valid observation in the current freshness epoch.
+    #[default]
+    Unmeasured,
+    /// One observation in the current freshness epoch; eligible for early staleness if a
+    /// confirmed warm sibling in the same batch is substantially faster.
+    SingleSample,
+    /// Single-sample or isolated-spike observation marked stale after a warm sibling
+    /// contradicted it or a post-TTL spike needs confirmation, keeping its measured cost
+    /// for ranking until a follow-up observation confirms it.
+    StaleSingleSample,
+    /// Confirmed by repeated fresh observations, a completed recheck, or test setup.
+    Confirmed,
+}
+
 struct Estimate {
     nanos: u64,
     replays: ReplayTimes,
@@ -830,6 +846,7 @@ struct Estimate {
     decode: Option<DecodeCostModel>,
     observed_at_ns: u64,
     last_attempt_ns: u64,
+    state: ObservationState,
 }
 
 #[derive(Clone, Default)]
@@ -879,7 +896,9 @@ impl ReplayTimes {
 
 impl Estimate {
     fn fresh(&self, now_ns: u64, ttl_ns: u64) -> bool {
-        self.nanos != 0 && now_ns.saturating_sub(self.observed_at_ns) < ttl_ns
+        self.nanos != 0
+            && self.state != ObservationState::StaleSingleSample
+            && now_ns.saturating_sub(self.observed_at_ns) < ttl_ns
     }
 }
 
@@ -1158,6 +1177,7 @@ impl ActionCosts {
                 model.reset_constant(nanos, self.now_ns);
             }
             estimate.observed_at_ns = self.now_ns;
+            estimate.state = ObservationState::Confirmed;
             was
         };
         let is_measured = nanos > 0;
@@ -1205,6 +1225,7 @@ impl ActionCosts {
                         .then(DecodeCostModel::new),
                     observed_at_ns: 0,
                     last_attempt_ns: 0,
+                    state: ObservationState::Unmeasured,
                 },
             ));
         }
@@ -1953,6 +1974,39 @@ impl ActionCosts {
                             .map_or((step.token_capacity, 0), |lane| (lane.tokens, lane.start_position))
                     };
                     estimate.nanos = model.observe(sample, work, start_position, fresh);
+                    estimate.state = ObservationState::Confirmed;
+                } else if key.kind == GraphKind::Speculative {
+                    let prev_nanos = estimate.nanos;
+                    let slow_spike = estimate.state == ObservationState::Confirmed
+                        && prev_nanos > 0
+                        && u128::from(sample) * 5 > u128::from(prev_nanos) * 6;
+                    let (keep_window, next_state) = if estimate.state == ObservationState::StaleSingleSample {
+                        (false, ObservationState::Confirmed)
+                    } else if !fresh {
+                        if slow_spike {
+                            (true, ObservationState::StaleSingleSample)
+                        } else {
+                            (false, ObservationState::SingleSample)
+                        }
+                    } else if estimate.state == ObservationState::SingleSample
+                        && u128::from(sample) * 4 < u128::from(estimate.nanos) * 3
+                    {
+                        // Discard an unconfirmed cold-start first replay when the follow-up replay
+                        // is substantially faster so the spike does not bias the median.
+                        (false, ObservationState::Confirmed)
+                    } else if slow_spike {
+                        // Hold an isolated >20% slowdown in the prior median until a follow-up
+                        // replay confirms the sustained shift.
+                        (true, ObservationState::StaleSingleSample)
+                    } else {
+                        (true, ObservationState::Confirmed)
+                    };
+                    estimate.nanos = estimate.replays.observe(sample, keep_window);
+                    estimate.state = next_state;
+                    if let Some(model) = estimate.decode.as_mut() {
+                        let total_kv: u64 = step.lanes.iter().map(|lane| lane.start_position).sum();
+                        model.observe(sample, total_kv, self.now_ns, self.ttl_ns);
+                    }
                 } else {
                     let prev_nanos = estimate.nanos;
                     estimate.nanos = if !fresh
@@ -1968,10 +2022,17 @@ impl ActionCosts {
                         let total_kv: u64 = step.lanes.iter().map(|lane| lane.start_position).sum();
                         model.observe(sample, total_kv, self.now_ns, self.ttl_ns);
                     }
+                    estimate.state = ObservationState::Confirmed;
                 }
                 estimate.observed_at_ns = self.now_ns;
                 (was, estimate.nanos > 0)
             };
+            let warm_speculative = key.kind == GraphKind::Speculative
+                && self.entries[index].1.state == ObservationState::Confirmed;
+            let warm_nanos = self.entries[index].1.nanos;
+            if warm_speculative && warm_nanos > 0 {
+                self.mark_cold_siblings_stale(key, warm_nanos);
+            }
             self.update_measured_counts(key, was_measured, is_measured);
             if is_measured {
                 self.reset_cold_seed_for(key);
@@ -1979,6 +2040,44 @@ impl ActionCosts {
             self.refresh_packed_durations();
             if (key.kind.is_prefill() && key.batch == 1) || key.kind == GraphKind::Mixed {
                 self.refresh_prefill_context_slopes();
+            }
+        }
+    }
+
+    /// Marks unconfirmed single-sample speculative siblings in the same batch stale when a
+    /// confirmed warm sibling is substantially faster, and also invalidates confirmed strictly
+    /// narrower siblings that are >10% slower than a confirmed wider sibling in the same batch
+    /// (e.g., after switching from a heavier routing domain), allowing funded refresh to
+    /// re-measure them without waiting for the full freshness TTL.
+    fn mark_cold_siblings_stale(&mut self, warm_key: Key, warm_nanos: u64) {
+        let now_ns = self.now_ns;
+        let ttl_ns = self.ttl_ns;
+        for (other_key, other) in &mut self.entries {
+            if *other_key == warm_key
+                || other_key.kind != GraphKind::Speculative
+                || other_key.batch != warm_key.batch
+                || !other.fresh(now_ns, ttl_ns)
+            {
+                continue;
+            }
+            let strictly_narrower = other_key.tokens <= warm_key.tokens
+                && other_key.packed <= warm_key.packed
+                && (other_key.tokens < warm_key.tokens || other_key.packed < warm_key.packed);
+            let anomalous = match other.state {
+                ObservationState::SingleSample => {
+                    if other_key.tokens <= warm_key.tokens && other_key.packed <= warm_key.packed {
+                        other.nanos > warm_nanos
+                    } else {
+                        u128::from(other.nanos) * 4 > u128::from(warm_nanos) * 5
+                    }
+                }
+                ObservationState::Confirmed if strictly_narrower => {
+                    u128::from(other.nanos) * 10 > u128::from(warm_nanos) * 11
+                }
+                _ => false,
+            };
+            if anomalous {
+                other.state = ObservationState::StaleSingleSample;
             }
         }
     }
