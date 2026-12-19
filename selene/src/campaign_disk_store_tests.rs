@@ -82,3 +82,54 @@ fn t025_enospc_backoff_blocks_fresh_capture_without_evicting_committed_record() 
     );
     assert_eq!(store.stats().disk_records, 1);
 }
+
+#[test]
+fn t023_hung_nvme_restore_times_out_releases_pins_and_reports_failure() {
+    let geometry = geometry();
+    let directory = directory();
+    let full = history(128);
+    let root = header(&geometry, &full, 64, None);
+    let records = vec![scanned(&directory, root.clone(), 0, true)];
+    let (mut store, log) = store_with(records, 1 << 30);
+    store.set_restore_timeout(Duration::from_millis(20));
+
+    let hit = store.lookup(&full, 0, u64::MAX).unwrap();
+    let ticket = InboundTicket {
+        key: hit.key,
+        pages: (10..10 + hit.pages as u32).map(PageId).collect(),
+        slot: StateSlotId(1),
+    };
+    store.fetch(hit.clone(), ticket).unwrap();
+    assert_eq!(store.stats().inbound_in_flight, 1);
+    assert_eq!(store.index().node(&root.key).unwrap().pins(), 1);
+
+    let mut events = Vec::new();
+    store.poll(&mut events).unwrap();
+    assert!(events.is_empty(), "restore must remain pending before deadline");
+
+    std::thread::sleep(Duration::from_millis(30));
+    store.poll(&mut events).unwrap();
+    assert!(
+        matches!(
+            events.as_slice(),
+            [StoreEvent::Fetched { key, result: Err(_) }] if *key == hit.key
+        ),
+        "hung restore must fail with Fetched(Err) after deadline: {events:?}"
+    );
+    assert_eq!(store.stats().inbound_in_flight, 0);
+    assert_eq!(store.index().node(&root.key).unwrap().pins(), 0);
+    assert_eq!(store.stats().fetch_failed, 1);
+
+    // A late reply for the quarantined disk job must be ignored without
+    // double-failing, unpinning another restore, or emitting a duplicate event.
+    log.borrow_mut().events.push(TransportEvent::Fetched {
+        id: JobId(1),
+        result: Ok(hit.bytes),
+        excluded_wait: Duration::ZERO,
+    });
+    events.clear();
+    store.poll(&mut events).unwrap();
+    assert!(events.is_empty());
+    assert_eq!(store.stats().inbound_in_flight, 0);
+    assert_eq!(store.index().node(&root.key).unwrap().pins(), 0);
+}

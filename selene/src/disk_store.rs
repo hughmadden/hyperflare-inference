@@ -71,6 +71,10 @@ pub const WINDOWS_IN_FLIGHT: usize = crate::shared::WINDOW_CREDITS as usize;
 /// are skipped and further `fetch` calls refused until one completes, so GPU
 /// pins and ticket ids held for the store stay bounded.
 pub const RECORDS_IN_FLIGHT: usize = 8;
+/// Maximum time an inbound restore may remain in flight before it is failed as
+/// a cache miss so the request can recompute from cold prefill instead of
+/// waiting indefinitely on a stalled NVMe device.
+pub const DEFAULT_RESTORE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Leave room in the sharded transport's backlog for stores and fetches.
 const MAINTENANCE_IN_FLIGHT: usize = crate::shard::BACKLOG / 2;
 /// Consecutive `pump_all` passes with free disk-queue space before a queued
@@ -2308,6 +2312,7 @@ pub struct DiskStore {
     outbound_rate: Rate,
     inbound_rate: Rate,
     active_inbound_rate: Rate,
+    restore_timeout: Duration,
     announce: Option<Announce>,
     /// Eviction hands records to the pool's manager instead of unlinking them.
     spill: bool,
@@ -2510,6 +2515,7 @@ impl DiskStore {
             outbound_rate: Rate::new(INITIAL_STAGED_DISK_RATE),
             inbound_rate: Rate::new(INITIAL_STAGED_DISK_RATE),
             active_inbound_rate: Rate::new(INITIAL_STAGED_DISK_RATE),
+            restore_timeout: DEFAULT_RESTORE_TIMEOUT,
             announce: None,
             spill: false,
             preserve_committed: false,
@@ -2523,6 +2529,44 @@ impl DiskStore {
             pool_spill_policy: None,
             directory_lock,
         })
+    }
+
+    /// Bound the end-to-end time one inbound NVMe restore may stay in flight
+    /// before it fails cleanly and lets the request recompute from cold prefill.
+    pub fn set_restore_timeout(&mut self, timeout: Duration) {
+        self.restore_timeout = timeout;
+    }
+
+    fn expire_timed_out_inbounds(&mut self, events: &mut Vec<StoreEvent>) {
+        if self.inbound.is_empty() || self.restore_timeout.is_zero() {
+            return;
+        }
+        let timed_out: Vec<JobId> = self
+            .inbound
+            .iter()
+            .filter(|(_, job)| job.started.elapsed() >= self.restore_timeout)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in timed_out {
+            let Some(job) = self.inbound.remove(&id) else {
+                continue;
+            };
+            for key in &job.nodes {
+                let _ = self.index.unpin(key);
+            }
+            self.stats.fetch_failed += 1;
+            self.stats.progress += 1;
+            events.push(StoreEvent::Fetched {
+                key: job.key,
+                result: Err(crate::Error::caused_by(
+                    "disk restore timed out",
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "NVMe restore exceeded its per-I/O deadline",
+                    ),
+                )),
+            });
+        }
     }
 
     /// Announce this store's records through `announcer` and serve them as
@@ -4608,6 +4652,7 @@ impl HostStore for DiskStore {
         for event in completed {
             self.apply(event, events);
         }
+        self.expire_timed_out_inbounds(events);
         self.flush_announcements();
         self.thin_rows();
         self.maintain();
