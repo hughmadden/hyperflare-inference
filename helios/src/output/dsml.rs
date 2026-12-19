@@ -391,6 +391,9 @@ impl<const SPACED: bool> ModelOutput for DsmlOutput<SPACED> {
         if self.call.take().is_some() && cause == Termination::Eos {
             return Err("incomplete DeepSeek tool call at end of response".into());
         }
+        if self.reasoning_open && cause == Termination::Eos {
+            return Err("incomplete DeepSeek reasoning at end of response".into());
+        }
         Ok(events)
     }
 }
