@@ -666,42 +666,50 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
             }
         }
     }
-    if protocol == Protocol::Messages && present(body, "thinking") {
-        let enabled = match field(&body["thinking"], "type")? {
-            "disabled" => false,
-            "enabled" | "adaptive" => true,
-            _ => return Err("unsupported thinking mode".into()),
-        };
-        options
-            .template
-            .insert("enable_thinking".into(), enabled.into());
-        if let Some(budget) = body["thinking"].get("budget_tokens").filter(|v| !v.is_null()) {
-            let budget = budget
-                .as_u64()
-                .ok_or("thinking budget must be a positive integer")?;
-            if budget == 0 {
-                return Err("thinking budget must be positive".into());
-            }
-            if enabled {
-                if options
-                    .thinking_budget
-                    .is_some_and(|value| value.tokens() != budget)
-                {
-                    return Err(
-                        "thinking_token_budget and thinking.budget_tokens must match".into(),
-                    );
+    if protocol == Protocol::Messages {
+        if present(body, "thinking") {
+            let enabled = match field(&body["thinking"], "type")? {
+                "disabled" => false,
+                "enabled" | "adaptive" => true,
+                _ => return Err("unsupported thinking mode".into()),
+            };
+            options
+                .template
+                .insert("enable_thinking".into(), enabled.into());
+            if let Some(budget) = body["thinking"].get("budget_tokens").filter(|v| !v.is_null()) {
+                let budget = budget
+                    .as_u64()
+                    .ok_or("thinking budget must be a positive integer")?;
+                if budget == 0 {
+                    return Err("thinking budget must be positive".into());
                 }
-                options
-                    .thinking_budget
-                    .get_or_insert(ThinkingBudget::Advisory(budget));
+                if enabled {
+                    if options
+                        .thinking_budget
+                        .is_some_and(|value| value.tokens() != budget)
+                    {
+                        return Err(
+                            "thinking_token_budget and thinking.budget_tokens must match".into(),
+                        );
+                    }
+                    options
+                        .thinking_budget
+                        .get_or_insert(ThinkingBudget::Advisory(budget));
+                }
+                options.effort.get_or_insert(if budget <= 5000 {
+                    Effort::Low
+                } else if budget <= 20000 {
+                    Effort::High
+                } else {
+                    Effort::Max
+                });
             }
-            options.effort.get_or_insert(if budget <= 5000 {
-                Effort::Low
-            } else if budget <= 20000 {
-                Effort::High
-            } else {
-                Effort::Max
-            });
+        } else {
+            // Anthropic Messages omits thinking to disable extended thinking;
+            // the DeepSeek frontend would otherwise default to thinking mode on.
+            options
+                .template
+                .insert("enable_thinking".into(), false.into());
         }
     }
     let withheld_chat_effort = protocol == Protocol::Chat
