@@ -152,6 +152,10 @@ pub struct Snapshot {
     pub reused_tokens: u64,
     /// Prompt tokens covered by GPU prefix lookups; denominator for token-weighted reuse.
     pub cache_lookup_tokens: u64,
+    /// Text requests recorded once at first text admission with a GPU prefix length sample.
+    pub admission_gpu_prefix_samples: u64,
+    /// Sum of first-admission GPU prefix lengths across text requests.
+    pub admission_gpu_prefix_tokens: u64,
     /// KV pages owned by immutable checkpoints.
     pub cached_pages: u64,
     /// KV pages owned by immutable checkpoints with at least one active pin.
@@ -265,6 +269,8 @@ const HOST_TIME_BUCKETS: [u64; 8] = [
     u64::MAX,
 ];
 const HOST_TOKEN_BUCKETS: [u64; 8] = [64, 256, 1024, 4096, 16384, 65536, 262144, u64::MAX];
+const ADMISSION_GPU_PREFIX_BUCKETS: [u64; 10] =
+    [1, 2, 4, 8, 16, 64, 256, 1024, 4096, u64::MAX];
 
 #[derive(Default)]
 pub(super) struct Metrics {
@@ -310,6 +316,9 @@ pub(super) struct Metrics {
     cache_misses: AtomicU64,
     reused_tokens: AtomicU64,
     cache_lookup_tokens: AtomicU64,
+    admission_gpu_prefix_samples: AtomicU64,
+    admission_gpu_prefix_tokens: AtomicU64,
+    admission_gpu_prefix_buckets: [AtomicU64; ADMISSION_GPU_PREFIX_BUCKETS.len()],
     snapshot_publications: AtomicU64,
     snapshot_evictions: AtomicU64,
     preemptions: AtomicU64,
@@ -512,6 +521,8 @@ impl Metrics {
             replay_readiness_samples: self.replay_readiness_samples.load(Ordering::Relaxed),
             reused_tokens: self.reused_tokens.load(Ordering::Relaxed),
             cache_lookup_tokens: self.cache_lookup_tokens.load(Ordering::Relaxed),
+            admission_gpu_prefix_samples: self.admission_gpu_prefix_samples.load(Ordering::Relaxed),
+            admission_gpu_prefix_tokens: self.admission_gpu_prefix_tokens.load(Ordering::Relaxed),
             cached_pages,
             cached_pages_pinned,
             cached_pages_idle,
@@ -627,6 +638,18 @@ impl Metrics {
         self.active_requests.store(active as u64, Ordering::Relaxed);
         self.free_slots.store(free as u64, Ordering::Relaxed);
         self.retiring_slots.store(retiring as u64, Ordering::Relaxed);
+    }
+
+    /// Records one request once at its first text admission, with the GPU prefix
+    /// length matched by that admission (without re-counting rescinded/requeued assignments).
+    pub fn admission_gpu_prefix(&self, tokens: u64) {
+        self.admission_gpu_prefix_samples.fetch_add(1, Ordering::Relaxed);
+        self.admission_gpu_prefix_tokens.fetch_add(tokens, Ordering::Relaxed);
+        let bucket = ADMISSION_GPU_PREFIX_BUCKETS
+            .iter()
+            .position(|&limit| tokens <= limit)
+            .unwrap_or(ADMISSION_GPU_PREFIX_BUCKETS.len() - 1);
+        self.admission_gpu_prefix_buckets[bucket].fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn scheduler(&self, stats: SchedulerStats) {
@@ -1384,6 +1407,33 @@ impl Metrics {
                 "Prompt tokens covered by GPU prefix lookups; denominator for token-weighted prefix reuse with cache_reused_tokens_total.",
                 &self.cache_lookup_tokens,
             ),
+        ] {
+            metric(&mut text, name, "counter", help, value.load(Ordering::Relaxed));
+        }
+        text.push_str("# HELP flare_admission_gpu_prefix_tokens First-admission GPU prefix tokens per text request; counted once at first text admission and not on requeued assignments.\n# TYPE flare_admission_gpu_prefix_tokens histogram\n");
+        let mut cumulative = 0u64;
+        for (limit, bucket) in ADMISSION_GPU_PREFIX_BUCKETS
+            .iter()
+            .zip(&self.admission_gpu_prefix_buckets)
+        {
+            cumulative += bucket.load(Ordering::Relaxed);
+            if *limit == u64::MAX {
+                let _ = writeln!(text, "flare_admission_gpu_prefix_tokens_bucket{{le=\"+Inf\"}} {cumulative}");
+            } else {
+                let _ = writeln!(text, "flare_admission_gpu_prefix_tokens_bucket{{le=\"{limit}\"}} {cumulative}");
+            }
+        }
+        let _ = writeln!(
+            text,
+            "flare_admission_gpu_prefix_tokens_count {}",
+            self.admission_gpu_prefix_samples.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            text,
+            "flare_admission_gpu_prefix_tokens_sum {}",
+            self.admission_gpu_prefix_tokens.load(Ordering::Relaxed)
+        );
+        for (name, help, value) in [
             (
                 "snapshot_publications_total",
                 "Unique checkpoints made visible after completed GPU writes.",
