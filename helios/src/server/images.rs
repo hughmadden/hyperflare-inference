@@ -3871,6 +3871,7 @@ mod tests {
             stop_strings: Vec::new(),
             grammar: None,
             grammar_reasoning: None,
+            reasoning_start: None,
             tml_guard: None,
             ignore_eos: false,
             logprobs: false,

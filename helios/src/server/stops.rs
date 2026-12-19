@@ -142,6 +142,8 @@ pub(super) struct TextStops<'a> {
     pending_tokens: Vec<u32>,
     spans: std::collections::VecDeque<Span>,
     visible_bytes: usize,
+    reasoning_close: Option<String>,
+    reasoning_open: bool,
 }
 impl<'a> TextStops<'a> {
     pub fn matched(&self) -> Option<&str> {
@@ -156,7 +158,14 @@ impl<'a> TextStops<'a> {
             pending_tokens: Vec::new(),
             spans: std::collections::VecDeque::new(),
             visible_bytes: 0,
+            reasoning_close: None,
+            reasoning_open: false,
         })
+    }
+    pub fn with_reasoning(mut self, close: String, open: bool) -> Self {
+        self.reasoning_close = Some(close);
+        self.reasoning_open = open;
+        self
     }
     pub fn track(&mut self, frontend: &'a crate::frontend::Frontend) {
         self.tracked = Some(super::token_spans::TokenSpans::new(frontend));
@@ -230,8 +239,50 @@ impl<'a> TextStops<'a> {
         }
         Ok((pieces, matched))
     }
-    fn accept_text(&mut self, text: String, finish: bool) -> (Vec<crate::output::Piece>, bool) {
+    fn release_spans(&mut self, pieces: &mut Vec<crate::output::Piece>) {
         use crate::output::Piece;
+        while self
+            .spans
+            .front()
+            .is_some_and(|span| span.text.len() <= self.visible_bytes)
+        {
+            let span = self.spans.pop_front().unwrap();
+            self.visible_bytes -= span.text.len();
+            pieces.extend(span.entries.into_iter().map(|(_, entry)| Piece::Logprob(entry)));
+            pieces.extend(span.tokens.into_iter().map(Piece::Token));
+            pieces.push(Piece::Text(span.text));
+        }
+    }
+    fn accept_unscanned(&mut self, text: String) -> Vec<crate::output::Piece> {
+        if !text.is_empty() {
+            self.spans.push_back(Span {
+                tokens: std::mem::take(&mut self.pending_tokens),
+                entries: std::mem::take(&mut self.pending_entries),
+                text: text.clone(),
+            });
+        }
+        self.visible_bytes += text.len();
+        let mut pieces = Vec::new();
+        self.release_spans(&mut pieces);
+        pieces
+    }
+    fn accept_text(&mut self, mut text: String, finish: bool) -> (Vec<crate::output::Piece>, bool) {
+        use crate::output::Piece;
+        if self.reasoning_open {
+            if let Some(close) = self.reasoning_close.clone()
+                && let Some(at) = text.find(close.as_str())
+            {
+                let end = at + close.len();
+                let tail = text.split_off(end);
+                let mut pieces = self.accept_unscanned(text);
+                self.reasoning_open = false;
+                let (more, matched) = self.accept_text(tail, finish);
+                pieces.extend(more);
+                return (pieces, matched);
+            }
+            let pieces = self.accept_unscanned(text);
+            return (pieces, false);
+        }
         let (visible, matched) = self.stops.push(&text);
         self.visible_bytes += visible.len();
         if !text.is_empty() {
@@ -245,17 +296,7 @@ impl<'a> TextStops<'a> {
             self.visible_bytes += self.stops.finish().len();
         }
         let mut pieces = Vec::new();
-        while self
-            .spans
-            .front()
-            .is_some_and(|span| span.text.len() <= self.visible_bytes)
-        {
-            let span = self.spans.pop_front().unwrap();
-            self.visible_bytes -= span.text.len();
-            pieces.extend(span.entries.into_iter().map(|(_, entry)| Piece::Logprob(entry)));
-            pieces.extend(span.tokens.into_iter().map(Piece::Token));
-            pieces.push(Piece::Text(span.text));
-        }
+        self.release_spans(&mut pieces);
         if matched {
             // A clipped token cannot act as a whole-token protocol control.
             if let Some(span) = self.spans.front() {

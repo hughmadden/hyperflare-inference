@@ -591,6 +591,11 @@ pub(super) fn prepare_validated_inference_with_prefix(
             stop_strings,
             grammar,
             grammar_reasoning,
+            reasoning_start: Some(
+                output
+                    .as_ref()
+                    .is_some_and(|out| out.content.start == crate::output::tagged::OutputStart::Reasoning),
+            ),
             tml_guard,
             ignore_eos,
             logprobs: opts.logprobs.is_some(),

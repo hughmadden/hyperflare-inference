@@ -43,6 +43,9 @@ pub struct Prompt {
     pub grammar: Option<crate::grammar::RequestGrammar>,
     /// Output framing used to track open reasoning while `grammar` is active.
     pub grammar_reasoning: Option<crate::output::OutputConfig>,
+    /// Whether generation starts in the reasoning channel. `None` assumes direct
+    /// prompts start in reasoning when the frontend declares a reasoning contract.
+    pub reasoning_start: Option<bool>,
     /// Lazy O(1) TMLv0 frame-protocol guard for unconstrained TMLv0 requests.
     pub(crate) tml_guard: Option<crate::output::tml::TmlFrameGuard>,
     /// Generate through end-of-sequence tokens until the output limit, as vLLM's `ignore_eos`.
@@ -4161,6 +4164,18 @@ impl<'a> Worker<'a> {
                             continue;
                         }
                     };
+                    let reasoning_scope = self
+                        .config
+                        .contract
+                        .frontend
+                        .reasoning
+                        .as_ref()
+                        .map(|reasoning| {
+                            (
+                                reasoning.close.clone(),
+                                incoming.prompt.reasoning_start.unwrap_or(true),
+                            )
+                        });
                     let text_stops = if incoming.prompt.stop_strings.is_empty() {
                         None
                     } else {
@@ -4169,6 +4184,9 @@ impl<'a> Worker<'a> {
                             incoming.prompt.stop_strings.clone(),
                         ) {
                             Ok(mut stops) => {
+                                if let Some((close, open)) = reasoning_scope {
+                                    stops = stops.with_reasoning(close, open);
+                                }
                                 if incoming.prompt.logprobs {
                                     stops.track(self.frontend);
                                 }
@@ -7477,6 +7495,7 @@ mod tests {
                 ignore_eos: false,
                 grammar: None,
                 grammar_reasoning: None,
+                reasoning_start: None,
                 tml_guard: None,
                 preserve_message_anchor: false,
             },

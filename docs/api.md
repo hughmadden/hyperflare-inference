@@ -629,7 +629,10 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
   stops (`stop_token_ids`, `stop_token_sequences`), and `ignore_eos` cannot be
   combined with output constraints.
   String stops (`stop`, `stop_sequences`): `<= 4` nonempty strings totaling
-  `<= 4,096` UTF-8 bytes. Token stops (`stop_token_ids`, `stop_token_sequences`):
+  `<= 4,096` UTF-8 bytes. When generation starts in reasoning, string stops
+  apply only after the reasoning close marker, so a stop string written inside
+  reasoning does not terminate the response or suppress visible content.
+  Token stops (`stop_token_ids`, `stop_token_sequences`):
   explicit vocab IDs, `<= 16` nonempty sequences of `<= 64` tokens; matched
   tokens omit from presentation, pending prefixes buffer, and host stop cancels
   remaining scheduling and discards unpublished private candidate tokens without

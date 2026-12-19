@@ -231,6 +231,7 @@ impl Fixture {
             ignore_eos: false,
             grammar: None,
             grammar_reasoning: None,
+            reasoning_start: None,
             tml_guard: None,
         }
     }
