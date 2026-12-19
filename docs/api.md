@@ -643,7 +643,8 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
   `<|message_model|><|content_text|>` after `<|end_message|>`. On Messages,
   `thinking.budget_tokens` enforces the same hard cap on supported formats
   (must match `thinking_token_budget` if both present; `<= 5,000` -> low,
-  `<= 20,000` -> high, `> 20,000` -> max unless `output_config.effort` wins).
+  `<= 20,000` -> high, `> 20,000` -> max unless `output_config.effort` wins;
+  an explicit `budget_tokens` must be less than `max_tokens`).
   Named levels (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) map
   per encoder: Qwen `low/medium/xhigh`, GLM/Kimi `low/high/max` (Kimi K3 ignores
   thinking-off, default `max`), TMLv0 `medium=0.7` on Chat vs `high=0.9` on

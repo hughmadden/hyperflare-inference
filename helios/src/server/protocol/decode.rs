@@ -692,6 +692,14 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
                             "thinking_token_budget and thinking.budget_tokens must match".into(),
                         );
                     }
+                    if let Some(limit) = options.output_limit
+                        && budget >= limit
+                    {
+                        return Err(format!(
+                            "thinking.budget_tokens ({budget}) must be less than max_tokens ({limit})"
+                        )
+                        .into());
+                    }
                     options
                         .thinking_budget
                         .get_or_insert(ThinkingBudget::Advisory(budget));
@@ -1969,7 +1977,7 @@ mod native_prompt_tests {
                 (6000, Effort::High),
                 (21000, Effort::Max),
             ] {
-                let mut body = json!({"max_tokens":64,"messages":[{"role":"user","content":"Hello"}],
+                let mut body = json!({"max_tokens":30000,"messages":[{"role":"user","content":"Hello"}],
                     "thinking":{"type":mode,"budget_tokens":budget}});
                 let decoded = decode(Protocol::Messages, body.clone(), false).unwrap();
                 assert_eq!(
@@ -2032,24 +2040,14 @@ mod native_prompt_tests {
         }
         let budget = u64::MAX;
         body["thinking"]["budget_tokens"] = json!(budget);
-        let decoded = decode(Protocol::Messages, body.clone(), false).unwrap();
-        assert_eq!(
-            decoded.request.options.thinking_budget,
-            Some(ThinkingBudget::Advisory(budget))
+        let error = decode(Protocol::Messages, body.clone(), false)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("budget_tokens") && error.contains("max_tokens"),
+            "{error}"
         );
-        assert_eq!(decoded.request.options.effort, Some(Effort::Max));
-        let prepared = crate::server::request::prepare_inference(
-            &frontend,
-            None,
-            &compiler,
-            &config,
-            &decoded.request,
-            0,
-            false,
-        )
-        .unwrap();
-        assert!(prepared.prompt.reasoning_cut.is_none());
-        assert_eq!(prepared.prompt.max_new_tokens, 32);
         body["thinking_token_budget"] = json!(16);
         assert!(
             decode(Protocol::Messages, body.clone(), false)
@@ -2262,7 +2260,7 @@ mod native_prompt_tests {
             let (frontend, compiler, config) = native(encoder);
             let decoded = decode(
                 Protocol::Messages,
-                json!({"model":config.model_id,"max_tokens":32,
+                json!({"model":config.model_id,"max_tokens":8000,
                 "thinking":{"type":"enabled","budget_tokens":4000},
                 "messages":[{"role":"user","content":"Hello"}]}),
                 false,
