@@ -342,8 +342,38 @@ pub(super) fn prepare_validated_inference_with_prefix(
                     })
             })
         });
+    let envelope = output
+        .as_ref()
+        .and_then(crate::output::OutputPipeline::grammar_envelope);
+    let dsml_token = output.as_ref().and_then(|o| {
+        let dsml_name = deepseek_recipe_core::special_tokens::SpecialToken::Dsml.default_str();
+        o.control_tokens
+            .iter()
+            .find(|(_, m)| m == dsml_name)
+            .cloned()
+    });
+    let require_call = matches!(
+        request.tool_choice,
+        ToolChoice::Required | ToolChoice::Named(_)
+    );
+    let requires_dsml_choice_grammar = frontend.prompt_encoder().renders_tool_choice()
+        && require_call
+        && !request.tools.is_empty()
+        && envelope.as_ref().is_some_and(|e| !e.tool_body_start)
+        && tool_syntax
+            .as_ref()
+            .is_some_and(|(kind, _, _)| *kind == crate::model::contract::ToolParserKind::Dsml)
+        && dsml_token.is_some()
+        && opts.token_stops.is_empty()
+        && !opts.ignore_eos
+        && !matches!(opts.constraint, Some(Constraint::Lark(_)))
+        && request
+            .tools
+            .iter()
+            .filter(|tool| selected_tool(tool))
+            .all(|tool| crate::grammar::strict::valid_wire_ident(&tool.native_name()));
     let active_tools: Vec<crate::grammar::strict::StrictToolSpec> =
-        if has_active_strict_tool || has_compilable_custom_grammar {
+        if has_active_strict_tool || has_compilable_custom_grammar || requires_dsml_choice_grammar {
             request
                 .tools
                 .iter()
@@ -368,9 +398,6 @@ pub(super) fn prepare_validated_inference_with_prefix(
     if !active_tools.is_empty() && raw.is_some() {
         return Err("strict function tools are not supported on raw Completions".into());
     }
-    let envelope = output
-        .as_ref()
-        .and_then(crate::output::OutputPipeline::grammar_envelope);
     let grammar = if !active_tools.is_empty() {
         use crate::grammar::strict::{AnswerConstraint, ToolGrammarPlan};
         let answer_constraint = opts.constraint.as_ref().map(|c| match c {
@@ -378,22 +405,12 @@ pub(super) fn prepare_validated_inference_with_prefix(
             Constraint::Json(schema) => AnswerConstraint::Json(schema),
             Constraint::Lark(source) => AnswerConstraint::Lark(source),
         });
-        let dsml_token = output.as_ref().and_then(|o| {
-            let dsml_name = deepseek_recipe_core::special_tokens::SpecialToken::Dsml.default_str();
-            o.control_tokens
-                .iter()
-                .find(|(_, m)| m == dsml_name)
-                .cloned()
-        });
         let plan = ToolGrammarPlan {
             tools: active_tools,
             syntax: tool_syntax,
             dsml_token,
             allow_undeclared: request.tool_choice == ToolChoice::Auto,
-            require_call: matches!(
-                request.tool_choice,
-                ToolChoice::Required | ToolChoice::Named(_)
-            ),
+            require_call,
             single_call: !request.parallel_tool_calls,
         };
         Some(compiler.compile_presented_strict_tools(answer_constraint, envelope.as_ref(), &plan, output.as_mut().map(|o| &mut o.content))?)

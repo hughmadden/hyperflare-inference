@@ -61,6 +61,7 @@ pub(crate) struct ToolGrammarPlan<'a> {
     pub single_call: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum AnswerConstraint<'a> {
     JsonObject,
     Json(&'a Value),
@@ -71,7 +72,7 @@ pub(super) fn grammar_err(message: impl Into<String>) -> Error {
     Error::admission(AdmissionError::Grammar, message.into())
 }
 
-fn valid_wire_ident(name: &str) -> bool {
+pub(crate) fn valid_wire_ident(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 256
         && !name.chars().any(|c| {
@@ -2800,11 +2801,20 @@ impl GrammarCompiler {
         };
         let mut rules = String::from("ws: /[ \\t\\r\\n]*/\n");
         let mut subgrammars = Vec::new();
-        let has_structured_answer =
-            self.prepare_answer_subgrammar(answer_constraint, true, &mut subgrammars)?;
-        if !has_structured_answer && !plan.require_call {
-            push_plain_answer_subgrammar(self, &mut subgrammars, &[dsml_str.as_str()], &[*dsml_id]);
-        }
+        let has_structured_answer = if plan.require_call {
+            self.prepare_answer_subgrammar(answer_constraint, true, &mut Vec::new())?;
+            if let Some(AnswerConstraint::Json(schema)) = answer_constraint {
+                self.compile_json_schema_text(schema)?;
+            }
+            false
+        } else {
+            let has_structured_answer =
+                self.prepare_answer_subgrammar(answer_constraint, true, &mut subgrammars)?;
+            if !has_structured_answer {
+                push_plain_answer_subgrammar(self, &mut subgrammars, &[dsml_str.as_str()], &[*dsml_id]);
+            }
+            has_structured_answer
+        };
 
         let close_block = format!(
             "\"</\" <[{dsml_id}]> {}",
@@ -2996,7 +3006,7 @@ impl GrammarCompiler {
             "\"<\" <[{dsml_id}]> {}",
             serde_json::to_string(&format!("{block_tag}>")).unwrap()
         );
-        if has_structured_answer {
+        if has_structured_answer || plan.require_call {
             rules.push_str(&format!("tools_entry: {open_block_tok} tool_after_open\n"));
         } else {
             let forbid = serde_json::to_string(dsml_str).unwrap();

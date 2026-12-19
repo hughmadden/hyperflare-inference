@@ -463,10 +463,16 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   on wrong-tool calls, and requires ≥1 completed call. `"none"` suppresses
   reply-time tool calls; when offered tools are still present, DSML tool-call
   markup in the response is recognized and stripped rather than leaked as
-  assistant content. Required mode adds a
-  system prompt instruction on Jinja/TMLv0 (none on DeepSeek V4/V4.1: thinking
-  renders like `"auto"`, non-thinking opens the DSML block) and validates ≥1
-  completed declared call (missing -> HTTP 500 or terminal SSE error).
+  assistant content. Required mode adds a system prompt instruction on
+  Jinja/TMLv0, while DeepSeek V4/V4.1 required and named selection add none:
+  thinking mode renders like `"auto"` and non-thinking `required` opens the DSML
+  block. When the prompt does not pre-open the DSML block, DeepSeek V4/V4.1
+  required and named selection attach a DSML tool-call grammar that enters the
+  tool block directly after reasoning without preceding prose; custom token
+  stops, `ignore_eos`, a Lark answer grammar, or a selected tool name that is
+  not a valid wire identifier prevent that grammar attachment. Required and
+  named selection validate ≥1 completed declared call (missing -> HTTP 500 or
+  terminal SSE error).
   Responses maps text custom tools via `{"input": string}` (post-completion
   Lark/regex validation, unconstrained during generation) and flattens
   namespaces to unique `namespace__name` (400 on collision/duplicate; empty
@@ -512,8 +518,10 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
 | GLM argument tags | `</arg_value>`, `</tool_call>` |
 
   Strict calls buffer until validated (no partial SSE; limit/stop omits
-  incomplete calls, EOS inside errors). Active strict tools attach a
-  whole-generation grammar: inside open reasoning, tokens validate on host
+  incomplete calls, EOS inside errors). Active strict tools and DSML
+  required/named tool grammars (strict or non-strict, entering the tool block
+  directly after reasoning without preceding prose) attach a whole-generation
+  grammar: inside open reasoning, tokens validate on host
   without mask recomputation (non-speculative keeps 1 step in flight with
   all-ones mask and toggles in place; speculative keeps full widths and
   two-frame pipelining and transitions via toggle or terminal-checkpoint
