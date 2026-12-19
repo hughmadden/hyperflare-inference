@@ -208,11 +208,7 @@ impl PrefixCacheOffload {
         let pinned = memory - input_memory_bytes(memory, inputs.input_staging != 0);
         let split = !disk && self.pool.is_none() && self.compression == KvCompression::Off;
         let slab_total = pinned + intake;
-        let mapped = if disk || self.pool.is_some() {
-            slab_total
-        } else {
-            slab_total.div_ceil(ranks.max(1) as u64)
-        };
+        let mapped = mapped_slab_bytes(slab_total, ranks.max(1), split);
         let hugetlb_fits = slab_fits_hugetlb_2mb(slab_total, ranks.max(1), split);
         // All tiers share the rank worker and its codec workspace. Pool regions
         // and remote data staging are budgeted separately at startup.
@@ -229,6 +225,20 @@ impl PrefixCacheOffload {
             KvCompression::Gpu => GPU_CODEC_STORE_DEVICE_MARGIN_BYTES,
             KvCompression::Off | KvCompression::Cpu => STORE_DEVICE_MARGIN_BYTES,
         }
+    }
+}
+
+/// Bytes of host memory each GPU maps for a slab.
+///
+/// A rank-split pool maps only each rank's share into that rank's device. A
+/// single registered pool (including compressed local, disk, and pooled stores)
+/// maps the whole host slab once per device even though the process allocates
+/// only one physical mapping shared across all rank contexts.
+fn mapped_slab_bytes(slab_total: u64, ranks: usize, split: bool) -> u64 {
+    if split && ranks > 1 {
+        slab_total.div_ceil(ranks as u64)
+    } else {
+        slab_total
     }
 }
 
@@ -288,26 +298,22 @@ fn hugetlb_fits_slab_counts(
         let Some(rounded) = total_bytes.checked_next_multiple_of(HUGETLB_2MB_U64) else {
             return false;
         };
-        let ranks = ranks.max(1) as u64;
-        let Some(all_ranks_rounded) = rounded.checked_mul(ranks) else {
-            return false;
-        };
-        if !total_free_bytes.is_some_and(|free| free >= all_ranks_rounded) {
+        // A non-split store allocates one process-local mapping and registers it
+        // once for every rank context; each device maps that same slab, which is
+        // charged separately in `mapped_slab_bytes`. The hugepage fit therefore
+        // needs one physical rounded slab, interleaved across the allowed nodes.
+        if !total_free_bytes.is_some_and(|free| free >= rounded) {
             return false;
         }
         if let Some(nodes) = per_node_free_bytes {
             if nodes.is_empty() {
                 return false;
             }
-            // Each rank maps the full non-split slab with MPOL_INTERLEAVE across
-            // every allowed node, so each node must back its rounded page share
-            // for all ranks.
+            // `MPOL_INTERLEAVE` distributes this single mapping's pages across
+            // every allowed node, so each node must back its rounded page share.
             let pages = rounded / HUGETLB_2MB_U64;
             let share_pages = pages.div_ceil(nodes.len() as u64);
-            let Some(per_rank_share) = share_pages.checked_mul(HUGETLB_2MB_U64) else {
-                return false;
-            };
-            let Some(node_need) = per_rank_share.checked_mul(ranks) else {
+            let Some(node_need) = share_pages.checked_mul(HUGETLB_2MB_U64) else {
                 return false;
             };
             return nodes.iter().all(|&free| free >= node_need);

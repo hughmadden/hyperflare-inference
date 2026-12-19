@@ -8,18 +8,29 @@ use super::*;
 const MIB2: u64 = 2 * 1024 * 1024;
 
 #[test]
-fn t017_hugetlb_fit_requires_all_ranks_and_per_node_interleave_capacity() {
-    // Non-split (disk/pool/compression) maps a full slab on every TP rank.
+fn t017_hugetlb_fit_requires_per_node_interleave_capacity_for_shared_and_split_slabs() {
+    // Non-split (disk/pool/compression) allocates ONE shared registered mapping
+    // for every TP rank context; each rank's GPU maps that slab, not a separate
+    // physical copy. One rounded 8 MiB slab interleaved across two nodes fits
+    // when each node can back its 4 MiB share.
     let slab = 4 * MIB2;
     assert!(
-        !hugetlb_fits_slab_counts(
-            slab,
-            8,
-            false,
-            Some(2 * slab),
-            Some(&[slab, slab]),
-        ),
-        "eight non-split ranks need 8x the slab, not the aggregate two-slab free pool"
+        hugetlb_fits_slab_counts(slab, 8, false, Some(slab), Some(&[slab / 2, slab / 2])),
+        "one shared 8 MiB non-split slab needs one physical copy, not 8x, when interleave shares fit"
+    );
+
+    // Aggregate free pages alone are insufficient: MPOL_INTERLEAVE cannot back
+    // the shared slab when one allowed node has no free pages.
+    assert!(
+        !hugetlb_fits_slab_counts(slab, 8, false, Some(slab), Some(&[slab, 0])),
+        "non-split interleaved mapping requires every allowed node to back its share"
+    );
+
+    // Split pools allocate one physical part per rank, so the same 8 MiB slab
+    // with eight ranks needs eight 2 MiB-rounded parts (16 MiB), not one copy.
+    assert!(
+        !hugetlb_fits_slab_counts(slab, 8, true, Some(slab), Some(&[slab, slab])),
+        "eight rank-split parts need 8 x round_up(slab/8), not one slab"
     );
 
     // MPOL_INTERLEAVE cannot back a two-page slab when one allowed node has no free pages.

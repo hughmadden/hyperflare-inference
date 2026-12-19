@@ -1618,8 +1618,8 @@ fn hugetlb_slab_fit_and_page_table_budget_match_dual_socket_hugepage_limits() {
 
     // 112 GiB checkpoint slab (from --prefix-cache-memory 128GiB with vision input share):
     // split maps 14 GiB/rank = 56 GiB/node <= 65.56 GiB/node -> fits 100% in split mode.
-    // Non-split maps the full slab on every rank, so eight ranks demand 8 * 112 = 896 GiB
-    // of hugepage backing and must keep the conservative 4K PTE reserve.
+    // Non-split allocates one shared registered mapping of 112 GiB interleaved as
+    // 56 GiB/node <= 65.56 GiB/node, while each rank's GPU maps the full 112 GiB slab.
     assert!(hugetlb_fits_slab_counts(
         112 * GIB,
         8,
@@ -1627,13 +1627,15 @@ fn hugetlb_slab_fit_and_page_table_budget_match_dual_socket_hugepage_limits() {
         Some(free_total),
         Some(&free_per_node),
     ));
-    assert!(!hugetlb_fits_slab_counts(
+    assert!(hugetlb_fits_slab_counts(
         112 * GIB,
         8,
         false,
         Some(free_total),
         Some(&free_per_node),
     ));
+    assert_eq!(mapped_slab_bytes(112 * GIB, 8, true), 14 * GIB);
+    assert_eq!(mapped_slab_bytes(112 * GIB, 8, false), 112 * GIB);
 
     // 224 GiB checkpoint slab (from --prefix-cache-memory 256GiB):
     // 28 GiB/rank = 112 GiB/node > 65.56 GiB/node -> must keep conservative 4K PTE reserve.
@@ -1652,12 +1654,20 @@ fn hugetlb_slab_fit_and_page_table_budget_match_dual_socket_hugepage_limits() {
         Some(&free_per_node),
     ));
 
-    // Skewed NUMA nodes (100 GiB on node 0, 20 GiB on node 1): 112 GiB split needs 56 GiB/node
-    // so node 1 would fall back to 4K VMM -> must not reduce VRAM PTE reserve.
+    // Skewed NUMA nodes (100 GiB on node 0, 20 GiB on node 1): both a 112 GiB split
+    // mapping (56 GiB/node) and a shared 112 GiB interleaved mapping (56 GiB/node)
+    // need more than node 1 holds -> must not reduce VRAM PTE reserve.
     assert!(!hugetlb_fits_slab_counts(
         112 * GIB,
         8,
         true,
+        Some(120 * GIB),
+        Some(&[100 * GIB, 20 * GIB]),
+    ));
+    assert!(!hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        false,
         Some(120 * GIB),
         Some(&[100 * GIB, 20 * GIB]),
     ));
@@ -1670,4 +1680,11 @@ fn hugetlb_slab_fit_and_page_table_budget_match_dual_socket_hugepage_limits() {
     assert_eq!(slab_page_table_bytes(112 * GIB, true), 448 << 10);
     assert_eq!(slab_page_table_bytes(14 * GIB, false), 28 << 20);
     assert_eq!(slab_page_table_bytes(14 * GIB, true), 56 << 10);
+
+    // Compressed local-only stores use a single registered pool shared across
+    // contexts: each device maps the full slab even though no disk/pool tier is
+    // configured. Do not divide the GPU mapping budget by rank count.
+    assert_eq!(mapped_slab_bytes(112 * GIB, 8, false), 112 * GIB);
+    assert_eq!(mapped_slab_bytes(112 * GIB, 8, true), 14 * GIB);
+    assert_eq!(mapped_slab_bytes(112 * GIB, 1, false), 112 * GIB);
 }
