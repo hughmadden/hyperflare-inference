@@ -229,6 +229,7 @@ impl Fixture {
             prompt_logprobs: false,
             preserve_message_anchor: false,
             ignore_eos: false,
+                cache_salt: None,
             grammar: None,
             grammar_reasoning: None,
             tml_guard: None,
@@ -16140,6 +16141,7 @@ fn device_tiering_skips_failed_admissions_active_requests_and_short_replies() {
             invalid_spec,
             &Default::default(),
             None,
+            None,
             Some(&mut migrate),
         )
         .is_err()
@@ -16164,6 +16166,7 @@ fn device_tiering_skips_failed_admissions_active_requests_and_short_replies() {
         &mut worker.scheduler,
         short_hit_spec,
         &Default::default(),
+        None,
         None,
         Some(&mut migrate),
     )
@@ -16191,6 +16194,7 @@ fn device_tiering_skips_failed_admissions_active_requests_and_short_replies() {
         concurrent_spec.clone(),
         &Default::default(),
         None,
+        None,
         Some(&mut migrate),
     )
     .unwrap();
@@ -16207,6 +16211,7 @@ fn device_tiering_skips_failed_admissions_active_requests_and_short_replies() {
         &mut worker.scheduler,
         concurrent_spec,
         &Default::default(),
+        None,
         None,
         Some(&mut migrate),
     )
@@ -16370,6 +16375,7 @@ fn device_tiering_with_host_store_accounts_for_inbound_pages_and_promotes_prefix
             prefill_spans: &[],
             conditioned_images: &[],
             core_parameters: &Default::default(),
+            cache_salt: None,
             pool_lookup: None,
             queued_plan: None,
             plan_refreshed: false,

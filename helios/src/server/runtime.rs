@@ -47,6 +47,8 @@ pub struct Prompt {
     pub(crate) tml_guard: Option<crate::output::tml::TmlFrameGuard>,
     /// Generate through end-of-sequence tokens until the output limit, as vLLM's `ignore_eos`.
     pub ignore_eos: bool,
+    /// Optional namespace key isolating prefix-cache reuse between requests, as vLLM's `cache_salt`.
+    pub cache_salt: Option<String>,
     pub logprobs: bool,
     pub logprob_token_ids: Vec<u32>,
     pub prompt_logprobs: bool,
@@ -67,6 +69,10 @@ pub struct ReasoningCut {
 }
 
 impl Prompt {
+    pub(crate) fn cache_salt(&self) -> Option<&str> {
+        self.cache_salt.as_deref().filter(|s| !s.is_empty())
+    }
+
     fn output_event_capacity(&self, minimum: usize, observed: bool) -> Result<usize> {
         // Each generated token produces at most one presentation event and one
         // optional observation. A reasoning cut's forced tokens are part of `after`.
@@ -4025,6 +4031,7 @@ impl<'a> Worker<'a> {
                         prefill_spans: &incoming.prompt.data.spans,
                         conditioned_images: &incoming.prompt.conditioned_inputs,
                         core_parameters: &incoming.prompt.core_parameters,
+                        cache_salt: incoming.prompt.cache_salt(),
                         pool_lookup: incoming.pool_lookup.as_ref(),
                         queued_plan: incoming.pool_plan.as_ref(),
                         plan_refreshed,
@@ -4041,6 +4048,7 @@ impl<'a> Worker<'a> {
                     &mut self.scheduler,
                     spec,
                     &incoming.prompt.core_parameters,
+                    incoming.prompt.cache_salt(),
                     checkpoint_accounting,
                     migrate,
                 )
@@ -6689,9 +6697,10 @@ fn begin_pool_lookup(
             return false;
         }
     } else {
-        let Ok(plan) = scheduler.plan_admission_with_core_parameters(
+        let Ok(plan) = scheduler.plan_admission_with_core_parameters_and_salt(
             &incoming.spec(false),
             &incoming.prompt.core_parameters,
+            incoming.prompt.cache_salt(),
         ) else {
             return false;
         };
@@ -6797,10 +6806,15 @@ fn admit_with_checkpoint_accounting<'m>(
     scheduler: &mut RequestScheduler,
     spec: RequestSpec,
     core_parameters: &crate::model::CoreParameters,
+    cache_salt: Option<&str>,
     accounting: Option<crate::scheduler::CheckpointAccounting>,
     migrate: Option<KvMigrateFn<'_, 'm>>,
 ) -> Result<RequestHandle> {
-    let plan = scheduler.plan_admission_with_core_parameters(&spec, core_parameters)?;
+    let plan = scheduler.plan_admission_with_core_parameters_and_salt(
+        &spec,
+        core_parameters,
+        cache_salt,
+    )?;
     Ok(admit_planned_with_device_tiering(scheduler, spec, plan, None, accounting, migrate)?.handle)
 }
 
@@ -6871,6 +6885,7 @@ struct HostAdmissionProbe<'a> {
     prefill_spans: &'a [std::ops::Range<usize>],
     conditioned_images: &'a [crate::frontend::images::PreparedImageInput],
     core_parameters: &'a crate::model::CoreParameters,
+    cache_salt: Option<&'a str>,
     pool_lookup: Option<&'a flare_selene::pool::LookupTicket>,
     queued_plan: Option<&'a crate::scheduler::AdmissionPlan>,
     plan_refreshed: bool,
@@ -6895,6 +6910,7 @@ fn admit_with_host_store<'m>(
         prefill_spans,
         conditioned_images,
         core_parameters,
+        cache_salt,
         pool_lookup,
         queued_plan,
         plan_refreshed,
@@ -6907,7 +6923,11 @@ fn admit_with_host_store<'m>(
             scheduler.refresh_admission_plan_in_place(&mut plan)?;
             plan
         }
-        (None, _) => scheduler.plan_admission_with_core_parameters(&spec, core_parameters)?,
+        (None, _) => scheduler.plan_admission_with_core_parameters_and_salt(
+            &spec,
+            core_parameters,
+            cache_salt,
+        )?,
     };
     let reused = (plan.resident_tokens() != 0)
         .then(|| plan.history().key_at(plan.resident_tokens()))
@@ -7063,6 +7083,7 @@ fn admit_with_host_store<'m>(
                     scheduler,
                     spec,
                     core_parameters,
+                    cache_salt,
                     accounting.clone(),
                     migrate.as_deref_mut(),
                 )?;
@@ -7100,6 +7121,7 @@ fn admit_with_host_store<'m>(
                 scheduler,
                 spec,
                 core_parameters,
+                cache_salt,
                 Some(admitted_accounting),
                 migrate,
             )
@@ -7475,6 +7497,7 @@ mod tests {
                 logprob_token_ids: vec![],
                 prompt_logprobs: false,
                 ignore_eos: false,
+                cache_salt: None,
                 grammar: None,
                 grammar_reasoning: None,
                 tml_guard: None,
