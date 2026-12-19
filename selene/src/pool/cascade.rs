@@ -1096,7 +1096,9 @@ mod tests {
                     } else {
                         0
                     };
-                let PutSource::Host(mut bytes) = req.source;
+                let PutSource::Host(mut bytes) = req.source else {
+                    panic!("expected PutSource::Host");
+                };
                 if first_page < bytes.min_first_page() {
                     self.log.push((req.key, req.packed.is_some(), first_page));
                     self.completed
@@ -1360,7 +1362,9 @@ mod tests {
             fn put(&mut self, req: PutRequest) -> Result<u64> {
                 self.next_id += 1;
                 let id = self.next_id;
-                let PutSource::Host(mut bytes) = req.source;
+                let PutSource::Host(mut bytes) = req.source else {
+                    panic!("expected PutSource::Host");
+                };
                 let len = req.chain_pages as usize * PAGE + usize::from(req.row) * ROW;
                 let mut dst = vec![0u8; len];
                 bytes.fill(0, req.chain_pages as u32, req.row, &mut dst)?;
@@ -1715,7 +1719,9 @@ mod tests {
             fn put(&mut self, req: PutRequest) -> Result<u64> {
                 self.next_id += 1;
                 let id = self.next_id;
-                let PutSource::Host(mut bytes) = req.source;
+                let PutSource::Host(mut bytes) = req.source else {
+                    panic!("expected PutSource::Host");
+                };
                 let first_page = match req.parent {
                     Some(p) if self.held.contains(&p) => req.chain_pages - req.tail_pages,
                     _ => 0,
@@ -2160,7 +2166,9 @@ mod tests {
             fn put(&mut self, req: PutRequest) -> Result<u64> {
                 self.next_id += 1;
                 let id = self.next_id;
-                let PutSource::Host(mut bytes) = req.source;
+                let PutSource::Host(mut bytes) = req.source else {
+                    panic!("expected PutSource::Host");
+                };
                 let linked = req.parent.filter(|p| self.held.contains(p));
                 if linked.is_none() && !req.row {
                     self.completed
@@ -2456,7 +2464,9 @@ mod tests {
                 }
                 let first_page = linked.map_or(0, |p| (p.consumed_tokens / 16) as u32);
                 let tail_pages = req.chain_pages as u32 - first_page;
-                let PutSource::Host(mut bytes) = req.source;
+                let PutSource::Host(mut bytes) = req.source else {
+                    panic!("expected PutSource::Host");
+                };
                 let len = tail_pages as usize * PAGE + usize::from(req.row) * ROW;
                 let mut dst = vec![0u8; len];
                 bytes.fill(u64::from(first_page), tail_pages, req.row, &mut dst)?;
@@ -2859,7 +2869,9 @@ mod tests {
                     self.completed.push((id, PutOutcome::Present));
                     return Ok(id);
                 }
-                let PutSource::Host(mut bytes) = req.source;
+                let PutSource::Host(mut bytes) = req.source else {
+                    panic!("expected PutSource::Host");
+                };
                 if u64::from(first_page) < bytes.min_first_page() {
                     self.completed
                         .push((id, PutOutcome::Refused(PutRefusal::Invalid)));
@@ -3130,7 +3142,9 @@ mod tests {
                     .find(|k| self.held.contains(k));
                 let first_page = linked.map_or(0, |p| (p.consumed_tokens / 16) as u32);
                 let tail_pages = req.chain_pages as u32 - first_page;
-                let PutSource::Host(mut bytes) = req.source;
+                let PutSource::Host(mut bytes) = req.source else {
+                    panic!("expected PutSource::Host");
+                };
                 let len = tail_pages as usize * PAGE + usize::from(req.row) * ROW;
                 let mut dst = vec![0u8; len];
                 bytes.fill(u64::from(first_page), tail_pages, req.row, &mut dst)?;

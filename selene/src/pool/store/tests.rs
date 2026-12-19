@@ -2162,3 +2162,93 @@ fn can_fetch_delegates_local_hits_and_allows_planned_pool_hits() {
     rig.local.0.lock().unwrap().fetch_busy = true;
     assert!(rig.store.can_fetch(&pool_hit));
 }
+
+#[test]
+fn direct_gpu_put_counts_same_page_deeper_link_and_drains_on_shutdown() {
+    let mut rig = rig();
+    rig.store.enable_direct_gpu_put();
+    rig.ready(true);
+    let cv = Arc::new(Condvar::new());
+    let (put_tx, put_rx) = std::sync::mpsc::channel();
+    {
+        let mut pool = rig.pool.lock().unwrap();
+        pool.event_ready = Some(Arc::clone(&cv));
+        pool.put_tx = Some(put_tx);
+    }
+
+    // Nearest offered ancestor `p1` shares the same page boundary (2 pages) as deeper ancestor `p0`.
+    let p0 = rig.key(2 * PT);
+    let p1 = PrefixKey {
+        consumed_tokens: 2 * PT + 1,
+        digest: [0x11; 16],
+    };
+    let leaf = rig.key(4 * PT);
+    let checkpoint = PublishedCheckpoint {
+        capture_role: crate::CaptureRole::Endpoint,
+        id: CheckpointId::new(1),
+        key: leaf,
+        ancestors: vec![p1, p0],
+        bucket: [0x22; 16],
+        chain_pages: (0..4).map(PageId).collect(),
+        tail_pages: 2,
+        slot: StateSlotId(0),
+        prefill_saved_ns: 0,
+    };
+    assert_eq!(rig.store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
+    let first_id = put_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    // Pool links to `p0` (a deeper offered ancestor) with the SAME `pages == 2` as `tail_pages`.
+    rig.end(
+        first_id,
+        PutOutcome::Stored {
+            bytes: 8192,
+            pages: 2,
+            linked: Some(p0),
+        },
+    );
+    let mut events = Vec::new();
+    rig.store.poll(&mut events).unwrap();
+    let stats = rig.store.stats();
+    assert_eq!(stats.stored, 1);
+    assert_eq!(stats.deeper_link_records[1], 1);
+    assert_eq!(stats.deeper_link_pages[1], 2);
+
+    // Leave a second direct GPU put in flight and verify shutdown drain waits for it even when
+    // local `begin_pool_drain()` is None (uncompressed pool-only Tiers(None)).
+    let second_key = rig.key(6 * PT);
+    let second = PublishedCheckpoint {
+        capture_role: crate::CaptureRole::Endpoint,
+        id: CheckpointId::new(2),
+        key: second_key,
+        ancestors: vec![leaf],
+        bucket: [0x33; 16],
+        chain_pages: (0..6).map(PageId).collect(),
+        tail_pages: 2,
+        slot: StateSlotId(1),
+        prefill_saved_ns: 0,
+    };
+    assert_eq!(rig.store.store(&second).unwrap(), StoreOutcome::Queued);
+    let second_id = put_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    let pool_bg = Arc::clone(&rig.pool);
+    let cv_bg = Arc::clone(&cv);
+    let responder = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(10));
+        pool_bg.lock().unwrap().events.push(PoolEvent::Put {
+            id: second_id,
+            outcome: PutOutcome::Stored {
+                bytes: 8192,
+                pages: 2,
+                linked: Some(leaf),
+            },
+        });
+        cv_bg.notify_all();
+    });
+    rig.store.drain_on_shutdown = Duration::from_secs(5);
+    rig.store.close().unwrap();
+    responder.join().unwrap();
+    assert!(rig.store.direct_puts.is_empty());
+    assert_eq!(rig.store.stats().stored, 2);
+    assert!(
+        rig.pool.lock().unwrap().wait_calls >= 1,
+        "direct GPU shutdown drain must block in wait_events until in-flight direct puts finish"
+    );
+}

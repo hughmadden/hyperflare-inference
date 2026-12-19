@@ -10878,7 +10878,9 @@ mod tests {
                 }
                 let first_page = linked.map_or(0, |p| (p.consumed_tokens / PAGE_TOKENS) as u32);
                 let tail_pages = req.chain_pages as u32 - first_page;
-                let PutSource::Host(mut bytes) = req.source;
+                let PutSource::Host(mut bytes) = req.source else {
+                    panic!("expected PutSource::Host");
+                };
                 let len = tail_pages as usize * PAGE_RECORD as usize
                     + usize::from(req.row) * ROW_RECORD as usize;
                 let mut dst = vec![0u8; len];

@@ -120,6 +120,13 @@ impl PrefixCacheOffload {
         self.pool.is_some() && self.memory_bytes.unwrap_or(0) == 0 && !self.disk_enabled()
     }
 
+    /// True when single-host pool-only mode needs a private registered capture slab
+    /// buffer (compressed records must be encoded before announcing `PackedOffer`
+    /// lengths; uncompressed single-host pool-only uses direct `PutSource::Gpu`).
+    pub fn pool_only_uses_capture_buffer(&self) -> bool {
+        self.pool_only() && self.compression != KvCompression::Off
+    }
+
     /// Local retention uses disk staging with zero warm memory (whether or not a pool is attached).
     pub fn disk_only(&self) -> bool {
         self.memory_bytes.unwrap_or(0) == 0 && self.disk_enabled()
@@ -163,7 +170,7 @@ impl PrefixCacheOffload {
         }
         let memory = self.memory_bytes.unwrap_or(0);
         let disk = self.disk_enabled();
-        let capture = local_pages.filter(|_| self.pool_only());
+        let capture = local_pages.filter(|_| self.pool_only_uses_capture_buffer());
         let intake = if let Some(pages) = capture {
             let chain_pages = inputs
                 .max_sequence_pages
@@ -366,6 +373,14 @@ pub struct PrepareTimings {
     pub disk_scan: Option<Duration>,
 }
 
+/// Resolved single-process pool-only transport mode decided once during `prepare()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PoolOnlyMode {
+    None,
+    DirectGpu,
+    CaptureBuffer,
+}
+
 /// Host resources the loader prepares once per process and the model worker
 /// turns into a store: registered pools, the scanned record directory, and
 /// every rank's geometry and CUDA context.
@@ -381,6 +396,7 @@ pub struct Prepared {
     pub contexts: Vec<(usize, i32)>,
     pub memory_pool: Option<slab::SlabPool>,
     pub warm_bytes: u64,
+    pool_only_mode: PoolOnlyMode,
     required_intake: usize,
     sized_concurrency: usize,
     rank_process: bool,
@@ -474,6 +490,8 @@ impl Prepared {
         } else {
             let mode = if self.rank_process {
                 "pool only across rank processes: restores only"
+            } else if self.pool.is_some() && self.pool_only_mode == PoolOnlyMode::DirectGpu {
+                "pool only: direct GPU puts"
             } else {
                 "no local prefix cache available: restores only"
             };
@@ -752,7 +770,16 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
     let input_memory = input_memory_bytes(memory_bytes, input_staging != 0);
     let checkpoint_memory = memory_bytes - input_memory;
     let local_pages = geometry.iter().map(|rank| rank.page_capacity).max().filter(|_| shard.is_none());
-    let capture = local_pages.is_some() && options.pool_only();
+    let pool_only_mode = if local_pages.is_some() && effective.pool_only() {
+        if effective.pool_only_uses_capture_buffer() {
+            PoolOnlyMode::CaptureBuffer
+        } else {
+            PoolOnlyMode::DirectGpu
+        }
+    } else {
+        PoolOnlyMode::None
+    };
+    let capture = pool_only_mode == PoolOnlyMode::CaptureBuffer;
     let mut timings = PrepareTimings::default();
     let memory_pool = if capture || checkpoint_memory != 0 || directory.is_some() {
         let (_, host) = effective.headroom_inner(
@@ -859,6 +886,7 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
         contexts,
         memory_pool,
         warm_bytes: checkpoint_memory,
+        pool_only_mode,
         required_intake,
         sized_concurrency,
         rank_process: shard.is_some(),
@@ -902,6 +930,7 @@ pub fn open(prepared: Prepared, factory: &dyn CopierFactory) -> Result<Box<dyn H
         contexts,
         memory_pool,
         warm_bytes,
+        pool_only_mode,
         required_intake: _,
         sized_concurrency: _,
         rank_process: _,
@@ -917,7 +946,10 @@ pub fn open(prepared: Prepared, factory: &dyn CopierFactory) -> Result<Box<dyn H
         pool.start_copies(&contexts, geometry.clone(), factory)?;
     }
     // Inside a composite the disk index owns the tree; memory nodes are flat.
-    let capture = pool.is_some() && warm_bytes == 0 && directory_lock.is_none();
+    // Uncompressed single-host pool-only mode copies directly from GPU VRAM into
+    // pool windows (`PutSource::Gpu`) without a private capture slab pool.
+    let direct_gpu_put = pool.is_some() && pool_only_mode == PoolOnlyMode::DirectGpu;
+    let capture = pool.is_some() && pool_only_mode == PoolOnlyMode::CaptureBuffer;
     let memory = memory_pool
         .as_ref()
         .filter(|_| warm_bytes != 0 || capture)
@@ -974,6 +1006,7 @@ pub fn open(prepared: Prepared, factory: &dyn CopierFactory) -> Result<Box<dyn H
         (None, None) => None,
     };
     match pool {
+        Some(pool) if direct_gpu_put => pool.attach_direct(drain_on_shutdown),
         Some(pool) => pool.attach(local, drain_on_shutdown),
         None => {
             let store = local.ok_or("no prefix store tier is configured")?;

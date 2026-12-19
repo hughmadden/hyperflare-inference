@@ -16,7 +16,7 @@
 
 use crate::shared::Tier;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -34,7 +34,7 @@ use super::{
     client::PoolClient,
     exporter::HostPin,
     lookup::{LookupState, LookupTicket},
-    shared::{FetchPart, PoolEvent, PoolFetch, PutOutcome, PutRequest},
+    shared::{FetchPart, PoolEvent, PoolFetch, PutOutcome, PutRequest, PutSource},
     types::{PoolCandidate, SourceRef},
 };
 
@@ -146,6 +146,12 @@ struct Restore {
     bytes: u64,
     started: Instant,
 }
+struct DirectPut {
+    checkpoint: crate::CheckpointId,
+    key: PrefixKey,
+    ancestors: Vec<PrefixKey>,
+    parent: Option<PrefixKey>,
+}
 
 pub struct PooledStore<S: crate::store::TierStore, P: PoolPort = PoolClient> {
     inner: S,
@@ -167,6 +173,16 @@ pub struct PooledStore<S: crate::store::TierStore, P: PoolPort = PoolClient> {
     puts: Vec<(u64, PutOutcome)>,
     /// Moves of the last local tier's records to the manager.
     cascade: Cascade,
+    /// When true (uncompressed single-host pool-only mode), checkpoints copy directly
+    /// from GPU VRAM into pool windows via `PutSource::Gpu` with no private capture slab.
+    direct_gpu_put: bool,
+    direct_puts: HashMap<u64, DirectPut>,
+    direct_put_keys: HashSet<PrefixKey>,
+    direct_progress: u64,
+    direct_queue_full: bool,
+    direct_stored: u64,
+    direct_store_failed: u64,
+    direct_bytes_out: u64,
     pub(crate) drain_on_shutdown: Duration,
     collect_cascade_puts: bool,
     /// Restores that were wholly from the pool, which the local tiers did not count.
@@ -250,6 +266,14 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
             pool_events: Vec::new(),
             puts: Vec::new(),
             cascade: Cascade::new(layout),
+            direct_gpu_put: false,
+            direct_puts: HashMap::new(),
+            direct_put_keys: HashSet::new(),
+            direct_progress: 0,
+            direct_queue_full: false,
+            direct_stored: 0,
+            direct_store_failed: 0,
+            direct_bytes_out: 0,
             drain_on_shutdown: Duration::ZERO,
             collect_cascade_puts: false,
             pool_fetched: [0; 3],
@@ -285,14 +309,144 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
         &self.pool
     }
 
+    pub(crate) fn enable_direct_gpu_put(&mut self) {
+        self.direct_gpu_put = true;
+    }
+
     // ---- publication -----------------------------------------------------------
 
     /// Queue a copy into the first host tier, bounded by the copy queue.
+    /// In uncompressed single-host pool-only mode (`direct_gpu_put`), submit a
+    /// direct `PutSource::Gpu` straight to the manager so `PutBegin(ancestors)`
+    /// runs before any D2H DMA and no private capture slab pool is needed.
     fn copy_out(&mut self, checkpoint: &PublishedCheckpoint) -> Result<StoreOutcome> {
+        if self.direct_gpu_put {
+            if self.direct_put_keys.contains(&checkpoint.key) {
+                return Ok(StoreOutcome::Retry(StoreReason::Inflight));
+            }
+            if self.direct_puts.len() >= crate::shared::limits::MAX_OPEN_PUTS as usize
+                || !self.pool.ready()
+            {
+                return Ok(StoreOutcome::Retry(StoreReason::Queue));
+            }
+            let request = PutRequest {
+                key: checkpoint.key,
+                parent: checkpoint.parent(),
+                ancestor_keys: checkpoint.ancestors.clone(),
+                bucket: checkpoint.bucket,
+                chain_pages: checkpoint.chain_pages.len() as u64,
+                tail_pages: checkpoint.tail_pages as u64,
+                capture_role: checkpoint.capture_role,
+                child_paths: 0,
+                descendant_row: false,
+                next_child: None,
+                row: true,
+                packed: None,
+                source: PutSource::Gpu {
+                    pages: checkpoint.chain_pages.clone(),
+                    slot: checkpoint.slot,
+                },
+            };
+            match self.pool.put(request) {
+                Ok(id) => {
+                    self.direct_put_keys.insert(checkpoint.key);
+                    self.direct_puts.insert(
+                        id,
+                        DirectPut {
+                            checkpoint: checkpoint.id,
+                            key: checkpoint.key,
+                            ancestors: checkpoint.ancestors.clone(),
+                            parent: checkpoint.parent(),
+                        },
+                    );
+                    return Ok(StoreOutcome::Queued);
+                }
+                Err(_) => {
+                    self.direct_queue_full = true;
+                    return Ok(StoreOutcome::Retry(StoreReason::Queue));
+                }
+            }
+        }
         if self.inner.stats().outbound_in_flight >= COPY_QUEUE {
             return Ok(StoreOutcome::Retry(StoreReason::Queue));
         }
         self.inner.store(checkpoint)
+    }
+
+    fn direct_put_finished(
+        &mut self,
+        dp: DirectPut,
+        outcome: PutOutcome,
+        events: &mut Vec<StoreEvent>,
+    ) {
+        self.direct_put_keys.remove(&dp.key);
+        self.direct_progress = self.direct_progress.wrapping_add(1);
+        match outcome {
+            PutOutcome::Stored {
+                bytes,
+                pages,
+                linked,
+            } => {
+                self.direct_stored += 1;
+                self.direct_bytes_out += bytes;
+                if let Some(parent) = linked {
+                    if dp.ancestors.iter().skip(1).any(|key| *key == parent) {
+                        self.cascade.deeper_link_records += 1;
+                        self.cascade.deeper_link_pages += pages;
+                    }
+                } else {
+                    let nearest = dp.ancestors.first().copied().or(dp.parent);
+                    let reason = crate::RootReason::from_nearest(nearest) as usize;
+                    self.cascade.root_records[reason] += 1;
+                    self.cascade.root_pages[reason] += pages;
+                }
+                events.push(StoreEvent::Stored {
+                    checkpoint: dp.checkpoint,
+                    key: dp.key,
+                    result: Ok(bytes),
+                });
+            }
+            PutOutcome::Present => {
+                events.push(StoreEvent::Stored {
+                    checkpoint: dp.checkpoint,
+                    key: dp.key,
+                    result: Ok(0),
+                });
+            }
+            PutOutcome::Refused(reason) => {
+                if let Some(index) = match reason {
+                    crate::pool::PutRefusal::Invalid => Some(0),
+                    crate::pool::PutRefusal::Unlinked => Some(1),
+                    crate::pool::PutRefusal::Oversize => Some(2),
+                    crate::pool::PutRefusal::Budget => Some(3),
+                    crate::pool::PutRefusal::Inflight => Some(4),
+                    _ => None,
+                } {
+                    self.cascade.refusal_drops[index] += 1;
+                }
+                self.direct_store_failed += 1;
+                events.push(StoreEvent::Stored {
+                    checkpoint: dp.checkpoint,
+                    key: dp.key,
+                    result: Err(Error::new(format!("pool refused direct put: {reason:?}"))),
+                });
+            }
+            PutOutcome::Cancelled => {
+                events.push(StoreEvent::Stored {
+                    checkpoint: dp.checkpoint,
+                    key: dp.key,
+                    result: Err(Error::new("direct pool put cancelled")),
+                });
+            }
+            PutOutcome::Failed(error) => {
+                self.direct_store_failed += 1;
+                events.push(StoreEvent::Stored {
+                    checkpoint: dp.checkpoint,
+                    key: dp.key,
+                    result: Err(error),
+                });
+            }
+        }
     }
 
     // ---- lookup ---------------------------------------------------------------
@@ -353,6 +507,10 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
     fn drain_memory(&mut self) {
         let timeout = std::mem::take(&mut self.drain_on_shutdown);
         if timeout.is_zero() {
+            return;
+        }
+        if self.direct_gpu_put {
+            self.drain_direct_puts(timeout);
             return;
         }
         let Some((records, bytes)) = self.inner.begin_pool_drain() else {
@@ -444,6 +602,69 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
         let left = self.inner.pending_pool_drain();
         skipped += stats.expired[0] - before.expired[0] + stats.dropped[0] - before.dropped[0];
         failed += stats.store_failed - before.store_failed;
+        eprintln!(
+            "prefix cache shutdown drain: moved={moved} skipped={skipped} failed={failed} left={left} stopped={stopped}"
+        );
+    }
+
+    fn drain_direct_puts(&mut self, timeout: Duration) {
+        if self.direct_puts.is_empty() {
+            return;
+        }
+        let records = self.direct_puts.len();
+        eprintln!("prefix cache shutdown drain: records={records} bytes=0");
+        let started = Instant::now();
+        let mut moved = 0u64;
+        let mut skipped = 0u64;
+        let mut failed = 0u64;
+        let mut events = Vec::new();
+        let mut stopped = "done";
+        let mut next_progress = started + crate::store::DRAIN_PROGRESS_INTERVAL;
+        while !self.direct_puts.is_empty() {
+            if started.elapsed() >= timeout {
+                stopped = "deadline";
+                break;
+            }
+            if !self.pool.ready() {
+                stopped = "pool_unavailable";
+                break;
+            }
+            let progress = self.direct_progress;
+            let result = self.poll(&mut events);
+            for event in events.drain(..) {
+                match event {
+                    StoreEvent::Stored { result: Ok(0), .. } => skipped += 1,
+                    StoreEvent::Stored { result: Ok(_), .. } => moved += 1,
+                    StoreEvent::Stored { result: Err(_), .. } => failed += 1,
+                    StoreEvent::ExportRequested { export, .. } => {
+                        self.pool.export_refused(export, ExportRefusal::Busy);
+                    }
+                    _ => {}
+                }
+            }
+            if result.is_err() {
+                failed += 1;
+                stopped = "poll_failed";
+                break;
+            }
+            let now = Instant::now();
+            if now >= next_progress {
+                let left = self.direct_puts.len();
+                eprintln!(
+                    "prefix cache shutdown drain: progress moved={moved}/{records} skipped={skipped} failed={failed} left={left} elapsed={:?}",
+                    now.saturating_duration_since(started),
+                );
+                next_progress = now + crate::store::DRAIN_PROGRESS_INTERVAL;
+            }
+            if self.direct_progress == progress && !self.direct_puts.is_empty() {
+                let Some(wait) = timeout.checked_sub(started.elapsed()) else {
+                    stopped = "deadline";
+                    break;
+                };
+                self.pool.wait_events(wait.min(crate::store::DRAIN_WAIT_CAP));
+            }
+        }
+        let left = self.direct_puts.len();
         eprintln!(
             "prefix cache shutdown drain: moved={moved} skipped={skipped} failed={failed} left={left} stopped={stopped}"
         );
@@ -708,14 +929,26 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
                     excluded_wait,
                 } => self.pool_finished(id, result, excluded_wait, events),
                 PoolEvent::Put { id, outcome } => {
-                    if !self.cascade.ended(&mut self.inner, id, &outcome) || self.collect_cascade_puts {
+                    if let Some(dp) = self.direct_puts.remove(&id) {
+                        self.direct_put_finished(dp, outcome, events);
+                    } else if !self.cascade.ended(&mut self.inner, id, &outcome)
+                        || self.collect_cascade_puts
+                    {
                         self.puts.push((id, outcome));
                     }
                 }
-                PoolEvent::Status(_) => {}
+                PoolEvent::Status(status) => {
+                    if self.direct_gpu_put && status == super::shared::PoolStatus::Ready {
+                        self.direct_progress = self.direct_progress.wrapping_add(1);
+                    }
+                }
             }
         }
         self.pool_events = pool_events;
+        if self.direct_queue_full && self.pool.ready() {
+            self.direct_queue_full = false;
+            self.direct_progress = self.direct_progress.wrapping_add(1);
+        }
         self.sync_pool_spill_policy();
         self.cascade.pump(&mut self.inner, &mut self.pool);
         inner.and(pool)
@@ -769,6 +1002,11 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
             stats.decode.original_failures += pool.original_failures;
         }
         stats.inbound_in_flight += self.pool_inbound_in_flight;
+        stats.outbound_in_flight += self.direct_puts.len();
+        stats.progress = stats.progress.wrapping_add(self.direct_progress);
+        stats.stored += self.direct_stored;
+        stats.store_failed += self.direct_store_failed;
+        stats.bytes_out += self.direct_bytes_out;
         stats.fetched += self.pool_fetched.iter().sum::<u64>();
         for (count, pool) in stats.restores_by_tier.iter_mut().zip(self.pool_fetched) {
             *count += pool;
