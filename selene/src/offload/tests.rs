@@ -1617,7 +1617,9 @@ fn hugetlb_slab_fit_and_page_table_budget_match_dual_socket_hugepage_limits() {
     let free_per_node = [free_total / 2, free_total / 2]; // 65.5625 GiB/node
 
     // 112 GiB checkpoint slab (from --prefix-cache-memory 128GiB with vision input share):
-    // 14 GiB/rank = 56 GiB/node <= 65.56 GiB/node -> fits 100% in both split and contiguous modes.
+    // split maps 14 GiB/rank = 56 GiB/node <= 65.56 GiB/node -> fits 100% in split mode.
+    // Non-split maps the full slab on every rank, so eight ranks demand 8 * 112 = 896 GiB
+    // of hugepage backing and must keep the conservative 4K PTE reserve.
     assert!(hugetlb_fits_slab_counts(
         112 * GIB,
         8,
@@ -1625,7 +1627,7 @@ fn hugetlb_slab_fit_and_page_table_budget_match_dual_socket_hugepage_limits() {
         Some(free_total),
         Some(&free_per_node),
     ));
-    assert!(hugetlb_fits_slab_counts(
+    assert!(!hugetlb_fits_slab_counts(
         112 * GIB,
         8,
         false,
