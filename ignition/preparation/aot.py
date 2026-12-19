@@ -846,7 +846,8 @@ def _execute_stage(forward, args):
 def aot_forward(forward, *, options=None, example_args=None):
     runtime_patches.apply()
     options = _compile_options(options)
-    sources = r'.*\.(?:[A-Za-z0-9_]*handle|launch_order|(?:plans|quantizers)\[\d+\])$'
+    sources = (r'.*\.(?:[A-Za-z0-9_]*handle|launch_order'
+               r'|(?:[A-Za-z0-9_]*handles|plans|quantizers)\[\d+\])$')
     with _guard_serialization(), torch.compiler.config.patch(unbacked_sources=sources):
         if example_args is None:
             return torch.compile(_execute, backend=partial(StorageBackend, options=options), fullgraph=True,
