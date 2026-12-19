@@ -142,7 +142,7 @@ fn events() -> Vec<Event> {
 fn protocols_decode_to_equivalent_conversations() {
     let chat = request(
         Protocol::Chat,
-        json!({"messages":[{"role":"system","content":"Instructions"},{"role":"user","content":"Hello"}],"max_tokens":123,"temperature":0.7}),
+        json!({"messages":[{"role":"system","content":"Instructions"},{"role":"user","content":"Hello"}],"max_tokens":123,"temperature":0.7,"enable_thinking":false}),
     );
     let messages = request(
         Protocol::Messages,
@@ -150,7 +150,7 @@ fn protocols_decode_to_equivalent_conversations() {
     );
     let responses = request(
         Protocol::Responses,
-        json!({"instructions":"Instructions","input":"Hello","max_output_tokens":123,"temperature":0.7,"store":false}),
+        json!({"instructions":"Instructions","input":"Hello","max_output_tokens":123,"temperature":0.7,"store":false,"enable_thinking":false}),
     );
     assert_eq!(chat, messages);
     assert_eq!(chat, responses);
@@ -163,6 +163,7 @@ fn required_tool_choice_is_shared_and_requires_declared_tools() {
         (
             Protocol::Chat,
             json!({"messages":[{"role":"user","content":"Hello"}],
+            "enable_thinking":false,
             "tool_choice":"required","tools":[{"type":"function","function":{"name":"lookup"}}]}),
         ),
         (
@@ -173,6 +174,7 @@ fn required_tool_choice_is_shared_and_requires_declared_tools() {
         (
             Protocol::Responses,
             json!({"input":"Hello",
+            "enable_thinking":false,
             "tool_choice":"required","tools":[{"type":"function","name":"lookup"}]}),
         ),
     ] {
@@ -202,12 +204,14 @@ fn named_tool_choices_decode_validate_and_preserve_messages() {
     let mut requests = vec![];
     for (protocol, mut body, choice) in [
         (Protocol::Chat, json!({"messages":[{"role":"user","content":"Hello"}],
+            "enable_thinking":false,
             "tools":[{"type":"function","function":{"name":"lookup"}}]}),
             json!({"type":"function","function":{"name":"lookup"}})),
         (Protocol::Messages, json!({"messages":[{"role":"user","content":"Hello"}],
             "max_tokens":128,"tools":[{"name":"lookup"}]}),
             json!({"type":"tool","name":"lookup"})),
         (Protocol::Responses, json!({"input":"Hello",
+            "enable_thinking":false,
             "tools":[{"type":"function","name":"lookup"}]}),
             json!({"type":"function","name":"lookup"})),
     ] {
@@ -1018,7 +1022,10 @@ fn messages_empty_system_controls_do_not_break_assistant_continuation() {
         ]}),
     );
     assert_eq!(req.options.effort, None);
-    assert_eq!(req.options.template.get("enable_thinking"), None);
+    assert_eq!(
+        req.options.template.get("enable_thinking"),
+        Some(&json!(false))
+    );
     assert_eq!(req.options.template["continue_final_message"], true);
     let Input::Conversation(messages) = req.input else {
         panic!()

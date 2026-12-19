@@ -2632,6 +2632,7 @@ mod native_prompt_tests {
                     let chat = render(
                         Protocol::Chat,
                         json!({
+                            "enable_thinking": false,
                             "messages": [
                                 {"role": "user", "content": "Run"},
                                 {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "exec", "arguments": "{}"}}]},
@@ -2655,6 +2656,7 @@ mod native_prompt_tests {
                         let responses = render(
                             Protocol::Responses,
                             json!({
+                                "enable_thinking": false,
                                 "input": [
                                     {"role": "user", "content": "Run"},
                                     {"type": "function_call", "call_id": "c1", "name": "exec", "arguments": "{}"},
