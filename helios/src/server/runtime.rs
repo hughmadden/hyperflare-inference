@@ -2922,9 +2922,12 @@ impl<'a> Worker<'a> {
             if pending.is_empty() {
                 break;
             }
+            let elapsed = started.elapsed();
+            if elapsed >= self.drain_store_timeout {
+                break;
+            }
             if !made_progress {
-                let elapsed = started.elapsed();
-                if stats.outbound_in_flight == 0 || elapsed >= self.drain_store_timeout {
+                if stats.outbound_in_flight == 0 {
                     break;
                 }
                 let remaining = self.drain_store_timeout.saturating_sub(elapsed);

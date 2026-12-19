@@ -72,16 +72,16 @@ fn t016_shutdown_copyout_flush_respects_drain_deadline_while_events_arrive() {
     let (_sender, receiver) = mpsc::channel();
     let mut worker = fixture.worker(receiver);
     worker.drain_store_timeout = Duration::from_millis(20);
-    let checkpoint = super::unpinned_checkpoint(&mut worker, 7, 64);
-    assert!(
-        worker.scheduler.publication(checkpoint).is_some(),
-        "test requires a pending publication"
-    );
     let store_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     worker.attach_store(Some(Box::new(EventSpewingStore {
         started: Instant::now(),
         store_calls: store_calls.clone(),
     })));
+    let checkpoint = super::unpinned_checkpoint(&mut worker, 7, 64);
+    assert!(
+        worker.scheduler.publication(checkpoint).is_some(),
+        "test requires a pending publication"
+    );
     let started = Instant::now();
     worker.flush_deferred_active_copyouts_for_shutdown();
     let elapsed = started.elapsed();
