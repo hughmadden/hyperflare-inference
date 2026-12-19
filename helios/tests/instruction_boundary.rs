@@ -243,7 +243,7 @@ fn exact_short_instruction_boundary_survives_changed_user_content() {
 
 #[test]
 #[ignore = "requires FLARE_TEST_SNAPSHOT pointing to the pinned Qwen checkpoint"]
-fn tool_instructions_are_rendered_without_explicit_system_and_disable_with_none() {
+fn tool_instructions_are_rendered_without_explicit_system_and_kept_with_none() {
     let fixture = Fixture::load(Map::new());
     let messages = json!([{"role":"user","content":"Weather in Oslo?"}]);
     let options =
@@ -273,6 +273,10 @@ fn tool_instructions_are_rendered_without_explicit_system_and_disable_with_none(
             .unwrap()
             .contains("\"name\": \"weather\"")
     );
+    let automatic = fixture.prepare(
+        messages.clone(),
+        json!({"enable_thinking":false,"tools":[tool("weather")],"add_generation_prompt":true}),
+    );
     let request = json!({"model":fixture.config.model_id,"messages":messages,"tools":[tool("weather")],"tool_choice":"none","enable_thinking":false});
     let disabled = prepare_request(
         &fixture.frontend,
@@ -282,8 +286,10 @@ fn tool_instructions_are_rendered_without_explicit_system_and_disable_with_none(
         request,
     )
     .unwrap();
-    assert!(disabled.prompt.message_boundaries.is_empty());
-    assert!(!disabled.rendered_prompt.contains("# Tools"));
+    assert_eq!(disabled.rendered_prompt, automatic.rendered_prompt);
+    assert_eq!(disabled.prompt.tokens, automatic.prompt.tokens);
+    assert_eq!(disabled.prompt.message_boundaries, automatic.prompt.message_boundaries);
+    assert!(disabled.output.content.tools.is_empty());
 }
 
 #[test]

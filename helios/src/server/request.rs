@@ -290,6 +290,15 @@ pub(super) fn prepare_validated_inference_with_prefix(
         (frontend.render_chat(&normalized, &options)?, String::new(), None)
     };
     let images = describe_images(&rendered.image_sources, processor, input_store)?;
+    let output_options;
+    let output_options = if request.tool_choice == ToolChoice::None {
+        let mut map = options.clone();
+        map.insert("tools".into(), Value::Array(Vec::new()));
+        output_options = map;
+        &output_options
+    } else {
+        &options
+    };
     let mut output = if raw.is_some() {
         None
     } else {
@@ -298,7 +307,7 @@ pub(super) fn prepare_validated_inference_with_prefix(
             frontend,
             &rendered,
             &normalized,
-            &options,
+            output_options,
             structured,
             compiler.delimiters(),
         )?)
@@ -645,8 +654,7 @@ pub(super) fn template_inputs<'a>(
         options.insert("response_format".into(), "json_object".into());
     }
     let tool_choice = match request.tool_choice {
-        ToolChoice::Auto => None,
-        ToolChoice::None => Some("none"),
+        ToolChoice::Auto | ToolChoice::None => None,
         ToolChoice::Required => Some("required"),
         ToolChoice::Named(_) => Some("auto"),
     };
@@ -670,9 +678,7 @@ pub(super) fn template_inputs<'a>(
         }
     }
 
-    if request.tool_choice == ToolChoice::None {
-        options.insert("tools".into(), Value::Array(vec![]));
-    } else if !request.tools.is_empty() {
+    if !request.tools.is_empty() {
         options.insert("tools".into(), Value::Array(request.tools.iter().filter(|tool| {
             match &request.tool_choice {
                 ToolChoice::Named(name) => tool.native_name() == *name,

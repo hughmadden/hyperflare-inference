@@ -179,7 +179,7 @@ fn boundary_effort_options(encoder: PromptEncoder) -> Vec<Value> {
 }
 
 #[test]
-fn named_selection_only_filters_tools_and_none_restores_a_text_turn() {
+fn named_selection_filters_tools_and_none_keeps_tools_rendered() {
     for encoder in [PromptEncoder::Jinja, PromptEncoder::DeepseekV4, PromptEncoder::DeepseekV41] {
         let fixture = Fixture::new(encoder);
         let tools = json!([
@@ -211,9 +211,12 @@ fn named_selection_only_filters_tools_and_none_restores_a_text_turn() {
             {"role":"assistant","tool_calls":[{"id":"chosen","type":"function","function":{"name":"lookup","arguments":"{\"query\":\"x\"}"}}]},
             {"role":"tool","tool_call_id":"chosen","content":"42"}
         ]);
+        let automatic = fixture.prepare(json!({"messages":followup,"tools":tools,"tool_choice":"auto"})).unwrap();
         let none = fixture.prepare(json!({"messages":followup,"tools":tools,"tool_choice":"none"})).unwrap();
         let empty = fixture.prepare(json!({"messages":followup,"tools":[],"tool_choice":"none"})).unwrap();
-        assert_eq!(none.rendered_prompt, empty.rendered_prompt);
+        assert_eq!(none.rendered_prompt, automatic.rendered_prompt, "{encoder:?}");
+        assert_eq!(none.prompt.tokens, automatic.prompt.tokens, "{encoder:?}");
+        assert_ne!(none.rendered_prompt, empty.rendered_prompt, "{encoder:?}");
         assert!(none.output.content.tools.is_empty());
         assert!(none.prompt.grammar.is_none());
     }
