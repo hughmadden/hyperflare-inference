@@ -351,6 +351,11 @@ impl LiveRequest {
         self.paused_for_park
     }
 
+    #[cfg(test)]
+    pub(crate) fn campaign_reserved_pages(&self) -> &[PageId] {
+        &self.reserved_pages
+    }
+
     pub fn checkpoint_accounting(&self) -> CheckpointAccounting {
         self.checkpoints.clone()
     }
@@ -4849,3 +4854,6 @@ mod lifecycle_tests;
 
 #[cfg(test)]
 mod speculative_lifecycle_tests;
+
+#[cfg(test)]
+mod campaign_tests;

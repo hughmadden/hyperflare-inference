@@ -12,6 +12,9 @@ use crate::{
 };
 use std::sync::{Arc, Mutex, mpsc};
 
+#[path = "campaign_sharded_tests.rs"]
+mod campaign_sharded_tests;
+
 #[test]
 fn service_shutdown_does_not_join_a_thread_that_has_not_finished() {
     let (release, blocked) = mpsc::channel();
@@ -582,4 +585,5 @@ fn sharded_pool_with_compression_prepares_at_startup_while_memory_stays_rejected
             "unexpected error: {err}"
         );
     }
+
 }

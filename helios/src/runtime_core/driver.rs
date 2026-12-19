@@ -494,6 +494,10 @@ driver! {
     error_string: "cuGetErrorString"(c_int, *mut *const c_char);
 }
 
+#[cfg(test)]
+#[path = "driver_campaign_stub.rs"]
+pub(crate) mod driver_campaign_stub;
+
 impl Driver {
     /// Enumerate visible devices in CUDA ordinal order without creating a context.
     pub fn visible_device_uuids(&self) -> Result<Vec<[u8; 16]>> {

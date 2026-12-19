@@ -1794,4 +1794,7 @@ mod tests {
         assert_eq!(budget.checkpoint_pressure(), 0);
         assert!(budget.reserve_input(limit));
     }
+
+    #[path = "../../campaign_input_tests.rs"]
+    mod campaign_input_tests;
 }

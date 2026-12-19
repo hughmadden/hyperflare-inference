@@ -1088,6 +1088,9 @@ fn free_space(path: &std::path::Path) -> Result<u64> {
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod campaign_offload_tests;
+
 pub const HOST_SERVICE_HEADROOM_BYTES: u64 = 2 << 30;
 pub const HOST_SYSTEM_SHARE: u64 = 20;
 

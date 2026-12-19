@@ -1,0 +1,173 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+//! Campaign API-A runtime stop-string regression: client stop strings must not
+//! terminate a thinking response while the matching text is still inside the
+//! reasoning channel.
+
+use super::*;
+
+struct StopRun {
+    delivered: Vec<u32>,
+    finished: Option<(u32, &'static str, crate::output::Termination, Option<String>)>,
+    consumed: usize,
+}
+
+fn run_stop_stream(fixture: &Fixture, tokens: &[u32], stops: &[&str]) -> StopRun {
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, mut generation) = fixture.incoming(vec![0], (tokens.len() + 8) as u32);
+    incoming.prompt.stop_strings = stops.iter().map(|stop| (*stop).to_owned()).collect();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    let mut worker = fixture.worker(receiver);
+    assert_eq!(
+        worker.admit().unwrap(),
+        std::ops::ControlFlow::Continue(true)
+    );
+
+    let mut sequence = 0u64;
+    let mut next = 0usize;
+    for _ in 0..(tokens.len() + 64) {
+        if worker.active.iter().all(Option::is_none) {
+            break;
+        }
+        let step = worker
+            .plan()
+            .unwrap()
+            .0
+            .expect("stream worker must make progress");
+        sequence += 1;
+        worker.reserve_and_pack(&step, Fence(sequence)).unwrap();
+        let lane = &step.lanes[0];
+        let live = worker.scheduler.request(lane.request).unwrap();
+        let generates = matches!(step.kind, GraphKind::Decode | GraphKind::Resume)
+            || (step.kind == GraphKind::Prefill
+                && lane.start_position + lane.tokens as u64 == live.prompt_tokens as u64);
+        let token = if generates {
+            let token = tokens
+                .get(next)
+                .copied()
+                .expect("supplied token stream ended before the request finished");
+            next += 1;
+            Some(token)
+        } else {
+            None
+        };
+        let mut frame = completion(&worker, &step, sequence, token);
+        if token.is_some_and(|token| worker.config.eos_token_ids.contains(&token))
+            && !worker.active[lane.request.slot as usize]
+                .as_ref()
+                .unwrap()
+                .incoming
+                .prompt
+                .ignore_eos
+        {
+            frame.records[lane.request.slot as usize].status = 2;
+        }
+        worker.complete(step.kind, frame).unwrap();
+        worker.publish().unwrap();
+    }
+    assert!(
+        worker.active.iter().all(Option::is_none),
+        "request did not terminate after {} generated tokens",
+        next
+    );
+
+    let mut delivered = Vec::new();
+    let mut finished = None;
+    while let Ok(event) = generation.events.try_recv() {
+        match event {
+            GenerationEvent::Protocol(pieces) => {
+                for piece in pieces {
+                    if let crate::output::Piece::Token(token) = piece {
+                        delivered.push(token);
+                    }
+                }
+            }
+            GenerationEvent::Token(token) => delivered.push(token),
+            GenerationEvent::Finished {
+                generated_tokens,
+                reason,
+                termination,
+                stop_sequence,
+                ..
+            } => {
+                finished = Some((generated_tokens, reason, termination, stop_sequence));
+            }
+            GenerationEvent::ObservedToken { .. } | GenerationEvent::LogprobToken(_) => {}
+            other => panic!("unexpected generation event: {other:?}"),
+        }
+    }
+    StopRun {
+        delivered,
+        finished,
+        consumed: next,
+    }
+}
+
+#[test]
+fn t035_client_stop_strings_ignore_reasoning_until_visible_content() {
+    let fixture = Fixture::reasoning();
+    let token = |name: &str| fixture.frontend.tokenizer().token_to_id(name).unwrap();
+    let (a, b, c, d) = (token("a"), token("b"), token("c"), token("d"));
+    let think_end = token("</think>");
+    let eos = token("<eos>");
+
+    // Reasoning text "abc" contains the stop string "bc"; visible content "d"
+    // does not. The stop must not terminate the response inside reasoning.
+    let reasoning_only = run_stop_stream(
+        &fixture,
+        &[a, b, c, think_end, d, eos],
+        &["bc"],
+    );
+    let (generated, _, termination, stop_sequence) = reasoning_only
+        .finished
+        .as_ref()
+        .expect("first stream must emit a terminal event");
+    assert_ne!(
+        *termination,
+        crate::output::Termination::UserStop,
+        "stop string inside reasoning terminated generation (generated={generated}, consumed={}, stop={stop_sequence:?})",
+        reasoning_only.consumed
+    );
+    assert_eq!(
+        *stop_sequence, None,
+        "stop_sequence must not report a reasoning-only match"
+    );
+    assert!(
+        reasoning_only.delivered.contains(&think_end),
+        "reasoning close token was never delivered; delivered={:?}",
+        reasoning_only.delivered
+    );
+    assert!(
+        reasoning_only.delivered.contains(&d),
+        "visible content after reasoning was never delivered; delivered={:?}",
+        reasoning_only.delivered
+    );
+
+    // The same stop string appearing in visible content after the reasoning
+    // close marker still terminates at the visible occurrence, not earlier.
+    let visible_match = run_stop_stream(
+        &fixture,
+        &[a, b, c, think_end, b, c, eos],
+        &["bc"],
+    );
+    let (generated, _, termination, stop_sequence) = visible_match
+        .finished
+        .as_ref()
+        .expect("second stream must emit a terminal event");
+    assert_eq!(
+        *termination,
+        crate::output::Termination::UserStop,
+        "visible stop string after reasoning did not stop generation"
+    );
+    assert_eq!(stop_sequence.as_deref(), Some("bc"));
+    assert!(
+        *generated >= 6,
+        "stop matched inside reasoning before reaching visible content: generated={generated}, consumed={}, delivered={:?}",
+        visible_match.consumed,
+        visible_match.delivered
+    );
+}

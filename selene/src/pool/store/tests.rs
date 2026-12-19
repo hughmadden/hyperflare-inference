@@ -2118,3 +2118,6 @@ fn can_fetch_delegates_local_hits_and_allows_planned_pool_hits() {
     rig.local.0.lock().unwrap().fetch_busy = true;
     assert!(rig.store.can_fetch(&pool_hit));
 }
+
+#[path = "campaign_store_tests.rs"]
+mod campaign_store_tests;

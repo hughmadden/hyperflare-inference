@@ -11,6 +11,8 @@ pub(crate) use archive::legacy_envelope_digest;
 mod cache_memory;
 #[cfg(test)]
 mod cooperative_tests;
+#[cfg(test)]
+mod campaign_stack_tests;
 mod describe;
 pub use describe::InspectionOptions;
 pub mod address_space;

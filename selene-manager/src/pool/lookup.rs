@@ -446,4 +446,7 @@ mod tests {
         assert_eq!(candidate.level, v2::Level::HostNvme as i32);
         assert_eq!(candidate.tier, v2::Tier::Dram as i32);
     }
+
+    #[path = "../../campaign_lookup_tests.rs"]
+    mod campaign_lookup_tests;
 }

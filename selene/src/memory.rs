@@ -11836,4 +11836,7 @@ mod tests {
         core.index.assert_evict_heaps_consistent();
         assert_clean_slots(&core);
     }
+
+    #[path = "../../campaign_memory_tests.rs"]
+    mod campaign_memory_tests;
 }

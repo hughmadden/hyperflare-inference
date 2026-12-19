@@ -86,3 +86,8 @@ pub(super) struct Decoded {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod campaign_api_b;
+#[cfg(test)]
+mod campaign_api_a;

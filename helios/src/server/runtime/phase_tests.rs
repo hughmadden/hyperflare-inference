@@ -24,6 +24,10 @@ mod capture_pressure_tests;
 mod response_lifecycle_tests;
 #[path = "responses_websocket_tests.rs"]
 mod responses_websocket_tests;
+#[path = "campaign_api_a_tests.rs"]
+mod campaign_api_a;
+#[path = "../campaign_selene_tests.rs"]
+mod campaign_selene_tests;
 
 struct Fixture {
     config: ModelConfig,
@@ -20369,4 +20373,5 @@ fn copy_gate_active_deferral_worker_run_flushes_immediately_on_idle_without_new_
         });
         drop(sender);
     }
+
 }

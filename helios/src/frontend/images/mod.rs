@@ -8,6 +8,8 @@
 
 #[cfg(test)]
 mod decoding_tests;
+#[cfg(test)]
+mod campaign_api_a;
 mod deepseek4;
 mod deepseek_row_major;
 #[cfg(feature = "server")]

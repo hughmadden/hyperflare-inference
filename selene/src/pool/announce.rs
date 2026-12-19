@@ -375,4 +375,7 @@ mod tests {
         // The entry was in the snapshot and its eviction arrives after it.
         assert_eq!(before.entries.len(), 1);
     }
+
+    #[path = "../../campaign_announce_tests.rs"]
+    mod campaign_announce_tests;
 }

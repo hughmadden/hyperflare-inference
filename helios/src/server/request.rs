@@ -1451,3 +1451,7 @@ mod tml_tests;
 #[cfg(test)]
 #[path = "request/clamp_tests.rs"]
 mod clamp_tests;
+
+#[cfg(test)]
+#[path = "request/campaign_api_a.rs"]
+mod campaign_api_a;

@@ -13084,4 +13084,7 @@ mod tests {
         drop(store);
         fs::remove_dir_all(directory).unwrap();
     }
+
+    #[path = "../../campaign_composite_tests.rs"]
+    mod campaign_composite_tests;
 }

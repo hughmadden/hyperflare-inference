@@ -4434,4 +4434,7 @@ mod tests {
             "selene: warning: quarantine channel transfer 999: RDMA teardown failed; transfer quarantined"
         );
     }
+
+    #[path = "../../campaign_claims_tests.rs"]
+    mod campaign_claims_tests;
 }

@@ -11359,4 +11359,7 @@ mod tests {
         drop(store);
         let _ = fs::remove_dir_all(directory);
     }
+
+    #[path = "../../campaign_disk_store_tests.rs"]
+    mod campaign_disk_store_tests;
 }
