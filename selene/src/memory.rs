@@ -837,20 +837,16 @@ impl Core {
         Ok(Some(record))
     }
 
-    fn allocate_slots(&mut self, needed: usize, row: bool) -> Option<Vec<Slot>> {
-        if needed == 0 {
-            return Some(Vec::new());
-        }
-        if !self.fits(needed) {
-            return None;
-        }
-        if self.free_retention_slots() < needed {
-            self.thin_rows_for(needed);
-        }
-        if self.spill && self.retire_for(self.shortfall(needed)) {
-            return None;
-        }
-        while self.pool.free_slots() < needed.saturating_add(self.pool.intake_slots()) {
+    /// Pick the next local eviction candidate. Normally only durable records
+    /// already eligible for local eviction are considered; when retirement has
+    /// saturated local retention, fall back to evicting cold durable leaves
+    /// (abandoning retirement holds not yet handed downstream if necessary).
+    fn select_eviction_candidate(
+        &mut self,
+        row: bool,
+        allow_unpersisted: bool,
+    ) -> Option<crate::shared::index::GdsfSelection> {
+        let selection = {
             let spill = self.spill;
             let announced = &self.announced;
             let persisted_in_pool = &self.persisted_in_pool;
@@ -875,7 +871,7 @@ impl Core {
                     });
                 !(node.location.durable && !needs_spill)
             };
-            let Some(selection) = self.index.select_gdsf(
+            self.index.select_gdsf(
                 row,
                 |node| {
                     debug_assert_eq!(
@@ -902,12 +898,95 @@ impl Core {
                                 && node.location.capture_role == crate::CaptureRole::Endpoint))
                 },
                 &keep_ancestor,
-            ) else {
+            )
+        };
+        if selection.is_some() || !allow_unpersisted {
+            return selection;
+        }
+        loop {
+            if let Some(key) = self
+                .index
+                .candidate(false, |node| node.location.durable && node.children() == 0)
+            {
+                let reclaimed_units = self.index[&key].evict_units();
+                return Some(crate::shared::index::GdsfSelection {
+                    key,
+                    is_compaction: false,
+                    priority: None,
+                    reclaimed_units,
+                });
+            }
+            if !self.abandon_pending_retirement() {
+                return None;
+            }
+        }
+    }
+
+    fn abandon_pending_retirement(&mut self) -> bool {
+        let Some(index) = self
+            .retiring
+            .iter()
+            .position(|retiring| self.held.contains_key(&retiring.key))
+        else {
+            return false;
+        };
+        let key = self.retiring.remove(index).key;
+        if self.held.remove(&key).is_none() {
+            return false;
+        }
+        let _ = self.unpin_record(&key);
+        self.stats.progress += 1;
+        true
+    }
+
+    fn allocate_slots(&mut self, needed: usize, row: bool) -> Option<Vec<Slot>> {
+        if needed == 0 {
+            return Some(Vec::new());
+        }
+        if !self.fits(needed) {
+            return None;
+        }
+        if self.free_retention_slots() < needed {
+            self.thin_rows_for(needed);
+        }
+        let mut allow_unpersisted = self.retirement_saturated();
+        if self.spill && self.retire_for(self.shortfall(needed)) {
+            allow_unpersisted = self.retirement_saturated();
+            if !allow_unpersisted {
+                return None;
+            }
+        }
+        while self.pool.free_slots() < needed.saturating_add(self.pool.intake_slots()) {
+            let Some(selection) = self.select_eviction_candidate(row, allow_unpersisted) else {
                 return None;
             };
             let candidate = selection.key;
             if !selection.is_compaction {
                 self.record_epoch = self.record_epoch.wrapping_add(1);
+                let spill = self.spill;
+                let announced = &self.announced;
+                let persisted_in_pool = &self.persisted_in_pool;
+                let pool_coverage = &self.pool_coverage;
+                let layout = &self.layout;
+                let policy = self.pool_spill_policy;
+                let keep_ancestor = |node: &crate::shared::index::Node<MemoryRecord>| {
+                    let can_persist = pool_coverage
+                        .get(&node.key)
+                        .map_or(node.parent.is_some() || node.row, |cov| {
+                            cov.has_row_ancestor
+                        });
+                    let needs_spill = spill
+                        && announced.contains(&node.key)
+                        && !persisted_in_pool.contains_key(&node.key)
+                        && can_persist
+                        && policy.is_none_or(|p| {
+                            p.standalone_profitable(
+                                memory_pool_chain_bytes(layout, node),
+                                node.prefill_saved_ns,
+                            )
+                        });
+                    !(node.location.durable && !needs_spill)
+                };
                 let Ok(nodes) = self.index.remove_evicted(&selection, keep_ancestor) else {
                     return None;
                 };
@@ -1146,8 +1225,47 @@ impl Core {
         }
     }
 
+    /// Total slots pinned across all held retirement tips and their ancestor chains.
+    fn retirement_pinned_slots(&self) -> usize {
+        if self.held.is_empty() {
+            return 0;
+        }
+        let mut path = HashSet::new();
+        for tip in self.held.keys() {
+            let mut cursor = Some(*tip);
+            while let Some(key) = cursor {
+                if !path.insert(key) {
+                    break;
+                }
+                cursor = self.index[&key].parent;
+            }
+        }
+        path.iter()
+            .map(|key| self.index[key].location.slots())
+            .sum()
+    }
+
+    /// True when warm L1 retirement holds saturate local retention capacity
+    /// (`MOVES_MAX`, or >=80% of slots with at least two holds). Prevents a
+    /// backed-up downstream pool from pinning local DRAM and starving admission.
+    fn retirement_saturated(&self) -> bool {
+        if self.pass_through || self.held.is_empty() {
+            return false;
+        }
+        if self.held.len() >= crate::pool::cascade::MOVES_MAX {
+            return true;
+        }
+        let retention_cap = self
+            .pool
+            .slot_count()
+            .saturating_sub(self.pool.intake_slots());
+        self.held.len() >= 2
+            && self.retirement_pinned_slots().saturating_mul(5)
+                >= retention_cap.saturating_mul(4)
+    }
+
     /// Hold bounded cold leaves until they cover the missing slots.
-    /// A full tier waits while any such records remain held.
+    /// A full tier waits while any such records remain held, unless retirement is saturated.
     fn retire_for(&mut self, need_slots: usize) -> bool {
         if need_slots == 0 {
             return false;
@@ -1157,7 +1275,10 @@ impl Core {
         }
         let mut slots: usize = self.held.values().sum();
         for _ in 0..crate::pool::cascade::MOVES_MAX {
-            if slots >= need_slots || self.held.len() >= crate::pool::cascade::MOVES_MAX {
+            if slots >= need_slots
+                || self.held.len() >= crate::pool::cascade::MOVES_MAX
+                || self.retirement_saturated()
+            {
                 break;
             }
             let Some(key) = self.index.candidate(false, |node| {
@@ -2290,7 +2411,37 @@ impl Core {
                 return true;
             }
             // In `allocate_slots`, `if self.spill && self.retire_for(...) { return None; }`
-            // returns early whenever `!self.held.is_empty()`, before local eviction/compaction.
+            // returns early whenever `!self.held.is_empty()`, before local eviction/compaction,
+            // unless retirement saturation opens the cold-leaf fallback.
+            if self.retirement_saturated() {
+                let mut fallback_slots = 0usize;
+                for node in self.index.nodes() {
+                    if node.ready
+                        && !node.pinned()
+                        && node.location.durable
+                        && node.children() == 0
+                        && !self.locally_evictable(node)
+                    {
+                        fallback_slots = fallback_slots.saturating_add(node.location.slots());
+                    }
+                }
+                for retiring in &self.retiring {
+                    if !self.held.contains_key(&retiring.key) {
+                        continue;
+                    }
+                    if let Some(node) = self.index.node(&retiring.key)
+                        && node.ready
+                        && node.location.durable
+                        && node.children() == 0
+                    {
+                        fallback_slots = fallback_slots.saturating_add(node.location.slots());
+                    }
+                }
+                let available = reclaimable.saturating_add(fallback_slots);
+                if available >= short {
+                    return true;
+                }
+            }
             if !self.held.is_empty() {
                 return false;
             }
@@ -10118,8 +10269,8 @@ mod tests {
         let huge_h = history((huge_need as u64 - 1) * PT, 997);
         let huge = published(&huge_h, (huge_need as u64 - 1) * PT, None, 220, 202);
         assert!(
-            !core.can_retry_slabs(&huge),
-            "can_retry_slabs must return false when held.len() == MOVES_MAX"
+            core.can_retry_slabs(&huge),
+            "saturated retirement opens cold-leaf fallback so can_retry_slabs stays live"
         );
 
         // Completing a retirement advances progress and re-opens the retry gate.
@@ -10452,11 +10603,10 @@ mod tests {
     fn can_retry_slabs_wakes_false_to_true_on_policy_change_and_drain_and_3child_fork() {
         use crate::store::TierStore;
 
-        // 1. Policy false -> true wakeup: fill pool with `MOVES_MAX + 2` announced profitable
-        //    leaves, saturate `held` at `MOVES_MAX`, so `can_retry_slabs` is `false`. Then
-        //    tighten `PoolSpillPolicy` so the 2 idle unheld leaves become unprofitable (locally
-        //    evictable -> 4 clean slots), advancing progress and flipping `can_retry_slabs`
-        //    from `false` -> `true` so `store()` immediately accepts!
+        // 1. Saturated retirement keeps `can_retry_slabs` live via the unheld cold-leaf
+        //    fallback even with 0 reclaimable slots. Then tighten `PoolSpillPolicy` so the
+        //    2 idle unheld leaves become unprofitable (locally evictable -> 4 clean slots),
+        //    advancing progress so `store()` immediately accepts.
         let moves_max = crate::pool::cascade::MOVES_MAX;
         let leaf_count = moves_max + 2;
         let mut core = Core::new(
@@ -10480,8 +10630,8 @@ mod tests {
         let incoming_h = history(3 * PT, 399);
         let incoming = published(&incoming_h, 3 * PT, None, 200, 200); // needs 4 slots
         assert!(
-            !core.can_retry_slabs(&incoming),
-            "MOVES_MAX held moves with 0 reclaimable slots must gate incoming publication"
+            core.can_retry_slabs(&incoming),
+            "saturated MOVES_MAX retirement opens cold-leaf fallback so incoming publication stays live"
         );
         let prog_before = core.stats().progress;
         core.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
@@ -10965,8 +11115,11 @@ mod tests {
         announce_all(&mut toggle_core);
         assert!(toggle_core.retire_for(6)); // holds both leaves (`t1` + `t2`)
         let h_t_in = history(2 * PT, 562);
-        let t_in = published(&h_t_in, 2 * PT, None, 20, 3); // 3 slots -> gated while held covers short
-        assert!(!toggle_core.can_retry_slabs(&t_in));
+        let t_in = published(&h_t_in, 2 * PT, None, 20, 3); // 3 slots
+        assert!(
+            toggle_core.can_retry_slabs(&t_in),
+            "saturated retirement holds stay abandonable so cold-leaf fallback keeps retry live"
+        );
         let prog_noop = toggle_core.stats().progress;
         toggle_core.set_spill(true);
         assert_eq!(toggle_core.stats().progress, prog_noop);
