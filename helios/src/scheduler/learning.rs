@@ -39,25 +39,58 @@ impl RequestScheduler {
             })
         };
         let ordinary_widths = widths(ordinary, false);
-        candidates[..count].iter().copied()
-            .filter(|candidate| candidate.rate.duration_ns != 0 && candidate.rate.compare(ordinary.rate).is_gt())
-            .map(|candidate| (candidate, widths(candidate, true)))
-            .filter(|(candidate, widths)| bits(candidate.mask).any(|slot| {
+        let eligible_probe = |candidate: Candidate, widths: &[usize; REQUEST_LANES]| {
+            bits(candidate.mask).any(|slot| {
                 let request = self.slots[slot].request.as_ref().unwrap();
                 let width = widths[slot];
                 width > ordinary_widths[slot]
                     && request.max_new_tokens - request.generated_tokens > width as u32
                     && self.limits.max_sequence_tokens - request.scheduled_consumed as usize > width
-            })).max_by(|(a, a_widths), (b, b_widths)| {
-            let gain = |candidate: &Candidate| (candidate.rate.score - ordinary.rate.score) / candidate.rate.duration_ns as f64;
-            let information = |candidate: &Candidate, widths: &[usize; REQUEST_LANES]| bits(candidate.mask).flat_map(|slot| {
-                (ordinary_widths[slot] - 1..widths[slot] - 1)
-                    .map(move |depth| self.speculative_information(self.slots[slot].request.as_ref().unwrap(), depth))
-            }).fold(f64::INFINITY, f64::min);
-            gain(a).total_cmp(&gain(b))
-                .then_with(|| information(b, b_widths).total_cmp(&information(a, a_widths)))
-                .then(b.rate.duration_ns.cmp(&a.rate.duration_ns))
-                .then(b.batch.cmp(&a.batch)).then(b.capacity.cmp(&a.capacity)).then(b.mask.cmp(&a.mask))
-        }).map(|(candidate, _)| candidate)
+            })
+        };
+        let ucb = candidates[..count].iter().copied()
+            .filter(|candidate| {
+                candidate.rate.duration_ns != 0
+                    && candidate.rate.compare(ordinary.rate).is_gt()
+            })
+            .map(|candidate| (candidate, widths(candidate, true)))
+            .filter(|(candidate, widths)| eligible_probe(*candidate, widths))
+            .max_by(|(a, a_widths), (b, b_widths)| {
+                let gain = |candidate: &Candidate| (candidate.rate.score - ordinary.rate.score) / candidate.rate.duration_ns as f64;
+                let information = |candidate: &Candidate, widths: &[usize; REQUEST_LANES]| bits(candidate.mask).flat_map(|slot| {
+                    (ordinary_widths[slot] - 1..widths[slot] - 1)
+                        .map(move |depth| self.speculative_information(self.slots[slot].request.as_ref().unwrap(), depth))
+                }).fold(f64::INFINITY, f64::min);
+                gain(a).total_cmp(&gain(b))
+                    .then_with(|| information(b, b_widths).total_cmp(&information(a, a_widths)))
+                    .then(b.rate.duration_ns.cmp(&a.rate.duration_ns))
+                    .then(b.batch.cmp(&a.batch)).then(b.capacity.cmp(&a.capacity)).then(b.mask.cmp(&a.mask))
+            }).map(|(candidate, _)| candidate);
+        if ucb.is_some() || ordinary.kind != GraphKind::Speculative || ordinary.draft_tokens != 0 {
+            return ucb;
+        }
+        // Width-one ordinary rounds produce zero draft observations, so stale high-information
+        // failure history can keep UCB below ordinary.rate for hundreds of tokens. Once the
+        // funded acceptance budget is ready, allow the highest-optimistic-value-rate measured
+        // speculative width (> 1) for the same cohort to probe draft survival without exceeding
+        // the 1% acceptance budget.
+        candidates[..count].iter().copied()
+            .filter(|candidate| {
+                candidate.kind == GraphKind::Speculative
+                    && candidate.draft_tokens > 0
+                    && candidate.capacity > 1
+                    && candidate.rate.duration_ns != 0
+                    && candidate.mask == ordinary.mask
+            })
+            .map(|candidate| (candidate, widths(candidate, true)))
+            .filter(|(candidate, widths)| eligible_probe(*candidate, widths))
+            .max_by(|(a, _), (b, _)| {
+                a.rate
+                    .compare(b.rate)
+                    .then(a.capacity.cmp(&b.capacity))
+                    .then(a.packed_token_capacity.cmp(&b.packed_token_capacity))
+                    .then(b.batch.cmp(&a.batch))
+            })
+            .map(|(candidate, _)| candidate)
     }
 }

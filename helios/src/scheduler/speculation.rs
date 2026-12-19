@@ -43,6 +43,9 @@ pub fn validate_widths(widths: &[usize]) -> Result<()> {
     Ok(())
 }
 
+const PREFIX_ESTIMATE_HALF_LIFE: f64 = 32.0;
+const PREFIX_ESTIMATE_MAX_WEIGHT: f64 = 40.0;
+
 /// A bounded observation mean whose information ages as the request advances.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PrefixEstimate {
@@ -56,7 +59,9 @@ impl PrefixEstimate {
     }
 
     pub fn weight_at(&self, generated: u32) -> f64 {
-        self.weight * (-f64::from(generated.saturating_sub(self.observed_at)) / 128.0).exp2()
+        self.weight
+            * (-f64::from(generated.saturating_sub(self.observed_at)) / PREFIX_ESTIMATE_HALF_LIFE)
+                .exp2()
     }
 
     pub fn mean(&self) -> f64 { self.mean }
@@ -75,7 +80,7 @@ impl PrefixEstimate {
         if sample_weight <= 1e-6 {
             return;
         }
-        self.weight = (self.weight_at(generated) + sample_weight).min(128.0);
+        self.weight = (self.weight_at(generated) + sample_weight).min(PREFIX_ESTIMATE_MAX_WEIGHT);
         self.mean += sample_weight * (value - self.mean) / self.weight;
         self.observed_at = generated;
     }
@@ -129,9 +134,18 @@ impl AcceptanceProfile {
 
     pub(super) fn curve(&self, generated: u32, optimistic: bool) -> Vec<f64> {
         let mut survival = 1.0f64;
+        let mut cond_cap = 1.0f64;
         self.steps.iter().map(|step| {
-            let conditional = if optimistic { step.upper(generated) } else { step.mean() };
-            survival *= conditional.clamp(0.0, 1.0);
+            let mean = step.mean().clamp(0.0, 1.0);
+            let conditional = if optimistic {
+                // Bound deeper optimistic conditionals by shallower UCBs while flooring at the
+                // conditional mean so optimistic survival never drops below mean survival.
+                cond_cap = cond_cap.min(step.upper(generated));
+                cond_cap.max(mean)
+            } else {
+                mean
+            };
+            survival *= conditional;
             survival
         }).collect()
     }
