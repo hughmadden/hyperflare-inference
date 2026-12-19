@@ -1021,13 +1021,27 @@ impl CompositeStore {
         let mut to_promote = Vec::new();
         let mut direct_child = descendant;
         let mut below = descendant.consumed_tokens;
+        let mut steps = Vec::new();
         for &ancestor in offered {
             if ancestor.consumed_tokens <= parent_tokens {
+                if Some(ancestor) == parent && self.dram_only.contains(&ancestor) {
+                    steps.push(ancestor);
+                }
                 break;
             }
             if ancestor.consumed_tokens >= below {
                 continue;
             }
+            steps.push(ancestor);
+            below = ancestor.consumed_tokens;
+        }
+        if let Some(parent) = parent
+            && self.dram_only.contains(&parent)
+            && !steps.contains(&parent)
+        {
+            steps.push(parent);
+        }
+        for ancestor in steps {
             if self.dram_only.contains(&ancestor) {
                 let durable_parent_tokens = self.durable_disk_ancestor_tokens(ancestor);
                 let marginal_pages = (ancestor.consumed_tokens / page_tokens)
@@ -1055,7 +1069,6 @@ impl CompositeStore {
                 }
             }
             direct_child = ancestor;
-            below = ancestor.consumed_tokens;
         }
         for ancestor in to_promote {
             self.promote_dram_only(ancestor);
@@ -2376,6 +2389,12 @@ impl HostStore for CompositeStore {
             };
             return Ok(StoreOutcome::Retry(reason));
         }
+        if checkpoint.offered().any(|ancestor| {
+            self.outbound.contains_key(&ancestor) && !self.disk.index().contains(&ancestor)
+        }) {
+            self.stats.store_skipped += 1;
+            return Ok(StoreOutcome::Retry(StoreReason::Inflight));
+        }
         if self.dram_only.contains(&key) {
             if let Some(node) = self.disk.index().node(&key)
                 && self.resident(&key, node.tail_pages, !covered)
@@ -2432,9 +2451,17 @@ impl HostStore for CompositeStore {
             self.stats.store_skipped += 1;
             return Ok(StoreOutcome::Retry(StoreReason::Inflight));
         }
-        let (parent, tail) = self
-            .disk
-            .plan_record_slice_excluding(checkpoint, Some(&self.dram_only));
+        // An unprofitable child stays as a DRAM-only delta under a resident
+        // DRAM-only ancestor instead of duplicating the full ancestor chain;
+        // profitable children still plan a durable root until the parent is
+        // promoted to disk.
+        let exclude_dram_only = self
+            .spill_eligible_nvme(&key, checkpoint.parent(), true, checkpoint.prefill_saved_ns)
+            .0;
+        let (parent, tail) = self.disk.plan_record_slice_excluding(
+            checkpoint,
+            exclude_dram_only.then_some(&self.dram_only),
+        );
         let needed = if covered {
             0
         } else {
