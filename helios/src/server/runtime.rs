@@ -455,6 +455,7 @@ struct Incoming {
     host_lookup_outcome: Option<crate::offload::LookupOutcome>,
     pool_plan: Option<crate::scheduler::AdmissionPlan>,
     restore_wait: RestoreWait,
+    coalesce_wait: PrefixCoalesceWait,
     /// Device grammar-enforcement mode when `prompt.grammar` is present.
     /// `None` derives the initial mode from `prompt.grammar_reasoning`;
     /// `Some(true)` validates reasoning tokens on the host so speculation and
@@ -488,6 +489,33 @@ impl AdmissionBlock {
 enum HostAdmission {
     Admitted(RequestHandle, Option<crate::offload::LookupOutcome>),
     DeferredStoreInbound,
+}
+
+/// Bounded once-per-admission wait for an active in-flight prefill leader sharing
+/// a deep prefix boundary so concurrent followers attach zero-copy instead of
+/// running redundant prefills.
+#[derive(Default)]
+struct PrefixCoalesceWait {
+    leader: Option<crate::scheduler::PrefixLeader>,
+    deadline: Option<std::time::Instant>,
+    completed: bool,
+}
+
+impl PrefixCoalesceWait {
+    fn defer(&mut self, leader: crate::scheduler::PrefixLeader, budget: std::time::Duration) {
+        self.leader = Some(leader);
+        self.deadline = Some(std::time::Instant::now() + budget);
+    }
+
+    fn is_waiting(&self) -> bool {
+        self.leader.is_some()
+    }
+
+    fn finish(&mut self) {
+        self.leader = None;
+        self.deadline = None;
+        self.completed = true;
+    }
 }
 
 /// Capacity waiting is charged once per admission episode. Expiry wakes a blocked request
@@ -705,6 +733,53 @@ impl Incoming {
             self.restore_wait.retry_at = None;
             self.blocked = None;
         }
+    }
+
+    fn poll_coalesce_wait(&mut self, scheduler: &RequestScheduler, now: std::time::Instant) {
+        let Some(leader) = self.coalesce_wait.leader else {
+            return;
+        };
+        if self
+            .coalesce_wait
+            .deadline
+            .is_none_or(|deadline| now >= deadline)
+            || !scheduler.is_prefix_leader_active(leader)
+        {
+            self.coalesce_wait.finish();
+        }
+    }
+
+    fn awaits_coalesce(&self) -> bool {
+        self.coalesce_wait.is_waiting()
+    }
+
+    fn prefix_coalesce_budget(
+        &self,
+        scheduler: &RequestScheduler,
+        resident: u64,
+        matched: u64,
+        prefill_rate: f64,
+    ) -> std::time::Duration {
+        let policy = scheduler.policy();
+        if policy.prefix_coalesce_max_wait_ms == 0 {
+            return std::time::Duration::ZERO;
+        }
+        let saved = estimated_prefill_saved_ns(
+            scheduler,
+            self.prompt.tokens.len(),
+            resident,
+            matched,
+            self.prompt_scored < self.prompt_score_end,
+            &self.prompt.data.spans,
+            &conditioned_inputs_from_images(&self.prompt.conditioned_inputs),
+            prefill_rate,
+        ) as f64
+            * 1e-9;
+        let seconds = (policy.prefix_coalesce_wait_fraction * saved).clamp(
+            policy.prefix_coalesce_min_wait_ms as f64 / 1000.0,
+            policy.prefix_coalesce_max_wait_ms as f64 / 1000.0,
+        );
+        std::time::Duration::from_secs_f64(seconds)
     }
 
     fn awaits_pool(&self, now: std::time::Instant) -> bool {
@@ -2261,6 +2336,7 @@ impl ModelRuntime {
                 host_lookup_outcome: None,
                 pool_plan: None,
                 restore_wait: RestoreWait::default(),
+                coalesce_wait: PrefixCoalesceWait::default(),
                 grammar_reasoning_mode: None,
                 one_shot_mask: None,
             };
@@ -3613,7 +3689,7 @@ impl<'a> Worker<'a> {
             return std::time::Duration::from_micros(50);
         }
         let now = std::time::Instant::now();
-        if self
+        let mut wait = if self
             .pending
             .iter()
             .any(|incoming| incoming.awaits_pool(now))
@@ -3625,7 +3701,20 @@ impl<'a> Worker<'a> {
             std::time::Duration::from_micros(100)
         } else {
             std::time::Duration::from_millis(2)
+        };
+        if let Some(earliest_coalesce) = self
+            .pending
+            .iter()
+            .chain(self.parked.iter().map(|(incoming, _)| incoming))
+            .filter_map(|incoming| incoming.coalesce_wait.deadline)
+            .min()
+        {
+            let remaining = earliest_coalesce
+                .saturating_duration_since(now)
+                .max(std::time::Duration::from_micros(50));
+            wait = wait.min(remaining);
         }
+        wait
     }
 
     fn attach_store(&mut self, store: Option<Box<dyn flare_selene::HostStore>>) {
@@ -3922,6 +4011,7 @@ impl<'a> Worker<'a> {
                 }
                 incoming.poll_pool_lookup();
                 incoming.poll_restore_wait(now);
+                incoming.poll_coalesce_wait(&self.scheduler, now);
             }
             // Full scheduler stats would scan every cached checkpoint on each pass.
             let resources = (
@@ -3936,6 +4026,7 @@ impl<'a> Worker<'a> {
                     .blocked
                     .is_some_and(|block| block.is_blocked(resources))
                     && !incoming.awaits_pool(now)
+                    && !incoming.awaits_coalesce()
             };
             let parked = self
                 .parked
@@ -3984,6 +4075,37 @@ impl<'a> Worker<'a> {
             });
             let checkpoint_accounting = parked.as_ref().map(|parked| parked.checkpoint_accounting.clone());
             let speculative = !self.config.speculative_widths.is_empty();
+            if parked.is_none()
+                && incoming.blocked.is_none()
+                && incoming.restore_wait.started.is_none()
+                && !incoming.coalesce_wait.completed
+                && incoming.prompt_scored >= incoming.prompt_score_end
+                && self.scheduler.policy().prefix_coalesce_max_wait_ms > 0
+                && self.scheduler.has_inflight_prefill_leader()
+            {
+                let candidate = incoming.spec(speculative);
+                if let Ok(plan) = self
+                    .scheduler
+                    .plan_admission_with_core_parameters_and_salt(
+                        &candidate,
+                        &incoming.prompt.core_parameters,
+                        incoming.prompt.cache_salt(),
+                    )
+                    && let Some(leader) = self.scheduler.inflight_prefix_leader(&plan)
+                {
+                    let wait = incoming.prefix_coalesce_budget(
+                        &self.scheduler,
+                        plan.resident_tokens(),
+                        leader.matched_tokens,
+                        self.prefill_rate,
+                    );
+                    if !wait.is_zero() {
+                        incoming.coalesce_wait.defer(leader, wait);
+                        self.pending.insert(position, incoming);
+                        continue;
+                    }
+                }
+            }
             let spec = incoming.spec(speculative);
             let unmasked_reasoning = incoming.speculative_grammar_reasoning();
             let grammar_mask_active = incoming.prompt.grammar.is_some() && !unmasked_reasoning;
@@ -7526,6 +7648,7 @@ mod tests {
             host_lookup_outcome: None,
             pool_plan: None,
             restore_wait: RestoreWait::default(),
+            coalesce_wait: PrefixCoalesceWait::default(),
             grammar_reasoning_mode: None,
             one_shot_mask: None,
         };

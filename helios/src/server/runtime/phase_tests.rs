@@ -274,6 +274,7 @@ impl Fixture {
                 host_lookup_outcome: None,
                 pool_plan: None,
                 restore_wait: RestoreWait::default(),
+                coalesce_wait: PrefixCoalesceWait::default(),
                 grammar_reasoning_mode: None,
                 one_shot_mask: None,
             },

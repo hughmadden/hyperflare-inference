@@ -42,6 +42,12 @@ pub struct PolicyConfig {
     pub adaptive_verification_alpha: f64,
     pub checkpoint_extra_work_fraction: f64,
     pub coalescing_horizon_tokens: f64,
+    /// Fraction of estimated prefill time a follower waits for an in-flight leader checkpoint.
+    pub prefix_coalesce_wait_fraction: f64,
+    /// Minimum prefix-coalesce wait bound in milliseconds.
+    pub prefix_coalesce_min_wait_ms: u64,
+    /// Maximum prefix-coalesce wait bound in milliseconds (`0` disables prefix coalescing).
+    pub prefix_coalesce_max_wait_ms: u64,
 }
 
 impl Default for PolicyConfig {
@@ -58,11 +64,42 @@ impl Default for PolicyConfig {
             checkpoint_extra_work_fraction: 0.05,
             adaptive_verification_alpha: 1.0,
             coalescing_horizon_tokens: 64.0,
+            prefix_coalesce_wait_fraction: 1.5,
+            prefix_coalesce_min_wait_ms: 0,
+            prefix_coalesce_max_wait_ms: 0,
         }
     }
 }
 
 impl PolicyConfig {
+    /// Longest supported admission delay for a shared prefix checkpoint.
+    pub const PREFIX_COALESCE_WAIT_LIMIT_MS: u64 = 15_000;
+
+    pub(crate) fn validate_prefix_policy(&self) -> Result<()> {
+        if !self.prefix_coalesce_wait_fraction.is_finite()
+            || self.prefix_coalesce_wait_fraction < 0.0
+        {
+            return Err(
+                "scheduler_prefix_coalesce_wait_fraction must be finite and nonnegative".into(),
+            );
+        }
+        if self.prefix_coalesce_max_wait_ms > Self::PREFIX_COALESCE_WAIT_LIMIT_MS
+            || self.prefix_coalesce_min_wait_ms > Self::PREFIX_COALESCE_WAIT_LIMIT_MS
+        {
+            return Err(format!(
+                "prefix coalesce wait bounds cannot exceed {} ms",
+                Self::PREFIX_COALESCE_WAIT_LIMIT_MS
+            )
+            .into());
+        }
+        if self.prefix_coalesce_max_wait_ms != 0
+            && self.prefix_coalesce_min_wait_ms > self.prefix_coalesce_max_wait_ms
+        {
+            return Err("scheduler_prefix_coalesce_min_wait_ms exceeds the enabled maximum".into());
+        }
+        Ok(())
+    }
+
     /// Prefer token throughput with token-service fairness, without pricing
     /// the frequency of output bursts or their age separately.
     pub fn throughput() -> Self {
@@ -70,6 +107,7 @@ impl PolicyConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_prefix_policy()?;
         if !self.checkpoint_extra_work_fraction.is_finite()
             || !(0.0..=1.0).contains(&self.checkpoint_extra_work_fraction)
         {
@@ -1128,6 +1166,10 @@ impl RequestScheduler {
         }
         // Keep dominated candidates in the tail for funded cost-refresh probes.
         retained
+    }
+
+    pub(crate) fn policy(&self) -> &PolicyConfig {
+        &self.policy
     }
 
     pub fn configure_policy(&mut self, policy: PolicyConfig) -> Result<()> {
