@@ -794,6 +794,52 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
                 .clone(),
         );
     }
+    if protocol == Protocol::Chat {
+        let thinking = match body.get("thinking").filter(|v| !v.is_null()) {
+            None => None,
+            Some(Value::Bool(enabled)) => Some(*enabled),
+            Some(Value::Object(object)) => {
+                if object.get("budget_tokens").is_some_and(|v| !v.is_null()) {
+                    return Err(
+                        "thinking.budget_tokens is not supported on Chat Completions; use thinking_token_budget"
+                            .into(),
+                    );
+                }
+                Some(match object.get("type").and_then(Value::as_str) {
+                    Some("disabled") => false,
+                    Some("enabled" | "adaptive") => true,
+                    Some(_) => return Err("unsupported thinking mode".into()),
+                    None => {
+                        return Err(
+                            "thinking.type must be enabled, adaptive, or disabled".into(),
+                        );
+                    }
+                })
+            }
+            Some(_) => return Err("thinking must be a boolean or object".into()),
+        };
+        let reasoning_enabled = match body
+            .get("reasoning")
+            .filter(|v| v.is_object())
+            .and_then(|reasoning| reasoning.get("enabled"))
+            .filter(|v| !v.is_null())
+        {
+            None => None,
+            Some(Value::Bool(enabled)) => Some(*enabled),
+            Some(_) => return Err("reasoning.enabled must be boolean".into()),
+        };
+        if let (Some(thinking), Some(reasoning)) = (thinking, reasoning_enabled)
+            && thinking != reasoning
+        {
+            return Err("thinking and reasoning.enabled conflict".into());
+        }
+        if let Some(enabled) = thinking.or(reasoning_enabled) {
+            options
+                .template
+                .entry("enable_thinking".to_owned())
+                .or_insert(json!(enabled));
+        }
+    }
     Ok((options, text_format))
 }
 fn raw_prompts(value: &Value) -> Result<Vec<RawPrompt>> {
