@@ -9,7 +9,7 @@
 
 use super::{
     GrammarCompiler, MAX_GRAMMAR_BYTES, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, OutputEnvelope,
-    RequestGrammar, TextGrammar, validate_lark, validate_schema_nodes,
+    RequestGrammar, TextGrammar, rewrite_unsupported_regex, validate_lark, validate_schema_nodes,
 };
 use crate::{AdmissionError, Error, Result, model::contract::ToolParserKind};
 use llguidance::api::{GrammarWithLexer, TopLevelGrammar};
@@ -718,6 +718,8 @@ fn validate_strict_node(
                     "strict tool {tool_name:?} schema {path}/pattern must be a nonempty string"
                 ))
             })?;
+            let rewritten = rewrite_unsupported_regex(pat);
+            let pat = rewritten.as_ref();
             if !seen_patterns.contains(pat) {
                 compiler.compile_text("regex", &unanchored_regex(pat))?;
                 seen_patterns.insert(pat.to_owned());
@@ -2156,7 +2158,8 @@ fn lower_raw_string_with_close_expr(
         clauses.push(format!("/(?s:.){q}/"));
     }
     if let Some(p) = pat {
-        let unanch = llguidance::regex_to_lark(&unanchored_regex(p), "");
+        let rewritten = rewrite_unsupported_regex(p);
+        let unanch = llguidance::regex_to_lark(&unanchored_regex(rewritten.as_ref()), "");
         clauses.push(format!("/{unanch}/"));
     }
 

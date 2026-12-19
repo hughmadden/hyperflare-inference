@@ -212,8 +212,9 @@ impl GrammarCompiler {
                 format!("JSON schema exceeds {MAX_GRAMMAR_BYTES} bytes"),
             ));
         }
-        validate_schema_nodes(schema, "$", 0, &mut 0)?;
-        self.compile_envelope(TopLevelGrammar::from_json_schema(schema.clone()), envelope)
+        let schema = normalize_json_schema(schema);
+        validate_schema_nodes(&schema, "$", 0, &mut 0)?;
+        self.compile_envelope(TopLevelGrammar::from_json_schema(schema), envelope)
     }
 
     /// Compile the llguidance Lark dialect. Embedded JSON and compiler directives
@@ -533,8 +534,9 @@ impl GrammarCompiler {
 
     /// Compile a complete JSON byte language without sampling masks.
     pub(crate) fn compile_json_schema_text(&self, schema: &Value) -> Result<TextGrammar> {
+        let schema = normalize_json_schema(schema);
         self.compile_text_grammar(
-            TopLevelGrammar::from_json_schema(schema.clone()),
+            TopLevelGrammar::from_json_schema(schema),
             "strict tool JSON schema",
         )
     }
@@ -872,6 +874,62 @@ impl RequestGrammar {
         self.error = Some(error.clone());
         Err(error)
     }
+}
+
+/// llguidance rejects look-around. Rewrite the Pydantic v2 Decimal pattern,
+/// whose only use of look-around is excluding sign/dot-only values, to an
+/// equivalent regex that requires at least one digit.
+pub(crate) fn rewrite_unsupported_regex(pattern: &str) -> std::borrow::Cow<'_, str> {
+    const PYDANTIC_DECIMAL: &str = r"^(?!^[-+.]*$)[+-]?0*\d*\.?\d*$";
+    const EQUIVALENT_DECIMAL: &str = r"^[+-]?(?:0*\d+\.?\d*|0*\.\d+)$";
+    if pattern == PYDANTIC_DECIMAL {
+        std::borrow::Cow::Borrowed(EQUIVALENT_DECIMAL)
+    } else {
+        std::borrow::Cow::Borrowed(pattern)
+    }
+}
+
+fn normalize_json_schema_map(schema: &Value) -> Value {
+    let Some(entries) = schema.as_object() else {
+        return schema.clone();
+    };
+    Value::Object(
+        entries
+            .iter()
+            .map(|(name, value)| (name.clone(), normalize_json_schema(value)))
+            .collect(),
+    )
+}
+
+fn normalize_json_schema_array(schema: &Value) -> Value {
+    let Some(entries) = schema.as_array() else {
+        return schema.clone();
+    };
+    Value::Array(entries.iter().map(normalize_json_schema).collect())
+}
+
+fn normalize_json_schema(schema: &Value) -> Value {
+    let Some(entries) = schema.as_object() else {
+        return schema.clone();
+    };
+    let mut normalized = serde_json::Map::with_capacity(entries.len());
+    for (key, value) in entries {
+        let value = match key.as_str() {
+            "pattern" => value
+                .as_str()
+                .map(|pattern| Value::String(rewrite_unsupported_regex(pattern).into_owned()))
+                .unwrap_or_else(|| value.clone()),
+            "properties" | "patternProperties" | "$defs" | "definitions" => {
+                normalize_json_schema_map(value)
+            }
+            "anyOf" | "oneOf" | "allOf" | "prefixItems" => normalize_json_schema_array(value),
+            "items" | "additionalItems" | "additionalProperties" | "not" | "if" | "then"
+            | "else" => normalize_json_schema(value),
+            _ => value.clone(),
+        };
+        normalized.insert(key.clone(), value);
+    }
+    Value::Object(normalized)
 }
 
 fn validate_schema_nodes(
