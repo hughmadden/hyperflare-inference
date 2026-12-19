@@ -21,6 +21,52 @@ pub(super) fn thinking_signature(text: &str) -> String {
     format!("flare-thinking-v1:{:x}", Sha256::digest(text.as_bytes()))
 }
 
+fn recover_custom_input(arguments: &str) -> Option<String> {
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(arguments) {
+        return map.get("input").and_then(Value::as_str).map(str::to_owned);
+    }
+    let needle = "\"input\"";
+    let key = arguments.find(needle)?;
+    let rest = arguments[key + needle.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    if !rest.starts_with('"') {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut index = 1;
+    let mut escaped = false;
+    let mut closed = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if escaped {
+            escaped = false;
+        } else if byte == b'\\' {
+            escaped = true;
+        } else if byte == b'"' {
+            index += 1;
+            closed = true;
+            break;
+        }
+        index += 1;
+    }
+    let mut literal = rest[..index].to_owned();
+    if !closed {
+        if escaped {
+            literal.pop();
+        }
+        literal.push('"');
+    }
+    serde_json::from_str::<String>(&literal).ok()
+}
+
+fn recover_call_text(name: &str, arguments: &str) -> String {
+    if arguments.trim().is_empty() {
+        name.to_owned()
+    } else {
+        arguments.to_owned()
+    }
+}
+
 fn responses_tool_entry(tool: &Tool) -> Value {
     let mut entry = if tool.custom {
         let format = match &tool.grammar {
@@ -177,6 +223,7 @@ pub(crate) struct Encoder {
     completed_items: usize,
     incomplete_item: Option<usize>,
     previous_response_id: Option<String>,
+    preserve_abandoned: bool,
 }
 impl Encoder {
     pub fn new(
@@ -241,6 +288,7 @@ impl Encoder {
             completed_items: 0,
             incomplete_item: None,
             previous_response_id: None,
+            preserve_abandoned: false,
         }
     }
     pub fn set_previous_response_id(&mut self, previous_response_id: Option<String>) {
@@ -412,7 +460,8 @@ impl Encoder {
     }
     fn item(&self, index: usize, complete: bool) -> Value {
         let complete = complete || index < self.completed_items;
-        let status = if self.incomplete_item == Some(index) {
+        let incomplete = self.incomplete_item == Some(index);
+        let status = if incomplete {
             "incomplete"
         } else if complete {
             "completed"
@@ -439,11 +488,13 @@ impl Encoder {
             } => {
                 let tool = self.tool(name);
                 if tool.is_some_and(|t| t.custom) {
-                    let input = if complete {
+                    let input = if complete && !incomplete {
                         serde_json::from_str::<Value>(arguments)
                             .ok()
                             .and_then(|v| v.get("input").cloned())
                             .unwrap_or(Value::Null)
+                    } else if self.preserve_abandoned {
+                        json!(recover_custom_input(arguments).unwrap_or_default())
                     } else {
                         json!("")
                     };
@@ -583,7 +634,7 @@ impl Encoder {
                             if !item["input"].is_string() {
                                 return Err("custom tool input must be text".into());
                             }
-                            if !abandoned {
+                            if !abandoned || self.preserve_abandoned {
                                 frames.push(self.named("response.custom_tool_call_input.delta",json!({"item_id":self.item_id(i),"output_index":i,"delta":item["input"]})));
                                 frames.push(self.named("response.custom_tool_call_input.done",json!({"item_id":self.item_id(i),"output_index":i,"input":item["input"]})));
                             }
@@ -758,6 +809,8 @@ impl Encoder {
     ) -> Result<Vec<Frame>> {
         let execution_error = cause == Termination::ExecutionError;
         let cause = if self.tool_limit_reached { Termination::Cancelled } else { cause };
+        let preserve_truncated = matches!(cause, Termination::OutputLimit | Termination::UserStop);
+        self.preserve_abandoned = preserve_truncated;
         if execution_error || (!self.tool_limit_reached && cause == Termination::Cancelled) {
             self.suppress_timings = true;
         }
@@ -770,30 +823,53 @@ impl Encoder {
         let mut frames = vec![];
         if self.protocol == Protocol::Chat {
             if drops_unfinished_call(cause) {
-                self.chats[index].discard_unfinished_call();
+                let preserved = preserve_truncated
+                    && self.chats[index].recover_unfinished_call();
+                if !preserved {
+                    self.chats[index].discard_unfinished_call();
+                }
             }
             self.chats[index].finish()?;
         }
-        let mut abandoned = false;
-        for change in self.outputs[index].finish(cause)? {
-            if self.protocol == Protocol::Responses
-                && let Change::End(i) = &change
-            {
-                // An abandoned block is incomplete whatever ended it. Any other
-                // block is incomplete only when the output limit cut it short.
-                let truncated = self.outputs[index].is_abandoned(*i);
-                if truncated || cause == Termination::OutputLimit {
+        let changes = self.outputs[index].finish(cause)?;
+        for change in changes {
+            if let Change::End(i) = &change {
+                if self.outputs[index].is_abandoned(*i) {
+                    if self.protocol == Protocol::Messages
+                        && preserve_truncated
+                        && self.outputs[index].blocks.len() == 1
+                        && let Block::Tool { name, arguments, .. } = &self.outputs[index].blocks[*i]
+                    {
+                        let text = recover_call_text(name, arguments);
+                        self.outputs[index].replace_abandoned_with_text(*i, text);
+                    } else if self.protocol == Protocol::Responses {
+                        // An abandoned block is incomplete whatever ended it.
+                        self.incomplete_item = Some(*i);
+                    }
+                } else if self.protocol == Protocol::Responses
+                    && cause == Termination::OutputLimit
+                {
                     self.incomplete_item = Some(*i);
                 }
-                abandoned |= truncated;
             }
             frames.extend(self.change(change)?);
         }
-        self.outputs[index].discard_abandoned();
-        // The buffered response is rendered after this returns, so the marking
-        // outlives the change that set it unless the item is gone.
-        if abandoned {
-            self.incomplete_item = None;
+        if let Some(i) = self.outputs[index].abandoned_index() {
+            let keep_custom = self.protocol == Protocol::Responses
+                && preserve_truncated
+                && matches!(
+                    self.outputs[index].blocks.get(i),
+                    Some(Block::Tool { name, .. })
+                        if self.tool(name).is_some_and(|tool| tool.custom)
+                );
+            if keep_custom {
+                self.outputs[index].clear_abandoned();
+            } else {
+                self.outputs[index].discard_abandoned();
+                if self.protocol == Protocol::Responses && self.incomplete_item == Some(i) {
+                    self.incomplete_item = None;
+                }
+            }
         }
         if matches!(self.tool_choice, ToolChoice::Required | ToolChoice::Named(_))
             && !self.outputs[index].has_tools()

@@ -60,6 +60,7 @@ pub(crate) struct Accumulator {
     content: String,
     reasoning: String,
     calls: Vec<Call>,
+    allow_unfinished: bool,
 }
 impl Accumulator {
     pub(crate) fn new(id: String) -> Self {
@@ -68,6 +69,7 @@ impl Accumulator {
             content: String::new(),
             reasoning: String::new(),
             calls: Vec::new(),
+            allow_unfinished: false,
         }
     }
     #[cfg(test)]
@@ -161,7 +163,7 @@ impl Accumulator {
         Ok(deltas)
     }
     pub(crate) fn finish(&self) -> Result<()> {
-        if self.calls.iter().any(|call| !call.ended) {
+        if !self.allow_unfinished && self.calls.iter().any(|call| !call.ended) {
             return Err("incomplete emitted tool call".into());
         }
         Ok(())
@@ -170,6 +172,28 @@ impl Accumulator {
     pub(crate) fn discard_unfinished_call(&mut self) {
         if self.calls.last().is_some_and(|call| !call.ended) {
             self.calls.pop();
+        }
+    }
+    /// Retain an unfinished call when dropping it would leave an empty turn,
+    /// preserving generated input as recoverable content.
+    pub(crate) fn recover_unfinished_call(&mut self) -> bool {
+        if self.content.trim().is_empty()
+            && !self.calls.iter().any(|call| call.ended)
+            && self.calls.last().is_some_and(|call| !call.ended)
+        {
+            let recovered = {
+                let call = self.calls.last().unwrap();
+                if call.arguments.trim().is_empty() {
+                    call.name.clone()
+                } else {
+                    call.arguments.clone()
+                }
+            };
+            self.content = recovered;
+            self.allow_unfinished = true;
+            true
+        } else {
+            false
         }
     }
     pub(crate) fn message(&self) -> Value {
@@ -1761,6 +1785,21 @@ impl ResponseOutput {
         if self.abandoned.take().is_some() {
             self.blocks.pop();
             self.calls.pop();
+        }
+    }
+    pub fn abandoned_index(&self) -> Option<usize> {
+        self.abandoned
+    }
+    pub fn clear_abandoned(&mut self) {
+        if let Some(index) = self.abandoned.take() {
+            self.calls.retain(|call_index| *call_index != index);
+        }
+    }
+    pub fn replace_abandoned_with_text(&mut self, index: usize, text: String) {
+        self.blocks[index] = Block::Text(text);
+        self.calls.retain(|call_index| *call_index != index);
+        if self.abandoned == Some(index) {
+            self.abandoned = None;
         }
     }
     pub fn apply(&mut self, event: Event, request_id: &str) -> Result<Vec<Change>> {
