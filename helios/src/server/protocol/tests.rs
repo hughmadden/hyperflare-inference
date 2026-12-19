@@ -563,6 +563,7 @@ fn auto_tool_choice_returns_unknown_calls_across_parsers_and_protocols() {
                         tools: vec![json!({"type":"function","function":{
                             "name":"lookup","parameters":{"type":"object","properties":{"query":{"type":"string"}}}
                         }})],
+                        strip_tool_markup: false,
                     },
                 });
                 let mut enc = encoder(protocol);
@@ -708,6 +709,7 @@ fn glm_arguments_that_mismatch_declared_types_complete_every_protocol() {
                         "enabled":{"type":"boolean"},"count":{"type":"integer"}
                     }}
                 }})],
+                strip_tool_markup: false,
             },
         });
         let mut enc = encoder(protocol);
@@ -1306,6 +1308,7 @@ fn chat_usage_excludes_tool_calls_before_a_thinking_frame() {
             start: tagged::OutputStart::RecipientFrame,
             structured: false,
             tools: vec![json!({"function":{"name":"lookup"}})],
+            strip_tool_markup: false,
         },
     };
     let mut decoder = Decoder::<OutputPipeline>::new(&frontend, &[], Some(config));
@@ -2774,6 +2777,7 @@ fn strict_tool_wires_reach_encoder_only_after_parser_completion() {
                             "name":"lookup","strict":true,"parameters":schema
                         }}),
                     ],
+                    strip_tool_markup: false,
                 },
             })
         };
@@ -2997,6 +3001,7 @@ fn unclosed_tagged_tool_calls_at_eos_match_protocol_and_control_semantics() {
                     structured: false,
                     start: tagged::OutputStart::Content,
                     tools: vec![declared_tool.clone()],
+                    strip_tool_markup: false,
                 },
             })
         };
@@ -4590,6 +4595,7 @@ fn dsml_arguments_reach_the_chat_wire_while_the_call_is_open() {
             structured: false,
             start: OutputStart::Content,
             tools: vec![json!({"type":"function","function":{"name":"lookup"}})],
+            strip_tool_markup: false,
         },
     });
     let mut encoder = encoder(Protocol::Chat);

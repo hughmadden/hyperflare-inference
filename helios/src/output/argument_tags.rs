@@ -178,6 +178,7 @@ mod tests {
                 "text":{"type":"string"}, "count":{"type":"integer"}, "enabled":{"type":"boolean"},
                 "items":{"type":"array"}, "options":{"type":"object"}, "empty":{"type":"null"}
             }}}})],
+            strip_tool_markup: false,
         }
     }
 

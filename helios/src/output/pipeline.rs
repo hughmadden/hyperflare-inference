@@ -370,6 +370,7 @@ mod tests {
                 structured,
                 start: crate::output::tagged::OutputStart::Content,
                 tools,
+                strip_tool_markup: false,
             },
         });
         let mut output = Accumulator::new("contract".into());
@@ -409,6 +410,7 @@ mod tests {
                 structured: false,
                 start: crate::output::tagged::OutputStart::Reasoning,
                 tools: vec![json!({"function":{"name":"lookup"}})],
+                strip_tool_markup: false,
             },
         };
         let mut parser = OutputPipeline::new(config(syntax.clone()));
@@ -524,6 +526,7 @@ mod tests {
                     start: crate::output::tagged::OutputStart::Content,
                     structured: false,
                     tools: tools.clone(),
+                    strip_tool_markup: false,
                 },
             };
             let mut parser = OutputPipeline::new(config);
@@ -567,6 +570,7 @@ mod tests {
                 start: crate::output::tagged::OutputStart::Reasoning,
                 structured: true,
                 tools: vec![],
+                strip_tool_markup: false,
             },
         };
         assert_eq!(
@@ -616,6 +620,7 @@ mod tests {
                     start,
                     structured: false,
                     tools: tools.clone(),
+                    strip_tool_markup: false,
                 },
             });
             let mut output = Accumulator::new("gemma".into());
@@ -666,6 +671,7 @@ mod tests {
                 start: reasoning,
                 structured: true,
                 tools: tools.clone(),
+                strip_tool_markup: false,
             },
         })
         .unwrap();
@@ -711,6 +717,7 @@ mod tests {
                 structured: false,
                 start,
                 tools: tools.to_vec(),
+                strip_tool_markup: false,
             },
         });
         let mut output = Accumulator::new("delimited".into());
@@ -760,6 +767,7 @@ mod tests {
                 structured: false,
                 start,
                 tools: tools.to_vec(),
+                strip_tool_markup: false,
             },
         });
         let mut output = Accumulator::new("delimiters".into());
@@ -963,6 +971,7 @@ mod tests {
                 structured: false,
                 start: OutputStart::Reasoning,
                 tools: vec![],
+                strip_tool_markup: false,
             },
         });
         let mut composer = String::new();
@@ -1091,6 +1100,7 @@ mod tests {
                         structured: false,
                         start,
                         tools: vec![],
+                        strip_tool_markup: false,
                     },
                 });
                 let mut events = parser.push(Input::Text("plan")).unwrap();
@@ -1592,6 +1602,7 @@ mod tests {
                 structured: true,
                 start: OutputStart::Reasoning,
                 tools: tools.to_vec(),
+                strip_tool_markup: false,
             },
         })
         .unwrap();
@@ -1656,6 +1667,7 @@ mod tests {
                 structured: true,
                 start: OutputStart::Reasoning,
                 tools: vec![],
+                strip_tool_markup: false,
             },
         })
         .unwrap();
@@ -1678,6 +1690,7 @@ mod tests {
                 structured: true,
                 start: OutputStart::Reasoning,
                 tools: tools.to_vec(),
+                strip_tool_markup: false,
             },
         })
         .unwrap();
@@ -1698,6 +1711,7 @@ mod tests {
                 structured: true,
                 start: OutputStart::Reasoning,
                 tools: tools.to_vec(),
+                strip_tool_markup: false,
             },
         })
         .unwrap();

@@ -385,6 +385,7 @@ pub fn prepare_output(
             structured,
             start,
             tools,
+            strip_tool_markup: false,
         },
     })
 }

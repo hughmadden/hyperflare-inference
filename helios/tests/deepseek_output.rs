@@ -139,6 +139,7 @@ fn pipeline_with_tools(
             structured,
             start,
             tools,
+            strip_tool_markup: false,
         },
     })
 }
@@ -751,6 +752,7 @@ fn deepseek_control_markers_require_special_tokens_for_token_input() {
                 structured: false,
                 start: OutputStart::Reasoning,
                 tools: vec![json!({"type":"function","function":{"name":"lookup"}})],
+                strip_tool_markup: false,
             },
         };
         let mut parser = OutputPipeline::new(config);
@@ -796,6 +798,7 @@ fn deepseek_tool_markup_uses_special_dsml_token() {
                 structured: false,
                 start: OutputStart::Content,
                 tools: vec![json!({"type":"function","function":{"name":"lookup"}})],
+                strip_tool_markup: false,
             },
         };
         let (block, call) = if spaced {

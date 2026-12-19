@@ -312,6 +312,12 @@ pub(super) fn prepare_validated_inference_with_prefix(
             compiler.delimiters(),
         )?)
     };
+    if request.tool_choice == ToolChoice::None
+        && !request.tools.is_empty()
+        && let Some(output) = output.as_mut()
+    {
+        output.content.strip_tool_markup = true;
+    }
     let tool_syntax = config
         .contract
         .frontend

@@ -395,6 +395,7 @@ mod tests {
                     json!({"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{
                 "text":{"type":"string"},"n":{"type":"integer"},"ok":{"type":"boolean"},"list":{"type":"array","items":{"type":"integer"}},"obj":{"type":"object","properties":{"n":{"type":"integer"}}},"maybe":{"type":["string","null"]}}}}}),
                 ],
+                strip_tool_markup: false,
             },
             vec![
                 (1, START.into()),

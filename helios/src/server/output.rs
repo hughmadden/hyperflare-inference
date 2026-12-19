@@ -632,7 +632,7 @@ pub(crate) mod tests {
         let config = crate::output::OutputConfig { syntax,
             control_tokens: [0,2,3,5,8].map(|id| (id, pieces[id as usize].into())).to_vec(),
             content: OutputConfig { start: OutputStart::RecipientHeader, structured: false,
-                tools: vec![json!({"function":{"name":"lookup"}})] },
+                tools: vec![json!({"function":{"name":"lookup"}})], strip_tool_markup: false },
         };
         let mut streamed = Presentation::<OutputPipeline>::new(&frontend, &[99], config.clone(), "tml".into());
         let mut collected = Presentation::<OutputPipeline>::new(&frontend, &[99], config, "tml".into());
@@ -667,6 +667,7 @@ pub(crate) mod tests {
             tools: vec![
                 json!({"function":{"name":"lookup","parameters":{"properties":{"query":{"type":"string"},"data":{"type":"object"}}}}}),
             ],
+            strip_tool_markup: false,
         };
         let mut streamed =
             Presentation::<ChatMlOutput>::new(&frontend, &[99], config.clone(), "test".into());
@@ -1094,6 +1095,7 @@ pub(crate) mod tests {
                 structured: false,
                 start: OutputStart::Reasoning,
                 tools: vec![],
+                strip_tool_markup: false,
             }),
         );
         for token in [0, 1, 2] {
@@ -1192,6 +1194,7 @@ pub(crate) mod tests {
             tools: vec![
                 json!({"function":{"name":"lookup","parameters":{"properties":{"query":{"type":"string"}}}}}),
             ],
+            strip_tool_markup: false,
         };
         let mut streamed =
             Presentation::<ChatMlOutput>::new(&frontend, &[99], config.clone(), "stop".into());
@@ -1288,6 +1291,7 @@ pub(crate) mod tests {
                 start: crate::output::tagged::OutputStart::Content,
                 structured: false,
                 tools: vec![],
+                strip_tool_markup: false,
             };
             let mut presentation =
                 Presentation::<ChatMlOutput>::new(&frontend, &[99], config, "mixed".into());
@@ -1892,6 +1896,7 @@ mod logprob_retention_tests {
                 structured: false,
                 start: OutputStart::Reasoning,
                 tools: vec![],
+                strip_tool_markup: false,
             },
         };
         let mut decoder = Decoder::<OutputPipeline>::new(&frontend, &[], Some(config));
@@ -1953,6 +1958,7 @@ mod logprob_retention_tests {
         let config = OutputConfig { syntax, control_tokens: vec![], content: Tags {
             structured: false, start: OutputStart::Content,
             tools: vec![json!({"type":"function","function":{"name":"lookup"}})],
+            strip_tool_markup: false,
         } };
         let mut decoder = Decoder::<OutputPipeline>::new(&frontend, &[], Some(config));
         decoder.track_logprobs(&frontend, true);

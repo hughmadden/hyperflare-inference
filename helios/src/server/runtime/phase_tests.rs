@@ -642,6 +642,7 @@ fn budget_cut(close: u32, after: u32) -> ReasoningCut {
                 structured: false,
                 start: crate::output::tagged::OutputStart::Reasoning,
                 tools: vec![],
+                strip_tool_markup: false,
             },
             control_tokens: vec![(close, close_text.into())],
         }),
@@ -936,6 +937,7 @@ fn reasoning_budget_injects_content_headers_close_tail_and_accounts_for_capacity
                     structured: false,
                     start: OutputStart::RecipientFrame,
                     tools: vec![],
+                    strip_tool_markup: false,
                 },
                 control_tokens: vec![
                     (model_tok, "<|message_model|>".into()),
@@ -8943,6 +8945,7 @@ fn reasoning_output_config(
             structured: true,
             start,
             tools: vec![],
+            strip_tool_markup: false,
         },
     }
 }
@@ -9573,6 +9576,7 @@ fn content_header_envelope_enters_speculative_reasoning_after_header_and_returns
             structured: true,
             start: crate::output::tagged::OutputStart::RecipientHeader,
             tools: vec![],
+            strip_tool_markup: false,
         },
     };
     let envelope = crate::output::OutputPipeline::grammar_envelope(&output_cfg).unwrap();

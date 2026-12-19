@@ -398,6 +398,7 @@ mod tests {
                 structured: false,
                 start: crate::output::tagged::OutputStart::Content,
                 tools: vec![json!({"function":{"name":"lookup"}})],
+                strip_tool_markup: false,
             },
             markers
                 .iter()
@@ -497,6 +498,7 @@ mod tests {
                     structured: false,
                     start: crate::output::tagged::OutputStart::Reasoning,
                     tools: vec![json!({"function":{"name":"lookup"}})],
+                    strip_tool_markup: false,
                 },
                 vec![],
             );
@@ -562,6 +564,7 @@ mod tests {
                 structured: false,
                 start: crate::output::tagged::OutputStart::Content,
                 tools: vec![],
+                strip_tool_markup: false,
             },
             vec![],
         );
@@ -590,6 +593,7 @@ mod tests {
                     structured: false,
                     start: crate::output::tagged::OutputStart::Content,
                     tools: vec![],
+                    strip_tool_markup: false,
                 },
                 vec![],
             );
@@ -665,6 +669,7 @@ mod tests {
                     structured: false,
                     start: crate::output::tagged::OutputStart::Content,
                     tools: vec![json!({"function":{"name":"lookup"}})],
+                    strip_tool_markup: false,
                 },
                 vec![],
             );
@@ -705,6 +710,7 @@ mod tests {
                 structured: false,
                 start: crate::output::tagged::OutputStart::Content,
                 tools: vec![json!({"function":{"name":"run"}})],
+                strip_tool_markup: false,
             },
             markers
                 .iter()

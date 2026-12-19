@@ -477,6 +477,7 @@ mod tests {
             tools: vec![
                 json!({"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{"city":{"type":"string"},"n":{"type":"integer"},"data":{"type":"object"}}}}}),
             ],
+            strip_tool_markup: false,
         }
     }
     fn sample() -> &'static str {
@@ -658,6 +659,7 @@ mod tests {
                 tools: vec![
                     json!({"type":"function","function":{"name":"shell","parameters":{"type":"object","properties":{"command":{"type":"string"},"yield_time_ms":{"type":"number"}}}}}),
                 ],
+                strip_tool_markup: false,
             },
             "number".into(),
         );
@@ -887,6 +889,7 @@ mod tests {
                 structured: false,
                 start: crate::output::tagged::OutputStart::Content,
                 tools: vec![],
+                strip_tool_markup: false,
             },
             "x".into(),
         );
@@ -918,6 +921,7 @@ mod tests {
                 start: crate::output::tagged::OutputStart::Content,
                 tools: case["options"]["tools"].as_array().unwrap().clone(),
                 structured: false,
+                strip_tool_markup: false,
             },
             "canonical".into(),
         );
@@ -1183,6 +1187,7 @@ mod tests {
                 "parameters":{"type":"object","additionalProperties":false,"required":["city"],
                     "properties":{"city":{"type":"string"}}}
             }})],
+            strip_tool_markup: false,
         };
         for strict_missing in [
             "<tool_call><function=lookup><parameter=city>Paris</parameter>",
@@ -1362,6 +1367,7 @@ mod tests {
                 structured: false,
                 start: crate::output::tagged::OutputStart::Content,
                 tools: vec![apply_filters],
+                strip_tool_markup: false,
             },
             "untyped".into(),
         );

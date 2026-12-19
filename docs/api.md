@@ -460,7 +460,10 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   (returns parseable undeclared tool calls), `"none"`, `"required"` (Anthropic
   `{"type":"any"}`), and named function/custom/namespace tools. Named selection
   shows only that tool, hides answer text (keeping reasoning and usage), fails
-  on wrong-tool calls, and requires ≥1 completed call. Required mode adds a
+  on wrong-tool calls, and requires ≥1 completed call. `"none"` suppresses
+  reply-time tool calls; when offered tools are still present, DSML tool-call
+  markup in the response is recognized and stripped rather than leaked as
+  assistant content. Required mode adds a
   system prompt instruction on Jinja/TMLv0 (none on DeepSeek V4/V4.1: thinking
   renders like `"auto"`, non-thinking opens the DSML block) and validates ≥1
   completed declared call (missing -> HTTP 500 or terminal SSE error).

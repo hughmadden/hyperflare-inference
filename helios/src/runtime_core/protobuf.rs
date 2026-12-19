@@ -1385,6 +1385,7 @@ mod tests {
                     structured: false,
                     start: crate::output::tagged::OutputStart::Reasoning,
                     tools: vec![serde_json::json!({"function":{"name":"lookup"}})],
+                    strip_tool_markup: false,
                 },
             });
             let mut output = Accumulator::new("core".into());

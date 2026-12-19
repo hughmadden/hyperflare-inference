@@ -27,6 +27,7 @@ fn pipeline(spaced: bool, start: OutputStart, tools: Vec<Value>) -> OutputPipeli
             structured: false,
             start,
             tools,
+            strip_tool_markup: false,
         },
     })
 }

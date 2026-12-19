@@ -92,6 +92,7 @@ pub struct DsmlOutput<const SPACED: bool> {
     calls: usize,
     structured: bool,
     verbatim: bool,
+    strip_tool_markup: bool,
     special_tokens: Vec<(u32, String)>,
     last_token: Option<u32>,
 }
@@ -150,11 +151,13 @@ impl<const SPACED: bool> DsmlOutput<SPACED> {
                     if call.name.is_empty() {
                         return Err("tool function name is empty".into());
                     }
-                    events.push(Event::ToolBegin {
-                        index: self.calls,
-                        name: call.name.clone(),
-                        id: None,
-                    });
+                    if !self.strip_tool_markup {
+                        events.push(Event::ToolBegin {
+                            index: self.calls,
+                            name: call.name.clone(),
+                            id: None,
+                        });
+                    }
                 }
                 OutputAction::LabelToolCallArguments(label) if !repeated => {
                     let call = self
@@ -190,7 +193,9 @@ impl<const SPACED: bool> DsmlOutput<SPACED> {
                         }
                         call.arguments.push_str(source);
                     }
-                    call.publish(self.calls, events)?;
+                    if !self.strip_tool_markup {
+                        call.publish(self.calls, events)?;
+                    }
                 }
                 OutputAction::ToolCallArgumentsEnd { closing_text } if !repeated => {
                     let mut call = self
@@ -200,8 +205,10 @@ impl<const SPACED: bool> DsmlOutput<SPACED> {
                     call.close_literal();
                     call.arguments.push_str(closing_text);
                     validate_arguments(&call.arguments)?;
-                    call.publish(self.calls, events)?;
-                    events.push(Event::ToolEnd { index: self.calls });
+                    if !self.strip_tool_markup {
+                        call.publish(self.calls, events)?;
+                        events.push(Event::ToolEnd { index: self.calls });
+                    }
                     self.calls += 1;
                 }
                 OutputAction::Label(label) if !repeated => {
@@ -286,7 +293,7 @@ impl<const SPACED: bool> ModelOutput for DsmlOutput<SPACED> {
             reasoning_open: config.start == OutputStart::Reasoning,
             spans: vec![],
             machine: Some(OutputParser::new(ParsingOptions {
-                parse_tool_calls: !config.tools.is_empty(),
+                parse_tool_calls: !config.tools.is_empty() || config.strip_tool_markup,
                 starts_in_tool_calls: config.start == OutputStart::ToolBody,
                 // Helios grammars also support scalar JSON and non-JSON languages.
                 parse_json_output: false,
@@ -304,6 +311,7 @@ impl<const SPACED: bool> ModelOutput for DsmlOutput<SPACED> {
             calls: 0,
             structured: config.structured,
             verbatim: false,
+            strip_tool_markup: config.strip_tool_markup,
             special_tokens: Vec::new(),
             last_token: None,
         }
@@ -442,6 +450,7 @@ mod deepseek41_syntax_tests {
                 structured: false,
                 start: crate::output::tagged::OutputStart::Reasoning,
                 tools: vec![json!({"type":"function", "function":{"name":"lookup"}})],
+                strip_tool_markup: false,
             });
             let mut output = Accumulator::new("request".into());
             output
@@ -486,6 +495,7 @@ mod deepseek4_syntax_tests {
                 structured: false,
                 start: crate::output::tagged::OutputStart::Reasoning,
                 tools: vec![json!({"type":"function", "function":{"name":"lookup"}})],
+                strip_tool_markup: false,
             });
             let mut output = Accumulator::new("request".into());
             output
@@ -530,6 +540,7 @@ mod reasoning_close_tests {
             structured: false,
             start: OutputStart::Reasoning,
             tools: vec![],
+            strip_tool_markup: false,
         })
         .with_special_tokens(vec![(128821, "<think>".to_owned()), close.clone()]);
         let mut output = Accumulator::new("close".into());
@@ -617,6 +628,7 @@ mod prefixed_tool_tests {
                 structured: true,
                 start: OutputStart::ToolBody,
                 tools: vec![json!({"type":"function", "function":{"name":"lookup"}})],
+                strip_tool_markup: false,
             });
             let mut output = Accumulator::new("request".into());
             output
@@ -690,6 +702,7 @@ mod retained_literal_tests {
                 structured: false,
                 start: OutputStart::Reasoning,
                 tools: vec![json!({"type":"function", "function":{"name":"run"}})],
+                strip_tool_markup: false,
             });
             let mut output = Accumulator::new("request".into());
             for piece in feed {
@@ -759,6 +772,7 @@ mod streaming_tests {
             structured: false,
             start: OutputStart::Reasoning,
             tools: vec![json!({"type":"function", "function":{"name":"write"}})],
+            strip_tool_markup: false,
         }
     }
 
@@ -989,6 +1003,7 @@ mod rejection_tests {
             structured: false,
             start: OutputStart::Content,
             tools: vec![json!({"type":"function", "function":{"name":"write"}})],
+            strip_tool_markup: false,
         })
     }
 

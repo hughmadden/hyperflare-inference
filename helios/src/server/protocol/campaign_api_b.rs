@@ -164,6 +164,7 @@ fn dsml_pipeline(spaced: bool, start: OutputStart, tools: Vec<Value>) -> OutputP
             structured: false,
             start,
             tools,
+            strip_tool_markup: false,
         },
     })
 }
