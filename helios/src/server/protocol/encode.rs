@@ -177,6 +177,7 @@ pub(crate) struct Encoder {
     completed_items: usize,
     incomplete_item: Option<usize>,
     previous_response_id: Option<String>,
+    pending_responses_whitespace: Vec<String>,
 }
 impl Encoder {
     pub fn new(
@@ -241,6 +242,7 @@ impl Encoder {
             completed_items: 0,
             incomplete_item: None,
             previous_response_id: None,
+            pending_responses_whitespace: vec![String::new(); choices],
         }
     }
     pub fn set_previous_response_id(&mut self, previous_response_id: Option<String>) {
@@ -606,6 +608,46 @@ impl Encoder {
         }
         Ok(frames)
     }
+    fn emit_event(
+        &mut self,
+        index: usize,
+        event: Event,
+        content_logprobs: &mut Vec<Value>,
+        frames: &mut Vec<Frame>,
+    ) -> Result<()> {
+        if self.protocol == Protocol::Chat {
+            for delta in self.chats[index].apply(vec![event.clone()])? {
+                frames.push(self.chunk(index, delta, Value::Null));
+            }
+        } else if self.protocol == Protocol::Completions {
+            if let Event::Content(text) = &event {
+                frames.push(self.chunk(index, json!(text), Value::Null));
+            }
+        }
+        for change in self.outputs[index].apply(event, &self.id)? {
+            if let Change::Delta(part, _) = &change {
+                if self.protocol == Protocol::Responses
+                    && self.logprob_format.is_some()
+                    && matches!(self.outputs[index].blocks[*part], Block::Text(_))
+                {
+                    self.part_logprobs
+                        .resize_with(self.outputs[index].blocks.len(), Vec::new);
+                    self.part_logprobs[*part].extend(content_logprobs.iter().cloned());
+                    let mut deltas = self.change(change)?;
+                    for frame in &mut deltas {
+                        if frame.data["type"] == "response.output_text.delta" {
+                            frame.data["logprobs"] = json!(content_logprobs);
+                        }
+                    }
+                    content_logprobs.clear();
+                    frames.extend(deltas);
+                    continue;
+                }
+            }
+            frames.extend(self.change(change)?);
+        }
+        Ok(())
+    }
     pub fn apply(&mut self, index: usize, events: Vec<Event>) -> Result<Vec<Frame>> {
         let mut frames = vec![];
         let mut content_logprobs = Vec::new();
@@ -647,6 +689,32 @@ impl Encoder {
                     continue;
                 }
                 _ => {}
+            }
+            if self.protocol == Protocol::Responses {
+                if let Event::Content(text) = &event
+                    && !text.is_empty()
+                    && text.chars().all(char::is_whitespace)
+                {
+                    self.pending_responses_whitespace[index].push_str(text);
+                    continue;
+                }
+                let pending = std::mem::take(&mut self.pending_responses_whitespace[index]);
+                if !pending.is_empty() {
+                    if matches!(
+                        &event,
+                        Event::ToolBegin { .. } | Event::ToolArguments { .. } | Event::ToolEnd { .. }
+                    ) {
+                        // Interstitial whitespace between reasoning and a tool call
+                        // is not a Responses message item.
+                    } else {
+                        self.emit_event(
+                            index,
+                            Event::Content(pending),
+                            &mut content_logprobs,
+                            &mut frames,
+                        )?;
+                    }
+                }
             }
             if let Event::ToolBegin {
                 index: call_idx,
@@ -710,34 +778,7 @@ impl Encoder {
                 (Some(event), None)
             };
             for event in single.into_iter().chain(group.into_iter().flatten()) {
-                if self.protocol == Protocol::Chat {
-                    for delta in self.chats[index].apply(vec![event.clone()])? {
-                        frames.push(self.chunk(index, delta, Value::Null));
-                    }
-                } else if self.protocol == Protocol::Completions {
-                    if let Event::Content(text) = &event {
-                        frames.push(self.chunk(index, json!(text), Value::Null));
-                    }
-                }
-                for change in self.outputs[index].apply(event, &self.id)? {
-                if let Change::Delta(part, _) = &change {
-                    if self.protocol == Protocol::Responses && self.logprob_format.is_some()
-                        && matches!(self.outputs[index].blocks[*part], Block::Text(_)) {
-                        self.part_logprobs.resize_with(self.outputs[index].blocks.len(), Vec::new);
-                        self.part_logprobs[*part].extend(content_logprobs.iter().cloned());
-                        let mut deltas = self.change(change)?;
-                        for frame in &mut deltas {
-                            if frame.data["type"] == "response.output_text.delta" {
-                                frame.data["logprobs"] = json!(content_logprobs);
-                            }
-                        }
-                        content_logprobs.clear();
-                        frames.extend(deltas);
-                        continue;
-                    }
-                }
-                    frames.extend(self.change(change)?);
-                }
+                self.emit_event(index, event, &mut content_logprobs, &mut frames)?;
             }
         }
         Ok(frames)
@@ -773,6 +814,17 @@ impl Encoder {
                 self.chats[index].discard_unfinished_call();
             }
             self.chats[index].finish()?;
+        }
+        let pending = std::mem::take(&mut self.pending_responses_whitespace[index]);
+        if !pending.is_empty()
+            && !matches!(cause, Termination::Cancelled | Termination::ExecutionError)
+        {
+            self.emit_event(
+                index,
+                Event::Content(pending),
+                &mut Vec::new(),
+                &mut frames,
+            )?;
         }
         let mut abandoned = false;
         for change in self.outputs[index].finish(cause)? {
