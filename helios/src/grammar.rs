@@ -19,8 +19,10 @@ use crate::{AdmissionError, Error, Failure, Result};
 
 #[cfg(feature = "server")]
 pub(crate) mod strict;
+#[cfg(feature = "server")]
+mod lark_close;
 
-const MAX_GRAMMAR_BYTES: usize = 262_144;
+pub(super) const MAX_GRAMMAR_BYTES: usize = 262_144;
 const MAX_SCHEMA_NODES: usize = 8_192;
 const MAX_SCHEMA_DEPTH: usize = 64;
 
@@ -544,7 +546,10 @@ impl GrammarCompiler {
         let grammar = match syntax {
             "lark" => {
                 validate_lark(source)?;
-                TopLevelGrammar::from_lark(source.to_owned())
+                let mut g = GrammarWithLexer::from_lark(source.to_owned());
+                // Clear the default name so standalone validation rejects any @subgrammar reference.
+                g.name = None;
+                TopLevelGrammar::from_grammar(g)
             }
             "regex" if !source.is_empty() && source.len() <= MAX_GRAMMAR_BYTES => {
                 TopLevelGrammar::from_regex(source)
