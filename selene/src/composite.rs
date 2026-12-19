@@ -159,7 +159,6 @@ pub struct CompositeStore {
     memory_events: Vec<StoreEvent>,
     transport_events: Vec<TransportEvent>,
     maintenance_progress: u64,
-    retry_after: Option<Instant>,
     /// DRAM parents waiting for readers or a spill to release their rows.
     thinning: HashSet<PrefixKey>,
     /// Keys kept in L1 DRAM only because standalone NVMe restore is unprofitable
@@ -197,8 +196,6 @@ pub struct CompositeStore {
     startable_scan_count: std::cell::Cell<usize>,
     #[cfg(test)]
     before_spill_latch: Option<Box<dyn FnOnce()>>,
-    #[cfg(test)]
-    test_now: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -279,7 +276,6 @@ impl CompositeStore {
             memory_events: Vec::new(),
             transport_events: Vec::new(),
             maintenance_progress: 0,
-            retry_after: None,
             thinning: HashSet::new(),
             dram_only: HashSet::new(),
             dram_only_descendants: HashMap::new(),
@@ -294,8 +290,6 @@ impl CompositeStore {
             startable_scan_count: std::cell::Cell::new(0),
             #[cfg(test)]
             before_spill_latch: None,
-            #[cfg(test)]
-            test_now: None,
         })
     }
 
@@ -305,21 +299,6 @@ impl CompositeStore {
 
     pub fn disk(&self) -> &DiskStore {
         &self.disk
-    }
-
-    /// Current clock instant for `retry_after` backoff checks; overridable in tests.
-    #[inline]
-    fn retry_now(&self) -> Instant {
-        #[cfg(test)]
-        if let Some(now) = self.test_now {
-            return now;
-        }
-        Instant::now()
-    }
-
-    fn backoff_active(&self) -> bool {
-        let now = self.retry_now();
-        self.retry_after.is_some_and(|at| now < at)
     }
 
     fn validate_tail(checkpoint: &PublishedCheckpoint) -> Result<()> {
@@ -344,7 +323,7 @@ impl CompositeStore {
 
     #[cfg(test)]
     fn poll_at(&mut self, events: &mut Vec<StoreEvent>, now: Instant) -> Result<()> {
-        self.test_now = Some(now);
+        self.disk.test_now = Some(now);
         self.poll(events)
     }
 
@@ -668,6 +647,7 @@ impl CompositeStore {
             if outcome != StoreOutcome::Retry(StoreReason::Budget)
                 || self.disk.preserve_committed
                 || self.disk.has_held_spills()
+                || self.disk.retry_after.is_some()
                 || !self.evict_blocking_dram_only_for_disk(protected)
             {
                 return Ok(outcome);
@@ -1416,7 +1396,7 @@ impl CompositeStore {
         let pressure = result.as_ref().err().is_some_and(Error::no_space);
         if pressure {
             self.stats.held[0] += 1;
-            self.retry_after = Some(self.retry_now() + Duration::from_millis(50));
+            self.disk.back_off_writes();
         }
         let retry = pressure
             || result.is_err()
@@ -1584,7 +1564,7 @@ impl CompositeStore {
                 SpillAttempt::Skipped
             };
         }
-        if self.backoff_active() || self.disk.has_pending_reclaim(key) {
+        if self.disk.retry_after.is_some() || self.disk.has_pending_reclaim(key) {
             return SpillAttempt::Skipped;
         }
         let Some(parked) = self.parked.get(&key) else {
@@ -1808,7 +1788,7 @@ impl CompositeStore {
     /// waiting behind an uncommitted immediate parent, and not blocked by a
     /// pending disk reclaim on the same key). Runs in O(1) on cache hit.
     fn has_startable_spill(&self) -> bool {
-        if self.backoff_active() {
+        if self.disk.retry_after.is_some() {
             return false;
         }
         let state = self.startable_spill_state();
@@ -1824,7 +1804,7 @@ impl CompositeStore {
     /// Whether `try_spill(target)` for a specific key (the root-most unwritten
     /// ancestor or the reoffered key itself) can actually start a write now.
     fn can_start_spill_key(&self, target: PrefixKey) -> bool {
-        if self.backoff_active() || self.disk.has_pending_reclaim(target) {
+        if self.disk.retry_after.is_some() || self.disk.has_pending_reclaim(target) {
             return false;
         }
         let Some(parked) = self.parked.get(&target) else {
@@ -2721,6 +2701,9 @@ impl HostStore for CompositeStore {
     }
 
     fn poll(&mut self, events: &mut Vec<StoreEvent>) -> Result<()> {
+        if self.disk.poll_write_backoff() {
+            self.clear_spill_stalls();
+        }
         self.reap_evicted_dram_only();
         for key in self.disk.index_mut().expired(|node| {
             !node.pinned()
@@ -2822,12 +2805,6 @@ impl HostStore for CompositeStore {
             &|key, _| disk.index().node(key).and_then(|node| node.parent),
             &|key| disk.announced_entry(key),
         );
-        let retry = self.retry_after.is_some_and(|at| self.retry_now() >= at);
-        if retry {
-            self.retry_after = None;
-            self.clear_spill_stalls();
-            self.stats.progress += 1;
-        }
         let progress = self.stats().progress;
         if !self.disk.preserve_committed && self.maintenance_progress != progress {
             self.maintenance_progress = progress;
@@ -2877,6 +2854,7 @@ impl HostStore for CompositeStore {
             disk_bytes: disk.disk_bytes,
             disk_reserved_records: disk.disk_reserved_records,
             disk_reserved_bytes: disk.disk_reserved_bytes,
+            disk_write_backoff: disk.disk_write_backoff,
             row_refills: disk.row_refills,
             packed_records: std::array::from_fn(|i| {
                 disk.packed_records[i] + memory.packed_records[i]
@@ -3127,13 +3105,13 @@ impl crate::store::TierStore for CompositeStore {
             }
             remaining.remove(&key);
             if let Some(p) = self.parked.get(&key).filter(|p| !p.writing) {
-                let space = !p.reserved || self.retry_after.is_some();
+                let space = !p.reserved || self.disk.retry_after.is_some();
                 skipped += usize::from(space);
                 failed += usize::from(!space);
             }
         }
         self.disk.drain_eviction = None;
-        if self.retry_after.is_some() {
+        if self.disk.retry_after.is_some() {
             skipped = self.parked.len();
         }
         let drained = self.stats.stored - before.stored;
@@ -5719,7 +5697,7 @@ mod tests {
             fs::write(&flag, []).unwrap();
             let root = parked_root(&mut store, &mut Ids::new(), 1, 640);
             store.spill_parked(store.memory.layout().record_slots(10, true));
-            poll_until(&mut store, &mut Vec::new(), |s| s.retry_after.is_some());
+            poll_until(&mut store, &mut Vec::new(), |s| s.disk.retry_after.is_some());
             let deadline = Instant::now() + Duration::from_millis(120);
             while Instant::now() < deadline {
                 store.poll(&mut Vec::new()).unwrap();
@@ -7288,7 +7266,7 @@ mod tests {
         let (root, child) = parked_pair(&mut store, &mut ids, 1);
         store.memory.index_mut().touch(&child.key);
         // No write can start.
-        store.retry_after = Some(Instant::now() + Duration::from_secs(3600));
+        store.disk.retry_after = Some(Instant::now() + Duration::from_secs(3600));
         store.drain_on_shutdown = Duration::from_secs(30);
         let began = Instant::now();
         store.drain_on_shutdown();
@@ -10527,7 +10505,7 @@ mod tests {
         };
         let mut store = composite_with_intake(&directory, 12, 4, 1 << 30, faults, 8, None);
         let t0 = Instant::now();
-        store.test_now = Some(t0);
+        store.disk.test_now = Some(t0);
         fs::write(&flag, []).unwrap();
         let mut ids = Ids::new();
         let root = parked_root(&mut store, &mut ids, 1, 640);
@@ -10538,8 +10516,8 @@ mod tests {
         );
         let progress_before_enospc = store.stats().progress;
         store.spill_parked(store.memory.layout().record_slots(10, true));
-        poll_until(&mut store, &mut Vec::new(), |s| s.retry_after.is_some());
-        let retry_at = store.retry_after.expect("ENOSPC must arm retry_after");
+        poll_until(&mut store, &mut Vec::new(), |s| s.disk.retry_after.is_some());
+        let retry_at = store.disk.retry_after.expect("ENOSPC must arm retry_after");
         assert_eq!(
             store.stats().progress,
             progress_before_enospc,
@@ -10554,12 +10532,13 @@ mod tests {
         }
         // Expiring `retry_after` edge-triggers `progress += 1` once and probes disk.
         store.poll_at(&mut Vec::new(), retry_at).unwrap();
-        assert_eq!(store.retry_after, None);
+        assert_eq!(store.disk.retry_after, None);
         assert_eq!(store.stats().progress, progress_before_enospc + 1);
         // The retried spill fails with ENOSPC again and re-arms `retry_after`
         // without advancing `progress`.
-        poll_until(&mut store, &mut Vec::new(), |s| s.retry_after.is_some());
+        poll_until(&mut store, &mut Vec::new(), |s| s.disk.retry_after.is_some());
         let retry_at_2 = store
+            .disk
             .retry_after
             .expect("second ENOSPC must re-arm retry_after");
         assert_eq!(
@@ -10599,7 +10578,7 @@ mod tests {
             let mut store =
                 composite_with_intake(&directory, pages_total, 4, 1 << 30, faults, intake, None);
             let t0 = Instant::now();
-            store.test_now = Some(t0);
+            store.disk.test_now = Some(t0);
             fs::write(&flag, []).unwrap();
             let mut ids = Ids::new();
             let root = parked_root(&mut store, &mut ids, 1, 10 * PAGE_TOKENS);
@@ -10646,9 +10625,9 @@ mod tests {
             assert_eq!(store.writing_spills().0, 1);
 
             // Last in-flight write fails with ENOSPC; retry_after is armed.
-            poll_until(&mut store, &mut Vec::new(), |s| s.retry_after.is_some());
+            poll_until(&mut store, &mut Vec::new(), |s| s.disk.retry_after.is_some());
             assert_eq!(store.writing_spills().0, 0);
-            let retry_at = store.retry_after.expect("ENOSPC must arm retry_after");
+            let retry_at = store.disk.retry_after.expect("ENOSPC must arm retry_after");
             let mut seen_progress = store.stats().progress;
 
             // Free disk space; zero new publications arrive.
@@ -10663,11 +10642,11 @@ mod tests {
                 assert!(!store.can_retry_slabs(&deferred));
             }
             assert_eq!(store.writing_spills().0, 0);
-            assert_eq!(store.retry_after, Some(retry_at));
+            assert_eq!(store.disk.retry_after, Some(retry_at));
 
             // First poll at `retry_after` clears the timer and edge-triggers progress += 1.
             store.poll_at(&mut Vec::new(), retry_at).unwrap();
-            assert_eq!(store.retry_after, None);
+            assert_eq!(store.disk.retry_after, None);
             assert_eq!(
                 store.stats().progress,
                 seen_progress + 1,
@@ -11692,7 +11671,7 @@ mod tests {
         let st = store.startable_spill_state();
         store.spill_stalled_at = Some(store.spill_stall_key(st));
         let t0 = Instant::now();
-        store.retry_after = Some(t0);
+        store.disk.retry_after = Some(t0);
         store.poll_at(&mut events, t0).unwrap();
         assert_eq!(
             store.spill_stalled_at, None,

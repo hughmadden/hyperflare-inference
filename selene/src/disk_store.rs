@@ -2322,6 +2322,10 @@ pub struct DiskStore {
     finishing: Vec<PrefixKey>,
     largest: u64,
     maintenance_progress: u64,
+    /// Parked spills and streamed captures write to the same filesystem.
+    pub(crate) retry_after: Option<Instant>,
+    #[cfg(test)]
+    pub(crate) test_now: Option<Instant>,
     /// Committed children made these parents eligible for row truncation.
     thinning: HashSet<PrefixKey>,
     /// Pool spill destination level and measured restore rate when attached to a pool.
@@ -2519,6 +2523,9 @@ impl DiskStore {
             finishing: Vec::new(),
             largest: scanned.iter().map(|r| r.bytes).max().unwrap_or(0),
             maintenance_progress: 0,
+            retry_after: None,
+            #[cfg(test)]
+            test_now: None,
             thinning: scanned.iter().filter_map(|r| r.header.parent).collect(),
             pool_spill_policy: None,
             directory_lock,
@@ -2814,6 +2821,28 @@ impl DiskStore {
 
     pub(crate) fn reclaim_epoch(&self) -> u64 {
         self.reclaim_epoch
+    }
+
+    fn retry_now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = self.test_now {
+            return now;
+        }
+        Instant::now()
+    }
+
+    pub(crate) fn back_off_writes(&mut self) {
+        self.retry_after = Some(self.retry_now() + Duration::from_millis(50));
+    }
+
+    /// Wake deferred publications even if no other store work remains in flight.
+    pub(crate) fn poll_write_backoff(&mut self) -> bool {
+        if self.retry_after.is_some_and(|at| self.retry_now() >= at) {
+            self.retry_after = None;
+            self.stats.progress += 1;
+            return true;
+        }
+        false
     }
 
     /// Monotonic progress counter (local + shared budget) without running
@@ -4078,6 +4107,10 @@ impl DiskStore {
             self.stats.store_skipped += 1;
             return Ok(StoreOutcome::Unprofitable);
         }
+        if self.retry_after.is_some() {
+            self.stats.store_skipped += 1;
+            return Ok(StoreOutcome::Retry(StoreReason::Budget));
+        }
         let Some((header, temporary, path)) = self.reserve_capture(
             checkpoint.key,
             parent,
@@ -4444,6 +4477,7 @@ impl DiskStore {
         self.stats.dropped[5] += u64::from(result.is_err() && !pressure);
         self.stats.held[1] += u64::from(pressure);
         events.push(if pressure {
+            self.back_off_writes();
             StoreEvent::Deferred {
                 checkpoint: job.checkpoint,
                 reason: StoreReason::Budget,
@@ -4599,6 +4633,7 @@ impl HostStore for DiskStore {
     }
 
     fn poll(&mut self, events: &mut Vec<StoreEvent>) -> Result<()> {
+        self.poll_write_backoff();
         for key in self.index.expired(|node| !node.pinned()) {
             self.expire(key)?;
         }
@@ -4635,6 +4670,7 @@ impl HostStore for DiskStore {
             disk_reserved_records: self.reserved_records,
             disk_reserved_bytes: self.reserved_bytes,
             progress: self.progress(),
+            disk_write_backoff: self.retry_after.is_some(),
             outbound_rate: self.outbound_rate.get(),
             inbound_rate: self.inbound_rate.get(),
             active_inbound_rate: self.active_inbound_rate.get(),
