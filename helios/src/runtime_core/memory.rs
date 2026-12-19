@@ -2080,6 +2080,52 @@ pub(super) struct EngramHostPlan {
     pub(super) total_bytes: u64,
 }
 
+/// Host memory for Engram embedding tables at cache-sizing time, split into bytes
+/// already resident before `size_caches` (Linux MemAvailable already excludes them)
+/// and bytes still deferred until after cache and async-transfer allocation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct EmbeddingHostMemory {
+    pub(super) loaded: u64,
+    pub(super) deferred: u64,
+}
+
+impl EmbeddingHostMemory {
+    #[cfg(test)]
+    pub(super) fn total(self) -> u64 {
+        self.loaded.saturating_add(self.deferred)
+    }
+}
+
+impl EngramHostPlan {
+    pub(super) fn host_memory(&self) -> EmbeddingHostMemory {
+        // This branch maps resident tables, staging, row cache and prefetch mailboxes
+        // before prepare_caches, so they are already reflected in observed MemAvailable.
+        EmbeddingHostMemory {
+            loaded: self.total_bytes,
+            deferred: 0,
+        }
+    }
+}
+
+/// Prefix-cache/async-transfer host budget from a post-resident host observation.
+///
+/// `available` already reflects Engram tables mapped before cache sizing, so only
+/// the deferred embedding bytes (`embedding.deferred`) remain to be reserved once.
+pub(super) fn post_embedding_host_budget_from(
+    available: u64,
+    total: u64,
+    future: u64,
+    embedding: EmbeddingHostMemory,
+    apply_reserve: bool,
+) -> u64 {
+    flare_selene::offload::host_pool_budget_from(
+        available,
+        total,
+        future.saturating_add(embedding.deferred),
+        apply_reserve,
+    )
+}
+
 /// Compute total host memory required by Engram embedding tables on one host under `options`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_engram_host_memory(
@@ -3048,7 +3094,7 @@ impl NativeModel {
         agree: &mut dyn super::model::CacheAgreement,
         options: &LoadOptions,
         initial: &[MemorySnapshot],
-        embedding_host_bytes: u64,
+        embedding_memory: EmbeddingHostMemory,
     ) -> Result<CacheSizing> {
         let probe = matches!(mode, CacheSizingMode::Probe { .. });
         let automatic = options.max_concurrency.is_none() && active > 1;
@@ -3151,7 +3197,7 @@ impl NativeModel {
                                 .ok_or_else(|| invalid("shared fixed memory overflow"))
                         })
                     })?
-                    .checked_add(embedding_host_bytes)
+                    .checked_add(embedding_memory.loaded)
                     .ok_or_else(|| invalid("resident host memory overflows the shared budget"))?;
                 let observed_drop = initial
                     .iter()
@@ -3169,9 +3215,19 @@ impl NativeModel {
                     memory,
                     loaded,
                     options.memory_limit,
-                    future,
+                    future.saturating_add(embedding_memory.deferred),
                 )),
-                None => Ok(flare_selene::offload::host_pool_budget(future)?),
+                None => {
+                    let host = host_ram_bytes()
+                        .ok_or_else(|| invalid("host RAM observation is required to size caches"))?;
+                    Ok(post_embedding_host_budget_from(
+                        host.free,
+                        host.total,
+                        future,
+                        embedding_memory,
+                        true,
+                    ))
+                }
             }
         };
         let input_window = crate::offload::input_staging_bytes(&contract, |name| {
@@ -3354,7 +3410,7 @@ impl NativeModel {
                                 .ok_or_else(|| invalid("shared fixed memory overflow"))
                         })
                     })?;
-                let fixed = fixed.checked_add(embedding_host_bytes).ok_or_else(|| {
+                let fixed = fixed.checked_add(embedding_memory.loaded).ok_or_else(|| {
                     invalid("resident host memory overflows the shared budget")
                 })?;
                 (
@@ -3362,7 +3418,8 @@ impl NativeModel {
                     fixed.max(initial[index].free.saturating_sub(memory.free)),
                     offload_bytes
                         .saturating_mul(integrated)
-                        .saturating_add(host_future),
+                        .saturating_add(host_future)
+                        .saturating_add(embedding_memory.deferred),
                     integrated,
                 )
             } else {
@@ -3587,9 +3644,7 @@ impl NativeModel {
                         });
                     !rank.integrated && saw_state_rows && aligned
                 });
-        let used_host_before_async = host_future
-            .saturating_add(pool_host_charge)
-            .saturating_add(embedding_host_bytes);
+        let used_host_before_async = host_future.saturating_add(pool_host_charge);
         let host_ram_before_async = if host_vmm_supported {
             host_budget_for(used_host_before_async)?
         } else {
@@ -3620,8 +3675,10 @@ impl NativeModel {
         let async_transfer_host_caps = if has_async_transfers {
             let total_host_ram = crate::async_transfer::worker::total_host_ram_bytes();
             let discrete_ranks = self.ranks.iter().filter(|r| !r.integrated).count();
+            let host_future_with_embedding =
+                host_future.saturating_add(embedding_memory.deferred);
             let (mut discrete_avail, discrete_total) = if discrete_ranks > 0 {
-                async_transfer_host_ram(host_future, options.pool_ram_limit.is_none())
+                async_transfer_host_ram(host_future_with_embedding, options.pool_ram_limit.is_none())
             } else {
                 (0, total_host_ram)
             };
@@ -3643,7 +3700,7 @@ impl NativeModel {
                         .as_ref()
                         .and_then(|adapter| adapter.non_local_memory());
                     if options.pool_ram_limit.is_none() {
-                        available = wddm_host_budget(available, host_future, non_local);
+                        available = wddm_host_budget(available, host_future_with_embedding, non_local);
                     }
                     let mib = |v: Option<u64>| {
                         v.map_or_else(|| "unavailable".into(), |b| format!("{} MiB", b >> 20))
@@ -8157,5 +8214,94 @@ SwapTotal:              0 kB
         );
         assert_eq!(plan.snapshot_rows, 2048);
         assert_eq!(plan.reason, "active");
+    }
+
+    #[test]
+    fn post_embedding_host_budget_counts_resident_tables_once_for_kv_extend() {
+        let gib = 1u64 << 30;
+        let total = 512 * gib;
+        let resident = 128 * gib;
+        let available = 320 * gib; // post-Engram-mapping MemAvailable: resident already excluded
+        let future = 48 * gib;
+        let embedding = EmbeddingHostMemory {
+            loaded: resident,
+            deferred: 0,
+        };
+
+        let budget = post_embedding_host_budget_from(available, total, future, embedding, true);
+        let expected = flare_selene::offload::host_pool_budget_from(available, total, future, true);
+        assert_eq!(budget, expected);
+        assert_eq!(
+            budget,
+            available - future - flare_selene::offload::host_reserve_bytes(total)
+        );
+        assert!(budget > 200 * gib, "ample host RAM must leave valid KV extend budget");
+
+        // Deferred Engram bytes still reserve host space exactly once.
+        let deferred = EmbeddingHostMemory {
+            loaded: resident,
+            deferred: 22 * gib,
+        };
+        assert_eq!(
+            post_embedding_host_budget_from(available, total, future, deferred, true),
+            expected - 22 * gib
+        );
+        assert_eq!(deferred.total(), resident + 22 * gib);
+
+        // A 3M-token host KV extension fits the post-embedding budget; subtracting
+        // the resident tables a second time from MemAvailable would reject it.
+        let make_core = || {
+            let mut core = core(4 << 20, 8 << 20, 65536);
+            for allocation in &mut core.allocations {
+                allocation.alignment = 2 << 20;
+                if let Some(sizing) = allocation.sizing.as_mut() {
+                    if sizing.capacity == 0 {
+                        sizing.maximum = 64;
+                    } else if sizing.capacity == 1 {
+                        sizing.maximum = 65536;
+                    }
+                }
+            }
+            core
+        };
+        let request = |host_ram_available| HostKvPlanRequest {
+            extend: KvCacheExtend::Tokens(NonZeroU64::new(3_000_000).unwrap()),
+            initial_device_pages: 2048,
+            initial_rows: 9,
+            active: 1,
+            width: 4,
+            page_tokens: 128,
+            page_width: 128,
+            virtual_pages: 65536,
+            ceiling: None,
+            host_ram_available,
+            local_ranks: 1,
+            host_pt_budget: HostPtBudget::uniform(1),
+            host_vmm_supported: true,
+        };
+        let before_fix = flare_selene::offload::host_pool_budget_from(
+            available,
+            total,
+            future.saturating_add(embedding.loaded),
+            true,
+        );
+        let rejected = converge_host_kv_plan(
+            &[make_core()],
+            &[64 * gib],
+            request(before_fix),
+            |_, _| Some(0),
+        )
+        .unwrap_err();
+        assert!(rejected.to_string().contains("host RAM"), "{rejected}");
+
+        let admitted = converge_host_kv_plan(
+            &[make_core()],
+            &[64 * gib],
+            request(budget),
+            |_, _| Some(0),
+        )
+        .unwrap();
+        assert_eq!(admitted.device_pages + admitted.host_pages, 23438);
+        assert!(admitted.host_bytes_per_rank <= budget);
     }
 }

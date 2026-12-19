@@ -738,7 +738,7 @@ impl NativeModel {
         contract: &crate::model::PreparedContract,
         options: &LoadOptions,
         initial: &[super::memory::MemorySnapshot],
-        embedding_host_bytes: u64,
+        embedding_memory: super::memory::EmbeddingHostMemory,
     ) -> Result<ControlFlow<usize, usize>> {
         use super::memory::{CacheSizing, CacheSizingMode};
         use super::selection::{BatchCatalog, batch_catalog_ranges, batch_resource_bytes};
@@ -759,7 +759,7 @@ impl NativeModel {
                     &mut |local| Ok(local),
                     options,
                     initial,
-                    embedding_host_bytes,
+                    embedding_memory,
                 )
             }?;
             match result {
@@ -1233,6 +1233,7 @@ impl NativeModel {
             let embedding_table_resident_scales = engram_plan.resident_scales;
             let embedding_table_cache_bytes = engram_plan.cache_bytes;
             let embedding_table_prefetch = engram_plan.prefetch_enabled;
+            let embedding_memory = engram_plan.host_memory();
             let embedding_host_bytes = engram_plan.total_bytes;
             let resident_bytes = engram_plan.resident_bytes;
             #[cfg(target_os = "linux")]
@@ -1718,7 +1719,7 @@ impl NativeModel {
                         &prepared,
                         options,
                         &initial,
-                        embedding_host_bytes,
+                        embedding_memory,
                     )?);
                 } else {
                     model.prepare_batch_graphs(
@@ -1796,7 +1797,7 @@ impl NativeModel {
                             agree,
                             options,
                             &initial,
-                            embedding_host_bytes,
+                            embedding_memory,
                         )?
                         else {
                             unreachable!()
@@ -1816,7 +1817,7 @@ impl NativeModel {
                             agree,
                             options,
                             &initial,
-                            embedding_host_bytes,
+                            embedding_memory,
                         )?
                     {
                         break planned;
