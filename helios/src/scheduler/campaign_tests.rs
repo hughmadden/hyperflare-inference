@@ -1317,7 +1317,8 @@ fn t006_retracted_request_retains_arrival_age_and_aging_prevents_long_prefill_st
         (
             "aging-prioritizes-older-long-prefill",
             Box::new(|| {
-                let mut s = campaign_engine(2, false);
+                // One decoding request plus two prefilling requests need three active lanes.
+                let mut s = campaign_engine(4, false);
                 let decoder = add_req(&mut s, 1, 64, 1024);
                 ready(&mut s, &[decoder]);
                 let old_arrival = s.now_ns;
