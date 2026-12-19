@@ -256,7 +256,11 @@ Each store owns a single-writer, lock-free tree index
 bucket map on aligned 64-token boundaries. Because `PrefixHistory` mixes any
 non-empty request `cache_salt` into its root digest (`helios/src/cache/hash.rs`),
 host-store publications and lookups remain isolated per salt namespace while
-unsalted requests keep the exact unsalted key chain. Lookup walks boundaries from the
+unsalted requests keep the exact unsalted key chain. Request-level
+`flare_cache_hits_total / flare_cache_lookups_total` saturates on multi-turn
+traffic and counts 1-token matches; use the token-weighted
+`flare_cache_reused_tokens_total / flare_cache_lookup_tokens_total` ratio for
+token reuse. Lookup walks boundaries from the
 request's `PrefixHistory` down to the block containing the deepest ready GPU
 checkpoint (`a`), probing buckets for row-bearing nodes with `c > a` and
 `history.key_at(c)` matching the node key. A candidate is feasible when walking

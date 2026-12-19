@@ -154,6 +154,8 @@ pub struct SchedulerStats {
     pub cache_lookups: u64,
     pub cache_hits: u64,
     pub reused_tokens: u64,
+    /// Prompt tokens covered by GPU prefix lookups; denominator for token-weighted reuse.
+    pub cache_lookup_tokens: u64,
     pub snapshot_publications: u64,
     pub snapshot_evictions: u64,
     pub message_checkpoints: u64,
@@ -2871,6 +2873,7 @@ impl RequestScheduler {
             }
         }
         let message_boundaries = spec.message_boundaries;
+        let admission_prompt_tokens = spec.prompt.len() as u64;
         self.slots[slot].generation = generation;
         self.slots[slot].request = Some(LiveRequest {
             image_slot: None,
@@ -2954,7 +2957,10 @@ impl RequestScheduler {
             ticket.role = ticket.role.max(role);
             ticket.preserve_boundary |= preserve_boundary;
         }
-        self.stats.cache_lookups += u64::from(!spec.prompt_logprobs);
+        if !spec.prompt_logprobs {
+            self.stats.cache_lookups += 1;
+            self.stats.cache_lookup_tokens += admission_prompt_tokens;
+        }
         self.stats.cache_hits += u64::from(hit);
         self.stats.reused_tokens += reused;
         if inbound.is_none()

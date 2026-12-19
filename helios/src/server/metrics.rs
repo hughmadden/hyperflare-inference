@@ -150,6 +150,8 @@ pub struct Snapshot {
     pub replay_readiness_samples: u64,
     /// Tokens covered by checkpoints returned from GPU prefix lookups.
     pub reused_tokens: u64,
+    /// Prompt tokens covered by GPU prefix lookups; denominator for token-weighted reuse.
+    pub cache_lookup_tokens: u64,
     /// KV pages owned by immutable checkpoints.
     pub cached_pages: u64,
     /// KV pages owned by immutable checkpoints with at least one active pin.
@@ -307,6 +309,7 @@ pub(super) struct Metrics {
     cache_hits: AtomicU64,
     cache_misses: AtomicU64,
     reused_tokens: AtomicU64,
+    cache_lookup_tokens: AtomicU64,
     snapshot_publications: AtomicU64,
     snapshot_evictions: AtomicU64,
     preemptions: AtomicU64,
@@ -508,6 +511,7 @@ impl Metrics {
             replay_readiness_wait_ns: self.replay_readiness_wait_ns.load(Ordering::Relaxed),
             replay_readiness_samples: self.replay_readiness_samples.load(Ordering::Relaxed),
             reused_tokens: self.reused_tokens.load(Ordering::Relaxed),
+            cache_lookup_tokens: self.cache_lookup_tokens.load(Ordering::Relaxed),
             cached_pages,
             cached_pages_pinned,
             cached_pages_idle,
@@ -641,6 +645,7 @@ impl Metrics {
             (&self.cache_hits, stats.cache_hits),
             (&self.cache_misses, stats.cache_lookups - stats.cache_hits),
             (&self.reused_tokens, stats.reused_tokens),
+            (&self.cache_lookup_tokens, stats.cache_lookup_tokens),
             (&self.snapshot_publications, stats.snapshot_publications),
             (&self.snapshot_evictions, stats.snapshot_evictions),
             (&self.preemptions, stats.preemptions),
@@ -1361,18 +1366,23 @@ impl Metrics {
             ),
             (
                 "cache_lookups_total",
-                "Prefix lookups during model admission, including admissions rejected for resource pressure.",
+                "Request-level GPU prefix lookups during model admission, including admissions rejected for resource pressure and 1-token matches.",
                 &self.cache_lookups,
             ),
             (
                 "cache_hits_total",
-                "Prefix lookups returning a GPU-ready checkpoint.",
+                "Request-level GPU prefix lookups returning a GPU-ready checkpoint, including 1-token matches; divide by cache_lookups_total only for request hit rate.",
                 &self.cache_hits,
             ),
             (
                 "cache_reused_tokens_total",
-                "Tokens covered by checkpoints returned from prefix lookups.",
+                "Tokens covered by checkpoints returned from prefix lookups; divide by cache_lookup_tokens_total for token-weighted prefix reuse.",
                 &self.reused_tokens,
+            ),
+            (
+                "cache_lookup_tokens_total",
+                "Prompt tokens covered by GPU prefix lookups; denominator for token-weighted prefix reuse with cache_reused_tokens_total.",
+                &self.cache_lookup_tokens,
             ),
             (
                 "snapshot_publications_total",
@@ -2345,6 +2355,7 @@ mod tests {
             cache_lookups: 5,
             cache_hits: 2,
             reused_tokens: 192,
+            cache_lookup_tokens: 1536,
             free_pages: 10,
             free_device_pages: 4,
             free_host_pages: 6,
@@ -2495,6 +2506,7 @@ mod tests {
         assert!(text.contains("flare_host_cache_outbound_bytes_per_second 2500000000\n"));
         assert!(text.contains("flare_cache_misses_total 3\n"));
         assert!(text.contains("flare_cache_reused_tokens_total 192\n"));
+        assert!(text.contains("flare_cache_lookup_tokens_total 1536\n"));
         assert!(text.contains("flare_graph_launches_total{kind=\"restore\"} 1\n"));
         assert!(!text.contains("mode=\"greedy\""));
         assert!(
