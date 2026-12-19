@@ -295,13 +295,23 @@ fn anthropic_messages(body: &Value, hints: &mut Vec<(usize, usize)>) -> Result<V
     }
     Ok(messages)
 }
-fn responses_messages(body: &Value, allow_empty_input: bool) -> Result<(Option<String>, Vec<Message>)> {
+#[derive(Default)]
+struct ResponsesConfiguration {
+    effort: Option<Value>,
+    text_format: Option<(Option<Constraint>, Value)>,
+}
+
+fn responses_messages(
+    body: &Value,
+    allow_empty_input: bool,
+) -> Result<(Option<String>, Vec<Message>, ResponsesConfiguration)> {
     let instructions = if present(body, "instructions") {
         Some(field(body, "instructions")?.to_owned())
     } else {
         None
     };
     let mut messages: Vec<Message> = vec![];
+    let mut configuration = ResponsesConfiguration::default();
     let items = if let Some(text) = body["input"].as_str() {
         vec![json!({"role":"user","content":text})]
     } else if allow_empty_input && !present(body, "input") {
@@ -314,6 +324,26 @@ fn responses_messages(body: &Value, allow_empty_input: bool) -> Result<(Option<S
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or("message");
+        if kind == "configuration_update" {
+            if let Some(reasoning) = item.get("reasoning").filter(|v| !v.is_null()) {
+                if !reasoning.is_object() {
+                    return Err("configuration_update.reasoning must be a JSON object".into());
+                }
+                if let Some(effort) = reasoning.get("effort").filter(|v| !v.is_null()) {
+                    configuration.effort = Some(effort.clone());
+                }
+            }
+            if let Some(text) = item.get("text").filter(|v| !v.is_null()) {
+                if !text.is_object() {
+                    return Err("configuration_update.text must be a JSON object".into());
+                }
+                if present(text, "format") {
+                    configuration.text_format =
+                        Some(responses_text_format_value(&text["format"])?);
+                }
+            }
+            continue;
+        }
         let (role, parts) = match kind {
             "message" => (
                 serde_json::from_value(item["role"].clone()).map_err(|_| "invalid input role")?,
@@ -420,7 +450,7 @@ fn responses_messages(body: &Value, allow_empty_input: bool) -> Result<(Option<S
             });
         }
     }
-    Ok((instructions, messages))
+    Ok((instructions, messages, configuration))
 }
 fn tool(v: &Value, protocol: Protocol, namespace: Option<&str>) -> Result<Tool> {
     if protocol == Protocol::Messages && present(v, "type") && v["type"] != "custom" {
@@ -502,27 +532,16 @@ fn thinking_budget(value: &Value) -> Result<u32> {
     Ok(budget)
 }
 
-fn responses_text_format(body: &Value) -> Result<Option<(Option<Constraint>, Value)>> {
-    if !present(body, "text") {
-        return Ok(None);
-    }
-    let text = &body["text"];
-    if !text.is_object() {
-        return Err("text must be a JSON object".into());
-    }
-    if !present(text, "format") {
-        return Ok(None);
-    }
-    let format = &text["format"];
+fn responses_text_format_value(format: &Value) -> Result<(Option<Constraint>, Value)> {
     if !format.is_object() {
         return Err("text.format must be a JSON object".into());
     }
     match field(format, "type")? {
-        "text" => Ok(Some((None, json!({"type": "text"})))),
-        "json_object" => Ok(Some((
+        "text" => Ok((None, json!({"type": "text"}))),
+        "json_object" => Ok((
             Some(Constraint::JsonObject),
             json!({"type": "json_object"}),
-        ))),
+        )),
         "json_schema" => {
             let schema = format
                 .get("schema")
@@ -538,10 +557,58 @@ fn responses_text_format(body: &Value) -> Result<Option<(Option<Constraint>, Val
             if present(format, "strict") {
                 echoed["strict"] = json!(flag(format, "strict", false)?);
             }
-            Ok(Some((Some(Constraint::Json(schema.clone())), echoed)))
+            Ok((Some(Constraint::Json(schema.clone())), echoed))
         }
         _ => Err(unsupported("unsupported output format")),
     }
+}
+
+fn responses_text_format(body: &Value) -> Result<Option<(Option<Constraint>, Value)>> {
+    if !present(body, "text") {
+        return Ok(None);
+    }
+    let text = &body["text"];
+    if !text.is_object() {
+        return Err("text must be a JSON object".into());
+    }
+    if !present(text, "format") {
+        return Ok(None);
+    }
+    Ok(Some(responses_text_format_value(&text["format"])?))
+}
+
+fn apply_effort(
+    options: &mut Options,
+    protocol: Protocol,
+    chat_nested_effort: bool,
+    effort: &Value,
+) -> Result<()> {
+    let native = match effort.as_str() {
+        Some("none") => {
+            options
+                .template
+                .insert("enable_thinking".into(), false.into());
+            None
+        }
+        Some("minimal") => Some(Effort::Minimal),
+        Some("low") => Some(Effort::Low),
+        Some("medium") if protocol == Protocol::Chat && !chat_nested_effort => {
+            Some(Effort::Medium)
+        }
+        Some("medium" | "high") => Some(Effort::High),
+        Some("xhigh" | "max") => Some(Effort::Max),
+        _ if protocol == Protocol::Chat && !chat_nested_effort => None,
+        _ => return Err("unsupported reasoning effort".into()),
+    };
+    if let Some(native) = native {
+        options.effort = Some(native);
+        if protocol == Protocol::Responses {
+            options
+                .template
+                .insert("enable_thinking".into(), true.into());
+        }
+    }
+    Ok(())
 }
 
 fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)> {
@@ -640,31 +707,7 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
         None
     };
     if let Some(effort) = effort.filter(|v| !v.is_null()) {
-        let native = match effort.as_str() {
-            Some("none") => {
-                options
-                    .template
-                    .insert("enable_thinking".into(), false.into());
-                None
-            }
-            Some("minimal") => Some(Effort::Minimal),
-            Some("low") => Some(Effort::Low),
-            Some("medium") if protocol == Protocol::Chat && !chat_nested_effort => {
-                Some(Effort::Medium)
-            }
-            Some("medium" | "high") => Some(Effort::High),
-            Some("xhigh" | "max") => Some(Effort::Max),
-            _ if protocol == Protocol::Chat && !chat_nested_effort => None,
-            _ => return Err("unsupported reasoning effort".into()),
-        };
-        if let Some(native) = native {
-            options.effort = Some(native);
-            if protocol == Protocol::Responses {
-                options
-                    .template
-                    .insert("enable_thinking".into(), true.into());
-            }
-        }
+        apply_effort(&mut options, protocol, chat_nested_effort, effort)?;
     }
     if protocol == Protocol::Messages {
         if present(body, "thinking") {
@@ -999,7 +1042,7 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
             }
         }
     }
-    let (mut options, text_format) = options(&body, protocol)?;
+    let (mut options, mut text_format) = options(&body, protocol)?;
     if protocol == Protocol::Messages && !count && options.output_limit.is_none() {
         return Err("max_tokens is required".into());
     }
@@ -1018,8 +1061,18 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
             Input::Conversation(messages)
         }
         Protocol::Responses => {
-            let (inst, mut messages) =
+            let (inst, mut messages, configuration) =
                 responses_messages(&body, previous_response_id.is_some())?;
+            if configuration.text_format.is_some() && present(&body, "grammar") {
+                return Err("grammar and output format are mutually exclusive".into());
+            }
+            if let Some(effort) = configuration.effort {
+                apply_effort(&mut options, Protocol::Responses, false, &effort)?;
+            }
+            if let Some((constraint, echoed)) = configuration.text_format {
+                options.constraint = constraint;
+                text_format = Some(echoed);
+            }
             if previous_response_id.is_none()
                 && let Some(ref text) = inst
             {
