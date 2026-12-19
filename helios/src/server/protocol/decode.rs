@@ -927,16 +927,15 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
     let parallel_tool_calls = flag(&body, "parallel_tool_calls", true)?;
     let disable_parallel_tool_use = flag(&body["tool_choice"], "disable_parallel_tool_use", false)?;
     let parallel_tool_calls = parallel_tool_calls && !disable_parallel_tool_use;
-    reject(
-        &body,
-        &[
-            "audio",
-            "mcp_servers",
-            "container",
-            "prediction",
-            "max_tool_calls",
-        ],
-    )?;
+    reject(&body, &["audio", "prediction", "max_tool_calls"])?;
+    for key in ["mcp_servers", "container"] {
+        if present(&body, key)
+            && !matches!(&body[key], Value::Array(items) if items.is_empty())
+            && body[key] != "auto"
+        {
+            return Err(unsupported(format!("{key} is not supported")));
+        }
+    }
     if present(&body, "context_management") {
         let context = &body["context_management"];
         let preserve = protocol == Protocol::Messages
