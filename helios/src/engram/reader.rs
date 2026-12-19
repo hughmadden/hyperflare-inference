@@ -1758,8 +1758,8 @@ impl CachedReader {
             data.try_reserve_exact(len)
                 .map_err(|e| format!("embedding row cache workspace: {e}"))?;
             data.resize(len, value);
-            // Touch the entire workspace before KV sizing, including vectors
-            // whose length is cleared after allocation.
+            // Touch the entire workspace at startup, including vectors whose length
+            // is cleared after allocation.
             for index in (0..len).step_by((4096 / size_of::<T>()).max(1)) {
                 unsafe { data.as_mut_ptr().add(index).write_volatile(data[index]) };
             }
@@ -2851,6 +2851,24 @@ pub(super) fn validate_row_ids(planes: &Planes, ids: &[i64]) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RowCacheInit {
+    Disabled,
+    Immediate(usize),
+    Deferred,
+}
+
+#[cfg(test)]
+impl RowCacheInit {
+    fn from_budget(cache_bytes: usize) -> Self {
+        if cache_bytes == 0 {
+            Self::Disabled
+        } else {
+            Self::Immediate(cache_bytes)
+        }
+    }
+}
+
 pub(crate) struct Reader {
     data: Data,
     stats: Arc<Stats>,
@@ -2896,7 +2914,7 @@ impl Reader {
             files,
             planes,
             resident,
-            cache_bytes,
+            RowCacheInit::from_budget(cache_bytes),
             max_rows,
             stats,
             workers,
@@ -2928,7 +2946,7 @@ impl Reader {
             files,
             planes,
             resident,
-            cache_bytes,
+            RowCacheInit::from_budget(cache_bytes),
             max_rows,
             stats,
             workers,
@@ -2948,7 +2966,7 @@ impl Reader {
         files: &[Arc<File>],
         planes: &Planes,
         resident: bool,
-        cache_bytes: usize,
+        row_cache: RowCacheInit,
         max_rows: usize,
         stats: Arc<Stats>,
         workers: usize,
@@ -2964,7 +2982,7 @@ impl Reader {
             files,
             planes,
             resident,
-            cache_bytes,
+            row_cache,
             max_rows,
             stats,
             workers,
@@ -2984,7 +3002,7 @@ impl Reader {
         files: &[Arc<File>],
         planes: &Planes,
         resident: bool,
-        cache_bytes: usize,
+        row_cache: RowCacheInit,
         max_rows: usize,
         stats: Arc<Stats>,
         workers: usize,
@@ -2997,7 +3015,7 @@ impl Reader {
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Self> {
-        if resident && cache_bytes != 0 {
+        if resident && !matches!(row_cache, RowCacheInit::Disabled) {
             return Err("embedding row cache requires disk table storage".into());
         }
         if planes
@@ -3080,16 +3098,18 @@ impl Reader {
                     );
                 }
             }
-            if cache_bytes != 0 {
-                Data::Cached(Box::new(CachedReader::new(
+            match row_cache {
+                RowCacheInit::Immediate(cache_bytes) => Data::Cached(Box::new(CachedReader::new(
                     disk,
                     planes,
                     cache_bytes,
                     max_rows,
-                )?))
-            } else {
-                disk.enable_batch_scratch(max_rows, planes.row_bytes())?;
-                Data::Disk(disk)
+                )?)),
+                RowCacheInit::Deferred => Data::Disk(disk),
+                RowCacheInit::Disabled => {
+                    disk.enable_batch_scratch(max_rows, planes.row_bytes())?;
+                    Data::Disk(disk)
+                }
             }
         };
         Ok(Self {
@@ -3098,6 +3118,39 @@ impl Reader {
             gather_threads: default_gather_threads(),
             priority_layer: 0,
             preemptible: false,
+        })
+    }
+
+    pub(super) fn into_cached(
+        self,
+        planes: &Planes,
+        budget: usize,
+        max_rows: usize,
+    ) -> Result<Self> {
+        let Self {
+            data,
+            stats,
+            gather_threads,
+            priority_layer,
+            preemptible,
+        } = self;
+        let Data::Disk(disk) = data else {
+            return Err(match data {
+                Data::Ram(_, _) => "embedding row cache requires disk table storage".into(),
+                Data::Cached(_) => "embedding row cache is already installed".into(),
+                Data::Disk(_) => unreachable!(),
+            });
+        };
+        if budget == 0 {
+            return Err("embedding row cache requires a nonzero budget".into());
+        }
+        let cached = CachedReader::new(disk, planes, budget, max_rows)?;
+        Ok(Self {
+            data: Data::Cached(Box::new(cached)),
+            stats,
+            gather_threads,
+            priority_layer,
+            preemptible,
         })
     }
 
