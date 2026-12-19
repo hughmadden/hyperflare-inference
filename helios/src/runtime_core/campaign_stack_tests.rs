@@ -180,10 +180,10 @@ fn t011_vprintf_extern_is_bounded_and_preserves_recorded_stack_limit() {
                 fn_infos: &[("helper", if externs { &helper_info } else { &[] })],
             });
             let context = format!("{external} externs={externs} direct={direct}");
-            for symbol in ["entry", "helper"] {
+            for (symbol, expected) in [("entry", 112), ("helper", 80)] {
                 let need = stack_need_for(&image, symbol);
                 if bounded {
-                    assert_bounded(&need, 112, &format!("{context} registered={symbol}"));
+                    assert_bounded(&need, expected, &format!("{context} registered={symbol}"));
                     if external == "vprintf" {
                         assert_auto_preserves_recorded(
                             &need,

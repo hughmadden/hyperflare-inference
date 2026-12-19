@@ -4655,6 +4655,7 @@ mod stack_limit_context_tests {
         let codec_ctx = 0x4000usize as Handle;
         let limits = [[stack_limit::STACK_LIMIT_ID, 256]];
         let need_240 = stack_limit::StackNeed::Bounded {
+            uses_vprintf: false,
             bytes: 240,
             symbol: "raised_kernel".to_owned(),
         };
@@ -4862,6 +4863,7 @@ mod stack_limit_context_tests {
         };
 
         let need_240 = stack_limit::StackNeed::Bounded {
+            uses_vprintf: false,
             bytes: 240,
             symbol: "raised_kernel".to_owned(),
         };
