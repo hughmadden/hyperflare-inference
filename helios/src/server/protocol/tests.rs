@@ -1151,7 +1151,7 @@ fn messages_preserve_context_and_custom_function_schemas() {
     );
     let mut edits = body;
     edits["context_management"]["edits"][0]["keep"] = json!({"type":"thinking_turns","value":1});
-    assert!(decode(Protocol::Messages, edits, false).is_err());
+    assert!(decode(Protocol::Messages, edits, false).is_ok());
 }
 
 #[test]

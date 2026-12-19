@@ -942,13 +942,17 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
         let preserve = protocol == Protocol::Messages
             && context.as_object().is_some_and(|v| v.len() == 1)
             && context["edits"].as_array().is_some_and(|edits| {
-                edits
-                    .iter()
-                    .all(|edit| edit == &json!({"type":"clear_thinking_20251015","keep":"all"}))
+                edits.iter().all(|edit| {
+                    edit.get("type").and_then(Value::as_str).is_some_and(|kind| {
+                        kind.strip_prefix("clear_thinking_").is_some_and(|date| {
+                            !date.is_empty() && date.bytes().all(|b| b.is_ascii_digit())
+                        })
+                    })
+                })
             });
         if !preserve {
             return Err(unsupported(
-                "context_management supports only preserving all thinking; server-side context edits are not supported",
+                "context_management supports only clear_thinking_<date> edits; server-side context edits are not supported",
             ));
         }
     }

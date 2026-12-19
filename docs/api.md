@@ -531,7 +531,8 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   in `prompt_tokens` not `multimodal_tokens.image`. Full-span prefix hits skip
   vision graphs; partial hits recompute; host cache skips decode/preprocess
   without persistent GPU embeddings. On Messages: `context_management` accepts
-  `clear_thinking_20251015` with `keep: "all"` only; `cache_control` on the
+  `clear_thinking_<date>` edits with any `keep` value as ignored server-side
+  no-ops; other edit families are refused; `cache_control` on the
   first four user-message `text`/`image`/`tool_result` blocks marks advisory
   checkpoint candidates without overriding anchor priority
   ([exact endpoint capture](gpu-prefix-cache.md#exact-endpoint-capture));
