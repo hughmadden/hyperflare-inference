@@ -197,6 +197,10 @@ pub trait DiskTransport {
     fn codec_receive_profiles(&self) -> Vec<[u8; 32]> {
         Vec::new()
     }
+    /// Peers whose directories must remain in agreement with this index.
+    fn peer_count(&self) -> usize {
+        0
+    }
     fn decode_counters(&self) -> Option<crate::codec_copy::DecodeCounters> {
         None
     }
@@ -2413,46 +2417,60 @@ fn disk_pool_eligible_node(
     )
 }
 
+/// The layout fingerprint omits codec fields. Keep readable records in parent-first order
+/// and leave the rest in the tail for local cleanup or the all-rank agreement.
+pub(crate) fn readable_records(
+    scanned: &mut [Scanned],
+    receive_profiles: impl FnOnce() -> Vec<[u8; 32]>,
+) -> &[Scanned] {
+    let caps =
+        std::cell::LazyCell::new(|| crate::codec_copy::reader_caps_many(&receive_profiles()));
+    let mut kept = 0;
+    for i in 0..scanned.len() {
+        let record = &scanned[i];
+        if let Some(layout) = &record.header.packed
+            && !layout.permits(&caps, record.row)
+        {
+            continue;
+        }
+        if i != kept {
+            scanned.swap(i, kept);
+        }
+        kept += 1;
+    }
+    &scanned[..kept]
+}
+
 impl DiskStore {
-    /// Open a store over the locked directory, already scanned by
-    /// [`super::record::scan`], whose records are inserted parents first and
-    /// take their access order from file age, oldest first.
+    /// Index a locked directory in parent-first scan order, with oldest files coldest.
+    /// Local recovery removes unreadable branches. A mirrored directory must instead
+    /// honor the agreement with its peers or fail to open.
     pub fn new(
         directory_lock: record::DirectoryLock,
         identity: [u8; 32],
         fingerprint: [u8; 16],
         limit: u64,
         geometry: Vec<CacheGeometry>,
-        scanned: Vec<Scanned>,
-        transport: Box<dyn DiskTransport>,
+        mut scanned: Vec<Scanned>,
+        mut transport: Box<dyn DiskTransport>,
     ) -> Result<Self> {
         let layout = Layout::new(&geometry)?;
+        let kept = readable_records(&mut scanned, || transport.codec_receive_profiles()).len();
+        if kept != scanned.len() {
+            if transport.peer_count() != 0 {
+                // A local unlink after agreement would strand every peer's copy and charge.
+                transport.close()?;
+                return Err(invalid(format!(
+                    "rank zero's disk copier cannot read agreed checkpoint {}",
+                    scanned[kept].path.display()
+                )));
+            }
+            for record in scanned.drain(kept..) {
+                record::remove(&record.path)?;
+            }
+            scanned = record::remove_orphans(scanned)?;
+        }
         let mut index = Index::new(layout.page_tokens);
-        let receive_profiles = transport.codec_receive_profiles();
-        let can_read = |record: &Scanned| match &record.header.packed {
-            None => true,
-            Some(layout) => {
-                !receive_profiles.is_empty()
-                    && layout.required_profiles(record.row).iter().all(|p| {
-                        receive_profiles
-                            .iter()
-                            .any(|r| r.as_slice() == p.as_slice())
-                    })
-            }
-        };
-        let scanned = if scanned.iter().any(|record| !can_read(record)) {
-            let mut kept = Vec::with_capacity(scanned.len());
-            for record in scanned {
-                if can_read(&record) {
-                    kept.push(record);
-                } else {
-                    record::remove(&record.path)?;
-                }
-            }
-            record::remove_orphans(kept)?
-        } else {
-            scanned
-        };
         let mut used = 0u64;
         for record in &scanned {
             index.insert(

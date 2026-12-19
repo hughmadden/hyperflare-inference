@@ -23,7 +23,7 @@ use super::{Prepared, Shared};
 use crate::{
     PrefixKey, Result,
     disk::DiskThread,
-    disk_store::Staged,
+    disk_store::{DiskTransport, Staged, readable_records},
     geometry::invalid,
     record,
     shard::{
@@ -277,7 +277,7 @@ pub fn join_rank_zero(
         return Ok(None);
     };
     let Some(listener) = listener else {
-        if prepared.rank_process
+        if prepared.shard_rank.is_some()
             && prepared.memory_pool.is_none()
             && prepared.directory_lock.is_none()
         {
@@ -354,20 +354,13 @@ pub fn join_rank_zero(
         .iter_mut()
         .map(|link| decode_summary(&link.expect(SUMMARY, REPLY_TIMEOUT)?))
         .collect::<Result<Vec<_>>>()?;
-    let compression = prepared
-        .geometry
-        .first()
-        .map(|rank| rank.placement)
-        .unwrap_or_default();
-    let readable: Vec<_> = prepared
-        .scanned
-        .iter()
-        .filter(|record| {
-            record.header.packed.is_none() || compression != super::KvCompression::Off
-        })
-        .cloned()
-        .collect();
-    let (agreed, shard_packed) = agree_with_packed(&readable, &summaries)?;
+    let readable = readable_records(&mut prepared.scanned, || {
+        prepared
+            .shard_receive_profiles
+            .take()
+            .unwrap_or_else(|| crate::codec_copy::receive_profiles(&prepared.geometry))
+    });
+    let (agreed, shard_packed) = agree_with_packed(readable, &summaries)?;
     let frame = encode_agreed(&agreed);
     for link in &mut links {
         link.send(&frame)?;
@@ -506,15 +499,8 @@ pub fn join_peer(
         transfers,
         DiskThread::start("flare-offload-disk")?,
     );
-    let readable: Vec<_> = prepared
-        .scanned
-        .iter()
-        .filter(|record| {
-            record.header.packed.is_none() || compression != super::KvCompression::Off
-        })
-        .cloned()
-        .collect();
-    link.send(&summary(&readable)?)?;
+    let readable = readable_records(&mut prepared.scanned, || staged.codec_receive_profiles());
+    link.send(&summary(readable)?)?;
     let agreed = decode_agreed(&link.expect(AGREED, REPLY_TIMEOUT)?)?;
     retain(&mut prepared, &agreed)?;
     let summary = format!(

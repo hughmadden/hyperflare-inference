@@ -191,7 +191,7 @@ fn t028_sharded_recovery_rejects_unreadable_agreed_v4_checkpoint_without_local_u
     // The geometry preserves the record namespace but the copier's receive
     // profile is a different codec revision.
     let mut shuffled = local.clone();
-    shuffled.codec_fields[0].encoding = 1;
+    shuffled.codec_fields[0].encoding = 2;
     let narrow_profile = crate::shared::codec_layout::profile(
         &shuffled,
         crate::shared::codec_layout::REVISION_GPU,
