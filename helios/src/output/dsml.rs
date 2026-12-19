@@ -4,20 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Translate the official DeepSeek parser's actions into shared output events.
+//! Translate DeepSeek DSML output into shared output events.
 
 use super::{
     Event, Input, ModelOutput, Termination,
     tagged::{OutputConfig, OutputStart},
 };
 use crate::Result;
-use deepseek_recipe::stream::{
-    ParsingOptions, ThinkingInitialStage,
-    output_parser::{ArgumentsLabel, ChunkKind, OutputAction, OutputActionSegment, OutputParser},
-};
+use deepseek_recipe::stream::output_parser::ChunkKind;
 use serde::de::{Deserializer, MapAccess, Visitor};
 use serde_json::Value;
 use std::collections::HashSet;
+use std::ops::Range;
 
 const BUFFER_LIMIT: usize = 1024 * 1024;
 
@@ -31,6 +29,7 @@ struct Call {
     name: String,
     arguments: String,
     strict: bool,
+    has_argument: bool,
     /// Where the current `string="false"` value starts in `arguments`.
     literal: Option<usize>,
     literal_quoted: bool,
@@ -50,14 +49,17 @@ impl Call {
     ///
     /// A value whose `string="false"` text may still be rewritten stays private
     /// until `close_literal` decides, so published text never changes afterwards.
-    fn publish(&mut self, index: usize, events: &mut Vec<Event>) -> Result<()> {
+    fn publish(&mut self, index: usize, out: &mut Vec<Parsed>) -> Result<()> {
         self.check_size()?;
         if self.literal.is_some() || self.published_argument_bytes == self.arguments.len() {
             return Ok(());
         }
-        events.push(Event::ToolArguments {
-            index,
-            text: self.arguments[self.published_argument_bytes..].to_owned(),
+        out.push(Parsed {
+            event: Event::ToolArguments {
+                index,
+                text: self.arguments[self.published_argument_bytes..].to_owned(),
+            },
+            span: None,
         });
         self.published_argument_bytes = self.arguments.len();
         Ok(())
@@ -80,159 +82,1610 @@ impl Call {
     }
 }
 
+struct Parsed {
+    event: Event,
+    span: Option<Range<usize>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Match3 {
+    Full,
+    Partial,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DsmlAt {
+    Open(usize),
+    Close(usize),
+    Partial,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenWordParse {
+    Full {
+        tag: &'static str,
+        spaced: bool,
+        end: usize,
+    },
+    Partial,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InvokeParse {
+    Full { len: usize },
+    Partial,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseParse {
+    Full { tag: &'static str, len: usize },
+    Partial,
+    None,
+}
+
+enum ParamHeaderParse {
+    Full {
+        len: usize,
+        spaced: bool,
+        key: String,
+        string_attr: Option<bool>,
+    },
+    Partial,
+    Malformed {
+        consume_len: usize,
+    },
+    NotParameter,
+}
+
+enum ValueKind {
+    String { stack: Vec<String> },
+    Raw { json_in_string: bool },
+    Inferred { key: String, raw: String },
+}
+
+enum State {
+    Reasoning { strip_newlines: bool },
+    Content { strip_newlines: bool },
+    ToolCalls,
+    ToolName { name: String },
+    InvokeAfterName { name: String },
+    InvokeBody,
+    ParamValue { kind: ValueKind },
+    SkipMalformedParam,
+    Finished,
+}
+
+const DSML_SPECIAL: &str = "｜DSML｜";
+const THINKING_END: &str = "</think>";
+
+fn dsml_marker_pattern(closing: bool) -> Vec<(u8, bool)> {
+    let mut pattern = vec![(b'<', false)];
+    if closing {
+        pattern.push((b'/', false));
+    }
+    pattern.extend(DSML_SPECIAL.bytes().map(|byte| (byte, true)));
+    pattern
+}
+
+fn thinking_end_pattern() -> Vec<(u8, bool)> {
+    THINKING_END.bytes().map(|byte| (byte, true)).collect()
+}
+
+fn plain_pattern(text: &str) -> Vec<(u8, bool)> {
+    text.bytes().map(|byte| (byte, false)).collect()
+}
+
+const OPEN_TAGS: [&str; 6] = [
+    "function_calls",
+    "tool_calls",
+    "parameter",
+    "tool_call",
+    "invoke",
+    "calls",
+];
+const CLOSE_TAGS: [&str; 6] = [
+    "function_calls",
+    "parameter",
+    "tool_calls",
+    "tool_call",
+    "invoke",
+    "calls",
+];
+
+fn is_block_tag(tag: &str) -> bool {
+    matches!(tag, "calls" | "tool_calls" | "function_calls" | "tool_call")
+}
+
+struct Parser {
+    buf: String,
+    kinds: Vec<u8>,
+    pos: usize,
+    base: usize,
+    state: State,
+    call: Option<Call>,
+    calls: usize,
+    strict_tools: HashSet<String>,
+    parse_tool_calls: bool,
+    param_mode: Option<bool>,
+}
+
+impl Parser {
+    fn new(start: OutputStart, strict_tools: HashSet<String>, parse_tool_calls: bool) -> Self {
+        let state = if start == OutputStart::ToolBody {
+            State::ToolCalls
+        } else if start == OutputStart::Reasoning {
+            State::Reasoning {
+                strip_newlines: true,
+            }
+        } else {
+            State::Content {
+                strip_newlines: true,
+            }
+        };
+        Self {
+            buf: String::new(),
+            kinds: Vec::new(),
+            pos: 0,
+            base: 0,
+            state,
+            call: None,
+            calls: 0,
+            strict_tools,
+            parse_tool_calls,
+            param_mode: None,
+        }
+    }
+
+    fn append(&mut self, text: &str, kind: ChunkKind) {
+        let kind = match kind {
+            ChunkKind::Text => 0,
+            ChunkKind::PlainTokens => 1,
+            ChunkKind::SpecialToken => 2,
+        };
+        self.buf.push_str(text);
+        self.kinds.extend(std::iter::repeat_n(kind, text.len()));
+    }
+
+    fn consumed(&self) -> usize {
+        self.base + self.pos
+    }
+
+    fn at_end(&self) -> bool {
+        self.pos >= self.buf.len()
+    }
+
+    fn remaining(&self) -> &[u8] {
+        &self.buf.as_bytes()[self.pos..]
+    }
+
+    fn remaining_str(&self) -> &str {
+        &self.buf[self.pos..]
+    }
+
+    fn compact(&mut self) {
+        if self.pos == 0 {
+            return;
+        }
+        if self.pos >= self.buf.len() {
+            self.base += self.pos;
+            self.buf.clear();
+            self.kinds.clear();
+            self.pos = 0;
+        } else if self.pos >= 4096 {
+            self.buf.drain(..self.pos);
+            self.kinds.drain(..self.pos);
+            self.base += self.pos;
+            self.pos = 0;
+        }
+    }
+
+    fn match_pattern_at(&self, offset: usize, pattern: &[(u8, bool)]) -> Match3 {
+        let rem = self.remaining();
+        if offset >= rem.len() {
+            return if pattern.is_empty() {
+                Match3::Full
+            } else {
+                Match3::Partial
+            };
+        }
+        for (i, &(byte, special)) in pattern.iter().enumerate() {
+            let at = offset + i;
+            if at >= rem.len() {
+                return Match3::Partial;
+            }
+            if rem[at] != byte {
+                return Match3::None;
+            }
+            let kind = self.kinds[self.pos + at];
+            if kind != 0 {
+                if special {
+                    if kind != 2 {
+                        return Match3::None;
+                    }
+                } else if kind != 1 {
+                    return Match3::None;
+                }
+            }
+        }
+        Match3::Full
+    }
+
+    fn plain_status_at(&self, offset: usize, text: &str) -> Match3 {
+        self.match_pattern_at(offset, &plain_pattern(text))
+    }
+
+    fn dsml_at(&self, offset: usize) -> DsmlAt {
+        let open = self.match_pattern_at(offset, &dsml_marker_pattern(false));
+        let close = self.match_pattern_at(offset, &dsml_marker_pattern(true));
+        if open == Match3::Full {
+            DsmlAt::Open(1 + DSML_SPECIAL.len())
+        } else if close == Match3::Full {
+            DsmlAt::Close(2 + DSML_SPECIAL.len())
+        } else if open == Match3::Partial || close == Match3::Partial {
+            DsmlAt::Partial
+        } else {
+            DsmlAt::None
+        }
+    }
+
+    fn thinking_close_at(&self, offset: usize) -> Match3 {
+        self.match_pattern_at(offset, &thinking_end_pattern())
+    }
+
+    fn tag_word_at(
+        &self,
+        offset: usize,
+        tags: &[&'static str],
+    ) -> (Option<(&'static str, usize)>, bool) {
+        let rem = self.remaining();
+        let mut partial = false;
+        for &tag in tags {
+            match self.plain_status_at(offset, tag) {
+                Match3::Full => {
+                    let end = offset + tag.len();
+                    if end < rem.len() {
+                        let next = rem[end];
+                        if next.is_ascii_alphanumeric() || next == b'_' {
+                            continue;
+                        }
+                        return (Some((tag, end)), false);
+                    }
+                    if !partial {
+                        return (Some((tag, end)), true);
+                    }
+                }
+                Match3::Partial => partial = true,
+                Match3::None => {}
+            }
+        }
+        (None, partial)
+    }
+
+    fn parse_open_word(&self, marker_len: usize) -> OpenWordParse {
+        let rem = self.remaining();
+        let mut i = marker_len;
+        let mut spaced = false;
+        loop {
+            if i >= rem.len() {
+                return OpenWordParse::Partial;
+            }
+            if rem[i] == b' ' || rem[i] == b'\t' {
+                spaced = true;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        match self.tag_word_at(i, &OPEN_TAGS) {
+            (Some((tag, end)), _) => OpenWordParse::Full { tag, spaced, end },
+            (None, true) => OpenWordParse::Partial,
+            (None, false) => OpenWordParse::None,
+        }
+    }
+
+    fn parse_close_tag(&self, marker_len: usize) -> CloseParse {
+        let rem = self.remaining();
+        let rem_len = rem.len();
+        let mut i = marker_len;
+        loop {
+            if i >= rem_len {
+                return CloseParse::Partial;
+            }
+            if rem[i] == b' ' || rem[i] == b'\t' {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        let (tag, word_end) = match self.tag_word_at(i, &CLOSE_TAGS) {
+            (Some(found), _) => found,
+            (None, true) => return CloseParse::Partial,
+            (None, false) => return CloseParse::None,
+        };
+        let mut j = word_end;
+        loop {
+            if j >= rem_len {
+                return CloseParse::Partial;
+            }
+            if rem[j] == b' ' || rem[j] == b'\t' {
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        if rem[j] == b'>' && self.kinds[self.pos + j] != 2 {
+            CloseParse::Full { tag, len: j + 1 }
+        } else {
+            CloseParse::None
+        }
+    }
+
+    fn parse_invoke_open(&self) -> InvokeParse {
+        let marker_len = match self.dsml_at(0) {
+            DsmlAt::Open(len) => len,
+            DsmlAt::Partial => return InvokeParse::Partial,
+            _ => return InvokeParse::None,
+        };
+        let word = match self.parse_open_word(marker_len) {
+            OpenWordParse::Full { tag, end, .. } if tag == "invoke" => end,
+            OpenWordParse::Partial => return InvokeParse::Partial,
+            _ => return InvokeParse::None,
+        };
+        let rem = self.remaining();
+        let rem_len = rem.len();
+        let mut i = word;
+        loop {
+            if i >= rem_len {
+                return InvokeParse::Partial;
+            }
+            if rem[i] == b' ' || rem[i] == b'\t' {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        match self.plain_status_at(i, "name") {
+            Match3::Full => i += 4,
+            Match3::Partial => return InvokeParse::Partial,
+            Match3::None => return InvokeParse::None,
+        }
+        loop {
+            if i >= rem_len {
+                return InvokeParse::Partial;
+            }
+            if rem[i] == b' ' || rem[i] == b'\t' {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if i >= rem_len {
+            return InvokeParse::Partial;
+        }
+        if rem[i] != b'=' || self.kinds[self.pos + i] == 2 {
+            return InvokeParse::None;
+        }
+        i += 1;
+        loop {
+            if i >= rem_len {
+                return InvokeParse::Partial;
+            }
+            if rem[i] == b' ' || rem[i] == b'\t' {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if i >= rem_len {
+            return InvokeParse::Partial;
+        }
+        if rem[i] != b'"' || self.kinds[self.pos + i] == 2 {
+            return InvokeParse::None;
+        }
+        InvokeParse::Full { len: i + 1 }
+    }
+
+    fn parse_parameter_header(&self) -> Result<ParamHeaderParse> {
+        let marker_len = match self.dsml_at(0) {
+            DsmlAt::Open(len) => len,
+            _ => return Ok(ParamHeaderParse::NotParameter),
+        };
+        let rem = self.remaining();
+        let rem_len = rem.len();
+        let mut i = marker_len;
+        let mut spaced = false;
+        loop {
+            if i >= rem_len {
+                return Ok(ParamHeaderParse::Partial);
+            }
+            if rem[i] == b' ' || rem[i] == b'\t' {
+                spaced = true;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        match self.plain_status_at(i, "parameter") {
+            Match3::Full => i += "parameter".len(),
+            Match3::Partial => return Ok(ParamHeaderParse::Partial),
+            Match3::None => return Ok(ParamHeaderParse::NotParameter),
+        }
+        if i < rem_len {
+            let next = rem[i];
+            if next.is_ascii_alphanumeric() || next == b'_' {
+                return Ok(ParamHeaderParse::NotParameter);
+            }
+        } else {
+            return Ok(ParamHeaderParse::Partial);
+        }
+        let skip_ws = |i: &mut usize| -> bool {
+            loop {
+                if *i >= rem_len {
+                    return false;
+                }
+                let byte = rem[*i];
+                if matches!(byte, b' ' | b'\t' | b'\n' | b'\r') {
+                    *i += 1;
+                } else {
+                    return true;
+                }
+            }
+        };
+        if !skip_ws(&mut i) {
+            return Ok(ParamHeaderParse::Partial);
+        }
+        match self.plain_status_at(i, "name") {
+            Match3::Full => i += 4,
+            Match3::Partial => return Ok(ParamHeaderParse::Partial),
+            Match3::None => {
+                return Ok(ParamHeaderParse::Malformed {
+                    consume_len: i.max(marker_len),
+                });
+            }
+        }
+        if !skip_ws(&mut i) {
+            return Ok(ParamHeaderParse::Partial);
+        }
+        if i >= rem_len {
+            return Ok(ParamHeaderParse::Partial);
+        }
+        if rem[i] != b'=' || self.kinds[self.pos + i] == 2 {
+            return Ok(ParamHeaderParse::Malformed {
+                consume_len: i.max(marker_len),
+            });
+        }
+        i += 1;
+        if !skip_ws(&mut i) {
+            return Ok(ParamHeaderParse::Partial);
+        }
+        if i >= rem_len {
+            return Ok(ParamHeaderParse::Partial);
+        }
+        if rem[i] != b'"' || self.kinds[self.pos + i] == 2 {
+            return Ok(ParamHeaderParse::Malformed {
+                consume_len: i.max(marker_len),
+            });
+        }
+        i += 1;
+        let key_start = i;
+        loop {
+            if i >= rem_len {
+                return Ok(ParamHeaderParse::Partial);
+            }
+            let byte = rem[i];
+            if byte == b'\\' {
+                i += 1;
+                if i >= rem_len {
+                    return Ok(ParamHeaderParse::Partial);
+                }
+                let ch = std::str::from_utf8(&rem[i..])
+                    .ok()
+                    .and_then(|s| s.chars().next())
+                    .map(char::len_utf8)
+                    .unwrap_or(1);
+                i += ch;
+                continue;
+            }
+            if byte == b'"' {
+                break;
+            }
+            i += 1;
+        }
+        let key_raw = std::str::from_utf8(&rem[key_start..i])
+            .map_err(|error| format!("invalid DeepSeek parameter name: {error}"))?;
+        let key = serde_json::from_str::<String>(&format!("\"{key_raw}\""))
+            .unwrap_or_else(|_| key_raw.to_owned());
+        i += 1;
+        loop {
+            if i >= rem_len {
+                return Ok(ParamHeaderParse::Partial);
+            }
+            if rem[i] == b' ' || rem[i] == b'\t' {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if i >= rem_len {
+            return Ok(ParamHeaderParse::Partial);
+        }
+        if rem[i] == b'>' && self.kinds[self.pos + i] != 2 {
+            return Ok(ParamHeaderParse::Full {
+                len: i + 1,
+                spaced,
+                key,
+                string_attr: None,
+            });
+        }
+        if rem[i] != b's' {
+            return Ok(ParamHeaderParse::Malformed {
+                consume_len: i.max(marker_len),
+            });
+        }
+        match self.plain_status_at(i, "string") {
+            Match3::Full => i += "string".len(),
+            Match3::Partial => return Ok(ParamHeaderParse::Partial),
+            Match3::None => {
+                return Ok(ParamHeaderParse::Malformed {
+                    consume_len: i.max(marker_len),
+                });
+            }
+        }
+        if !skip_ws(&mut i) {
+            return Ok(ParamHeaderParse::Partial);
+        }
+        if i >= rem_len {
+            return Ok(ParamHeaderParse::Partial);
+        }
+        if rem[i] != b'=' || self.kinds[self.pos + i] == 2 {
+            return Ok(ParamHeaderParse::Malformed {
+                consume_len: i.max(marker_len),
+            });
+        }
+        i += 1;
+        if !skip_ws(&mut i) {
+            return Ok(ParamHeaderParse::Partial);
+        }
+        if i >= rem_len {
+            return Ok(ParamHeaderParse::Partial);
+        }
+        if rem[i] != b'"' || self.kinds[self.pos + i] == 2 {
+            return Ok(ParamHeaderParse::Malformed {
+                consume_len: i.max(marker_len),
+            });
+        }
+        i += 1;
+        let value_start = i;
+        loop {
+            if i >= rem_len {
+                return Ok(ParamHeaderParse::Partial);
+            }
+            if rem[i] == b'"' {
+                break;
+            }
+            i += 1;
+        }
+        let string_attr = match &rem[value_start..i] {
+            b"true" => true,
+            b"false" => false,
+            _ => {
+                return Err("invalid DeepSeek parameter string attribute".into());
+            }
+        };
+        i += 1;
+        loop {
+            if i >= rem_len {
+                return Ok(ParamHeaderParse::Partial);
+            }
+            if rem[i] == b' ' || rem[i] == b'\t' {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if i >= rem_len {
+            return Ok(ParamHeaderParse::Partial);
+        }
+        if rem[i] != b'>' || self.kinds[self.pos + i] == 2 {
+            return Err("invalid DeepSeek parameter attribute syntax".into());
+        }
+        Ok(ParamHeaderParse::Full {
+            len: i + 1,
+            spaced,
+            key,
+            string_attr: Some(string_attr),
+        })
+    }
+}
+
+impl Parser {
+    fn has_quoted_literal(&self) -> bool {
+        self.call.as_ref().is_some_and(|call| call.literal_quoted)
+    }
+
+    fn skip_until_lt(&mut self) {
+        let rem = self.remaining();
+        if rem.is_empty() {
+            return;
+        }
+        if rem[0] == b'<' {
+            self.pos += 1;
+            return;
+        }
+        if let Some(index) = rem.iter().position(|&byte| byte == b'<') {
+            self.pos += index;
+        } else {
+            self.pos += rem.len();
+        }
+    }
+
+    fn append_raw(&mut self, slice: &str, out: &mut Vec<Parsed>) -> Result<()> {
+        if slice.is_empty() {
+            return Ok(());
+        }
+        let index = self.calls;
+        let call = self
+            .call
+            .as_mut()
+            .ok_or("DeepSeek tool arguments have no call")?;
+        if call.strict && call.literal.is_some() {
+            for byte in slice.bytes() {
+                if call.literal_escaped {
+                    call.literal_escaped = false;
+                } else if call.literal_quoted && byte == b'\\' {
+                    call.literal_escaped = true;
+                } else if byte == b'"' {
+                    call.literal_quoted = !call.literal_quoted;
+                }
+            }
+        }
+        call.arguments.push_str(slice);
+        call.publish(index, out)
+    }
+
+    fn append_string_data(&mut self, slice: &str, out: &mut Vec<Parsed>) -> Result<()> {
+        if slice.is_empty() {
+            return Ok(());
+        }
+        let index = self.calls;
+        let escaped = serde_json::to_string(slice).expect("serializing a string cannot fail");
+        let call = self
+            .call
+            .as_mut()
+            .ok_or("DeepSeek tool arguments have no call")?;
+        call.arguments.push_str(&escaped[1..escaped.len() - 1]);
+        call.publish(index, out)
+    }
+
+    fn start_parameter(
+        &mut self,
+        key: String,
+        string_attr: Option<bool>,
+        out: &mut Vec<Parsed>,
+    ) -> Result<ValueKind> {
+        let Some(is_string) = string_attr else {
+            return Ok(ValueKind::Inferred {
+                key,
+                raw: String::new(),
+            });
+        };
+        let index = self.calls;
+        let call = self
+            .call
+            .as_mut()
+            .ok_or("DeepSeek tool arguments have no call")?;
+        if call.has_argument {
+            call.close_literal();
+            call.arguments.push_str(", ");
+        } else {
+            call.arguments.push('{');
+            call.has_argument = true;
+        }
+        let key = serde_json::to_string(&key).expect("serializing a string cannot fail");
+        call.arguments.push_str(&key);
+        call.arguments.push_str(": ");
+        if is_string {
+            call.arguments.push('"');
+            call.literal = None;
+            call.publish(index, out)?;
+            Ok(ValueKind::String { stack: Vec::new() })
+        } else {
+            call.literal = Some(call.arguments.len());
+            Ok(ValueKind::Raw {
+                json_in_string: false,
+            })
+        }
+    }
+
+    fn finish_string_parameter(&mut self, out: &mut Vec<Parsed>) -> Result<()> {
+        let index = self.calls;
+        let call = self
+            .call
+            .as_mut()
+            .ok_or("DeepSeek tool arguments have no call")?;
+        call.arguments.push('"');
+        call.publish(index, out)
+    }
+
+    fn finish_raw_parameter(&mut self, out: &mut Vec<Parsed>) -> Result<()> {
+        let index = self.calls;
+        let call = self
+            .call
+            .as_mut()
+            .ok_or("DeepSeek tool arguments have no call")?;
+        call.close_literal();
+        call.publish(index, out)
+    }
+
+    fn finish_inferred_parameter(
+        &mut self,
+        key: String,
+        raw: String,
+        out: &mut Vec<Parsed>,
+    ) -> Result<()> {
+        let value = infer_value_json(&raw)?;
+        let index = self.calls;
+        let call = self
+            .call
+            .as_mut()
+            .ok_or("DeepSeek tool arguments have no call")?;
+        if call.has_argument {
+            call.close_literal();
+            call.arguments.push_str(", ");
+        } else {
+            call.arguments.push('{');
+            call.has_argument = true;
+        }
+        let key = serde_json::to_string(&key).expect("serializing a string cannot fail");
+        call.arguments.push_str(&key);
+        call.arguments.push_str(": ");
+        call.arguments.push_str(&value);
+        call.literal = None;
+        call.publish(index, out)
+    }
+
+    fn finish_call(&mut self, out: &mut Vec<Parsed>) -> Result<()> {
+        let index = self.calls;
+        let mut call = self
+            .call
+            .take()
+            .ok_or("DeepSeek tool arguments have no call")?;
+        call.close_literal();
+        if call.has_argument {
+            call.arguments.push('}');
+        } else {
+            call.arguments.push_str("{}");
+        }
+        validate_arguments(&call.arguments)?;
+        call.publish(index, out)?;
+        out.push(Parsed {
+            event: Event::ToolEnd { index },
+            span: None,
+        });
+        self.calls += 1;
+        Ok(())
+    }
+
+    fn feed(&mut self, text: &str, kind: ChunkKind) -> Result<Vec<Parsed>> {
+        self.append(text, kind);
+        let mut out = Vec::new();
+        while self.step(&mut out)? {}
+        self.compact();
+        Ok(out)
+    }
+
+    fn step(&mut self, out: &mut Vec<Parsed>) -> Result<bool> {
+        let state = std::mem::replace(&mut self.state, State::Finished);
+        let (next, progressed) = self.step_state(state, out)?;
+        self.state = next;
+        Ok(progressed)
+    }
+
+    fn step_state(&mut self, state: State, out: &mut Vec<Parsed>) -> Result<(State, bool)> {
+        match state {
+            State::Reasoning { strip_newlines } => self.step_text(true, strip_newlines, out),
+            State::Content { strip_newlines } => self.step_text(false, strip_newlines, out),
+            State::ToolCalls => self.step_tool_calls(out),
+            State::ToolName { mut name } => {
+                if self.at_end() {
+                    return Ok((State::ToolName { name }, false));
+                }
+                let rem = self.remaining();
+                if let Some(quote) = rem.iter().position(|&byte| byte == b'"') {
+                    let piece = std::str::from_utf8(&rem[..quote])
+                        .map_err(|error| format!("invalid DeepSeek tool name: {error}"))?;
+                    name.push_str(piece);
+                    self.pos += quote + 1;
+                    if name.len() > BUFFER_LIMIT {
+                        return Err("DeepSeek tool call exceeds the 1 MiB buffer bound".into());
+                    }
+                    if name.is_empty() {
+                        return Err("tool function name is empty".into());
+                    }
+                    Ok((State::InvokeAfterName { name }, true))
+                } else {
+                    let piece = std::str::from_utf8(rem)
+                        .map_err(|error| format!("invalid DeepSeek tool name: {error}"))?;
+                    name.push_str(piece);
+                    self.pos += rem.len();
+                    if name.len() > BUFFER_LIMIT {
+                        return Err("DeepSeek tool call exceeds the 1 MiB buffer bound".into());
+                    }
+                    Ok((State::ToolName { name }, true))
+                }
+            }
+            State::InvokeAfterName { name } => {
+                if self.at_end() {
+                    return Ok((State::InvokeAfterName { name }, false));
+                }
+                loop {
+                    if self.at_end() {
+                        return Ok((State::InvokeAfterName { name }, true));
+                    }
+                    let byte = self.remaining()[0];
+                    if matches!(byte, b' ' | b'\t' | b'\n' | b'\r') {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if self.remaining()[0] != b'>' {
+                    return Err("malformed DeepSeek invoke header".into());
+                }
+                self.pos += 1;
+                let call = Call {
+                    name: name.clone(),
+                    strict: self.strict_tools.contains(&name),
+                    ..Call::default()
+                };
+                call.check_size()?;
+                out.push(Parsed {
+                    event: Event::ToolBegin {
+                        index: self.calls,
+                        name,
+                        id: None,
+                    },
+                    span: None,
+                });
+                self.call = Some(call);
+                Ok((State::InvokeBody, true))
+            }
+            State::InvokeBody => self.step_invoke_body(out),
+            State::ParamValue { kind } => match kind {
+                ValueKind::String { stack } => self.step_param_string(stack, out),
+                ValueKind::Raw { json_in_string } => self.step_param_raw(json_in_string, out),
+                ValueKind::Inferred { key, raw } => self.step_param_inferred(key, raw, out),
+            },
+            State::SkipMalformedParam => self.step_skip_malformed(out),
+            State::Finished => {
+                if self.at_end() {
+                    Ok((State::Finished, false))
+                } else {
+                    self.pos = self.buf.len();
+                    Ok((State::Finished, true))
+                }
+            }
+        }
+    }
+
+    fn step_text(
+        &mut self,
+        reasoning: bool,
+        strip_newlines: bool,
+        out: &mut Vec<Parsed>,
+    ) -> Result<(State, bool)> {
+        let rebuild = |strip: bool| {
+            if reasoning {
+                State::Reasoning {
+                    strip_newlines: strip,
+                }
+            } else {
+                State::Content {
+                    strip_newlines: strip,
+                }
+            }
+        };
+        if self.at_end() {
+            return Ok((rebuild(strip_newlines), false));
+        }
+        if strip_newlines {
+            if self.remaining()[0] == b'\n' {
+                self.pos += 1;
+                return Ok((rebuild(true), true));
+            }
+        }
+        if reasoning && self.remaining()[0] == b'\n' {
+            let rem = self.remaining();
+            let newlines = rem.iter().take_while(|&&byte| byte == b'\n').count();
+            if newlines == rem.len() {
+                return Ok((rebuild(false), false));
+            }
+            match self.thinking_close_at(newlines) {
+                Match3::Full => {
+                    self.pos += newlines + THINKING_END.len();
+                    return Ok((
+                        State::Content {
+                            strip_newlines: true,
+                        },
+                        true,
+                    ));
+                }
+                Match3::Partial => return Ok((rebuild(false), false)),
+                Match3::None => {
+                    let text = std::str::from_utf8(&rem[..newlines])
+                        .map_err(|error| format!("invalid DeepSeek output: {error}"))?
+                        .to_owned();
+                    self.pos += newlines;
+                    out.push(Parsed {
+                        event: Event::Reasoning(text),
+                        span: None,
+                    });
+                    return Ok((rebuild(false), true));
+                }
+            }
+        }
+        if self.remaining()[0] == b'<' {
+            if reasoning {
+                match self.thinking_close_at(0) {
+                    Match3::Full => {
+                        self.pos += THINKING_END.len();
+                        return Ok((
+                            State::Content {
+                                strip_newlines: true,
+                            },
+                            true,
+                        ));
+                    }
+                    Match3::Partial => return Ok((rebuild(false), false)),
+                    Match3::None => {}
+                }
+            } else {
+                match self.thinking_close_at(0) {
+                    Match3::Full => {
+                        self.pos += THINKING_END.len();
+                        return Ok((rebuild(false), true));
+                    }
+                    Match3::Partial => return Ok((rebuild(false), false)),
+                    Match3::None => {}
+                }
+            }
+            if self.parse_tool_calls {
+                match self.dsml_at(0) {
+                    DsmlAt::Open(marker_len) => {
+                        self.pos += marker_len;
+                        return Ok((State::ToolCalls, true));
+                    }
+                    DsmlAt::Close(_) => {}
+                    DsmlAt::Partial => return Ok((rebuild(false), false)),
+                    DsmlAt::None => {}
+                }
+            }
+        }
+        let rem = self.remaining();
+        let end = if rem[0] == b'<' {
+            1 + rem[1..]
+                .iter()
+                .position(|&byte| byte == b'<')
+                .unwrap_or(rem.len() - 1)
+        } else {
+            rem.iter()
+                .position(|&byte| byte == b'<')
+                .unwrap_or(rem.len())
+        };
+        let text = std::str::from_utf8(&rem[..end])
+            .map_err(|error| format!("invalid DeepSeek output: {error}"))?
+            .to_owned();
+        let start = self.base + self.pos;
+        self.pos += end;
+        let span = Some(start..start + end);
+        out.push(Parsed {
+            event: if reasoning {
+                Event::Reasoning(text)
+            } else {
+                Event::Content(text)
+            },
+            span: if reasoning { None } else { span },
+        });
+        Ok((rebuild(false), true))
+    }
+
+    fn step_tool_calls(&mut self, _out: &mut Vec<Parsed>) -> Result<(State, bool)> {
+        if self.at_end() {
+            return Ok((State::ToolCalls, false));
+        }
+        match self.dsml_at(0) {
+            DsmlAt::Open(_) => match self.parse_invoke_open() {
+                InvokeParse::Full { len } => {
+                    self.pos += len;
+                    Ok((State::ToolName { name: String::new() }, true))
+                }
+                InvokeParse::Partial => Ok((State::ToolCalls, false)),
+                InvokeParse::None => {
+                    let marker_len = match self.dsml_at(0) {
+                        DsmlAt::Open(len) => len,
+                        _ => 1,
+                    };
+                    self.pos += marker_len;
+                    Ok((State::ToolCalls, true))
+                }
+            },
+            DsmlAt::Close(marker_len) => match self.parse_close_tag(marker_len) {
+                CloseParse::Full { tag, len } => {
+                    self.pos += len;
+                    if is_block_tag(tag) {
+                        Ok((State::Finished, true))
+                    } else {
+                        Ok((State::ToolCalls, true))
+                    }
+                }
+                CloseParse::Partial => Ok((State::ToolCalls, false)),
+                CloseParse::None => {
+                    self.pos += marker_len;
+                    Ok((State::ToolCalls, true))
+                }
+            },
+            DsmlAt::Partial => Ok((State::ToolCalls, false)),
+            DsmlAt::None => {
+                let rem = self.remaining();
+                let bare = "invoke name=\"";
+                let invoke_at = rem
+                    .windows(bare.len())
+                    .position(|window| window == bare.as_bytes());
+                let lt_at = rem.iter().position(|&byte| byte == b'<');
+                if let Some(invoke_at) = invoke_at
+                    && lt_at.is_none_or(|lt| invoke_at < lt)
+                    && self.plain_status_at(invoke_at, bare) == Match3::Full
+                {
+                    self.pos += invoke_at + bare.len();
+                    return Ok((State::ToolName { name: String::new() }, true));
+                }
+                if lt_at == Some(0) {
+                    self.pos += 1;
+                } else if let Some(lt_at) = lt_at {
+                    self.pos += lt_at;
+                } else {
+                    self.pos += rem.len();
+                }
+                Ok((State::ToolCalls, true))
+            }
+        }
+    }
+
+    fn step_invoke_body(&mut self, out: &mut Vec<Parsed>) -> Result<(State, bool)> {
+        if self.at_end() {
+            return Ok((State::InvokeBody, false));
+        }
+        match self.dsml_at(0) {
+            DsmlAt::Open(marker_len) => match self.parse_parameter_header()? {
+                ParamHeaderParse::Full {
+                    len,
+                    spaced,
+                    key,
+                    string_attr,
+                } => {
+                    if let Some(mode) = self.param_mode {
+                        if mode != spaced {
+                            return Err(
+                                "mixed DeepSeek parameter spellings in one function_calls block"
+                                    .into(),
+                            );
+                        }
+                    } else {
+                        self.param_mode = Some(spaced);
+                    }
+                    self.pos += len;
+                    let kind = self.start_parameter(key, string_attr, out)?;
+                    Ok((State::ParamValue { kind }, true))
+                }
+                ParamHeaderParse::Partial => Ok((State::InvokeBody, false)),
+                ParamHeaderParse::Malformed { consume_len } => {
+                    let advance = consume_len
+                        .max(marker_len)
+                        .min(self.buf.len().saturating_sub(self.pos))
+                        .max(1);
+                    self.pos += advance;
+                    Ok((State::SkipMalformedParam, true))
+                }
+                ParamHeaderParse::NotParameter => {
+                    self.pos += marker_len;
+                    Ok((State::InvokeBody, true))
+                }
+            },
+            DsmlAt::Close(marker_len) => match self.parse_close_tag(marker_len) {
+                CloseParse::Full { tag, len } => {
+                    self.pos += len;
+                    if tag == "invoke" {
+                        self.finish_call(out)?;
+                        Ok((State::ToolCalls, true))
+                    } else if is_block_tag(tag) {
+                        if self.call.is_some() {
+                            self.finish_call(out)?;
+                        }
+                        Ok((State::Finished, true))
+                    } else {
+                        Ok((State::InvokeBody, true))
+                    }
+                }
+                CloseParse::Partial => Ok((State::InvokeBody, false)),
+                CloseParse::None => {
+                    self.pos += marker_len;
+                    Ok((State::InvokeBody, true))
+                }
+            },
+            DsmlAt::Partial => Ok((State::InvokeBody, false)),
+            DsmlAt::None => {
+                self.skip_until_lt();
+                Ok((State::InvokeBody, true))
+            }
+        }
+    }
+
+    fn step_skip_malformed(&mut self, out: &mut Vec<Parsed>) -> Result<(State, bool)> {
+        if self.at_end() {
+            return Ok((State::SkipMalformedParam, false));
+        }
+        match self.dsml_at(0) {
+            DsmlAt::Close(marker_len) => match self.parse_close_tag(marker_len) {
+                CloseParse::Full { tag, len } => {
+                    self.pos += len;
+                    if tag == "parameter" {
+                        Ok((State::InvokeBody, true))
+                    } else if tag == "invoke" {
+                        self.finish_call(out)?;
+                        Ok((State::ToolCalls, true))
+                    } else if is_block_tag(tag) {
+                        if self.call.is_some() {
+                            self.finish_call(out)?;
+                        }
+                        Ok((State::Finished, true))
+                    } else {
+                        Ok((State::SkipMalformedParam, true))
+                    }
+                }
+                CloseParse::Partial => Ok((State::SkipMalformedParam, false)),
+                CloseParse::None => {
+                    self.pos += marker_len;
+                    Ok((State::SkipMalformedParam, true))
+                }
+            },
+            DsmlAt::Partial => Ok((State::SkipMalformedParam, false)),
+            DsmlAt::Open(_) | DsmlAt::None => {
+                self.skip_until_lt();
+                Ok((State::SkipMalformedParam, true))
+            }
+        }
+    }
+
+    fn step_param_string(
+        &mut self,
+        mut stack: Vec<String>,
+        out: &mut Vec<Parsed>,
+    ) -> Result<(State, bool)> {
+        let mut progressed = false;
+        loop {
+            if self.at_end() {
+                return Ok((
+                    State::ParamValue {
+                        kind: ValueKind::String { stack },
+                    },
+                    progressed,
+                ));
+            }
+            match self.dsml_at(0) {
+                DsmlAt::Partial => {
+                    return Ok((
+                        State::ParamValue {
+                            kind: ValueKind::String { stack },
+                        },
+                        progressed,
+                    ));
+                }
+                DsmlAt::Open(marker_len) => match self.parse_open_word(marker_len) {
+                    OpenWordParse::Partial => {
+                        return Ok((
+                            State::ParamValue {
+                                kind: ValueKind::String { stack },
+                            },
+                            progressed,
+                        ));
+                    }
+                    OpenWordParse::Full { tag, end, .. } => {
+                        stack.push(tag.to_owned());
+                        let slice = self.remaining_str()[..end].to_owned();
+                        self.append_string_data(&slice, out)?;
+                        self.pos += end;
+                        progressed = true;
+                    }
+                    OpenWordParse::None => {
+                        let slice = self.remaining_str()[..marker_len].to_owned();
+                        self.append_string_data(&slice, out)?;
+                        self.pos += marker_len;
+                        progressed = true;
+                    }
+                },
+                DsmlAt::Close(marker_len) => match self.parse_close_tag(marker_len) {
+                    CloseParse::Partial => {
+                        return Ok((
+                            State::ParamValue {
+                                kind: ValueKind::String { stack },
+                            },
+                            progressed,
+                        ));
+                    }
+                    CloseParse::Full { tag, len } => {
+                        if tag == "parameter"
+                            && stack.last().map(String::as_str) != Some("parameter")
+                        {
+                            self.pos += len;
+                            self.finish_string_parameter(out)?;
+                            return Ok((State::InvokeBody, true));
+                        }
+                        if stack.last().map(String::as_str) == Some(tag) {
+                            stack.pop();
+                        }
+                        let slice = self.remaining_str()[..len].to_owned();
+                        self.append_string_data(&slice, out)?;
+                        self.pos += len;
+                        progressed = true;
+                    }
+                    CloseParse::None => {
+                        let slice = self.remaining_str()[..marker_len].to_owned();
+                        self.append_string_data(&slice, out)?;
+                        self.pos += marker_len;
+                        progressed = true;
+                    }
+                },
+                DsmlAt::None => {
+                    let rem = self.remaining();
+                    let len = if rem[0] == b'<' {
+                        1
+                    } else {
+                        rem.iter()
+                            .position(|&byte| byte == b'<')
+                            .unwrap_or(rem.len())
+                    };
+                    let slice = self.remaining_str()[..len].to_owned();
+                    self.append_string_data(&slice, out)?;
+                    self.pos += len;
+                    progressed = true;
+                }
+            }
+        }
+    }
+
+    fn step_param_raw(
+        &mut self,
+        mut json_in_string: bool,
+        out: &mut Vec<Parsed>,
+    ) -> Result<(State, bool)> {
+        let mut progressed = false;
+        loop {
+            if self.at_end() {
+                return Ok((
+                    State::ParamValue {
+                        kind: ValueKind::Raw { json_in_string },
+                    },
+                    progressed,
+                ));
+            }
+            let rem = self.remaining();
+            let byte = rem[0];
+            if byte == b'"' {
+                self.append_raw("\"", out)?;
+                self.pos += 1;
+                json_in_string = !json_in_string;
+                progressed = true;
+                continue;
+            }
+            if byte == b'\\' && json_in_string {
+                if rem.len() < 2 {
+                    return Ok((
+                        State::ParamValue {
+                            kind: ValueKind::Raw { json_in_string },
+                        },
+                        progressed,
+                    ));
+                }
+                let next_len = std::str::from_utf8(&rem[1..])
+                    .ok()
+                    .and_then(|text| text.chars().next())
+                    .map(char::len_utf8)
+                    .unwrap_or(1);
+                let total = 1 + next_len;
+                let slice = self.remaining_str()[..total].to_owned();
+                self.append_raw(&slice, out)?;
+                self.pos += total;
+                progressed = true;
+                continue;
+            }
+            if byte == b'<' && !json_in_string {
+                match self.dsml_at(0) {
+                    DsmlAt::Partial => {
+                        return Ok((
+                            State::ParamValue {
+                                kind: ValueKind::Raw { json_in_string },
+                            },
+                            progressed,
+                        ));
+                    }
+                    DsmlAt::Close(marker_len) => match self.parse_close_tag(marker_len) {
+                        CloseParse::Partial => {
+                            return Ok((
+                                State::ParamValue {
+                                    kind: ValueKind::Raw { json_in_string },
+                                },
+                                progressed,
+                            ));
+                        }
+                        CloseParse::Full { tag, len } if tag == "parameter" => {
+                            self.pos += len;
+                            self.finish_raw_parameter(out)?;
+                            return Ok((State::InvokeBody, true));
+                        }
+                        CloseParse::Full { len, .. } => {
+                            let slice = self.remaining_str()[..len].to_owned();
+                            self.append_raw(&slice, out)?;
+                            self.pos += len;
+                            progressed = true;
+                            continue;
+                        }
+                        CloseParse::None => {
+                            let slice = self.remaining_str()[..marker_len].to_owned();
+                            self.append_raw(&slice, out)?;
+                            self.pos += marker_len;
+                            progressed = true;
+                            continue;
+                        }
+                    },
+                    DsmlAt::Open(marker_len) => {
+                        let slice = self.remaining_str()[..marker_len].to_owned();
+                        self.append_raw(&slice, out)?;
+                        self.pos += marker_len;
+                        progressed = true;
+                        continue;
+                    }
+                    DsmlAt::None => {
+                        self.append_raw("<", out)?;
+                        self.pos += 1;
+                        progressed = true;
+                        continue;
+                    }
+                }
+            }
+            let stop = rem
+                .iter()
+                .position(|&current| {
+                    current == b'"'
+                        || (json_in_string && current == b'\\')
+                        || (!json_in_string && current == b'<')
+                })
+                .unwrap_or(rem.len());
+            let stop = stop.max(1);
+            let slice = self.remaining_str()[..stop].to_owned();
+            self.append_raw(&slice, out)?;
+            self.pos += stop;
+            progressed = true;
+        }
+    }
+
+    fn step_param_inferred(
+        &mut self,
+        key: String,
+        mut raw: String,
+        out: &mut Vec<Parsed>,
+    ) -> Result<(State, bool)> {
+        let mut progressed = false;
+        loop {
+            if self.at_end() {
+                return Ok((
+                    State::ParamValue {
+                        kind: ValueKind::Inferred { key, raw },
+                    },
+                    progressed,
+                ));
+            }
+            let rem = self.remaining();
+            if rem[0] == b'<' {
+                match self.dsml_at(0) {
+                    DsmlAt::Partial => {
+                        return Ok((
+                            State::ParamValue {
+                                kind: ValueKind::Inferred { key, raw },
+                            },
+                            progressed,
+                        ));
+                    }
+                    DsmlAt::Close(marker_len) => match self.parse_close_tag(marker_len) {
+                        CloseParse::Partial => {
+                            return Ok((
+                                State::ParamValue {
+                                    kind: ValueKind::Inferred { key, raw },
+                                },
+                                progressed,
+                            ));
+                        }
+                        CloseParse::Full { tag, len } if tag == "parameter" => {
+                            self.pos += len;
+                            self.finish_inferred_parameter(key, raw, out)?;
+                            return Ok((State::InvokeBody, true));
+                        }
+                        CloseParse::Full { len, .. } => {
+                            raw.push_str(&self.remaining_str()[..len]);
+                            self.pos += len;
+                            progressed = true;
+                            continue;
+                        }
+                        CloseParse::None => {
+                            raw.push_str(&self.remaining_str()[..marker_len]);
+                            self.pos += marker_len;
+                            progressed = true;
+                            continue;
+                        }
+                    },
+                    DsmlAt::Open(marker_len) => {
+                        raw.push_str(&self.remaining_str()[..marker_len]);
+                        self.pos += marker_len;
+                        progressed = true;
+                        continue;
+                    }
+                    DsmlAt::None => {
+                        raw.push('<');
+                        self.pos += 1;
+                        progressed = true;
+                        continue;
+                    }
+                }
+            }
+            let stop = rem.iter().position(|&byte| byte == b'<').unwrap_or(rem.len());
+            raw.push_str(&self.remaining_str()[..stop]);
+            self.pos += stop;
+            progressed = true;
+        }
+    }
+
+    fn finish(self, cause: Termination) -> Result<Vec<Parsed>> {
+        let mut out = Vec::new();
+        if matches!(cause, Termination::Cancelled | Termination::ExecutionError) {
+            return Ok(out);
+        }
+        match &self.state {
+            State::Content { strip_newlines } => {
+                let mut start = self.pos;
+                if *strip_newlines {
+                    while start < self.buf.len() && self.buf.as_bytes()[start] == b'\n' {
+                        start += 1;
+                    }
+                }
+                if start < self.buf.len() {
+                    let text = self.buf[start..].to_owned();
+                    let abs = self.base + start;
+                    out.push(Parsed {
+                        event: Event::Content(text),
+                        span: Some(abs..self.base + self.buf.len()),
+                    });
+                }
+            }
+            State::Reasoning { strip_newlines } => {
+                let mut start = self.pos;
+                if *strip_newlines {
+                    while start < self.buf.len() && self.buf.as_bytes()[start] == b'\n' {
+                        start += 1;
+                    }
+                }
+                if start < self.buf.len() {
+                    let text = self.buf[start..].to_owned();
+                    out.push(Parsed {
+                        event: Event::Reasoning(text),
+                        span: None,
+                    });
+                }
+            }
+            _ => {}
+        }
+        if cause == Termination::Eos && self.call.is_some() {
+            return Err("incomplete DeepSeek tool call at end of response".into());
+        }
+        Ok(out)
+    }
+}
+
+fn infer_value_json(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "nan" | "+nan" | "-nan" | "inf" | "+inf" | "-inf" | "infinity" | "+infinity" | "-infinity"
+    ) {
+        return Err("non-finite DeepSeek tool argument value".into());
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(value) => Ok(serde_json::to_string(&value).expect("serializing JSON cannot fail")),
+        Err(error) => {
+            if trimmed.parse::<f64>().is_ok_and(|value| !value.is_finite()) {
+                return Err("non-finite DeepSeek tool argument value".into());
+            }
+            let message = error.to_string();
+            if message.contains("out of range") {
+                return Err("non-finite DeepSeek tool argument value".into());
+            }
+            Ok(serde_json::to_string(raw).expect("serializing a string cannot fail"))
+        }
+    }
+}
+
 pub struct DsmlOutput<const SPACED: bool> {
     consumed: usize,
     reasoning_open: bool,
-    spans: Vec<Option<std::ops::Range<usize>>>,
-    machine: Option<OutputParser>,
-    pending: String,
-    last_action: OutputAction,
-    call: Option<Call>,
-    strict_tools: HashSet<String>,
-    calls: usize,
+    spans: Vec<Option<Range<usize>>>,
+    parser: Option<Parser>,
     structured: bool,
     verbatim: bool,
     special_tokens: Vec<(u32, String)>,
     last_token: Option<u32>,
+    offset: usize,
 }
 
 impl<const SPACED: bool> DsmlOutput<SPACED> {
-    fn apply(&mut self, actions: Vec<OutputActionSegment>, events: &mut Vec<Event>) -> Result<()> {
-        let mut consumed = 0;
-        for segment in actions {
-            let end = consumed + segment.byte_len;
-            let source = self
-                .pending
-                .get(consumed..end)
-                .ok_or("DeepSeek parser returned an invalid source span")?;
-            // The upstream parser skips leading newlines; other non-reasoning actions end reasoning.
-            if self.reasoning_open
-                && segment.action != OutputAction::Reasoning
-                && !(segment.action == OutputAction::Skip && source.bytes().all(|b| b == b'\n'))
-            {
+    fn apply_parsed(&mut self, parsed: Vec<Parsed>, events: &mut Vec<Event>) {
+        for parsed in parsed {
+            if matches!(parsed.event, Event::Content(_)) {
+                self.spans.push(parsed.span);
+            }
+            if self.reasoning_open && !matches!(parsed.event, Event::Reasoning(_)) {
                 self.reasoning_open = false;
             }
-            let repeated = self.last_action == segment.action;
-            self.last_action = segment.action;
-            match segment.action {
-                OutputAction::Content => {
-                    if !source.is_empty() {
-                        self.spans
-                            .push(Some(self.consumed + consumed..self.consumed + end));
-                        events.push(Event::Content(source.to_owned()));
-                        self.verbatim = self.structured && !source.trim().is_empty();
-                    }
-                }
-                OutputAction::Reasoning => {
-                    if !source.is_empty() {
-                        events.push(Event::Reasoning(source.to_owned()));
-                    }
-                }
-                OutputAction::ToolCallBegin if !repeated => {
-                    if self.call.is_some() {
-                        return Err(
-                            "DeepSeek parser began a tool call before completing its predecessor"
-                                .into(),
-                        );
-                    }
-                    self.call = Some(Call::default());
-                }
-                OutputAction::ToolName => {
-                    self.call
-                        .as_mut()
-                        .ok_or("DeepSeek tool name has no call")?
-                        .name
-                        .push_str(source);
-                }
-                OutputAction::ToolNameEnd if !repeated => {
-                    let call = self.call.as_mut().ok_or("DeepSeek tool name has no call")?;
-                    call.strict = self.strict_tools.contains(&call.name);
-                    if call.name.is_empty() {
-                        return Err("tool function name is empty".into());
-                    }
-                    events.push(Event::ToolBegin {
-                        index: self.calls,
-                        name: call.name.clone(),
-                        id: None,
-                    });
-                }
-                OutputAction::LabelToolCallArguments(label) if !repeated => {
-                    let call = self
-                        .call
-                        .as_mut()
-                        .ok_or("DeepSeek tool arguments have no call")?;
-                    if label == ArgumentsLabel::ArgumentSeparator {
-                        call.close_literal();
-                    }
-                    call.arguments.push_str(label.as_str());
-                    // The parser labels a string value's opening quote; other values follow bare.
-                    call.literal = match label {
-                        ArgumentsLabel::KeyValueSeparator => Some(call.arguments.len()),
-                        ArgumentsLabel::StringOpen => None,
-                        _ => call.literal,
-                    };
-                }
-                OutputAction::ToolCallArgumentsText {
-                    is_string_value: string,
-                } => {
-                    let call = self.call.as_mut().ok_or("DeepSeek tool arguments have no call")?;
-                    if string {
-                        let escaped = serde_json::to_string(source)
-                            .expect("serializing a string cannot fail");
-                        call.arguments.push_str(&escaped[1..escaped.len() - 1]);
-                    } else {
-                        if call.strict && call.literal.is_some() {
-                            for b in source.bytes() {
-                                if call.literal_escaped { call.literal_escaped = false; }
-                                else if call.literal_quoted && b == b'\\' { call.literal_escaped = true; }
-                                else if b == b'"' { call.literal_quoted = !call.literal_quoted; }
-                            }
-                        }
-                        call.arguments.push_str(source);
-                    }
-                    call.publish(self.calls, events)?;
-                }
-                OutputAction::ToolCallArgumentsEnd { closing_text } if !repeated => {
-                    let mut call = self
-                        .call
-                        .take()
-                        .ok_or("DeepSeek tool arguments have no call")?;
-                    call.close_literal();
-                    call.arguments.push_str(closing_text);
-                    validate_arguments(&call.arguments)?;
-                    call.publish(self.calls, events)?;
-                    events.push(Event::ToolEnd { index: self.calls });
-                    self.calls += 1;
-                }
-                OutputAction::Label(label) if !repeated => {
-                    self.spans.push(None);
-                    events.push(Event::Content(label.into()))
-                }
-                OutputAction::ToSpace => {
-                    self.spans
-                        .push(Some(self.consumed + consumed..self.consumed + end));
-                    events.push(Event::Content(" ".into()));
-                }
-                _ => {}
-            }
-            if let Some(call) = &self.call {
-                call.check_size()?;
-            }
-            consumed = end;
+            events.push(parsed.event);
+        }
+        if let Some(parser) = &self.parser {
+            self.consumed = parser.consumed();
+        }
+    }
+
+    fn feed(&mut self, text: &str, kind: ChunkKind, events: &mut Vec<Event>) -> Result<()> {
+        let parsed = self
+            .parser
+            .as_mut()
+            .ok_or("output presentation is finished")?
+            .feed(text, kind)?;
+        if self.structured
+            && !self.verbatim
+            && parsed
+                .iter()
+                .any(|parsed| matches!(&parsed.event, Event::Content(text) if !text.trim().is_empty()))
+        {
+            self.verbatim = true;
+        }
+        self.apply_parsed(parsed, events);
+        Ok(())
+    }
+
+    fn present(&mut self, text: &str, kind: ChunkKind, events: &mut Vec<Event>) -> Result<()> {
+        let mut rest = text;
+        while self.structured
+            && !self.verbatim
+            && !rest.is_empty()
+            && kind != ChunkKind::SpecialToken
+        {
+            let length = rest.chars().next().unwrap().len_utf8();
+            self.feed(&rest[..length], kind, events)?;
+            self.offset += length;
+            rest = &rest[length..];
+        }
+        if !rest.is_empty() {
             if self.verbatim {
-                break;
+                let start = self.offset;
+                self.offset += rest.len();
+                self.consumed = self.offset;
+                self.spans.push(Some(start..self.offset));
+                events.push(Event::Content(rest.to_owned()));
+            } else {
+                self.feed(rest, kind, events)?;
+                self.offset += rest.len();
             }
-        }
-        self.pending.drain(..consumed);
-        self.consumed += consumed;
-        if self.verbatim && !self.pending.is_empty() {
-            self.spans
-                .push(Some(self.consumed..self.consumed + self.pending.len()));
-            self.consumed += self.pending.len();
-            events.push(Event::Content(std::mem::take(&mut self.pending)));
-        }
-        if self.pending.len() > BUFFER_LIMIT {
-            return Err("DeepSeek parser exceeds the 1 MiB buffer bound".into());
         }
         Ok(())
     }
@@ -245,67 +1698,37 @@ impl<const SPACED: bool> DsmlOutput<SPACED> {
         self.special_tokens = tokens;
         self
     }
-
-    fn present(&mut self, text: &str, kind: ChunkKind, events: &mut Vec<Event>) -> Result<()> {
-        let mut rest = text;
-        while self.structured
-            && !self.verbatim
-            && !rest.is_empty()
-            && kind != ChunkKind::SpecialToken
-        {
-            let length = rest.chars().next().unwrap().len_utf8();
-            self.feed(&rest[..length], kind, events)?;
-            rest = &rest[length..];
-        }
-        if !rest.is_empty() {
-            if self.verbatim {
-                self.spans
-                    .push(Some(self.consumed..self.consumed + rest.len()));
-                self.consumed += rest.len();
-                events.push(Event::Content(rest.to_owned()));
-            } else {
-                self.feed(rest, kind, events)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn feed(&mut self, text: &str, kind: ChunkKind, events: &mut Vec<Event>) -> Result<()> {
-        self.pending.push_str(text);
-        let actions = self.machine.as_mut().unwrap().feed(text, kind);
-        self.apply(actions, events)
-    }
 }
 
 impl<const SPACED: bool> ModelOutput for DsmlOutput<SPACED> {
     type Config = OutputConfig;
 
     fn new(config: OutputConfig) -> Self {
+        let strict_tools: HashSet<String> = config
+            .tools
+            .iter()
+            .filter_map(|tool| {
+                let f = tool.get("function")?;
+                (f["strict"].as_bool() == Some(true))
+                    .then(|| f["name"].as_str())
+                    .flatten()
+                    .map(str::to_owned)
+            })
+            .collect();
         Self {
             consumed: 0,
             reasoning_open: config.start == OutputStart::Reasoning,
             spans: vec![],
-            machine: Some(OutputParser::new(ParsingOptions {
-                parse_tool_calls: !config.tools.is_empty(),
-                starts_in_tool_calls: config.start == OutputStart::ToolBody,
-                // Helios grammars also support scalar JSON and non-JSON languages.
-                parse_json_output: false,
-                thinking_initial_stage: (config.start == OutputStart::Reasoning)
-                    .then_some(ThinkingInitialStage::ReasoningStart),
-                ..ParsingOptions::default()
-            })),
-            pending: String::new(),
-            last_action: OutputAction::Skip,
-            call: None,
-            strict_tools: config.tools.iter().filter_map(|tool| {
-                let f = tool.get("function")?;
-                (f["strict"].as_bool() == Some(true)).then(|| f["name"].as_str()).flatten().map(str::to_owned)
-            }).collect(),
-            calls: 0,
+            parser: Some(Parser::new(
+                config.start,
+                strict_tools,
+                !config.tools.is_empty(),
+            )),
             structured: config.structured,
             verbatim: false,
             special_tokens: Vec::new(),
             last_token: None,
+            offset: 0,
         }
     }
 
@@ -326,7 +1749,7 @@ impl<const SPACED: bool> ModelOutput for DsmlOutput<SPACED> {
         })
     }
 
-    fn content_spans(&self) -> Vec<Option<std::ops::Range<usize>>> {
+    fn content_spans(&self) -> Vec<Option<Range<usize>>> {
         self.spans.clone()
     }
     fn consumed_bytes(&self) -> usize {
@@ -334,7 +1757,7 @@ impl<const SPACED: bool> ModelOutput for DsmlOutput<SPACED> {
     }
     fn push(&mut self, input: Input<'_>) -> Result<Vec<Event>> {
         self.spans.clear();
-        if self.machine.is_none() {
+        if self.parser.is_none() {
             return Err("output presentation is finished".into());
         }
         let text = match input {
@@ -344,7 +1767,6 @@ impl<const SPACED: bool> ModelOutput for DsmlOutput<SPACED> {
             }
             Input::Text(text) => text,
         };
-        // A completed control token ends its decoded span; clipped stop spans carry no token ID.
         let special = self.last_token.take().and_then(|token| {
             self.special_tokens
                 .iter()
@@ -363,9 +1785,15 @@ impl<const SPACED: bool> ModelOutput for DsmlOutput<SPACED> {
             }
             let end = text.len() - marker.len();
             self.present(&text[..end], plain_kind, &mut events)?;
-            let kind = if marker == "｜DSML｜" && self.call.as_ref().is_some_and(|call| call.literal_quoted) {
+            let quoted = self
+                .parser
+                .as_ref()
+                .is_some_and(Parser::has_quoted_literal);
+            let kind = if marker == "｜DSML｜" && quoted {
                 ChunkKind::PlainTokens
-            } else { ChunkKind::SpecialToken };
+            } else {
+                ChunkKind::SpecialToken
+            };
             self.present(&text[end..], kind, &mut events)?;
         } else {
             self.present(text, plain_kind, &mut events)?;
@@ -375,22 +1803,27 @@ impl<const SPACED: bool> ModelOutput for DsmlOutput<SPACED> {
 
     fn finish(&mut self, cause: Termination) -> Result<Vec<Event>> {
         self.spans.clear();
-        let machine = self
-            .machine
+        let parser = self
+            .parser
             .take()
             .ok_or("output presentation is finished")?;
         if matches!(cause, Termination::Cancelled | Termination::ExecutionError) {
-            self.pending.clear();
-            self.call = None;
             return Ok(vec![]);
         }
         let mut events = Vec::new();
         if !self.verbatim {
-            self.apply(machine.finish(), &mut events)?;
+            let parsed = parser.finish(cause)?;
+            for parsed in parsed {
+                if matches!(parsed.event, Event::Content(_)) {
+                    self.spans.push(parsed.span);
+                }
+                if self.reasoning_open && !matches!(parsed.event, Event::Reasoning(_)) {
+                    self.reasoning_open = false;
+                }
+                events.push(parsed.event);
+            }
         }
-        if self.call.take().is_some() && cause == Termination::Eos {
-            return Err("incomplete DeepSeek tool call at end of response".into());
-        }
+        self.consumed = self.offset;
         Ok(events)
     }
 }
