@@ -57,112 +57,147 @@ impl TypeMask {
     }
 }
 
-fn numbers_equal(a: &serde_json::Number, b: &serde_json::Number) -> bool {
-    if let (Some(x), Some(y)) = (a.as_i64(), b.as_i64()) {
-        return x == y;
+/// JSON Schema 2020-12 section 6.1.1 treats finite numbers with zero fraction as integers.
+fn is_json_integer(n: &serde_json::Number) -> bool {
+    n.is_i64()
+        || n.is_u64()
+        || n.as_f64()
+            .is_some_and(|f| f.is_finite() && f.fract() == 0.0)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum NumKey {
+    Int(i128),
+    Frac(u64),
+}
+
+fn num_key(n: &serde_json::Number) -> Option<NumKey> {
+    if let Some(i) = n.as_i64() {
+        return Some(NumKey::Int(i128::from(i)));
     }
-    if let (Some(x), Some(y)) = (a.as_u64(), b.as_u64()) {
-        return x == y;
+    if let Some(u) = n.as_u64() {
+        return Some(NumKey::Int(i128::from(u)));
     }
-    match (a.as_f64(), b.as_f64()) {
-        (Some(x), Some(y)) => x == y,
-        _ => a == b,
+    let f = n.as_f64()?;
+    if !f.is_finite() {
+        return None;
+    }
+    if f.fract() == 0.0 {
+        if f >= i128::MIN as f64 && f <= i128::MAX as f64 {
+            return Some(NumKey::Int(f as i128));
+        }
+        return Some(NumKey::Frac(f.to_bits()));
+    }
+    let f = if f == 0.0 { 0.0 } else { f };
+    Some(NumKey::Frac(f.to_bits()))
+}
+
+fn number_key(value: &Value) -> Option<NumKey> {
+    match value {
+        Value::Number(n) => num_key(n),
+        _ => None,
     }
 }
 
-fn scalar_eq(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Null, Value::Null) => true,
-        (Value::Bool(x), Value::Bool(y)) => x == y,
-        (Value::String(x), Value::String(y)) => x == y,
-        (Value::Number(x), Value::Number(y)) => numbers_equal(x, y),
-        _ => false,
-    }
-}
-
-fn numbers_equal_values(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Number(x), Value::Number(y)) => numbers_equal(x, y),
-        _ => false,
-    }
-}
-
-fn intersect_restriction<T: Clone>(
-    a: &Option<Vec<T>>,
-    b: &Option<Vec<T>>,
-    eq: impl Fn(&T, &T) -> bool,
-) -> Option<Vec<T>> {
+fn intersect_set<T: Clone + Eq + std::hash::Hash>(
+    a: &Option<std::collections::HashSet<T>>,
+    b: &Option<std::collections::HashSet<T>>,
+) -> Option<std::collections::HashSet<T>> {
     match (a, b) {
         (None, other) | (other, None) => other.clone(),
-        (Some(x), Some(y)) => Some(
-            x.iter()
-                .filter(|v| y.iter().any(|w| eq(v, w)))
-                .cloned()
-                .collect(),
-        ),
+        (Some(x), Some(y)) => Some(x.intersection(y).cloned().collect()),
     }
 }
 
-fn union_restriction<T: Clone>(
-    a: &Option<Vec<T>>,
-    b: &Option<Vec<T>>,
+fn union_set<T: Clone + Eq + std::hash::Hash>(
+    a: &Option<std::collections::HashSet<T>>,
+    b: &Option<std::collections::HashSet<T>>,
     a_allowed: bool,
     b_allowed: bool,
-    eq: impl Fn(&T, &T) -> bool,
-) -> Option<Vec<T>> {
+) -> Option<std::collections::HashSet<T>> {
     match (a_allowed, b_allowed) {
         (false, false) => None,
         (true, false) => a.clone(),
         (false, true) => b.clone(),
         (true, true) => match (a, b) {
             (None, _) | (_, None) => None,
-            (Some(x), Some(y)) => {
-                let mut out = x.clone();
-                for value in y {
-                    if !out.iter().any(|existing| eq(existing, value)) {
-                        out.push(value.clone());
-                    }
-                }
-                Some(out)
-            }
+            (Some(x), Some(y)) => Some(x.union(y).cloned().collect()),
+        },
+    }
+}
+
+fn intersect_bool(a: Option<u8>, b: Option<u8>) -> Option<u8> {
+    match (a, b) {
+        (None, other) | (other, None) => other,
+        (Some(x), Some(y)) => Some(x & y),
+    }
+}
+
+fn union_bool(a: Option<u8>, b: Option<u8>, a_allowed: bool, b_allowed: bool) -> Option<u8> {
+    match (a_allowed, b_allowed) {
+        (false, false) => None,
+        (true, false) => a,
+        (false, true) => b,
+        (true, true) => match (a, b) {
+            (None, _) | (_, None) => None,
+            (Some(x), Some(y)) => Some(x | y),
         },
     }
 }
 
 #[derive(Clone)]
-struct Constraint {
+struct Leaf {
     mask: u8,
-    strings: Option<Vec<String>>,
-    booleans: Option<Vec<bool>>,
-    numbers: Option<Vec<Value>>,
+    strings: Option<std::collections::HashSet<String>>,
+    /// Bit 0 allows false, bit 1 allows true.
+    booleans: Option<u8>,
+    integers: Option<std::collections::HashSet<NumKey>>,
+    fractions: Option<std::collections::HashSet<NumKey>>,
 }
 
-impl Constraint {
+impl Leaf {
     fn with_mask(mask: u8) -> Self {
         Self {
             mask,
             strings: None,
             booleans: None,
-            numbers: None,
+            integers: None,
+            fractions: None,
         }
     }
-    fn any() -> Self {
-        Self::with_mask(TypeMask::ALL)
-    }
     fn literals(values: &[Value]) -> Self {
-        let mask = values
-            .iter()
-            .fold(0, |mask, value| mask | TypeMask::from_value(value));
+        let mut mask = 0;
+        let mut strings = std::collections::HashSet::new();
+        let mut booleans = 0;
+        let mut integers = std::collections::HashSet::new();
+        let mut fractions = std::collections::HashSet::new();
+        for value in values {
+            mask |= TypeMask::from_value(value);
+            match value {
+                Value::String(text) => {
+                    strings.insert(text.clone());
+                }
+                Value::Bool(value) => {
+                    booleans |= if *value { 2 } else { 1 };
+                }
+                Value::Number(number) => {
+                    if let Some(key) = num_key(number) {
+                        if is_json_integer(number) {
+                            integers.insert(key);
+                        } else {
+                            fractions.insert(key);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         Self {
             mask,
-            strings: Some(
-                values
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect(),
-            ),
-            booleans: Some(values.iter().filter_map(Value::as_bool).collect()),
-            numbers: Some(values.iter().filter(|v| v.is_number()).cloned().collect()),
+            strings: Some(strings),
+            booleans: Some(booleans),
+            integers: Some(integers),
+            fractions: Some(fractions),
         }
     }
     fn local(obj: &Map<String, Value>) -> Self {
@@ -207,34 +242,38 @@ impl Constraint {
     fn intersect(&self, other: &Self) -> Self {
         Self {
             mask: self.mask & other.mask,
-            strings: intersect_restriction(&self.strings, &other.strings, |a, b| a == b),
-            booleans: intersect_restriction(&self.booleans, &other.booleans, |a, b| a == b),
-            numbers: intersect_restriction(&self.numbers, &other.numbers, numbers_equal_values),
+            strings: intersect_set(&self.strings, &other.strings),
+            booleans: intersect_bool(self.booleans, other.booleans),
+            integers: intersect_set(&self.integers, &other.integers),
+            fractions: intersect_set(&self.fractions, &other.fractions),
         }
     }
     fn union(&self, other: &Self) -> Self {
         Self {
             mask: self.mask | other.mask,
-            strings: union_restriction(
+            strings: union_set(
                 &self.strings,
                 &other.strings,
                 self.mask & TypeMask::STR != 0,
                 other.mask & TypeMask::STR != 0,
-                |a, b| a == b,
             ),
-            booleans: union_restriction(
-                &self.booleans,
-                &other.booleans,
+            booleans: union_bool(
+                self.booleans,
+                other.booleans,
                 self.mask & TypeMask::BOOL != 0,
                 other.mask & TypeMask::BOOL != 0,
-                |a, b| a == b,
             ),
-            numbers: union_restriction(
-                &self.numbers,
-                &other.numbers,
-                self.mask & TypeMask::INT != 0 || self.mask & TypeMask::NUM != 0,
-                other.mask & TypeMask::INT != 0 || other.mask & TypeMask::NUM != 0,
-                numbers_equal_values,
+            integers: union_set(
+                &self.integers,
+                &other.integers,
+                self.mask & TypeMask::INT != 0,
+                other.mask & TypeMask::INT != 0,
+            ),
+            fractions: union_set(
+                &self.fractions,
+                &other.fractions,
+                self.mask & TypeMask::NUM != 0,
+                other.mask & TypeMask::NUM != 0,
             ),
         }
     }
@@ -242,7 +281,8 @@ impl Constraint {
         self.mask == TypeMask::ALL
             && self.strings.is_none()
             && self.booleans.is_none()
-            && self.numbers.is_none()
+            && self.integers.is_none()
+            && self.fractions.is_none()
     }
     fn permits(&self, value: &Value) -> bool {
         if self.mask & TypeMask::from_value(value) == 0 {
@@ -252,24 +292,134 @@ impl Constraint {
             Value::String(s) => self
                 .strings
                 .as_ref()
-                .map_or(true, |xs| xs.iter().any(|x| x == s)),
-            Value::Bool(b) => self.booleans.as_ref().map_or(true, |xs| xs.contains(b)),
-            Value::Number(_) => self
-                .numbers
-                .as_ref()
-                .map_or(true, |xs| xs.iter().any(|x| scalar_eq(x, value))),
+                .map_or(true, |values| values.contains(s)),
+            Value::Bool(b) => self
+                .booleans
+                .map_or(true, |bits| bits & if *b { 2 } else { 1 } != 0),
+            Value::Number(n) if is_json_integer(n) => self.integers.as_ref().map_or(true, |values| {
+                number_key(value).is_some_and(|key| values.contains(&key))
+            }),
+            Value::Number(_) => self.fractions.as_ref().map_or(true, |values| {
+                number_key(value).is_some_and(|key| values.contains(&key))
+            }),
             Value::Null => true,
             _ => true,
         }
     }
 }
 
-/// JSON Schema 2020-12 section 6.1.1 treats finite numbers with zero fraction as integers.
-fn is_json_integer(n: &serde_json::Number) -> bool {
-    n.is_i64()
-        || n.is_u64()
-        || n.as_f64()
-            .is_some_and(|f| f.is_finite() && f.fract() == 0.0)
+#[derive(Clone)]
+enum Constraint {
+    Any,
+    Leaf(Leaf),
+    All(Vec<Constraint>),
+    AnyOf(Vec<Constraint>),
+    OneOf(Vec<Constraint>),
+    Nullable(Box<Constraint>),
+}
+
+impl Constraint {
+    fn any() -> Self {
+        Self::Any
+    }
+    fn local(obj: &Map<String, Value>) -> Self {
+        Self::Leaf(Leaf::local(obj))
+    }
+    fn mask(&self) -> u8 {
+        match self {
+            Self::Any => TypeMask::ALL,
+            Self::Leaf(leaf) => leaf.mask,
+            Self::All(parts) => parts.iter().fold(TypeMask::ALL, |mask, part| mask & part.mask()),
+            Self::AnyOf(parts) | Self::OneOf(parts) => {
+                parts.iter().fold(0, |mask, part| mask | part.mask())
+            }
+            Self::Nullable(inner) => inner.mask() | TypeMask::NULL,
+        }
+    }
+    fn is_any(&self) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Leaf(leaf) => leaf.is_any(),
+            Self::All(parts) | Self::AnyOf(parts) => parts.iter().all(Self::is_any),
+            Self::OneOf(_) => false,
+            Self::Nullable(inner) => inner.is_any(),
+        }
+    }
+    fn with_implicit(self, obj: &Map<String, Value>) -> Self {
+        match self {
+            Self::Leaf(leaf) => Self::Leaf(leaf.with_implicit(obj)),
+            other => other,
+        }
+    }
+    fn with_nullable(self) -> Self {
+        match self {
+            Self::Any => Self::Any,
+            Self::Leaf(mut leaf) => {
+                leaf.mask |= TypeMask::NULL;
+                Self::Leaf(leaf)
+            }
+            Self::Nullable(_) => self,
+            other => Self::Nullable(Box::new(other)),
+        }
+    }
+    fn intersect(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Any, other) | (other, Self::Any) => other,
+            (Self::Leaf(a), Self::Leaf(b)) => Self::Leaf(a.intersect(&b)),
+            (Self::All(mut a), Self::All(mut b)) => {
+                a.append(&mut b);
+                Self::All(a)
+            }
+            (Self::All(mut a), b) => {
+                a.push(b);
+                Self::All(a)
+            }
+            (a, Self::All(mut b)) => {
+                b.insert(0, a);
+                Self::All(b)
+            }
+            (a, b) => Self::All(vec![a, b]),
+        }
+    }
+    fn union(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Any, _) | (_, Self::Any) => Self::Any,
+            (Self::Leaf(a), Self::Leaf(b)) => Self::Leaf(a.union(&b)),
+            (Self::AnyOf(mut a), Self::AnyOf(mut b)) => {
+                a.append(&mut b);
+                Self::AnyOf(a)
+            }
+            (Self::AnyOf(mut a), b) => {
+                a.push(b);
+                Self::AnyOf(a)
+            }
+            (a, Self::AnyOf(mut b)) => {
+                b.insert(0, a);
+                Self::AnyOf(b)
+            }
+            (a, b) => Self::AnyOf(vec![a, b]),
+        }
+    }
+    fn one_of(mut parts: Vec<Self>) -> Self {
+        if parts.len() == 1 {
+            return parts.pop().expect("one branch");
+        }
+        Self::OneOf(parts)
+    }
+    fn permits(&self, value: &Value) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Leaf(leaf) => leaf.permits(value),
+            Self::All(parts) => parts.iter().all(|part| part.permits(value)),
+            Self::AnyOf(parts) => parts.iter().any(|part| part.permits(value)),
+            Self::OneOf(parts) => {
+                parts.iter().filter(|part| part.permits(value)).count() == 1
+            }
+            Self::Nullable(inner) => {
+                matches!(value, Value::Null) || inner.permits(value)
+            }
+        }
+    }
 }
 
 enum Step {
@@ -303,7 +453,7 @@ impl<'a> SchemaBudget<'a> {
                 Step::Prop(_) => TypeMask::OBJ,
                 Step::Item(_) => TypeMask::ARR,
             };
-            if local.mask & bit == 0 {
+            if local.mask() & bit == 0 {
                 return None;
             }
             let child = match step {
@@ -353,6 +503,25 @@ impl<'a> SchemaBudget<'a> {
             else {
                 continue;
             };
+            if key == "oneOf" {
+                let mut branches = Vec::with_capacity(bs.len());
+                for b in bs {
+                    if self.remaining == 0 {
+                        return Some(Constraint::any());
+                    }
+                    if let Some(branch) = self.eval(b, at, is_tuple, depth + 1) {
+                        branches.push(branch);
+                    }
+                    if self.remaining == 0 {
+                        return Some(Constraint::any());
+                    }
+                }
+                if branches.is_empty() {
+                    return None;
+                }
+                constraint = constraint.intersect(Constraint::one_of(branches));
+                continue;
+            }
             let mut sub: Option<Constraint> = all.then(Constraint::any);
             for b in bs {
                 let bm = self.eval(b, at, is_tuple, depth + 1);
@@ -360,9 +529,9 @@ impl<'a> SchemaBudget<'a> {
                     return Some(Constraint::any());
                 }
                 sub = match (all, sub, bm) {
-                    (true, Some(a), Some(b)) => Some(a.intersect(&b)),
+                    (true, Some(a), Some(b)) => Some(a.intersect(b)),
                     (true, _, _) => None,
-                    (false, Some(a), Some(b)) => Some(a.union(&b)),
+                    (false, Some(a), Some(b)) => Some(a.union(b)),
                     (false, a, b) => a.or(b),
                 };
                 if (all && sub.is_none())
@@ -373,12 +542,12 @@ impl<'a> SchemaBudget<'a> {
                     break;
                 }
             }
-            constraint = constraint.intersect(&sub?);
+            constraint = constraint.intersect(sub?);
         }
         if at == self.path.len() {
             constraint = constraint.with_implicit(obj);
             if obj.get("nullable").and_then(Value::as_bool) == Some(true) {
-                constraint.mask |= TypeMask::NULL;
+                constraint = constraint.with_nullable();
             }
         }
         Some(constraint)
@@ -388,13 +557,13 @@ impl<'a> SchemaBudget<'a> {
             return Constraint::any();
         };
         self.eval(root, 0, is_tuple, 0)
-            .unwrap_or_else(|| Constraint::with_mask(0))
+            .unwrap_or_else(|| Constraint::Leaf(Leaf::with_mask(0)))
     }
 }
 
 fn parse_bare_literal(
     raw: &str,
-    cached: Option<Constraint>,
+    cached: Option<&Constraint>,
     budget: &mut SchemaBudget<'_>,
 ) -> Value {
     let Ok(v) = serde_json::from_str::<Value>(raw) else {
@@ -403,9 +572,16 @@ fn parse_bare_literal(
     if v.is_object() || v.is_array() {
         return Value::String(raw.into());
     }
-    let constraint = cached.unwrap_or_else(|| budget.constraint(&mut false));
-    let m = constraint.mask;
-    if m == TypeMask::ALL || m & TypeMask::STR == 0 {
+    let computed;
+    let constraint = match cached {
+        Some(constraint) => constraint,
+        None => {
+            computed = budget.constraint(&mut false);
+            &computed
+        }
+    };
+    let m = constraint.mask();
+    if constraint.is_any() || m & TypeMask::STR == 0 {
         return v;
     }
     let string = Value::String(raw.into());
@@ -448,7 +624,7 @@ fn quoted<'a>(text: &mut &'a str) -> Option<std::result::Result<&'a str, ParseEr
 
 fn value(
     text: &mut &str,
-    cached_mask: Option<Constraint>,
+    cached_mask: Option<&Constraint>,
     budget: &mut SchemaBudget<'_>,
     depth: usize,
 ) -> std::result::Result<Value, ParseError> {
@@ -503,8 +679,8 @@ fn value(
                 .trim_start();
         }
         if close == ']' {
-            let parsed = if uniform_mask.is_some() {
-                value(text, uniform_mask.clone(), budget, depth + 1)?
+            let parsed = if let Some(cached) = uniform_mask.as_ref() {
+                value(text, Some(cached), budget, depth + 1)?
             } else {
                 budget.path.push(Step::Item(Some(items.len())));
                 let parsed = value(text, None, budget, depth + 1)?;
@@ -1006,6 +1182,50 @@ mod tests {
                 "string_or_enum_num": "123", "string_or_enum_num_hit": 456,
                 "nullable_enum": null, "nullable_enum_num": "123",
                 "mixed_list": ["1", 2, 3]
+            })
+        );
+    }
+
+    #[test]
+    fn mixed_combiners_preserve_integer_fractional_and_exclusive_constraints() {
+        let tools = [json!({"function":{"name":"combiners","parameters":{
+            "type":"object","properties":{
+                "fraction_with_enum":{"anyOf":[{"type":"integer"},{"enum":["1.5",2.5]}]},
+                "fraction_enum_hit":{"anyOf":[{"type":"integer"},{"enum":["1.5",2.5]}]},
+                "fraction_integer_hit":{"anyOf":[{"type":"integer"},{"enum":["1.5",2.5]}]},
+                "exclusive_const":{"oneOf":[{"enum":["123",123]},{"const":123}]},
+                "exclusive_const_str":{"oneOf":[{"enum":["456",456]},{"const":456}]},
+                "exclusive_num_hit":{"oneOf":[{"enum":["789",789]},{"const":789}]},
+                "exclusive_nonoverlap":{"oneOf":[{"const":true},{"const":"false"}]},
+                "all_integer_fraction":{"allOf":[{"type":"number"},{"enum":["2.5",2.5]}]},
+                "nested_any_of_one_of":{"anyOf":[
+                    {"oneOf":[{"enum":["123",123]},{"const":123}]},
+                    {"type":"string"}
+                ]},
+                "nested_array":{"type":"array","items":{
+                    "anyOf":[{"type":"integer"},{"enum":["1.5",2.5]}]
+                }}
+            }
+        }}})];
+
+        let body = "call:combiners{fraction_with_enum:1.5,fraction_enum_hit:2.5,\
+                     fraction_integer_hit:3,exclusive_const:123,exclusive_const_str:456,\
+                     exclusive_num_hit:789,exclusive_nonoverlap:false,\
+                     all_integer_fraction:2.5,nested_any_of_one_of:123,\
+                     nested_array:[1.5,2.5,3]}";
+        assert_eq!(
+            parse(body, &tools).unwrap().1,
+            json!({
+                "fraction_with_enum": "1.5",
+                "fraction_enum_hit": 2.5,
+                "fraction_integer_hit": 3,
+                "exclusive_const": "123",
+                "exclusive_const_str": "456",
+                "exclusive_num_hit": "789",
+                "exclusive_nonoverlap": "false",
+                "all_integer_fraction": 2.5,
+                "nested_any_of_one_of": "123",
+                "nested_array": ["1.5", 2.5, 3]
             })
         );
     }
