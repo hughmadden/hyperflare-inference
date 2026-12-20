@@ -6125,6 +6125,100 @@ async fn http_stream_headers_precede_admission_and_late_failure_has_no_success_t
 }
 
 #[tokio::test]
+async fn completions_token_observations_preserve_raw_prompt_and_terminating_eos() {
+    use axum::{Extension, extract::State};
+    use serde_json::json;
+    for (stream, include_usage) in [(false, false), (true, false), (true, true)] {
+        let fixture = Fixture::new();
+        let eos = fixture.config.eos_token_ids[0];
+        let prompt = vec![0u32, 1];
+        let observed = vec![1u32, 2, eos];
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let state = http_state_for(fixture, sender, None, &[]);
+        let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
+        let mut body = json!({
+            "model": "qwen-worker-phases", "prompt": prompt, "max_tokens": 8,
+            "stream": stream, "return_token_ids": true,
+        });
+        if stream {
+            body["stream_options"] = json!({"include_usage": include_usage});
+        }
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/completions")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let response = tokio::spawn(super::super::http::generate(
+            State(state),
+            Extension(ingress),
+            request,
+        ));
+        let incoming = tokio::task::spawn_blocking(move || {
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+                .into_text()
+        })
+        .await
+        .unwrap();
+        assert_eq!(incoming.len(), 1);
+        assert_eq!(incoming[0].prompt.tokens, prompt);
+        incoming[0].notify_admission(Ok(()));
+        for &token in &observed[..2] {
+            incoming[0].observe_token(token, 0);
+            incoming[0].emit_token(token);
+        }
+        // Terminating EOS is observed before stop filtering and never emitted as text.
+        incoming[0].observe_token(eos, 0);
+        incoming[0].emit(GenerationEvent::Finished {
+            prompt_tokens: prompt.len(),
+            generated_tokens: observed.len() as u32,
+            reused_prompt_tokens: 0,
+            reason: "stop",
+            stop_sequence: None,
+            termination: crate::output::Termination::Eos,
+        });
+        let response = response.await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 131072).await.unwrap();
+        if stream {
+            let text = std::str::from_utf8(&bytes).unwrap();
+            assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
+            let events = text
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter(|line| *line != "[DONE]")
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .collect::<Vec<_>>();
+            let terminal = events
+                .iter()
+                .find(|event| {
+                    event["choices"]
+                        .as_array()
+                        .is_some_and(|choices| !choices.is_empty())
+                        && event["choices"][0]["finish_reason"] == "stop"
+                })
+                .expect("terminal completion chunk");
+            assert_eq!(terminal["prompt_token_ids"], json!(prompt));
+            assert_eq!(terminal["choices"][0]["token_ids"], json!(observed));
+            let visible = events
+                .iter()
+                .filter_map(|event| event["choices"][0]["text"].as_str())
+                .collect::<String>();
+            assert_eq!(visible, "bc");
+        } else {
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value["prompt_token_ids"], json!(prompt));
+            assert_eq!(value["choices"][0]["token_ids"], json!(observed));
+            assert_eq!(value["choices"][0]["text"], json!("bc"));
+            assert_eq!(value["choices"][0]["finish_reason"], json!("stop"));
+            assert_eq!(value["usage"]["completion_tokens"], json!(observed.len()));
+        }
+    }
+}
+
+#[tokio::test]
 async fn responses_carry_the_first_non_empty_served_name() {
     let aliased = vec![String::new(), "served-alias".to_owned()];
     let (response, incoming, _state) = http_generation_request_observed(

@@ -9,7 +9,7 @@ import triton.language as tl
 
 @triton.jit
 def scores_reference(Logits, Scores, Slots, Epochs, Live, Generation, Status, Counts, Params, Grammar, GrammarEnabled,
-                     V: tl.constexpr, WORDS: tl.constexpr, BLOCK: tl.constexpr, SLOTS: tl.constexpr = 4):
+                     V: tl.constexpr, VALID: tl.constexpr, WORDS: tl.constexpr, BLOCK: tl.constexpr, SLOTS: tl.constexpr = 4):
     row, block = tl.program_id(0), tl.program_id(1)
     token = block * BLOCK + tl.arange(0, BLOCK)
     slot = tl.load(Slots + row)
@@ -28,4 +28,6 @@ def scores_reference(Logits, Scores, Slots, Epochs, Live, Generation, Status, Co
     enabled = tl.load(GrammarEnabled + slot, valid, other=0)
     bits = tl.load(Grammar + slot * WORDS + token // 32, valid & (token < V), other=0).to(tl.uint32)
     allowed = (enabled == 0) | ((bits >> (token % 32)) & 1 != 0)
+    if VALID < V:
+        valid = valid & (token < VALID)
     tl.store(Scores + row * V + token, tl.where(valid & allowed, x, -float("inf")), token < V)

@@ -12,7 +12,19 @@ import weakref
 
 import pytest
 import torch
-from torch.cuda.graphs import CUDAGraph, _RetainedCallbacks
+import torch.cuda.graphs as _torch_cuda_graphs
+from torch.cuda.graphs import CUDAGraph
+
+if hasattr(_torch_cuda_graphs, "_RetainedCallbacks"):
+    _RetainedCallbacks = _torch_cuda_graphs._RetainedCallbacks
+    _register_destroy_callback = CUDAGraph.register_destroy_callback
+    _retain_object = CUDAGraph.retain_object
+else:
+    from ignition.runtime_patches.cuda_graphs import (
+        _RetainedCallbacks,
+        register_destroy_callback as _register_destroy_callback,
+        retain_object as _retain_object,
+    )
 
 from ignition.preparation import capture, runtime_core
 from ignition.preparation.module_images import ModuleImages
@@ -25,8 +37,8 @@ from ignition.preparation.runtime_core import (
 
 class Graph:
     register_post_instantiate_hook = CUDAGraph.register_post_instantiate_hook
-    register_destroy_callback = CUDAGraph.register_destroy_callback
-    retain_object = CUDAGraph.retain_object
+    register_destroy_callback = _register_destroy_callback
+    retain_object = _retain_object
 
     def __init__(self, keep_graph=False, exec_flags=CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH):
         self.keep_graph = keep_graph

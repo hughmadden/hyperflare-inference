@@ -279,9 +279,18 @@ def _compile(kernel, args, grid):
     return prepare_triton(kernel, args, grid, num_warps=4, enable_fp_fusion=False)
 
 
+def _resolve_valid_vocabulary(valid_vocabulary: int | None, vocab_size: int) -> int:
+    """Resolve and validate the valid prefix width of a padded vocabulary."""
+    if valid_vocabulary is None:
+        return vocab_size
+    if type(valid_vocabulary) is not int or not 1 <= valid_vocabulary <= vocab_size:
+        raise ValueError(f"valid_vocabulary must be an integer in [1, {vocab_size}]")
+    return valid_vocabulary
+
+
 @triton.jit
 def _scores(Logits, Scores, Slots, Epochs, Live, Generation, Status, Counts, Params, Grammar, GrammarEnabled,
-            V: tl.constexpr, WORDS: tl.constexpr, BLOCK: tl.constexpr, SLOTS: tl.constexpr = 4):
+            V: tl.constexpr, VALID: tl.constexpr, WORDS: tl.constexpr, BLOCK: tl.constexpr, SLOTS: tl.constexpr = 4):
     row, block = tl.program_id(0), tl.program_id(1)
     token = block * BLOCK + tl.arange(0, BLOCK)
     slot = tl.load(Slots + row)
@@ -306,6 +315,8 @@ def _scores(Logits, Scores, Slots, Epochs, Live, Generation, Status, Counts, Par
         bits = tl.load(Grammar + slot * WORDS + token // 32, valid & (token < V), other=0).to(tl.uint32)
         allowed = (bits >> (token % 32)) & 1 != 0
     x = x / tl.where(valid, temperature, 1.)
+    if VALID < V:
+        valid = valid & (token < VALID)
     tl.store(Scores + row * V + token, tl.where(valid & allowed, x, -float("inf")), token < V)
 
 
@@ -495,6 +506,9 @@ class PreparedSampling:
     the logical counter advances once. FlashInfer's temporary outputs remain
     inside the captured graph. ``scratch_tensors``
     enumerates mutable storage retained through graph replay.
+    ``valid_vocabulary`` limits sampling to padded vocabulary columns below
+    that width by masking columns at or above it to ``-inf`` inside the score
+    kernel before every filter, fallback, and sampling path.
     """
 
     @staticmethod
@@ -508,9 +522,10 @@ class PreparedSampling:
 
     def __init__(self, logits, state: DeviceRequestState, row_slot_ids, row_generations, live_rows,
                  completion: CompletionOutputs, frame_index, submission_sequence, *, sample_enabled: torch.Tensor | None = None,
-                 workspace=None):
-        records = completion.records
+                 workspace=None, valid_vocabulary: int | None = None):
         rows, vocab = logits.shape
+        valid_vocab = _resolve_valid_vocabulary(valid_vocabulary, vocab)
+        records = completion.records
         if not 1 <= rows <= state.capacity or vocab != state.vocab_size or logits.dtype not in (torch.float32, torch.bfloat16):
             raise ValueError("sampling logits require rows within request capacity and the state vocabulary in FP32 or BF16")
         device = logits.device
@@ -523,6 +538,7 @@ class PreparedSampling:
             _check_tensor(tensor, shape, dtype, device, name)
         self.state, self.logits, self.slots = state, logits, row_slot_ids
         self.generations, self.live_rows = row_generations, live_rows
+        self.valid_vocabulary = valid_vocab
         self.sample_enabled = (persistent_empty((rows,), dtype=torch.int32, device=device).fill_(1)
                                if sample_enabled is None else sample_enabled)
         _check_tensor(self.sample_enabled, (rows,), torch.int32, device, "sample_enabled")
@@ -533,7 +549,7 @@ class PreparedSampling:
         self._grid = (rows, triton.cdiv(vocab, 1024), 1)
         self._score_args = (logits, self.scores, row_slot_ids, row_generations, live_rows, state.generation,
             state.status, state.histogram, state.parameters, state.grammar_mask, state.grammar_enabled,
-            vocab, state.grammar_mask.shape[1], 1024, state.capacity)
+            vocab, valid_vocab, state.grammar_mask.shape[1], 1024, state.capacity)
         from flashinfer import sampling
         self._flashinfer = sampling
         self._metadata_args = (row_slot_ids, row_generations, live_rows, state.generation, state.status,
@@ -565,7 +581,7 @@ class PreparedSampling:
 
     def prepare(self) -> None:
         """Compile and warm all operators before CUDA graph capture."""
-        self.logprobs = PreparedLogprobs(*self._logprob_args)
+        self.logprobs = PreparedLogprobs(*self._logprob_args, valid_vocabulary=self.valid_vocabulary)
         self.logprobs.prepare()
         self._scores = _compile(_scores, self._score_args, self._grid)
         self._complete = _compile(_complete, self._complete_args, (self.state.capacity, 1, 1))

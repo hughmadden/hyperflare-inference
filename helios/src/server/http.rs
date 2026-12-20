@@ -744,7 +744,20 @@ pub(super) async fn start_generation(
                     {
                         yield Delivery::Cached(cached);
                     }
-                    for frame in frames {
+                    for mut frame in frames {
+                        if protocol == Protocol::Completions
+                            && !frame.done
+                            && frame.data["choices"][0]["finish_reason"].is_string()
+                        {
+                            if let Some(ids) = &prompt_ids {
+                                frame.data["prompt_token_ids"] = json!(ids);
+                                frame.data["choices"][0]["token_ids"] = json!(&raw_tokens);
+                            }
+                            if observation.timestamps {
+                                frame.data["choices"][0]["token_timestamps_ns"] =
+                                    json!(&timestamps);
+                            }
+                        }
                         yield Delivery::Frame(frame)
                     }
                 }
@@ -879,11 +892,22 @@ pub(super) async fn start_generation(
                                 reused_prompt_tokens,
                                 stop_sequence,
                             )?;
-                            if protocol == Protocol::Chat {
+                            if matches!(protocol, Protocol::Chat | Protocol::Completions) {
                                 for frame in &mut final_frames {
                                     if !frame.done
                                         && frame.data["choices"][0]["finish_reason"].is_string()
                                     {
+                                        if protocol == Protocol::Completions {
+                                            if let Some(ids) = &prompt_ids {
+                                                frame.data["prompt_token_ids"] = json!(ids);
+                                                frame.data["choices"][0]["token_ids"] =
+                                                    json!(&raw_tokens);
+                                            }
+                                            if observation.timestamps {
+                                                frame.data["choices"][0]["token_timestamps_ns"] =
+                                                    json!(&timestamps);
+                                            }
+                                        }
                                         observation.finish(
                                             &mut frame.data,
                                             &encoder.usage_value(),
@@ -945,7 +969,7 @@ pub(super) async fn start_generation(
             }
         }
         let mut response = encoder.complete_response();
-        if protocol == Protocol::Chat {
+        if matches!(protocol, Protocol::Chat | Protocol::Completions) {
             if let Some(ids) = prompt_ids {
                 response["prompt_token_ids"] = json!(ids);
                 response["choices"][0]["token_ids"] = json!(raw_tokens);

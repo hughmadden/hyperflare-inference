@@ -228,3 +228,83 @@ def test_b12x_offline_worker_installs_triton_fix_before_first_job():
                 "platform_key.__module__, __import__('torch').cuda.is_initialized())",)).get(timeout=120)
             assert result == ("ignition.runtime_patches.triton", False)
     ''')
+
+
+def test_cuda_graph_destroy_callbacks_and_object_retention_are_available_after_apply():
+    _run('''
+        import gc
+        import weakref
+        from ignition import runtime_patches
+        import torch
+        from torch.cuda import graphs
+
+        runtime_patches.apply()
+        assert hasattr(graphs, "_RetainedCallbacks")
+        assert hasattr(graphs.CUDAGraph, "register_destroy_callback")
+        assert hasattr(graphs.CUDAGraph, "retain_object")
+        assert not torch.cuda.is_initialized()
+
+        class Retained:
+            pass
+
+        class FakeGraph:
+            _arm_retained = getattr(graphs.CUDAGraph, "_arm_retained")
+            register_destroy_callback = graphs.CUDAGraph.register_destroy_callback
+            retain_object = graphs.CUDAGraph.retain_object
+
+            def __init__(self):
+                self._retained_finalizer = None
+                self._arm_retained()
+
+            def reset(self):
+                self._retained.fire()
+                if self._retained_finalizer is not None:
+                    self._retained_finalizer.detach()
+                self._arm_retained()
+
+        events = []
+        owner = Retained()
+        owner_ref = weakref.ref(owner)
+        graph = FakeGraph()
+        graph.register_destroy_callback(lambda: events.append("first"))
+        graph.retain_object(owner, synchronize_before_release=True)
+        del owner
+        gc.collect()
+        assert owner_ref() is not None
+        assert graph._retained.sync_before_fire is True
+
+        synced = []
+        class Stream:
+            def synchronize(self):
+                synced.append(owner_ref() is not None)
+
+        graph._retained.replay_streams.add(Stream())
+        graph.reset()
+        gc.collect()
+        assert synced == [True]
+        assert events == ["first"]
+        assert owner_ref() is None
+
+        second_events = []
+        graph.register_destroy_callback(lambda: second_events.append("gc"))
+        graph_ref = weakref.ref(graph)
+        del graph
+        gc.collect()
+        assert graph_ref() is None
+        assert second_events == ["gc"]
+    ''')
+
+
+def test_fx_graph_runnable_repro_is_deferred_when_structured_tracing_is_disabled():
+    _run('''
+        import types
+        import torch
+        from torch._inductor import compile_fx
+        from ignition import runtime_patches
+
+        runtime_patches.apply()
+        code = compile_fx._InProcessFxCompile.codegen_and_compile.__code__
+        nested = {c.co_name for c in code.co_consts if isinstance(c, types.CodeType)}
+        assert "_fx_graph_runnable_payload" in nested
+        assert not torch.cuda.is_initialized()
+    ''')

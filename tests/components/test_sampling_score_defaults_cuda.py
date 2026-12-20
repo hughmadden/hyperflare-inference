@@ -41,7 +41,7 @@ def fixture(batch, vocabulary, dtype):
     output = [torch.empty_like(logits, dtype=torch.float32) for _ in range(2)]
     arguments = [(logits, scores, slots, epochs, live, state.generation, state.status,
         state.histogram, state.parameters, state.grammar_mask, state.grammar_enabled,
-        vocabulary, state.grammar_mask.shape[1], 1024, batch) for scores in output]
+        vocabulary, vocabulary, state.grammar_mask.shape[1], 1024, batch) for scores in output]
     grid = (batch, (vocabulary + 1023) // 1024, 1)
     forwards = [ScoreForward(_compile(kernel, args, grid))
         for kernel, args in zip((scores_reference, _scores), arguments, strict=True)]
