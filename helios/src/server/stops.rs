@@ -4,7 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-use crate::{AdmissionError, Error, Result};
+use crate::{
+    AdmissionError, Error, Result,
+    server::{ReasoningEndMarker, ReasoningEndMarkerKind},
+};
 
 pub(super) struct TokenStops {
     sequences: Vec<Vec<u32>>,
@@ -205,6 +208,36 @@ fn split_span(mut span: Span, cut: usize) -> (Span, Span) {
     )
 }
 
+fn marker_has_control_token(
+    held: &std::collections::VecDeque<Span>,
+    at: usize,
+    length: usize,
+    control_token: u32,
+) -> bool {
+    let end = at.saturating_add(length);
+    let mut base = 0usize;
+    for span in held {
+        let span_end = base + span.text.len();
+        if span_end > at && base < end {
+            for token in &span.tokens {
+                if token.token != control_token {
+                    continue;
+                }
+                let start = base + token.start;
+                let token_end = base + token.end;
+                if token_end > at && start < end {
+                    return true;
+                }
+                if token.start == token.end && start >= at && start <= end {
+                    return true;
+                }
+            }
+        }
+        base = span_end;
+    }
+    false
+}
+
 pub(super) struct TextStops<'a> {
     decoder: crate::frontend::IncrementalDecoder<'a>,
     tracked: Option<super::token_spans::TokenSpans<'a>>,
@@ -215,7 +248,7 @@ pub(super) struct TextStops<'a> {
     visible_bytes: usize,
     reasoning_close: Option<String>,
     reasoning_close_token: Option<u32>,
-    reasoning_end_markers: Vec<String>,
+    reasoning_end_markers: Vec<ReasoningEndMarker>,
     reasoning_open: bool,
     reasoning_hold: std::collections::VecDeque<Span>,
 }
@@ -244,7 +277,7 @@ impl<'a> TextStops<'a> {
         close: String,
         open: bool,
         close_token: Option<u32>,
-        end_markers: Vec<String>,
+        end_markers: Vec<ReasoningEndMarker>,
     ) -> Self {
         self.reasoning_close = Some(close);
         self.reasoning_close_token = close_token;
@@ -314,6 +347,10 @@ impl<'a> TextStops<'a> {
                 .reasoning_close_token
                 .is_some_and(|close| internal.tokens.iter().any(|token| token.token == close))
         {
+            let mut pieces = Vec::new();
+            // An explicit close token ends reasoning even when an earlier span is
+            // held behind a possible implicit opener prefix.
+            self.flush_reasoning_hold(&mut pieces);
             self.reasoning_open = false;
             let cut = internal
                 .tokens
@@ -328,7 +365,6 @@ impl<'a> TextStops<'a> {
                 .min(internal.text.len());
             if cut < internal.text.len() {
                 let (prefix, tail) = split_span(internal, cut);
-                let mut pieces = Vec::new();
                 if !prefix.text.is_empty() || !prefix.tokens.is_empty() {
                     self.push_unscanned_span(prefix, &mut pieces);
                 }
@@ -347,7 +383,8 @@ impl<'a> TextStops<'a> {
                     text: String::new(),
                 });
             }
-            return (self.accept_unscanned(internal.text), false);
+            pieces.extend(self.accept_unscanned(internal.text));
+            return (pieces, false);
         }
         self.pending_tokens.extend(internal.tokens);
         self.pending_entries.extend(internal.entries);
@@ -378,7 +415,12 @@ impl<'a> TextStops<'a> {
         }
         if self.reasoning_open && self.reasoning_close_token == Some(token) {
             self.reasoning_open = false;
-            return Ok((self.accept_unscanned(text), false));
+            let mut pieces = Vec::new();
+            // An explicit close token ends reasoning even when an earlier span is
+            // held behind a possible implicit opener prefix.
+            self.flush_reasoning_hold(&mut pieces);
+            pieces.extend(self.accept_unscanned(text));
+            return Ok((pieces, false));
         }
         Ok(self.accept_text(text, false))
     }
@@ -475,11 +517,41 @@ impl<'a> TextStops<'a> {
             {
                 consider(at, close.len());
             }
+            let mut undecided_at: Option<usize> = None;
             for marker in &self.reasoning_end_markers {
-                if !marker.is_empty()
-                    && let Some(at) = combined.find(marker.as_str())
-                {
-                    consider(at, marker.len());
+                let text = marker.text();
+                if text.is_empty() {
+                    continue;
+                }
+                for (at, found) in combined.match_indices(text) {
+                    match marker.kind {
+                        ReasoningEndMarkerKind::TaggedTool(kind) => {
+                            match crate::output::OutputPipeline::tool_opener_starts_call(
+                                kind,
+                                &combined[at..],
+                            ) {
+                                Some(false) => continue,
+                                Some(true) => consider(at, found.len()),
+                                None => {
+                                    undecided_at = Some(undecided_at.map_or(at, |prev| prev.min(at)));
+                                }
+                            }
+                            break;
+                        }
+                        ReasoningEndMarkerKind::Dsml { control_token } => {
+                            if control_token.is_none_or(|token| {
+                                marker_has_control_token(
+                                    &self.reasoning_hold,
+                                    at,
+                                    found.len(),
+                                    token,
+                                )
+                            }) {
+                                consider(at, found.len());
+                                break;
+                            }
+                        }
+                    }
                 }
             }
             if let Some((at, marker_len)) = boundary {
@@ -527,7 +599,7 @@ impl<'a> TextStops<'a> {
             let mut markers: Vec<&str> = self
                 .reasoning_end_markers
                 .iter()
-                .map(String::as_str)
+                .map(ReasoningEndMarker::text)
                 .filter(|marker| !marker.is_empty())
                 .collect();
             if self.reasoning_close_token.is_none()
@@ -546,7 +618,9 @@ impl<'a> TextStops<'a> {
                     retain = retain.max(length);
                 }
             }
-            let keep_from = combined.len() - retain;
+            let keep_from = undecided_at.map_or(combined.len() - retain, |at| {
+                (combined.len() - retain).min(at)
+            });
             let mut pieces = Vec::new();
             let mut offset = 0usize;
             while let Some(front) = self.reasoning_hold.front() {
@@ -855,6 +929,194 @@ pub(super) mod string_tests {
                 "tracked={tracked}: finish must not emit the clipped token identity"
             );
         }
+    }
+
+    #[test]
+    fn explicit_token_close_flushes_held_reasoning_before_closing() {
+        use crate::model::contract::ToolParserKind;
+        use crate::output::Piece::{Logprob, Text, Token};
+        let frontend =
+            crate::server::output::tests::frontend(&["r<", "</think>", "visibleENDhidden", "d"]);
+        let marker = ReasoningEndMarker {
+            text: "<tool_call>".into(),
+            kind: ReasoningEndMarkerKind::TaggedTool(ToolParserKind::QwenCoder),
+        };
+        let logprob = |token| crate::execution::TokenLogprobs {
+            token,
+            logprob: -1.0,
+            top: vec![],
+        };
+        for tracked in [false, true] {
+            let mut stops = TextStops::new(&frontend, vec!["END".into()])
+                .unwrap()
+                .with_reasoning("</think>".into(), true, Some(1), vec![marker.clone()]);
+            if tracked {
+                stops.track(&frontend);
+            }
+            let (pieces, matched) = if tracked {
+                let (first, first_matched) =
+                    stops.push_logprob(0, logprob(0), false).unwrap();
+                assert!(
+                    first.is_empty() && !first_matched,
+                    "tracked={tracked}: partial opener was released before the close token"
+                );
+                stops.push_logprob(1, logprob(1), false).unwrap()
+            } else {
+                let (first, first_matched) = stops.push(0).unwrap();
+                assert!(
+                    first.is_empty() && !first_matched,
+                    "tracked={tracked}: partial opener was released before the close token"
+                );
+                stops.push(1).unwrap()
+            };
+            assert!(!matched, "tracked={tracked}: close token itself matched a stop");
+            let tokens: Vec<u32> = pieces
+                .iter()
+                .filter_map(|piece| match piece {
+                    Token(token) => Some(*token),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                tokens,
+                vec![0, 1],
+                "tracked={tracked}: held reasoning token identity was lost: {pieces:?}"
+            );
+            let text: String = pieces
+                .iter()
+                .filter_map(|piece| match piece {
+                    Text(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                text, "r<</think>",
+                "tracked={tracked}: held reasoning text was lost: {pieces:?}"
+            );
+            if tracked {
+                let entries: Vec<u32> = pieces
+                    .iter()
+                    .filter_map(|piece| match piece {
+                        Logprob(entry) => Some(entry.value.token),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    entries,
+                    vec![0, 1],
+                    "held reasoning logprobs were lost: {pieces:?}"
+                );
+            }
+            assert_eq!(
+                stops.finish(None).unwrap(),
+                (vec![], false),
+                "tracked={tracked}: finish emitted a leftover held span"
+            );
+        }
+    }
+
+    #[test]
+    fn literal_tagged_tool_marker_does_not_end_reasoning_for_client_stops() {
+        use crate::model::contract::ToolParserKind;
+        use crate::output::Piece::Text;
+        let frontend =
+            crate::server::output::tests::frontend(&["mention <tool_call>", " in prose bc", "after"]);
+        let marker = ReasoningEndMarker {
+            text: "<tool_call>".into(),
+            kind: ReasoningEndMarkerKind::TaggedTool(ToolParserKind::QwenCoder),
+        };
+        let mut stops = TextStops::new(&frontend, vec!["bc".into()])
+            .unwrap()
+            .with_reasoning("</think>".into(), true, None, vec![marker]);
+        let (first, matched) = stops.push(0).unwrap();
+        assert!(!matched, "literal opener prefix matched a stop");
+        let (second, matched) = stops.push(1).unwrap();
+        assert!(
+            !matched,
+            "literal tool opener in reasoning ended reasoning and exposed the stop string"
+        );
+        let text: String = first
+            .into_iter()
+            .chain(second)
+            .filter_map(|piece| match piece {
+                Text(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "mention <tool_call> in prose bc");
+        assert_eq!(stops.matched(), None);
+        let (_, matched) = stops.push(2).unwrap();
+        assert!(!matched, "reasoning reopened as visible content");
+    }
+
+    #[test]
+    fn literal_dsml_opener_without_control_token_does_not_end_reasoning() {
+        use crate::output::Piece::Text;
+        let frontend =
+            crate::server::output::tests::frontend(&["<", "tool", "_open>", "<tool_open>", "bc", "d"]);
+        let marker = ReasoningEndMarker {
+            text: "<tool_open>".into(),
+            kind: ReasoningEndMarkerKind::Dsml {
+                control_token: Some(3),
+            },
+        };
+        let mut stops = TextStops::new(&frontend, vec!["bc".into()])
+            .unwrap()
+            .with_reasoning("</think>".into(), true, None, vec![marker.clone()]);
+        for token in [0, 1, 2] {
+            let (_, matched) = stops.push(token).unwrap();
+            assert!(!matched, "ordinary DSML spelling ended reasoning");
+        }
+        let (pieces, matched) = stops.push(4).unwrap();
+        assert!(
+            !matched,
+            "ordinary DSML opener token spelling ended reasoning before the stop string"
+        );
+        let text: String = pieces
+            .into_iter()
+            .filter_map(|piece| match piece {
+                Text(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "<tool_open>bc");
+        assert_eq!(stops.matched(), None);
+        let mut real = TextStops::new(&frontend, vec!["bc".into()])
+            .unwrap()
+            .with_reasoning("</think>".into(), true, None, vec![marker]);
+        assert!(!real.push(3).unwrap().1);
+        let (pieces, matched) = real.push(4).unwrap();
+        assert!(matched, "control-token DSML opener did not end reasoning");
+        assert_eq!(real.matched(), Some("bc"));
+        assert!(!pieces.iter().any(|piece| matches!(piece, crate::output::Piece::Token(_))));
+    }
+
+    #[test]
+    fn absent_tool_markers_leave_stops_scoped_to_reasoning_and_visible_regions() {
+        use crate::output::Piece::Text;
+        let frontend = crate::server::output::tests::frontend(&[
+            "<tool_call>bc",
+            "</think>visibleENDhidden",
+        ]);
+        let mut stops = TextStops::new(&frontend, vec!["bc".into(), "END".into()])
+            .unwrap()
+            .with_reasoning("</think>".into(), true, None, Vec::new());
+        let (pieces, matched) = stops.push(0).unwrap();
+        assert!(
+            !matched,
+            "inactive tool marker ended reasoning and exposed an in-reasoning stop"
+        );
+        let text: String = pieces
+            .into_iter()
+            .filter_map(|piece| match piece {
+                Text(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "<tool_call>bc");
+        let (_, matched) = stops.push(1).unwrap();
+        assert!(matched, "explicit close did not resume client stop matching");
+        assert_eq!(stops.matched(), Some("END"));
     }
 
     #[test]

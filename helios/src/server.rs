@@ -42,6 +42,30 @@ pub use diffusion_runtime::{
 pub use metrics::Snapshot;
 pub use models::{ModelAlias, parse_model_alias};
 pub use runtime::{Generation, GenerationEvent, ModelRuntime, Prompt, SleepReport, WakeReport};
+
+/// An implicit reasoning-end marker that the prepared output parser recognizes
+/// under the request's active tool configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReasoningEndMarker {
+    pub(crate) text: String,
+    pub(crate) kind: ReasoningEndMarkerKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReasoningEndMarkerKind {
+    /// A tagged tool opener that ends reasoning only when the selected dialect
+    /// recognizes it as starting a call.
+    TaggedTool(crate::model::contract::ToolParserKind),
+    /// A DSML opener whose DSML control token must carry this token identity
+    /// when one is configured.
+    Dsml { control_token: Option<u32> },
+}
+
+impl ReasoningEndMarker {
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+}
 pub use crate::execution::{
     CacheResetReport, IdleSleepLevel, PersistentWorkerSnapshot, SleepController, SleepLevel,
     SleepOutcome, SleepStatus, WakeOutcome, WorkerState,

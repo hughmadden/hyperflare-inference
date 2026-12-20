@@ -232,6 +232,7 @@ impl Fixture {
             grammar: None,
             grammar_reasoning: None,
             reasoning_start: None,
+            reasoning_end_markers: Vec::new(),
             tml_guard: None,
         }
     }

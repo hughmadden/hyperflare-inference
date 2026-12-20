@@ -46,6 +46,9 @@ pub struct Prompt {
     /// Whether generation starts in the reasoning channel. `None` assumes direct
     /// prompts start in reasoning when the frontend declares a reasoning contract.
     pub reasoning_start: Option<bool>,
+    /// Implicit reasoning-end markers recognized under the request's active tool
+    /// configuration and token identity rules.
+    pub(crate) reasoning_end_markers: Vec<crate::server::ReasoningEndMarker>,
     /// Lazy O(1) TMLv0 frame-protocol guard for unconstrained TMLv0 requests.
     pub(crate) tml_guard: Option<crate::output::tml::TmlFrameGuard>,
     /// Generate through end-of-sequence tokens until the output limit, as vLLM's `ignore_eos`.
@@ -4184,29 +4187,11 @@ impl<'a> Worker<'a> {
                                         .into_iter()
                                         .find(|(_, marker)| *marker == close)
                                         .map(|(id, _)| id);
-                                    let mut end_markers = Vec::new();
-                                    if let Some(tools) =
-                                        &self.config.contract.frontend.tools
-                                    {
-                                        if tools.kind
-                                            == crate::model::contract::ToolParserKind::Dsml
-                                        {
-                                            end_markers.push(if tools.tag_separator == " " {
-                                                "<｜DSML｜ calls>".to_owned()
-                                            } else {
-                                                "<｜DSML｜tool_calls>".to_owned()
-                                            });
-                                        } else {
-                                            end_markers.extend(
-                                                reasoning.terminal_markers.iter().cloned(),
-                                            );
-                                        }
-                                    }
                                     Some((
                                         close,
                                         incoming.prompt.reasoning_start.unwrap_or(true),
                                         close_token,
-                                        end_markers,
+                                        incoming.prompt.reasoning_end_markers.clone(),
                                     ))
                                 }
                                 Err(error) => {
@@ -7542,6 +7527,7 @@ mod tests {
                 grammar: None,
                 grammar_reasoning: None,
                 reasoning_start: None,
+                reasoning_end_markers: vec![],
                 tml_guard: None,
                 preserve_message_anchor: false,
             },

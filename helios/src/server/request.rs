@@ -77,6 +77,72 @@ pub(super) struct PreparedInference {
     pub sampling_clamps: SamplingClamps,
 }
 
+/// Derive implicit reasoning-end markers from the prepared output parser so
+/// client stop scoping agrees with tool activation and token identity.
+fn implicit_reasoning_end_markers(
+    output: &crate::output::OutputConfig,
+) -> Vec<super::ReasoningEndMarker> {
+    use crate::model::contract::ToolParserKind;
+    let Some(reasoning) = output.syntax.reasoning.as_ref() else {
+        return Vec::new();
+    };
+    let Some(tools) = output.syntax.tools.as_ref() else {
+        return Vec::new();
+    };
+    match tools.kind {
+        ToolParserKind::Dsml => {
+            if output.content.tools.is_empty() && !output.content.strip_tool_markup {
+                return Vec::new();
+            }
+            let text = if tools.tag_separator == " " {
+                "<｜DSML｜ calls>"
+            } else {
+                "<｜DSML｜tool_calls>"
+            };
+            let special = deepseek_recipe_core::special_tokens::SpecialToken::Dsml.default_str();
+            let control_token = output
+                .control_tokens
+                .iter()
+                .find(|(_, marker)| marker == special)
+                .or_else(|| {
+                    output
+                        .control_tokens
+                        .iter()
+                        .find(|(_, marker)| !marker.is_empty() && text.contains(marker.as_str()))
+                })
+                .map(|(id, _)| *id);
+            vec![super::ReasoningEndMarker {
+                text: text.to_owned(),
+                kind: super::ReasoningEndMarkerKind::Dsml { control_token },
+            }]
+        }
+        kind => {
+            if output.content.tools.is_empty() {
+                return Vec::new();
+            }
+            let tool_open = match kind {
+                ToolParserKind::QwenCoder | ToolParserKind::GlmArgumentTags => "<tool_call>",
+                ToolParserKind::GemmaCall => "<|tool_call>",
+                ToolParserKind::TaggedJson => tools.open.as_str(),
+                ToolParserKind::MiniMaxXml => "]<]minimax[>[<tool_call>",
+                _ => return Vec::new(),
+            };
+            if tool_open.is_empty()
+                || !reasoning
+                    .terminal_markers
+                    .iter()
+                    .any(|marker| marker == tool_open)
+            {
+                return Vec::new();
+            }
+            vec![super::ReasoningEndMarker {
+                text: tool_open.to_owned(),
+                kind: super::ReasoningEndMarkerKind::TaggedTool(kind),
+            }]
+        }
+    }
+}
+
 pub(super) fn prepare_inference(
     frontend: &Frontend,
     processor: Option<&ImageProcessor>,
@@ -588,6 +654,10 @@ pub(super) fn prepare_validated_inference_with_prefix(
     let preserve_message_anchor = output
         .as_ref()
         .is_some_and(|o| o.content.start == crate::output::tagged::OutputStart::Reasoning);
+    let reasoning_end_markers = output
+        .as_ref()
+        .map(implicit_reasoning_end_markers)
+        .unwrap_or_default();
     let sampling_clamps = if no_output {
         SamplingClamps::default()
     } else {
@@ -613,6 +683,7 @@ pub(super) fn prepare_validated_inference_with_prefix(
                     .as_ref()
                     .is_some_and(|out| out.content.start == crate::output::tagged::OutputStart::Reasoning),
             ),
+            reasoning_end_markers,
             tml_guard,
             ignore_eos,
             logprobs: opts.logprobs.is_some(),

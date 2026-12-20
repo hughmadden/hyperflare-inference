@@ -155,6 +155,21 @@ impl OutputPipeline {
         }
     }
 
+    /// Whether `text`, beginning with this tagged dialect's tool opener, starts
+    /// a call (`Some(true)`), remains literal prose (`Some(false)`), or needs
+    /// more text (`None`).
+    pub(crate) fn tool_opener_starts_call(kind: ToolParserKind, text: &str) -> Option<bool> {
+        use super::tagged::ToolDialect;
+        match kind {
+            ToolParserKind::QwenCoder => super::chatml::FunctionTags::<true>::starts_call(text),
+            ToolParserKind::GlmArgumentTags => super::argument_tags::ArgumentTags::starts_call(text),
+            ToolParserKind::MiniMaxXml => super::minimax_xml::MiniMaxXml::starts_call(text),
+            ToolParserKind::GemmaCall => super::gemma_call::GemmaCall::starts_call(text),
+            ToolParserKind::TaggedJson => super::tagged_json::TaggedJson::starts_call(text),
+            _ => Some(true),
+        }
+    }
+
     /// The markers of the framing that `kind` writes, each of which must be one tokenizer token.
     pub(crate) fn envelope_markers(kind: ToolParserKind) -> &'static [&'static str] {
         match kind {

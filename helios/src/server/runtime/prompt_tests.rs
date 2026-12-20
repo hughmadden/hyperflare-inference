@@ -51,7 +51,7 @@ fn prompt_prefill_gpu_and_native_costs() {
                         conditioned_inputs: vec![], conditioning: vec![], sampling: crate::model::SamplingParameters {
                             top_k: 1, ..Default::default()
                         }, core_parameters: Default::default(), max_new_tokens: budget, reasoning_cut: None, stop_sequences: vec![], stop_strings: vec![],
-                        grammar: None, grammar_reasoning: None, reasoning_start: None, tml_guard: None, ignore_eos: false, logprobs: false,
+                        grammar: None, grammar_reasoning: None, reasoning_start: None, reasoning_end_markers: vec![], tml_guard: None, ignore_eos: false, logprobs: false,
                         logprob_token_ids: vec![], prompt_logprobs: scored,
                         preserve_message_anchor: false,
                     };

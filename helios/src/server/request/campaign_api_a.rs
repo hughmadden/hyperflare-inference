@@ -550,6 +550,64 @@ fn t033_tool_choice_none_suppresses_repeated_dsml_blocks_separated_by_prose() {
 }
 
 #[test]
+fn t035_reasoning_end_markers_follow_active_tools_and_dsml_control_token() {
+    let fixture = Fixture::new();
+    let tools = json!([{
+        "type": "function",
+        "function": {
+            "name": "lookup",
+            "description": "Find a value",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}}
+            }
+        }
+    }]);
+    let prepare = |tools: Option<Value>, choice: Option<&str>| {
+        let mut body = json!({
+            "model": "campaign-model",
+            "messages": [{"role": "user", "content": "Remember the lookup tool."}],
+        });
+        if let Some(tools) = tools {
+            body["tools"] = tools;
+        }
+        if let Some(choice) = choice {
+            body["tool_choice"] = json!(choice);
+        }
+        fixture.prepare(Protocol::Chat, body)
+    };
+    let dsml_id = fixture
+        .frontend
+        .tokenizer()
+        .token_to_id("｜DSML｜")
+        .expect("fixture tokenizer defines the DSML control token");
+    for choice in [None, Some("none")] {
+        let prepared = prepare(Some(tools.clone()), choice);
+        let markers = &prepared.prompt.reasoning_end_markers;
+        assert_eq!(markers.len(), 1, "choice={choice:?}");
+        assert_eq!(markers[0].text(), "<｜DSML｜ calls>");
+        assert_eq!(
+            markers[0].kind,
+            crate::server::ReasoningEndMarkerKind::Dsml {
+                control_token: Some(dsml_id),
+            },
+            "choice={choice:?}: DSML marker must carry control-token identity"
+        );
+    }
+    let inactive = prepare(None, None);
+    assert!(
+        inactive.prompt.reasoning_end_markers.is_empty(),
+        "requests without offered tools must not activate implicit tool markers"
+    );
+    let stripped_tools = prepare(Some(tools), Some("none"));
+    assert_eq!(
+        stripped_tools.prompt.reasoning_end_markers.len(),
+        1,
+        "tool_choice=none with offered tools still parses stripped DSML markup"
+    );
+}
+
+#[test]
 fn t034_deepseek_required_and_named_tool_choice_constrain_dsml_generation() {
     let fixture = Fixture::new();
     let tools = json!([
