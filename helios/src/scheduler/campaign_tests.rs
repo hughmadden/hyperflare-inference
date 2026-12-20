@@ -1508,6 +1508,30 @@ fn t004_speculative_cold_start_spike_and_narrow_sibling_staleness() {
                         costs.decode_duration_key(key4, kv_short)
                     ));
                 }
+                // An unmeasured deeper stratum may only interpolate/extrapolate from fresh
+                // measurements; the invalidated 10,000-KV median must not price it.
+                let kv_unmeasured = 40_000u64;
+                if costs.decode_duration_key(key4, kv_unmeasured) != Some(9 * MS) {
+                    return Err(format!(
+                        "unmeasured 40,000-KV lookup used invalidated deep median: got {:?}; expected fresh shallow 9 ms",
+                        costs.decode_duration_key(key4, kv_unmeasured)
+                    ));
+                }
+                if !costs.is_fresh_for_kv(key4, kv_unmeasured) {
+                    return Err(
+                        "unmeasured 40,000-KV lookup was not fresh from the refreshed 1,000-KV measurement"
+                            .into(),
+                    );
+                }
+                if costs
+                    .observation_for_kv(key4, kv_unmeasured)
+                    .is_none_or(|(nanos, _, fresh)| nanos != 9 * MS || !fresh)
+                {
+                    return Err(format!(
+                        "KV observation at unmeasured 40,000 KV did not report fresh 9 ms: {:?}",
+                        costs.observation_for_kv(key4, kv_unmeasured)
+                    ));
+                }
 
                 // 4. Query width 4 again at 10,000 KV: the contradicted stratum must remain
                 // stale instead of becoming eligible again because another stratum refreshed.
@@ -1558,6 +1582,147 @@ fn t004_speculative_cold_start_spike_and_narrow_sibling_staleness() {
                     || costs.decode_duration_key(key4, kv_short) != Some(9 * MS)
                 {
                     return Err("direct deep refresh disturbed the separately refreshed 1,000-KV stratum".into());
+                }
+                Ok(())
+            }),
+        ),
+        (
+            "invalidated-median-excluded-from-fresh-clamping",
+            Box::new(|| {
+                let ttl = PolicyConfig::default().estimate_ttl_ns;
+                let graphs = vec![t002_spec_graph(8), t002_spec_graph(4)];
+                let mut costs = ActionCosts::prepared(&graphs, 8).unwrap();
+                let with_kv = |step: ScheduledStep, tokens: usize, start_position: u64| {
+                    let mut step = step;
+                    step.lanes = vec![ScheduledLane {
+                        request: RequestHandle { slot: 0, generation: 1 },
+                        start_position,
+                        tokens,
+                    }];
+                    step
+                };
+                let w8_deep = with_kv(t002_spec_step(8), 8, 10_000);
+                let w4_deep = with_kv(t002_spec_step(4), 4, 10_000);
+                let w4_short = with_kv(t002_spec_step(4), 4, 1_000);
+                let key4 = cost::Key::from_step(&w4_deep);
+                let kv_deep = 10_000u64;
+                let kv_short = 1_000u64;
+
+                // Confirm width 4 at 12 ms and width 8 at 10 ms with 10,000 KV tokens,
+                // then contradiction marks width 4 stale.
+                costs.advance_to(10 * MS, ttl);
+                costs.observe(&w8_deep, gpu_time(10 * MS));
+                costs.advance_to(20 * MS, ttl);
+                costs.observe(&w8_deep, gpu_time(10 * MS));
+                costs.advance_to(30 * MS, ttl);
+                costs.observe(&w4_deep, gpu_time(12 * MS));
+                costs.advance_to(40 * MS, ttl);
+                costs.observe(&w4_deep, gpu_time(12 * MS));
+                costs.advance_to(50 * MS, ttl);
+                costs.observe(&w8_deep, gpu_time(10 * MS));
+                if costs.is_fresh_for_kv(key4, kv_deep) {
+                    return Err("setup failed: contradicted w4 at 10,000 KV is not stale".into());
+                }
+
+                // A fresh shallow sample slower than the contradicted deep median must
+                // not be clamped down by that invalidated median.
+                costs.advance_to(60 * MS, ttl);
+                costs.observe(&w4_short, gpu_time(15 * MS));
+                if costs.decode_duration_key(key4, kv_short) != Some(15 * MS) {
+                    return Err(format!(
+                        "fresh 1,000-KV measurement 15 ms was clamped by invalidated 10,000-KV 12 ms median: got {:?}",
+                        costs.decode_duration_key(key4, kv_short)
+                    ));
+                }
+                if costs.decode_duration_key(key4, 40_000) != Some(15 * MS) {
+                    return Err(format!(
+                        "unmeasured 40,000-KV lookup did not use fresh 15 ms shallow measurement: got {:?}",
+                        costs.decode_duration_key(key4, 40_000)
+                    ));
+                }
+                if costs.decode_duration_key(key4, kv_deep) != Some(12 * MS) {
+                    return Err(format!(
+                        "stale contradicted deep w4 lost retained 12 ms ranking cost: {:?}",
+                        costs.decode_duration_key(key4, kv_deep)
+                    ));
+                }
+                if costs.is_fresh_for_kv(key4, kv_deep) {
+                    return Err("contradicted deep w4 became fresh after shallow refresh".into());
+                }
+                Ok(())
+            }),
+        ),
+        (
+            "alternating-shallow-deep-latency-does-not-invalidate-independent-stratum",
+            Box::new(|| {
+                let ttl = PolicyConfig::default().estimate_ttl_ns;
+                let graphs = vec![t002_spec_graph(4)];
+                let mut costs = ActionCosts::prepared(&graphs, 8).unwrap();
+                let with_kv = |start_position: u64| {
+                    let mut step = t002_spec_step(4);
+                    step.lanes = vec![ScheduledLane {
+                        request: RequestHandle { slot: 0, generation: 1 },
+                        start_position,
+                        tokens: 4,
+                    }];
+                    step
+                };
+                let short = with_kv(1_000);
+                let deep = with_kv(10_000);
+                let key = cost::Key::from_step(&short);
+                let kv_short = 1_000u64;
+                let kv_deep = 10_000u64;
+
+                // Confirm the shallow baseline at 9 ms, then observe ordinary deeper-context
+                // latency of 10 ms.
+                costs.advance_to(10 * MS, ttl);
+                costs.observe(&short, gpu_time(9 * MS));
+                costs.advance_to(20 * MS, ttl);
+                costs.observe(&short, gpu_time(9 * MS));
+                costs.advance_to(30 * MS, ttl);
+                costs.observe(&deep, gpu_time(10 * MS));
+
+                // Alternating the original deep 12 ms and shallow 9 ms samples must not
+                // classify context-dependent latency as a spike or invalidate the other
+                // independently measured stratum.
+                for cycle in 0..4u64 {
+                    let deep_at = (40 + cycle * 20) * MS;
+                    costs.advance_to(deep_at, ttl);
+                    costs.observe(&deep, gpu_time(12 * MS));
+                    if !costs.is_fresh_for_kv(key, kv_short) {
+                        return Err(format!(
+                            "cycle {cycle}: deep 12 ms observation invalidated the independently refreshed 1,000-KV shallow stratum"
+                        ));
+                    }
+                    if !costs.is_fresh_for_kv(key, kv_deep) {
+                        return Err(format!(
+                            "cycle {cycle}: deep 12 ms observation left the 10,000-KV stratum stale"
+                        ));
+                    }
+                    if costs.stale_keys_for_kv(kv_short).any(|stale| stale == key) {
+                        return Err(format!(
+                            "cycle {cycle}: shallow stratum entered stale_keys_for_kv after a deep observation"
+                        ));
+                    }
+                    if costs.decode_duration_key(key, kv_short) != Some(9 * MS) {
+                        return Err(format!(
+                            "cycle {cycle}: shallow stratum price changed to {:?} after a deep observation",
+                            costs.decode_duration_key(key, kv_short)
+                        ));
+                    }
+
+                    let short_at = deep_at + 10 * MS;
+                    costs.advance_to(short_at, ttl);
+                    costs.observe(&short, gpu_time(9 * MS));
+                    if !costs.is_fresh_for_kv(key, kv_short)
+                        || !costs.is_fresh_for_kv(key, kv_deep)
+                    {
+                        return Err(format!(
+                            "cycle {cycle}: alternating shallow observation made strata stale: shallow={} deep={}",
+                            costs.is_fresh_for_kv(key, kv_short),
+                            costs.is_fresh_for_kv(key, kv_deep)
+                        ));
+                    }
                 }
                 Ok(())
             }),

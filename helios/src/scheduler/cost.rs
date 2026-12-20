@@ -184,6 +184,19 @@ impl DecodeCostModel {
         }
     }
 
+    /// Marks one KV stratum invalid without invalidating independently measured siblings.
+    fn invalidate_stratum(&mut self, total_kv: u64) {
+        let s = Self::stratum(total_kv);
+        if self.medians[s].is_some() {
+            self.stale[s] = true;
+        }
+    }
+
+    /// Retained median for an exact KV stratum, including invalidated ranking costs.
+    fn stratum_median(&self, total_kv: u64) -> Option<u64> {
+        self.medians[Self::stratum(total_kv)]
+    }
+
     /// Replaces one KV stratum's history with a retained replay sample, mirroring a scalar
     /// replay-window reset so discarded cold-start/spike samples cannot bias stratum pricing.
     fn reset_observation(&mut self, nanos: u64, total_kv: u64, now_ns: u64) {
@@ -210,10 +223,26 @@ impl DecodeCostModel {
         })
     }
 
-    fn stratum_observed_at_ns(&self, total_kv: u64) -> Option<u64> {
+    fn stratum_observed_at_ns(
+        &self,
+        total_kv: u64,
+        now_ns: u64,
+        ttl_ns: u64,
+    ) -> Option<u64> {
         let s = Self::stratum(total_kv);
         if self.medians[s].is_some() {
             return Some(self.observed_at_ns[s]);
+        }
+        let fresh_observed_at_ns = (0..DECODE_CTX_STRATA)
+            .filter(|&i| {
+                self.medians[i].is_some()
+                    && !self.stale[i]
+                    && now_ns.saturating_sub(self.observed_at_ns[i]) < ttl_ns
+            })
+            .map(|i| self.observed_at_ns[i])
+            .max();
+        if fresh_observed_at_ns.is_some() {
+            return fresh_observed_at_ns;
         }
         self.medians
             .iter()
@@ -241,29 +270,49 @@ impl DecodeCostModel {
         Self::predict_from_stratum(medians, Self::stratum(total_kv))
     }
 
-    fn fresh_medians(&self, now_ns: u64, ttl_ns: u64) -> [Option<u64>; DECODE_CTX_STRATA] {
+    /// Fresh non-invalidated medians clamped only among themselves. Returns `None` when
+    /// no fresh measurements are available.
+    fn fresh_medians_if_any(
+        &self,
+        now_ns: u64,
+        ttl_ns: u64,
+    ) -> Option<[Option<u64>; DECODE_CTX_STRATA]> {
         let mut fresh = [None; DECODE_CTX_STRATA];
         let mut any_fresh = false;
-        for ((dst, &med), &observed_at_ns) in fresh
-            .iter_mut()
-            .zip(&self.medians)
-            .zip(&self.observed_at_ns)
-        {
-            if med.is_some() && now_ns.saturating_sub(observed_at_ns) < ttl_ns {
-                *dst = med;
+        for i in 0..DECODE_CTX_STRATA {
+            let med = self.medians[i];
+            if !self.stale[i]
+                && med.is_some()
+                && now_ns.saturating_sub(self.observed_at_ns[i]) < ttl_ns
+            {
+                fresh[i] = med;
                 any_fresh = true;
             }
         }
         if any_fresh {
             enforce_non_decreasing_medians(&mut fresh);
-            fresh
+            Some(fresh)
         } else {
-            self.medians
+            None
         }
     }
 
+    fn fresh_medians(&self, now_ns: u64, ttl_ns: u64) -> [Option<u64>; DECODE_CTX_STRATA] {
+        self.fresh_medians_if_any(now_ns, ttl_ns)
+            .unwrap_or(self.medians)
+    }
+
     fn predict_at(&self, total_kv: u64, now_ns: u64, ttl_ns: u64) -> Option<u64> {
-        Self::predict_from_medians(&self.fresh_medians(now_ns, ttl_ns), total_kv)
+        let s = Self::stratum(total_kv);
+        if self.stale[s] {
+            // Invalidated strata keep their retained ranking cost but must not participate
+            // in fresh interpolation or clamping of other strata.
+            return self.medians[s];
+        }
+        if let Some(fresh) = self.fresh_medians_if_any(now_ns, ttl_ns) {
+            return Self::predict_from_stratum(&fresh, s);
+        }
+        Self::predict_from_stratum(&self.medians, s)
     }
 }
 
@@ -1024,7 +1073,7 @@ impl Estimate {
     }
 
     fn fresh_for_kv(&self, now_ns: u64, ttl_ns: u64, total_kv: u64) -> bool {
-        if self.nanos == 0 || self.state == ObservationState::StaleSingleSample {
+        if self.nanos == 0 {
             return false;
         }
         if let Some(model) = self.decode.as_ref() {
@@ -1969,7 +2018,9 @@ impl ActionCosts {
                 .decode
                 .as_ref()
                 .map_or(estimate.observed_at_ns, |model| {
-                    model.stratum_observed_at_ns(total_kv).unwrap_or(0)
+                    model
+                        .stratum_observed_at_ns(total_kv, self.now_ns, self.ttl_ns)
+                        .unwrap_or(0)
                 });
             observed.max(estimate.last_attempt_ns)
         })
@@ -1997,7 +2048,8 @@ impl ActionCosts {
             let nanos = model
                 .predict_at(total_kv, self.now_ns, self.ttl_ns)
                 .unwrap_or(estimate.nanos);
-            let observed_at_ns = model.stratum_observed_at_ns(total_kv);
+            let observed_at_ns =
+                model.stratum_observed_at_ns(total_kv, self.now_ns, self.ttl_ns);
             let fresh = estimate.fresh_for_kv(self.now_ns, self.ttl_ns, total_kv);
             return Some((nanos, observed_at_ns, fresh));
         }
@@ -2107,8 +2159,16 @@ impl ActionCosts {
                 } else if key.kind == GraphKind::Speculative {
                     let prev_nanos = estimate.nanos;
                     let slow_spike = estimate.state == ObservationState::Confirmed
-                        && prev_nanos > 0
-                        && u128::from(sample) * 5 > u128::from(prev_nanos) * 6;
+                        && match estimate.decode.as_ref() {
+                            Some(model) => model.stratum_median(total_kv).is_some_and(|baseline| {
+                                baseline > 0
+                                    && u128::from(sample) * 5 > u128::from(baseline) * 6
+                            }),
+                            None => {
+                                prev_nanos > 0
+                                    && u128::from(sample) * 5 > u128::from(prev_nanos) * 6
+                            }
+                        };
                     let (keep_window, next_state) = if estimate.state == ObservationState::StaleSingleSample {
                         (false, ObservationState::Confirmed)
                     } else if !fresh {
@@ -2139,7 +2199,7 @@ impl ActionCosts {
                             model.reset_observation(sample, total_kv, self.now_ns);
                         }
                         if next_state == ObservationState::StaleSingleSample {
-                            model.invalidate_strata();
+                            model.invalidate_stratum(total_kv);
                         }
                     }
                 } else {
