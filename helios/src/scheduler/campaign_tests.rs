@@ -845,16 +845,29 @@ fn t002_post_ttl_partial_prefill_caps_extrapolation_and_splits_low_fill_strata()
                 let graphs = vec![t002_spec_graph(8)];
                 let mut costs = ActionCosts::prepared(&graphs, 8).unwrap();
                 let step = t002_spec_step(8);
+                let key = cost::Key::from_step(&step);
                 costs.advance_to(1_000, ttl);
                 costs.observe(&step, gpu_time(28 * MS));
-                costs.advance_to(1_000 + 10 * MS, ttl);
+                let confirmed_at = 1_000 + 10 * MS;
+                costs.advance_to(confirmed_at, ttl);
                 costs.observe(&step, gpu_time(28 * MS));
                 let confirmed = costs.duration(GraphKind::Speculative, 1, 8);
                 if confirmed != Some(28 * MS) {
                     return Err(format!("confirmed setup expected 28 ms, got {confirmed:?}"));
                 }
-                // Isolated post-TTL 43% spike must be held at the confirmed 28 ms.
-                costs.advance_to(ttl + 2_000, ttl);
+                if costs.decode_duration_key(key, 0) != Some(28 * MS) {
+                    return Err(format!(
+                        "confirmed KV-aware lookup expected 28 ms, got {:?}",
+                        costs.decode_duration_key(key, 0)
+                    ));
+                }
+                // Isolated post-TTL 43% spike must be held at the confirmed 28 ms. Expiry is
+                // relative to the preceding observation at confirmed_at.
+                let first_probe = confirmed_at + ttl + 2_000;
+                costs.advance_to(first_probe, ttl);
+                if costs.is_fresh(key) {
+                    return Err("first speculative probe clock is still within TTL".into());
+                }
                 costs.observe(&step, gpu_time(40 * MS));
                 let held = costs.duration(GraphKind::Speculative, 1, 8);
                 if held != Some(28 * MS) {
@@ -862,13 +875,87 @@ fn t002_post_ttl_partial_prefill_caps_extrapolation_and_splits_low_fill_strata()
                         "isolated post-TTL speculative spike replaced confirmed 28 ms with {held:?}"
                     ));
                 }
+                if costs.decode_duration_key(key, 0) != Some(28 * MS) {
+                    return Err(format!(
+                        "isolated post-TTL spike changed KV-aware lookup to {:?}",
+                        costs.decode_duration_key(key, 0)
+                    ));
+                }
                 // A second consecutive post-TTL probe confirms the sustained slowdown.
-                costs.advance_to(2 * ttl + 4_000, ttl);
+                let second_probe = first_probe + ttl + 2_000;
+                costs.advance_to(second_probe, ttl);
+                if costs.is_fresh(key) {
+                    return Err("second speculative probe clock is still within TTL".into());
+                }
                 costs.observe(&step, gpu_time(40 * MS));
                 let sustained = costs.duration(GraphKind::Speculative, 1, 8);
                 if sustained != Some(40 * MS) {
                     return Err(format!(
                         "second consecutive post-TTL probe should confirm 40 ms, got {sustained:?}"
+                    ));
+                }
+                if costs.decode_duration_key(key, 0) != Some(40 * MS) {
+                    return Err(format!(
+                        "sustained post-TTL KV-aware lookup expected 40 ms, got {:?}",
+                        costs.decode_duration_key(key, 0)
+                    ));
+                }
+                Ok(())
+            }),
+        ),
+        (
+            "borrowed-context-slope-debiases-nonzero-context-baseline",
+            Box::new(|| {
+                let ttl = PolicyConfig::default().estimate_ttl_ns;
+                let graphs = vec![
+                    t002_graph("p2048", GraphKind::Prefill, 2048),
+                    t002_graph("p4096", GraphKind::Prefill, 4096),
+                ];
+                let mut costs = ActionCosts::prepared(&graphs, 1).unwrap();
+                costs.advance_to(1_000_000_000, ttl);
+                // Larger peer: full 4096 at 100 ms (pos 0) and 420 ms (pos 65536, h=16),
+                // giving a 20 ms per h context slope (10 ms per h borrowed by capacity 2048).
+                costs.observe(
+                    &t002_step(GraphKind::Prefill, 4096, 4096, 0),
+                    gpu_time(100 * MS),
+                );
+                costs.observe(
+                    &t002_step(GraphKind::Prefill, 4096, 4096, 65_536),
+                    gpu_time(420 * MS),
+                );
+                // Smaller 2048 full-chunk observed only at pos 2048 (ctx bin 0, h=0.5) for 60 ms.
+                costs.observe(
+                    &t002_step(GraphKind::Prefill, 2048, 2048, 2048),
+                    gpu_time(60 * MS),
+                );
+                let pos0 = costs
+                    .prefill_duration(GraphKind::Prefill, 2048, 2048, 0)
+                    .ok_or("missing debiased pos0 prediction")?;
+                if !(54 * MS..=56 * MS).contains(&pos0) {
+                    return Err(format!(
+                        "borrowed context slope did not adjust intercept at pos 0: got {pos0} ns; expected ~55 ms from 60 ms observed at h=0.5"
+                    ));
+                }
+                let pos_obs = costs
+                    .prefill_duration(GraphKind::Prefill, 2048, 2048, 2048)
+                    .ok_or("missing borrowed-context prediction at observed pos")?;
+                if !(59 * MS..=61 * MS).contains(&pos_obs) {
+                    return Err(format!(
+                        "intercept-adjusted predictor changed observed nonzero-context cost: got {pos_obs} ns; expected ~60 ms"
+                    ));
+                }
+                let affine = costs
+                    .prefill_predictor(GraphKind::Prefill, 2048)
+                    .ok_or("missing predictor")?
+                    .full_chunk_affine();
+                let expected_intercept = 55_000_000.0;
+                let expected_slope = 10_000_000.0 / 4096.0;
+                if (affine.intercept_ns - expected_intercept).abs() > 1_000_000.0
+                    || (affine.slope_per_pos_ns - expected_slope).abs() > 10.0
+                {
+                    return Err(format!(
+                        "full-chunk affine intercept/slope {:?} did not match debiased ~{expected_intercept}/{expected_slope}",
+                        affine
                     ));
                 }
                 Ok(())

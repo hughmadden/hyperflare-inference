@@ -419,6 +419,11 @@ impl PrefillPredictor {
 
     pub fn with_borrowed_context_slope(mut self, theta2: f64) -> Self {
         if !self.has_deep_context && self.pos_u_max > 0.0 && theta2 > 0.0 && theta2.is_finite() {
+            // Preserve the fitted duration at the deepest observed nonzero-context point while
+            // moving the slope into theta_2, so start_position = 0 is de-biased by removing the
+            // borrowed context term instead of leaving theta_0 at the context-inflated fit.
+            let delta = theta2 - self.theta[2];
+            self.theta[0] = (self.theta[0] - delta * self.pos_h_at_umax).max(0.0);
             self.theta[2] = theta2;
             self.constant_nanos = None;
         }
