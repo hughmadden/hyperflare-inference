@@ -683,6 +683,10 @@ fn t035_reasoning_end_markers_ignore_dsml_spelling_and_handle_partial_controls()
         },
         "no control tokens selects the parser's spelling-only Text chunks"
     );
+    assert!(
+        super::reasoning_close_spelling(&output),
+        "no control tokens selects spelling-only explicit reasoning close"
+    );
 
     let think_end = Fixture::new()
         .frontend
@@ -693,6 +697,48 @@ fn t035_reasoning_end_markers_ignore_dsml_spelling_and_handle_partial_controls()
     assert!(
         super::implicit_reasoning_end_markers(&output).is_empty(),
         "PlainTokens chunks with no DSML control token cannot match an ordinary spelling"
+    );
+    assert!(
+        !super::reasoning_close_spelling(&output),
+        "PlainTokens chunks cannot match an ordinary thinking-end spelling"
+    );
+
+    output.control_tokens = vec![(dsml_id, "｜DSML｜".into())];
+    let partial = super::implicit_reasoning_end_markers(&output);
+    assert_eq!(partial.len(), 1, "DSML control token remains an implicit boundary");
+    assert_eq!(partial[0].text(), "<｜DSML｜");
+    assert_eq!(
+        partial[0].kind,
+        crate::server::ReasoningEndMarkerKind::Dsml {
+            control_token: Some(dsml_id),
+            text_only: false,
+        }
+    );
+    assert!(
+        !super::reasoning_close_spelling(&output),
+        "DSML controls without a dedicated thinking-end token use PlainTokens, not spelling"
+    );
+
+    use crate::output::{Input as OutputInput, Termination};
+    let mut pipeline = OutputPipeline::new(output.clone());
+    let mut accumulator = Accumulator::new("partial-dsml-parser".into());
+    accumulator
+        .apply(
+            pipeline
+                .push(OutputInput::Text("reason </think> bc"))
+                .unwrap(),
+        )
+        .unwrap();
+    accumulator
+        .apply(pipeline.finish(Termination::Eos).unwrap())
+        .unwrap();
+    accumulator.finish().unwrap();
+    assert_eq!(
+        accumulator.message()["reasoning_content"], "reason </think> bc",
+        "pinned parser must keep ordinary </think> spelling in reasoning under PlainTokens"
+    );
+    assert!(
+        accumulator.message().get("content").is_none_or(|content| content.is_null())
     );
 }
 

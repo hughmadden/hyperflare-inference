@@ -50,34 +50,76 @@ impl<const WRAPPING_NEWLINES: bool> ToolDialect for FunctionTags<WRAPPING_NEWLIN
     }
     fn starts_call(text: &str) -> Option<bool> {
         // Calls continue with `<function=NAME>` and a parameter or closing tag; quoted
-        // or inline tags followed by prose remain text. An unfinished header longer
-        // than the bound is settled as text so callers retain bounded state.
+        // or inline tags followed by prose remain text. The 1024-byte budget covers
+        // every undecided variable header byte, including whitespace, so a confirming
+        // delimiter beyond the budget cannot reverse an earlier text classification.
         const MAX: usize = super::tagged::MAX_UNDECIDED_HEADER_BYTES;
-        let text = text.strip_prefix(Self::OPEN).map_or(text, str::trim_start);
-        let Some(header) = text.strip_prefix("<function=") else {
-            return if "<function=".starts_with(text) && text.len() <= MAX {
+        let raw = text.strip_prefix(Self::OPEN).unwrap_or(text);
+        let trimmed = raw.trim_start();
+        let leading_ws = raw.len() - trimmed.len();
+        if leading_ws > MAX {
+            return Some(false);
+        }
+        if trimmed.is_empty() {
+            return None;
+        }
+        let Some(after_fn) = trimmed.strip_prefix("<function=") else {
+            // Fixed opener text is outside the variable header budget, so a
+            // partial `<function=` prefix stays undecided while leading_ws fits.
+            return if "<function=".starts_with(trimmed) {
                 None
             } else {
                 Some(false)
             };
         };
-        let Some(end) = header.find(|c: char| c == '>' || c == '<' || c.is_whitespace()) else {
-            return if header.len() > MAX { Some(false) } else { None };
+        let mut budget = leading_ws;
+        let mut end = None;
+        for (at, c) in after_fn.char_indices() {
+            if budget + at > MAX {
+                break;
+            }
+            if c == '>' || c == '<' || c.is_whitespace() {
+                end = Some(at);
+                break;
+            }
+        }
+        let Some(end) = end else {
+            return if budget + after_fn.len() > MAX {
+                Some(false)
+            } else {
+                None
+            };
         };
         if end == 0 {
             return Some(false);
         }
-        let Some(raw_body) = header[end..].strip_prefix('>') else {
+        budget += end;
+        let Some(raw_body) = after_fn[end..].strip_prefix('>') else {
             return Some(false);
         };
-        let body = raw_body.trim_start();
-        if body.is_empty() {
-            return if raw_body.len() > MAX { Some(false) } else { None };
+        budget += 1;
+        if budget > MAX {
+            return Some(false);
         }
-        if parameter_start(body).is_some() || body.starts_with("</function>") {
+        let body = raw_body.trim_start();
+        let body_ws = raw_body.len() - body.len();
+        budget += body_ws;
+        if budget > MAX {
+            return Some(false);
+        }
+        if body.is_empty() {
+            return None;
+        }
+        let remaining = MAX - budget;
+        let probe = super::tagged::bounded_prefix(body, remaining);
+        if parameter_start(probe).is_some() || probe.starts_with("</function>") {
             Some(true)
         } else if possible_parameter_start(body) || "</function>".starts_with(body) {
-            if body.len() > MAX { Some(false) } else { None }
+            if body.len() > remaining {
+                Some(false)
+            } else {
+                None
+            }
         } else {
             Some(false)
         }
@@ -1605,5 +1647,95 @@ mod tests {
             Some(true),
             "a decided call header is unaffected by long argument text"
         );
+    }
+
+    #[test]
+    fn oversized_opener_whitespace_settles_within_bound_while_streaming() {
+        let max = crate::output::tagged::MAX_UNDECIDED_HEADER_BYTES;
+        let mut parser = ChatMlOutput::new(config());
+        let mut output = Accumulator::new("chatml-space-bound".into());
+        output
+            .apply(parser.push(Input::Text("<tool_call>")).unwrap())
+            .unwrap();
+        let mut emitted = 0usize;
+        for _ in 0..(max * 4) {
+            let events = parser.push(Input::Text(" ")).unwrap();
+            for event in &events {
+                if let crate::output::Event::Reasoning(text) = event {
+                    emitted += text.len();
+                }
+            }
+            output.apply(events).unwrap();
+        }
+        assert!(
+            emitted >= max * 3,
+            "unfinished opener retained {emitted} of {} spaces while streaming",
+            max * 4
+        );
+        output
+            .apply(parser.finish(Termination::Eos).unwrap())
+            .unwrap();
+        output.finish().unwrap();
+        assert_eq!(
+            output.message()["reasoning_content"].as_str().unwrap(),
+            format!("<tool_call>{}", " ".repeat(max * 4))
+        );
+        assert!(output.message().get("tool_calls").is_none());
+    }
+
+    #[test]
+    fn oversized_opener_whitespace_classification_is_independent_of_chunk_split() {
+        let max = crate::output::tagged::MAX_UNDECIDED_HEADER_BYTES;
+        let cases = [
+            format!(
+                "<tool_call><function=lookup>{}</function>",
+                " ".repeat(max + 1)
+            ),
+            format!("<tool_call>{}{{literal}}", " ".repeat(max + 1)),
+            format!(
+                "<tool_call>{}<function=lookup></function>",
+                " ".repeat(max)
+            ),
+        ];
+        for full in cases {
+            let mut settled: Option<bool> = None;
+            for (at, _) in full.char_indices().chain([(full.len(), '\0')]) {
+                if at < FunctionTags::<true>::OPEN.len() {
+                    continue;
+                }
+                let prefix = &full[..at];
+                let decision = FunctionTags::<true>::starts_call(prefix);
+                if let Some(previous) = settled {
+                    assert_eq!(
+                        decision,
+                        Some(previous),
+                        "non-monotonic starts_call transition on {full:?} at {at} ({prefix:?})"
+                    );
+                }
+                settled = settled.or(decision);
+            }
+            assert_eq!(
+                FunctionTags::<true>::starts_call(&full),
+                Some(false),
+                "oversized whitespace header must settle as text: {full:?}"
+            );
+            let mut whole = Harness::new(config(), "chatml-space-whole".into());
+            whole.push(&full).unwrap();
+            whole.finish().unwrap();
+            let expected = whole.message();
+            assert!(expected.get("tool_calls").is_none(), "{full:?}");
+            assert_eq!(expected["reasoning_content"].as_str().unwrap(), full);
+            for split in full.char_indices().map(|(at, _)| at).chain([full.len()]) {
+                let mut parser = Harness::new(config(), "chatml-space-split".into());
+                parser.push(&full[..split]).unwrap();
+                parser.push(&full[split..]).unwrap();
+                parser.finish().unwrap();
+                assert_eq!(
+                    parser.message(),
+                    expected,
+                    "split {split} of {full:?} changed classification"
+                );
+            }
+        }
     }
 }

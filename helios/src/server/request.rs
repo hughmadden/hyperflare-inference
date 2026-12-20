@@ -77,6 +77,20 @@ pub(super) struct PreparedInference {
     pub sampling_clamps: SamplingClamps,
 }
 
+/// Whether the prepared output parser matches an explicit reasoning close
+/// marker by its ordinary text spelling when no close control token is set.
+/// DeepSeek's DSML output parser receives PlainTokens whenever control tokens
+/// exist, where its special-token thinking-end segment never matches text.
+fn reasoning_close_spelling(output: &crate::output::OutputConfig) -> bool {
+    use crate::model::contract::ToolParserKind;
+    let dsml = output
+        .syntax
+        .tools
+        .as_ref()
+        .is_some_and(|tools| tools.kind == ToolParserKind::Dsml);
+    !dsml || output.control_tokens.is_empty()
+}
+
 /// Derive implicit reasoning-end markers from the prepared output parser so
 /// client stop scoping agrees with tool activation and token identity.
 fn implicit_reasoning_end_markers(
@@ -685,6 +699,9 @@ pub(super) fn prepare_validated_inference_with_prefix(
                     .is_some_and(|out| out.content.start == crate::output::tagged::OutputStart::Reasoning),
             ),
             reasoning_end_markers,
+            reasoning_close_spelling: output
+                .as_ref()
+                .is_none_or(reasoning_close_spelling),
             tml_guard,
             ignore_eos,
             logprobs: opts.logprobs.is_some(),

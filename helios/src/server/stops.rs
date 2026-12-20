@@ -247,6 +247,7 @@ pub(super) struct TextStops<'a> {
     visible_bytes: usize,
     reasoning_close: Option<String>,
     reasoning_close_token: Option<u32>,
+    reasoning_close_spelling: bool,
     reasoning_end_markers: Vec<ReasoningEndMarker>,
     reasoning_open: bool,
     reasoning_hold: std::collections::VecDeque<Span>,
@@ -267,6 +268,7 @@ impl<'a> TextStops<'a> {
             visible_bytes: 0,
             reasoning_close: None,
             reasoning_close_token: None,
+            reasoning_close_spelling: true,
             reasoning_end_markers: Vec::new(),
             reasoning_open: false,
             reasoning_hold: std::collections::VecDeque::new(),
@@ -279,9 +281,11 @@ impl<'a> TextStops<'a> {
         open: bool,
         close_token: Option<u32>,
         end_markers: Vec<ReasoningEndMarker>,
+        close_spelling: bool,
     ) -> Self {
         self.reasoning_close = Some(close);
         self.reasoning_close_token = close_token;
+        self.reasoning_close_spelling = close_spelling;
         self.reasoning_end_markers = end_markers;
         self.reasoning_open = open;
         self
@@ -492,6 +496,14 @@ impl<'a> TextStops<'a> {
                 // ordinary text that spells the marker never ends reasoning.
                 return (self.accept_unscanned(text), false);
             }
+            if self.reasoning_close_token.is_none()
+                && !self.reasoning_close_spelling
+                && self.reasoning_end_markers.is_empty()
+            {
+                // PlainTokens presentation requires a special-token thinking-end
+                // segment; an ordinary spelling cannot close reasoning.
+                return (self.accept_unscanned(text), false);
+            }
             if self.reasoning_close.is_none() && self.reasoning_end_markers.is_empty() {
                 return (self.accept_unscanned(text), false);
             }
@@ -512,7 +524,8 @@ impl<'a> TextStops<'a> {
                         boundary = Some((at, length));
                     }
                 };
-                if self.reasoning_close_token.is_none()
+                if self.reasoning_close_spelling
+                    && self.reasoning_close_token.is_none()
                     && let Some(close) = &self.reasoning_close
                     && let Some(at) = combined.find(close.as_str())
                 {
@@ -625,7 +638,8 @@ impl<'a> TextStops<'a> {
                     .map(ReasoningEndMarker::text)
                     .filter(|marker| !marker.is_empty())
                     .collect();
-                if self.reasoning_close_token.is_none()
+                if self.reasoning_close_spelling
+                    && self.reasoning_close_token.is_none()
                     && let Some(close) = &self.reasoning_close
                 {
                     markers.push(close.as_str());
@@ -929,7 +943,7 @@ pub(super) mod string_tests {
         for tracked in [false, true] {
             let mut stops = TextStops::new(&frontend, vec!["END".into()])
                 .unwrap()
-                .with_reasoning("</think>".into(), true, None, Vec::new());
+                .with_reasoning("</think>".into(), true, None, Vec::new(), true);
             if tracked {
                 stops.track(&frontend);
             }
@@ -990,7 +1004,7 @@ pub(super) mod string_tests {
         for tracked in [false, true] {
             let mut stops = TextStops::new(&frontend, vec!["END".into()])
                 .unwrap()
-                .with_reasoning("</think>".into(), true, Some(1), vec![marker.clone()]);
+                .with_reasoning("</think>".into(), true, Some(1), vec![marker.clone()], true);
             if tracked {
                 stops.track(&frontend);
             }
@@ -1068,7 +1082,7 @@ pub(super) mod string_tests {
         };
         let mut stops = TextStops::new(&frontend, vec!["bc".into()])
             .unwrap()
-            .with_reasoning("</think>".into(), true, None, vec![marker]);
+            .with_reasoning("</think>".into(), true, None, vec![marker], true);
         let (first, matched) = stops.push(0).unwrap();
         assert!(!matched, "literal opener prefix matched a stop");
         let (second, matched) = stops.push(1).unwrap();
@@ -1132,14 +1146,20 @@ pub(super) mod string_tests {
             let mut visible = String::new();
             let mut stops = TextStops::new(&frontend, vec!["bc".into()])
                 .unwrap()
-                .with_reasoning("</think>".into(), true, None, vec![marker.clone()]);
+                .with_reasoning("</think>".into(), true, None, vec![marker.clone()], true);
             for token in [r, lt, genuine, suffix] {
                 let (text, matched) = push_text(&mut stops, token);
                 assert!(!matched);
                 visible.push_str(&text);
             }
-            let (_, matched) = push_text(&mut stops, bc);
+            let (pieces, matched) = stops.push(bc).unwrap();
             assert!(matched, "genuine DSML control token did not end reasoning");
+            assert!(
+                !pieces
+                    .iter()
+                    .any(|piece| matches!(piece, crate::output::Piece::Token(_))),
+                "matched stop emitted a whole-token control: {pieces:?}"
+            );
             assert_eq!(
                 visible,
                 format!("r<｜DSML｜{}", decode_suffix(&frontend, suffix)),
@@ -1149,7 +1169,7 @@ pub(super) mod string_tests {
 
             let mut ordinary = TextStops::new(&frontend, vec!["bc".into()])
                 .unwrap()
-                .with_reasoning("</think>".into(), true, None, vec![marker.clone()]);
+                .with_reasoning("</think>".into(), true, None, vec![marker.clone()], true);
             let mut text = String::new();
             for token in [r, lt, ordinary_a, ordinary_b, suffix, bc] {
                 let (part, matched) = push_text(&mut ordinary, token);
@@ -1172,6 +1192,7 @@ pub(super) mod string_tests {
                     true,
                     None,
                     vec![segmented_dsml_marker(None, true)],
+                    true,
                 );
             let mut text = String::new();
             for token in [r, lt, ordinary_a, ordinary_b, suffix] {
@@ -1192,6 +1213,7 @@ pub(super) mod string_tests {
                 true,
                 None,
                 vec![segmented_dsml_marker(None, false)],
+                true,
             );
         let mut text = String::new();
         for token in [r, lt, genuine, token(" calls>"), bc] {
@@ -1232,7 +1254,7 @@ pub(super) mod string_tests {
             };
             let mut stops = TextStops::new(&frontend, vec!["Z".into()])
                 .unwrap()
-                .with_reasoning("</think>".into(), true, None, vec![marker]);
+                .with_reasoning("</think>".into(), true, None, vec![marker], true);
             let mut emitted = String::new();
             let (part, matched) = push_text(&mut stops, token("r"));
             assert!(!matched);
@@ -1267,6 +1289,105 @@ pub(super) mod string_tests {
     }
 
     #[test]
+    fn partial_dsml_controls_do_not_spelling_close_reasoning() {
+        let frontend = crate::server::output::tests::frontend(&[
+            "r",
+            "<",
+            "｜DSML｜",
+            " calls>",
+            "</think>",
+            "bc",
+            "d",
+        ]);
+        let token = |name: &str| frontend.tokenizer().token_to_id(name).unwrap();
+        let marker = segmented_dsml_marker(Some(token("｜DSML｜")), false);
+        let mut stops = TextStops::new(&frontend, vec!["bc".into()])
+            .unwrap()
+            .with_reasoning("</think>".into(), true, None, vec![marker.clone()], false);
+        let mut text = String::new();
+        for name in ["r", "</think>", "bc"] {
+            let (part, matched) = push_text(&mut stops, token(name));
+            assert!(
+                !matched,
+                "ordinary </think> spelling ended reasoning under PlainTokens"
+            );
+            text.push_str(&part);
+        }
+        let (rest, matched) = finish_text(&mut stops);
+        assert!(!matched);
+        text.push_str(&rest);
+        assert_eq!(text, "r</think>bc");
+        assert_eq!(stops.matched(), None);
+
+        let mut genuine = TextStops::new(&frontend, vec!["bc".into()])
+            .unwrap()
+            .with_reasoning("</think>".into(), true, None, vec![marker], false);
+        for name in ["r", "<", "｜DSML｜", " calls>"] {
+            assert!(!push_text(&mut genuine, token(name)).1);
+        }
+        let (_, matched) = push_text(&mut genuine, token("bc"));
+        assert!(
+            matched,
+            "genuine DSML control token did not resume client stop scanning"
+        );
+        assert_eq!(genuine.matched(), Some("bc"));
+    }
+
+    #[test]
+    fn long_opener_whitespace_settles_within_bound_and_keeps_reasoning_stops_scoped() {
+        use crate::model::contract::ToolParserKind;
+        let frontend = crate::server::output::tests::frontend(&[
+            "r",
+            "<tool_call>",
+            " ",
+            "a",
+            "Z",
+        ]);
+        let token = |name: &str| frontend.tokenizer().token_to_id(name).unwrap();
+        let max = crate::output::tagged::MAX_UNDECIDED_HEADER_BYTES;
+        for kind in [ToolParserKind::QwenCoder, ToolParserKind::GlmArgumentTags] {
+            let marker = ReasoningEndMarker {
+                text: "<tool_call>".into(),
+                kind: ReasoningEndMarkerKind::TaggedTool(kind),
+            };
+            let mut stops = TextStops::new(&frontend, vec!["Z".into()])
+                .unwrap()
+                .with_reasoning("</think>".into(), true, None, vec![marker], true);
+            let mut emitted = String::new();
+            let (part, matched) = push_text(&mut stops, token("r"));
+            assert!(!matched);
+            emitted.push_str(&part);
+            let (part, matched) = push_text(&mut stops, token("<tool_call>"));
+            assert!(!matched);
+            emitted.push_str(&part);
+            let space = token(" ");
+            for _ in 0..(max * 4) {
+                let (part, matched) = push_text(&mut stops, space);
+                assert!(!matched, "{kind:?}: stop matched inside reasoning");
+                emitted.push_str(&part);
+            }
+            assert!(
+                emitted.len() >= max * 3,
+                "{kind:?}: long opener whitespace retained {} of {} bytes while streaming",
+                max * 4 - emitted.len(),
+                max * 4
+            );
+            let (part, matched) = push_text(&mut stops, token("Z"));
+            assert!(!matched, "{kind:?}: settled header exposed a client stop");
+            emitted.push_str(&part);
+            let (rest, matched) = finish_text(&mut stops);
+            assert!(!matched);
+            emitted.push_str(&rest);
+            assert_eq!(
+                emitted,
+                format!("r<tool_call>{}Z", " ".repeat(max * 4)),
+                "{kind:?}"
+            );
+            assert_eq!(stops.matched(), None);
+        }
+    }
+
+    #[test]
     fn absent_tool_markers_leave_stops_scoped_to_reasoning_and_visible_regions() {
         use crate::output::Piece::Text;
         let frontend = crate::server::output::tests::frontend(&[
@@ -1275,7 +1396,7 @@ pub(super) mod string_tests {
         ]);
         let mut stops = TextStops::new(&frontend, vec!["bc".into(), "END".into()])
             .unwrap()
-            .with_reasoning("</think>".into(), true, None, Vec::new());
+            .with_reasoning("</think>".into(), true, None, Vec::new(), true);
         let (pieces, matched) = stops.push(0).unwrap();
         assert!(
             !matched,

@@ -989,6 +989,15 @@ impl<D: ToolDialect> TaggedOutput<D> {
 /// classification settles to plain text and stops retains bounded state.
 pub(crate) const MAX_UNDECIDED_HEADER_BYTES: usize = 1024;
 
+/// Longest prefix of `text` fitting in `max` bytes without splitting a UTF-8 character.
+pub(super) fn bounded_prefix(text: &str, max: usize) -> &str {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 pub(super) fn partial_marker(text: &str, markers: &[&str]) -> usize {
     let mut best = 0;
     for marker in markers {

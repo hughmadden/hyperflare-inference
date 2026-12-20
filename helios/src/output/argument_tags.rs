@@ -131,31 +131,59 @@ impl ToolDialect for ArgumentTags {
     }
     fn starts_call(text: &str) -> Option<bool> {
         // Calls continue with the function name and an argument key or closing tag;
-        // quoted tags followed by prose remain text. An unfinished header longer
-        // than the bound is settled as text so callers retain bounded state.
+        // quoted tags followed by prose remain text. The 1024-byte budget covers
+        // every undecided variable header byte, including whitespace, so a confirming
+        // delimiter beyond the budget cannot reverse an earlier text classification.
         const MAX: usize = super::tagged::MAX_UNDECIDED_HEADER_BYTES;
+        const TAGS: [&str; 2] = ["<arg_key>", "</tool_call>"];
         let raw = text.strip_prefix(Self::OPEN).unwrap_or(text);
-        let text = raw.trim_start();
-        if text.is_empty() {
-            return if raw.len() > MAX { Some(false) } else { None };
+        let trimmed = raw.trim_start();
+        let skipped = raw.len() - trimmed.len();
+        if skipped > MAX {
+            return Some(false);
         }
-        let Some(end) = text.find(|c: char| c == '<' || c == '>' || c.is_whitespace()) else {
-            return if text.len() > MAX { Some(false) } else { None };
+        if trimmed.is_empty() {
+            return None;
+        }
+        let budget_left = MAX - skipped;
+        let mut end = None;
+        for (at, c) in trimmed.char_indices() {
+            if at > budget_left {
+                break;
+            }
+            if c == '<' || c == '>' || c.is_whitespace() {
+                end = Some(at);
+                break;
+            }
+        }
+        let Some(end) = end else {
+            return if trimmed.len() > budget_left {
+                Some(false)
+            } else {
+                None
+            };
         };
         if end == 0 {
             return Some(false);
         }
-        let next = text[end..].trim_start();
-        if ["<arg_key>", "</tool_call>"]
-            .iter()
-            .any(|tag| next.starts_with(tag))
-        {
-            Some(true)
-        } else if ["<arg_key>", "</tool_call>"]
-            .iter()
-            .any(|tag| tag.starts_with(next))
-        {
-            if text.len() > MAX { Some(false) } else { None }
+        let tail = &trimmed[end..];
+        let next = tail.trim_start();
+        let budget = skipped + end + (tail.len() - next.len());
+        if budget > MAX {
+            return Some(false);
+        }
+        if let Some(tag) = TAGS.iter().find(|tag| next.starts_with(**tag)) {
+            if budget + tag.len() > MAX {
+                Some(false)
+            } else {
+                Some(true)
+            }
+        } else if TAGS.iter().any(|tag| tag.starts_with(next)) {
+            if budget + next.len() > MAX {
+                Some(false)
+            } else {
+                None
+            }
         } else {
             Some(false)
         }
@@ -955,5 +983,64 @@ mod tests {
             Some(true),
             "a decided call header is unaffected by long argument text"
         );
+    }
+
+    #[test]
+    fn oversized_opener_whitespace_classification_is_independent_of_chunk_split() {
+        let max = crate::output::tagged::MAX_UNDECIDED_HEADER_BYTES;
+        let cases = [
+            format!(
+                "<tool_call>run{}<arg_key>text</arg_key><arg_value>x</arg_value></tool_call>",
+                " ".repeat(max + 1)
+            ),
+            format!("<tool_call>{}{{literal}}", " ".repeat(max + 1)),
+        ];
+        for full in cases {
+            let mut settled: Option<bool> = None;
+            for (at, _) in full.char_indices().chain([(full.len(), '\0')]) {
+                if at < ArgumentTags::OPEN.len() {
+                    continue;
+                }
+                let prefix = &full[..at];
+                let decision = ArgumentTags::starts_call(prefix);
+                if let Some(previous) = settled {
+                    assert_eq!(
+                        decision,
+                        Some(previous),
+                        "non-monotonic starts_call transition on {full:?} at {at} ({prefix:?})"
+                    );
+                }
+                settled = settled.or(decision);
+            }
+            assert_eq!(
+                ArgumentTags::starts_call(&full),
+                Some(false),
+                "oversized whitespace header must settle as text: {full:?}"
+            );
+            let parse = |split: usize| -> Value {
+                let mut parser = ArgumentTagOutput::new(config());
+                let mut output = Accumulator::new("glm-space-split".into());
+                for part in [&full[..split], &full[split..]] {
+                    output
+                        .apply(parser.push(Input::Text(part)).unwrap())
+                        .unwrap();
+                }
+                output
+                    .apply(parser.finish(Termination::Eos).unwrap())
+                    .unwrap();
+                output.finish().unwrap();
+                output.message()
+            };
+            let expected = parse(full.len());
+            assert!(expected.get("tool_calls").is_none(), "{full:?}");
+            assert_eq!(expected["reasoning_content"].as_str().unwrap(), full);
+            for split in full.char_indices().map(|(at, _)| at).chain([full.len()]) {
+                assert_eq!(
+                    parse(split),
+                    expected,
+                    "split {split} of {full:?} changed classification"
+                );
+            }
+        }
     }
 }

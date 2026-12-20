@@ -72,11 +72,30 @@ fn run_stop_stream_with_markers(
     reasoning_start: Option<bool>,
     reasoning_end_markers: Vec<crate::server::ReasoningEndMarker>,
 ) -> StopRun {
+    run_stop_stream_with_spelling(
+        fixture,
+        tokens,
+        stops,
+        reasoning_start,
+        reasoning_end_markers,
+        true,
+    )
+}
+
+fn run_stop_stream_with_spelling(
+    fixture: &Fixture,
+    tokens: &[u32],
+    stops: &[&str],
+    reasoning_start: Option<bool>,
+    reasoning_end_markers: Vec<crate::server::ReasoningEndMarker>,
+    reasoning_close_spelling: bool,
+) -> StopRun {
     let (sender, receiver) = mpsc::channel();
     let (mut incoming, mut generation) = fixture.incoming(vec![0], (tokens.len() + 8) as u32);
     incoming.prompt.stop_strings = stops.iter().map(|stop| (*stop).to_owned()).collect();
     incoming.prompt.reasoning_start = reasoning_start;
     incoming.prompt.reasoning_end_markers = reasoning_end_markers;
+    incoming.prompt.reasoning_close_spelling = reasoning_close_spelling;
     sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     assert_eq!(
@@ -452,6 +471,71 @@ fn t035_implicit_reasoning_termination_resumes_client_stops() {
 }
 
 #[test]
+fn t035_partial_dsml_controls_runtime_keeps_ordinary_spelling_in_reasoning() {
+    use crate::model::contract::{ToolParser, ToolParserKind};
+    let fixture = with_tools(
+        Fixture::with_template(
+            b"a{% mark %}assistant<think>",
+            &["<eos>", "<think>", "</thi", "nk>", "｜DSML｜"],
+            &["<", " calls>"],
+        ),
+        ToolParser {
+            kind: ToolParserKind::Dsml,
+            wrapping_newlines: 0,
+            tag_separator: " ".into(),
+            open: String::new(),
+            close: String::new(),
+        },
+        vec![],
+    );
+    let token = |name: &str| fixture.frontend.tokenizer().token_to_id(name).unwrap();
+    let close = fixture.frontend.encode("</think>", false).unwrap();
+    assert_eq!(
+        close.len(),
+        2,
+        "partial-control fixture must lack a dedicated thinking-end control token"
+    );
+    let (a, b, c, eos) = (token("a"), token("b"), token("c"), token("<eos>"));
+    let mut stream = vec![a];
+    stream.extend(close.iter().copied());
+    stream.extend([b, c, eos]);
+    let markers = configured_reasoning_markers(&fixture);
+    assert!(
+        matches!(
+            markers.as_slice(),
+            [crate::server::ReasoningEndMarker {
+                kind: crate::server::ReasoningEndMarkerKind::Dsml {
+                    control_token: Some(_),
+                    text_only: false,
+                },
+                ..
+            }]
+        ),
+        "fixture must expose the DSML control token as an implicit boundary"
+    );
+    let run = run_stop_stream_with_spelling(
+        &fixture,
+        &stream,
+        &["bc"],
+        Some(true),
+        markers,
+        false,
+    );
+    let (generated, _, termination, stop_sequence) = run
+        .finished
+        .as_ref()
+        .expect("partial-control stream must emit a terminal event");
+    assert_ne!(
+        *termination,
+        crate::output::Termination::UserStop,
+        "ordinary </think> spelling ended reasoning and exposed a stop: generated={generated}, consumed={}, stop={stop_sequence:?}",
+        run.consumed
+    );
+    assert_eq!(*stop_sequence, None);
+    assert!(run.delivered.contains(&close[0]) && run.delivered.contains(&close[1]));
+}
+
+#[test]
 fn t035_literal_tool_marker_does_not_end_reasoning_for_client_stops() {
     use crate::model::contract::{ToolParser, ToolParserKind};
     let fixture = with_tools(
@@ -739,11 +823,16 @@ fn run_production_stream(
     use crate::server::protocol::{Protocol, decode};
 
     let decoded = decode(Protocol::Chat, body, false).unwrap();
+    let delimiters = crate::model::reasoning_delimiter_tokens(
+        &fixture.frontend,
+        &fixture.config.contract.frontend,
+    )
+    .unwrap();
     let compiler = crate::grammar::GrammarCompiler::new(
         fixture.frontend.tokenizer(),
         fixture.config.contract.vocabulary,
         &fixture.config.eos_token_ids,
-        &[],
+        &delimiters,
     )
     .unwrap();
     let prepared = crate::server::request::prepare_inference(
@@ -1005,8 +1094,10 @@ fn t035_production_prepared_prompt_ordinary_dsml_spelling_does_not_end_reasoning
     );
     assert!(run.message.get("content").is_none_or(|content| content.is_null()));
     assert!(run.message.get("tool_calls").is_none());
-    assert!(
-        !run.tracked_logprobs.is_empty(),
-        "ordinary reasoning stream lost tracked logprobs"
+    assert_eq!(
+        run.tracked_logprobs,
+        tokens[..tokens.len() - 1],
+        "ordinary reasoning stream changed tracked token sequence"
     );
 }
+

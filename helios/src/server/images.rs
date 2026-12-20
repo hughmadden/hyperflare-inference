@@ -3873,6 +3873,7 @@ mod tests {
             grammar_reasoning: None,
             reasoning_start: None,
             reasoning_end_markers: Vec::new(),
+            reasoning_close_spelling: true,
             tml_guard: None,
             ignore_eos: false,
             logprobs: false,

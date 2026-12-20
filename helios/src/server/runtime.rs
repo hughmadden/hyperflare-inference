@@ -49,6 +49,9 @@ pub struct Prompt {
     /// Implicit reasoning-end markers recognized under the request's active tool
     /// configuration and token identity rules.
     pub(crate) reasoning_end_markers: Vec<crate::server::ReasoningEndMarker>,
+    /// Whether an explicit reasoning close marker may match its ordinary text
+    /// spelling when no close control token is configured.
+    pub(crate) reasoning_close_spelling: bool,
     /// Lazy O(1) TMLv0 frame-protocol guard for unconstrained TMLv0 requests.
     pub(crate) tml_guard: Option<crate::output::tml::TmlFrameGuard>,
     /// Generate through end-of-sequence tokens until the output limit, as vLLM's `ignore_eos`.
@@ -4192,6 +4195,7 @@ impl<'a> Worker<'a> {
                                         incoming.prompt.reasoning_start.unwrap_or(true),
                                         close_token,
                                         incoming.prompt.reasoning_end_markers.clone(),
+                                        incoming.prompt.reasoning_close_spelling,
                                     ))
                                 }
                                 Err(error) => {
@@ -4208,14 +4212,20 @@ impl<'a> Worker<'a> {
                             incoming.prompt.stop_strings.clone(),
                         ) {
                             Ok(mut stops) => {
-                                if let Some((close, open, close_token, end_markers)) =
-                                    reasoning_scope
+                                if let Some((
+                                    close,
+                                    open,
+                                    close_token,
+                                    end_markers,
+                                    close_spelling,
+                                )) = reasoning_scope
                                 {
                                     stops = stops.with_reasoning(
                                         close,
                                         open,
                                         close_token,
                                         end_markers,
+                                        close_spelling,
                                     );
                                 }
                                 if incoming.prompt.logprobs {
@@ -7528,6 +7538,7 @@ mod tests {
                 grammar_reasoning: None,
                 reasoning_start: None,
                 reasoning_end_markers: vec![],
+                reasoning_close_spelling: true,
                 tml_guard: None,
                 preserve_message_anchor: false,
             },
