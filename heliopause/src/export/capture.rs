@@ -1836,6 +1836,129 @@ fn device_reservation_range(
     Ok((start, res_end))
 }
 
+fn retained_address_limit_bits(
+    memory: &str,
+    world_size: usize,
+    device_window: Option<(u64, u64)>,
+    adapter_va_bits: Option<u32>,
+) -> Option<u32> {
+    let portable_bits = crate::allocator::window_fits_portable_va(
+        memory,
+        world_size,
+        device_window,
+    )
+    .then_some(crate::allocator::WDDM_PORTABLE_ADDRESS_BITS);
+    adapter_va_bits.into_iter().chain(portable_bits).min()
+}
+
+fn check_device_reservation_bounds(
+    address: u64,
+    nbytes: u64,
+    world_size: usize,
+    device_window: Option<(u64, u64)>,
+    adapter_va_bits: Option<u32>,
+) -> ExportResult<()> {
+    if address == 0 || nbytes == 0 {
+        return Err(invalid(
+            "device reservation requires a nonzero address and size",
+        ));
+    }
+    let end = address
+        .checked_add(nbytes)
+        .ok_or_else(|| invalid("device reservation address overflow"))?;
+    let Some(bits) = retained_address_limit_bits(
+        "device",
+        world_size,
+        device_window,
+        adapter_va_bits,
+    ) else {
+        return Ok(());
+    };
+    if bits >= 64 {
+        return Ok(());
+    }
+    let limit = 1u64 << bits;
+    if end > limit {
+        return Err(invalid(format!(
+            "device reservation at {address:#x}+{nbytes:#x} exceeds the {bits}-bit \
+             virtual address limit (ends at {limit:#x})"
+        )));
+    }
+    Ok(())
+}
+
+fn capture_device_reservations(
+    request: &CaptureRequest,
+    allocations: &[Allocation],
+    adapter_va_bits: Option<u32>,
+) -> ExportResult<Vec<(u64, u64)>> {
+    if request.reservations.is_empty() {
+        let mut ranges = Vec::new();
+        for a in allocations
+            .iter()
+            .filter(|a| a.memory == "device" && a.preserve_address)
+        {
+            ranges.push(device_reservation_range(
+                a.address,
+                a.nbytes,
+                request.granularity,
+            )?);
+        }
+        let ranges = merge_ranges(ranges);
+        for &(start, end) in &ranges {
+            check_device_reservation_bounds(
+                start,
+                end - start,
+                request.world_size,
+                request.device_window,
+                adapter_va_bits,
+            )?;
+        }
+        return Ok(ranges);
+    }
+    let mut ranges = Vec::new();
+    for &(start, size) in &request.reservations {
+        let end = start
+            .checked_add(size)
+            .ok_or_else(|| invalid(format!("device reservation {start:#x}+{size:#x} overflows")))?;
+        let covers_fixed_allocation = allocations.iter().any(|a| {
+            a.memory == "device"
+                && a.preserve_address
+                && start <= a.address
+                && a.address < end
+        });
+        if !covers_fixed_allocation {
+            continue;
+        }
+        check_device_reservation_bounds(
+            start,
+            size,
+            request.world_size,
+            request.device_window,
+            adapter_va_bits,
+        )?;
+        ranges.push((start, end));
+    }
+    Ok(ranges)
+}
+
+fn assign_device_reservations(
+    request: &CaptureRequest,
+    allocations: &[Allocation],
+    adapter_va_bits: Option<u32>,
+    index: &mut wire::BundleIndex,
+) -> ExportResult<()> {
+    let reservations = capture_device_reservations(request, allocations, adapter_va_bits)?;
+    index.reservations = reservations
+        .into_iter()
+        .map(|(address, end)| wire::Reservation {
+            address,
+            nbytes: end - address,
+        })
+        .collect();
+    Ok(())
+}
+
 fn check_retained_allocation_bounds(
     allocation: &Allocation,
     device_address_floor: u64,
@@ -1853,14 +1976,12 @@ fn check_retained_allocation_bounds(
             allocation.name, allocation.address, device_address_floor
         )));
     }
-    let portable_bits = crate::allocator::window_fits_portable_va(
+    let Some(bits) = retained_address_limit_bits(
         &allocation.memory,
         world_size,
         device_window,
-    )
-    .then_some(crate::allocator::WDDM_PORTABLE_ADDRESS_BITS);
-    let max_bits = adapter_va_bits.into_iter().chain(portable_bits).min();
-    let Some(bits) = max_bits else {
+        adapter_va_bits,
+    ) else {
         return Ok(());
     };
     if bits >= 64 {
@@ -4488,36 +4609,12 @@ pub(crate) fn capture_rank(
         DeviceIdentity::None => None,
     };
     drop(store);
-    let reservations = if request.reservations.is_empty() {
-        let mut ranges = Vec::new();
-        for a in output.allocations.iter().filter(|a| a.memory == "device") {
-            ranges.push(device_reservation_range(
-                a.address,
-                a.nbytes,
-                request.granularity,
-            )?);
-        }
-        merge_ranges(ranges)
-    } else {
-        request
-            .reservations
-            .iter()
-            .filter(|&&(start, size)| {
-                output
-                    .allocations
-                    .iter()
-                    .any(|a| a.memory == "device" && start <= a.address && a.address < start + size)
-            })
-            .map(|&(start, size)| (start, start + size))
-            .collect()
-    };
-    output.index.ranks[0].reservations = reservations
-        .into_iter()
-        .map(|(address, end)| wire::Reservation {
-            address,
-            nbytes: end - address,
-        })
-        .collect();
+    assign_device_reservations(
+        &request,
+        &output.allocations,
+        adapter_va_bits,
+        &mut output.index.ranks[0],
+    )?;
     other_resources.sort_by(|a, b| a.0.cmp(&b.0));
     for (name, source) in other_resources {
         append_resource(&mut output, name, source)?;
@@ -7840,6 +7937,154 @@ mod tests {
         );
         assert!(device_reservation_range(0x800_0000_0000, 2 << 20, (1 << 30) + 1).is_err());
         assert!(device_reservation_range(u64::MAX - 16, 32, 2 << 20).is_err());
+    }
+
+    #[test]
+    fn emitted_reservations_exclude_relocatable_and_validate_explicit_ranges() {
+        let limit = 1u64 << 44;
+        let granule = 2 << 20;
+        let make = |name: &str, address: u64, nbytes: u64, preserve_address: bool| Allocation {
+            name: name.into(),
+            address,
+            nbytes,
+            alignment: granule,
+            initialize: "snapshot".into(),
+            relocations: vec![],
+            preserve_address,
+            memory: "device".into(),
+            snapshot_spans: None,
+            sizing: None,
+        };
+        let request = |reservations: Vec<(u64, u64)>| CaptureRequest {
+            path: PathBuf::from("/tmp/reservation-test"),
+            cupti_path: None,
+            context: 0,
+            rank: 0,
+            world_size: 1,
+            local_ranks: None,
+            publisher: None,
+            granularity: granule,
+            peer_addresses: vec![],
+            peer_mappings: vec![],
+            graphs: vec![],
+            allocations: vec![],
+            discover_allocations: false,
+            kernels: vec![],
+            modules: BTreeMap::new(),
+            reservations,
+            events: BTreeMap::new(),
+            numeric: vec![],
+            inactive: vec![],
+            roots: vec![],
+            parameter_layouts: BTreeMap::new(),
+            zero_ranges: vec![],
+            device_address_floor: 0,
+            device_window: None,
+            device_identity: DeviceIdentity::None,
+            execution: None,
+            external_extents: vec![],
+            strided_initializers: vec![],
+            deployment_id: None,
+            server: None,
+            transports: vec![],
+            rebuild_weights: None,
+            weight_payload: None,
+            core_data: None,
+            options: Default::default(),
+            sources: false,
+        };
+
+        let emit = |request: &CaptureRequest,
+                       allocations: &[Allocation],
+                       adapter_va_bits: Option<u32>|
+         -> ExportResult<Vec<(u64, u64)>> {
+            let mut index = wire::BundleIndex::default();
+            assign_device_reservations(request, allocations, adapter_va_bits, &mut index)?;
+            Ok(index
+                .reservations
+                .into_iter()
+                .map(|r| (r.address, r.address + r.nbytes as u64))
+                .collect())
+        };
+
+        // A high-address relocatable allocation is legal to capture, but must not
+        // produce a fixed reservation that Helios would reserve at load and reject.
+        let relocatable_high = 0x7f00_0000_0000u64;
+        let fixed_low = 0x800_0000_0000u64;
+        let allocations = vec![
+            make("fixed-low", fixed_low, 2 << 20, true),
+            make("relocatable-high", relocatable_high, 64 << 20, false),
+        ];
+        let emitted = emit(&request(vec![]), &allocations, None).unwrap();
+        assert_eq!(emitted, vec![(fixed_low, fixed_low + (1 << 30))]);
+        assert!(
+            emitted.iter().all(|&(start, _)| start != relocatable_high),
+            "relocatable address must not contribute a fixed reservation: {emitted:?}"
+        );
+
+        // Explicit reservations that only cover relocatable storage are dropped too.
+        let emitted = emit(
+            &request(vec![(relocatable_high, 64 << 20)]),
+            &allocations,
+            None,
+        )
+        .unwrap();
+        assert!(emitted.is_empty(), "relocatable-only explicit reservation: {emitted:?}");
+
+        // An explicit reservation covering a fixed allocation must obey the same
+        // 44-bit ceiling as the generated per-allocation reservation, even when the
+        // fixed allocation itself rounds up to exactly the ceiling.
+        let top_fixed = limit - (1 << 30);
+        let top_allocations = vec![make("fixed-top", top_fixed, 2 << 20, true)];
+        assert!(
+            emit(&request(vec![]), &top_allocations, None).is_ok(),
+            "generated reservation ends exactly at 16 TiB"
+        );
+        let err = emit(
+            &request(vec![(top_fixed, 2u64 << 30)]),
+            &top_allocations,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("device reservation"), "{err}");
+        assert!(err.contains("44-bit virtual address limit"), "{err}");
+
+        // Explicit reservation ceiling also tracks a tighter queried adapter width.
+        let err = emit(
+            &request(vec![(limit - (1 << 30), 2u64 << 30)]),
+            &top_allocations,
+            Some(40),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("40-bit virtual address limit"), "{err}");
+
+        // Overflowing explicit reservations are rejected before overlap arithmetic.
+        let err = emit(
+            &request(vec![(u64::MAX - 16, 64)]),
+            &top_allocations,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("overflows"), "{err}");
+
+        // Explicit high reservation for a fixed allocation above the ceiling is
+        // rejected under a tight WDDM adapter width even when no portable ceiling
+        // applies to a Linux-only rank group.
+        let high_fixed = 0x1000_0000_0000u64;
+        let high_allocations = vec![make("fixed-high", high_fixed, 2 << 20, true)];
+        let mut high_request = request(vec![(high_fixed, 1 << 30)]);
+        high_request.world_size = 16;
+        let err = emit(&high_request, &high_allocations, Some(40))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("40-bit virtual address limit"), "{err}");
+        assert!(
+            emit(&high_request, &high_allocations, None).is_ok(),
+            "Linux world_size > 8 retains explicit reservations without portable ceiling"
+        );
     }
 
 }

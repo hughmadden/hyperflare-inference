@@ -98,7 +98,11 @@ external device storage below that floor, where context mappings prevent replay.
 **Reachability and pruning.** Export retains allocations reachable from graph
 arguments, copy/memset/batch-mem-op endpoints, module globals, native execution
 buffers, and declared peer storage, following pointer-bearing contents while
-writing payloads. Checkpoint transfers record weak-owned numeric tensor spans;
+writing payloads. Emitted fixed device reservations cover only recorded-address
+(`preserve_address: true`) device allocations; relocatable allocations never
+contribute fixed reservations, and explicit capture reservations are retained
+only when they cover a fixed device allocation and pass the same virtual-address
+ceiling checks as generated reservations. Checkpoint transfers record weak-owned numeric tensor spans;
 declared `WeightDeclaration` views (`prepared.rebuild_weights`) add numeric
 spans matched to their address space (`cpu` views clipped to `mapped_host`
 allocations and `cuda` views clipped to `device` and `mapped_host` allocations,

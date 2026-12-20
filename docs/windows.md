@@ -197,7 +197,10 @@ granularity without changing buffer addresses or graph parameters:
   layouts for `world_size > 8`, and explicit Linux `device_window` overrides
   extending above `16 TiB` are exempt from the static `44`-bit ceiling; on
   Windows, the queried WDDM adapter VA width still applies to every retained
-  fixed allocation.
+  fixed allocation. Relocatable allocations do not generate or retain fixed
+  device reservations; explicit `CaptureRequest.reservations` are kept only
+  when they cover a fixed device allocation and are checked against the same
+  ceiling (and overflow/nonzero constraints) before emission.
 
 ## Native desktop client
 
