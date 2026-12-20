@@ -56,9 +56,15 @@ pub(crate) enum ReasoningEndMarkerKind {
     /// A tagged tool opener that ends reasoning only when the selected dialect
     /// recognizes it as starting a call.
     TaggedTool(crate::model::contract::ToolParserKind),
-    /// A DSML opener whose DSML control token must carry this token identity
-    /// when one is configured.
-    Dsml { control_token: Option<u32> },
+    /// A segmented DSML opener (`<` followed by the DSML special token). A
+    /// configured control token must cover the special-token segment. When the
+    /// output parser has no control tokens it matches by spelling only
+    /// (`text_only`); `control_token: None` with `text_only: false` follows
+    /// `PlainTokens` semantics and never matches an ordinary spelling.
+    Dsml {
+        control_token: Option<u32>,
+        text_only: bool,
+    },
 }
 
 impl ReasoningEndMarker {

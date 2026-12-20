@@ -585,11 +585,16 @@ fn t035_reasoning_end_markers_follow_active_tools_and_dsml_control_token() {
         let prepared = prepare(Some(tools.clone()), choice);
         let markers = &prepared.prompt.reasoning_end_markers;
         assert_eq!(markers.len(), 1, "choice={choice:?}");
-        assert_eq!(markers[0].text(), "<｜DSML｜ calls>");
+        assert_eq!(
+            markers[0].text(),
+            "<｜DSML｜",
+            "choice={choice:?}: the parser boundary is plain `<` plus the DSML control token"
+        );
         assert_eq!(
             markers[0].kind,
             crate::server::ReasoningEndMarkerKind::Dsml {
                 control_token: Some(dsml_id),
+                text_only: false,
             },
             "choice={choice:?}: DSML marker must carry control-token identity"
         );
@@ -604,6 +609,90 @@ fn t035_reasoning_end_markers_follow_active_tools_and_dsml_control_token() {
         stripped_tools.prompt.reasoning_end_markers.len(),
         1,
         "tool_choice=none with offered tools still parses stripped DSML markup"
+    );
+}
+
+#[test]
+fn t035_reasoning_end_markers_ignore_dsml_spelling_and_handle_partial_controls() {
+    let dsml_id = Fixture::new()
+        .frontend
+        .tokenizer()
+        .token_to_id("｜DSML｜")
+        .unwrap();
+    let tools = json!([{
+        "type": "function",
+        "function": {
+            "name": "lookup",
+            "description": "Find a value",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}}
+            }
+        }
+    }]);
+    let body = json!({
+        "model": "campaign-model",
+        "messages": [{"role": "user", "content": "Remember the lookup tool."}],
+        "tools": tools,
+    });
+    for separator in [" ", ""] {
+        let mut fixture = Fixture::new();
+        fixture
+            .config
+            .contract
+            .frontend
+            .tools
+            .as_mut()
+            .unwrap()
+            .tag_separator = separator.into();
+        let prepared = fixture.prepare(Protocol::Chat, body.clone());
+        let markers = &prepared.prompt.reasoning_end_markers;
+        assert_eq!(markers.len(), 1, "separator={separator:?}");
+        assert_eq!(markers[0].text(), "<｜DSML｜", "separator={separator:?}");
+        assert_eq!(
+            markers[0].kind,
+            crate::server::ReasoningEndMarkerKind::Dsml {
+                control_token: Some(dsml_id),
+                text_only: false,
+            },
+            "separator={separator:?}"
+        );
+    }
+
+    let base = Fixture::new().prepare(Protocol::Chat, body);
+    let mut output = base.output.expect("chat output config");
+    let derived = super::implicit_reasoning_end_markers(&output);
+    assert_eq!(derived.len(), 1);
+    assert_eq!(
+        derived[0].kind,
+        crate::server::ReasoningEndMarkerKind::Dsml {
+            control_token: Some(dsml_id),
+            text_only: false,
+        }
+    );
+
+    output.control_tokens.clear();
+    let text_only = super::implicit_reasoning_end_markers(&output);
+    assert_eq!(text_only.len(), 1);
+    assert_eq!(text_only[0].text(), "<｜DSML｜");
+    assert_eq!(
+        text_only[0].kind,
+        crate::server::ReasoningEndMarkerKind::Dsml {
+            control_token: None,
+            text_only: true,
+        },
+        "no control tokens selects the parser's spelling-only Text chunks"
+    );
+
+    let think_end = Fixture::new()
+        .frontend
+        .tokenizer()
+        .token_to_id("</think>")
+        .unwrap();
+    output.control_tokens = vec![(think_end, "</think>".into())];
+    assert!(
+        super::implicit_reasoning_end_markers(&output).is_empty(),
+        "PlainTokens chunks with no DSML control token cannot match an ordinary spelling"
     );
 }
 

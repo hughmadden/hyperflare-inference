@@ -27,19 +27,16 @@ fn configured_reasoning_markers(fixture: &Fixture) -> Vec<crate::server::Reasoni
     };
     match tools.kind {
         ToolParserKind::Dsml => {
-            let text = if tools.tag_separator == " " {
-                "<｜DSML｜ calls>"
-            } else {
-                "<｜DSML｜tool_calls>"
-            };
             let control_token = fixture
                 .frontend
                 .tokenizer()
-                .token_to_id(text)
-                .or_else(|| fixture.frontend.tokenizer().token_to_id("｜DSML｜"));
+                .token_to_id("｜DSML｜");
             vec![ReasoningEndMarker {
-                text: text.into(),
-                kind: ReasoningEndMarkerKind::Dsml { control_token },
+                text: "<｜DSML｜".into(),
+                kind: ReasoningEndMarkerKind::Dsml {
+                    control_token,
+                    text_only: false,
+                },
             }]
         }
         kind => reasoning
@@ -403,8 +400,8 @@ fn t035_implicit_reasoning_termination_resumes_client_stops() {
     let dsml_fixture = with_tools(
         with_think_tags(Fixture::with_template(
             b"a{% mark %}assistant<think>",
-            &["<eos>", "<think>", "</think>", "<｜DSML｜ calls>"],
-            &[],
+            &["<eos>", "<think>", "</think>", "｜DSML｜"],
+            &["<", " calls>", "tool_calls>"],
         )),
         ToolParser {
             kind: ToolParserKind::Dsml,
@@ -416,17 +413,21 @@ fn t035_implicit_reasoning_termination_resumes_client_stops() {
         vec![],
     );
 
-    for (label, fixture, opener, minimum_generated) in [
-        ("terminal-marker", qwen_fixture, "<tool_call>", 7),
-        ("dsml-opener", dsml_fixture, "<｜DSML｜ calls>", 5),
+    for (label, fixture, minimum_generated) in [
+        ("terminal-marker", qwen_fixture, 7),
+        ("dsml-opener", dsml_fixture, 7),
     ] {
         let token = |name: &str| fixture.frontend.tokenizer().token_to_id(name).unwrap();
         let (b, c, eos) = (token("b"), token("c"), token("<eos>"));
-        let opener = token(opener);
-        let mut stream = vec![b, c, opener];
+        let mut stream = vec![b, c];
         if label == "terminal-marker" {
+            stream.push(token("<tool_call>"));
             stream.push(token("<function=lookup>"));
             stream.push(token("<parameter=n>"));
+        } else {
+            stream.push(token("<"));
+            stream.push(token("｜DSML｜"));
+            stream.push(token(" calls>"));
         }
         stream.extend([b, c, eos]);
         let run = run_stop_stream(&fixture, &stream, &["bc"], Some(true));
@@ -515,8 +516,8 @@ fn t035_inactive_tool_markers_do_not_end_reasoning_for_client_stops() {
     let dsml_fixture = with_tools(
         with_think_tags(Fixture::with_template(
             b"a{% mark %}assistant<think>",
-            &["<eos>", "<think>", "</think>", "<｜DSML｜ calls>"],
-            &[],
+            &["<eos>", "<think>", "</think>", "｜DSML｜"],
+            &["<", " calls>", "tool_calls>"],
         )),
         ToolParser {
             kind: ToolParserKind::Dsml,
@@ -527,9 +528,9 @@ fn t035_inactive_tool_markers_do_not_end_reasoning_for_client_stops() {
         },
         vec![],
     );
-    for (label, fixture, opener) in [
-        ("terminal-marker", qwen_fixture, "<tool_call>"),
-        ("dsml-opener", dsml_fixture, "<｜DSML｜ calls>"),
+    for (label, fixture) in [
+        ("terminal-marker", qwen_fixture),
+        ("dsml-opener", dsml_fixture),
     ] {
         let token = |name: &str| fixture.frontend.tokenizer().token_to_id(name).unwrap();
         let (b, c, d, think_end, eos) = (
@@ -539,11 +540,15 @@ fn t035_inactive_tool_markers_do_not_end_reasoning_for_client_stops() {
             token("</think>"),
             token("<eos>"),
         );
-        let opener = token(opener);
-        let mut stream = vec![opener];
+        let mut stream = Vec::new();
         if label == "terminal-marker" {
+            stream.push(token("<tool_call>"));
             stream.push(token("<function=lookup>"));
             stream.push(token("<parameter=n>"));
+        } else {
+            stream.push(token("<"));
+            stream.push(token("｜DSML｜"));
+            stream.push(token(" calls>"));
         }
         stream.extend([b, c, think_end, d, eos]);
         let run = run_stop_stream_with_markers(
@@ -570,4 +575,438 @@ fn t035_inactive_tool_markers_do_not_end_reasoning_for_client_stops() {
             run.delivered
         );
     }
+}
+
+struct ProductionStopRun {
+    consumed: usize,
+    finished: Option<(u32, &'static str, crate::output::Termination, Option<String>)>,
+    message: serde_json::Value,
+    tracked_logprobs: Vec<u32>,
+}
+
+fn deepseek_dsml_fixture(separator: &str) -> Fixture {
+    use crate::frontend::{
+        Asset, Frontend, FrontendAssets, FrontendSettings, PromptEncoder, TokenizerSettings,
+    };
+    use crate::model::contract::{ReasoningParser, ReasoningParserKind, ToolParser, ToolParserKind};
+    use serde_json::{Map, json};
+    use sha2::{Digest, Sha256};
+    use tokenizers::{AddedToken, Tokenizer};
+
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut alphabet: Vec<_> = tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
+        .into_iter()
+        .collect();
+    alphabet.sort_unstable();
+    let model = tokenizers::models::bpe::BPE::builder()
+        .vocab_and_merges(
+            alphabet
+                .into_iter()
+                .enumerate()
+                .map(|(id, c)| (c.to_string(), id as u32))
+                .collect::<tokenizers::models::bpe::Vocab>(),
+            vec![],
+        )
+        .build()
+        .unwrap();
+    let mut tokenizer = Tokenizer::new(model);
+    tokenizer.with_pre_tokenizer(Some(
+        tokenizers::pre_tokenizers::byte_level::ByteLevel::new(false, true, false),
+    ));
+    tokenizer.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
+    tokenizer
+        .add_special_tokens(
+            [
+                "<｜begin▁of▁sentence｜>",
+                "<｜end▁of▁sentence｜>",
+                "<｜System｜>",
+                "<｜User｜>",
+                "<｜Assistant｜>",
+                "<think>",
+                "</think>",
+                "<｜deepseek_image｜>",
+            ]
+            .map(|s| AddedToken::from(s, true)),
+        )
+        .unwrap();
+    tokenizer
+        .add_tokens([AddedToken::from("｜DSML｜", false)])
+        .unwrap();
+    let eos_id = tokenizer.token_to_id("<｜end▁of▁sentence｜>").unwrap();
+    let image_id = tokenizer.token_to_id("<｜deepseek_image｜>").unwrap();
+    let bytes = tokenizer.to_string(false).unwrap();
+    let path = std::env::temp_dir().join(format!(
+        "flare-runtime-campaign-api-a-{}-{}.json",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::write(&path, &bytes).unwrap();
+    let settings: FrontendSettings = serde_json::from_value(json!({
+        "prompt_encoder": i32::from(PromptEncoder::DeepseekV41),
+        "tokenizer": {},
+        "eos_token_ids": [eos_id],
+        "image_placeholder_token_id": image_id,
+    }))
+    .unwrap();
+    let frontend = Frontend::load_with_settings(
+        FrontendAssets {
+            tokenizer: Asset {
+                range: None,
+                path: path.clone(),
+                sha256: format!("{:x}", Sha256::digest(bytes.as_bytes())),
+            },
+            tokens: TokenizerSettings::default(),
+            chat_template: None,
+        },
+        Map::new(),
+        &settings,
+    )
+    .unwrap();
+    std::fs::remove_file(path).unwrap();
+
+    let mut contract = crate::model::testing::metadata();
+    contract.frontend = crate::frontend::test_support::contract("deepseek41").frontend;
+    // The synthetic execution metadata graphs declare three-axis positions.
+    contract.frontend.position_dimensions = 3;
+    contract.frontend.tools = Some(ToolParser {
+        kind: ToolParserKind::Dsml,
+        wrapping_newlines: 0,
+        tag_separator: separator.into(),
+        open: String::new(),
+        close: String::new(),
+    });
+    contract.frontend.reasoning = Some(ReasoningParser {
+        kind: ReasoningParserKind::ThinkTags,
+        open: "<think>".into(),
+        close: "</think>".into(),
+        wrapping_newlines: 0,
+        terminal_markers: vec![],
+    });
+    let mut config = crate::frontend::test_support::model_config(contract);
+    config.completion_token_capacity = 64;
+    config.max_top_logprobs = 20;
+    config.prepared_sequence_tokens = 4096;
+    config.model_id = "deepseek-dsml-runtime".into();
+    config.identity = [23; 32];
+    config.eos_token_ids = vec![eos_id];
+    config.max_new_tokens = 192;
+    config.limits = SchedulerLimits {
+        request_slots: 4,
+        max_active: 4,
+        max_sequence_tokens: 4096,
+        prefill_chunk_size: 4096,
+        pages: 64,
+        snapshots: 16,
+    };
+    for graph in &mut config.contract.graphs {
+        graph.inputs.retain(|binding| {
+            !matches!(
+                binding.source,
+                crate::model::contract::ValueSource::ImageFeatureIndex
+                    | crate::model::contract::ValueSource::ImageFeatureSlot
+            )
+        });
+    }
+    Fixture {
+        config,
+        frontend,
+        stop: AtomicBool::new(false),
+        metrics: Arc::new(crate::server::metrics::Metrics::new(0, 0, 0, 16)),
+    }
+}
+
+fn encode_dsml_genuine(frontend: &Frontend, text: &str) -> Vec<u32> {
+    let dsml = frontend.tokenizer().token_to_id("｜DSML｜").unwrap();
+    let mut ids = Vec::new();
+    for (index, part) in text.split("｜DSML｜").enumerate() {
+        if index > 0 {
+            ids.push(dsml);
+        }
+        if !part.is_empty() {
+            ids.extend(frontend.encode(part, false).unwrap());
+        }
+    }
+    ids
+}
+
+fn run_production_stream(
+    fixture: &Fixture,
+    body: serde_json::Value,
+    tokens: &[u32],
+) -> ProductionStopRun {
+    use crate::output::{Event, OutputPipeline};
+    use crate::server::output::{Accumulator, Decoder as OutputDecoder};
+    use crate::server::protocol::{Protocol, decode};
+
+    let decoded = decode(Protocol::Chat, body, false).unwrap();
+    let compiler = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+    let prepared = crate::server::request::prepare_inference(
+        &fixture.frontend,
+        None,
+        &compiler,
+        &fixture.config,
+        &decoded.request,
+        0,
+        false,
+    )
+    .unwrap();
+    let crate::server::request::PreparedInference { prompt, output, .. } = prepared;
+    assert!(prompt.logprobs, "production regression request must track logprobs");
+    let mut decoder = OutputDecoder::<OutputPipeline>::new(
+        &fixture.frontend,
+        &fixture.config.eos_token_ids,
+        output,
+    );
+    decoder.track_logprobs(&fixture.frontend, false);
+    let mut accumulator = Accumulator::new("prepared".into());
+    let mut tracked_logprobs = Vec::new();
+    let mut finished = None;
+
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, mut generation) = fixture.incoming(vec![], 0);
+    incoming.prompt = prompt;
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    let mut worker = fixture.worker(receiver);
+    assert_eq!(
+        worker.admit().unwrap(),
+        std::ops::ControlFlow::Continue(true)
+    );
+    let mut drain = |generation: &mut Generation| {
+        while let Ok(event) = generation.events.try_recv() {
+            let events = match event {
+                GenerationEvent::Protocol(pieces) => decoder.push_protocol(pieces).unwrap(),
+                GenerationEvent::Token(token) => decoder.push(token).unwrap(),
+                GenerationEvent::LogprobToken(value) => decoder.push_logprob(value).unwrap(),
+                GenerationEvent::Finished {
+                    generated_tokens,
+                    reason,
+                    termination,
+                    stop_sequence,
+                    ..
+                } => {
+                    let events = decoder.finish(termination).unwrap();
+                    finished = Some((generated_tokens, reason, termination, stop_sequence));
+                    events
+                }
+                GenerationEvent::ObservedToken { .. } => continue,
+                other => panic!("unexpected generation event: {other:?}"),
+            };
+            for event in &events {
+                if let Event::TokenLogprobs(entries) = event {
+                    tracked_logprobs.extend(entries.iter().map(|entry| entry.value.token));
+                }
+            }
+            accumulator.apply(events).unwrap();
+        }
+    };
+    let mut sequence = 0u64;
+    let mut next = 0usize;
+    for _ in 0..(tokens.len() + 64) {
+        if worker.active.iter().all(Option::is_none) {
+            break;
+        }
+        let step = worker
+            .plan()
+            .unwrap()
+            .0
+            .expect("stream worker must make progress");
+        sequence += 1;
+        worker.reserve_and_pack(&step, Fence(sequence)).unwrap();
+        let lane = &step.lanes[0];
+        let live = worker.scheduler.request(lane.request).unwrap();
+        let generates = matches!(step.kind, GraphKind::Decode | GraphKind::Resume)
+            || (step.kind == GraphKind::Prefill
+                && lane.start_position + lane.tokens as u64 == live.prompt_tokens as u64);
+        let token = if generates {
+            let token = tokens
+                .get(next)
+                .copied()
+                .expect("supplied token stream ended before the request finished");
+            next += 1;
+            Some(token)
+        } else {
+            None
+        };
+        let mut frame = completion(&worker, &step, sequence, token);
+        let slot = lane.request.slot as usize;
+        let eos = token.is_some_and(|token| worker.config.eos_token_ids.contains(&token));
+        if eos
+            && !worker.active[slot]
+                .as_ref()
+                .unwrap()
+                .incoming
+                .prompt
+                .ignore_eos
+        {
+            frame.records[slot].status = 2;
+        }
+        if let Some(token) = token
+            && !eos
+            && worker.active[slot]
+                .as_ref()
+                .unwrap()
+                .incoming
+                .prompt
+                .logprobs
+        {
+            let mut values = vec![vec![None; worker.config.completion_token_capacity]; 4];
+            values[slot][0] = Some(crate::execution::TokenLogprobs {
+                token,
+                logprob: -0.5,
+                top: vec![],
+            });
+            frame.logprobs = Some(values);
+        }
+        worker.complete(step.kind, frame).unwrap();
+        worker.publish().unwrap();
+        drain(&mut generation);
+    }
+    assert!(
+        worker.active.iter().all(Option::is_none),
+        "request did not terminate after {} generated tokens",
+        next
+    );
+    drain(&mut generation);
+    accumulator.finish().unwrap();
+    ProductionStopRun {
+        consumed: next,
+        finished,
+        message: accumulator.message(),
+        tracked_logprobs,
+    }
+}
+
+fn production_dsml_body() -> serde_json::Value {
+    serde_json::json!({
+        "model": "deepseek-dsml-runtime",
+        "messages": [{"role": "user", "content": "Find the value in the archive."}],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "description": "Find a value",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}}
+                }
+            }
+        }],
+        "tool_choice": "none",
+        "stop": ["STOP", "Z"],
+        "logprobs": true,
+        "max_completion_tokens": 512,
+    })
+}
+
+#[test]
+fn t035_production_prepared_prompt_dsml_implicit_termination_matches_decoder() {
+    use crate::output::Termination;
+    for contract_separator in [" ", ""] {
+        let fixture = deepseek_dsml_fixture(contract_separator);
+        let z = fixture.frontend.tokenizer().token_to_id("Z").unwrap();
+        for spelling in [" calls>", "tool_calls>"] {
+            let compact = spelling == "tool_calls>";
+            let block = if compact {
+                "<｜DSML｜tool_calls><｜DSML｜invoke name=\"lookup\"><｜DSML｜parameter name=\"query\" string=\"true\">x</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>"
+            } else {
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"lookup\"><｜DSML｜ parameter name=\"query\" string=\"true\">x</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            };
+            let text = format!("think STOP a{block}VisibleAfter.ZHiddenAfterZ");
+            let mut tokens = encode_dsml_genuine(&fixture.frontend, &text);
+            tokens.push(fixture.config.eos_token_ids[0]);
+            let z_index = tokens.iter().position(|&token| token == z).unwrap();
+            let run = run_production_stream(&fixture, production_dsml_body(), &tokens);
+            let (_, reason, termination, stop_sequence) = run
+                .finished
+                .as_ref()
+                .expect("prepared stream must emit a terminal event");
+            assert_eq!(
+                *termination,
+                Termination::UserStop,
+                "contract={contract_separator:?} spelling={spelling:?} did not stop: generated={}, message={}",
+                run.consumed,
+                run.message
+            );
+            assert_eq!(*reason, "stop", "contract={contract_separator:?} spelling={spelling:?}");
+            assert_eq!(
+                stop_sequence.as_deref(),
+                Some("Z"),
+                "contract={contract_separator:?} spelling={spelling:?}"
+            );
+            assert!(
+                run.consumed <= z_index + 1,
+                "contract={contract_separator:?} spelling={spelling:?}: visible stop did not terminate at its token"
+            );
+            assert_eq!(
+                run.message["reasoning_content"], "think STOP a",
+                "contract={contract_separator:?} spelling={spelling:?}"
+            );
+            assert_eq!(
+                run.message["content"], "VisibleAfter.",
+                "contract={contract_separator:?} spelling={spelling:?}"
+            );
+            assert!(run.message.get("tool_calls").is_none());
+            assert_eq!(
+                run.tracked_logprobs,
+                tokens[..z_index],
+                "contract={contract_separator:?} spelling={spelling:?}: tracked logprobs diverged"
+            );
+        }
+    }
+}
+
+#[test]
+fn t035_production_prepared_prompt_ordinary_dsml_spelling_does_not_end_reasoning() {
+    use crate::output::Termination;
+    let fixture = deepseek_dsml_fixture(" ");
+    let dsml = fixture.frontend.tokenizer().token_to_id("｜DSML｜").unwrap();
+    let mut tokens = fixture.frontend.encode("think STOP a<", false).unwrap();
+    for part in ["｜D", "SML｜"] {
+        let ids = fixture.frontend.encode(part, false).unwrap();
+        assert!(
+            !ids.contains(&dsml),
+            "ordinary tokenization unexpectedly used the DSML control token"
+        );
+        tokens.extend(ids);
+    }
+    tokens.extend(
+        fixture
+            .frontend
+            .encode(" calls>VisibleAfter.ZHiddenAfterZ", false)
+            .unwrap(),
+    );
+    tokens.push(fixture.config.eos_token_ids[0]);
+    let run = run_production_stream(
+        &fixture,
+        production_dsml_body(),
+        &tokens,
+    );
+    let (_, reason, termination, stop_sequence) = run
+        .finished
+        .as_ref()
+        .expect("ordinary stream must emit a terminal event");
+    assert_ne!(
+        *termination,
+        Termination::UserStop,
+        "ordinary DSML tokenization ended reasoning and exposed visible stops: generated={}, stop={stop_sequence:?}",
+        run.consumed
+    );
+    assert_eq!(*reason, "stop");
+    assert_eq!(*stop_sequence, None);
+    assert_eq!(
+        run.message["reasoning_content"],
+        "think STOP a<｜DSML｜ calls>VisibleAfter.ZHiddenAfterZ"
+    );
+    assert!(run.message.get("content").is_none_or(|content| content.is_null()));
+    assert!(run.message.get("tool_calls").is_none());
+    assert!(
+        !run.tracked_logprobs.is_empty(),
+        "ordinary reasoning stream lost tracked logprobs"
+    );
 }

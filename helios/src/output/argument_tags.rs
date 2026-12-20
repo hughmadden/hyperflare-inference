@@ -131,12 +131,17 @@ impl ToolDialect for ArgumentTags {
     }
     fn starts_call(text: &str) -> Option<bool> {
         // Calls continue with the function name and an argument key or closing tag;
-        // quoted tags followed by prose remain text.
-        let text = text.strip_prefix(Self::OPEN).unwrap_or(text).trim_start();
+        // quoted tags followed by prose remain text. An unfinished header longer
+        // than the bound is settled as text so callers retain bounded state.
+        const MAX: usize = super::tagged::MAX_UNDECIDED_HEADER_BYTES;
+        let raw = text.strip_prefix(Self::OPEN).unwrap_or(text);
+        let text = raw.trim_start();
         if text.is_empty() {
-            return None;
+            return if raw.len() > MAX { Some(false) } else { None };
         }
-        let end = text.find(|c: char| c == '<' || c == '>' || c.is_whitespace())?;
+        let Some(end) = text.find(|c: char| c == '<' || c == '>' || c.is_whitespace()) else {
+            return if text.len() > MAX { Some(false) } else { None };
+        };
         if end == 0 {
             return Some(false);
         }
@@ -150,7 +155,7 @@ impl ToolDialect for ArgumentTags {
             .iter()
             .any(|tag| tag.starts_with(next))
         {
-            None
+            if text.len() > MAX { Some(false) } else { None }
         } else {
             Some(false)
         }
@@ -932,5 +937,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(args["text"].as_str().unwrap(), repeated);
+    }
+
+    #[test]
+    fn long_unfinished_tool_headers_settle_within_the_bound() {
+        let max = crate::output::tagged::MAX_UNDECIDED_HEADER_BYTES;
+        let short = format!("<tool_call>{}", "a".repeat(max));
+        assert_eq!(ArgumentTags::starts_call(&short), None);
+        let long = format!("<tool_call>{}", "a".repeat(max + 1));
+        assert_eq!(ArgumentTags::starts_call(&long), Some(false));
+        let caller = format!(
+            "<tool_call>run<arg_key>text</arg_key><arg_value>{}</arg_value>",
+            "a".repeat(max * 4)
+        );
+        assert_eq!(
+            ArgumentTags::starts_call(&caller),
+            Some(true),
+            "a decided call header is unaffected by long argument text"
+        );
     }
 }

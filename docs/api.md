@@ -648,7 +648,10 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
   apply only after reasoning ends, whether at its close marker or at an
   implicit tool-boundary opener the output parser recognizes, so a stop string
   written inside reasoning does not terminate the response or suppress visible
-  content.
+  content. DeepSeek DSML reasons end at the parser's segmented opener, a plain
+  `<` followed by the DSML control token; compact and spaced call tags match
+  under either prepared contract spelling, while ordinary tokens that merely
+  spell the control token do not end reasoning.
   Token stops (`stop_token_ids`, `stop_token_sequences`):
   explicit vocab IDs, `<= 16` nonempty sequences of `<= 64` tokens; matched
   tokens omit from presentation, pending prefixes buffer, and host stop cancels

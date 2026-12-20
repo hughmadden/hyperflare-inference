@@ -50,30 +50,34 @@ impl<const WRAPPING_NEWLINES: bool> ToolDialect for FunctionTags<WRAPPING_NEWLIN
     }
     fn starts_call(text: &str) -> Option<bool> {
         // Calls continue with `<function=NAME>` and a parameter or closing tag; quoted
-        // or inline tags followed by prose remain text.
+        // or inline tags followed by prose remain text. An unfinished header longer
+        // than the bound is settled as text so callers retain bounded state.
+        const MAX: usize = super::tagged::MAX_UNDECIDED_HEADER_BYTES;
         let text = text.strip_prefix(Self::OPEN).map_or(text, str::trim_start);
         let Some(header) = text.strip_prefix("<function=") else {
-            return if "<function=".starts_with(text) {
+            return if "<function=".starts_with(text) && text.len() <= MAX {
                 None
             } else {
                 Some(false)
             };
         };
-        let end = header.find(|c: char| c == '>' || c == '<' || c.is_whitespace())?;
+        let Some(end) = header.find(|c: char| c == '>' || c == '<' || c.is_whitespace()) else {
+            return if header.len() > MAX { Some(false) } else { None };
+        };
         if end == 0 {
             return Some(false);
         }
-        let Some(body) = header[end..].strip_prefix('>') else {
+        let Some(raw_body) = header[end..].strip_prefix('>') else {
             return Some(false);
         };
-        let body = body.trim_start();
+        let body = raw_body.trim_start();
         if body.is_empty() {
-            return None;
+            return if raw_body.len() > MAX { Some(false) } else { None };
         }
         if parameter_start(body).is_some() || body.starts_with("</function>") {
             Some(true)
         } else if possible_parameter_start(body) || "</function>".starts_with(body) {
-            None
+            if body.len() > MAX { Some(false) } else { None }
         } else {
             Some(false)
         }
@@ -1581,5 +1585,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(args["city"].as_str().unwrap(), repeated);
+    }
+
+    #[test]
+    fn long_unfinished_tool_headers_settle_within_the_bound() {
+        let max = crate::output::tagged::MAX_UNDECIDED_HEADER_BYTES;
+        let short = format!("<tool_call><function={}", "a".repeat(max));
+        assert_eq!(FunctionTags::<true>::starts_call(&short), None);
+        let long = format!("<tool_call><function={}", "a".repeat(max + 1));
+        assert_eq!(FunctionTags::<true>::starts_call(&long), Some(false));
+        let spaced = format!("<tool_call><function=lookup>{}", " ".repeat(max + 1));
+        assert_eq!(FunctionTags::<true>::starts_call(&spaced), Some(false));
+        let caller = format!(
+            "<tool_call><function=lookup><parameter=city>{}</parameter></function>",
+            "a".repeat(max * 4)
+        );
+        assert_eq!(
+            FunctionTags::<true>::starts_call(&caller),
+            Some(true),
+            "a decided call header is unaffected by long argument text"
+        );
     }
 }

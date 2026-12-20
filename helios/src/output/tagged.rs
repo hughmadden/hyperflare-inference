@@ -984,6 +984,11 @@ impl<D: ToolDialect> TaggedOutput<D> {
     }
 }
 
+/// Maximum bytes of an unfinished tool-call opener header that may remain
+/// undecided. A longer header cannot become a valid call start, so opener
+/// classification settles to plain text and stops retains bounded state.
+pub(crate) const MAX_UNDECIDED_HEADER_BYTES: usize = 1024;
+
 pub(super) fn partial_marker(text: &str, markers: &[&str]) -> usize {
     let mut best = 0;
     for marker in markers {

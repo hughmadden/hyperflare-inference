@@ -94,26 +94,27 @@ fn implicit_reasoning_end_markers(
             if output.content.tools.is_empty() && !output.content.strip_tool_markup {
                 return Vec::new();
             }
-            let text = if tools.tag_separator == " " {
-                "<｜DSML｜ calls>"
-            } else {
-                "<｜DSML｜tool_calls>"
-            };
+            // The pinned parser enters tool calls at plain `<` plus the DSML
+            // special-token segment, regardless of the configured calls spelling.
             let special = deepseek_recipe_core::special_tokens::SpecialToken::Dsml.default_str();
+            let text = format!("<{special}");
+            let text_only = output.control_tokens.is_empty();
             let control_token = output
                 .control_tokens
                 .iter()
                 .find(|(_, marker)| marker == special)
-                .or_else(|| {
-                    output
-                        .control_tokens
-                        .iter()
-                        .find(|(_, marker)| !marker.is_empty() && text.contains(marker.as_str()))
-                })
                 .map(|(id, _)| *id);
+            if !text_only && control_token.is_none() {
+                // Nonempty control tokens select PlainTokens chunks, where an
+                // ordinary spelling cannot match the special-token segment.
+                return Vec::new();
+            }
             vec![super::ReasoningEndMarker {
-                text: text.to_owned(),
-                kind: super::ReasoningEndMarkerKind::Dsml { control_token },
+                text,
+                kind: super::ReasoningEndMarkerKind::Dsml {
+                    control_token,
+                    text_only,
+                },
             }]
         }
         kind => {
