@@ -3114,6 +3114,74 @@ fn host_hit_holds_the_request_inbound_until_the_restore_completes() {
 }
 
 #[test]
+fn admission_gpu_prefix_histogram_records_original_gpu_lookup_length() {
+    // GPU miss followed by a host restore must record zero GPU prefix tokens, not the
+    // host-restored token count.
+    {
+        let fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let (incoming, _generation, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let mut worker = fixture.worker(receiver);
+        worker.attach_store(Some(Box::new(FakeStore::new(Some(hit)))));
+        let before = fixture.metrics.snapshot(false);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let handle = worker.active[0].as_ref().unwrap().request;
+        assert_eq!(
+            worker.scheduler.request(handle).unwrap().reused_prompt_tokens(),
+            70
+        );
+        let after = fixture.metrics.snapshot(false);
+        assert_eq!(
+            after.admission_gpu_prefix_samples,
+            before.admission_gpu_prefix_samples + 1
+        );
+        assert_eq!(
+            after.admission_gpu_prefix_tokens, before.admission_gpu_prefix_tokens,
+            "GPU miss + 70-token host restore was recorded as GPU prefix tokens"
+        );
+        let rendered = fixture.metrics.render();
+        assert!(rendered.contains("flare_admission_gpu_prefix_tokens_count 1\n"));
+        assert!(rendered.contains("flare_admission_gpu_prefix_tokens_sum 0\n"));
+    }
+
+    // GPU 64-token lookup extended by a host restore to 128 tokens records only the
+    // original 64-token GPU lookup length.
+    {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.max_sequence_tokens = 256;
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let _checkpoint = unpinned_checkpoint(&mut worker, 5, 64);
+        let (incoming, _generation, mut hit) =
+            incoming_with_hit(&fixture, vec![5; 130], 4, 128);
+        hit.pages = 1;
+        worker.attach_store(Some(Box::new(FakeStore::new(Some(hit)))));
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let before = fixture.metrics.snapshot(false);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let handle = worker.active[0].as_ref().unwrap().request;
+        assert_eq!(
+            worker.scheduler.request(handle).unwrap().reused_prompt_tokens(),
+            128
+        );
+        let after = fixture.metrics.snapshot(false);
+        assert_eq!(
+            after.admission_gpu_prefix_samples,
+            before.admission_gpu_prefix_samples + 1
+        );
+        assert_eq!(
+            after.admission_gpu_prefix_tokens,
+            before.admission_gpu_prefix_tokens + 64,
+            "GPU 64-token lookup extended by host restore to 128 tokens recorded 128"
+        );
+        let rendered = fixture.metrics.render();
+        assert!(rendered.contains("flare_admission_gpu_prefix_tokens_count 1\n"));
+        assert!(rendered.contains("flare_admission_gpu_prefix_tokens_sum 64\n"));
+    }
+}
+
+#[test]
 fn host_hit_recomputes_when_snapshot_backing_would_prevent_admission() {
     let fixture = Fixture::new();
     let (sender, receiver) = mpsc::channel();

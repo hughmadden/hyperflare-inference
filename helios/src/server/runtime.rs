@@ -4349,7 +4349,7 @@ impl<'a> Worker<'a> {
             if !incoming.readmitted {
                 self.metrics.admitted.fetch_add(1, Ordering::Relaxed);
                 self.metrics.admission_gpu_prefix(
-                    self.scheduler.request(handle)?.reused_prompt_tokens(),
+                    self.scheduler.request(handle)?.gpu_lookup_tokens(),
                 );
             }
             if !pending_pool_answer {

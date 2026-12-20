@@ -304,6 +304,8 @@ pub struct LiveRequest {
     prefix: Option<CheckpointId>,
     prefix_tokens: u64,
     admission_reused_tokens: u64,
+    /// Original GPU checkpoint lookup length at admission, excluding any inbound host restore.
+    gpu_lookup_tokens: u64,
     inbound_reused_tokens: u64,
     message_boundaries: Vec<usize>,
     checkpoints: CheckpointAccounting,
@@ -441,6 +443,9 @@ impl LiveRequest {
     }
     pub fn reused_prompt_tokens(&self) -> u64 {
         self.admission_reused_tokens
+    }
+    pub fn gpu_lookup_tokens(&self) -> u64 {
+        self.gpu_lookup_tokens
     }
     pub(super) fn initial_prefill_tokens(&self) -> usize {
         self.prompt_tokens
@@ -3086,6 +3091,7 @@ impl RequestScheduler {
             prefix,
             prefix_tokens: consumed,
             admission_reused_tokens: consumed,
+            gpu_lookup_tokens: lookup.consumed_tokens,
             inbound_reused_tokens: consumed - lookup.consumed_tokens,
             message_boundaries,
             checkpoints,

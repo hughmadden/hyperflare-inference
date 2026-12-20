@@ -1546,31 +1546,42 @@ fn t007_one_token_hit_and_requeued_admission_prefix_metric() {
     let after_first = s.stats();
     assert_eq!(after_first.cache_hits, before.cache_hits + 1);
     assert_eq!(s.request(first).unwrap().reused_prompt_tokens(), 1);
+    assert_eq!(s.request(first).unwrap().gpu_lookup_tokens(), 1);
     // Cancel the assignment before any text admission/prefill, then requeue/re-admit it.
     s.cancel(first).unwrap();
     let requeued = s.admit(spec_request(prompt, 4)).unwrap();
     let after_requeue = s.stats();
     assert_eq!(s.request(requeued).unwrap().reused_prompt_tokens(), 1);
+    assert_eq!(s.request(requeued).unwrap().gpu_lookup_tokens(), 1);
     assert!(
         after_requeue.cache_hits >= after_first.cache_hits,
         "re-admission must record lookup accounting"
     );
 
-    // PR #1265 records first-admission GPU-prefix length once under
-    // `flare_admission_gpu_prefix_tokens` instead of re-counting requeued assignments.
-    let metrics_src = include_str!("../server/metrics.rs");
-    let runtime_src = include_str!("../server/runtime.rs");
-    let scheduler_src = include_str!("../scheduler.rs");
-    assert!(
-        metrics_src.contains("admission_gpu_prefix_tokens"),
-        "missing first-admission GPU-prefix metric flare_admission_gpu_prefix_tokens; baseline cache_hits doubled from {} to {} across the rescinded/requeued assignment and no 1-token-aware admission prefix metric exists",
-        after_first.cache_hits,
-        after_requeue.cache_hits
-    );
-    assert!(
-        runtime_src.contains("admission_gpu_prefix")
-            || scheduler_src.contains("admission_gpu_prefix"),
-        "runtime/scheduler never records admission prefix length at first text admission"
+    // An inbound host restore extending a GPU miss must not be reported as GPU lookup length;
+    // the worker histogram test uses this original GPU length instead of total reused tokens.
+    let mut host = super::tests::scheduler(2, 32, 8);
+    let host_spec = spec_request(vec![42; 70], 4);
+    let host_plan = host.plan_admission(&host_spec).unwrap();
+    assert_eq!(host_plan.resident_tokens(), 0);
+    let host_key = host_plan.history().key_at(64).unwrap();
+    let host_admitted = host
+        .admit_planned(
+            host_spec,
+            host_plan,
+            Some(crate::scheduler::InboundRequest {
+                key: host_key,
+                consumed_tokens: 64,
+                pages: 1,
+            }),
+        )
+        .unwrap();
+    let host_request = host.request(host_admitted.handle).unwrap();
+    assert_eq!(host_request.reused_prompt_tokens(), 64);
+    assert_eq!(
+        host_request.gpu_lookup_tokens(),
+        0,
+        "host restoration on a GPU miss must not count as GPU prefix lookup length"
     );
 }
 
