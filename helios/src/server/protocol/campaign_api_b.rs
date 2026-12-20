@@ -1245,3 +1245,209 @@ fn t049_responses_no_whitespace_message_before_tool() {
     );
 }
 
+#[test]
+fn t049b_responses_whitespace_logprobs_are_chunk_independent() {
+    use crate::execution::TokenLogprobs;
+    use crate::server::inference::LogprobOptions;
+    use crate::server::token_spans::ReturnedLogprob;
+    use std::sync::Arc;
+
+    let frontend = Arc::new(crate::server::output::tests::frontend(&["answer", " ", "tail"]));
+    let content_logprobs = |entries: &[(u32, usize)]| {
+        Event::ContentLogprobs(
+            entries
+                .iter()
+                .map(|&(token, text_offset)| ReturnedLogprob {
+                    value: TokenLogprobs {
+                        token,
+                        logprob: -0.25,
+                        top: vec![(token, -0.5)],
+                    },
+                    start: 0,
+                    text_offset,
+                    silent: false,
+                })
+                .collect(),
+        )
+    };
+    let make_encoder = |streaming: bool| {
+        let mut enc = encoder(Protocol::Responses, vec![inference_tool("lookup", false)]);
+        enc.set_logprobs(
+            Some(LogprobOptions {
+                top: 1,
+                token_ids: true,
+                ids: vec![],
+            }),
+            frontend.clone(),
+            streaming,
+        );
+        enc
+    };
+    let message_part = |enc: &Encoder| -> Value {
+        enc.response()["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "message")
+            .and_then(|item| item["content"].as_array())
+            .and_then(|content| content.first())
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    let tokens = |part: &Value| -> Vec<String> {
+        part["logprobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["token"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let streamed_tokens = |frames: &[crate::server::protocol::encode::Frame]| -> Vec<String> {
+        frames
+            .iter()
+            .filter(|frame| frame.data["type"] == "response.output_text.delta")
+            .flat_map(|frame| frame.data["logprobs"].as_array().cloned().unwrap_or_default())
+            .map(|entry| entry["token"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let tool_events = || {
+        vec![
+            Event::ToolBegin {
+                index: 0,
+                name: "lookup".into(),
+                id: Some("call_1".into()),
+            },
+            Event::ToolArguments {
+                index: 0,
+                text: r#"{"q":"hi"}"#.into(),
+            },
+            Event::ToolEnd { index: 0 },
+        ]
+    };
+
+    // Trailing whitespace on an already-open message stays in that message,
+    // with its own logprobs, whether delivered with the text or separately.
+    for streaming in [false, true] {
+        for split in [false, true] {
+            let mut enc = make_encoder(streaming);
+            let mut frames = enc.start();
+            if split {
+                frames.extend(
+                    enc.apply(
+                        0,
+                        vec![content_logprobs(&[(0, 0)]), Event::Content("answer".into())],
+                    )
+                    .unwrap(),
+                );
+                frames.extend(
+                    enc.apply(
+                        0,
+                        vec![content_logprobs(&[(1, 5)]), Event::Content(" ".into())],
+                    )
+                    .unwrap(),
+                );
+            } else {
+                frames.extend(
+                    enc.apply(
+                        0,
+                        vec![
+                            content_logprobs(&[(0, 0), (1, 5)]),
+                            Event::Content("answer ".into()),
+                        ],
+                    )
+                    .unwrap(),
+                );
+            }
+            frames.extend(enc.apply(0, tool_events()).unwrap());
+            frames.extend(enc.finish(0, Termination::Eos, 12, 0, None).unwrap());
+            let part = message_part(&enc);
+            assert_eq!(part["text"], "answer ", "streaming={streaming} split={split}");
+            assert_eq!(
+                tokens(&part),
+                ["token_id:0", "token_id:1"],
+                "streaming={streaming} split={split}: trailing whitespace logprobs were lost or misattributed"
+            );
+            assert_eq!(
+                streamed_tokens(&frames),
+                tokens(&part),
+                "streaming={streaming} split={split}: streamed logprobs disagree with the stored message"
+            );
+        }
+    }
+
+    // Pending leading whitespace before later content keeps its own logprobs
+    // and never consumes the following content token's entries.
+    for streaming in [false, true] {
+        let expected_tokens = ["token_id:1", "token_id:0"];
+        for split in [false, true] {
+            let mut enc = make_encoder(streaming);
+            let mut frames = enc.start();
+            if split {
+                frames.extend(
+                    enc.apply(
+                        0,
+                        vec![content_logprobs(&[(1, 0)]), Event::Content(" ".into())],
+                    )
+                    .unwrap(),
+                );
+                frames.extend(
+                    enc.apply(
+                        0,
+                        vec![content_logprobs(&[(0, 1)]), Event::Content("answer".into())],
+                    )
+                    .unwrap(),
+                );
+            } else {
+                frames.extend(
+                    enc.apply(
+                        0,
+                        vec![
+                            content_logprobs(&[(1, 0), (0, 1)]),
+                            Event::Content(" answer".into()),
+                        ],
+                    )
+                    .unwrap(),
+                );
+            }
+            frames.extend(enc.finish(0, Termination::OutputLimit, 2, 0, None).unwrap());
+            let part = message_part(&enc);
+            assert_eq!(part["text"], " answer", "streaming={streaming} split={split}");
+            assert_eq!(
+                tokens(&part),
+                expected_tokens,
+                "streaming={streaming} split={split}: deferred whitespace logprobs were overwritten or dropped"
+            );
+            assert_eq!(
+                streamed_tokens(&frames),
+                tokens(&part),
+                "streaming={streaming} split={split}: streamed deferred logprobs disagree"
+            );
+        }
+    }
+
+    // Flushing pending whitespace at end of stream keeps its associated entries.
+    for streaming in [false, true] {
+        let mut enc = make_encoder(streaming);
+        let mut frames = enc.start();
+        frames.extend(
+            enc.apply(
+                0,
+                vec![content_logprobs(&[(1, 0)]), Event::Content(" ".into())],
+            )
+            .unwrap(),
+        );
+        frames.extend(enc.finish(0, Termination::OutputLimit, 1, 0, None).unwrap());
+        let part = message_part(&enc);
+        assert_eq!(part["text"], " ", "streaming={streaming}");
+        assert_eq!(
+            tokens(&part),
+            ["token_id:1"],
+            "streaming={streaming}: EOF flush supplied the wrong logprobs"
+        );
+        assert_eq!(
+            streamed_tokens(&frames),
+            tokens(&part),
+            "streaming={streaming}: streamed EOF-flush logprobs disagree"
+        );
+    }
+}

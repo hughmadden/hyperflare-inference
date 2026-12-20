@@ -136,6 +136,12 @@ pub(super) fn finite_ratio(numerator: f64, denominator: f64) -> f64 {
     if value.is_finite() { value } else { 0.0 }
 }
 
+#[derive(Default)]
+struct PendingResponsesText {
+    text: String,
+    logprobs: Vec<Value>,
+}
+
 pub(crate) struct Encoder {
     logprob_format: Option<(crate::server::inference::LogprobOptions, std::sync::Arc<crate::frontend::Frontend>)>,
     logprob_entries: Vec<Vec<crate::server::logprobs::Formatted>>,
@@ -177,7 +183,7 @@ pub(crate) struct Encoder {
     completed_items: usize,
     incomplete_item: Option<usize>,
     previous_response_id: Option<String>,
-    pending_responses_whitespace: Vec<String>,
+    pending_responses_whitespace: Vec<PendingResponsesText>,
 }
 impl Encoder {
     pub fn new(
@@ -242,7 +248,9 @@ impl Encoder {
             completed_items: 0,
             incomplete_item: None,
             previous_response_id: None,
-            pending_responses_whitespace: vec![String::new(); choices],
+            pending_responses_whitespace: (0..choices)
+                .map(|_| PendingResponsesText::default())
+                .collect(),
         }
     }
     pub fn set_previous_response_id(&mut self, previous_response_id: Option<String>) {
@@ -694,11 +702,19 @@ impl Encoder {
                 if let Event::Content(text) = &event
                     && !text.is_empty()
                     && text.chars().all(char::is_whitespace)
+                    && !self.outputs[index].has_open_text()
                 {
-                    self.pending_responses_whitespace[index].push_str(text);
+                    let pending = &mut self.pending_responses_whitespace[index];
+                    pending.text.push_str(text);
+                    pending
+                        .logprobs
+                        .extend(std::mem::take(&mut content_logprobs));
                     continue;
                 }
-                let pending = std::mem::take(&mut self.pending_responses_whitespace[index]);
+                let PendingResponsesText {
+                    text: pending,
+                    mut logprobs,
+                } = std::mem::take(&mut self.pending_responses_whitespace[index]);
                 if !pending.is_empty() {
                     if matches!(
                         &event,
@@ -710,7 +726,7 @@ impl Encoder {
                         self.emit_event(
                             index,
                             Event::Content(pending),
-                            &mut content_logprobs,
+                            &mut logprobs,
                             &mut frames,
                         )?;
                     }
@@ -815,14 +831,17 @@ impl Encoder {
             }
             self.chats[index].finish()?;
         }
-        let pending = std::mem::take(&mut self.pending_responses_whitespace[index]);
+        let PendingResponsesText {
+            text: pending,
+            mut logprobs,
+        } = std::mem::take(&mut self.pending_responses_whitespace[index]);
         if !pending.is_empty()
             && !matches!(cause, Termination::Cancelled | Termination::ExecutionError)
         {
             self.emit_event(
                 index,
                 Event::Content(pending),
-                &mut Vec::new(),
+                &mut logprobs,
                 &mut frames,
             )?;
         }

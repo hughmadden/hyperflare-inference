@@ -1714,6 +1714,10 @@ impl ResponseOutput {
     pub fn has_tools(&self) -> bool {
         !self.calls.is_empty()
     }
+    pub fn has_open_text(&self) -> bool {
+        self.open
+            .is_some_and(|index| matches!(self.blocks.get(index), Some(Block::Text(_))))
+    }
     pub fn text(&self) -> String {
         self.blocks
             .iter()
