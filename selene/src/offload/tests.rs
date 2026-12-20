@@ -1711,8 +1711,26 @@ fn hugetlb_planning_budget_uses_reservation_aware_availability() {
 
     // Raw free pages would budget 4 KiB PTE overhead for a 112 GiB non-split
     // slab; reservation-aware availability correctly reports that mapping will
-    // fall back to 4 KiB and require the larger PTE reserve. Missing per-node
-    // budgets also fail closed even when the global total appears sufficient.
+    // fall back to 4 KiB and require the larger PTE reserve. Hold the per-node
+    // budgets identical and sufficient in both calls so only the aggregate
+    // reservation-aware budget distinguishes the outcomes.
+    let sufficient_nodes = [available, available];
+    assert!(hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        false,
+        Some(raw_free),
+        Some(&sufficient_nodes),
+    ));
+    assert!(!hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        false,
+        Some(available),
+        Some(&sufficient_nodes),
+    ));
+    // Missing per-node budgets fail closed even when the global total appears
+    // sufficient.
     assert!(!hugetlb_fits_slab_counts(
         112 * GIB,
         8,
@@ -1750,6 +1768,42 @@ fn hugetlb_planning_budget_uses_reservation_aware_availability() {
         Some(112 * GIB),
         Some(&[50 * GIB, 50 * GIB]),
     ));
+}
+
+#[test]
+fn hugetlb_budget_counts_global_overcommit_once_across_nodes() {
+    const GIB: u64 = 1u64 << 30;
+    const PAGE: u64 = flare_eos::HUGETLB_2MB as u64;
+    let per_node_free_pages = [56 * GIB / PAGE, 56 * GIB / PAGE];
+    let reserved_pages = 40 * GIB / PAGE;
+    let overcommit_pages = 8 * GIB / PAGE;
+    let surplus_pages = 4 * GIB / PAGE;
+    let (total, nodes) = flare_eos::available_hugetlb_2mb_budget_from_node_free_pages(
+        &per_node_free_pages,
+        reserved_pages,
+        overcommit_pages,
+        surplus_pages,
+    );
+    // Aggregate: (112 - 40 + 8 - 4) GiB = 76 GiB. A naive sum of per-node
+    // availability would report 2 * (56 - 40 + 8 - 4) = 40 GiB? or count the
+    // shared overcommit/reservation per node; assert the global terms once.
+    assert_eq!(total, 76 * GIB);
+    assert_eq!(nodes, vec![20 * GIB, 20 * GIB]);
+    assert_ne!(
+        total,
+        nodes.iter().copied().fold(0u64, u64::saturating_add),
+        "aggregate budget must not be reconstructed by summing per-node availability"
+    );
+    // With no free pool left, the overcommit allowance is still granted once
+    // to the aggregate rather than once per node.
+    let (total, nodes) = flare_eos::available_hugetlb_2mb_budget_from_node_free_pages(
+        &[0, 0],
+        0,
+        overcommit_pages,
+        0,
+    );
+    assert_eq!(total, 8 * GIB);
+    assert_eq!(nodes, vec![8 * GIB, 8 * GIB]);
 }
 
 #[test]

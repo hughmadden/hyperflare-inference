@@ -505,6 +505,88 @@ fn hugetlb_precheck_fits(rounded_bytes: usize, available_pages: Option<u64>) -> 
     available_pages.is_some_and(|available| hugetlb_request_fits(rounded_bytes, available))
 }
 
+/// Aggregate and per-node available 2 MiB HugeTLB budgets from one counter
+/// snapshot. The aggregate applies the global reservation, surplus and
+/// overcommit terms once to the sum of allowed-node free pages; each per-node
+/// entry applies them only for its own fit check. Callers must not reconstruct
+/// the aggregate by summing per-node availability because that would duplicate
+/// the global overcommit allowance on every node.
+pub fn available_hugetlb_2mb_budget() -> Option<(u64, Vec<(u32, u64)>)> {
+    #[cfg(target_os = "linux")]
+    {
+        let counters = hugetlb_global_counters()?;
+        let online = std::fs::read_to_string("/sys/devices/system/node/online")
+            .ok()
+            .and_then(|contents| parse_node_ranges(contents.trim()));
+        let allowed = read_mems_allowed_list();
+        let nodes = online_allowed_nodes(online.as_deref(), allowed.as_deref());
+        if nodes.is_empty() {
+            return None;
+        }
+        let mut total_free_pages = 0u64;
+        let mut per_node = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            let free_pages = free_hugetlb_2mb_bytes_on_node(node)? / HUGETLB_2MB as u64;
+            total_free_pages = total_free_pages.saturating_add(free_pages);
+            let pages = hugetlb_available_pages(
+                free_pages,
+                counters.reserved_pages,
+                counters.overcommit_pages,
+                counters.surplus_pages,
+            );
+            per_node.push((node, pages.saturating_mul(HUGETLB_2MB as u64)));
+        }
+        let total_pages = hugetlb_available_pages(
+            total_free_pages,
+            counters.reserved_pages,
+            counters.overcommit_pages,
+            counters.surplus_pages,
+        );
+        Some((total_pages.saturating_mul(HUGETLB_2MB as u64), per_node))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Pure budget arithmetic used by [`available_hugetlb_2mb_budget`] and tests:
+/// returns aggregate available bytes and each node's available bytes for the
+/// supplied per-node free page counts. The global overcommit allowance is
+/// applied once to the aggregate, never once per node.
+pub fn available_hugetlb_2mb_budget_from_node_free_pages(
+    node_free_pages: &[u64],
+    reserved_pages: u64,
+    overcommit_pages: u64,
+    surplus_pages: u64,
+) -> (u64, Vec<u64>) {
+    let page_bytes = HUGETLB_2MB as u64;
+    let total_free_pages = node_free_pages
+        .iter()
+        .copied()
+        .fold(0u64, u64::saturating_add);
+    let total_bytes = hugetlb_available_pages(
+        total_free_pages,
+        reserved_pages,
+        overcommit_pages,
+        surplus_pages,
+    )
+    .saturating_mul(page_bytes);
+    let per_node = node_free_pages
+        .iter()
+        .map(|&free_pages| {
+            hugetlb_available_pages(
+                free_pages,
+                reserved_pages,
+                overcommit_pages,
+                surplus_pages,
+            )
+            .saturating_mul(page_bytes)
+        })
+        .collect();
+    (total_bytes, per_node)
+}
+
 /// Available 2 MiB HugeTLB bytes after subtracting reservations and already
 /// consumed surplus from all cpuset-allowed nodes. `None` when counters are
 /// unavailable, which both planning and mapping treat as not fitting.

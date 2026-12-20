@@ -332,22 +332,19 @@ fn slab_fits_hugetlb_2mb(total_bytes: u64, ranks: usize, split: bool) -> bool {
     }
     // Match the mapping precheck: subtract reservations and consumed surplus
     // from free pages, and fail closed if counters are unavailable so a later
-    // regular-mapping fallback does not invalidate the 4 KiB PTE budget.
-    let per_node = flare_eos::allowed_node_available_hugetlb_2mb_bytes();
-    let node_bytes: Option<Vec<u64>> = per_node
-        .as_ref()
-        .map(|nodes| nodes.iter().map(|&(_, bytes)| bytes).collect());
-    let total_available = flare_eos::available_hugetlb_2mb_bytes().or_else(|| {
-        node_bytes
-            .as_ref()
-            .map(|nodes| nodes.iter().copied().fold(0u64, u64::saturating_add))
-    });
+    // regular-mapping fallback does not invalidate the 4 KiB PTE budget. Both
+    // budgets come from one snapshot; summing per-node availability would count
+    // the global overcommit allowance once per node.
+    let Some((total_available, per_node)) = flare_eos::available_hugetlb_2mb_budget() else {
+        return false;
+    };
+    let node_bytes: Vec<u64> = per_node.into_iter().map(|(_, bytes)| bytes).collect();
     hugetlb_fits_slab_counts(
         total_bytes,
         ranks,
         split,
-        total_available,
-        node_bytes.as_deref(),
+        Some(total_available),
+        Some(&node_bytes),
     )
 }
 

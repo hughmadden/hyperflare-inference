@@ -269,6 +269,44 @@ pub fn available_hugetlb_2mb_bytes_from_pages(
     .saturating_mul(2 * 1024 * 1024)
 }
 
+pub fn available_hugetlb_2mb_budget() -> Option<(u64, Vec<(u32, u64)>)> {
+    None
+}
+
+/// Pure budget arithmetic shared with the Linux implementation for tests.
+pub fn available_hugetlb_2mb_budget_from_node_free_pages(
+    node_free_pages: &[u64],
+    reserved_pages: u64,
+    overcommit_pages: u64,
+    surplus_pages: u64,
+) -> (u64, Vec<u64>) {
+    let page_bytes = 2 * 1024 * 1024u64;
+    let total_free_pages = node_free_pages
+        .iter()
+        .copied()
+        .fold(0u64, u64::saturating_add);
+    let total_bytes = available_hugetlb_2mb_pages(
+        total_free_pages,
+        reserved_pages,
+        overcommit_pages,
+        surplus_pages,
+    )
+    .saturating_mul(page_bytes);
+    let per_node = node_free_pages
+        .iter()
+        .map(|&free_pages| {
+            available_hugetlb_2mb_pages(
+                free_pages,
+                reserved_pages,
+                overcommit_pages,
+                surplus_pages,
+            )
+            .saturating_mul(page_bytes)
+        })
+        .collect();
+    (total_bytes, per_node)
+}
+
 pub fn available_hugetlb_2mb_bytes() -> Option<u64> {
     None
 }
