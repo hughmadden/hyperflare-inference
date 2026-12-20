@@ -1098,6 +1098,15 @@ fn t003_speculation_ucb_monotone_forgetting_and_wakeup_probe_value_rate() {
 // DSF-B004 / T004: cold-start speculative spike and contradicted narrower siblings
 // ---------------------------------------------------------------------------
 
+fn t004_with_kv(mut step: ScheduledStep, tokens: usize) -> ScheduledStep {
+    step.lanes = vec![ScheduledLane {
+        request: RequestHandle { slot: 0, generation: 1 },
+        start_position: 10_000,
+        tokens,
+    }];
+    step
+}
+
 #[test]
 fn t004_speculative_cold_start_spike_and_narrow_sibling_staleness() {
     let cases: Vec<(&'static str, Box<dyn FnOnce() -> TestResult>)> = vec![
@@ -1107,7 +1116,9 @@ fn t004_speculative_cold_start_spike_and_narrow_sibling_staleness() {
                 let ttl = PolicyConfig::default().estimate_ttl_ns;
                 let graphs = vec![t002_spec_graph(8), t002_spec_graph(4)];
                 let mut costs = ActionCosts::prepared(&graphs, 8).unwrap();
-                let step = t002_spec_step(8);
+                let step = t004_with_kv(t002_spec_step(8), 8);
+                let key = cost::Key::from_step(&step);
+                let kv = 10_000u64;
                 costs.advance_to(20 * MS, ttl);
                 costs.observe(&step, gpu_time(20 * MS));
                 costs.advance_to(40 * MS, ttl);
@@ -1116,6 +1127,26 @@ fn t004_speculative_cold_start_spike_and_narrow_sibling_staleness() {
                 if retained != Some(10 * MS) {
                     return Err(format!(
                         "cold-start 20 ms spike followed by 10 ms replay retained {retained:?}; expected 10 ms (median averaging kept the cold sample)"
+                    ));
+                }
+                let kv_retained = costs.decode_duration_key(key, kv);
+                if kv_retained != Some(10 * MS) {
+                    return Err(format!(
+                        "KV stratum pricing retained {kv_retained:?} after cold-start 20 ms -> 10 ms; expected 10 ms"
+                    ));
+                }
+                let via_get = costs.get(&step);
+                if via_get != Some(10 * MS) {
+                    return Err(format!(
+                        "costs.get used {via_get:?} for KV-aware speculative step; expected 10 ms"
+                    ));
+                }
+                if costs.observation_for_kv(key, kv).map(|(nanos, _, fresh)| (nanos, fresh))
+                    != Some((10 * MS, true))
+                {
+                    return Err(format!(
+                        "KV-aware observation {:?} did not expose fresh 10 ms pricing",
+                        costs.observation_for_kv(key, kv)
                     ));
                 }
                 Ok(())
@@ -1127,9 +1158,11 @@ fn t004_speculative_cold_start_spike_and_narrow_sibling_staleness() {
                 let ttl = PolicyConfig::default().estimate_ttl_ns;
                 let graphs = vec![t002_spec_graph(8), t002_spec_graph(4)];
                 let mut costs = ActionCosts::prepared(&graphs, 8).unwrap();
-                let w8 = t002_spec_step(8);
-                let w4 = t002_spec_step(4);
+                let w8 = t004_with_kv(t002_spec_step(8), 8);
+                let w4 = t004_with_kv(t002_spec_step(4), 4);
                 let key4 = cost::Key::from_step(&w4);
+                let key8 = cost::Key::from_step(&w8);
+                let kv = 10_000u64;
                 // Confirm wider width 8 at 10 ms and narrower width 4 at 12 ms (>10% slower).
                 costs.advance_to(10 * MS, ttl);
                 costs.observe(&w8, gpu_time(10 * MS));
@@ -1154,6 +1187,33 @@ fn t004_speculative_cold_start_spike_and_narrow_sibling_staleness() {
                         "contradicted narrower sibling w4 (12 ms) remained fresh against 10 ms wider w8; expected stale for funded refresh"
                             .into(),
                     );
+                }
+                if costs.is_fresh_for_kv(key4, kv) {
+                    return Err(
+                        "contradicted narrower sibling w4 remained KV-fresh; StaleSingleSample was bypassed by KV-stratum freshness"
+                            .into(),
+                    );
+                }
+                if costs.observation_for_kv(key4, kv).is_none_or(|(_, _, fresh)| fresh) {
+                    return Err(format!(
+                        "KV-aware observation for stale w4 reported fresh: {:?}",
+                        costs.observation_for_kv(key4, kv)
+                    ));
+                }
+                if !costs.stale_keys_for_kv(kv).any(|key| key == key4) {
+                    return Err("stale w4 missing from stale_keys_for_kv".into());
+                }
+                if !costs.is_fresh_for_kv(key8, kv) {
+                    return Err("warm wider baseline w8 was marked KV-stale".into());
+                }
+                if costs.decode_duration_key(key4, kv) != Some(12 * MS)
+                    || costs.decode_duration_key(key8, kv) != Some(10 * MS)
+                {
+                    return Err(format!(
+                        "stale-sibling KV ranking prices changed: w4={:?} w8={:?}",
+                        costs.decode_duration_key(key4, kv),
+                        costs.decode_duration_key(key8, kv)
+                    ));
                 }
                 Ok(())
             }),

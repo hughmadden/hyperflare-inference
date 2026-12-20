@@ -160,6 +160,16 @@ impl DecodeCostModel {
         self.observed_at_ns[s] = now_ns;
     }
 
+    /// Replaces one KV stratum's history with a retained replay sample, mirroring a scalar
+    /// replay-window reset so discarded cold-start/spike samples cannot bias stratum pricing.
+    fn reset_observation(&mut self, nanos: u64, total_kv: u64, now_ns: u64) {
+        let s = Self::stratum(total_kv);
+        self.strata[s] = ReplayTimes::default();
+        self.strata[s].observe(nanos, false);
+        self.medians[s] = Some(nanos);
+        self.observed_at_ns[s] = now_ns;
+    }
+
     fn is_stratum_fresh(&self, total_kv: u64, now_ns: u64, ttl_ns: u64) -> bool {
         let s = Self::stratum(total_kv);
         if self.medians[s].is_some() {
@@ -958,6 +968,17 @@ impl Estimate {
         self.nanos != 0
             && self.state != ObservationState::StaleSingleSample
             && now_ns.saturating_sub(self.observed_at_ns) < ttl_ns
+    }
+
+    fn fresh_for_kv(&self, now_ns: u64, ttl_ns: u64, total_kv: u64) -> bool {
+        if self.nanos == 0 || self.state == ObservationState::StaleSingleSample {
+            return false;
+        }
+        if let Some(model) = self.decode.as_ref() {
+            model.is_stratum_fresh(total_kv, now_ns, ttl_ns)
+        } else {
+            self.fresh(now_ns, ttl_ns)
+        }
     }
 }
 
@@ -1853,16 +1874,8 @@ impl ActionCosts {
     }
 
     pub fn is_fresh_for_kv(&self, key: Key, total_kv: u64) -> bool {
-        self.entry(key).is_some_and(|estimate| {
-            if estimate.nanos == 0 {
-                return false;
-            }
-            if let Some(model) = estimate.decode.as_ref() {
-                model.is_stratum_fresh(total_kv, self.now_ns, self.ttl_ns)
-            } else {
-                estimate.fresh(self.now_ns, self.ttl_ns)
-            }
-        })
+        self.entry(key)
+            .is_some_and(|estimate| estimate.fresh_for_kv(self.now_ns, self.ttl_ns, total_kv))
     }
 
     /// Returns the smallest declared batch with a positive measured duration,
@@ -1888,10 +1901,7 @@ impl ActionCosts {
             .iter()
             .filter(move |(_, estimate)| {
                 estimate.nanos != 0
-                    && !estimate.decode.as_ref().map_or_else(
-                        || estimate.fresh(self.now_ns, self.ttl_ns),
-                        |model| model.is_stratum_fresh(total_kv, self.now_ns, self.ttl_ns),
-                    )
+                    && !estimate.fresh_for_kv(self.now_ns, self.ttl_ns, total_kv)
             })
             .map(|(key, _)| *key)
     }
@@ -1935,7 +1945,7 @@ impl ActionCosts {
                 .predict_at(total_kv, self.now_ns, self.ttl_ns)
                 .unwrap_or(estimate.nanos);
             let observed_at_ns = model.stratum_observed_at_ns(total_kv);
-            let fresh = model.is_stratum_fresh(total_kv, self.now_ns, self.ttl_ns);
+            let fresh = estimate.fresh_for_kv(self.now_ns, self.ttl_ns, total_kv);
             return Some((nanos, observed_at_ns, fresh));
         }
         Some((
@@ -2064,7 +2074,11 @@ impl ActionCosts {
                     estimate.state = next_state;
                     if let Some(model) = estimate.decode.as_mut() {
                         let total_kv: u64 = step.lanes.iter().map(|lane| lane.start_position).sum();
-                        model.observe(sample, total_kv, self.now_ns, self.ttl_ns);
+                        if keep_window {
+                            model.observe(sample, total_kv, self.now_ns, self.ttl_ns);
+                        } else {
+                            model.reset_observation(sample, total_kv, self.now_ns);
+                        }
                     }
                 } else {
                     let prev_nanos = estimate.nanos;
