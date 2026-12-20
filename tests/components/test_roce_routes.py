@@ -277,6 +277,109 @@ def test_link_local_only_ranks_fail_without_lldp(prefix_len):
     assert plans[0][1] == [(0, 0)]
 
 
+def test_per_peer_fallback_requires_lldp_when_known_endpoint_is_link_local():
+    # Rank 0 has a link-local address and rank 1 has no IPv4 metadata: index pairing is
+    # invalid and the unchecked fallback pair must still require LLDP adjacency.
+    endpoints = [
+        [_ep("ll", "169.254.1.1/16", mac="02:00:00:00:00:01")],
+        [_ep("unknown", None)],
+    ]
+    for rank in range(2):
+        with pytest.raises(
+            RuntimeError,
+            match=r"rank .*: 0 of 1 RoCE rails have a link to rank .*; "
+            r"link-local addresses link only devices that are LLDP neighbors",
+        ):
+            plan_routes(endpoints, rank, 1)
+
+    reverse = [
+        [_ep("unknown", None)],
+        [_ep("ll", "169.254.1.1/16", mac="02:00:00:00:00:01")],
+    ]
+    for rank in range(2):
+        with pytest.raises(RuntimeError, match=r"LLDP neighbors"):
+            plan_routes(reverse, rank, 1)
+
+    # Negative control: a non-link-local address with a missing-metadata peer still
+    # pairs by caller device order without LLDP.
+    private = [
+        [_ep("lan", "10.1.0.1/24")],
+        [_ep("unknown", None)],
+    ]
+    plans = [plan_routes(private, rank, 1) for rank in range(2)]
+    _assert_symmetric(plans)
+    assert plans[0][1] == [(0, 0)]
+
+    # Negative control: two endpoints without IPv4 metadata still pair by caller order.
+    unknown = [
+        [_ep("a", None)],
+        [_ep("b", None)],
+    ]
+    plans = [plan_routes(unknown, rank, 1) for rank in range(2)]
+    _assert_symmetric(plans)
+    assert plans[0][1] == [(0, 0)]
+
+    # Negative control: an LLDP-confirmed fallback pair with a known link-local
+    # endpoint is accepted.
+    cabled = [
+        [_ep("ll", "169.254.1.1/16", mac="02:00:00:00:00:01")],
+        [
+            _ep(
+                "unknown",
+                None,
+                mac="02:00:00:00:00:02",
+                neighbors=("02:00:00:00:00:01",),
+            )
+        ],
+    ]
+    plans = [plan_routes(cabled, rank, 1) for rank in range(2)]
+    _assert_symmetric(plans)
+    assert plans[0][1] == [(0, 0)]
+
+
+def test_link_local_address_with_wider_subnet_prefix_requires_lldp():
+    # Addresses inside 169.254.0.0/16 are link-local even when their interface prefix is
+    # wider, so the subnet property alone cannot decide whether LLDP is required.
+    endpoints = [
+        [_ep("a", "169.254.1.1/15")],
+        [_ep("b", "169.254.1.2/15")],
+    ]
+    assert not _index_pairing_valid(endpoints, 1, _breadths(endpoints))
+    for rank in range(2):
+        with pytest.raises(
+            RuntimeError,
+            match=r"link-local addresses link only devices that are LLDP neighbors",
+        ):
+            plan_routes(endpoints, rank, 1)
+
+    # Negative control: the same wider prefix on a private network still uses index
+    # pairing without LLDP.
+    private = [
+        [_ep("a", "10.0.1.1/15")],
+        [_ep("b", "10.0.1.2/15")],
+    ]
+    assert _index_pairing_valid(private, 1, _breadths(private))
+    plans = [plan_routes(private, rank, 1) for rank in range(2)]
+    _assert_symmetric(plans)
+    assert plans[0][1] == [(0, 0)]
+
+    # Negative control: an LLDP-confirmed wider-prefix link-local pair is accepted.
+    cabled = [
+        [_ep("a", "169.254.1.1/15", mac="02:00:00:00:00:01")],
+        [
+            _ep(
+                "b",
+                "169.254.1.2/15",
+                mac="02:00:00:00:00:02",
+                neighbors=("02:00:00:00:00:01",),
+            )
+        ],
+    ]
+    plans = [plan_routes(cabled, rank, 1) for rank in range(2)]
+    _assert_symmetric(plans)
+    assert plans[0][1] == [(0, 0)]
+
+
 def test_partners_and_relay_plan_skip_unconnected_link_local():
     endpoints = []
     for rank in range(4):
@@ -394,7 +497,7 @@ def test_random_topologies_stay_symmetric_and_valid():
                             x, y = endpoints[rank][l], endpoints[peer][r]
                             if x.ipv4 is not None and y.ipv4 is not None:
                                 assert _same_link(x, y)
-                                if x.ipv4.network.is_link_local:
+                                if x.ipv4.ip.is_link_local or y.ipv4.ip.is_link_local:
                                     assert _lldp_adjacent(x, y)
 
     for key, count in succeeded.items():

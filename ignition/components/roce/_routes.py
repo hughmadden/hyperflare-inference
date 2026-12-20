@@ -242,6 +242,11 @@ def _same_link(a: Endpoint, b: Endpoint) -> bool:
     )
 
 
+def _link_local(endpoint: Endpoint) -> bool:
+    """Whether the endpoint address itself is IPv4 link-local (169.254.0.0/16)."""
+    return endpoint.ipv4 is not None and endpoint.ipv4.ip.is_link_local
+
+
 def _lldp_adjacent(a: Endpoint, b: Endpoint) -> bool:
     """Whether either device lists the other's MAC address among its LLDP neighbors: LLDP frames do
     not cross a bridge, so the two devices share a cable. Callers compare devices of different ranks."""
@@ -264,15 +269,20 @@ def _any_lldp_adjacency(endpoints: Sequence[Sequence[Endpoint]]) -> bool:
 def _breadths(
     endpoints: Sequence[Sequence[Endpoint]],
 ) -> dict[ipaddress.IPv4Network, int]:
-    """Per IPv4 network, the number of ranks holding an address on it; a link-local network counts
-    as held by every rank, since sharing it does not imply a cable between the holders."""
+    """Per IPv4 network, the number of ranks holding an address on it; a network holding a
+    link-local address counts as held by every rank, since sharing it does not imply a cable
+    between the holders even when the interface prefix is wider than /16."""
     world = len(endpoints)
     counts: dict[ipaddress.IPv4Network, int] = {}
+    link_local_networks: set[ipaddress.IPv4Network] = set()
     for devices in endpoints:
         for network in {e.ipv4.network for e in devices if e.ipv4 is not None}:
             counts[network] = counts.get(network, 0) + 1
+        link_local_networks.update(
+            e.ipv4.network for e in devices if _link_local(e)
+        )
     return {
-        network: world if network.is_link_local else count
+        network: world if network in link_local_networks else count
         for network, count in counts.items()
     }
 
@@ -302,7 +312,7 @@ def _index_pairing_valid(
     if any(_shared_links(devices[:rails]) for devices in endpoints):
         return False
     if any(
-        device.ipv4 is not None and device.ipv4.network.is_link_local
+        _link_local(device)
         for devices in endpoints
         for device in devices[:rails]
     ):
@@ -410,17 +420,21 @@ def plan_routes(
         # Candidates: verified same-subnet links, keyed by LLDP adjacency and subnet breadth (a
         # direct cable precedes a switch), network and the link's two addresses; and same-index
         # pairs with no IPv4 GID on either end, which cannot be checked and are trusted in caller
-        # order, as index pairing would. A link-local pair (169.254.0.0/16) is a link only when
-        # its devices are LLDP neighbors. Every key is symmetric between the two ranks.
+        # order, as index pairing would. Any pair with a known link-local address
+        # (169.254.0.0/16, including wider interface prefixes) is a link only when its devices
+        # are LLDP neighbors, including the missing-metadata fallback. Every key is symmetric
+        # between the two ranks.
         verified = []
         unverified_link_local = False
         for l, x in enumerate(local):
             for r, y in enumerate(remote):
-                if not _same_link(x, y):
+                if x.ipv4 is None or y.ipv4 is None:
                     continue
                 adjacent = _lldp_adjacent(x, y)
-                if x.ipv4.network.is_link_local and not adjacent:
+                if (_link_local(x) or _link_local(y)) and not adjacent:
                     unverified_link_local = True
+                    continue
+                if not _same_link(x, y):
                     continue
                 verified.append(
                     (
@@ -436,11 +450,16 @@ def plan_routes(
                         r,
                     )
                 )
-        unverifiable = [
-            ((1, 1, 0, h, 0, 0), h, h)
-            for h in range(min(len(local), len(remote)))
-            if local[h].ipv4 is None or remote[h].ipv4 is None
-        ]
+        unverifiable = []
+        for h in range(min(len(local), len(remote))):
+            x, y = local[h], remote[h]
+            if x.ipv4 is not None and y.ipv4 is not None:
+                continue
+            known = x if x.ipv4 is not None else y
+            if _link_local(known) and not _lldp_adjacent(x, y):
+                unverified_link_local = True
+                continue
+            unverifiable.append(((1, 1, 0, h, 0, 0), h, h))
         candidates = sorted(verified + unverifiable)
         chosen = _best_matching(candidates, rails, local, remote)
         if chosen is None:
