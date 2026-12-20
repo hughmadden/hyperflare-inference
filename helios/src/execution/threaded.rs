@@ -22,13 +22,17 @@ use std::{
     cell::UnsafeCell,
     collections::VecDeque,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+#[cfg(any(not(target_os = "linux"), test))]
+use std::sync::Condvar;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicU32;
 
 const TIMEOUT: Duration = Duration::from_secs(120);
 const HANDOFF_POLL: Duration = Duration::from_micros(500);
@@ -285,6 +289,56 @@ enum DecisionEvent {
     Drain,
 }
 
+#[cfg(target_os = "linux")]
+fn futex_wait(word: &AtomicU32, expected: u32) {
+    // SAFETY: `word` is a live, 4-byte aligned `AtomicU32`; `FUTEX_WAIT_PRIVATE`
+    // parks without a shared mutex until `*word != expected`, a wake, or EINTR.
+    // Widen integer variadic arguments to `c_long` / `c_ulong` for LP64 `syscall(2)` ABI.
+    unsafe {
+        libc::syscall(
+            libc::SYS_futex,
+            word.as_ptr(),
+            (libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG) as libc::c_long,
+            expected as libc::c_ulong,
+            std::ptr::null::<libc::timespec>(),
+            std::ptr::null::<u32>(),
+            0 as libc::c_ulong,
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn futex_wake_all(word: &AtomicU32) {
+    // SAFETY: `word` is a live, 4-byte aligned `AtomicU32`.
+    // Widen integer variadic arguments to `c_long` / `c_ulong` for LP64 `syscall(2)` ABI.
+    unsafe {
+        libc::syscall(
+            libc::SYS_futex,
+            word.as_ptr(),
+            (libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG) as libc::c_long,
+            i32::MAX as libc::c_ulong,
+            std::ptr::null::<libc::timespec>(),
+            std::ptr::null::<u32>(),
+            0 as libc::c_ulong,
+        );
+    }
+}
+
+struct ParkedGuard<'a>(&'a AtomicUsize);
+
+impl<'a> ParkedGuard<'a> {
+    fn enter(parked: &'a AtomicUsize) -> Self {
+        parked.fetch_add(1, Ordering::SeqCst);
+        Self(parked)
+    }
+}
+
+impl Drop for ParkedGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WaitPeersError {
     PeerExited,
@@ -323,7 +377,11 @@ struct DispatchRing {
     migration_epoch: CacheAligned<AtomicU64>,
     migration_job: Mutex<MigrationJobSlot>,
     wake_seq: CacheAligned<AtomicU64>,
+    #[cfg(target_os = "linux")]
+    idle_futex_seq: CacheAligned<AtomicU32>,
+    #[cfg(not(target_os = "linux"))]
     idle_lock: Mutex<()>,
+    #[cfg(not(target_os = "linux"))]
     idle_wake: Condvar,
 }
 
@@ -362,8 +420,55 @@ impl DispatchRing {
             migration_epoch: CacheAligned(AtomicU64::new(0)),
             migration_job: Mutex::new(MigrationJobSlot::default()),
             wake_seq: CacheAligned(AtomicU64::new(0)),
+            #[cfg(target_os = "linux")]
+            idle_futex_seq: CacheAligned(AtomicU32::new(0)),
+            #[cfg(not(target_os = "linux"))]
             idle_lock: Mutex::new(()),
+            #[cfg(not(target_os = "linux"))]
             idle_wake: Condvar::new(),
+        }
+    }
+
+    fn wake_parked(&self, force: bool) {
+        #[cfg(target_os = "linux")]
+        {
+            self.idle_futex_seq.0.fetch_add(1, Ordering::SeqCst);
+            if force || self.parked.0.load(Ordering::SeqCst) != 0 {
+                futex_wake_all(&self.idle_futex_seq.0);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        if force || self.parked.0.load(Ordering::SeqCst) != 0 {
+            let _guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.idle_wake.notify_all();
+        }
+    }
+
+    fn wait_parked<T>(&self, mut check_seqcst: impl FnMut() -> Option<T>) -> T {
+        #[cfg(target_os = "linux")]
+        {
+            let _parked = ParkedGuard::enter(&self.parked.0);
+            loop {
+                let seq = self.idle_futex_seq.0.load(Ordering::SeqCst);
+                if let Some(event) = check_seqcst() {
+                    return event;
+                }
+                futex_wait(&self.idle_futex_seq.0, seq);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _parked = ParkedGuard::enter(&self.parked.0);
+            loop {
+                if let Some(event) = check_seqcst() {
+                    return event;
+                }
+                guard = self
+                    .idle_wake
+                    .wait(guard)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
         }
     }
 
@@ -400,10 +505,7 @@ impl DispatchRing {
         };
         self.prepare_epoch.0.store(epoch, Ordering::SeqCst);
         self.wake_seq.0.fetch_add(1, Ordering::SeqCst);
-        if self.parked.0.load(Ordering::SeqCst) != 0 {
-            let _guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
-            self.idle_wake.notify_all();
-        }
+        self.wake_parked(false);
     }
 
     fn mark_peer_ready(&self, peer_index: usize, epoch: u64) {
@@ -524,8 +626,7 @@ impl DispatchRing {
     fn request_drain(&self) {
         self.drain.0.store(true, Ordering::SeqCst);
         self.wake_seq.0.fetch_add(1, Ordering::SeqCst);
-        let _guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.idle_wake.notify_all();
+        self.wake_parked(true);
     }
 
     fn mark_peer_exited(&self) {
@@ -562,10 +663,7 @@ impl DispatchRing {
         }
         self.migration_epoch.0.fetch_add(1, Ordering::SeqCst);
         self.wake_seq.0.fetch_add(1, Ordering::SeqCst);
-        if self.parked.0.load(Ordering::SeqCst) != 0 {
-            let _guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
-            self.idle_wake.notify_all();
-        }
+        self.wake_parked(false);
     }
 
     fn migration_job(&self) -> MigrationJobSlot {
@@ -596,26 +694,18 @@ impl DispatchRing {
         ) {
             return event;
         }
-        let mut guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.parked.0.fetch_add(1, Ordering::SeqCst);
-        loop {
+        self.wait_parked(|| {
             if self.drain.0.load(Ordering::SeqCst) {
-                self.parked.0.fetch_sub(1, Ordering::Release);
-                return LoopEvent::Drain;
+                return Some(LoopEvent::Drain);
             }
             if self.prepare_epoch.0.load(Ordering::SeqCst) >= next_epoch {
-                self.parked.0.fetch_sub(1, Ordering::Release);
-                return LoopEvent::Step;
+                return Some(LoopEvent::Step);
             }
             if self.migration_epoch.0.load(Ordering::SeqCst) >= next_migration {
-                self.parked.0.fetch_sub(1, Ordering::Release);
-                return LoopEvent::MigrateKvPages;
+                return Some(LoopEvent::MigrateKvPages);
             }
-            guard = self
-                .idle_wake
-                .wait(guard)
-                .unwrap_or_else(|e| e.into_inner());
-        }
+            None
+        })
     }
 
     #[cfg(test)]
@@ -640,22 +730,15 @@ impl DispatchRing {
         ) {
             return event;
         }
-        let mut guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.parked.0.fetch_add(1, Ordering::SeqCst);
-        loop {
+        self.wait_parked(|| {
             if self.drain.0.load(Ordering::SeqCst) {
-                self.parked.0.fetch_sub(1, Ordering::Release);
-                return DispatchEvent::Drain;
+                return Some(DispatchEvent::Drain);
             }
             if self.prepare_epoch.0.load(Ordering::SeqCst) >= next_epoch {
-                self.parked.0.fetch_sub(1, Ordering::Release);
-                return DispatchEvent::Step;
+                return Some(DispatchEvent::Step);
             }
-            guard = self
-                .idle_wake
-                .wait(guard)
-                .unwrap_or_else(|e| e.into_inner());
-        }
+            None
+        })
     }
 
     /// Borrow the immutable slot for `step_epoch` after observing `prepare_epoch >= step_epoch`.
@@ -1139,6 +1222,11 @@ impl ThreadedExecutor {
                 return Err(invalid("rank graph I/O schemas differ"));
             }
         }
+        // Pin rank zero to its GPU's host NUMA node before allocating its double-buffered
+        // pinned frames so first-touch places them on the local socket. Restore prior
+        // affinity automatically if startup fails before returning.
+        let rank0_numa = crate::numa::device_numa_node(manifest.device);
+        let mut rank0_pin = crate::numa::pin_scope(rank0_numa, "flare-rank-0");
         let max_uploads = manifest
             .graphs
             .iter()
@@ -1168,9 +1256,18 @@ impl ThreadedExecutor {
             let (replies, receiver) = mpsc::channel();
             let peer_ring = result.ring.clone();
             let peer_watchdog = result.watchdog_state.clone();
+            let peer_device = manifest.device;
+            let rank_name = format!("flare-rank-{}", index + 1);
+            let thread_label = rank_name.clone();
             let thread = thread::Builder::new()
-                .name(format!("flare-rank-{}", index + 1))
+                .name(rank_name)
                 .spawn(move || {
+                    if crate::numa::pin_current_thread_for_device(peer_device, &thread_label)
+                        .is_none()
+                        && rank0_numa.is_some()
+                    {
+                        crate::numa::restore_initial_affinity();
+                    }
                     run_peer_thread(
                         index,
                         || {
@@ -1294,6 +1391,7 @@ impl ThreadedExecutor {
                 std::process::abort();
             },
         )?);
+        rank0_pin.disarm();
         Ok(Self(result))
     }
     #[cfg(feature = "server")]
@@ -5422,6 +5520,253 @@ mod tests {
 
         ring.request_drain();
         assert_eq!(ring.wake_seq.0.load(Ordering::SeqCst), 5);
+    }
+
+    #[test]
+    fn dispatch_ring_futex_wakes_multiple_parked_peers_for_step_migration_and_drain() {
+        const PEERS: usize = 4;
+        let ring = Arc::new(DispatchRing::new(1024, 8));
+        let mut receivers = Vec::with_capacity(PEERS);
+        let mut workers = Vec::with_capacity(PEERS);
+
+        for peer_id in 0..PEERS {
+            let (tx, rx) = mpsc::channel::<(&'static str, u64)>();
+            let peer_ring = ring.clone();
+            workers.push(thread::spawn(move || {
+                let mut next_epoch = 1u64;
+                let mut next_migration = 1u64;
+                loop {
+                    match peer_ring.wait_loop_event(next_epoch, next_migration) {
+                        LoopEvent::Step => {
+                            let (fence, checksum) = {
+                                // SAFETY: `prepare_epoch >= next_epoch` synchronizes with `prepare_step`.
+                                let slot = unsafe { peer_ring.slot(next_epoch) };
+                                let sum = slot.with_uploads(|uploads| {
+                                    assert_eq!(uploads.len(), 2);
+                                    let a = u64::from_le_bytes(uploads[0].bytes.try_into().unwrap());
+                                    let b = u64::from_le_bytes(uploads[1].bytes.try_into().unwrap());
+                                    a.wrapping_add(b)
+                                });
+                                (slot.fence.0, sum)
+                            };
+                            peer_ring.mark_peer_ready(peer_id, next_epoch);
+                            assert_eq!(
+                                peer_ring.wait_decision(next_epoch, Duration::from_secs(2)).unwrap(),
+                                DecisionEvent::Commit
+                            );
+                            tx.send(("step", fence ^ checksum)).unwrap();
+                            next_epoch += 1;
+                        }
+                        LoopEvent::MigrateKvPages => {
+                            let job = peer_ring.migration_job();
+                            tx.send(("migrate", job.pairs.len() as u64)).unwrap();
+                            next_migration += 1;
+                        }
+                        LoopEvent::Drain => {
+                            tx.send(("drain", next_epoch - 1)).unwrap();
+                            break;
+                        }
+                    }
+                }
+            }));
+            receivers.push(rx);
+        }
+
+        let wait_all_parked = |ring: &DispatchRing| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while ring.parked.0.load(Ordering::Acquire) < PEERS {
+                assert!(Instant::now() < deadline, "peers never entered idle park");
+                thread::sleep(Duration::from_micros(200));
+            }
+        };
+
+        // 1. All peers park past HANDOFF_POLL -> wake on prepare_step.
+        wait_all_parked(&ring);
+        let a = 0x1122_3344_5566_7788u64.to_le_bytes();
+        let b = 0x0102_0304_0506_0708u64.to_le_bytes();
+        let uploads = [
+            Upload { buffer: "tokens", offset: 0, bytes: &a },
+            Upload { buffer: "positions", offset: 8, bytes: &b },
+        ];
+        unsafe { ring.prepare_step(1, Fence(1), 0, false, false, &uploads); }
+        ring.wait_peer_acks(PEERS, 1 << 1, Duration::from_secs(2)).unwrap();
+        ring.commit(1);
+        let expected = 1u64 ^ (0x1122_3344_5566_7788u64.wrapping_add(0x0102_0304_0506_0708u64));
+        for rx in &receivers {
+            assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), ("step", expected));
+        }
+
+        // 2. All peers re-park -> wake on publish_migration.
+        wait_all_parked(&ring);
+        ring.publish_migration(
+            &[
+                (crate::cache::PageId(1), crate::cache::PageId(2)),
+                (crate::cache::PageId(3), crate::cache::PageId(4)),
+            ],
+            OffloadPriority::Urgent,
+            Fence(0),
+        );
+        for rx in &receivers {
+            assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), ("migrate", 2));
+        }
+
+        // 3. All peers re-park -> wake unconditionally on request_drain without hanging.
+        wait_all_parked(&ring);
+        ring.request_drain();
+        for rx in &receivers {
+            assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), ("drain", 1));
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(ring.parked.0.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn dispatch_ring_double_buffer_parity_survives_ten_thousand_steps_with_cancellations() {
+        const STEPS: u64 = 10_000;
+        const PEERS: usize = 3;
+
+        let ring = Arc::new(DispatchRing::new(4096, 16));
+        let mut receivers = Vec::with_capacity(PEERS);
+        let mut workers = Vec::with_capacity(PEERS);
+
+        for peer_id in 0..PEERS {
+            let (tx, rx) = mpsc::channel::<(Fence, usize, u64)>();
+            let peer_ring = ring.clone();
+            workers.push(thread::spawn(move || {
+                let mut next_epoch = 1u64;
+                loop {
+                    match peer_ring.wait_loop_event(next_epoch, 1) {
+                        LoopEvent::Step => {
+                            let (fence, graph, sum_prepare) = {
+                                let slot = unsafe { peer_ring.slot(next_epoch) };
+                                let sum = slot.with_uploads(|uploads| {
+                                    assert_eq!(uploads.len(), 3);
+                                    let mut acc = 0u64;
+                                    for u in uploads {
+                                        for chunk in u.bytes.chunks_exact(8) {
+                                            acc = acc.wrapping_add(u64::from_le_bytes(
+                                                chunk.try_into().unwrap(),
+                                            ));
+                                        }
+                                    }
+                                    acc
+                                });
+                                (slot.fence, slot.graph, sum)
+                            };
+                            peer_ring.mark_peer_ready(peer_id, next_epoch);
+                            match peer_ring
+                                .wait_decision(next_epoch, Duration::from_secs(5))
+                                .unwrap()
+                            {
+                                DecisionEvent::Commit => {
+                                    // Re-read the slot after Commit (matching production rank_loop)
+                                    // to verify the parity slot was not overwritten before ack.
+                                    let sum_commit = {
+                                        let slot = unsafe { peer_ring.slot(next_epoch) };
+                                        assert_eq!(slot.fence, fence);
+                                        assert_eq!(slot.graph, graph);
+                                        slot.with_uploads(|uploads| {
+                                            let mut acc = 0u64;
+                                            for u in uploads {
+                                                for chunk in u.bytes.chunks_exact(8) {
+                                                    acc = acc.wrapping_add(u64::from_le_bytes(
+                                                        chunk.try_into().unwrap(),
+                                                    ));
+                                                }
+                                            }
+                                            acc
+                                        })
+                                    };
+                                    assert_eq!(sum_prepare, sum_commit);
+                                    tx.send((fence, graph, sum_commit ^ (peer_id as u64))).unwrap();
+                                    next_epoch += 1;
+                                }
+                                DecisionEvent::Cancel => {
+                                    peer_ring.mark_peer_cancelled(peer_id, next_epoch);
+                                    next_epoch += 1;
+                                }
+                                DecisionEvent::Drain => break,
+                            }
+                        }
+                        LoopEvent::MigrateKvPages => unreachable!(),
+                        LoopEvent::Drain => break,
+                    }
+                }
+                next_epoch - 1
+            }));
+            receivers.push(rx);
+        }
+
+        let mut buf0 = [0u8; 64];
+        let mut buf1 = [0u8; 64];
+        let mut buf2 = [0u8; 64];
+        let mut committed = VecDeque::with_capacity(2);
+        let mut fence_id = 1u64;
+        for epoch in 1..=STEPS {
+            let v0 = epoch.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let v1 = epoch.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            let v2 = epoch.wrapping_mul(0x94D0_49BB_1331_11EB);
+            for chunk in buf0.chunks_exact_mut(8) {
+                chunk.copy_from_slice(&v0.to_le_bytes());
+            }
+            for chunk in buf1.chunks_exact_mut(8) {
+                chunk.copy_from_slice(&v1.to_le_bytes());
+            }
+            for chunk in buf2.chunks_exact_mut(8) {
+                chunk.copy_from_slice(&v2.to_le_bytes());
+            }
+            let expected_sum = v0
+                .wrapping_mul(8)
+                .wrapping_add(v1.wrapping_mul(8))
+                .wrapping_add(v2.wrapping_mul(8));
+            let uploads = [
+                Upload { buffer: "slot_ids", offset: 0, bytes: &buf0 },
+                Upload { buffer: "positions", offset: 64, bytes: &buf1 },
+                Upload { buffer: "tokens", offset: 128, bytes: &buf2 },
+            ];
+            let graph = (epoch as usize) % 7;
+            // SAFETY: Prior epoch completed `wait_peer_acks((epoch - 1) << 1)`, so
+            // no peer still holds `&StepSlot` for `slots[epoch & 1]`.
+            unsafe {
+                ring.prepare_step(epoch, Fence(fence_id), graph, false, false, &uploads);
+            }
+            ring.wait_peer_acks(PEERS, epoch << 1, Duration::from_secs(5))
+                .unwrap();
+            if epoch % 17 == 0 {
+                ring.cancel(epoch);
+                ring.wait_peer_acks(PEERS, (epoch << 1) | 1, Duration::from_secs(5))
+                    .unwrap();
+            } else {
+                ring.commit(epoch);
+                committed.push_back((Fence(fence_id), graph, expected_sum));
+                fence_id += 1;
+                if committed.len() == 2 {
+                    let (ef, eg, es) = committed.pop_front().unwrap();
+                    for (peer_id, rx) in receivers.iter().enumerate() {
+                        let (f, g, s) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        assert_eq!((f, g, s), (ef, eg, es ^ (peer_id as u64)));
+                    }
+                }
+            }
+        }
+        while let Some((ef, eg, es)) = committed.pop_front() {
+            for (peer_id, rx) in receivers.iter().enumerate() {
+                let (f, g, s) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_eq!((f, g, s), (ef, eg, es ^ (peer_id as u64)));
+            }
+        }
+        ring.request_drain();
+        for worker in workers {
+            assert_eq!(worker.join().unwrap(), STEPS);
+        }
+        // Verify ping-pong slot allocations stayed bounded without per-step growth.
+        for index in 0..2 {
+            let slot = unsafe { &*ring.slots[index].0.get() };
+            assert!(slot.payload.capacity() <= 4096);
+            assert!(slot.uploads.capacity() <= 16);
+        }
     }
 }
 

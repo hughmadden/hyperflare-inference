@@ -31,6 +31,18 @@ impl HostStore for Hooks {
     fn close(&mut self) -> crate::Result<()> {
         Ok(())
     }
+    fn reused(&mut self, key: PrefixKey) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("reused {}", key.consumed_tokens));
+    }
+    fn touched(&mut self, key: PrefixKey) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("touched {}", key.consumed_tokens));
+    }
     fn evicted(&mut self, key: PrefixKey, heir: Option<&PublishedCheckpoint>) {
         self.0.lock().unwrap().push(format!(
             "evicted {} {}",
@@ -117,6 +129,8 @@ fn the_tiers_beneath_a_pooled_store_receive_every_pool_hook() {
         slot: crate::StateSlotId(0),
         prefill_saved_ns: 0,
     };
+    tiers.reused(key);
+    tiers.touched(key);
     tiers.evicted(key, Some(&heir));
     tiers.compacted(key, heir.key);
     tiers.evictions_lost();
@@ -133,6 +147,8 @@ fn the_tiers_beneath_a_pooled_store_receive_every_pool_hook() {
     assert_eq!(
         *hooks.0.lock().unwrap(),
         [
+            "reused 64",
+            "touched 64",
             "evicted 64 128",
             "compacted 64 128",
             "evictions_lost",

@@ -5,10 +5,12 @@
 
 from contextlib import contextmanager
 from functools import cached_property
+import inspect
 import os
 from pathlib import Path
 import sys
 import tempfile
+import textwrap
 import threading
 
 from . import _replace
@@ -204,6 +206,10 @@ def _cuda_getstate(self):
 
     state = StaticallyLaunchedTritonKernel.__getstate__(self)
     state.pop("_attributes_launcher", None)
+    if "functions" in state:
+        state["functions"] = {}
+    if "modules" in state:
+        state["modules"] = {}
     return state
 
 
@@ -217,16 +223,32 @@ def replacements():
         StaticTritonCompileResult,
     )
 
-    initialize = _replace(StaticallyLaunchedTritonKernel.__init__, (
-        (
-            '    self.tensordesc_meta = getattr(kernel.metadata, "tensordesc_meta", None)\n'
-            '    self._has_tensordesc = False\n',
-            '    self.tensordesc_meta = getattr(kernel.metadata, "tensordesc_meta", None)\n'
-            '    self.launch_cooperative_grid = getattr(kernel.metadata, "launch_cooperative_grid", False)\n'
-            '    self.launch_pdl = getattr(kernel.metadata, "launch_pdl", False)\n'
-            '    self._has_tensordesc = False\n',
-        ),
-    ), allow_applied=True)
+    init_source = textwrap.dedent(inspect.getsource(StaticallyLaunchedTritonKernel.__init__))
+    if 'self._has_tensordesc = False\n' in init_source:
+        init_edits = (
+            (
+                '    self.tensordesc_meta = getattr(kernel.metadata, "tensordesc_meta", None)\n'
+                '    self._has_tensordesc = False\n',
+                '    self.tensordesc_meta = getattr(kernel.metadata, "tensordesc_meta", None)\n'
+                '    self.launch_cooperative_grid = getattr(kernel.metadata, "launch_cooperative_grid", False)\n'
+                '    self.launch_pdl = getattr(kernel.metadata, "launch_pdl", False)\n'
+                '    self._has_tensordesc = False\n',
+            ),
+        )
+    else:
+        init_edits = (
+            (
+                '    # pyrefly: ignore [missing-attribute]\n'
+                '    self.arg_tys = self.arg_ty_from_signature(kernel.src)\n',
+                '    self.tensordesc_meta = getattr(kernel.metadata, "tensordesc_meta", None)\n'
+                '    self.launch_cooperative_grid = getattr(kernel.metadata, "launch_cooperative_grid", False)\n'
+                '    self.launch_pdl = getattr(kernel.metadata, "launch_pdl", False)\n'
+                '    self._has_tensordesc = False\n'
+                '    # pyrefly: ignore [missing-attribute]\n'
+                '    self.arg_tys = self.arg_ty_from_signature(kernel.src)\n',
+            ),
+        )
+    initialize = _replace(StaticallyLaunchedTritonKernel.__init__, init_edits, allow_applied=True)
     argument_types = _replace(StaticallyLaunchedTritonKernel.arg_ty_from_signature, (
         (
             '    self.full_constexprs = constants\n'
@@ -239,36 +261,91 @@ def replacements():
             '    # Despite requiring them to be passed in, the triton CUDA launcher\n',
         ),
     ), allow_applied=True)
-    run = _replace(StaticallyLaunchedTritonKernel.run, (
-        (
-            '    # Get rid of constants before passing to cubin launcher\n'
-            '\n'
-            '    if self._has_tensordesc:\n',
-            '    # Get rid of constants before passing to cubin launcher\n'
-            '\n'
-            '    cooperative = getattr(self, "launch_cooperative_grid", False)\n'
-            '    pdl = getattr(self, "launch_pdl", False)\n'
-            '    if cooperative or pdl:\n'
-            '        self._run_launch_attributes(function, grid_x, grid_y, grid_z, stream, args,\n'
-            '                                    cooperative, pdl)\n'
-            '        return\n'
-            '\n'
-            '    if self._has_tensordesc:\n',
-        ),
-    ), allow_applied=True)
-    fast_launcher = _replace(CachingAutotuner._build_fast_launcher, (
-        (
-            '        kernel = runner.__self__\n'
-            '        # compile-on-one-rank kernels keep their loaded handles per device, so\n',
-            '        kernel = runner.__self__\n'
-            '        # The fast launch ABI cannot retain cooperative or PDL launch attributes.\n'
-            '        if getattr(kernel, "launch_cooperative_grid", False) or getattr(\n'
-            '            kernel, "launch_pdl", False\n'
-            '        ):\n'
-            '            return None\n'
-            '        # compile-on-one-rank kernels keep their loaded handles per device, so\n',
-        ),
-    ), allow_applied=True)
+    run_source = textwrap.dedent(inspect.getsource(StaticallyLaunchedTritonKernel.run))
+    if 'if self._has_tensordesc:\n' in run_source:
+        run_edits = (
+            (
+                '    # Get rid of constants before passing to cubin launcher\n'
+                '\n'
+                '    if self._has_tensordesc:\n',
+                '    # Get rid of constants before passing to cubin launcher\n'
+                '\n'
+                '    cooperative = getattr(self, "launch_cooperative_grid", False)\n'
+                '    pdl = getattr(self, "launch_pdl", False)\n'
+                '    if cooperative or pdl:\n'
+                '        self._run_launch_attributes(function, grid_x, grid_y, grid_z, stream, args,\n'
+                '                                    cooperative, pdl)\n'
+                '        return\n'
+                '\n'
+                '    if self._has_tensordesc:\n',
+            ),
+        )
+    else:
+        run_edits = (
+            (
+                '    if self.function is None:\n'
+                '        raise AssertionError("load_kernel() must be called before run()")\n',
+                '    function = (\n'
+                '        self.functions[self._current_device()]\n'
+                '        if getattr(self, "device_agnostic", False)\n'
+                '        else self.function\n'
+                '    )\n'
+                '    if function is None:\n'
+                '        raise AssertionError("load_kernel() must be called before run()")\n',
+            ),
+            (
+                '    # Get rid of constants before passing to cubin launcher\n'
+                '\n'
+                '    arg_tys = self.arg_tys\n',
+                '    # Get rid of constants before passing to cubin launcher\n'
+                '\n'
+                '    cooperative = getattr(self, "launch_cooperative_grid", False)\n'
+                '    pdl = getattr(self, "launch_pdl", False)\n'
+                '    if cooperative or pdl:\n'
+                '        self._run_launch_attributes(function, grid_x, grid_y, grid_z, stream, args,\n'
+                '                                    cooperative, pdl)\n'
+                '        return\n'
+                '\n'
+                '    arg_tys = self.arg_tys\n',
+            ),
+            (
+                '    self.C_impl._launch_kernel(\n'
+                '        self.function,\n',
+                '    self.C_impl._launch_kernel(\n'
+                '        function,\n',
+            ),
+        )
+    run = _replace(StaticallyLaunchedTritonKernel.run, run_edits, allow_applied=True)
+    fast_source = textwrap.dedent(inspect.getsource(CachingAutotuner._build_fast_launcher))
+    if '# compile-on-one-rank kernels keep their loaded handles per device, so\n' in fast_source:
+        fast_edits = (
+            (
+                '        kernel = runner.__self__\n'
+                '        # compile-on-one-rank kernels keep their loaded handles per device, so\n',
+                '        kernel = runner.__self__\n'
+                '        # The fast launch ABI cannot retain cooperative or PDL launch attributes.\n'
+                '        if getattr(kernel, "launch_cooperative_grid", False) or getattr(\n'
+                '            kernel, "launch_pdl", False\n'
+                '        ):\n'
+                '            return None\n'
+                '        # compile-on-one-rank kernels keep their loaded handles per device, so\n',
+            ),
+        )
+    else:
+        fast_edits = (
+            (
+                '        kernel = runner.__self__\n'
+                '        cu_function = kernel.function\n',
+                '        kernel = runner.__self__\n'
+                '        # The fast launch ABI cannot retain cooperative or PDL launch attributes.\n'
+                '        if getattr(kernel, "launch_cooperative_grid", False) or getattr(\n'
+                '            kernel, "launch_pdl", False\n'
+                '        ):\n'
+                '            return None\n'
+                '        cu_function = kernel.function\n',
+            ),
+        )
+    fast_launcher = _replace(CachingAutotuner._build_fast_launcher, fast_edits, allow_applied=True)
     can_launch = _replace(StaticTritonCompileResult.can_statically_launch, (
         ('@staticmethod\n', ''),
         (
@@ -308,22 +385,11 @@ def replacements():
             '        self.cubin_path = filepath  # pyre-ignore\n',
         ),
     ), allow_applied=True)
-    agnostic_cubin_path = _replace(StaticallyLaunchedTritonKernel._agnostic_cubin_path, (
-        (
-            '    os.makedirs(os.path.dirname(self.cubin_path), exist_ok=True)\n'
-            '    with open(self.cubin_path, "wb") as f:\n'
-            '        f.write(self.cubin_raw)\n',
-            '    from ignition.runtime_patches.static_triton import write_cubin_atomic\n'
-            '\n'
-            '    write_cubin_atomic(self.cubin_path, self.cubin_raw)\n',
-        ),
-    ), allow_applied=True)
-    return [
+    items = [
         (StaticallyLaunchedTritonKernel, '__init__', initialize),
         (StaticallyLaunchedTritonKernel, 'arg_ty_from_signature', argument_types),
         (StaticallyLaunchedTritonKernel, 'run', run),
         (StaticallyLaunchedTritonKernel, 'reload_cubin_from_raw', reload_from_raw),
-        (StaticallyLaunchedTritonKernel, '_agnostic_cubin_path', agnostic_cubin_path),
         (StaticallyLaunchedCudaKernel, '_attributes_launcher', cached_property(_attributes_launcher)),
         (StaticallyLaunchedCudaKernel, '_run_launch_attributes', _run_launch_attributes),
         (StaticallyLaunchedCudaKernel, '__getstate__', _cuda_getstate),
@@ -331,3 +397,16 @@ def replacements():
         (StaticTritonCompileResult, 'can_statically_launch', staticmethod(can_launch)),
         (StaticTritonCompileResult, 'reload_cubin_path', reload_path),
     ]
+    if hasattr(StaticallyLaunchedTritonKernel, '_agnostic_cubin_path'):
+        agnostic_cubin_path = _replace(StaticallyLaunchedTritonKernel._agnostic_cubin_path, (
+            (
+                '    os.makedirs(os.path.dirname(self.cubin_path), exist_ok=True)\n'
+                '    with open(self.cubin_path, "wb") as f:\n'
+                '        f.write(self.cubin_raw)\n',
+                '    from ignition.runtime_patches.static_triton import write_cubin_atomic\n'
+                '\n'
+                '    write_cubin_atomic(self.cubin_path, self.cubin_raw)\n',
+            ),
+        ), allow_applied=True)
+        items.insert(4, (StaticallyLaunchedTritonKernel, '_agnostic_cubin_path', agnostic_cubin_path))
+    return items

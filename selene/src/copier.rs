@@ -123,7 +123,8 @@ impl CopierWaitTracker {
 /// Copies the pages and row a job names between GPU ids and host slots.
 ///
 /// A job may not name a page id or a slot address twice. Memory and disk keep
-/// independent copiers, so one tier's queue never delays the other's.
+/// independent copier handles and admission credits while implementations may
+/// multiplex their underlying device copies onto one stream per rank.
 pub trait PageCopier: Send {
     /// The cross-rank record layout the copier moves.
     fn layout(&self) -> &Layout;
@@ -150,11 +151,9 @@ pub trait PageCopier: Send {
     /// Queue the job on every rank without waiting.
     ///
     /// `Err` means the job was rejected and no reply follows. After `Ok`,
-    /// exactly one [`Reply`] follows from `poll`, once every participating rank
-    /// has drained, including when submission failed on some ranks: the ranks
-    /// that did accept the job complete their copies and the reply carries the
-    /// error. A failure is reported only after the destination ids are
-    /// quiescent.
+    /// exactly one [`Reply`] follows once every accepting rank has drained,
+    /// including when another rank refused submission. An unconfirmed drain
+    /// leaves the job in flight without a reply; `close` cannot certify it.
     fn submit(&mut self, job: Job) -> Result<()>;
 
     /// Collect replies whose every rank has completed.
@@ -165,7 +164,8 @@ pub trait PageCopier: Send {
 
     /// Wait up to [`CLOSE_TIMEOUT`] for outstanding jobs, discarding their
     /// replies, then stop the copier. `Err` means copies may still be running:
-    /// the caller must keep every slot and GPU id they reference alive.
+    /// the caller must keep every slot and GPU id they reference alive. Dropping
+    /// the copier or losing its reply channel does not confirm a drain.
     fn close(&mut self) -> Result<()>;
 }
 

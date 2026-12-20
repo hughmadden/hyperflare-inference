@@ -408,9 +408,15 @@ pub trait HostStore {
     fn inbound_in_flight(&self) -> usize {
         0
     }
-    /// Refresh the indexed host record for a GPU checkpoint used at admission
-    /// or refreshed on request completion. An absent key needs no copy-out.
+    /// Record genuine cross-request reuse of an indexed host record (e.g. a GPU
+    /// prefix hit at admission or a completed host restore), refreshing recency,
+    /// GDSF base clock, and enabling the reuse multiplier. An absent key needs no
+    /// copy-out.
     fn reused(&mut self, _key: PrefixKey) {}
+    /// Refresh LRU recency and TTL on request completion without awarding GDSF
+    /// cross-request reuse credit or advancing the node's GDSF base clock (matching
+    /// Helios L0 `Cache::touch` vs `Cache::touch_hit`). An absent key is a no-op.
+    fn touched(&mut self, _key: PrefixKey) {}
     /// Copy a looked-up chain into the ticket's ids. An error means no event follows.
     fn fetch(&mut self, hit: HostHit, ticket: InboundTicket) -> Result<()>;
     /// Report completed work. `Err` means the store can no longer report

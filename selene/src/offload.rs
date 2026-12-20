@@ -212,21 +212,22 @@ impl PrefixCacheOffload {
             .checked_add(intake)
             .ok_or("prefix cache host memory overflows the device budget")?;
         let pinned = memory - input_memory_bytes(memory, inputs.input_staging != 0);
+        let split = !disk && self.pool.is_none() && self.compression == KvCompression::Off;
+        let slab_total = pinned + intake;
         let mapped = if disk || self.pool.is_some() {
-            pinned + intake
+            slab_total
         } else {
-            (pinned + intake).div_ceil(ranks.max(1) as u64)
+            slab_total.div_ceil(ranks.max(1) as u64)
         };
-        // Pool copy streams and events are fixed headroom. Hello's shared regions or
-        // remote data staging are budgeted separately before sizing GPU caches.
-        let margin = self.store_device_margin_bytes();
-        let tiers = if capture.is_some() || memory != 0 || disk {
-            mapped.div_ceil(512) + margin
+        let hugetlb_fits = slab_fits_hugetlb_2mb(slab_total, ranks.max(1), split);
+        // All tiers share the rank worker and its codec workspace. Pool regions
+        // and remote data staging are budgeted separately at startup.
+        let device = if capture.is_some() || memory != 0 || disk || self.pool.is_some() {
+            slab_page_table_bytes(mapped, hugetlb_fits) + self.store_device_margin_bytes()
         } else {
             0
         };
-        let pool = if self.pool.is_some() { margin } else { 0 };
-        Ok((tiers + pool, host))
+        Ok((device, host))
     }
 
     fn store_device_margin_bytes(&self) -> u64 {
@@ -235,6 +236,81 @@ impl PrefixCacheOffload {
             KvCompression::Off | KvCompression::Cpu => STORE_DEVICE_MARGIN_BYTES,
         }
     }
+}
+
+/// Per-device GPU page-table VRAM overhead for `mapped` bytes of pinned host memory.
+///
+/// Standard 4 KiB host mappings consume ~2 MiB/GiB (`ceil(mapped / 512)`). When explicit
+/// 2 MiB `MAP_HUGETLB` backing is active and the entire slab fits in free 2 MiB hugepages,
+/// the NVIDIA compound-page fast path (`nv_get_compound_order`) maps 2 MiB PDEs directly
+/// (~4 KiB/GiB, 512x smaller).
+fn slab_page_table_bytes(mapped: u64, hugetlb_fits: bool) -> u64 {
+    if mapped == 0 {
+        return 0;
+    }
+    if hugetlb_fits {
+        mapped.div_ceil(512 * 512)
+    } else {
+        mapped.div_ceil(512)
+    }
+}
+
+/// Whether a host prefix slab of `total_bytes` fits cleanly into currently free 2 MiB
+/// hugepages without falling back to 4 KiB mappings.
+fn hugetlb_fits_slab_counts(
+    total_bytes: u64,
+    ranks: usize,
+    split: bool,
+    total_free_bytes: Option<u64>,
+    per_node_free_bytes: Option<&[u64]>,
+) -> bool {
+    const HUGETLB_2MB_U64: u64 = flare_eos::HUGETLB_2MB as u64;
+    if total_bytes == 0 {
+        return false;
+    }
+    if split && ranks > 1 {
+        let per_rank = total_bytes.div_ceil(ranks as u64);
+        let Some(per_rank_rounded) = per_rank.checked_next_multiple_of(HUGETLB_2MB_U64) else {
+            return false;
+        };
+        let Some(all_ranks_rounded) = per_rank_rounded.checked_mul(ranks as u64) else {
+            return false;
+        };
+        if !total_free_bytes.is_some_and(|free| free >= all_ranks_rounded) {
+            return false;
+        }
+        if let Some(nodes) = per_node_free_bytes {
+            if nodes.is_empty() {
+                return false;
+            }
+            let ranks_per_node = (ranks as u64).div_ceil(nodes.len() as u64);
+            let Some(node_need) = per_rank_rounded.checked_mul(ranks_per_node) else {
+                return false;
+            };
+            return nodes.iter().all(|&free| free >= node_need);
+        }
+        true
+    } else {
+        let Some(rounded) = total_bytes.checked_next_multiple_of(HUGETLB_2MB_U64) else {
+            return false;
+        };
+        total_free_bytes.is_some_and(|free| free >= rounded)
+    }
+}
+
+fn slab_fits_hugetlb_2mb(total_bytes: u64, ranks: usize, split: bool) -> bool {
+    if !flare_eos::host_hugetlb_enabled() {
+        return false;
+    }
+    let per_node = flare_eos::allowed_node_free_hugetlb_2mb_bytes();
+    let node_bytes: Option<Vec<u64>> = per_node
+        .as_ref()
+        .map(|nodes| nodes.iter().map(|&(_, bytes)| bytes).collect());
+    let total_free = match &node_bytes {
+        Some(nodes) => Some(nodes.iter().copied().fold(0u64, u64::saturating_add)),
+        None => flare_eos::free_hugetlb_2mb_bytes(),
+    };
+    hugetlb_fits_slab_counts(total_bytes, ranks, split, total_free, node_bytes.as_deref())
 }
 
 /// Slots for two publication bursts and two streaming windows (the non-borrowable
@@ -272,17 +348,10 @@ fn target_intake_slots(
     }
 }
 
-/// Per-owner headroom for transfer streams, events, and their driver allocations on each GPU
-/// for uncompressed or CPU-compressed offload (`RankWorker::open` creates one stream and one
-/// event per rank per copier: 1 per GPU for a single local store or pool, 2 per GPU for a local
-/// `CompositeStore`). `headroom_inner()` / `headroom_with_inputs()` charge this margin once for
-/// local tiers and once for the remote pool when both are enabled (`2 owners × 6 MiB = 12 MiB`
-/// total per GPU, vs `2 × 16 MiB = 32 MiB` for GPU-compressed offload).
+/// Per-device headroom for the shared rank worker's stream, event, and driver allocations.
 const STORE_DEVICE_MARGIN_BYTES: u64 = 6 << 20;
 
-/// GPU-codec offload retains a wider per-owner GPU margin for codec scratch, streams, and
-/// driver allocations (`16 MiB` per owner; `2 × 16 MiB = 32 MiB` total per GPU when both local
-/// tiers and a remote pool are enabled in `headroom_inner()` / `headroom_with_inputs()`).
+/// Per-device headroom when the shared worker also owns GPU codec scratch.
 const GPU_CODEC_STORE_DEVICE_MARGIN_BYTES: u64 = 16 << 20;
 
 /// Parse a byte count with an optional binary K, M, G, or T suffix, with or
@@ -462,12 +531,32 @@ impl Prepared {
         let mut parts = Vec::new();
         if let Some(pool) = &self.memory_pool {
             let mut details = vec![format!("{} slots", pool.slot_count())];
+            let backing = pool.backing();
+            let hugetlb_detail = if backing.hugetlb_bytes > 0 {
+                if backing.regular_bytes == 0 {
+                    Some("2M hugetlb".to_owned())
+                } else {
+                    Some(format!(
+                        "2M hugetlb {} + regular {}",
+                        gibibytes(backing.hugetlb_bytes as u64),
+                        gibibytes(backing.regular_bytes as u64),
+                    ))
+                }
+            } else {
+                None
+            };
             if pool.rank_parts().is_some() {
                 details.push("split by rank".to_owned());
+                if let Some(detail) = hugetlb_detail {
+                    details.push(detail);
+                }
                 if let Some(allocate) = self.timings.slab_populate {
                     details.push(format!("allocate {}", elapsed_seconds(allocate)));
                 }
             } else {
+                if let Some(detail) = hugetlb_detail {
+                    details.push(detail);
+                }
                 if let Some(populate) = self.timings.slab_populate {
                     details.push(format!("populate {}", elapsed_seconds(populate)));
                 }

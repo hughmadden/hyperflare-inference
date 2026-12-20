@@ -2758,6 +2758,7 @@ impl Shared {
         )
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn load_readers_with_plans(
         index: Index,
@@ -2776,9 +2777,50 @@ impl Shared {
         cancel: Option<&AtomicBool>,
         #[cfg(target_os = "linux")] sharing: Option<&SharedResident>,
     ) -> Result<PreparedReaders> {
+        Self::load_readers_with_plans_on_node(
+            index,
+            files,
+            max_tokens,
+            table_storage,
+            defer_row_cache,
+            workers,
+            gather_threads,
+            resident_scales,
+            thp,
+            load_readers,
+            budget,
+            progress_phase,
+            progress_bytes,
+            cancel,
+            #[cfg(target_os = "linux")]
+            sharing,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_readers_with_plans_on_node(
+        index: Index,
+        files: &[Arc<std::fs::File>],
+        max_tokens: usize,
+        table_storage: &[TableStoragePlan],
+        defer_row_cache: bool,
+        workers: usize,
+        gather_threads: usize,
+        resident_scales: bool,
+        thp: ThpAdvice,
+        load_readers: usize,
+        budget: Option<&reader::LoaderBudget>,
+        progress_phase: Option<&Phase>,
+        progress_bytes: Option<&AtomicU64>,
+        cancel: Option<&AtomicBool>,
+        #[cfg(target_os = "linux")] sharing: Option<&SharedResident>,
+        numa_node: Option<u32>,
+    ) -> Result<PreparedReaders> {
         if table_storage.len() != index.tables.len() {
             return Err("embedding table plan count mismatch".into());
         }
+        let _pin = crate::numa::pin_scope(numa_node, "flare-engram-load");
         let index = Arc::new(index);
         let stats = Arc::new(Stats::default());
         let table_readers = (load_readers / index.tables.len().max(1)).max(1);
@@ -2824,9 +2866,10 @@ impl Shared {
                         std::thread::Builder::new()
                             .name(format!("flare-engram-table-{table_idx}"))
                             .spawn_scoped(scope, move || {
+                                crate::numa::pin_current_thread(numa_node, "flare-engram-table");
                                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                                     || {
-                                        reader::Reader::from_files_with_progress_cancel(
+                                        reader::Reader::from_files_with_progress_cancel_on_node(
                                             files,
                                             &table.planes,
                                             table_ram,
@@ -2843,6 +2886,7 @@ impl Shared {
                                             cancel,
                                             #[cfg(target_os = "linux")]
                                             sharing,
+                                            numa_node,
                                         )
                                         .map(|reader| reader.with_gather_threads(gather_threads))
                                     },
@@ -2899,7 +2943,7 @@ impl Shared {
                 .iter()
                 .zip(&table_plans)
                 .map(|(table, &(table_ram, row_cache, rows))| {
-                    reader::Reader::from_files_with_progress_cancel(
+                    reader::Reader::from_files_with_progress_cancel_on_node(
                         files,
                         &table.planes,
                         table_ram,
@@ -2916,6 +2960,7 @@ impl Shared {
                         cancel,
                         #[cfg(target_os = "linux")]
                         sharing,
+                        numa_node,
                     )
                     .map(|reader| reader.with_gather_threads(gather_threads))
                 })
@@ -2929,6 +2974,7 @@ impl Shared {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn attach_readers(
         prepared: PreparedReaders,
@@ -2936,6 +2982,32 @@ impl Shared {
         max_tokens: usize,
         context: usize,
         device: i32,
+        pin_cpu_base: Option<usize>,
+        prefetch: bool,
+    ) -> Result<Arc<Self>> {
+        let numa_node = (ranks == 1)
+            .then(|| crate::numa::device_numa_node(device))
+            .flatten();
+        Self::attach_readers_on_node(
+            prepared,
+            ranks,
+            max_tokens,
+            context,
+            device,
+            numa_node,
+            pin_cpu_base,
+            prefetch,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attach_readers_on_node(
+        prepared: PreparedReaders,
+        ranks: usize,
+        max_tokens: usize,
+        context: usize,
+        device: i32,
+        numa_node: Option<u32>,
         pin_cpu_base: Option<usize>,
         prefetch: bool,
     ) -> Result<Arc<Self>> {
@@ -2948,6 +3020,7 @@ impl Shared {
             context,
             device,
             prepared.stats,
+            numa_node,
             pin_cpu_base,
             prefetch,
         )
@@ -3001,12 +3074,16 @@ impl Shared {
         context: usize,
         device: i32,
         stats: Arc<Stats>,
+        numa_node: Option<u32>,
         pin_cpu_base: Option<usize>,
         prefetch: bool,
     ) -> Result<Arc<Self>> {
         if ranks == 0 || ranks > 16 || max_tokens == 0 || readers.len() != index.tables.len() {
             return Err("invalid embedding delivery geometry".into());
         }
+        // Pin startup thread during pinned staging allocation so first-touch places
+        // per-group Engram staging memory on `numa_node`.
+        let _pin = crate::numa::pin_scope(numa_node, "flare-engram-staging");
         let storage_scope = storage_scope_for_readers(&index.tables, &readers, prefetch);
         let stream = Stream::open(context, device)?;
         let mut layers = Vec::new();
@@ -3015,7 +3092,9 @@ impl Shared {
         for (table, mut reader) in index.tables.iter().zip(readers) {
             let priority_layer = table.layer;
             let preemptible = priority_layer > min_layer;
-            reader = reader.with_priority_layer(priority_layer, preemptible);
+            reader = reader
+                .with_priority_layer(priority_layer, preemptible)
+                .with_numa_node(numa_node);
             let per_rank = table.per_rank && ranks > 1;
             let lanes = if per_rank { ranks } else { 1 };
             let staging_bytes = table.staging_payload_bytes(max_tokens)?;
@@ -3063,17 +3142,28 @@ impl Shared {
                     let mut lane_reader =
                         reader::Reader::resident(ram_weights.clone(), ram_scales.clone(), stats.clone())
                             .with_gather_threads(gather_threads)
-                            .with_priority_layer(priority_layer, preemptible);
+                            .with_priority_layer(priority_layer, preemptible)
+                            .with_numa_node(numa_node);
                     let pin_cpu = next_pin_cpu.map(|cpu| {
                         next_pin_cpu = Some(cpu + 1);
                         cpu
                     });
                     let max_rows = max_tokens.saturating_mul(table.heads);
+                    let worker_name = format!("flare-{}-r{lane}", table.event);
+                    let worker_label = worker_name.clone();
                     let worker = thread::Builder::new()
-                        .name(format!("flare-{}-r{lane}", table.event))
+                        .name(worker_name)
                         .spawn(move || {
                             if let Some(cpu) = pin_cpu {
-                                crate::os::pin_current_thread(cpu);
+                                if !crate::numa::pin_current_thread_slot_on_node(
+                                    numa_node,
+                                    cpu,
+                                    &worker_label,
+                                ) {
+                                    crate::os::pin_current_thread(cpu);
+                                }
+                            } else {
+                                crate::numa::pin_current_thread(numa_node, &worker_label);
                             }
                             run_per_rank_worker(
                                 &mut lane_reader,
@@ -3101,11 +3191,21 @@ impl Shared {
                 });
                 let max_rows = max_tokens.saturating_mul(table.heads);
                 let decode_max_rows = 128usize.saturating_mul(table.heads).max(128);
+                let worker_name = format!("flare-{}", table.event);
+                let worker_label = worker_name.clone();
                 let worker = thread::Builder::new()
-                    .name(format!("flare-{}", table.event))
+                    .name(worker_name)
                     .spawn(move || {
                         if let Some(cpu) = pin_cpu {
-                            crate::os::pin_current_thread(cpu);
+                            if !crate::numa::pin_current_thread_slot_on_node(
+                                numa_node,
+                                cpu,
+                                &worker_label,
+                            ) {
+                                crate::os::pin_current_thread(cpu);
+                            }
+                        } else {
+                            crate::numa::pin_current_thread(numa_node, &worker_label);
                         }
                         run_multi_lane_worker(
                             &mut reader,
@@ -6983,6 +7083,8 @@ mod tests {
             None,
             None,
             None,
+            #[cfg(target_os = "linux")]
+            None,
         )
         .unwrap();
         let expected_ram = "resident=1/1,cache=0,scales=0,prefetch=0,workers=0";
@@ -7081,6 +7183,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            #[cfg(target_os = "linux")]
             None,
         )
         .unwrap()

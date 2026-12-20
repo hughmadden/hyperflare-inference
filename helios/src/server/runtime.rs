@@ -1795,17 +1795,20 @@ impl ModelRuntime {
                 // persistent worker graph: GPU codec initialization calls
                 // cuModuleLoadData, which can deadlock in the CUDA driver while
                 // a persistent worker kernel is resident.
+                let mut drain_store_timeout = std::time::Duration::ZERO;
                 let store = manifest
                     .offload
                     .as_ref()
                     .and_then(|binding| {
                         let copy_gate = binding.copy_gate();
                         let gpu_codecs = binding.gpu_codecs();
-                        binding
-                            .take()
-                            .map(|(prepared, gpu_cubins)| (prepared, gpu_cubins, copy_gate, gpu_codecs))
+                        let offload_hub = binding.offload_hub();
+                        binding.take().map(|(prepared, gpu_cubins)| {
+                            (prepared, gpu_cubins, copy_gate, gpu_codecs, offload_hub)
+                        })
                     })
-                    .map(|(prepared, gpu_cubins, copy_gate, gpu_codecs)| {
+                    .map(|(prepared, gpu_cubins, copy_gate, gpu_codecs, offload_hub)| {
+                        drain_store_timeout = prepared.drain_on_shutdown;
                         if let Some(rank) = prepared.geometry.first() {
                             worker_metrics.codec_placement(rank.placement);
                         }
@@ -1819,6 +1822,7 @@ impl ModelRuntime {
                             gpu_cubins,
                             copy_gate,
                             gpu_codecs,
+                            offload_hub,
                         )
                     })
                     .transpose()?;
@@ -1836,7 +1840,7 @@ impl ModelRuntime {
                         return Err(error);
                     }
                 };
-                Ok((executor, store))
+                Ok((executor, store, drain_store_timeout))
             },
         )
     }
@@ -1871,7 +1875,7 @@ impl ModelRuntime {
             None,
             false,
             None,
-            move |manifest, _| Ok((make_executor(manifest)?, None)),
+            move |manifest, _| Ok((make_executor(manifest)?, None, std::time::Duration::ZERO)),
         )
     }
 
@@ -1897,7 +1901,11 @@ impl ModelRuntime {
         F: FnOnce(
                 ExecutionManifest,
                 &super::metrics::Metrics,
-            ) -> Result<(E, Option<Box<dyn flare_selene::HostStore>>)>
+            ) -> Result<(
+                E,
+                Option<Box<dyn flare_selene::HostStore>>,
+                std::time::Duration,
+            )>
             + Send
             + 'static,
     {
@@ -1905,6 +1913,7 @@ impl ModelRuntime {
         let _ = (log_to_stderr, graph_cost_cache);
         crate::model::catalog::validate(&config, &manifest)?;
         super::observation::initialize_clock();
+        let copy_gate_defer_active_pct = copy_gate_defer_active_pct_from_env()?;
         if queue_capacity == 0 || queue_capacity > 1024 || !(2..=4096).contains(&event_capacity) {
             return Err("invalid native request/event queue capacity".into());
         }
@@ -1963,8 +1972,9 @@ impl ModelRuntime {
         let thread = thread::Builder::new()
             .name("flare-model".into())
             .spawn(move || {
-                let (mut executor, store) = match make_executor(manifest, &worker_metrics) {
-                    Ok(pair) => pair,
+                let (mut executor, store, drain_store_timeout) =
+                    match make_executor(manifest, &worker_metrics) {
+                        Ok(tuple) => tuple,
                     Err(error) => {
                         let _ = ready_tx.send(Err(error.clone()));
                         return Shutdown {
@@ -2157,6 +2167,9 @@ impl ModelRuntime {
                     queue_capacity,
                 );
                 worker.omni = omni_diffusion;
+                worker.has_copy_gate = executor.has_copy_gate();
+                worker.copy_gate_defer_active_pct = copy_gate_defer_active_pct;
+                worker.drain_store_timeout = drain_store_timeout;
                 #[cfg(all(feature = "runtime-core", target_os = "linux"))]
                 if let Some((cache, _restored)) = graph_cost_cache {
                     worker.attach_cost_cache(cache);
@@ -2199,6 +2212,14 @@ impl ModelRuntime {
                         .unwrap_or_else(|e| e.into_inner())
                         .as_ref(),
                 );
+                if error.is_none()
+                    && shutdown.drained
+                    && !worker.drain_store_timeout.is_zero()
+                    && worker.sleeping_level().is_none()
+                    && !worker.draining_for_sleep
+                {
+                    worker.flush_deferred_active_copyouts_for_shutdown();
+                }
                 worker.close_store(&mut shutdown);
                 if shutdown.drained {
                     #[cfg(all(feature = "runtime-core", target_os = "linux"))]
@@ -2820,6 +2841,149 @@ impl CopyoutResources {
     }
 }
 
+const COPY_GATE_DEFER_ACTIVE_PCT_ENV: &str = "FLARE_COPY_GATE_DEFER_ACTIVE_PCT";
+const DEFAULT_COPY_GATE_DEFER_ACTIVE_PCT: u8 = 25;
+
+fn parse_copy_gate_defer_active_pct(raw: Option<&std::ffi::OsStr>) -> Result<u8> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_COPY_GATE_DEFER_ACTIVE_PCT);
+    };
+    let text = raw.to_str().ok_or_else(|| {
+        Error::admission(
+            AdmissionError::Invalid,
+            format!("{COPY_GATE_DEFER_ACTIVE_PCT_ENV} must be a valid UTF-8 integer in 0..=100"),
+        )
+    })?;
+    let trimmed = text.trim();
+    let pct = (!trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| trimmed.parse::<u8>().ok())
+        .flatten()
+        .filter(|&v| v <= 100)
+        .ok_or_else(|| {
+            Error::admission(
+                AdmissionError::Invalid,
+                format!(
+                    "invalid {COPY_GATE_DEFER_ACTIVE_PCT_ENV}={trimmed:?}: expected integer in 0..=100"
+                ),
+            )
+        })?;
+    Ok(pct)
+}
+
+fn copy_gate_defer_active_pct_from_env() -> Result<u8> {
+    parse_copy_gate_defer_active_pct(std::env::var_os(COPY_GATE_DEFER_ACTIVE_PCT_ENV).as_deref())
+}
+
+fn copy_gate_vram_has_headroom(
+    scheduler: &RequestScheduler,
+    config_pages: u32,
+    defer_active_pct: u8,
+) -> bool {
+    if defer_active_pct == 0 {
+        return false;
+    }
+    let device_pages = scheduler.device_page_capacity() as usize;
+    let (free_pages, total_pages) = if device_pages > 0 {
+        (scheduler.free_device_page_count(), device_pages)
+    } else {
+        (scheduler.free_page_count(), config_pages as usize)
+    };
+    total_pages > 0
+        && (free_pages as u128) * 100 > (total_pages as u128) * (defer_active_pct as u128)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn should_defer_active_copyouts(
+    has_copy_gate: bool,
+    defer_active_pct: u8,
+    stop: &AtomicBool,
+    draining_for_sleep: bool,
+    offload_background_urgent: bool,
+    scheduler: &RequestScheduler,
+    config_pages: u32,
+    exports_empty: bool,
+    active_requests: usize,
+    retiring_slots: usize,
+    active: &[Option<Active<'_>>],
+    pending_empty: bool,
+    parked_empty: bool,
+    omni: Option<&OmniDiffusion>,
+) -> bool {
+    let has_active_work = active_requests > 0
+        || retiring_slots > 0
+        || active.iter().any(Option::is_some)
+        || !pending_empty
+        || !parked_empty
+        || omni.is_some_and(|omni| {
+            !omni.waiting.is_empty() || omni.active.iter().any(Option::is_some)
+        })
+        || scheduler.diffusion_active_count() > 0
+        || scheduler.diffusion_retiring_count() > 0;
+    has_copy_gate
+        && defer_active_pct > 0
+        && !stop.load(Ordering::Acquire)
+        && !draining_for_sleep
+        && !offload_background_urgent
+        && !scheduler.has_pinned_eviction_pressure()
+        && exports_empty
+        && has_active_work
+        && copy_gate_vram_has_headroom(scheduler, config_pages, defer_active_pct)
+}
+
+fn sort_publications_topologically<T>(
+    items: &mut Vec<T>,
+    publication: impl Fn(&T) -> &flare_selene::PublishedCheckpoint,
+) -> HashMap<flare_selene::PrefixKey, usize> {
+    let mut key_to_idx: HashMap<flare_selene::PrefixKey, usize> =
+        HashMap::with_capacity(items.len());
+    if items.len() <= 1 {
+        return key_to_idx;
+    }
+    for (i, item) in items.iter().enumerate() {
+        key_to_idx.entry(publication(item).key).or_insert(i);
+    }
+    fn visit_ancestors<T>(
+        idx: usize,
+        list: &[T],
+        publication: &impl Fn(&T) -> &flare_selene::PublishedCheckpoint,
+        key_to_idx: &HashMap<flare_selene::PrefixKey, usize>,
+        visited: &mut [bool],
+        order: &mut Vec<usize>,
+    ) {
+        if visited[idx] {
+            return;
+        }
+        visited[idx] = true;
+        // `ancestors` is nearest-first (strictly decreasing consumed_tokens);
+        // reverse order visits rootmost pending ancestors first.
+        for anc_key in publication(&list[idx]).ancestors.iter().rev() {
+            if let Some(&anc_idx) = key_to_idx.get(anc_key)
+                && anc_idx != idx
+            {
+                visit_ancestors(anc_idx, list, publication, key_to_idx, visited, order);
+            }
+        }
+        order.push(idx);
+    }
+    let mut visited = vec![false; items.len()];
+    let mut order = Vec::with_capacity(items.len());
+    for i in 0..items.len() {
+        visit_ancestors(i, items, &publication, &key_to_idx, &mut visited, &mut order);
+    }
+    if order.iter().enumerate().any(|(pos, &idx)| pos != idx) {
+        let mut slots: Vec<Option<T>> = items.drain(..).map(Some).collect();
+        *items = order
+            .into_iter()
+            .map(|idx| slots[idx].take().unwrap())
+            .collect();
+        key_to_idx.clear();
+        for (i, item) in items.iter().enumerate() {
+            key_to_idx.entry(publication(item).key).or_insert(i);
+        }
+    }
+    key_to_idx
+}
+
 struct Worker<'a> {
     config: &'a ModelConfig,
     frontend: &'a crate::frontend::Frontend,
@@ -2853,6 +3017,7 @@ struct Worker<'a> {
     yield_capture_priority: bool,
     host_eviction_epoch: u64,
     deferred_copyouts: Vec<crate::cache::CheckpointId>,
+    deferred_active_copyouts: Vec<crate::cache::CheckpointId>,
     copyout_resources: Option<CopyoutResources>,
     /// The checkpoint each served export pins, until its `ExportEnded`: the only
     /// place an export's pin is released.
@@ -2869,6 +3034,9 @@ struct Worker<'a> {
     grammar_delivery: Option<Arc<crate::grammar_delivery::Controller>>,
     async_grammar_covers_standard: bool,
     async_grammar_covers_scored: bool,
+    has_copy_gate: bool,
+    copy_gate_defer_active_pct: u8,
+    drain_store_timeout: std::time::Duration,
     store_outbound_in_flight: usize,
     offload_background_urgent: bool,
     #[cfg(all(feature = "runtime-core", target_os = "linux"))]
@@ -3024,6 +3192,7 @@ impl<'a> Worker<'a> {
             yield_capture_priority: false,
             host_eviction_epoch: 0,
             deferred_copyouts: Vec::new(),
+            deferred_active_copyouts: Vec::new(),
             copyout_resources: None,
             exports: HashMap::new(),
             pending: VecDeque::with_capacity(queue_capacity),
@@ -3042,6 +3211,9 @@ impl<'a> Worker<'a> {
             grammar_delivery: None,
             async_grammar_covers_standard: false,
             async_grammar_covers_scored: false,
+            has_copy_gate: false,
+            copy_gate_defer_active_pct: DEFAULT_COPY_GATE_DEFER_ACTIVE_PCT,
+            drain_store_timeout: std::time::Duration::ZERO,
             store_outbound_in_flight: 0,
             offload_background_urgent: false,
             #[cfg(all(feature = "runtime-core", target_os = "linux"))]
@@ -3058,6 +3230,245 @@ impl<'a> Worker<'a> {
             kv_migration: None,
             proactive_demotion_exhausted: false,
         }
+    }
+
+    fn should_defer_active_copyouts(
+        &self,
+        active_requests: usize,
+        retiring_slots: usize,
+    ) -> bool {
+        should_defer_active_copyouts(
+            self.has_copy_gate,
+            self.copy_gate_defer_active_pct,
+            self.stop,
+            self.draining_for_sleep,
+            self.offload_background_urgent,
+            &self.scheduler,
+            self.config.limits.pages,
+            self.exports.is_empty(),
+            active_requests,
+            retiring_slots,
+            &self.active,
+            self.pending.is_empty(),
+            self.parked.is_empty(),
+            self.omni.as_ref(),
+        )
+    }
+
+    fn flush_deferred_active_copyouts_for_shutdown(&mut self) {
+        let Some(store) = self.store.as_mut() else {
+            self.deferred_active_copyouts.clear();
+            self.deferred_copyouts.clear();
+            self.deferred_stores.clear();
+            return;
+        };
+        let mut seen = HashSet::new();
+        let mut pending = Vec::new();
+        let mut push_id = |id: crate::cache::CheckpointId,
+                           scheduler: &mut RequestScheduler| {
+            if seen.insert(id)
+                && let Some(publication) = scheduler.publication(id)
+            {
+                pending.push(publication);
+            }
+        };
+        for id in std::mem::take(&mut self.deferred_active_copyouts) {
+            push_id(id, &mut self.scheduler);
+        }
+        for id in std::mem::take(&mut self.deferred_copyouts) {
+            push_id(id, &mut self.scheduler);
+        }
+        for (id, _) in std::mem::take(&mut self.deferred_stores) {
+            push_id(id, &mut self.scheduler);
+        }
+        for publication in self.scheduler.take_publications() {
+            if seen.insert(publication.id) {
+                pending.push(publication);
+            }
+        }
+        if pending.is_empty() {
+            return;
+        }
+        let _ = sort_publications_topologically(&mut pending, |p| p);
+        let started = std::time::Instant::now();
+        let mut events = Vec::new();
+        let mut hard_failed_keys = HashSet::new();
+
+        while !pending.is_empty() {
+            events.clear();
+            let mut polled_any = false;
+            if let Ok(()) = store.poll(&mut events) {
+                for event in events.drain(..) {
+                    match event {
+                        flare_selene::StoreEvent::Stored {
+                            checkpoint, result, ..
+                        } => {
+                            if let Err(error) = &result {
+                                eprintln!(
+                                    "HOST_CACHE_STORE_ERROR checkpoint={} error={error}",
+                                    checkpoint.value()
+                                );
+                            }
+                            self.metrics.host_retry_abandoned[5]
+                                .fetch_add(u64::from(result.is_err()), Ordering::Relaxed);
+                            let _ = self.scheduler.unpin_checkpoint(checkpoint);
+                            polled_any = true;
+                        }
+                        flare_selene::StoreEvent::Deferred { checkpoint, .. } => {
+                            let _ = self.scheduler.unpin_checkpoint(checkpoint);
+                            polled_any = true;
+                        }
+                        flare_selene::StoreEvent::Fetched { key, result } => {
+                            let _ = self.scheduler.finish_inbound(key, result.is_ok());
+                            polled_any = true;
+                        }
+                        flare_selene::StoreEvent::ExportRequested { export, .. } => {
+                            store.export_refused(export, flare_selene::ExportRefusal::Busy);
+                            polled_any = true;
+                        }
+                        flare_selene::StoreEvent::ExportEnded { export } => {
+                            if let Some(checkpoint) = self.exports.remove(&export) {
+                                let _ = self.scheduler.unpin_checkpoint(checkpoint);
+                            }
+                            polled_any = true;
+                        }
+                    }
+                }
+            }
+
+            let mut retry_keys = HashSet::new();
+            let mut next_pending = Vec::new();
+            let mut made_progress = polled_any;
+            for mut publication in std::mem::take(&mut pending) {
+                if publication
+                    .ancestors
+                    .iter()
+                    .any(|key| hard_failed_keys.contains(key))
+                {
+                    hard_failed_keys.insert(publication.key);
+                    continue;
+                }
+                if publication
+                    .ancestors
+                    .iter()
+                    .any(|key| retry_keys.contains(key))
+                {
+                    retry_keys.insert(publication.key);
+                    next_pending.push(publication);
+                    continue;
+                }
+                let c = publication.key.consumed_tokens;
+                publication.prefill_saved_ns = estimated_prefill_saved_ns(
+                    &self.scheduler,
+                    c as usize,
+                    0,
+                    c,
+                    false,
+                    &[],
+                    &[],
+                    self.prefill_rate,
+                );
+                for evicted in self.scheduler.compacted_ancestors(publication.id) {
+                    store.compacted(evicted, publication.key);
+                }
+                if self.scheduler.pin_checkpoint(publication.id).is_err() {
+                    hard_failed_keys.insert(publication.key);
+                    continue;
+                }
+                let outcome = store.store(&publication);
+                if !matches!(outcome, Ok(flare_selene::StoreOutcome::Queued)) {
+                    let _ = self.scheduler.unpin_checkpoint(publication.id);
+                }
+                match outcome {
+                    Ok(outcome) => {
+                        self.metrics.host_store_outcome(outcome);
+                        match outcome {
+                            flare_selene::StoreOutcome::Queued => {
+                                self.store_outbound_in_flight += 1;
+                                made_progress = true;
+                            }
+                            flare_selene::StoreOutcome::Present
+                            | flare_selene::StoreOutcome::Oversize
+                            | flare_selene::StoreOutcome::Unprofitable => {
+                                made_progress = true;
+                            }
+                            flare_selene::StoreOutcome::Retry(
+                                flare_selene::StoreReason::Queue
+                                | flare_selene::StoreReason::Slabs,
+                            ) => {
+                                retry_keys.insert(publication.key);
+                                next_pending.push(publication);
+                            }
+                            flare_selene::StoreOutcome::Retry(_) => {
+                                hard_failed_keys.insert(publication.key);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "HOST_CACHE_STORE_SUBMIT_ERROR checkpoint={} error={error}",
+                            publication.id.value()
+                        );
+                        hard_failed_keys.insert(publication.key);
+                    }
+                }
+            }
+            pending = next_pending;
+            let stats = store.stats();
+            self.store_outbound_in_flight = stats.outbound_in_flight;
+            self.metrics.store(stats);
+            if pending.is_empty() {
+                break;
+            }
+            if !made_progress {
+                let elapsed = started.elapsed();
+                if stats.outbound_in_flight == 0 || elapsed >= self.drain_store_timeout {
+                    break;
+                }
+                let remaining = self.drain_store_timeout.saturating_sub(elapsed);
+                thread::sleep(remaining.min(std::time::Duration::from_millis(1)));
+            }
+        }
+
+        // Drain any completions that finished during the final submission pass so
+        // pins are released cleanly before close_store() drains remaining transfers.
+        events.clear();
+        if let Ok(()) = store.poll(&mut events) {
+            for event in events.drain(..) {
+                match event {
+                    flare_selene::StoreEvent::Stored {
+                        checkpoint, result, ..
+                    } => {
+                        if let Err(error) = &result {
+                            eprintln!(
+                                "HOST_CACHE_STORE_ERROR checkpoint={} error={error}",
+                                checkpoint.value()
+                            );
+                        }
+                        self.metrics.host_retry_abandoned[5]
+                            .fetch_add(u64::from(result.is_err()), Ordering::Relaxed);
+                        let _ = self.scheduler.unpin_checkpoint(checkpoint);
+                    }
+                    flare_selene::StoreEvent::Deferred { checkpoint, .. } => {
+                        let _ = self.scheduler.unpin_checkpoint(checkpoint);
+                    }
+                    flare_selene::StoreEvent::Fetched { key, result } => {
+                        let _ = self.scheduler.finish_inbound(key, result.is_ok());
+                    }
+                    flare_selene::StoreEvent::ExportRequested { export, .. } => {
+                        store.export_refused(export, flare_selene::ExportRefusal::Busy);
+                    }
+                    flare_selene::StoreEvent::ExportEnded { export } => {
+                        if let Some(checkpoint) = self.exports.remove(&export) {
+                            let _ = self.scheduler.unpin_checkpoint(checkpoint);
+                        }
+                    }
+                }
+            }
+        }
+        let stats = store.stats();
+        self.store_outbound_in_flight = stats.outbound_in_flight;
+        self.metrics.store(stats);
     }
 
     fn update_metrics(&self) {
@@ -3140,6 +3551,7 @@ impl<'a> Worker<'a> {
     fn run<E: RuntimeExecutor>(&mut self, executor: &mut E) -> Result<()> {
         // Input construction stays inside the worker's unwind and drain boundary.
         self.inputs = Some(crate::model::Inputs::new(self.config, executor.manifest())?);
+        self.has_copy_gate = executor.has_copy_gate();
         self.audio_outputs = crate::model::CoreCapabilities::from_contract(
             &self.config.contract,
             executor.manifest(),
@@ -3213,6 +3625,19 @@ impl<'a> Worker<'a> {
             }
             if defer_store {
                 progress |= self.service_store()?;
+            }
+            if !self.deferred_active_copyouts.is_empty()
+                && !self.draining_for_sleep
+                && !self.should_defer_active_copyouts(
+                    self.scheduler.active_request_count(),
+                    executor.outstanding(),
+                )
+            {
+                let flushed = self.service_store()?;
+                progress |= flushed;
+                if flushed {
+                    self.update_offload_gate_urgency(executor);
+                }
             }
             if progress {
                 self.update_metrics();
@@ -3322,6 +3747,10 @@ impl<'a> Worker<'a> {
                     return Ok(());
                 }
                 let result = self.scheduler.reset_prefix_cache();
+                if result.as_ref().is_ok_and(|report| report.remaining_checkpoints == 0) {
+                    self.deferred_copyouts.clear();
+                    self.deferred_active_copyouts.clear();
+                }
                 self.flush_store_evictions();
                 self.update_metrics();
                 let _ = reply.send(result);
@@ -3552,6 +3981,7 @@ impl<'a> Worker<'a> {
             self.deferred_stores.clear();
             self.queue_retry_seq.clear();
             self.deferred_copyouts.clear();
+            self.deferred_active_copyouts.clear();
             self.yield_capture_priority = false;
             loop {
                 let _ = self.service_store()?;
@@ -3579,6 +4009,7 @@ impl<'a> Worker<'a> {
             self.deferred_stores.clear();
             self.queue_retry_seq.clear();
             self.deferred_copyouts.clear();
+            self.deferred_active_copyouts.clear();
             self.yield_capture_priority = false;
         }
         let reset = self.scheduler.reset_prefix_cache()?;
@@ -3817,9 +4248,15 @@ impl<'a> Worker<'a> {
                 || !self.exports.is_empty()
                 || !self.deferred_stores.is_empty()
                 || !self.deferred_copyouts.is_empty()
+                || (!self.deferred_active_copyouts.is_empty()
+                    && !self.should_defer_active_copyouts(
+                        self.scheduler.active_request_count(),
+                        0,
+                    ))
                 || self.scheduler.has_pending_publications()
                 || self.scheduler.has_inbound_waiting())
     }
+
 
     #[cfg(all(feature = "runtime-core", target_os = "linux"))]
     fn attach_cost_cache(&mut self, cache: cost_cache::Cache) {
@@ -6634,7 +7071,7 @@ impl<'a> Worker<'a> {
             store.evictions_lost();
         }
         for key in self.scheduler.take_reused() {
-            store.reused(key);
+            store.touched(key);
         }
         if released || fetched {
             for incoming in self
@@ -6714,10 +7151,16 @@ impl<'a> Worker<'a> {
             pending.claim(publication, None, true);
         }
         // Track ancestors that remain deferred without reconsideration in this pass
-        // (when `retry == false` or `retry_copyouts == false`), plus ancestors deferred
-        // during the submission loop below, so a reoffered child never submits ahead
-        // of its deferred parent.
-        let mut blocked_ancestors: HashMap<flare_selene::PrefixKey, Option<StoreReason>> =
+        // (when `retry == false`, `retry_copyouts == false`, or `defer_active == true`),
+        // plus ancestors deferred during the submission loop below, so a reoffered child
+        // never submits ahead of its deferred parent.
+        #[derive(Clone, Copy)]
+        enum BlockedAncestor {
+            Store(StoreReason),
+            Headroom,
+            ActiveCopyGate,
+        }
+        let mut blocked_ancestors: HashMap<flare_selene::PrefixKey, BlockedAncestor> =
             HashMap::new();
         let mut waiting = Vec::new();
         let mut seen_waiting = HashSet::new();
@@ -6735,7 +7178,7 @@ impl<'a> Worker<'a> {
                 {
                     pending.claim(publication, Some(reason), false);
                 } else {
-                    blocked_ancestors.insert(publication.key, Some(reason));
+                    blocked_ancestors.insert(publication.key, BlockedAncestor::Store(reason));
                     if seen_waiting.insert(id) {
                         waiting.push((id, reason));
                     }
@@ -6752,6 +7195,22 @@ impl<'a> Worker<'a> {
             &self.parked,
             &self.pending,
         );
+        let defer_active = should_defer_active_copyouts(
+            self.has_copy_gate,
+            self.copy_gate_defer_active_pct,
+            self.stop,
+            self.draining_for_sleep,
+            self.offload_background_urgent,
+            &self.scheduler,
+            self.config.limits.pages,
+            self.exports.is_empty(),
+            resources.active_requests,
+            resources.retiring_slots,
+            &self.active,
+            self.pending.is_empty(),
+            self.parked.is_empty(),
+            self.omni.as_ref(),
+        );
         let retry_copyouts = retry || progress || self.copyout_resources != Some(resources);
         self.copyout_resources = Some(resources);
         let deferred_copyouts = std::mem::take(&mut self.deferred_copyouts);
@@ -6766,9 +7225,29 @@ impl<'a> Worker<'a> {
                 if retry_copyouts {
                     pending.claim(publication, None, false);
                 } else {
-                    blocked_ancestors.insert(publication.key, None);
+                    blocked_ancestors.insert(publication.key, BlockedAncestor::Headroom);
                     if seen_copyouts.insert(id) {
                         self.deferred_copyouts.push(id);
+                    }
+                }
+            }
+        }
+        let deferred_active_copyouts = std::mem::take(&mut self.deferred_active_copyouts);
+        let prev_deferred_active_copyouts: HashSet<crate::cache::CheckpointId> =
+            deferred_active_copyouts.iter().copied().collect();
+        let mut seen_active_copyouts = HashSet::new();
+        for id in deferred_active_copyouts {
+            if !pending.at.contains_key(&id)
+                && !seen_waiting.contains(&id)
+                && !seen_copyouts.contains(&id)
+                && let Some(publication) = self.scheduler.publication(id)
+            {
+                if !defer_active {
+                    pending.claim(publication, None, false);
+                } else {
+                    blocked_ancestors.insert(publication.key, BlockedAncestor::ActiveCopyGate);
+                    if seen_active_copyouts.insert(id) {
+                        self.deferred_active_copyouts.push(id);
                     }
                 }
             }
@@ -6777,52 +7256,7 @@ impl<'a> Worker<'a> {
         // regardless of promotion state (for example, if a deferred child was
         // reoffered in `take_publications()` ahead of its deferred ancestors),
         // preserving arrival order among unrelated entries.
-        let mut key_to_idx: HashMap<flare_selene::PrefixKey, usize> =
-            HashMap::with_capacity(pending.list.len());
-        if pending.list.len() > 1 {
-            for (i, p) in pending.list.iter().enumerate() {
-                key_to_idx.entry(p.publication.key).or_insert(i);
-            }
-            fn visit_ancestors(
-                idx: usize,
-                list: &[PendingStore],
-                key_to_idx: &HashMap<flare_selene::PrefixKey, usize>,
-                visited: &mut [bool],
-                order: &mut Vec<usize>,
-            ) {
-                if visited[idx] {
-                    return;
-                }
-                visited[idx] = true;
-                // `ancestors` is nearest-first (strictly decreasing consumed_tokens);
-                // reverse order visits rootmost pending ancestors first.
-                for anc_key in list[idx].publication.ancestors.iter().rev() {
-                    if let Some(&anc_idx) = key_to_idx.get(anc_key) {
-                        if anc_idx != idx {
-                            visit_ancestors(anc_idx, list, key_to_idx, visited, order);
-                        }
-                    }
-                }
-                order.push(idx);
-            }
-            let mut visited = vec![false; pending.list.len()];
-            let mut order = Vec::with_capacity(pending.list.len());
-            for i in 0..pending.list.len() {
-                visit_ancestors(i, &pending.list, &key_to_idx, &mut visited, &mut order);
-            }
-            if order.iter().enumerate().any(|(pos, &idx)| pos != idx) {
-                let mut slots: Vec<Option<PendingStore>> =
-                    pending.list.into_iter().map(Some).collect();
-                pending.list = order
-                    .into_iter()
-                    .map(|idx| slots[idx].take().unwrap())
-                    .collect();
-                key_to_idx.clear();
-                for (i, p) in pending.list.iter().enumerate() {
-                    key_to_idx.entry(p.publication.key).or_insert(i);
-                }
-            }
-        }
+        let key_to_idx = sort_publications_topologically(&mut pending.list, |p| &p.publication);
 
         // Give one scarce record slot to the deepest resident Queue retry, resolving
         // to its rootmost pending ancestor (O(ancestors) via `key_to_idx`) so moving
@@ -6832,7 +7266,7 @@ impl<'a> Worker<'a> {
         // one unpromoted copy must queue before another retry can jump the line.
         // Reordering takes no checkpoint pin.
         let mut promoted = None;
-        if retry && !self.yield_capture_priority && pending.list.len() > 1 {
+        if !defer_active && retry && !self.yield_capture_priority && pending.list.len() > 1 {
             let resolve_root_ancestor = |mut idx: usize| {
                 loop {
                     let current = &pending.list[idx].publication;
@@ -6894,15 +7328,23 @@ impl<'a> Worker<'a> {
             {
                 blocked_ancestors.insert(publication.key, anc_block);
                 match anc_block {
-                    Some(anc_reason) => {
+                    BlockedAncestor::Store(anc_reason) => {
                         let reason = prior_retry.unwrap_or(anc_reason);
                         if seen_waiting.insert(publication.id) {
                             waiting.push((publication.id, reason));
                         }
                     }
-                    None => {
+                    BlockedAncestor::Headroom => {
                         if seen_copyouts.insert(publication.id) {
                             self.deferred_copyouts.push(publication.id);
+                        }
+                    }
+                    BlockedAncestor::ActiveCopyGate => {
+                        if !prev_deferred_active_copyouts.contains(&publication.id) {
+                            progress = true;
+                        }
+                        if seen_active_copyouts.insert(publication.id) {
+                            self.deferred_active_copyouts.push(publication.id);
                         }
                     }
                 }
@@ -6912,15 +7354,25 @@ impl<'a> Worker<'a> {
                 && prior_retry == Some(StoreReason::Slabs)
                 && !store.can_retry_slabs(&publication)
             {
-                blocked_ancestors.insert(publication.key, Some(StoreReason::Slabs));
+                blocked_ancestors.insert(publication.key, BlockedAncestor::Store(StoreReason::Slabs));
                 if seen_waiting.insert(publication.id) {
                     waiting.push((publication.id, StoreReason::Slabs));
                 }
                 continue;
             }
+            if defer_active {
+                blocked_ancestors.insert(publication.key, BlockedAncestor::ActiveCopyGate);
+                if !prev_deferred_active_copyouts.contains(&publication.id) {
+                    progress = true;
+                }
+                if seen_active_copyouts.insert(publication.id) {
+                    self.deferred_active_copyouts.push(publication.id);
+                }
+                continue;
+            }
             let next = next_admission(&self.scheduler, &self.parked, &self.pending);
             if !self.scheduler.export_fits(publication.id, next) {
-                blocked_ancestors.insert(publication.key, None);
+                blocked_ancestors.insert(publication.key, BlockedAncestor::Headroom);
                 if !prev_deferred_copyouts.contains(&publication.id) {
                     self.metrics
                         .copyout_headroom_deferrals
@@ -7009,7 +7461,7 @@ impl<'a> Worker<'a> {
                         progress = true;
                     }
                     StoreOutcome::Retry(reason) => {
-                        blocked_ancestors.insert(publication.key, Some(reason));
+                        blocked_ancestors.insert(publication.key, BlockedAncestor::Store(reason));
                         if prior_retry != Some(reason) {
                             progress = true;
                         }
@@ -7041,8 +7493,11 @@ impl<'a> Worker<'a> {
                 });
             }
         }
-        self.queue_retry_seq
-            .retain(|id, _| active_queue_retries.contains(id) || seen_copyouts.contains(id));
+        self.queue_retry_seq.retain(|id, _| {
+            active_queue_retries.contains(id)
+                || seen_copyouts.contains(id)
+                || seen_active_copyouts.contains(id)
+        });
         self.deferred_stores = waiting;
         // Store gauges change without events, so they are refreshed every pass.
         let stats = store.stats();

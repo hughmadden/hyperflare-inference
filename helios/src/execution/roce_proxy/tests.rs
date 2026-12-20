@@ -7,6 +7,7 @@
 //! Deterministic CPU unit tests for `roce_proxy` over an in-process `MockVerbs` RDMA fabric.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
@@ -20,14 +21,18 @@ use super::abi::{
     KIND_REDUCE_SCATTER, KIND_RING_AG, KIND_RING_RS, KIND_RING_RSAG, KIND_RING2_STEP1,
     KIND_RING2_STEP2, KIND_TWOSHOT, KIND_VARLEN, RING2_SIGNAL_STRIDE, ROCE_ABI_VERSION,
     ROCE_ABI_VERSION_V14, ROCE_BLOB_BYTES, ROCE_CTRL_BYTES, ROCE_CTRL_BYTES_V14,
-    ROCE_CTRL_BYTES_V15, ROCE_FLAG_STRIDE, ROCE_MAX_CHUNKS, ROCE_SLOTS, ROCE_VARLEN_MAX_CHUNKS,
-    RingDescriptor, RingMailbox, RoceBlob, RoceLayout, RoceSeqAbi, credit_phases,
-    ring_inbox_offset, ring_slot, roce_layout_for_abi,
+    ROCE_CTRL_BYTES_V15, ROCE_FLAG_STRIDE, ROCE_IDLE_SPINS, ROCE_MAX_CHUNKS, ROCE_SLOTS,
+    ROCE_VARLEN_MAX_CHUNKS, ROCE_WFE_IDLE_PARKS, ROCE_WFE_SPIN_BEFORE_PARK, RingDescriptor,
+    RingMailbox, RoceBlob, RoceLayout, RoceSeqAbi, credit_phases, ring_inbox_offset, ring_slot,
+    roce_layout_for_abi,
 };
-use super::engine::{IdleProbe, RoceProxy, park_slice_for};
+use super::engine::{
+    IdleAction, IdleProbe, RoceProxy, idle_action_for, park_slice_for, should_drain_non_ring_idle,
+};
 use super::verbs::{
-    CreatedQp, HcaPortInfo, IBV_WC_SUCCESS, QpConnectParams, RdmaWriteOp, RegisteredMr,
-    VerbsBackend, WorkCompletion,
+    CreatedQp, HcaPortInfo, IBV_SEND_INLINE, IBV_SEND_SIGNALED, IBV_WC_SUCCESS, IBV_WR_RDMA_WRITE,
+    IbvSendWr, IbvSge, IbvWc, QpConnectParams, RdmaWriteOp, RegisteredMr, VerbsBackend,
+    WorkCompletion, build_rdma_write_chain, decode_raw_wc,
 };
 
 #[derive(Clone)]
@@ -213,7 +218,11 @@ impl VerbsBackend for MockVerbs {
     type CqHandle = usize;
     type QpHandle = usize;
 
-    fn open_hca(&self, name: &str, gid_index: u8) -> Result<(Self::HcaHandle, HcaPortInfo), String> {
+    fn open_hca(
+        &self,
+        name: &str,
+        gid_index: u8,
+    ) -> Result<(Self::HcaHandle, HcaPortInfo), String> {
         let mut g = self.inner.lock().unwrap();
         let id = g.next_id;
         g.next_id += 1;
@@ -270,7 +279,10 @@ impl VerbsBackend for MockVerbs {
         let mut g = self.inner.lock().unwrap();
         g.dereg_mr_calls += 1;
         let removed = g.mrs_by_rkey.remove(&mr);
-        assert!(removed.is_some(), "dereg_mr called for unknown or already-deregistered MR {mr}");
+        assert!(
+            removed.is_some(),
+            "dereg_mr called for unknown or already-deregistered MR {mr}"
+        );
     }
 
     fn create_cq(&self, _hca: Self::HcaHandle, _cqe: i32) -> Result<Self::CqHandle, String> {
@@ -312,7 +324,10 @@ impl VerbsBackend for MockVerbs {
 
     fn connect_rc_qp(&self, qp: Self::QpHandle, params: &QpConnectParams) -> Result<(), String> {
         let mut g = self.inner.lock().unwrap();
-        let entry = g.qps.get_mut(&qp).ok_or_else(|| "unknown mock QP".to_string())?;
+        let entry = g
+            .qps
+            .get_mut(&qp)
+            .ok_or_else(|| "unknown mock QP".to_string())?;
         entry.dest_qp_num = params.dest_qp_num;
         Ok(())
     }
@@ -418,7 +433,11 @@ impl VerbsBackend for MockVerbs {
         Ok(())
     }
 
-    fn poll_cq(&self, cq: Self::CqHandle, out: &mut [WorkCompletion]) -> Result<usize, i32> {
+    fn poll_cq<'a>(
+        &self,
+        cq: Self::CqHandle,
+        out: &'a mut [MaybeUninit<WorkCompletion>],
+    ) -> Result<&'a mut [WorkCompletion], i32> {
         let mut g = self.inner.lock().unwrap();
         let max_release = if g.hold_completions {
             1.min(out.len())
@@ -432,7 +451,7 @@ impl VerbsBackend for MockVerbs {
                 let Some(comp) = queue.pop_front() else {
                     break;
                 };
-                out[drained.len()] = comp.wc;
+                out[drained.len()].write(comp.wc);
                 drained.push((comp.hca_id, comp.is_hairpin, comp.payload_bytes));
             }
         }
@@ -449,7 +468,11 @@ impl VerbsBackend for MockVerbs {
                 }
             }
         }
-        Ok(drained.len())
+        let count = drained.len();
+        // SAFETY: `out[..count]` were initialized by `out[i].write(comp.wc)` above.
+        Ok(unsafe {
+            std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<WorkCompletion>(), count)
+        })
     }
 
     fn wc_status_str(&self, status: u32) -> String {
@@ -743,7 +766,11 @@ impl MockCluster {
         let deadline = Instant::now() + Duration::from_secs(5);
         while word.load(Ordering::Acquire) != expected {
             for (r, p) in self.proxies.iter().enumerate() {
-                assert!(!p.failed(), "rank {r} failed while waiting for {label}: {}", p.error());
+                assert!(
+                    !p.failed(),
+                    "rank {r} failed while waiting for {label}: {}",
+                    p.error()
+                );
             }
             assert!(
                 Instant::now() < deadline,
@@ -758,7 +785,11 @@ impl MockCluster {
         let deadline = Instant::now() + Duration::from_secs(5);
         while word.load(Ordering::Acquire) != expected {
             for (r, p) in self.proxies.iter().enumerate() {
-                assert!(!p.failed(), "rank {r} failed while waiting for {label}: {}", p.error());
+                assert!(
+                    !p.failed(),
+                    "rank {r} failed while waiting for {label}: {}",
+                    p.error()
+                );
             }
             assert!(
                 Instant::now() < deadline,
@@ -818,12 +849,22 @@ fn layout_and_blob_constants_match_abi_14_and_15() {
         (8, 2 << 20, 8 << 20, 1 << 20),
         (16, 4096, 16384, 0),
     ] {
-        let l14 =
-            roce_layout_for_abi(RoceSeqAbi::V14U32, world, slot_bytes, pipe_bytes, varlen_bytes)
-                .unwrap();
-        let l15 =
-            roce_layout_for_abi(RoceSeqAbi::V15U64, world, slot_bytes, pipe_bytes, varlen_bytes)
-                .unwrap();
+        let l14 = roce_layout_for_abi(
+            RoceSeqAbi::V14U32,
+            world,
+            slot_bytes,
+            pipe_bytes,
+            varlen_bytes,
+        )
+        .unwrap();
+        let l15 = roce_layout_for_abi(
+            RoceSeqAbi::V15U64,
+            world,
+            slot_bytes,
+            pipe_bytes,
+            varlen_bytes,
+        )
+        .unwrap();
 
         assert_eq!(l14.recv_off, 0);
         assert_eq!(l15.recv_off, l14.recv_off);
@@ -908,13 +949,28 @@ fn oneshot_mesh_and_cpu_ring_relay_deliver_exact_bytes() {
                 for i in 0..(nbytes as usize) {
                     let got = cluster.regions[dst][recv_off + i];
                     let expected = ((src * 41 + i) & 0xff) as u8;
-                    assert_eq!(got, expected, "mismatch mode={ring_mode:?} dst={dst} src={src} byte={i}");
+                    assert_eq!(
+                        got, expected,
+                        "mismatch mode={ring_mode:?} dst={dst} src={src} byte={i}"
+                    );
                 }
             }
         }
         if ring_mode.is_some() {
-            let total_relayed: u64 = cluster.proxies.iter().map(|p| p.stat(3)).sum();
-            assert!(total_relayed > 0, "expected CPU ring relay forwards for {ring_mode:?}");
+            // Wait for relay ranks' post-drain publish_stats() to flush batched ring_forwarded.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut total_relayed = 0u64;
+            while Instant::now() < deadline {
+                total_relayed = cluster.proxies.iter().map(|p| p.stat(3)).sum();
+                if total_relayed > 0 {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            assert!(
+                total_relayed > 0,
+                "expected CPU ring relay forwards for {ring_mode:?}"
+            );
         }
     }
 }
@@ -1014,7 +1070,17 @@ fn pipelined_twoshot_credit_transitions_and_allgather_relay_work_end_to_end() {
         vec![-1, 0, -1, -1, 3, -1, -1, -1], // rank 2: via[1]=0, forward 0->3
         vec![1, -1, -1, -1, -1, 2, -1, -1], // rank 3: via[0]=1, forward 1->2
     ];
-    let cluster = MockCluster::new(4, 2, 4096, 8192, 4096, None, None, Some(&relay_plans), false);
+    let cluster = MockCluster::new(
+        4,
+        2,
+        4096,
+        8192,
+        4096,
+        None,
+        None,
+        Some(&relay_plans),
+        false,
+    );
 
     // Op 1: KIND_REDUCE_SCATTER, Op 2: KIND_REDUCE_SCATTER (triggers CREDIT_RS),
     // Op 3: KIND_GATHER_SHARDS, Op 4: KIND_GATHER_SHARDS (triggers CREDIT_AG + relay forwarding).
@@ -1076,7 +1142,10 @@ fn pipelined_twoshot_credit_transitions_and_allgather_relay_work_end_to_end() {
     }
 
     let relayed: u64 = cluster.proxies.iter().map(|p| p.stat(5)).sum();
-    assert!(relayed > 0, "expected all-gather relay forwards across paired cables");
+    assert!(
+        relayed > 0,
+        "expected all-gather relay forwards across paired cables"
+    );
     assert!(cluster.proxies.iter().all(|p| p.stat(6) == 1));
 }
 
@@ -1123,7 +1192,11 @@ fn ring2_and_1hop_closed_ring_collectives_deliver_all_shards() {
     let nbytes = 4096u32; // 256 packs -> 128 per dir -> 32 per shard -> 2 chunks of 16 packs
     let chunk_packs = 16u32;
     let chunks = 2u32;
-    for (seq, kind) in [(3u32, KIND_RING_RS), (4u32, KIND_RING_AG), (5u32, KIND_RING_RSAG)] {
+    for (seq, kind) in [
+        (3u32, KIND_RING_RS),
+        (4u32, KIND_RING_AG),
+        (5u32, KIND_RING_RSAG),
+    ] {
         let slot = (seq & 1) as usize;
         for r in 0..4 {
             cluster
@@ -1195,8 +1268,7 @@ fn varlen_allgather_handles_nonzero_and_empty_contributions() {
     for r in 0..4 {
         let nbytes = if r == 3 { 0u32 } else { 512u32 };
         let chunks = if r == 3 { 1u32 } else { 2u32 };
-        let row_off =
-            cluster.layout.varlen_recv_off as usize + (slot * 4 + r) * 4096;
+        let row_off = cluster.layout.varlen_recv_off as usize + (slot * 4 + r) * 4096;
         for i in 0..(nbytes as usize) {
             unsafe {
                 *cluster.regions[r].as_ptr().add(row_off + i).cast_mut() =
@@ -1242,10 +1314,12 @@ fn varlen_allgather_handles_nonzero_and_empty_contributions() {
                 }
             }
             if src != 3 {
-                let row_off =
-                    cluster.layout.varlen_recv_off as usize + (slot * 4 + src) * 4096;
+                let row_off = cluster.layout.varlen_recv_off as usize + (slot * 4 + src) * 4096;
                 for i in 0..512 {
-                    assert_eq!(cluster.regions[dst][row_off + i], ((src * 53 + i) & 0xff) as u8);
+                    assert_eq!(
+                        cluster.regions[dst][row_off + i],
+                        ((src * 53 + i) & 0xff) as u8
+                    );
                 }
             }
         }
@@ -1268,15 +1342,23 @@ fn peer_commit_precedes_rank_zero_doorbell_launch_across_barrier() {
         // Peer publishes commit first, then releases the cross-rank barrier before launching op 1.
         committed_peer.store(1, Ordering::Release);
         b_peer.wait();
-        c_peer.ctrl_word(1, CTRL_SLOT_NBYTES + 1).store(64, Ordering::Relaxed);
-        c_peer.ctrl_word(1, CTRL_SLOT_KIND + 1).store(KIND_ONESHOT, Ordering::Relaxed);
+        c_peer
+            .ctrl_word(1, CTRL_SLOT_NBYTES + 1)
+            .store(64, Ordering::Relaxed);
+        c_peer
+            .ctrl_word(1, CTRL_SLOT_KIND + 1)
+            .store(KIND_ONESHOT, Ordering::Relaxed);
         c_peer.ctrl_word(1, CTRL_SEQ).store(1, Ordering::Release);
     });
 
     barrier.wait();
     rank0_observed_commit.store(peer_committed.load(Ordering::Acquire), Ordering::Release);
-    cluster.ctrl_word(0, CTRL_SLOT_NBYTES + 1).store(64, Ordering::Relaxed);
-    cluster.ctrl_word(0, CTRL_SLOT_KIND + 1).store(KIND_ONESHOT, Ordering::Relaxed);
+    cluster
+        .ctrl_word(0, CTRL_SLOT_NBYTES + 1)
+        .store(64, Ordering::Relaxed);
+    cluster
+        .ctrl_word(0, CTRL_SLOT_KIND + 1)
+        .store(KIND_ONESHOT, Ordering::Relaxed);
     cluster.ctrl_word(0, CTRL_SEQ).store(1, Ordering::Release);
 
     peer_thread.join().unwrap();
@@ -1384,7 +1466,8 @@ fn pause_drain_reset_resume_supports_multiple_rollovers_across_mesh_ring_and_cha
                             &format!("rollover oneshot mode={ring_mode:?} cycle={cycle} dst={dst} src={src} rail={k}"),
                         );
                     }
-                    let recv_off = cluster.layout.recv_off as usize + (src * ROCE_SLOTS + slot) * 4096;
+                    let recv_off =
+                        cluster.layout.recv_off as usize + (src * ROCE_SLOTS + slot) * 4096;
                     for i in 0..(nbytes as usize) {
                         assert_eq!(
                             cluster.regions[dst][recv_off + i],
@@ -1438,8 +1521,7 @@ fn pause_drain_reset_resume_supports_multiple_rollovers_across_mesh_ring_and_cha
             let vl_chunk_packs = 16u32;
             let vl_chunks = 1u32;
             for r in 0..4 {
-                let row_off =
-                    cluster.layout.varlen_recv_off as usize + (slot * 4 + r) * 4096;
+                let row_off = cluster.layout.varlen_recv_off as usize + (slot * 4 + r) * 4096;
                 for i in 0..(vl_nbytes as usize) {
                     unsafe {
                         *cluster.regions[r].as_ptr().add(row_off + i).cast_mut() =
@@ -1499,15 +1581,22 @@ fn pause_drain_reset_resume_supports_multiple_rollovers_across_mesh_ring_and_cha
             for r in 0..4 {
                 assert_eq!(cluster.proxies[r].stat(2), 0);
                 assert_eq!(cluster.ctrl_word(r, CTRL_SEQ).load(Ordering::Acquire), 0);
-                assert_eq!(cluster.ctrl_word(r, CTRL_PIPE_DONE).load(Ordering::Acquire), 0);
+                assert_eq!(
+                    cluster.ctrl_word(r, CTRL_PIPE_DONE).load(Ordering::Acquire),
+                    0
+                );
                 let flag_base = cluster.layout.flag_off;
                 assert_eq!(cluster.flag_word(r, flag_base).load(Ordering::Acquire), 0);
                 assert_eq!(
-                    cluster.flag_word(r, cluster.layout.pipe_flag_off).load(Ordering::Acquire),
+                    cluster
+                        .flag_word(r, cluster.layout.pipe_flag_off)
+                        .load(Ordering::Acquire),
                     0
                 );
                 assert_eq!(
-                    cluster.flag_word(r, cluster.layout.varlen_flag_off).load(Ordering::Acquire),
+                    cluster
+                        .flag_word(r, cluster.layout.varlen_flag_off)
+                        .load(Ordering::Acquire),
                     0
                 );
             }
@@ -1583,7 +1672,10 @@ fn pause_and_drain_flushes_unsignaled_ring2_wrs_mid_and_full_stride() {
             s.spawn(move || p.pause_and_drain().unwrap());
         }
     });
-    assert_eq!(cluster.fabric.zero_byte_signaled_writes() - before, 4 * 2 * 2);
+    assert_eq!(
+        cluster.fabric.zero_byte_signaled_writes() - before,
+        4 * 2 * 2
+    );
     for p in &cluster.proxies {
         p.reset_and_resume().unwrap();
     }
@@ -1620,12 +1712,19 @@ fn pause_and_drain_rejects_ctrl_error_unprocessed_doorbell_and_failed_proxy() {
     // 3. Already-failed proxy fails pause_and_drain immediately.
     {
         let cluster = MockCluster::new(2, 1, 4096, 0, 0, None, None, None, false);
-        cluster.ctrl_word(0, CTRL_SLOT_NBYTES + 1).store(1, Ordering::Relaxed);
-        cluster.ctrl_word(0, CTRL_SLOT_KIND + 1).store(KIND_ONESHOT, Ordering::Relaxed);
+        cluster
+            .ctrl_word(0, CTRL_SLOT_NBYTES + 1)
+            .store(1, Ordering::Relaxed);
+        cluster
+            .ctrl_word(0, CTRL_SLOT_KIND + 1)
+            .store(KIND_ONESHOT, Ordering::Relaxed);
         cluster.ctrl_word(0, CTRL_SEQ).store(1, Ordering::Release);
         let deadline = Instant::now() + Duration::from_secs(5);
         while !cluster.proxies[0].failed() {
-            assert!(Instant::now() < deadline, "proxy did not fail on unaligned payload");
+            assert!(
+                Instant::now() < deadline,
+                "proxy did not fail on unaligned payload"
+            );
             std::thread::yield_now();
         }
         let err = cluster.proxies[0].pause_and_drain().unwrap_err();
@@ -1661,10 +1760,7 @@ fn credit_transitions_on_four_rank_open_chain_pause_and_roll_over_without_deadlo
                 (4, KIND_GATHER_SHARDS), // triggers CREDIT_AG over 3-hop chain
             ]
         } else {
-            &[
-                (1, KIND_REDUCE_SCATTER),
-                (2, KIND_REDUCE_SCATTER),
-            ]
+            &[(1, KIND_REDUCE_SCATTER), (2, KIND_REDUCE_SCATTER)]
         };
 
         for &(seq, kind) in ops {
@@ -1708,11 +1804,12 @@ fn credit_transitions_on_four_rank_open_chain_pause_and_roll_over_without_deadlo
         // Verify rail-1 credit slots were never written on any rank.
         for r in 0..4 {
             for peer in 0..4 {
-                let rail1_credit_off = cluster.layout.ctrl_off
-                    + 4 * ((CTRL_CREDIT + peer) as u64)
-                    + ROCE_FLAG_STRIDE;
+                let rail1_credit_off =
+                    cluster.layout.ctrl_off + 4 * ((CTRL_CREDIT + peer) as u64) + ROCE_FLAG_STRIDE;
                 assert_eq!(
-                    cluster.flag_word(r, rail1_credit_off).load(Ordering::Acquire),
+                    cluster
+                        .flag_word(r, rail1_credit_off)
+                        .load(Ordering::Acquire),
                     0,
                     "unexpected rail-1 credit write on rank {r} for peer {peer}"
                 );
@@ -1747,7 +1844,9 @@ fn run_abi15_oneshot(cluster: &MockCluster, world: usize, seq: u64, nbytes: u32,
         cluster
             .ctrl15_u32(r, CTRL15_SLOT_KIND + slot * 4)
             .store(KIND_ONESHOT, Ordering::Relaxed);
-        cluster.ctrl15_u64(r, CTRL15_SEQ).store(seq, Ordering::Release);
+        cluster
+            .ctrl15_u64(r, CTRL15_SEQ)
+            .store(seq, Ordering::Release);
     }
     for dst in 0..world {
         for src in 0..world {
@@ -1832,7 +1931,9 @@ fn run_abi15_pipe(
                     .store(seq, Ordering::Release);
             }
         }
-        cluster.ctrl15_u64(r, CTRL15_SEQ).store(seq, Ordering::Release);
+        cluster
+            .ctrl15_u64(r, CTRL15_SEQ)
+            .store(seq, Ordering::Release);
     }
     for r in 0..world {
         cluster.wait_u64(
@@ -1873,7 +1974,9 @@ fn run_abi15_varlen(cluster: &MockCluster, world: usize, seq: u64, tag: u8) {
                 .ctrl15_u64(r, CTRL15_READY_VL + c * 8)
                 .store(seq, Ordering::Release);
         }
-        cluster.ctrl15_u64(r, CTRL15_SEQ).store(seq, Ordering::Release);
+        cluster
+            .ctrl15_u64(r, CTRL15_SEQ)
+            .store(seq, Ordering::Release);
     }
     for dst in 0..world {
         for src in 0..world {
@@ -1890,13 +1993,14 @@ fn run_abi15_varlen(cluster: &MockCluster, world: usize, seq: u64, tag: u8) {
                     cluster.wait_u64(
                         cluster.flag_u64(dst, flag_off + k as u64 * ROCE_FLAG_STRIDE),
                         seq,
-                        &format!("abi15 varlen seq={seq:#x} dst={dst} src={src} chunk={c} rail={k}"),
+                        &format!(
+                            "abi15 varlen seq={seq:#x} dst={dst} src={src} chunk={c} rail={k}"
+                        ),
                     );
                 }
             }
             if src != world - 1 {
-                let row_off =
-                    cluster.layout.varlen_recv_off as usize + (slot * world + src) * 4096;
+                let row_off = cluster.layout.varlen_recv_off as usize + (slot * world + src) * 4096;
                 for i in 0..512 {
                     assert_eq!(
                         cluster.regions[dst][row_off + i],
@@ -1924,7 +2028,9 @@ fn run_abi15_ring2(cluster: &MockCluster, seq: u64, kind: u32, nbytes: u32, tag:
         cluster
             .ctrl15_u32(r, CTRL15_SLOT_KIND + slot * 4)
             .store(kind, Ordering::Relaxed);
-        cluster.ctrl15_u64(r, CTRL15_SEQ).store(seq, Ordering::Release);
+        cluster
+            .ctrl15_u64(r, CTRL15_SEQ)
+            .store(seq, Ordering::Release);
     }
     for dst in 0..4 {
         for nb in [(dst + 1) & 3, (dst + 3) & 3] {
@@ -1997,7 +2103,10 @@ fn abi15_all_collective_kinds_use_8byte_inline_flags_and_offsets() {
     run_abi15_pipe(&ring, 4, 5, KIND_RING_AG, 4096, 16, 2);
     run_abi15_pipe(&ring, 4, 6, KIND_RING_RSAG, 4096, 16, 2);
     let ring_relayed: u64 = ring.proxies.iter().map(|p| p.stat(3)).sum();
-    assert!(ring_relayed > 0, "expected ABI 15 CPU ring mailbox forwards");
+    assert!(
+        ring_relayed > 0,
+        "expected ABI 15 CPU ring mailbox forwards"
+    );
     assert_eq!(ring.fabric.region_inline_4b_writes(), 0);
     assert!(ring.fabric.region_inline_8b_writes() > 0);
 
@@ -2150,7 +2259,9 @@ fn sequence_exhaustion_ceiling_enforces_i32_max_for_v14_and_i64_max_for_v15() {
             cluster
                 .ctrl_word(r, CTRL_SLOT_KIND + slot)
                 .store(KIND_ONESHOT, Ordering::Relaxed);
-            cluster.ctrl_word(r, CTRL_SEQ).store(max_v14, Ordering::Release);
+            cluster
+                .ctrl_word(r, CTRL_SEQ)
+                .store(max_v14, Ordering::Release);
         }
         let flag_off = cluster.layout.flag_off + (slot as u64) * ROCE_FLAG_STRIDE;
         cluster.wait_u32(cluster.flag_word(1, flag_off), max_v14, "v14 max_seq");
@@ -2162,7 +2273,10 @@ fn sequence_exhaustion_ceiling_enforces_i32_max_for_v14_and_i64_max_for_v15() {
             .store(max_v14.wrapping_add(1), Ordering::Release);
         let deadline = Instant::now() + Duration::from_secs(5);
         while !cluster.proxies[0].failed() {
-            assert!(Instant::now() < deadline, "V14 proxy did not fail at i32::MAX + 1");
+            assert!(
+                Instant::now() < deadline,
+                "V14 proxy did not fail at i32::MAX + 1"
+            );
             std::thread::yield_now();
         }
         assert!(
@@ -2209,7 +2323,10 @@ fn sequence_exhaustion_ceiling_enforces_i32_max_for_v14_and_i64_max_for_v15() {
             .store(max_v15 + 1, Ordering::Release);
         let deadline = Instant::now() + Duration::from_secs(5);
         while !cluster.proxies[0].failed() {
-            assert!(Instant::now() < deadline, "V15 proxy did not fail at i64::MAX + 1");
+            assert!(
+                Instant::now() < deadline,
+                "V15 proxy did not fail at i64::MAX + 1"
+            );
             std::thread::yield_now();
         }
         assert!(
@@ -2303,8 +2420,7 @@ fn abi15_ring_service_slot_enforces_8byte_flag_offset_and_i64_max_value() {
                 padding: [0; 72],
             };
             std::ptr::write_volatile(std::ptr::addr_of_mut!((*inbox_ptr).descriptor), desc);
-            let serial_ptr =
-                std::ptr::addr_of!((*inbox_ptr).descriptor.serial) as *const AtomicU64;
+            let serial_ptr = std::ptr::addr_of!((*inbox_ptr).descriptor.serial) as *const AtomicU64;
             (*serial_ptr).store(1, Ordering::Release);
         }
     };
@@ -2328,7 +2444,10 @@ fn abi15_ring_service_slot_enforces_8byte_flag_offset_and_i64_max_value() {
         inject_mailbox(&cluster, region_bytes - 4, 1);
         let deadline = Instant::now() + Duration::from_secs(5);
         while !cluster.proxies[1].failed() {
-            assert!(Instant::now() < deadline, "rank 1 did not reject out-of-bounds 8B flag_offset");
+            assert!(
+                Instant::now() < deadline,
+                "rank 1 did not reject out-of-bounds 8B flag_offset"
+            );
             std::thread::yield_now();
         }
         assert!(
@@ -2358,7 +2477,10 @@ fn abi15_ring_service_slot_enforces_8byte_flag_offset_and_i64_max_value() {
         inject_mailbox(&cluster, region_bytes - 8, (i64::MAX as u64) + 1);
         let deadline = Instant::now() + Duration::from_secs(5);
         while !cluster.proxies[1].failed() {
-            assert!(Instant::now() < deadline, "rank 1 did not reject flag_value > i64::MAX");
+            assert!(
+                Instant::now() < deadline,
+                "rank 1 did not reject flag_value > i64::MAX"
+            );
             std::thread::yield_now();
         }
         assert!(
@@ -2423,6 +2545,9 @@ fn host_parks() -> bool {
     }
 }
 
+/// Hot-spin grace polls before parking in the idle-loop tests.
+const TEST_SPIN_LIMIT: u64 = 16;
+
 /// Idle parks before the nap in the idle-loop tests: short enough that, even if every park ran to
 /// its 1 ms deadline, the transition comes within about 64 ms.
 const TEST_PARK_LIMIT: u64 = 64;
@@ -2434,7 +2559,7 @@ fn held_cluster(
     ring_mode: Option<bool>,
     hairpin: bool,
 ) -> (MockCluster, Arc<IdleProbe>) {
-    let probe = Arc::new(IdleProbe::new(TEST_PARK_LIMIT, hold_at));
+    let probe = Arc::new(IdleProbe::new(TEST_SPIN_LIMIT, TEST_PARK_LIMIT, hold_at));
     let masks = [vec![0u8, 1], vec![1u8, 0]];
     let cluster = MockCluster::new_with_probe(
         seq_abi,
@@ -2490,12 +2615,24 @@ fn ring_rejected_doorbell(cluster: &MockCluster) {
 fn idle_proxy_parks_then_naps_and_dispatches_and_stops_in_each_wait() {
     let parks = host_parks();
     // (hold at, ring mode, hairpin pacing) -> expected (parking, napping) on that iteration.
-    let cases: [(u64, Option<bool>, bool, (bool, bool)); 5] = [
-        (16, None, false, (parks, false)),
-        (TEST_PARK_LIMIT, None, false, (parks, false)),
-        (TEST_PARK_LIMIT + 1, None, false, (false, parks)),
-        (16, None, true, (false, false)),
-        (16, Some(false), false, (false, false)),
+    let cases: [(u64, Option<bool>, bool, (bool, bool)); 7] = [
+        (1, None, false, (false, false)),
+        (TEST_SPIN_LIMIT, None, false, (false, false)),
+        (TEST_SPIN_LIMIT + 1, None, false, (parks, false)),
+        (
+            TEST_SPIN_LIMIT + TEST_PARK_LIMIT,
+            None,
+            false,
+            (parks, false),
+        ),
+        (
+            TEST_SPIN_LIMIT + TEST_PARK_LIMIT + 1,
+            None,
+            false,
+            (false, parks),
+        ),
+        (TEST_SPIN_LIMIT + 1, None, true, (false, false)),
+        (TEST_SPIN_LIMIT + 1, Some(false), false, (false, false)),
     ];
     for seq_abi in [RoceSeqAbi::V14U32, RoceSeqAbi::V15U64] {
         for (hold_at, ring_mode, hairpin, expected) in cases {
@@ -2567,7 +2704,7 @@ fn idle_proxy_parks_then_naps_and_dispatches_and_stops_in_each_wait() {
 #[test]
 fn doorbell_rung_after_the_idle_loop_resumes_is_dispatched() {
     for seq_abi in [RoceSeqAbi::V14U32, RoceSeqAbi::V15U64] {
-        let (cluster, probe) = held_cluster(seq_abi, 16, None, false);
+        let (cluster, probe) = held_cluster(seq_abi, TEST_SPIN_LIMIT + 1, None, false);
         assert_eq!(probe.held_parking.load(Ordering::Relaxed), host_parks());
         probe.release.store(true, Ordering::Release);
         std::thread::sleep(Duration::from_millis(1));
@@ -2587,6 +2724,338 @@ fn doorbell_rung_after_the_idle_loop_resumes_is_dispatched() {
             "{seq_abi:?}: {}",
             cluster.proxies[0].error()
         );
+    }
+}
+
+#[test]
+fn idle_action_transitions_through_spin_park_and_nap_and_drain_cadence() {
+    let wfe = 1_000_000u64;
+    let spin = ROCE_WFE_SPIN_BEFORE_PARK;
+    let park = ROCE_WFE_IDLE_PARKS;
+
+    // WFET-enabled path: hot-spin grace -> WFET park -> nap.
+    assert_eq!(idle_action_for(1, wfe, spin, park), IdleAction::Spin);
+    assert_eq!(idle_action_for(spin, wfe, spin, park), IdleAction::Spin);
+    assert_eq!(idle_action_for(spin + 1, wfe, spin, park), IdleAction::Park);
+    assert_eq!(
+        idle_action_for(spin + park, wfe, spin, park),
+        IdleAction::Park
+    );
+    assert_eq!(
+        idle_action_for(spin + park + 1, wfe, spin, park),
+        IdleAction::Nap
+    );
+    assert_eq!(idle_action_for(u64::MAX, wfe, spin, park), IdleAction::Nap);
+
+    // Zero grace window parks immediately on idle == 1.
+    assert_eq!(idle_action_for(1, wfe, 0, park), IdleAction::Park);
+    assert_eq!(idle_action_for(park, wfe, 0, park), IdleAction::Park);
+    assert_eq!(idle_action_for(park + 1, wfe, 0, park), IdleAction::Nap);
+
+    // Saturation when spin_limit + park_limit would overflow u64.
+    assert_eq!(
+        idle_action_for(u64::MAX, wfe, u64::MAX - 1, 10),
+        IdleAction::Park
+    );
+
+    // Non-WFET polling path ignores spin_limit and park_limit and naps at ROCE_IDLE_SPINS.
+    assert_eq!(idle_action_for(1, 0, spin, park), IdleAction::Spin);
+    assert_eq!(idle_action_for(spin + 1, 0, spin, park), IdleAction::Spin);
+    assert_eq!(
+        idle_action_for(ROCE_IDLE_SPINS - 1, 0, spin, park),
+        IdleAction::Spin
+    );
+    assert_eq!(
+        idle_action_for(ROCE_IDLE_SPINS, 0, spin, park),
+        IdleAction::Nap
+    );
+    assert_eq!(idle_action_for(u64::MAX, 0, spin, park), IdleAction::Nap);
+
+    // Non-ring drain cadence: every 64 polls during Spin/Nap, on entry and every 8 parks in Park.
+    assert!(!should_drain_non_ring_idle(1, IdleAction::Spin, spin));
+    assert!(should_drain_non_ring_idle(64, IdleAction::Spin, spin));
+    assert!(should_drain_non_ring_idle(spin, IdleAction::Spin, spin));
+    assert!(should_drain_non_ring_idle(spin + 1, IdleAction::Park, spin));
+    assert!(!should_drain_non_ring_idle(
+        spin + 2,
+        IdleAction::Park,
+        spin
+    ));
+    assert!(!should_drain_non_ring_idle(
+        spin + 7,
+        IdleAction::Park,
+        spin
+    ));
+    assert!(should_drain_non_ring_idle(spin + 8, IdleAction::Park, spin));
+    assert!(should_drain_non_ring_idle(
+        spin + 16,
+        IdleAction::Park,
+        spin
+    ));
+    assert!(!should_drain_non_ring_idle(
+        spin + park + 1,
+        IdleAction::Nap,
+        spin
+    ));
+    assert!(should_drain_non_ring_idle(
+        spin + park + 64,
+        IdleAction::Nap,
+        spin
+    ));
+}
+
+#[test]
+fn build_rdma_write_chain_initializes_only_active_slots_and_checks_bounds() {
+    fn filled_sentinel<T: Copy, const N: usize>(byte: u8) -> [MaybeUninit<T>; N] {
+        let mut arr = [MaybeUninit::<T>::uninit(); N];
+        unsafe {
+            std::ptr::write_bytes(
+                arr.as_mut_ptr().cast::<u8>(),
+                byte,
+                std::mem::size_of_val(&arr),
+            );
+        }
+        arr
+    }
+
+    fn slot_all_byte<T>(slot: &MaybeUninit<T>, byte: u8) -> bool {
+        let bytes = unsafe {
+            std::slice::from_raw_parts(slot.as_ptr().cast::<u8>(), std::mem::size_of::<T>())
+        };
+        bytes.iter().all(|&b| b == byte)
+    }
+
+    let op_template = |wr_id: u64, length: u32, inline: bool, signaled: bool| RdmaWriteOp {
+        wr_id,
+        local_addr: 0x1000 + wr_id * 0x100,
+        length,
+        lkey: (wr_id as u32) + 10,
+        remote_addr: 0x2000 + wr_id * 0x100,
+        rkey: (wr_id as u32) + 20,
+        inline,
+        signaled,
+    };
+
+    // Out-of-bounds chain lengths fail closed with EINVAL.
+    let mut sges = filled_sentinel::<IbvSge, 3>(0xA5);
+    let mut wrs = filled_sentinel::<IbvSendWr, 3>(0xA5);
+    assert_eq!(
+        build_rdma_write_chain(&[], &mut sges, &mut wrs),
+        Err(libc::EINVAL)
+    );
+    let four = [
+        op_template(1, 64, false, false),
+        op_template(2, 64, false, false),
+        op_template(3, 64, false, false),
+        op_template(4, 64, false, true),
+    ];
+    assert_eq!(
+        build_rdma_write_chain(&four, &mut sges, &mut wrs),
+        Err(libc::EINVAL)
+    );
+
+    // 1-WR zero-byte signaled flush: only wrs[0] is written; all sges and wrs[1..3] stay untouched.
+    let mut sges = filled_sentinel::<IbvSge, 3>(0xA5);
+    let mut wrs = filled_sentinel::<IbvSendWr, 3>(0xA5);
+    let ops1 = [op_template(7, 0, false, true)];
+    let head = build_rdma_write_chain(&ops1, &mut sges, &mut wrs).unwrap();
+    assert_eq!(head, wrs.as_mut_ptr().cast::<IbvSendWr>());
+    let wr0 = unsafe { wrs[0].assume_init_ref() };
+    assert_eq!(wr0.wr_id, 7);
+    assert!(wr0.next.is_null());
+    assert!(wr0.sg_list.is_null());
+    assert_eq!(wr0.num_sge, 0);
+    assert_eq!(wr0.opcode, IBV_WR_RDMA_WRITE);
+    assert_eq!(wr0.send_flags, IBV_SEND_SIGNALED);
+    assert_eq!(wr0.imm_data, 0);
+    assert_eq!(wr0.rdma.remote_addr, ops1[0].remote_addr);
+    assert_eq!(wr0.rdma.rkey, ops1[0].rkey);
+    assert_eq!(wr0.rdma._pad, 0);
+    assert_eq!(wr0._union_tail, [0; 9]);
+    assert!(slot_all_byte(&sges[0], 0xA5));
+    assert!(slot_all_byte(&sges[1], 0xA5));
+    assert!(slot_all_byte(&sges[2], 0xA5));
+    assert!(slot_all_byte(&wrs[1], 0xA5));
+    assert!(slot_all_byte(&wrs[2], 0xA5));
+
+    // 2-WR chain (data + inline signaled flag): wrs[2] and sges[2] stay untouched.
+    let mut sges = filled_sentinel::<IbvSge, 3>(0xA5);
+    let mut wrs = filled_sentinel::<IbvSendWr, 3>(0xA5);
+    let ops2 = [
+        op_template(1, 512, false, false),
+        op_template(2, 8, true, true),
+    ];
+    let head = build_rdma_write_chain(&ops2, &mut sges, &mut wrs).unwrap();
+    let wr_base = wrs.as_ptr().cast::<IbvSendWr>().cast_mut();
+    let sge_base = sges.as_ptr().cast::<IbvSge>().cast_mut();
+    assert_eq!(head, wr_base);
+    let wr0 = unsafe { wrs[0].assume_init_ref() };
+    let wr1 = unsafe { wrs[1].assume_init_ref() };
+    assert_eq!(wr0.next, unsafe { wr_base.add(1) });
+    assert_eq!(wr0.sg_list, sge_base);
+    assert_eq!(wr0.num_sge, 1);
+    assert_eq!(wr0.send_flags, 0);
+    assert_eq!(wr1.next, std::ptr::null_mut());
+    assert_eq!(wr1.sg_list, unsafe { sge_base.add(1) });
+    assert_eq!(wr1.num_sge, 1);
+    assert_eq!(wr1.send_flags, IBV_SEND_INLINE | IBV_SEND_SIGNALED);
+    let sge0 = unsafe { sges[0].assume_init_ref() };
+    let sge1 = unsafe { sges[1].assume_init_ref() };
+    assert_eq!(
+        (sge0.addr, sge0.length, sge0.lkey),
+        (ops2[0].local_addr, 512, ops2[0].lkey)
+    );
+    assert_eq!(
+        (sge1.addr, sge1.length, sge1.lkey),
+        (ops2[1].local_addr, 8, ops2[1].lkey)
+    );
+    assert!(slot_all_byte(&sges[2], 0xA5));
+    assert!(slot_all_byte(&wrs[2], 0xA5));
+
+    // 3-WR chain links wr0 -> wr1 -> wr2 -> null.
+    let mut sges = filled_sentinel::<IbvSge, 3>(0xA5);
+    let mut wrs = filled_sentinel::<IbvSendWr, 3>(0xA5);
+    let ops3 = [
+        op_template(10, 256, false, false),
+        op_template(11, 256, false, false),
+        op_template(12, 8, true, true),
+    ];
+    let head = build_rdma_write_chain(&ops3, &mut sges, &mut wrs).unwrap();
+    let base = wrs.as_mut_ptr().cast::<IbvSendWr>();
+    assert_eq!(head, base);
+    unsafe {
+        assert_eq!(wrs[0].assume_init_ref().next, base.add(1));
+        assert_eq!(wrs[1].assume_init_ref().next, base.add(2));
+        assert!(wrs[2].assume_init_ref().next.is_null());
+    }
+}
+
+#[test]
+fn decode_raw_wc_reads_only_valid_fields_without_full_init() {
+    // Success CQE: `vendor_err` and `_rest` remain uninitialized/sentinel; decoder normalizes
+    // `vendor_err` to 0 and reads only `wr_id` and `status`.
+    let mut ok_slot = MaybeUninit::<IbvWc>::uninit();
+    unsafe {
+        std::ptr::write_bytes(
+            ok_slot.as_mut_ptr().cast::<u8>(),
+            0xCC,
+            std::mem::size_of::<IbvWc>(),
+        );
+        let ptr = ok_slot.as_mut_ptr();
+        std::ptr::addr_of_mut!((*ptr).wr_id).write(0x1234_5678);
+        std::ptr::addr_of_mut!((*ptr).status).write(IBV_WC_SUCCESS);
+    }
+    let ok_wc = unsafe { decode_raw_wc(&ok_slot) };
+    assert_eq!(ok_wc.wr_id, 0x1234_5678);
+    assert_eq!(ok_wc.status, IBV_WC_SUCCESS);
+    assert_eq!(ok_wc.vendor_err, 0);
+
+    // Error CQE: `wr_id`, `status`, and `vendor_err` are initialized while `_rest` stays sentinel.
+    let mut err_slot = MaybeUninit::<IbvWc>::uninit();
+    unsafe {
+        std::ptr::write_bytes(
+            err_slot.as_mut_ptr().cast::<u8>(),
+            0xDD,
+            std::mem::size_of::<IbvWc>(),
+        );
+        let ptr = err_slot.as_mut_ptr();
+        std::ptr::addr_of_mut!((*ptr).wr_id).write(0xDEAD_BEEF);
+        std::ptr::addr_of_mut!((*ptr).status).write(12);
+        std::ptr::addr_of_mut!((*ptr).vendor_err).write(0x81);
+    }
+    let err_wc = unsafe { decode_raw_wc(&err_slot) };
+    assert_eq!(err_wc.wr_id, 0xDEAD_BEEF);
+    assert_eq!(err_wc.status, 12);
+    assert_eq!(err_wc.vendor_err, 0x81);
+}
+
+#[test]
+fn batched_stats_publish_on_op_completion_idle_drain_and_pause_and_drain() {
+    // 1. Op completion + idle drain: 3 ranks on 1 rail with `hold_completions = true` posts 2
+    //    peer writes to the single CQ per rank; `post_op`'s final `drain_all()` can release at
+    //    most 1 completion, so the 2nd completion must drain and publish while the proxy is idle.
+    let cluster = MockCluster::new(3, 1, 4096, 0, 0, None, None, None, true);
+    let nbytes = 1024u32;
+    for r in 0..3 {
+        cluster
+            .ctrl_word(r, CTRL_SLOT_NBYTES + 1)
+            .store(nbytes, Ordering::Relaxed);
+        cluster
+            .ctrl_word(r, CTRL_SLOT_KIND + 1)
+            .store(KIND_ONESHOT, Ordering::Relaxed);
+        cluster.ctrl_word(r, CTRL_SEQ).store(1, Ordering::Release);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for p in &cluster.proxies {
+        while p.last_seq() < 1 && !p.failed() {
+            assert!(Instant::now() < deadline, "oneshot op did not dispatch");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!p.failed(), "{}", p.error());
+        // Release-Acquire on `last_seq()` makes `ops_posted` and `hca_bytes_posted` visible immediately.
+        assert_eq!(p.stat(0), 1);
+        assert_eq!(p.hca_stat(0, 1), 2 * nbytes as u64);
+    }
+    // Wait for the remaining completion on HCA 0 to drain and publish while the proxy stays idle.
+    // Idle stats are independent Relaxed counters, so poll until both global and per-HCA agree.
+    for p in &cluster.proxies {
+        while (p.stat(1) < 2 || p.hca_stat(0, 0) < 2) && !p.failed() {
+            assert!(
+                Instant::now() < deadline,
+                "idle completions did not publish (writes_completed={}, hca0={})",
+                p.stat(1),
+                p.hca_stat(0, 0)
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(p.stat(1), 2);
+        assert_eq!(p.hca_stat(0, 0), 2);
+    }
+    drop(cluster);
+
+    // 2. pause_and_drain: unsignaled ring2 WRs generate flush completions only inside pause_and_drain;
+    //    their completion counts must be published before pause_and_drain returns.
+    let ring = MockCluster::new(4, 2, 4096, 8192, 0, Some(false), None, None, true);
+    for seq in 1..=2u32 {
+        let kind = if seq == 1 {
+            KIND_RING2_STEP1
+        } else {
+            KIND_RING2_STEP2
+        };
+        let slot = (seq & 1) as usize;
+        for r in 0..4 {
+            ring.ctrl_word(r, CTRL_SLOT_NBYTES + slot)
+                .store(512, Ordering::Relaxed);
+            ring.ctrl_word(r, CTRL_SLOT_KIND + slot)
+                .store(kind, Ordering::Relaxed);
+            ring.ctrl_word(r, CTRL_SEQ).store(seq, Ordering::Release);
+        }
+        for p in &ring.proxies {
+            while p.last_seq() < seq as u64 && !p.failed() {
+                assert!(Instant::now() < deadline, "ring2 op {seq} did not dispatch");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!p.failed(), "{}", p.error());
+        }
+    }
+    // Ring2 signals on ring2_unsignaled == 0 (op 1: 2 neighbors * 2 rails = 4 completions) and
+    // leaves op 2 unsignaled; pause_and_drain flushes 4 more signaled writes for 8 total.
+    for p in &ring.proxies {
+        assert_eq!(p.stat(0), 2);
+        assert!(
+            p.stat(1) <= 4,
+            "expected at most 4 pre-flush completions, got {}",
+            p.stat(1)
+        );
+    }
+    std::thread::scope(|s| {
+        for p in &ring.proxies {
+            s.spawn(move || p.pause_and_drain().unwrap());
+        }
+    });
+    for p in &ring.proxies {
+        assert_eq!(p.stat(1), 8);
+        assert_eq!(p.hca_stat(0, 0) + p.hca_stat(1, 0), 8);
     }
 }
 
@@ -2909,4 +3378,100 @@ mod wfet_wait {
             );
         }
     }
+}
+
+#[test]
+fn pipe_op_release_publishes_stats_before_ctrl_pipe_done() {
+    let relay_plans = vec![
+        vec![-1, -1, -1, 2, -1, -1, 1, -1],
+        vec![-1, -1, 3, -1, -1, -1, -1, 0],
+        vec![-1, 0, -1, -1, 3, -1, -1, -1],
+        vec![1, -1, -1, -1, -1, 2, -1, -1],
+    ];
+    let cluster = MockCluster::new(4, 2, 4096, 8192, 0, None, None, Some(&relay_plans), false);
+    let seq = 1u32;
+    let slot = (seq & 1) as usize;
+    let nbytes = 4096u32;
+    let chunk_packs = 32u32;
+    let chunks = 2u32;
+
+    for r in 0..4 {
+        let ps_off = cluster.layout.pipe_send_off as usize;
+        for i in 0..(nbytes as usize) {
+            unsafe {
+                *cluster.regions[r].as_ptr().add(ps_off + i).cast_mut() =
+                    ((r * 31 + i) & 0xff) as u8;
+            }
+        }
+        cluster
+            .ctrl_word(r, CTRL_SLOT_NBYTES + slot)
+            .store(nbytes, Ordering::Relaxed);
+        cluster
+            .ctrl_word(r, CTRL_SLOT_KIND + slot)
+            .store(KIND_GATHER_SHARDS, Ordering::Relaxed);
+        cluster
+            .ctrl_word(r, CTRL_SLOT_CHUNK_PACKS + slot)
+            .store(chunk_packs, Ordering::Relaxed);
+        cluster
+            .ctrl_word(r, CTRL_SLOT_CHUNKS + slot)
+            .store(chunks, Ordering::Relaxed);
+        for c in 0..chunks as usize {
+            cluster
+                .ctrl_word(r, CTRL_READY_AG + c)
+                .store(seq, Ordering::Release);
+        }
+        cluster.ctrl_word(r, CTRL_SEQ).store(seq, Ordering::Release);
+    }
+
+    // Synchronize solely on CTRL_PIPE_DONE (matching GPU kernel completion barrier) and verify
+    // batched counters are already visible before run_loop updates last_seq.
+    for r in 0..4 {
+        cluster.wait_u32(
+            cluster.ctrl_word(r, CTRL_PIPE_DONE),
+            seq,
+            &format!("pipe_done rank={r}"),
+        );
+        assert!(
+            cluster.proxies[r].stat(0) >= 1,
+            "rank {r}: ops_posted not published before CTRL_PIPE_DONE"
+        );
+        assert!(
+            cluster.proxies[r].stat(1) > 0,
+            "rank {r}: writes_completed not published before CTRL_PIPE_DONE"
+        );
+        let hca_total: u64 = (0..2).map(|h| cluster.proxies[r].hca_stat(h, 0)).sum();
+        assert!(
+            hca_total > 0,
+            "rank {r}: per-HCA writes_completed not published before CTRL_PIPE_DONE"
+        );
+    }
+    let relayed: u64 = cluster.proxies.iter().map(|p| p.stat(5)).sum();
+    assert!(
+        relayed > 0,
+        "relay_forwarded not published before CTRL_PIPE_DONE"
+    );
+    // Also verify stat(2) Acquire sees the completed sequence once run_loop advances last_seq.
+    for r in 0..4 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while cluster.proxies[r].stat(2) < u64::from(seq) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "rank {r}: stat(2) did not observe seq {seq}"
+            );
+            std::thread::yield_now();
+        }
+    }
+}
+
+#[test]
+fn stall_cadence_skips_first_iteration_and_publishes_at_64() {
+    let mut stalled = 0u64;
+    let mut publish_iters = Vec::new();
+    for iter in 0..130u64 {
+        if super::engine::should_publish_on_stall(&mut stalled) {
+            publish_iters.push(iter);
+        }
+    }
+    assert_eq!(publish_iters, vec![63, 127]);
+    assert_eq!(stalled, 130);
 }

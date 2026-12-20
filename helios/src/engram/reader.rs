@@ -313,10 +313,23 @@ pub(crate) struct Resident {
 struct ResidentMapping {
     address: usize,
     nbytes: usize,
+    #[cfg(target_os = "linux")]
+    hugetlb: bool,
 }
 
 #[cfg(unix)]
 impl ResidentMapping {
+    fn is_hugetlb(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.hugetlb
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
     #[cfg(target_os = "linux")]
     fn open_readonly_view(file: &File) -> std::io::Result<File> {
         File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))
@@ -377,7 +390,12 @@ impl ResidentMapping {
             }
             format!("map resident embedding table: {error}")
         })?;
-        let mapping = Self { address, nbytes };
+        let mapping = Self {
+            address,
+            nbytes,
+            #[cfg(target_os = "linux")]
+            hugetlb: false,
+        };
         // The advice has to reach the read-only remap too: `MADV_POPULATE_READ`
         // below builds that remap's page tables, and without the hint here the
         // population is served by 4 KiB PTEs and the 2 MiB pages are never used.
@@ -399,13 +417,30 @@ impl ResidentMapping {
         Ok(mapping)
     }
 
-    /// Process-private anonymous memory of `nbytes`, applying the requested `thp` advice.
-    /// Avoids memfd shmem page-fault lock contention across parallel reader threads during
-    /// single-process loading while preserving host-probed THP policy.
+    /// Process-private anonymous memory of `nbytes`, applying explicit 2 MiB `MAP_HUGETLB`
+    /// backing when opted in via `FLARE_HOST_HUGETLB=1` and supported by the host driver, or
+    /// otherwise falling back to standard anonymous memory with the requested `thp` advice.
+    #[cfg(test)]
     fn anonymous(nbytes: usize, thp: ThpAdvice) -> Result<Self> {
+        Self::anonymous_with_hugetlb(nbytes, thp, crate::os::host_hugetlb_enabled())
+    }
+
+    fn anonymous_with_hugetlb(nbytes: usize, thp: ThpAdvice, use_hugetlb: bool) -> Result<Self> {
         if nbytes == 0 {
             return Err("map private embedding table: mapping length must be non-zero".into());
         }
+        #[cfg(target_os = "linux")]
+        if use_hugetlb
+            && let Some((address, rounded)) = crate::os::try_map_hugetlb_2mb(nbytes)
+        {
+            return Ok(Self {
+                address,
+                nbytes: rounded,
+                hugetlb: true,
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = use_hugetlb;
         let nbytes = nbytes
             .checked_next_multiple_of(crate::os::page_size())
             .ok_or("map private embedding table: size overflows host range")?;
@@ -429,6 +464,8 @@ impl ResidentMapping {
         let mapping = Self {
             address: address as usize,
             nbytes,
+            #[cfg(target_os = "linux")]
+            hugetlb: false,
         };
         mapping.apply_thp_advice(thp)?;
         Ok(mapping)
@@ -482,7 +519,7 @@ impl ResidentMapping {
 #[cfg(unix)]
 impl Drop for ResidentMapping {
     fn drop(&mut self) {
-        unsafe { libc::munmap(self.address as *mut libc::c_void, self.nbytes) };
+        unsafe { crate::os::unmap_host(self.address, self.nbytes) };
     }
 }
 
@@ -577,6 +614,7 @@ pub(super) enum SealPolicy {
 
 impl Resident {
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn load_plane_cancel(
         files: &[Arc<File>],
         plane: &Plane,
@@ -587,6 +625,34 @@ impl Resident {
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
         #[cfg(target_os = "linux")] sharing: Option<&super::SharedResident>,
+    ) -> Result<Self> {
+        Self::load_plane_cancel_on_node(
+            files,
+            plane,
+            thp,
+            readers,
+            budget,
+            progress_phase,
+            progress_bytes,
+            cancel,
+            #[cfg(target_os = "linux")]
+            sharing,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn load_plane_cancel_on_node(
+        files: &[Arc<File>],
+        plane: &Plane,
+        thp: ThpAdvice,
+        readers: usize,
+        budget: Option<&LoaderBudget>,
+        progress_phase: Option<&Phase>,
+        progress_bytes: Option<&std::sync::atomic::AtomicU64>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        #[cfg(target_os = "linux")] sharing: Option<&super::SharedResident>,
+        numa_node: Option<u32>,
     ) -> Result<Self> {
         let readers = readers.clamp(1, MAX_LOAD_READERS);
         let fill = |address: usize, extent: usize, required: usize| -> Result<()> {
@@ -602,6 +668,7 @@ impl Resident {
                     progress_phase,
                     progress_bytes,
                     cancel,
+                    numa_node,
                 )
             } else {
                 Self::read_multi_segment(
@@ -613,6 +680,7 @@ impl Resident {
                     progress_phase,
                     progress_bytes,
                     cancel,
+                    numa_node,
                 )
             }
         };
@@ -622,7 +690,7 @@ impl Resident {
                 files, plane, thp, progress_phase, progress_bytes, cancel, sharing, fill,
             );
         }
-        Self::initialize_private(plane, thp, fill)
+        Self::initialize_private_on_node(plane, thp, numa_node, fill)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -635,6 +703,7 @@ impl Resident {
         progress_phase: Option<&Phase>,
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
+        numa_node: Option<u32>,
     ) -> Result<()> {
         let readers = readers.clamp(1, MAX_LOAD_READERS);
         let mut destination = 0usize;
@@ -714,6 +783,10 @@ impl Resident {
                             std::thread::Builder::new()
                                 .name(format!("flare-table-loader-{reader}"))
                                 .spawn_scoped(scope, move || {
+                                    crate::numa::pin_current_thread(
+                                        numa_node,
+                                        "flare-table-loader",
+                                    );
                                     // Store cancellation the moment a worker fails or
                                     // panics so neither the sibling workers nor the
                                     // other plane wait for an in-order join to learn
@@ -796,6 +869,7 @@ impl Resident {
                 None,
                 None,
                 None,
+                None,
             )
         })
     }
@@ -812,6 +886,7 @@ impl Resident {
         progress_phase: Option<&Phase>,
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
+        numa_node: Option<u32>,
     ) -> Result<()> {
         let skip = (seg_offset % BLOCK as u64) as usize;
         let offset = seg_offset - skip as u64;
@@ -860,6 +935,7 @@ impl Resident {
                     std::thread::Builder::new()
                         .name(format!("flare-table-loader-{reader}"))
                         .spawn_scoped(scope, move || {
+                            crate::numa::pin_current_thread(numa_node, "flare-table-loader");
                             // Store cancellation the moment a worker fails or panics
                             // so neither the sibling workers nor the other plane wait
                             // for an in-order join to learn about it.
@@ -1021,13 +1097,22 @@ impl Resident {
         Self::initialize_with_backing(plane, thp, false, fill)
     }
 
-    /// Initialize a process-private resident plane backed by anonymous memory honoring `thp`.
-    fn initialize_private(
+    /// Initialize a process-private resident plane backed by anonymous memory honoring `thp`
+    /// and preferring `numa_node` when not backed by interleaved explicit 2 MiB HugeTLB pages.
+    fn initialize_private_on_node(
         plane: &Plane,
         thp: ThpAdvice,
+        numa_node: Option<u32>,
         fill: impl FnOnce(usize, usize, usize) -> Result<()>,
     ) -> Result<Self> {
-        Self::initialize_with_backing(plane, thp, true, fill)
+        Self::initialize_with_backing_and_hugetlb_on_node(
+            plane,
+            thp,
+            true,
+            crate::os::host_hugetlb_enabled(),
+            numa_node,
+            fill,
+        )
     }
 
     fn initialize_with_backing(
@@ -1036,8 +1121,44 @@ impl Resident {
         private: bool,
         fill: impl FnOnce(usize, usize, usize) -> Result<()>,
     ) -> Result<Self> {
+        Self::initialize_with_backing_and_hugetlb_on_node(
+            plane,
+            thp,
+            private,
+            crate::os::host_hugetlb_enabled(),
+            None,
+            fill,
+        )
+    }
+
+    #[cfg(test)]
+    fn initialize_with_backing_and_hugetlb(
+        plane: &Plane,
+        thp: ThpAdvice,
+        private: bool,
+        use_hugetlb: bool,
+        fill: impl FnOnce(usize, usize, usize) -> Result<()>,
+    ) -> Result<Self> {
+        Self::initialize_with_backing_and_hugetlb_on_node(
+            plane,
+            thp,
+            private,
+            use_hugetlb,
+            None,
+            fill,
+        )
+    }
+
+    fn initialize_with_backing_and_hugetlb_on_node(
+        plane: &Plane,
+        thp: ThpAdvice,
+        private: bool,
+        use_hugetlb: bool,
+        numa_node: Option<u32>,
+        fill: impl FnOnce(usize, usize, usize) -> Result<()>,
+    ) -> Result<Self> {
         #[cfg(windows)]
-        let _ = (thp, private);
+        let _ = (thp, private, use_hugetlb, numa_node);
         let skip = plane.resident_skip();
         let required = skip
             .checked_add(plane.nbytes)
@@ -1045,7 +1166,7 @@ impl Resident {
         let extent = plane.resident_bytes()?;
         #[cfg(unix)]
         let (storage, backing) = if private {
-            (ResidentMapping::anonymous(extent, thp)?, None)
+            (ResidentMapping::anonymous_with_hugetlb(extent, thp, use_hugetlb)?, None)
         } else {
             let backing = Self::create_backing(extent)?;
             let storage = ResidentMapping::new(&backing, extent, true, thp)?;
@@ -1053,6 +1174,12 @@ impl Resident {
         };
         #[cfg(unix)]
         let address = storage.address;
+        // Preserve `MPOL_INTERLEAVE` on explicit 2 MiB HugeTLB mappings created by
+        // `try_map_hugetlb_2mb`; bind standard anonymous/memfd mappings to `numa_node`.
+        #[cfg(unix)]
+        if !storage.is_hugetlb() {
+            crate::numa::bind_memory_preferred(address, extent, numa_node);
+        }
         #[cfg(windows)]
         let storage = Aligned::new(extent)?;
         #[cfg(windows)]
@@ -1061,7 +1188,11 @@ impl Resident {
         #[cfg(unix)]
         match backing {
             None => {
-                storage.make_read_only()?;
+                // Keep explicit 2 MiB MAP_HUGETLB VMAs writable: NVIDIA cuMemHostRegister_v2
+                // pins user pages with FOLL_WRITE and fails on read-only VMAs.
+                if !storage.is_hugetlb() {
+                    storage.make_read_only()?;
+                }
                 Ok(Self {
                     #[cfg(target_os = "linux")]
                     publication: None,
@@ -1534,6 +1665,7 @@ pub(crate) struct DiskReader {
     batch_groups: Vec<(usize, usize)>,
     batch_scratch: Vec<u8>,
     stats: Arc<Stats>,
+    numa_node: Option<u32>,
 }
 
 // Accumulate locally so timing does not add atomic operations to each completion.
@@ -1578,6 +1710,7 @@ impl DiskReader {
             batch_groups: Vec::new(),
             batch_scratch: Vec::new(),
             stats,
+            numa_node: None,
         }
     }
 
@@ -1617,6 +1750,7 @@ impl DiskReader {
             batch_groups: Vec::new(),
             batch_scratch: Vec::new(),
             stats,
+            numa_node: None,
         })
     }
 
@@ -1697,6 +1831,7 @@ impl DiskReader {
                         ids,
                         &mut output[base..],
                         default_gather_threads(),
+                        self.numa_node,
                         priority,
                         preemptible,
                     );
@@ -1762,6 +1897,7 @@ impl DiskReader {
             if let Some((active_lanes, chunk)) = lane_fanout(self.reads.len(), self.lanes.len()) {
                 let fragments = &self.fragments;
                 let stats = &self.stats;
+                let numa_node = self.numa_node;
                 std::thread::scope(|scope| {
                     let (local, helpers) = self.lanes[..active_lanes].split_first_mut().unwrap();
                     let mut jobs = self.reads.chunks(chunk);
@@ -1772,7 +1908,12 @@ impl DiskReader {
                             std::thread::Builder::new()
                                 .name(format!("flare-table-io-{}", index + 1))
                                 .spawn_scoped(scope, move || {
-                                    crate::os::unpin_current_thread();
+                                    if !crate::numa::pin_current_thread(
+                                        numa_node,
+                                        "flare-table-io",
+                                    ) {
+                                        crate::os::unpin_current_thread();
+                                    }
                                     lane.gather(reads, fragments, output, stats)
                                 })
                                 .map_err(|e| format!("start embedding read worker: {e}"))?,
@@ -1926,8 +2067,11 @@ fn for_each_prefetched_hit(
     }
 }
 
-fn run_parallel_hit_copy<F>(hits: &[(usize, usize, usize)], copy_slice: F)
-where
+fn run_parallel_hit_copy<F>(
+    hits: &[(usize, usize, usize)],
+    numa_node: Option<u32>,
+    copy_slice: F,
+) where
     F: Fn(&[(usize, usize, usize)]) + Sync,
 {
     let threads = gather_thread_count(hits.len());
@@ -1943,7 +2087,9 @@ where
         for part in parts {
             if std::thread::Builder::new()
                 .spawn_scoped(scope, move || {
-                    crate::os::unpin_current_thread();
+                    if !crate::numa::pin_current_thread(numa_node, "flare-engram-cache-gather") {
+                        crate::os::unpin_current_thread();
+                    }
                     copy_slice(part);
                 })
                 .is_err()
@@ -1962,11 +2108,12 @@ fn copy_cached_hits(
     weights: usize,
     scales: usize,
     total_rows: usize,
+    numa_node: Option<u32>,
 ) {
     let scale_base = total_rows * weights;
     let output_base = output.as_mut_ptr() as usize;
     let row_bytes = weights + scales;
-    run_parallel_hit_copy(hits, |slice| {
+    run_parallel_hit_copy(hits, numa_node, |slice| {
         for_each_prefetched_hit(slice, row_bytes, |row, begin, end| {
             for &(_, target) in &requests[begin..end] {
                 // SAFETY: Request groups partition `requests` by unique row ID, so each
@@ -2006,9 +2153,10 @@ unsafe fn copy_cached_hits_lanes(
     destinations: [(usize, Option<usize>); MAX_COALESCED_LANES],
     weights: usize,
     scales: usize,
+    numa_node: Option<u32>,
 ) {
     let row_bytes = weights + scales;
-    run_parallel_hit_copy(hits, |slice| {
+    run_parallel_hit_copy(hits, numa_node, |slice| {
         for_each_prefetched_hit(slice, row_bytes, |cached_row, begin, end| {
             let weights_row = &cached_row[..weights];
             let scales_row = &cached_row[weights..];
@@ -2216,6 +2364,7 @@ impl CachedReader {
             weights,
             scales,
             ids.len(),
+            self.disk.numa_node,
         );
         self.disk.stats.hits.fetch_add(hits, Ordering::Relaxed);
         self.disk
@@ -2345,6 +2494,7 @@ impl CachedReader {
                 destinations,
                 weights,
                 scales,
+                self.disk.numa_node,
             );
         }
         self.disk.stats.hits.fetch_add(hits, Ordering::Relaxed);
@@ -2659,10 +2809,34 @@ impl Drop for GatherPool {
 impl GatherPool {
     fn global() -> &'static Self {
         static POOL: std::sync::OnceLock<GatherPool> = std::sync::OnceLock::new();
-        POOL.get_or_init(|| Self::new_with_workers(default_gather_threads().saturating_sub(1)))
+        POOL.get_or_init(|| {
+            Self::new_with_workers(default_gather_threads().saturating_sub(1), None)
+        })
     }
 
-    fn new_with_workers(workers: usize) -> Self {
+    fn for_node(numa_node: Option<u32>) -> &'static Self {
+        #[cfg(target_os = "linux")]
+        if let Some(node) = numa_node
+            && let Some(slot) = {
+                static NODE_POOLS: [std::sync::OnceLock<GatherPool>; 16] =
+                    [const { std::sync::OnceLock::new() }; 16];
+                NODE_POOLS.get(node as usize)
+            }
+            && crate::numa::is_strict_numa_subset(node)
+        {
+            return slot.get_or_init(|| {
+                let workers = crate::numa::domain_cpu_count(Some(node))
+                    .clamp(1, MAX_GATHER_THREADS)
+                    .saturating_sub(1);
+                Self::new_with_workers(workers, Some(node))
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = numa_node;
+        Self::global()
+    }
+
+    fn new_with_workers(workers: usize, numa_node: Option<u32>) -> Self {
         let shared = Arc::new(GatherShared {
             job: std::sync::Mutex::new(GatherJob {
                 data: std::ptr::null(),
@@ -2688,9 +2862,14 @@ impl GatherPool {
             let worker_id = handles.len();
             let s = shared.clone();
             if let Ok(handle) = std::thread::Builder::new()
-                .name(format!("flare-gather-{}", worker_id + 1))
+                .name(match numa_node {
+                    Some(node) => format!("flare-gather-n{node}-{}", worker_id + 1),
+                    None => format!("flare-gather-{}", worker_id + 1),
+                })
                 .spawn(move || {
-                    crate::os::unpin_current_thread();
+                    if !crate::numa::pin_current_thread(numa_node, "flare-gather") {
+                        crate::os::unpin_current_thread();
+                    }
                     let mut seen = 0u64;
                     loop {
                         let (
@@ -3106,12 +3285,14 @@ fn gather_resident_slice(data: &[u8], row_bytes: usize, ids: &[i64], output: &mu
     copy_rows(data, row_bytes, ids, output);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn gather_resident_with_priority(
     data: &Resident,
     row_bytes: usize,
     ids: &[i64],
     output: &mut [u8],
     max_threads: usize,
+    numa_node: Option<u32>,
     priority: GatherPriority,
     preemptible: bool,
 ) {
@@ -3119,7 +3300,8 @@ fn gather_resident_with_priority(
     let output = &mut output[..ids.len() * row_bytes];
     let threads = gather_threads(output.len(), max_threads);
     if threads > 1 {
-        GatherPool::global().run(data, row_bytes, ids, output, threads, priority, preemptible);
+        GatherPool::for_node(numa_node)
+            .run(data, row_bytes, ids, output, threads, priority, preemptible);
         return;
     }
     copy_rows(data, row_bytes, ids, output);
@@ -3135,12 +3317,13 @@ fn gather_resident_pair_slices(
     out_weights: &mut [u8],
     out_scales: &mut [u8],
     max_threads: usize,
+    numa_node: Option<u32>,
     priority: GatherPriority,
     preemptible: bool,
 ) {
     let threads = gather_threads(out_weights.len() + out_scales.len(), max_threads);
     if threads > 1 {
-        GatherPool::global().run_fused(
+        GatherPool::for_node(numa_node).run_fused(
             weights.bytes(),
             weight_row_bytes,
             scales.bytes(),
@@ -3174,6 +3357,7 @@ fn gather_resident_pair(
     ids: &[i64],
     output: &mut [u8],
     max_threads: usize,
+    numa_node: Option<u32>,
     priority: GatherPriority,
     preemptible: bool,
 ) {
@@ -3190,6 +3374,7 @@ fn gather_resident_pair(
         out_weights,
         out_scales,
         max_threads,
+        numa_node,
         priority,
         preemptible,
     );
@@ -3229,6 +3414,7 @@ pub(crate) struct Reader {
     data: Data,
     stats: Arc<Stats>,
     gather_threads: usize,
+    numa_node: Option<u32>,
     priority_layer: u32,
     preemptible: bool,
 }
@@ -3284,6 +3470,7 @@ impl Reader {
             None,
             #[cfg(target_os = "linux")]
             None,
+            None,
         )
     }
 
@@ -3318,9 +3505,11 @@ impl Reader {
             None,
             #[cfg(target_os = "linux")]
             None,
+            None,
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn from_files_with_progress_cancel(
         files: &[Arc<File>],
@@ -3338,6 +3527,46 @@ impl Reader {
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
         #[cfg(target_os = "linux")] sharing: Option<&super::SharedResident>,
+    ) -> Result<Self> {
+        Self::from_files_with_progress_cancel_on_node(
+            files,
+            planes,
+            resident,
+            row_cache,
+            max_rows,
+            stats,
+            workers,
+            resident_scales,
+            thp,
+            load_readers,
+            budget,
+            progress_phase,
+            progress_bytes,
+            cancel,
+            #[cfg(target_os = "linux")]
+            sharing,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_files_with_progress_cancel_on_node(
+        files: &[Arc<File>],
+        planes: &Planes,
+        resident: bool,
+        row_cache: RowCacheInit,
+        max_rows: usize,
+        stats: Arc<Stats>,
+        workers: usize,
+        resident_scales: bool,
+        thp: ThpAdvice,
+        load_readers: usize,
+        budget: Option<&LoaderBudget>,
+        progress_phase: Option<&Phase>,
+        progress_bytes: Option<&std::sync::atomic::AtomicU64>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        #[cfg(target_os = "linux")] sharing: Option<&super::SharedResident>,
+        numa_node: Option<u32>,
     ) -> Result<Self> {
         Self::from_files_impl(
             files,
@@ -3357,6 +3586,7 @@ impl Reader {
             cancel,
             #[cfg(target_os = "linux")]
             sharing,
+            numa_node,
         )
     }
 
@@ -3378,6 +3608,7 @@ impl Reader {
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
         #[cfg(target_os = "linux")] sharing: Option<&super::SharedResident>,
+        numa_node: Option<u32>,
     ) -> Result<Self> {
         if resident && !matches!(row_cache, RowCacheInit::Disabled) {
             return Err("embedding row cache requires disk table storage".into());
@@ -3400,7 +3631,7 @@ impl Reader {
                 let first_failure = std::sync::OnceLock::new();
                 let load_plane = |plane: &Plane, name| {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        Resident::load_plane_cancel(
+                        Resident::load_plane_cancel_on_node(
                             files,
                             plane,
                             thp,
@@ -3411,6 +3642,7 @@ impl Reader {
                             Some(cancel),
                             #[cfg(target_os = "linux")]
                             sharing,
+                            numa_node,
                         )
                     }))
                     .unwrap_or_else(|_| {
@@ -3425,7 +3657,10 @@ impl Reader {
                 let (weights, scales) = std::thread::scope(|scope| -> Result<_> {
                     let scale_handle = std::thread::Builder::new()
                         .name("flare-table-scales".into())
-                        .spawn_scoped(scope, || load_plane(scale_plane, "scales"))
+                        .spawn_scoped(scope, || {
+                            crate::numa::pin_current_thread(numa_node, "flare-table-scales");
+                            load_plane(scale_plane, "scales")
+                        })
                         .map_err(|e| {
                             // A spawn failure must cancel the weights plane
                             // and every sibling loader before the scope joins.
@@ -3460,7 +3695,7 @@ impl Reader {
                 })?;
                 Data::Ram(Arc::new(weights), Some(Arc::new(scales)))
             } else {
-                let weights = Resident::load_plane_cancel(
+                let weights = Resident::load_plane_cancel_on_node(
                     files,
                     &planes.weights,
                     thp,
@@ -3471,6 +3706,7 @@ impl Reader {
                     cancel,
                     #[cfg(target_os = "linux")]
                     sharing,
+                    numa_node,
                 )
                 .map_err(|error| {
                     // A weights-only table must cancel sibling tables and rank
@@ -3486,9 +3722,10 @@ impl Reader {
         } else {
             let mut disk =
                 DiskReader::from_files_with_depth(files, stats.clone(), workers, total_depth)?;
+            disk.numa_node = numa_node;
             if resident_scales {
                 if let Some(scale_plane) = &planes.scales {
-                    disk.resident_scales = Some(Resident::load_plane_cancel(
+                    disk.resident_scales = Some(Resident::load_plane_cancel_on_node(
                         files,
                         scale_plane,
                         thp,
@@ -3499,6 +3736,7 @@ impl Reader {
                         cancel,
                         #[cfg(target_os = "linux")]
                         None,
+                        numa_node,
                     )?);
                     stats.resident_scale_bytes.fetch_add(
                         scale_plane.resident_bytes()? as u64,
@@ -3524,6 +3762,7 @@ impl Reader {
             data,
             stats,
             gather_threads: default_gather_threads(),
+            numa_node,
             priority_layer: 0,
             preemptible: false,
         })
@@ -3539,6 +3778,7 @@ impl Reader {
             data,
             stats,
             gather_threads,
+            numa_node,
             priority_layer,
             preemptible,
         } = self;
@@ -3552,11 +3792,13 @@ impl Reader {
         if budget == 0 {
             return Err("embedding row cache requires a nonzero budget".into());
         }
+        let _pin = crate::numa::pin_scope(numa_node, "flare-engram-cache");
         let cached = CachedReader::new(disk, planes, budget, max_rows)?;
         Ok(Self {
             data: Data::Cached(Box::new(cached)),
             stats,
             gather_threads,
+            numa_node,
             priority_layer,
             preemptible,
         })
@@ -3564,6 +3806,16 @@ impl Reader {
 
     pub fn with_gather_threads(mut self, threads: usize) -> Self {
         self.gather_threads = threads.max(1);
+        self
+    }
+
+    pub(super) fn with_numa_node(mut self, numa_node: Option<u32>) -> Self {
+        self.numa_node = numa_node;
+        match &mut self.data {
+            Data::Disk(disk) => disk.numa_node = numa_node,
+            Data::Cached(cached) => cached.disk.numa_node = numa_node,
+            Data::Ram(_, _) => {}
+        }
         self
     }
 
@@ -3620,6 +3872,7 @@ impl Reader {
             data: Data::Ram(weights, scales),
             stats,
             gather_threads: default_gather_threads(),
+            numa_node: None,
             priority_layer: 0,
             preemptible: false,
         }
@@ -3726,6 +3979,7 @@ impl Reader {
                         ids,
                         output,
                         self.gather_threads,
+                        self.numa_node,
                         priority,
                         self.preemptible,
                     );
@@ -3736,6 +3990,7 @@ impl Reader {
                         ids,
                         output,
                         self.gather_threads,
+                        self.numa_node,
                         priority,
                         self.preemptible,
                     );
@@ -3793,6 +4048,7 @@ impl Reader {
                     out_weights,
                     out_s,
                     self.gather_threads,
+                    self.numa_node,
                     priority,
                     self.preemptible,
                 );
@@ -3804,6 +4060,7 @@ impl Reader {
                     ids,
                     out_weights,
                     self.gather_threads,
+                    self.numa_node,
                     priority,
                     self.preemptible,
                 );
@@ -3998,6 +4255,7 @@ impl Reader {
                                 out.weights,
                                 out_s,
                                 self.gather_threads,
+                                self.numa_node,
                                 priority,
                                 self.preemptible,
                             );
@@ -4009,6 +4267,7 @@ impl Reader {
                                 ids,
                                 out.weights,
                                 self.gather_threads,
+                                self.numa_node,
                                 priority,
                                 self.preemptible,
                             );
@@ -5958,6 +6217,10 @@ mod tests {
     fn anonymous_resident_mapping_rejects_zero_and_overflow_lengths() {
         assert!(ResidentMapping::anonymous(0, ThpAdvice::Default).is_err());
         assert!(ResidentMapping::anonymous(usize::MAX, ThpAdvice::Default).is_err());
+        assert!(ResidentMapping::anonymous_with_hugetlb(0, ThpAdvice::Default, true).is_err());
+        assert!(
+            ResidentMapping::anonymous_with_hugetlb(usize::MAX, ThpAdvice::Default, true).is_err()
+        );
     }
 
     fn cached_reader_without_disk(
@@ -6065,6 +6328,7 @@ mod tests {
                 weights,
                 scales,
                 total_rows,
+                None,
             );
             let scale_base = total_rows * weights;
             let mut expected_output = vec![0xA5u8; output.len()];
@@ -6145,6 +6409,7 @@ mod tests {
             gather_threads: 4,
             priority_layer: 0,
             preemptible: false,
+            numa_node: None,
         };
         if let Data::Cached(cached) = &mut reader.data {
             for id in 0..unique_rows as i64 {
@@ -6218,6 +6483,7 @@ mod tests {
             gather_threads: 4,
             priority_layer: 0,
             preemptible: false,
+            numa_node: None,
         };
         if let Data::Cached(cached) = &mut single_reader.data {
             for id in 0..unique_rows as i64 {
@@ -6290,6 +6556,7 @@ mod tests {
             gather_threads: default_gather_threads(),
             priority_layer: 0,
             preemptible: false,
+            numa_node: None,
         };
         let weights_row = vec![0x5Au8; WEIGHT_BYTES];
         let scales_row = vec![0x3Cu8; SCALE_BYTES];
@@ -6385,5 +6652,200 @@ mod tests {
             lane_median as f64 / 1e6,
             lane_median as f64 / ROWS as f64,
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_resident_hugetlb_keeps_rw_or_falls_back_cleanly() {
+        let payload: Vec<u8> = (0..8192).map(|i| ((i * 19 + 5) & 0xff) as u8).collect();
+        let plane = Plane::single(0, 0, payload.len(), 128);
+        let resident = Resident::initialize_with_backing_and_hugetlb(
+            &plane,
+            ThpAdvice::Huge,
+            true,
+            true,
+            |address, extent, _| {
+                assert!(extent >= payload.len());
+                unsafe {
+                    std::ptr::copy_nonoverlapping(payload.as_ptr(), address as *mut u8, payload.len());
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(resident.descriptor().is_none());
+        assert_eq!(resident.bytes(), payload.as_slice());
+
+        let maps = std::fs::read_to_string("/proc/self/maps").expect("read /proc/self/maps");
+        let addr = resident.storage.address;
+        let end = addr + resident.storage.nbytes;
+        let perms = maps
+            .lines()
+            .find_map(|line| {
+                let mut fields = line.split_whitespace();
+                let (s, e) = fields.next()?.split_once('-')?;
+                let vma_start = usize::from_str_radix(s, 16).ok()?;
+                let vma_end = usize::from_str_radix(e, 16).ok()?;
+                (vma_start <= addr && end <= vma_end).then(|| fields.next().unwrap_or(""))
+            })
+            .expect("resident VMA present in /proc/self/maps");
+
+        if resident.storage.is_hugetlb() {
+            assert_eq!(resident.storage.nbytes, crate::os::HUGETLB_2MB);
+            assert_eq!(addr % crate::os::HUGETLB_2MB, 0);
+            assert!(crate::os::is_hugetlb_mapping(addr));
+            assert_eq!(
+                crate::os::host_mapping_len(addr, payload.len()),
+                crate::os::HUGETLB_2MB
+            );
+            assert!(
+                perms.starts_with("rw-"),
+                "HugeTLB resident VMA must remain writable for cuMemHostRegister FOLL_WRITE, got {perms}"
+            );
+        } else {
+            assert!(!crate::os::is_hugetlb_mapping(addr));
+            assert_eq!(
+                crate::os::host_mapping_len(addr, payload.len()),
+                payload.len()
+            );
+            assert_eq!(
+                resident.storage.nbytes,
+                payload.len().next_multiple_of(crate::os::page_size())
+            );
+            assert!(
+                perms.starts_with("r--"),
+                "Fallback anonymous resident VMA must be read-only, got {perms}"
+            );
+        }
+
+        drop(resident);
+        assert!(
+            !crate::os::is_hugetlb_mapping(addr),
+            "ResidentMapping::drop must remove HugeTLB tracking entry before VA reuse"
+        );
+        assert_eq!(
+            crate::os::host_mapping_len(addr, payload.len()),
+            payload.len()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_resident_hugetlb_with_nonzero_skip_tracks_base_and_clears_on_drop() {
+        let payload: Vec<u8> = (0..8192).map(|i| ((i * 23 + 11) & 0xff) as u8).collect();
+        let skip = 113usize;
+        let plane = Plane::single(0, skip as u64, payload.len(), 128);
+        assert_eq!(plane.resident_skip(), skip);
+        let unrounded_extent = plane.resident_bytes().unwrap();
+        assert_ne!(unrounded_extent % crate::os::HUGETLB_2MB, 0);
+
+        let resident = Resident::initialize_with_backing_and_hugetlb(
+            &plane,
+            ThpAdvice::Huge,
+            true,
+            true,
+            |address, extent, required| {
+                assert_eq!(extent, unrounded_extent);
+                assert_eq!(required, skip + payload.len());
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        payload.as_ptr(),
+                        (address + skip) as *mut u8,
+                        payload.len(),
+                    );
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(resident.bytes(), payload.as_slice());
+
+        let base_addr = resident.storage.address;
+        if resident.storage.is_hugetlb() {
+            assert_eq!(base_addr % crate::os::HUGETLB_2MB, 0);
+            assert_eq!(resident.storage.nbytes, crate::os::HUGETLB_2MB);
+            assert!(crate::os::is_hugetlb_mapping(base_addr));
+            assert_eq!(
+                crate::os::host_mapping_len(base_addr, unrounded_extent),
+                crate::os::HUGETLB_2MB
+            );
+            assert_eq!(
+                crate::os::host_mapping_len(base_addr, payload.len()),
+                crate::os::HUGETLB_2MB
+            );
+        } else {
+            assert!(!crate::os::is_hugetlb_mapping(base_addr));
+            assert_eq!(
+                crate::os::host_mapping_len(base_addr, unrounded_extent),
+                unrounded_extent
+            );
+        }
+
+        drop(resident);
+        assert!(!crate::os::is_hugetlb_mapping(base_addr));
+        assert_eq!(
+            crate::os::host_mapping_len(base_addr, unrounded_extent),
+            unrounded_extent
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn numa_reader_loading_and_gathering_fail_soft_and_preserve_data() {
+        let rows = 512usize;
+        let row_bytes = 256usize;
+        let scale_bytes = 16usize;
+        let payload: Vec<u8> = (0..rows * (row_bytes + scale_bytes))
+            .map(|i| ((i * 29 + 3) & 0xff) as u8)
+            .collect();
+        let file_guard = TempFileGuard::new("helios-engram-numa-reader", &payload);
+        let file = Arc::new(open_file(&file_guard.0).unwrap());
+        let planes = Planes::two(
+            Plane::single(0, 0, rows * row_bytes, row_bytes),
+            Plane::single(0, (rows * row_bytes) as u64, rows * scale_bytes, scale_bytes),
+        );
+        let ids: Vec<i64> = (0..rows).map(|i| if i % 19 == 0 { -1 } else { i as i64 }).collect();
+        let mut expected = vec![0u8; rows * (row_bytes + scale_bytes)];
+        for (slot, &id) in ids.iter().enumerate() {
+            if id >= 0 {
+                let r = id as usize;
+                expected[slot * row_bytes..(slot + 1) * row_bytes]
+                    .copy_from_slice(&payload[r * row_bytes..(r + 1) * row_bytes]);
+                let s_src = rows * row_bytes + r * scale_bytes;
+                let s_dst = rows * row_bytes + slot * scale_bytes;
+                expected[s_dst..s_dst + scale_bytes]
+                    .copy_from_slice(&payload[s_src..s_src + scale_bytes]);
+            }
+        }
+        // Test None, node 0, and non-existent u32::MAX (fail-soft) across RAM and cached disk.
+        for numa_node in [None, Some(0), Some(u32::MAX)] {
+            for (resident, cache_bytes) in [(true, 0), (false, 4 << 20)] {
+                let mut reader = Reader::from_files_with_progress_cancel_on_node(
+                    std::slice::from_ref(&file),
+                    &planes,
+                    resident,
+                    RowCacheInit::from_budget(cache_bytes),
+                    ids.len(),
+                    Arc::default(),
+                    2,
+                    false,
+                    ThpAdvice::Default,
+                    2,
+                    None,
+                    None,
+                    None,
+                    None,
+                    #[cfg(target_os = "linux")]
+                    None,
+                    numa_node,
+                )
+                .unwrap()
+                .with_gather_threads(4)
+                .with_numa_node(numa_node);
+                let mut out = vec![0x5Au8; expected.len()];
+                reader.gather(&planes, &ids, &mut out).unwrap();
+                assert_eq!(out, expected);
+            }
+        }
     }
 }

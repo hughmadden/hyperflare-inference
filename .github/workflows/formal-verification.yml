@@ -46,7 +46,7 @@ jobs:
             fi
             changed="$(git diff --name-only "$before" "${{ github.sha }}")"
           fi
-          if printf '%s\n' "$changed" | grep -Eq '^(helios|selene|eos|verification/helios-lifecycle|\.github/workflows/formal-verification\.yml)(/|$)'; then
+          if printf '%s\n' "$changed" | grep -Eq '^(helios|selene|eos|verification/helios-lifecycle|verification/selene-gdsf|\.github/workflows/formal-verification\.yml)(/|$)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -99,6 +99,8 @@ jobs:
         run: curl --fail --location --retry 2 --output "$RUNNER_TEMP/tla2tools.jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
       - name: Check lifecycle model and Rust conformance
         run: python3 verification/helios-lifecycle/check.py --tlc-jar "$RUNNER_TEMP/tla2tools.jar"
+      - name: Check Selene GDSF-Clock model and Rust conformance
+        run: python3 verification/selene-gdsf/check.py --tlc-jar "$RUNNER_TEMP/tla2tools.jar"
 
   kani:
     needs: changes

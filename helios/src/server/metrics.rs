@@ -1448,6 +1448,7 @@ impl Metrics {
         for (name, kind, value) in [
             ("host_cache_background_gate_wait_nanoseconds_total", "counter", gate_stats.background_wait_ns),
             ("host_cache_background_gate_quanta_total", "counter", gate_stats.background_quanta),
+            ("host_cache_capture_payload_bytes_total", "counter", gate_stats.background_payload_bytes),
             ("host_cache_background_batch_bytes", "gauge", gate_stats.background_batch_bytes),
         ] {
             let _ = writeln!(text, "# TYPE flare_{name} {kind}\nflare_{name} {value}");
@@ -3538,6 +3539,22 @@ fn core_capacity_sizes_metrics_to_declared_draft_depth() {
         assert_eq!(metrics.draft_sources.len(), drafts);
         assert_eq!(metrics.draft_sources[drafts - 1][1].load(Ordering::Relaxed), 1);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn gated_capture_window_metrics_are_scoped_to_one_runtime() {
+    use crate::offload::{CopyEngineGate, OffloadPriority};
+    let mut metrics = Metrics::new(0, 0, 0, 16);
+    assert!(metrics.render().contains("flare_host_cache_capture_payload_bytes_total 0\n"));
+    assert!(!metrics.render().contains("flare_host_cache_capture_quanta_total"));
+    let gate = std::sync::Arc::new(CopyEngineGate::new());
+    metrics.copy_gate = Some(gate.clone());
+    gate.enter_offload_batch(OffloadPriority::Background).unwrap().complete_capture(113);
+    let text = metrics.render();
+    assert!(text.contains("flare_host_cache_background_gate_wait_nanoseconds_total 0\n"));
+    assert!(text.contains("flare_host_cache_background_gate_quanta_total 1\n"));
+    assert!(text.contains("flare_host_cache_capture_payload_bytes_total 113\n"));
 }
 
 #[cfg(test)]

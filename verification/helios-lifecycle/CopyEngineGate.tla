@@ -208,6 +208,36 @@ OffloadWakeAndEnter(before, after, prio) ==
     /\ ~OffloadMustWait(before, prio)
     /\ after = TakeOffloadLease(DecWaiting(before, prio), prio)
 
+\* The rank reports queued inbound work or detachment of its executing capture.
+BackgroundInterrupted(before, after, rankInterrupted) ==
+    /\ rankInterrupted
+    /\ ~before.poisoned
+    /\ before.bgWaiting > 0
+    /\ OffloadMustWait(before, BackgroundPrio)
+    /\ after = DecWaiting(before, BackgroundPrio)
+
+EarnedCaptureSuspends(before, after) ==
+    /\ ~before.poisoned /\ before.bgWaiting > 0
+    /\ OffloadMustWait(before, BackgroundPrio)
+    /\ after = before
+
+CancelCaptureWait(before, after) ==
+    /\ before.bgWaiting > 0
+    /\ LET dec == DecWaiting(before, BackgroundPrio)
+           slots == Min(dec.waveRemaining, dec.bgWaiting)
+       IN after = IF dec.turn = BackgroundTurn
+                  THEN [dec EXCEPT !.waveRemaining = slots,
+                                   !.turn = IF slots = 0 THEN PeerTurn ELSE BackgroundTurn]
+                  ELSE dec
+
+SiblingInCaptureWave(before, after, queued) ==
+    /\ ~before.poisoned /\ before.turn = BackgroundTurn
+    /\ ~OffloadMustWait(before, BackgroundPrio)
+    /\ IF queued THEN before.urgentWaiting > 0
+       ELSE OffloadActive(before) + before.urgentWaiting + before.bgWaiting < MaxOffload
+    /\ LET base == IF queued THEN DecWaiting(before, UrgentPrio) ELSE before
+       IN after = [base EXCEPT !.bgActive = @ + 1]
+
 OffloadTryReject(before, after, prio) ==
     /\ ~before.poisoned
     /\ prio \in {UrgentPrio, BackgroundPrio}
@@ -269,6 +299,10 @@ Next == PeerEnterImmediate(state, state')
      \/ (\E prio \in {UrgentPrio, BackgroundPrio} : OffloadEnterImmediate(state, state', prio))
      \/ (\E prio \in {UrgentPrio, BackgroundPrio} : OffloadWaitStart(state, state', prio))
      \/ (\E prio \in {UrgentPrio, BackgroundPrio} : OffloadWakeAndEnter(state, state', prio))
+     \/ BackgroundInterrupted(state, state', TRUE)
+     \/ EarnedCaptureSuspends(state, state')
+     \/ CancelCaptureWait(state, state')
+     \/ (\E queued \in BOOLEAN : SiblingInCaptureWave(state, state', queued))
      \/ (\E prio \in {UrgentPrio, BackgroundPrio} : OffloadTryReject(state, state', prio))
      \/ (\E prio \in {UrgentPrio, BackgroundPrio} : OffloadExit(state, state', prio))
      \/ (\E urgent \in BOOLEAN : ToggleBgUrgent(state, state', urgent))
@@ -403,6 +437,10 @@ AllowedEdge(edge) ==
          [] action[1] = 13 -> PeerAbortPoisoned(before, after)
          [] action[1] = 14 -> OffloadAbortPoisoned(before, after, action[2])
          [] action[1] = 15 -> PoisonedReject(before, after)
+         [] action[1] = 16 -> BackgroundInterrupted(before, after, IntBool(action[2]))
+         [] action[1] = 17 -> CancelCaptureWait(before, after)
+         [] action[1] = 18 -> SiblingInCaptureWave(before, after, IntBool(action[2]))
+         [] action[1] = 19 -> EarnedCaptureSuspends(before, after)
          [] OTHER -> FALSE
 
 Spec == Init /\ [][Next]_state

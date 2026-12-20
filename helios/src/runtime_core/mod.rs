@@ -10571,7 +10571,7 @@ pub(super) struct ReservedMappedHostVmas {
     #[cfg(unix)]
     guard: MappedHostGuard,
     #[cfg(unix)]
-    mapped_spans: Vec<(u64, usize, u32)>,
+    mapped_spans: Vec<(u64, usize, u32, bool)>,
 }
 
 /// Claim all fixed `Memory::MappedHost` virtual address ranges via `MAP_FIXED_NOREPLACE`
@@ -10628,18 +10628,41 @@ unsafe fn reserve_mapped_host_vmas(
             }
         }
         let mut guard = MappedHostGuard::new();
-        let mut mapped_spans: Vec<(u64, usize, u32)> = Vec::with_capacity(merged.len());
+        let mut mapped_spans: Vec<(u64, usize, u32, bool)> = Vec::with_capacity(merged.len());
+        #[cfg(target_os = "linux")]
+        let want_hugetlb = crate::os::host_hugetlb_enabled();
         for (span_addr, span_bytes, flags) in merged {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(ReservedMappedHostVmas::default());
             }
-            let mapped = libc::mmap(
-                span_addr as Handle,
-                span_bytes,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
-                -1,
-                0,
+            #[cfg(target_os = "linux")]
+            let (mapped, used_hugetlb) = if want_hugetlb
+                && let Some(addr) =
+                    crate::os::try_map_fixed_hugetlb_2mb(span_addr as usize, span_bytes)
+            {
+                (addr as Handle, true)
+            } else {
+                let ptr = libc::mmap(
+                    span_addr as Handle,
+                    span_bytes,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+                    -1,
+                    0,
+                );
+                (ptr, false)
+            };
+            #[cfg(not(target_os = "linux"))]
+            let (mapped, used_hugetlb) = (
+                libc::mmap(
+                    span_addr as Handle,
+                    span_bytes,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+                    -1,
+                    0,
+                ),
+                false,
             );
             if mapped != span_addr as Handle {
                 let error = std::io::Error::last_os_error();
@@ -10649,13 +10672,13 @@ unsafe fn reserve_mapped_host_vmas(
             }
             guard.outcome.mappings.push((span_addr, span_bytes));
             #[cfg(target_os = "linux")]
-            {
+            if !used_hugetlb {
                 // Advise transparent huge pages only when Linux THP defrag is non-blocking
                 // (`defer` or `never`), matching `eos::map_host` to avoid synchronous direct
                 // compaction stalls on fragmented host memory.
                 crate::os::advise_hugepage_if_nonblocking(mapped as usize, span_bytes, false);
             }
-            mapped_spans.push((span_addr, span_bytes, flags));
+            mapped_spans.push((span_addr, span_bytes, flags, used_hugetlb));
         }
         Ok(ReservedMappedHostVmas {
             guard,
@@ -10727,13 +10750,15 @@ where
     // cancellation, or unwind until `reserved.guard.into_inner()` transfers them to the caller.
     unsafe {
         #[cfg(target_os = "linux")]
-        if prefault_enabled {
+        let has_hugetlb = mapped_spans.iter().any(|&(_, _, _, hugetlb)| hugetlb);
+        #[cfg(target_os = "linux")]
+        if prefault_enabled || has_hugetlb {
             // Pre-fault at 2 MiB stride in package allocation order across bounded CPU
             // threads before cuMemHostRegister_v2 pins the VMA: ordered FIFO slices preserve
             // scarce 512 MiB PMDs for the exporter's hot layout priority while parallelizing
-            // zero-page faulting without holding any CUDA locks. Only run when Linux THP
-            // faulting is non-blocking so fragmented `defrag=madvise`/`always` hosts never
-            // stall in synchronous direct reclaim or compaction.
+            // zero-page faulting without holding any CUDA locks. Standard anonymous spans run
+            // only when Linux THP faulting is non-blocking; explicit MAP_HUGETLB spans draw
+            // from pre-reserved hugetlbfs pages without invoking THP compaction.
             let slices = prefault_slices(
                 core.allocations
                     .iter()
@@ -10745,7 +10770,21 @@ where
                                 .get(&a.name)
                                 .is_some_and(|s| s.nbytes > 0)
                     })
-                    .filter_map(|a| a.address.map(|addr| (addr as usize, a.nbytes))),
+                    .filter_map(|a| {
+                        let addr = a.address?;
+                        if prefault_enabled
+                            || mapped_spans.iter().any(|&(span_addr, span_bytes, _, hugetlb)| {
+                                hugetlb
+                                    && addr >= span_addr
+                                    && addr.saturating_add(a.nbytes as u64)
+                                        <= span_addr.saturating_add(span_bytes as u64)
+                            })
+                        {
+                            Some((addr as usize, a.nbytes))
+                        } else {
+                            None
+                        }
+                    }),
             );
             let cpus = std::thread::available_parallelism().map_or(4, usize::from);
             let workers = (cpus / ranks.max(1)).clamp(1, 8).min(slices.len().max(1));
@@ -10757,7 +10796,7 @@ where
                 ));
             }
         }
-        for &(span_addr, span_bytes, flags) in mapped_spans {
+        for &(span_addr, span_bytes, flags, _used_hugetlb) in mapped_spans {
             // Registration does not pin host memory for an integrated GPU, and a
             // swapped-out page turns each GPU access during replay into a fault.
             if integrated && libc::mlock(span_addr as Handle, span_bytes) != 0 {

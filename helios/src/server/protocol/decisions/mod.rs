@@ -190,6 +190,14 @@ pub(in crate::server) async fn generate(
     let prepared = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let _ingress = preparation_ingress;
+        let (response_model, locked_core_parameters) = prepare_state
+            .aliases
+            .resolve_request(
+                body.get("model").and_then(Value::as_str),
+                body.get("core_parameters").is_some(),
+                &prepare_state.runtime.config().model_id,
+            )
+            .map_err(|rejection| rejection.into_http_parts(protocol::Protocol::Chat))?;
         let response_questions = body["questions"].clone();
         let (input, questions, assets) = if decisions {
             let (input, questions) = adapter::parse(body).map_err(|error| {
@@ -215,21 +223,27 @@ pub(in crate::server) async fn generate(
             })?;
             (parsed.state, questions, assets)
         };
-        let prompts =
-            prepare_questions(&prepare_state, &input, &questions, &assets).map_err(|error| {
-                let error = match error {
-                    Error::Admission(_) => error,
-                    _ => error.admission_context(AdmissionError::Invalid),
-                };
-                (
-                    crate::server::status(&error),
-                    protocol::Protocol::Chat.failure(&error),
-                )
-            })?;
-        Ok::<_, (StatusCode, Value)>((response_questions, prompts))
+        let prompts = prepare_questions(
+            &prepare_state,
+            &input,
+            &questions,
+            &assets,
+            locked_core_parameters.as_ref(),
+        )
+        .map_err(|error| {
+            let error = match error {
+                Error::Admission(_) => error,
+                _ => error.admission_context(AdmissionError::Invalid),
+            };
+            (
+                crate::server::status(&error),
+                protocol::Protocol::Chat.failure(&error),
+            )
+        })?;
+        Ok::<_, (StatusCode, Value)>((response_model, response_questions, prompts))
     })
     .await;
-    let (response_questions, prompts) = match prepared {
+    let (response_model, response_questions, prompts) = match prepared {
         Ok(Ok(value)) => value,
         Ok(Err((status, body))) => return (status, Json(body)).into_response(),
         Err(error) => {
@@ -273,7 +287,7 @@ pub(in crate::server) async fn generate(
                 json!({"input_tokens":usage[0],"output_tokens":usage[2]})
             };
             Json(
-                json!({"model":state.runtime.config().model_id,"answers":answers,
+                json!({"model":response_model,"answers":answers,
                 "usage":usage}),
             )
             .into_response()
@@ -717,6 +731,7 @@ fn prepare_questions(
     input: &Value,
     questions: &[Question],
     assets: &Map<String, Value>,
+    locked_core_parameters: Option<&crate::model::CoreParameters>,
 ) -> Result<Vec<Prompt>> {
     let (model, grammar) = state.text_runtime()?;
     let config = model.config();
@@ -802,6 +817,9 @@ fn prepare_questions(
                 continue;
             }
             decoded.request.options.logprobs.as_mut().unwrap().ids = ids;
+            if let Some(locked) = locked_core_parameters {
+                decoded.request.options.core_parameters = locked.clone();
+            }
             let prepared = request::prepare_inference_cached(
                 &state.frontend,
                 state.images.as_deref(),

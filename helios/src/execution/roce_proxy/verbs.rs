@@ -9,6 +9,7 @@
 //! and runs deterministic CPU unit tests over a mock RDMA fabric.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 use std::sync::OnceLock;
 
@@ -419,7 +420,13 @@ fn load_libibverbs() -> Result<LibibverbsApi, String> {
         dereg_mr: sym!("ibv_dereg_mr", unsafe extern "C" fn(*mut IbvMr) -> c_int),
         create_cq: sym!(
             "ibv_create_cq",
-            unsafe extern "C" fn(*mut IbvContext, c_int, *mut c_void, *mut c_void, c_int) -> *mut IbvCq
+            unsafe extern "C" fn(
+                *mut IbvContext,
+                c_int,
+                *mut c_void,
+                *mut c_void,
+                c_int,
+            ) -> *mut IbvCq
         ),
         destroy_cq: sym!("ibv_destroy_cq", unsafe extern "C" fn(*mut IbvCq) -> c_int),
         create_qp: sym!(
@@ -431,7 +438,10 @@ fn load_libibverbs() -> Result<LibibverbsApi, String> {
             "ibv_modify_qp",
             unsafe extern "C" fn(*mut IbvQp, *mut IbvQpAttr, c_int) -> c_int
         ),
-        wc_status_str: sym!("ibv_wc_status_str", unsafe extern "C" fn(u32) -> *const c_char),
+        wc_status_str: sym!(
+            "ibv_wc_status_str",
+            unsafe extern "C" fn(u32) -> *const c_char
+        ),
     })
 }
 
@@ -509,7 +519,8 @@ pub trait VerbsBackend: Send + Sync + 'static {
     type CqHandle: Copy + Send + Sync;
     type QpHandle: Copy + Send + Sync;
 
-    fn open_hca(&self, name: &str, gid_index: u8) -> Result<(Self::HcaHandle, HcaPortInfo), String>;
+    fn open_hca(&self, name: &str, gid_index: u8)
+    -> Result<(Self::HcaHandle, HcaPortInfo), String>;
     fn close_hca(&self, hca: Self::HcaHandle);
 
     /// # Safety
@@ -534,19 +545,103 @@ pub trait VerbsBackend: Send + Sync + 'static {
     fn connect_rc_qp(&self, qp: Self::QpHandle, params: &QpConnectParams) -> Result<(), String>;
     fn destroy_qp(&self, qp: Self::QpHandle);
 
-    fn post_rdma_write_chain(
-        &self,
-        qp: Self::QpHandle,
-        ops: &[RdmaWriteOp],
-    ) -> Result<(), i32>;
+    fn post_rdma_write_chain(&self, qp: Self::QpHandle, ops: &[RdmaWriteOp]) -> Result<(), i32>;
 
-    fn poll_cq(
+    /// Poll up to `out.len()` completions into `out`, returning the initialized prefix.
+    fn poll_cq<'a>(
         &self,
         cq: Self::CqHandle,
-        out: &mut [WorkCompletion],
-    ) -> Result<usize, i32>;
+        out: &'a mut [MaybeUninit<WorkCompletion>],
+    ) -> Result<&'a mut [WorkCompletion], i32>;
 
     fn wc_status_str(&self, status: u32) -> String;
+}
+
+/// Populate only the active `0..ops.len()` work request and SGE slots for a 1..=3 WR chain,
+/// returning a raw pointer to `wrs[0]` with provenance covering the full `wrs` array.
+#[inline]
+pub(super) fn build_rdma_write_chain(
+    ops: &[RdmaWriteOp],
+    sges: &mut [MaybeUninit<IbvSge>; 3],
+    wrs: &mut [MaybeUninit<IbvSendWr>; 3],
+) -> Result<*mut IbvSendWr, i32> {
+    let n = ops.len();
+    if n == 0 || n > 3 {
+        return Err(libc::EINVAL);
+    }
+    let sge_base = sges.as_mut_ptr().cast::<IbvSge>();
+    let wr_base = wrs.as_mut_ptr().cast::<IbvSendWr>();
+    for (i, op) in ops.iter().enumerate() {
+        let mut flags = 0u32;
+        if op.inline {
+            flags |= IBV_SEND_INLINE;
+        }
+        if op.signaled {
+            flags |= IBV_SEND_SIGNALED;
+        }
+        let (sg_list, num_sge) = if op.length == 0 {
+            (std::ptr::null_mut(), 0)
+        } else {
+            // SAFETY: `i < n <= 3`, and `sge_base` remains valid for the caller's `sges` lifetime.
+            let sge_ptr = unsafe { sge_base.add(i) };
+            unsafe {
+                sge_ptr.write(IbvSge {
+                    addr: op.local_addr,
+                    length: op.length,
+                    lkey: op.lkey,
+                });
+            }
+            (sge_ptr, 1)
+        };
+        let next = if i + 1 < n {
+            // SAFETY: `i + 1 < n <= 3`, within `wrs`.
+            unsafe { wr_base.add(i + 1) }
+        } else {
+            std::ptr::null_mut()
+        };
+        // SAFETY: `i < n <= 3`, within `wrs`. All fields of `IbvSendWr` are explicitly initialized
+        // with no implicit padding bytes, and `wr_base` preserves provenance across linked WRs.
+        unsafe {
+            wr_base.add(i).write(IbvSendWr {
+                wr_id: op.wr_id,
+                next,
+                sg_list,
+                num_sge,
+                opcode: IBV_WR_RDMA_WRITE,
+                send_flags: flags,
+                imm_data: 0,
+                rdma: IbvRdmaWr {
+                    remote_addr: op.remote_addr,
+                    rkey: op.rkey,
+                    _pad: 0,
+                },
+                _union_tail: [0; 9],
+            });
+        }
+    }
+    Ok(wr_base)
+}
+
+/// Extract the fields guaranteed by libibverbs from a single CQE returned by `ibv_poll_cq`.
+///
+/// SAFETY: `slot` must point to a CQE written by `ibv_poll_cq` (which guarantees `wr_id` and
+/// `status` on every returned CQE, and `vendor_err` whenever `status != IBV_WC_SUCCESS`). Reading
+/// fields via raw pointers avoids constructing `&IbvWc` over provider-unwritten fields.
+#[inline]
+pub(super) unsafe fn decode_raw_wc(slot: &MaybeUninit<IbvWc>) -> WorkCompletion {
+    let ptr = slot.as_ptr();
+    let wr_id = unsafe { std::ptr::addr_of!((*ptr).wr_id).read() };
+    let status = unsafe { std::ptr::addr_of!((*ptr).status).read() };
+    let vendor_err = if status != IBV_WC_SUCCESS {
+        unsafe { std::ptr::addr_of!((*ptr).vendor_err).read() }
+    } else {
+        0
+    };
+    WorkCompletion {
+        wr_id,
+        status,
+        vendor_err,
+    }
 }
 
 fn errno_msg(what: &str, code: i32) -> String {
@@ -596,7 +691,11 @@ impl VerbsBackend for LiveVerbs {
     type CqHandle = LiveCq;
     type QpHandle = LiveQp;
 
-    fn open_hca(&self, name: &str, gid_index: u8) -> Result<(Self::HcaHandle, HcaPortInfo), String> {
+    fn open_hca(
+        &self,
+        name: &str,
+        gid_index: u8,
+    ) -> Result<(Self::HcaHandle, HcaPortInfo), String> {
         let api = ensure_libibverbs()?;
         let mut num: c_int = 0;
         let list = unsafe { (api.get_device_list)(&mut num) };
@@ -840,84 +939,67 @@ impl VerbsBackend for LiveVerbs {
 
     #[inline]
     fn post_rdma_write_chain(&self, qp: Self::QpHandle, ops: &[RdmaWriteOp]) -> Result<(), i32> {
-        debug_assert!(!ops.is_empty() && ops.len() <= 3);
-        let mut sges = [IbvSge::default(); 3];
-        let mut wrs: [IbvSendWr; 3] = unsafe { std::mem::zeroed() };
-        let n = ops.len();
-        for i in 0..n {
-            let op = &ops[i];
-            let mut flags = 0u32;
-            if op.inline {
-                flags |= IBV_SEND_INLINE;
-            }
-            if op.signaled {
-                flags |= IBV_SEND_SIGNALED;
-            }
-            wrs[i].wr_id = op.wr_id;
-            if op.length == 0 {
-                wrs[i].sg_list = std::ptr::null_mut();
-                wrs[i].num_sge = 0;
-            } else {
-                sges[i] = IbvSge {
-                    addr: op.local_addr,
-                    length: op.length,
-                    lkey: op.lkey,
-                };
-                wrs[i].sg_list = &mut sges[i];
-                wrs[i].num_sge = 1;
-            }
-            wrs[i].opcode = IBV_WR_RDMA_WRITE;
-            wrs[i].send_flags = flags;
-            wrs[i].rdma = IbvRdmaWr {
-                remote_addr: op.remote_addr,
-                rkey: op.rkey,
-                _pad: 0,
-            };
-        }
-        for i in 0..(n - 1) {
-            wrs[i].next = &mut wrs[i + 1];
-        }
+        let mut sges = [MaybeUninit::<IbvSge>::uninit(); 3];
+        let mut wrs = [MaybeUninit::<IbvSendWr>::uninit(); 3];
+        let wr_head = build_rdma_write_chain(ops, &mut sges, &mut wrs)?;
         let mut bad: *mut IbvSendWr = std::ptr::null_mut();
         let rc = unsafe {
             let post_fn = (*(*qp.0.as_ptr()).context)
                 .ops
                 .post_send
                 .expect("libibverbs context missing post_send op");
-            post_fn(qp.0.as_ptr(), &mut wrs[0], &mut bad)
+            post_fn(qp.0.as_ptr(), wr_head, &mut bad)
         };
         if rc == 0 { Ok(()) } else { Err(rc) }
     }
 
     #[inline]
-    fn poll_cq(&self, cq: Self::CqHandle, out: &mut [WorkCompletion]) -> Result<usize, i32> {
-        let mut raw: [IbvWc; 32] = unsafe { std::mem::zeroed() };
+    fn poll_cq<'a>(
+        &self,
+        cq: Self::CqHandle,
+        out: &'a mut [MaybeUninit<WorkCompletion>],
+    ) -> Result<&'a mut [WorkCompletion], i32> {
+        if out.is_empty() {
+            return Ok(&mut []);
+        }
+        let mut raw = [MaybeUninit::<IbvWc>::uninit(); 32];
         let max_n = out.len().min(raw.len());
         let n = unsafe {
             let poll_fn = (*(*cq.0.as_ptr()).context)
                 .ops
                 .poll_cq
                 .expect("libibverbs context missing poll_cq op");
-            poll_fn(cq.0.as_ptr(), max_n as c_int, raw.as_mut_ptr())
+            poll_fn(
+                cq.0.as_ptr(),
+                max_n as c_int,
+                raw.as_mut_ptr().cast::<IbvWc>(),
+            )
         };
         if n < 0 {
             return Err(last_errno());
         }
         let count = n as usize;
-        for i in 0..count {
-            out[i] = WorkCompletion {
-                wr_id: raw[i].wr_id,
-                status: raw[i].status,
-                vendor_err: raw[i].vendor_err,
-            };
+        if count > max_n {
+            return Err(libc::EPROTO);
         }
-        Ok(count)
+        for i in 0..count {
+            // SAFETY: `ibv_poll_cq` wrote `count <= max_n` CQEs into `raw[..count]`.
+            let wc = unsafe { decode_raw_wc(&raw[i]) };
+            out[i].write(wc);
+        }
+        // SAFETY: `out[..count]` were each written above with `count <= max_n <= out.len()`.
+        Ok(unsafe {
+            std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<WorkCompletion>(), count)
+        })
     }
 
     fn wc_status_str(&self, status: u32) -> String {
         if let Ok(api) = ensure_libibverbs() {
             let ptr = unsafe { (api.wc_status_str)(status) };
             if !ptr.is_null() {
-                return unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+                return unsafe { CStr::from_ptr(ptr) }
+                    .to_string_lossy()
+                    .into_owned();
             }
         }
         format!("status({status})")

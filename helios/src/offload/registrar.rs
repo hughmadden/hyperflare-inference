@@ -55,4 +55,8 @@ impl SplitMapping for DeviceHostParts {
     fn part_address(&self, index: usize) -> usize {
         DeviceHostParts::part_address(self, index)
     }
+
+    fn backing_bytes(&self) -> (usize, usize) {
+        DeviceHostParts::backing_bytes(self)
+    }
 }
