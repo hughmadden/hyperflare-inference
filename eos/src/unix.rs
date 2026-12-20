@@ -65,6 +65,274 @@ pub fn direct_reopen(file: &File) -> io::Result<File> {
     )
 }
 
+/// Smallest direct-I/O alignment the reader can use for sub-page `O_DIRECT` reads.
+pub const MIN_DIRECT_IO_BLOCK: usize = 512;
+
+/// Filesystem page size and the largest supported direct-I/O alignment.
+pub const DEFAULT_DIRECT_IO_BLOCK: usize = 4096;
+
+/// Validate a probed direct-I/O alignment: power of two, at most page size,
+/// with smaller alignments clamped up to the minimum 512-byte sector.
+pub fn validate_direct_io_align(align: usize) -> Option<usize> {
+    if align == 0 || !align.is_power_of_two() || align > DEFAULT_DIRECT_IO_BLOCK {
+        return None;
+    }
+    Some(align.max(MIN_DIRECT_IO_BLOCK))
+}
+
+#[cfg(target_os = "linux")]
+fn fd_has_o_direct(file: &File) -> bool {
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    flags >= 0 && (flags & libc::O_DIRECT) != 0
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirectIoStatx {
+    mask: u32,
+    mem_align: u32,
+    offset_align: u32,
+}
+
+#[cfg(target_os = "linux")]
+trait DirectIoProbe {
+    fn statx_dio(&mut self) -> Option<DirectIoStatx>;
+    fn blksszget(&mut self) -> Option<u32>;
+    fn o_direct(&mut self) -> bool;
+    fn reopen_direct(&mut self) -> bool;
+    fn file_len(&mut self) -> u64;
+    fn pread(&mut self, buffer: *mut u8, bytes: usize, offset: u64) -> io::Result<usize>;
+}
+
+#[cfg(target_os = "linux")]
+struct FileDirectIoProbe<'a> {
+    file: &'a File,
+    reopened: Option<File>,
+}
+
+#[cfg(target_os = "linux")]
+impl DirectIoProbe for FileDirectIoProbe<'_> {
+    fn statx_dio(&mut self) -> Option<DirectIoStatx> {
+        let mut stx: libc::statx = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::statx(
+                self.file.as_raw_fd(),
+                c"".as_ptr(),
+                libc::AT_EMPTY_PATH,
+                libc::STATX_DIOALIGN,
+                &mut stx,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        Some(DirectIoStatx {
+            mask: stx.stx_mask,
+            mem_align: stx.stx_dio_mem_align,
+            offset_align: stx.stx_dio_offset_align,
+        })
+    }
+
+    fn blksszget(&mut self) -> Option<u32> {
+        let mut sector: libc::c_int = 0;
+        let rc = unsafe {
+            libc::ioctl(self.file.as_raw_fd(), libc::BLKSSZGET as _, &mut sector)
+        };
+        (rc == 0).then_some(sector.max(0) as u32)
+    }
+
+    fn o_direct(&mut self) -> bool {
+        fd_has_o_direct(self.file)
+    }
+
+    fn reopen_direct(&mut self) -> bool {
+        match direct_reopen(self.file) {
+            Ok(file) => {
+                self.reopened = Some(file);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn file_len(&mut self) -> u64 {
+        self.file.metadata().map(|metadata| metadata.len()).unwrap_or(0)
+    }
+
+    fn pread(&mut self, buffer: *mut u8, bytes: usize, offset: u64) -> io::Result<usize> {
+        let file = self.reopened.as_ref().unwrap_or(self.file);
+        // SAFETY: The probe allocated a valid aligned buffer of at least `bytes` bytes.
+        unsafe { read_at_raw(file, buffer, bytes, offset) }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct AlignedProbeBuffer(usize);
+
+#[cfg(target_os = "linux")]
+impl Drop for AlignedProbeBuffer {
+    fn drop(&mut self) {
+        // SAFETY: The address and length match the `allocate_aligned` call.
+        unsafe { crate::free_aligned(self.0, DEFAULT_DIRECT_IO_BLOCK) };
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_direct_io_pread_probe<P: DirectIoProbe>(
+    probe: &mut P,
+    candidate: Option<usize>,
+    file_len: u64,
+) -> usize {
+    if file_len == 0 {
+        return DEFAULT_DIRECT_IO_BLOCK;
+    }
+    let scratch = match crate::allocate_aligned(DEFAULT_DIRECT_IO_BLOCK) {
+        Ok(address) => AlignedProbeBuffer(address),
+        Err(_) => return DEFAULT_DIRECT_IO_BLOCK,
+    };
+    let probe_len = candidate.unwrap_or(MIN_DIRECT_IO_BLOCK);
+    let probe_offset = if file_len >= (probe_len as u64).saturating_mul(2) {
+        probe_len as u64
+    } else {
+        0
+    };
+    match probe.pread(scratch.0 as *mut u8, probe_len, probe_offset) {
+        Ok(_) => probe_len,
+        Err(_) => DEFAULT_DIRECT_IO_BLOCK,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_direct_io_alignment_with<P: DirectIoProbe>(probe: &mut P) -> usize {
+    if let Some(dio) = probe.statx_dio()
+        && (dio.mask & libc::STATX_DIOALIGN) != 0
+        && dio.offset_align != 0
+    {
+        if dio.mem_align > DEFAULT_DIRECT_IO_BLOCK as u32 {
+            return DEFAULT_DIRECT_IO_BLOCK;
+        }
+        if let Some(align) = validate_direct_io_align(dio.offset_align as usize) {
+            if align == DEFAULT_DIRECT_IO_BLOCK {
+                return DEFAULT_DIRECT_IO_BLOCK;
+            }
+            if probe.o_direct() {
+                let file_len = probe.file_len();
+                if file_len > 0 {
+                    return run_direct_io_pread_probe(probe, Some(align), file_len);
+                }
+            }
+            return align;
+        }
+    }
+    if let Some(sector_size) = probe.blksszget()
+        && let Some(align) = validate_direct_io_align(sector_size as usize)
+    {
+        return align;
+    }
+    if !probe.o_direct() && !probe.reopen_direct() {
+        return DEFAULT_DIRECT_IO_BLOCK;
+    }
+    let file_len = probe.file_len();
+    run_direct_io_pread_probe(probe, None, file_len)
+}
+
+/// Probe the smallest usable direct-I/O read alignment for `file`.
+pub fn direct_io_alignment(file: &File) -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        let mut probe = FileDirectIoProbe {
+            file,
+            reopened: None,
+        };
+        probe_direct_io_alignment_with(&mut probe)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        DEFAULT_DIRECT_IO_BLOCK
+    }
+}
+
+/// Current process's `RLIMIT_MEMLOCK` soft limit.
+///
+/// Returns `None` when `getrlimit` fails, `Some(None)` for an unlimited soft
+/// limit, and `Some(Some(limit))` otherwise.
+pub fn rlimit_memlock_soft() -> Option<Option<u64>> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) } != 0 {
+            return None;
+        }
+        if limit.rlim_cur == libc::RLIM_INFINITY {
+            Some(None)
+        } else {
+            Some(Some(limit.rlim_cur as u64))
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Whether `requested_bytes` fits in the memlock soft limit while retaining an
+/// eighth-of-limit (capped at 64 MiB) reserve for other locked mappings.
+pub fn memlock_has_headroom(
+    requested_bytes: u64,
+    soft_limit: Option<u64>,
+    current_locked_bytes: u64,
+) -> bool {
+    match soft_limit {
+        None => true,
+        Some(limit) => {
+            let reserve = (limit / 8).min(64u64 << 20);
+            current_locked_bytes
+                .saturating_add(requested_bytes)
+                .saturating_add(reserve)
+                <= limit
+        }
+    }
+}
+
+/// Best-effort `mlock` of an existing mapping; never fails the caller.
+///
+/// # Safety
+///
+/// `[address, address + bytes)` must be a mapped, writable region owned by the
+/// calling process for the duration of the call.
+pub unsafe fn try_mlock_best_effort(address: usize, bytes: usize) -> crate::MlockOutcome {
+    #[cfg(target_os = "linux")]
+    {
+        use crate::MlockOutcome;
+        if bytes == 0 {
+            return MlockOutcome::Locked;
+        }
+        let requested = bytes as u64;
+        if let Some(soft_limit) = rlimit_memlock_soft() {
+            let current_locked = crate::process_vm_locked_bytes().unwrap_or(0);
+            if !memlock_has_headroom(requested, soft_limit, current_locked) {
+                return MlockOutcome::SkippedInsufficientLimit {
+                    requested,
+                    current_locked,
+                    soft_limit: soft_limit.unwrap_or(0),
+                };
+            }
+        }
+        let rc = unsafe { libc::mlock(address as *const libc::c_void, bytes) };
+        if rc == 0 {
+            MlockOutcome::Locked
+        } else {
+            MlockOutcome::Failed(io::Error::last_os_error().raw_os_error().unwrap_or(0))
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (address, bytes);
+        crate::MlockOutcome::Unsupported
+    }
+}
+
 pub fn release_page_cache(file: &File) {
     unsafe {
         libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
@@ -4104,4 +4372,354 @@ VmFlags: rd wr mr mw me ac hg sd
             assert_eq!(restored_mode & 0xff, initial_mode & 0xff);
         }
     }
+
+    #[cfg(target_os = "linux")]
+    #[derive(Clone, Copy)]
+    struct FakeDirectIoProbe {
+        statx: Option<DirectIoStatx>,
+        blkssz: Option<u32>,
+        o_direct: bool,
+        reopen_ok: bool,
+        file_len: u64,
+        pread_result: Result<usize, i32>,
+        reopened: bool,
+        last_pread: Option<(usize, u64)>,
+        pread_calls: usize,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Default for FakeDirectIoProbe {
+        fn default() -> Self {
+            Self {
+                statx: None,
+                blkssz: None,
+                o_direct: false,
+                reopen_ok: false,
+                file_len: 8192,
+                pread_result: Err(libc::EINVAL),
+                reopened: false,
+                last_pread: None,
+                pread_calls: 0,
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl DirectIoProbe for FakeDirectIoProbe {
+        fn statx_dio(&mut self) -> Option<DirectIoStatx> {
+            self.statx
+        }
+
+        fn blksszget(&mut self) -> Option<u32> {
+            self.blkssz
+        }
+
+        fn o_direct(&mut self) -> bool {
+            self.o_direct
+        }
+
+        fn reopen_direct(&mut self) -> bool {
+            self.reopened = self.reopen_ok;
+            self.reopen_ok
+        }
+
+        fn file_len(&mut self) -> u64 {
+            self.file_len
+        }
+
+        fn pread(&mut self, _buffer: *mut u8, bytes: usize, offset: u64) -> io::Result<usize> {
+            self.pread_calls += 1;
+            self.last_pread = Some((bytes, offset));
+            match self.pread_result {
+                Ok(count) => Ok(count.min(bytes)),
+                Err(code) => Err(io::Error::from_raw_os_error(code)),
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn dio_statx(offset_align: u32, mem_align: u32) -> Option<DirectIoStatx> {
+        Some(DirectIoStatx {
+            mask: libc::STATX_DIOALIGN,
+            mem_align,
+            offset_align,
+        })
+    }
+
+    #[test]
+    fn validate_direct_io_align_accepts_supported_power_of_two_alignments() {
+        assert_eq!(validate_direct_io_align(0), None);
+        assert_eq!(validate_direct_io_align(1), Some(MIN_DIRECT_IO_BLOCK));
+        assert_eq!(validate_direct_io_align(64), Some(MIN_DIRECT_IO_BLOCK));
+        assert_eq!(validate_direct_io_align(512), Some(512));
+        assert_eq!(validate_direct_io_align(1024), Some(1024));
+        assert_eq!(validate_direct_io_align(2048), Some(2048));
+        assert_eq!(validate_direct_io_align(4096), Some(4096));
+        assert_eq!(validate_direct_io_align(768), None);
+        assert_eq!(validate_direct_io_align(8192), None);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn probe_direct_io_alignment_covers_statx_blksszget_and_pread_stages() {
+        for (offset_align, expected) in [(512, 512), (1024, 1024), (4096, 4096)] {
+            let mut probe = FakeDirectIoProbe {
+                statx: dio_statx(offset_align, 512),
+                o_direct: true,
+                pread_result: Ok(expected),
+                ..FakeDirectIoProbe::default()
+            };
+            assert_eq!(
+                probe_direct_io_alignment_with(&mut probe),
+                expected,
+                "STATX_DIOALIGN offset {offset_align}"
+            );
+            if expected == DEFAULT_DIRECT_IO_BLOCK {
+                assert_eq!(probe.pread_calls, 0);
+            } else {
+                assert_eq!(probe.last_pread, Some((expected, expected as u64)));
+            }
+        }
+        // A valid sub-page STATX_DIOALIGN without O_DIRECT is accepted without probing.
+        let mut no_direct = FakeDirectIoProbe {
+            statx: dio_statx(512, 512),
+            o_direct: false,
+            pread_result: Ok(512),
+            ..FakeDirectIoProbe::default()
+        };
+        assert_eq!(probe_direct_io_alignment_with(&mut no_direct), 512);
+        assert_eq!(no_direct.pread_calls, 0);
+        assert!(!no_direct.reopened);
+
+        // Zero, oversized, and non-power-of-two STATX_DIOALIGN values fall through.
+        for bad in [0u32, 8192, 768] {
+            let mut probe = FakeDirectIoProbe {
+                statx: dio_statx(bad, 512),
+                blkssz: Some(4096),
+                o_direct: true,
+                pread_result: Ok(512),
+                ..FakeDirectIoProbe::default()
+            };
+            assert_eq!(
+                probe_direct_io_alignment_with(&mut probe),
+                4096,
+                "bad STATX_DIOALIGN {bad} must fall through to BLKSSZGET"
+            );
+            assert_eq!(probe.pread_calls, 0);
+        }
+        // STATX_DIOALIGN bit absent is ignored even with a plausible offset alignment.
+        let mut masked = FakeDirectIoProbe {
+            statx: Some(DirectIoStatx {
+                mask: 0,
+                mem_align: 512,
+                offset_align: 512,
+            }),
+            blkssz: Some(1024),
+            ..FakeDirectIoProbe::default()
+        };
+        assert_eq!(probe_direct_io_alignment_with(&mut masked), 1024);
+
+        // Memory alignment above one page falls back immediately to 4096.
+        let mut oversized_mem = FakeDirectIoProbe {
+            statx: dio_statx(512, 8192),
+            blkssz: Some(512),
+            o_direct: true,
+            pread_result: Ok(512),
+            ..FakeDirectIoProbe::default()
+        };
+        assert_eq!(
+            probe_direct_io_alignment_with(&mut oversized_mem),
+            DEFAULT_DIRECT_IO_BLOCK
+        );
+        assert_eq!(oversized_mem.pread_calls, 0);
+
+        // STATX_DIOALIGN=512 is confirmed by pread and falls back to 4096 on EINVAL.
+        let mut statx_rejected = FakeDirectIoProbe {
+            statx: dio_statx(512, 512),
+            o_direct: true,
+            pread_result: Err(libc::EINVAL),
+            ..FakeDirectIoProbe::default()
+        };
+        assert_eq!(
+            probe_direct_io_alignment_with(&mut statx_rejected),
+            DEFAULT_DIRECT_IO_BLOCK
+        );
+        assert_eq!(statx_rejected.last_pread, Some((512, 512)));
+
+        // BLKSSZGET yields 512 and 4096 directly, and ENOTTY/NULL proceeds to the pread probe.
+        for (sector, expected) in [(512u32, 512usize), (4096, 4096)] {
+            let mut probe = FakeDirectIoProbe {
+                blkssz: Some(sector),
+                ..FakeDirectIoProbe::default()
+            };
+            assert_eq!(probe_direct_io_alignment_with(&mut probe), expected);
+            assert_eq!(probe.pread_calls, 0);
+            assert!(!probe.reopened);
+        }
+        let mut enotty = FakeDirectIoProbe {
+            blkssz: None,
+            o_direct: true,
+            file_len: 8192,
+            pread_result: Ok(512),
+            ..FakeDirectIoProbe::default()
+        };
+        assert_eq!(probe_direct_io_alignment_with(&mut enotty), 512);
+        assert_eq!(enotty.last_pread, Some((512, 512)));
+
+        // A short file probes at offset zero; an empty file has no alignment evidence.
+        let mut short = FakeDirectIoProbe {
+            o_direct: true,
+            file_len: 512,
+            pread_result: Ok(512),
+            ..FakeDirectIoProbe::default()
+        };
+        assert_eq!(probe_direct_io_alignment_with(&mut short), 512);
+        assert_eq!(short.last_pread, Some((512, 0)));
+        let mut empty = FakeDirectIoProbe {
+            o_direct: true,
+            file_len: 0,
+            pread_result: Ok(512),
+            ..FakeDirectIoProbe::default()
+        };
+        assert_eq!(
+            probe_direct_io_alignment_with(&mut empty),
+            DEFAULT_DIRECT_IO_BLOCK
+        );
+        assert_eq!(empty.pread_calls, 0);
+
+        // 512 B O_DIRECT pread probe accepts 512 and rejects EINVAL as a 4Kn fallback.
+        let mut pread_ok = FakeDirectIoProbe {
+            o_direct: true,
+            file_len: 8192,
+            pread_result: Ok(512),
+            ..FakeDirectIoProbe::default()
+        };
+        assert_eq!(probe_direct_io_alignment_with(&mut pread_ok), 512);
+        assert_eq!(pread_ok.last_pread, Some((512, 512)));
+        let mut pread_einval = FakeDirectIoProbe {
+            o_direct: true,
+            file_len: 8192,
+            pread_result: Err(libc::EINVAL),
+            ..FakeDirectIoProbe::default()
+        };
+        assert_eq!(
+            probe_direct_io_alignment_with(&mut pread_einval),
+            DEFAULT_DIRECT_IO_BLOCK
+        );
+        // Without O_DIRECT the probe reopens the file; a failed reopen falls back to 4096.
+        let mut reopened = FakeDirectIoProbe {
+            o_direct: false,
+            reopen_ok: true,
+            pread_result: Ok(512),
+            ..FakeDirectIoProbe::default()
+        };
+        assert_eq!(probe_direct_io_alignment_with(&mut reopened), 512);
+        assert!(reopened.reopened);
+        assert_eq!(reopened.last_pread, Some((512, 512)));
+        let mut reopen_failed = FakeDirectIoProbe {
+            o_direct: false,
+            reopen_ok: false,
+            pread_result: Ok(512),
+            ..FakeDirectIoProbe::default()
+        };
+        assert_eq!(
+            probe_direct_io_alignment_with(&mut reopen_failed),
+            DEFAULT_DIRECT_IO_BLOCK
+        );
+        assert_eq!(reopen_failed.pread_calls, 0);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn live_temp_file_direct_io_alignment_is_a_supported_power_of_two() {
+        let path = std::env::temp_dir().join(format!(
+            "eos-direct-align-{}-{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, vec![0u8; 64 * 1024]).unwrap();
+        let buffered = File::open(&path).unwrap();
+        let alignment = direct_io_alignment(&buffered);
+        assert!(
+            matches!(alignment, 512 | 1024 | 2048 | 4096),
+            "unexpected direct-I/O alignment {alignment}"
+        );
+        if let Ok(direct) = direct_file(&path, false) {
+            let alignment = direct_io_alignment(&direct);
+            assert!(
+                matches!(alignment, 512 | 1024 | 2048 | 4096),
+                "unexpected O_DIRECT alignment {alignment}"
+            );
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn memlock_headroom_reserves_limit_slice_and_saturates() {
+        assert!(memlock_has_headroom(u64::MAX, None, u64::MAX));
+        let limit = 1000u64;
+        let reserve = limit / 8;
+        assert!(memlock_has_headroom(limit - reserve, Some(limit), 0));
+        assert!(!memlock_has_headroom(limit - reserve + 1, Some(limit), 0));
+        assert!(memlock_has_headroom(500, Some(limit), 375));
+        assert!(!memlock_has_headroom(500, Some(limit), 376));
+        assert!(!memlock_has_headroom(u64::MAX, Some(limit), 0));
+        assert_eq!(reserve, 125);
+
+        let capped_reserve = 64u64 << 20;
+        let large_limit = capped_reserve * 16;
+        assert!(memlock_has_headroom(
+            large_limit - capped_reserve,
+            Some(large_limit),
+            0
+        ));
+        assert!(!memlock_has_headroom(
+            large_limit - capped_reserve + 1,
+            Some(large_limit),
+            0
+        ));
+        assert!(!memlock_has_headroom(
+            u64::MAX,
+            Some(1u64 << 40),
+            u64::MAX
+        ));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn best_effort_mlock_is_nonfatal_for_an_anonymous_mapping() {
+        use crate::MlockOutcome;
+
+        assert_eq!(unsafe { try_mlock_best_effort(0, 0) }, MlockOutcome::Locked);
+        assert!(rlimit_memlock_soft().is_some());
+        let bytes = crate::page_size();
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED);
+        let outcome = unsafe { try_mlock_best_effort(ptr as usize, bytes) };
+        assert!(
+            matches!(
+                outcome,
+                MlockOutcome::Locked
+                    | MlockOutcome::SkippedInsufficientLimit { .. }
+                    | MlockOutcome::Failed(_)
+            ),
+            "unexpected mlock outcome {outcome:?}"
+        );
+        unsafe {
+            libc::munmap(ptr, bytes);
+        }
+    }
+
 }

@@ -6,18 +6,18 @@
 
 //! Bounded, direct-I/O row gathering into the same buffers used by resident tables.
 
-use super::{GatherOutcome, Stats, cache::RowCache};
+use super::{DiskConfig, GatherOutcome, Stats, cache::RowCache};
 use crate::{Result, os::ThpAdvice, startup::Phase};
 #[cfg(unix)]
 use io_uring::{EnterFlags, IoUring, opcode, types};
 use std::{
     fs::File,
     sync::{Arc, atomic::Ordering},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 #[cfg(unix)]
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 
 #[cfg(test)]
 use std::path::Path;
@@ -26,6 +26,7 @@ use std::path::Path;
 mod windows;
 
 const BLOCK: usize = 4096;
+const MIN_READ_BLOCK: usize = 512;
 const CHUNK: usize = 64 << 10;
 const DEPTH: usize = 128;
 #[cfg(not(test))]
@@ -188,6 +189,23 @@ impl Planes {
     pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut Plane> {
         std::iter::once(&mut self.weights).chain(self.scales.as_mut())
     }
+}
+
+fn active_disk_file_indices(planes: &Planes, resident_scales: bool) -> Vec<usize> {
+    let mut indices = Vec::new();
+    for seg in &planes.weights.segments {
+        indices.push(seg.file);
+    }
+    if !resident_scales
+        && let Some(scales) = &planes.scales
+    {
+        for seg in &scales.segments {
+            indices.push(seg.file);
+        }
+    }
+    indices.sort_unstable();
+    indices.dedup();
+    indices
 }
 
 impl Plane {
@@ -1384,13 +1402,587 @@ impl Drop for Aligned {
 }
 
 #[cfg(unix)]
-struct UnixLane {
+const DISCARD_FLAG: u64 = 1u64 << 63;
+#[cfg(unix)]
+const DISCARD_KEEPALIVE: u64 = DISCARD_FLAG | 1;
+#[cfg(unix)]
+const DISCARD_PAD: u64 = DISCARD_FLAG | 2;
+
+#[cfg(unix)]
+trait UringBackend: Sized {
+    fn create(entries: u32) -> std::io::Result<Self>;
+    unsafe fn register_buffers(&self, buffers: &[libc::iovec]) -> std::io::Result<()>;
+    fn register_files(&self, fds: &[RawFd]) -> std::io::Result<()>;
+    fn unregister_buffers(&self) -> std::io::Result<()>;
+    fn sq_len(&self) -> usize;
+    fn sq_is_full(&self) -> bool;
+    unsafe fn push_read_fixed(
+        &mut self,
+        file: u32,
+        buf: *mut u8,
+        len: u32,
+        buf_index: u16,
+        offset: u64,
+        user_data: u64,
+    ) -> std::result::Result<(), ()>;
+    #[cfg(test)]
+    unsafe fn push_nop(&mut self, user_data: u64) -> std::result::Result<(), ()>;
+    fn submit(&self) -> std::io::Result<usize>;
+    fn submit_and_wait(&self, want: usize) -> std::io::Result<usize>;
+    fn enter_getevents(&self, min_complete: usize) -> std::io::Result<usize>;
+    fn pop_cqe(&mut self) -> Option<(u64, i32)>;
+}
+
+#[cfg(unix)]
+struct RealUring(IoUring);
+
+#[cfg(unix)]
+impl UringBackend for RealUring {
+    fn create(entries: u32) -> std::io::Result<Self> {
+        IoUring::new(entries).map(Self)
+    }
+
+    unsafe fn register_buffers(&self, buffers: &[libc::iovec]) -> std::io::Result<()> {
+        // SAFETY: The caller keeps every registered range valid until unregistration.
+        unsafe { self.0.submitter().register_buffers(buffers) }
+    }
+
+    fn register_files(&self, fds: &[RawFd]) -> std::io::Result<()> {
+        self.0.submitter().register_files(fds)
+    }
+
+    fn unregister_buffers(&self) -> std::io::Result<()> {
+        self.0.submitter().unregister_buffers()
+    }
+
+    fn sq_len(&self) -> usize {
+        // SAFETY: The lane never holds a SubmissionQueue while querying its length.
+        unsafe { self.0.submission_shared().len() }
+    }
+
+    fn sq_is_full(&self) -> bool {
+        // SAFETY: The lane never holds a SubmissionQueue while querying fullness.
+        unsafe { self.0.submission_shared().is_full() }
+    }
+
+    unsafe fn push_read_fixed(
+        &mut self,
+        file: u32,
+        buf: *mut u8,
+        len: u32,
+        buf_index: u16,
+        offset: u64,
+        user_data: u64,
+    ) -> std::result::Result<(), ()> {
+        let entry = opcode::ReadFixed::new(types::Fixed(file), buf, len, buf_index)
+            .offset(offset)
+            .build()
+            .user_data(user_data);
+        // SAFETY: The caller passes a registered buffer index and aligned span.
+        unsafe { self.0.submission().push(&entry) }
+            .map(|_| ())
+            .map_err(|_| ())
+    }
+
+    #[cfg(test)]
+    unsafe fn push_nop(&mut self, user_data: u64) -> std::result::Result<(), ()> {
+        let entry = opcode::Nop::new().build().user_data(user_data);
+        // SAFETY: A NOP carries no user memory.
+        unsafe { self.0.submission().push(&entry) }
+            .map(|_| ())
+            .map_err(|_| ())
+    }
+
+    fn submit(&self) -> std::io::Result<usize> {
+        self.0.submit()
+    }
+
+    fn submit_and_wait(&self, want: usize) -> std::io::Result<usize> {
+        self.0.submit_and_wait(want)
+    }
+
+    fn enter_getevents(&self, min_complete: usize) -> std::io::Result<usize> {
+        // SAFETY: Submits nothing, passes no pointer, and waits for one CQE.
+        unsafe {
+            self.0.submitter().enter::<libc::sigset_t>(
+                0,
+                min_complete as u32,
+                EnterFlags::GETEVENTS.bits(),
+                None,
+            )
+        }
+    }
+
+    fn pop_cqe(&mut self) -> Option<(u64, i32)> {
+        let mut completion = self.0.completion();
+        completion
+            .next()
+            .map(|entry| (entry.user_data(), entry.result()))
+    }
+}
+
+#[cfg(all(unix, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FakeKind {
+    Real,
+    Pad,
+    Keepalive,
+    Nop,
+}
+
+#[cfg(all(unix, test))]
+#[derive(Clone, Debug)]
+struct FakeSqe {
+    kind: FakeKind,
+    file: u32,
+    buf: usize,
+    len: u32,
+    buf_index: u16,
+    offset: u64,
+    user_data: u64,
+}
+
+#[cfg(all(unix, test))]
+#[derive(Clone, Debug)]
+enum FakeCompletePlan {
+    All,
+    Only {
+        real: usize,
+        pads: usize,
+        keepalive: usize,
+    },
+}
+
+#[cfg(all(unix, test))]
+#[derive(Clone, Debug)]
+enum FakeSubmitAction {
+    Error(i32),
+    Ok {
+        consume: Option<usize>,
+        complete: FakeCompletePlan,
+    },
+}
+
+#[cfg(all(unix, test))]
+#[derive(Clone, Debug)]
+struct FakeRegistration {
+    iov_lens: Vec<usize>,
+    total_bytes: usize,
+    error: Option<i32>,
+}
+
+#[cfg(all(unix, test))]
+#[derive(Default)]
+struct FakeEnv {
+    max_registered_bytes: Option<usize>,
+    registered_bytes: usize,
+    register_attempts: Vec<FakeRegistration>,
+    unregister_count: usize,
+    unregistered_inflight_counts: Vec<usize>,
+    created_entries: Vec<u32>,
+    pushed_sqes: Vec<FakeSqe>,
+}
+
+#[cfg(all(unix, test))]
+struct FakeRingState {
+    capacity: usize,
+    sq: std::collections::VecDeque<FakeSqe>,
+    inflight: std::collections::VecDeque<FakeSqe>,
+    cq: std::collections::VecDeque<(u64, i32)>,
+    submit_script: std::collections::VecDeque<FakeSubmitAction>,
+    fds: Vec<RawFd>,
+    registered_bytes: usize,
+}
+
+#[cfg(all(unix, test))]
+impl FakeRingState {
+    fn complete(&mut self, plan: FakeCompletePlan) {
+        let (all, mut real_left, mut pads_left, mut keepalive_left) = match plan {
+            FakeCompletePlan::All => (true, 0, 0, 0),
+            FakeCompletePlan::Only {
+                real,
+                pads,
+                keepalive,
+            } => (false, real, pads, keepalive),
+        };
+        let mut remaining = std::collections::VecDeque::new();
+        let mut completed = Vec::new();
+        while let Some(sqe) = self.inflight.pop_front() {
+            let take = if all {
+                true
+            } else {
+                match sqe.kind {
+                    FakeKind::Real if real_left > 0 => {
+                        real_left -= 1;
+                        true
+                    }
+                    FakeKind::Pad if pads_left > 0 => {
+                        pads_left -= 1;
+                        true
+                    }
+                    FakeKind::Keepalive if keepalive_left > 0 => {
+                        keepalive_left -= 1;
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if take {
+                completed.push(sqe);
+            } else {
+                remaining.push_back(sqe);
+            }
+        }
+        self.inflight = remaining;
+        for sqe in completed {
+            let result = match sqe.kind {
+                FakeKind::Nop => 0,
+                _ => match self.fds.get(sqe.file as usize).copied() {
+                    Some(fd) => {
+                        // SAFETY: The registered file descriptor and aligned staging buffer stay
+                        // live for the duration of the fake completion.
+                        let result = unsafe {
+                            libc::pread(
+                                fd,
+                                sqe.buf as *mut libc::c_void,
+                                sqe.len as usize,
+                                sqe.offset as libc::off_t,
+                            )
+                        };
+                        if result < 0 {
+                            -std::io::Error::last_os_error()
+                                .raw_os_error()
+                                .unwrap_or(libc::EIO)
+                        } else {
+                            result as i32
+                        }
+                    }
+                    None => -libc::EBADF,
+                },
+            };
+            self.cq.push_back((sqe.user_data, result));
+        }
+    }
+}
+
+#[cfg(all(unix, test))]
+thread_local! {
+    static FAKE_URING_ENV: std::cell::RefCell<Option<std::sync::Arc<std::sync::Mutex<FakeEnv>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(unix, test))]
+struct FakeEnvHandle {
+    env: std::sync::Arc<std::sync::Mutex<FakeEnv>>,
+}
+
+#[cfg(all(unix, test))]
+impl FakeEnvHandle {
+    fn install(max_registered_bytes: Option<usize>) -> Self {
+        let env = std::sync::Arc::new(std::sync::Mutex::new(FakeEnv {
+            max_registered_bytes,
+            ..FakeEnv::default()
+        }));
+        FAKE_URING_ENV.with(|slot| {
+            *slot.borrow_mut() = Some(env.clone());
+        });
+        Self { env }
+    }
+}
+
+#[cfg(all(unix, test))]
+impl Drop for FakeEnvHandle {
+    fn drop(&mut self) {
+        FAKE_URING_ENV.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot
+                .as_ref()
+                .is_some_and(|env| std::sync::Arc::ptr_eq(env, &self.env))
+            {
+                *slot = None;
+            }
+        });
+    }
+}
+
+#[cfg(all(unix, test))]
+struct FakeUring {
+    state: std::sync::Arc<std::sync::Mutex<FakeRingState>>,
+    env: std::sync::Arc<std::sync::Mutex<FakeEnv>>,
+}
+
+#[cfg(all(unix, test))]
+impl FakeUring {
+    fn apply_submit(&self, wait_want: Option<usize>) -> std::io::Result<usize> {
+        let mut state = self.state.lock().unwrap();
+        let action = state.submit_script.pop_front().unwrap_or(
+            FakeSubmitAction::Ok {
+                consume: None,
+                complete: FakeCompletePlan::All,
+            },
+        );
+        match action {
+            FakeSubmitAction::Error(errno) => Err(std::io::Error::from_raw_os_error(errno)),
+            FakeSubmitAction::Ok { consume, complete } => {
+                let want = consume.unwrap_or(state.sq.len());
+                let mut consumed = 0;
+                for _ in 0..want {
+                    let Some(sqe) = state.sq.pop_front() else {
+                        break;
+                    };
+                    state.inflight.push_back(sqe);
+                    consumed += 1;
+                }
+                state.complete(complete);
+                let _ = wait_want;
+                Ok(consumed)
+            }
+        }
+    }
+}
+
+#[cfg(all(unix, test))]
+impl UringBackend for FakeUring {
+    fn create(entries: u32) -> std::io::Result<Self> {
+        let env = FAKE_URING_ENV.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            slot.get_or_insert_with(|| {
+                std::sync::Arc::new(std::sync::Mutex::new(FakeEnv::default()))
+            })
+            .clone()
+        });
+        env.lock().unwrap().created_entries.push(entries);
+        Ok(Self {
+            state: std::sync::Arc::new(std::sync::Mutex::new(FakeRingState {
+                capacity: entries.max(1) as usize,
+                sq: std::collections::VecDeque::new(),
+                inflight: std::collections::VecDeque::new(),
+                cq: std::collections::VecDeque::new(),
+                submit_script: std::collections::VecDeque::new(),
+                fds: Vec::new(),
+                registered_bytes: 0,
+            })),
+            env,
+        })
+    }
+
+    unsafe fn register_buffers(&self, buffers: &[libc::iovec]) -> std::io::Result<()> {
+        let iov_lens: Vec<usize> = buffers.iter().map(|buffer| buffer.iov_len).collect();
+        let total_bytes: usize = iov_lens.iter().sum();
+        let mut env = self.env.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        let error = match env.max_registered_bytes {
+            Some(limit) if env.registered_bytes.saturating_add(total_bytes) > limit => {
+                Some(libc::ENOMEM)
+            }
+            _ => {
+                env.registered_bytes = env
+                    .registered_bytes
+                    .checked_add(total_bytes)
+                    .expect("fake registered byte overflow");
+                state.registered_bytes = total_bytes;
+                None
+            }
+        };
+        env.register_attempts.push(FakeRegistration {
+            iov_lens,
+            total_bytes,
+            error,
+        });
+        match error {
+            Some(errno) => Err(std::io::Error::from_raw_os_error(errno)),
+            None => Ok(()),
+        }
+    }
+
+    fn register_files(&self, fds: &[RawFd]) -> std::io::Result<()> {
+        self.state.lock().unwrap().fds = fds.to_vec();
+        Ok(())
+    }
+
+    fn unregister_buffers(&self) -> std::io::Result<()> {
+        let mut env = self.env.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        env.registered_bytes = env.registered_bytes.saturating_sub(state.registered_bytes);
+        state.registered_bytes = 0;
+        env.unregister_count += 1;
+        env.unregistered_inflight_counts
+            .push(state.inflight.len());
+        Ok(())
+    }
+
+    fn sq_len(&self) -> usize {
+        self.state.lock().unwrap().sq.len()
+    }
+
+    fn sq_is_full(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.sq.len() >= state.capacity
+    }
+
+    unsafe fn push_read_fixed(
+        &mut self,
+        file: u32,
+        buf: *mut u8,
+        len: u32,
+        buf_index: u16,
+        offset: u64,
+        user_data: u64,
+    ) -> std::result::Result<(), ()> {
+        let kind = if user_data == DISCARD_KEEPALIVE {
+            FakeKind::Keepalive
+        } else if (user_data & DISCARD_FLAG) != 0 {
+            FakeKind::Pad
+        } else {
+            FakeKind::Real
+        };
+        let sqe = FakeSqe {
+            kind,
+            file,
+            buf: buf as usize,
+            len,
+            buf_index,
+            offset,
+            user_data,
+        };
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.sq.len() >= state.capacity {
+                return Err(());
+            }
+            state.sq.push_back(sqe.clone());
+        }
+        self.env.lock().unwrap().pushed_sqes.push(sqe);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    unsafe fn push_nop(&mut self, user_data: u64) -> std::result::Result<(), ()> {
+        let sqe = FakeSqe {
+            kind: FakeKind::Nop,
+            file: 0,
+            buf: 0,
+            len: 0,
+            buf_index: 0,
+            offset: 0,
+            user_data,
+        };
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.sq.len() >= state.capacity {
+                return Err(());
+            }
+            state.sq.push_back(sqe.clone());
+        }
+        self.env.lock().unwrap().pushed_sqes.push(sqe);
+        Ok(())
+    }
+
+    fn submit(&self) -> std::io::Result<usize> {
+        self.apply_submit(None)
+    }
+
+    fn submit_and_wait(&self, want: usize) -> std::io::Result<usize> {
+        self.apply_submit(Some(want))
+    }
+
+    fn enter_getevents(&self, min_complete: usize) -> std::io::Result<usize> {
+        let mut state = self.state.lock().unwrap();
+        if state.cq.len() < min_complete {
+            state.complete(FakeCompletePlan::All);
+        }
+        Ok(state.cq.len().min(min_complete))
+    }
+
+    fn pop_cqe(&mut self) -> Option<(u64, i32)> {
+        self.state.lock().unwrap().cq.pop_front()
+    }
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeepaliveState {
+    Idle,
+    /// Pushed into userspace SQ, not yet confirmed consumed by kernel `submit()`.
+    Queued,
+    /// Confirmed consumed by the kernel, awaiting a CQE.
+    InFlight,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeepaliveSubmit {
+    /// Keepalive SQE was confirmed consumed by the kernel (`keepalive_reads` incremented).
+    Submitted,
+    /// Another backing target is already due while an earlier keepalive is still
+    /// in flight in the kernel; recheck completions on a short bounded cadence.
+    InFlightBusy,
+    /// Submission did not consume the SQE (`Ok(0)`, `EAGAIN`, `EBUSY`, repeated `EINTR`,
+    /// or discard/SQ saturation); back off for a full `keepalive_interval`.
+    PendingRetry,
+    /// Lane cannot issue keepalive (broken, no discard buffer, no eligible active files).
+    Unavailable,
+}
+
+#[cfg(unix)]
+const KEEPALIVE_INFLIGHT_RECHECK: Duration = Duration::from_millis(1);
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SqeKind {
+    Real,
+    Pad,
+    Keepalive,
+}
+
+#[cfg(unix)]
+enum LaneInitError {
+    Memlock(String),
+    Other(crate::Error),
+}
+
+#[cfg(unix)]
+impl LaneInitError {
+    fn into_error(self) -> crate::Error {
+        match self {
+            Self::Memlock(message) => message.into(),
+            Self::Other(error) => error,
+        }
+    }
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DiscardTarget {
+    file: u32,
+    len: u64,
+    last_io: Instant,
+}
+
+#[cfg(unix)]
+struct UnixLane<R: UringBackend = RealUring> {
     // Drop the ring before releasing the registered staging allocation.
-    ring: IoUring,
+    ring: R,
     staging: Aligned,
     free_slots: Vec<u16>,
     slot_read: Vec<usize>,
-    in_flight: usize,
+    depth: usize,
+    read_block: usize,
+    read_batch: usize,
+    discard_buf_index: Option<u16>,
+    max_discards: usize,
+    discard_targets: Vec<DiscardTarget>,
+    pad_batch_files: Vec<usize>,
+    next_keepalive_target: usize,
+    discard_rng: u64,
+    keepalive_state: KeepaliveState,
+    next_keepalive_retry: Option<Instant>,
+    queued_keepalive_target: Option<u32>,
+    sq_order: std::collections::VecDeque<SqeKind>,
+    real_queued: usize,
+    real_in_flight: usize,
+    discard_queued: usize,
+    discard_in_flight: usize,
     /// Set after a hard `io_uring_enter` failure or a panic inside `read`. A
     /// broken lane is never reused, keeping unconsumed or kernel-held slots
     /// quarantined until `ring` drops before `staging`.
@@ -1423,42 +2015,541 @@ impl UnixOutput {
 }
 
 #[cfg(unix)]
-impl Drop for UnixLane {
+impl<R: UringBackend> Drop for UnixLane<R> {
     fn drop(&mut self) {
+        if self.real_in_flight > 0 || self.discard_in_flight > 0 {
+            self.drain_held();
+        }
         // Synchronously release registered fixed-buffer memlock accounting before
         // closing the ring fd so teardown does not queue locked pages behind
         // deferred io_uring exit work under RLIMIT_MEMLOCK.
-        let _ = self.ring.submitter().unregister_buffers();
+        let _ = self.ring.unregister_buffers();
     }
 }
 
 #[cfg(unix)]
-impl UnixLane {
-    fn new(depth: usize, files: &[Arc<File>]) -> Result<Self> {
-        let staging = Aligned::new(depth * CHUNK)?;
-        let ring = IoUring::new(depth as u32).map_err(|e| format!("Engram io_uring: {e}"))?;
-        let buffers: Vec<_> = (0..depth)
-            .map(|i| libc::iovec {
-                iov_base: staging.at(i).cast(),
-                iov_len: CHUNK,
+impl<R: UringBackend> UnixLane<R> {
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        depth: usize,
+        files: &[Arc<File>],
+        active_files: &[usize],
+        read_block: usize,
+        read_batch: usize,
+        keepalive_enabled: bool,
+        lane_idx: usize,
+    ) -> Result<Self> {
+        Self::new_inner(
+            depth,
+            files,
+            active_files,
+            read_block,
+            read_batch,
+            keepalive_enabled,
+            lane_idx,
+        )
+        .map_err(LaneInitError::into_error)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_inner(
+        depth: usize,
+        files: &[Arc<File>],
+        active_files: &[usize],
+        read_block: usize,
+        read_batch: usize,
+        keepalive_enabled: bool,
+        lane_idx: usize,
+    ) -> std::result::Result<Self, LaneInitError> {
+        let init_now = Instant::now();
+        let discard_targets: Vec<DiscardTarget> = active_files
+            .iter()
+            .filter_map(|&idx| {
+                let file = files.get(idx)?;
+                let file_len = file.metadata().ok()?.len();
+                (file_len >= read_block as u64).then_some(DiscardTarget {
+                    file: idx as u32,
+                    len: file_len,
+                    last_io: init_now,
+                })
             })
             .collect();
-        // SAFETY: Each descriptor addresses `CHUNK` bytes inside `staging`, which
-        // is declared after `ring` so the kernel releases registered buffers first.
-        unsafe { ring.submitter().register_buffers(&buffers) }
-            .map_err(|e| format!("register Engram staging: {e}"))?;
+        let create_real_only = || -> std::result::Result<
+            (Aligned, R, Option<u16>, usize, usize),
+            LaneInitError,
+        > {
+            let staging = Aligned::new(depth * CHUNK).map_err(LaneInitError::Other)?;
+            let ring = R::create(depth as u32).map_err(|err| {
+                let message = format!("Engram io_uring: {err}");
+                if err.raw_os_error() == Some(libc::ENOMEM) {
+                    LaneInitError::Memlock(message)
+                } else {
+                    LaneInitError::Other(message.into())
+                }
+            })?;
+            let buffers: Vec<_> = (0..depth)
+                .map(|i| libc::iovec {
+                    iov_base: staging.at(i).cast(),
+                    iov_len: CHUNK,
+                })
+                .collect();
+            // SAFETY: Each descriptor addresses its slot inside `staging`, which lives
+            // until the ring is dropped or the buffers are explicitly unregistered.
+            unsafe { ring.register_buffers(&buffers) }.map_err(|err| {
+                let message = format!("register Engram staging: {err}");
+                if err.raw_os_error() == Some(libc::ENOMEM) {
+                    LaneInitError::Memlock(message)
+                } else {
+                    LaneInitError::Other(message.into())
+                }
+            })?;
+            Ok((staging, ring, None, 1, 0))
+        };
+        let want_discard = !discard_targets.is_empty()
+            && ((lane_idx == 0 && keepalive_enabled) || read_batch > 1);
+        let (staging, ring, discard_buf_index, read_batch, max_discards) = if want_discard {
+            let max_discards = (read_batch.saturating_sub(1)
+                + usize::from(lane_idx == 0 && keepalive_enabled))
+            .min(depth.max(2));
+            let ring = match R::create((depth + max_discards).max(2) as u32) {
+                Ok(ring) => Some(ring),
+                Err(err) if err.raw_os_error() == Some(libc::ENOMEM) => {
+                    let fallback = create_real_only()?;
+                    eprintln!(
+                        "warning: Engram io_uring discard ring sizing hit memory lock limit ({err}); continuing with real-read depth {depth} and optional keepalive/read-batch padding disabled"
+                    );
+                    return Self::finish_new(
+                        fallback.0,
+                        fallback.1,
+                        fallback.2,
+                        fallback.3,
+                        fallback.4,
+                        depth,
+                        files,
+                        read_block,
+                        discard_targets,
+                    );
+                }
+                Err(err) => {
+                    return Err(LaneInitError::Other(
+                        format!("Engram io_uring: {err}").into(),
+                    ));
+                }
+            };
+            let ring = ring.expect("ring created when no early fallback occurred");
+            let staging = Aligned::new(depth * CHUNK + BLOCK).map_err(LaneInitError::Other)?;
+            let mut buffers: Vec<_> = (0..depth)
+                .map(|i| libc::iovec {
+                    iov_base: staging.at(i).cast(),
+                    iov_len: CHUNK,
+                })
+                .collect();
+            buffers.push(libc::iovec {
+                iov_base: (staging.0 + depth * CHUNK) as *mut libc::c_void,
+                iov_len: BLOCK,
+            });
+            // SAFETY: Each descriptor addresses its slot inside `staging`, which lives
+            // until the ring is dropped or the buffers are explicitly unregistered.
+            match unsafe { ring.register_buffers(&buffers) } {
+                Ok(()) => (staging, ring, Some(depth as u16), read_batch, max_discards),
+                Err(err) if err.raw_os_error() == Some(libc::ENOMEM) => {
+                    // Drop the expanded ring before staging so exact real-only ring
+                    // entries and buffer pinning are retried with zero extra memlock.
+                    drop(ring);
+                    drop(staging);
+                    let fallback = create_real_only()?;
+                    eprintln!(
+                        "warning: Engram io_uring discard buffer registration hit memory lock limit ({err}); continuing with real-read depth {depth} and optional keepalive/read-batch padding disabled"
+                    );
+                    fallback
+                }
+                Err(err) => {
+                    return Err(LaneInitError::Other(
+                        format!("register Engram staging: {err}").into(),
+                    ));
+                }
+            }
+        } else {
+            create_real_only()?
+        };
+        Self::finish_new(
+            staging,
+            ring,
+            discard_buf_index,
+            read_batch,
+            max_discards,
+            depth,
+            files,
+            read_block,
+            discard_targets,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_new(
+        staging: Aligned,
+        ring: R,
+        discard_buf_index: Option<u16>,
+        read_batch: usize,
+        max_discards: usize,
+        depth: usize,
+        files: &[Arc<File>],
+        read_block: usize,
+        discard_targets: Vec<DiscardTarget>,
+    ) -> std::result::Result<Self, LaneInitError> {
         let raw_fds: Vec<_> = files.iter().map(|file| file.as_raw_fd()).collect();
-        ring.submitter()
-            .register_files(&raw_fds)
-            .map_err(|e| format!("register Engram files: {e}"))?;
+        ring.register_files(&raw_fds)
+            .map_err(|err| LaneInitError::Other(format!("register Engram files: {err}").into()))?;
+        let pad_batch_files = Vec::with_capacity(discard_targets.len());
         Ok(Self {
             ring,
             staging,
             free_slots: (0..depth as u16).rev().collect(),
             slot_read: vec![0; depth],
-            in_flight: 0,
+            depth,
+            read_block,
+            read_batch,
+            discard_buf_index,
+            max_discards,
+            discard_targets,
+            pad_batch_files,
+            next_keepalive_target: 0,
+            discard_rng: 0x9E37_79B9_7F4A_7C15,
+            keepalive_state: KeepaliveState::Idle,
+            next_keepalive_retry: None,
+            queued_keepalive_target: None,
+            sq_order: std::collections::VecDeque::with_capacity(depth + max_discards),
+            real_queued: 0,
+            real_in_flight: 0,
+            discard_queued: 0,
+            discard_in_flight: 0,
             broken: None,
         })
+    }
+
+    fn has_discard_buffer(&self) -> bool {
+        self.discard_buf_index.is_some()
+    }
+
+    fn discard_buf_ptr(&self) -> *mut u8 {
+        (self.staging.0 + self.depth * CHUNK) as *mut u8
+    }
+
+    fn next_discard_offset_for_len(&mut self, file_len: u64) -> Option<u64> {
+        let block = self.read_block as u64;
+        let sectors = file_len / block;
+        if sectors == 0 {
+            return None;
+        }
+        let mut x = self.discard_rng;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.discard_rng = x;
+        Some((x % sectors) * block)
+    }
+
+    fn mark_file_activity(&mut self, file: u32, now: Instant) {
+        for target in &mut self.discard_targets {
+            if target.file == file {
+                target.last_io = now;
+            }
+        }
+    }
+
+    fn time_until_keepalive_at(&self, now: Instant, interval: Duration) -> Option<Duration> {
+        if self.discard_targets.is_empty() {
+            return None;
+        }
+        self.discard_targets
+            .iter()
+            .map(|target| interval.saturating_sub(now.saturating_duration_since(target.last_io)))
+            .min()
+    }
+
+    fn select_due_keepalive_target(&self, now: Instant, interval: Duration) -> Option<usize> {
+        let len = self.discard_targets.len();
+        if len == 0 {
+            return None;
+        }
+        let rotation = self.next_keepalive_target % len;
+        self.discard_targets
+            .iter()
+            .enumerate()
+            .filter(|(_, target)| now.saturating_duration_since(target.last_io) >= interval)
+            .min_by_key(|&(idx, target)| (target.last_io, (idx + len - rotation) % len))
+            .map(|(idx, _)| idx)
+    }
+
+    fn next_pad_target_offset(&mut self, pad_index: usize) -> Option<(u32, u64)> {
+        let target = if self.pad_batch_files.is_empty() {
+            if self.discard_targets.is_empty() {
+                return None;
+            }
+            self.discard_targets[pad_index % self.discard_targets.len()]
+        } else {
+            let file_idx = self.pad_batch_files[pad_index % self.pad_batch_files.len()] as u32;
+            *self
+                .discard_targets
+                .iter()
+                .find(|target| target.file == file_idx)?
+        };
+        let offset = self.next_discard_offset_for_len(target.len)?;
+        Some((target.file, offset))
+    }
+
+    fn reconcile_sq_consumed(&mut self, sq_before: usize, stats: &Stats) -> (bool, u64) {
+        let sq_after = self.ring.sq_len();
+        let consumed = sq_before.saturating_sub(sq_after);
+        let mut keepalive_consumed = false;
+        let mut pads_consumed = 0u64;
+        for _ in 0..consumed {
+            match self.sq_order.pop_front() {
+                Some(SqeKind::Real) => {
+                    self.real_queued = self.real_queued.saturating_sub(1);
+                    self.real_in_flight += 1;
+                }
+                Some(SqeKind::Pad) => {
+                    self.discard_queued = self.discard_queued.saturating_sub(1);
+                    self.discard_in_flight += 1;
+                    pads_consumed += 1;
+                }
+                Some(SqeKind::Keepalive) => {
+                    self.keepalive_state = KeepaliveState::InFlight;
+                    self.discard_queued = self.discard_queued.saturating_sub(1);
+                    self.discard_in_flight += 1;
+                    if let Some(file) = self.queued_keepalive_target.take() {
+                        self.mark_file_activity(file, Instant::now());
+                    }
+                    stats.keepalive_reads.fetch_add(1, Ordering::Relaxed);
+                    keepalive_consumed = true;
+                }
+                None => break,
+            }
+        }
+        (keepalive_consumed, pads_consumed)
+    }
+
+    fn reap_completions(&mut self) -> usize {
+        let mut reaped = 0usize;
+        while let Some((user_data, _result)) = self.ring.pop_cqe() {
+            reaped += 1;
+            if (user_data & DISCARD_FLAG) != 0 {
+                self.discard_in_flight = self.discard_in_flight.saturating_sub(1);
+                if user_data == DISCARD_KEEPALIVE {
+                    self.keepalive_state = KeepaliveState::Idle;
+                }
+            } else {
+                self.real_in_flight = self.real_in_flight.saturating_sub(1);
+                self.free_slots.push(user_data as u16);
+            }
+        }
+        reaped
+    }
+
+    fn issue_keepalive_read_for_target(
+        &mut self,
+        target_idx: usize,
+        stats: &Stats,
+    ) -> KeepaliveSubmit {
+        if self.broken.is_some() || self.discard_buf_index.is_none() {
+            return KeepaliveSubmit::Unavailable;
+        }
+        self.reap_completions();
+        match self.keepalive_state {
+            KeepaliveState::InFlight => return KeepaliveSubmit::InFlightBusy,
+            KeepaliveState::Queued => {
+                let expected_sq = self.sq_order.len();
+                if self.ring.sq_len() < expected_sq {
+                    let (consumed, pads) = self.reconcile_sq_consumed(expected_sq, stats);
+                    if pads != 0 {
+                        stats.pad_reads.fetch_add(pads, Ordering::Relaxed);
+                    }
+                    if consumed || self.keepalive_state == KeepaliveState::InFlight {
+                        return KeepaliveSubmit::Submitted;
+                    }
+                }
+                if self.ring.sq_len() == 0 {
+                    return KeepaliveSubmit::PendingRetry;
+                }
+            }
+            KeepaliveState::Idle => {
+                if self.discard_queued + self.discard_in_flight >= self.max_discards {
+                    return KeepaliveSubmit::PendingRetry;
+                }
+                let Some(target) = self.discard_targets.get(target_idx).copied() else {
+                    return KeepaliveSubmit::Unavailable;
+                };
+                self.next_keepalive_target = (target_idx + 1) % self.discard_targets.len();
+                let Some(offset) = self.next_discard_offset_for_len(target.len) else {
+                    return KeepaliveSubmit::Unavailable;
+                };
+                let buf = self.discard_buf_ptr();
+                let len = self.read_block as u32;
+                let buf_index = self
+                    .discard_buf_index
+                    .expect("discard buffer checked before pushing keepalive");
+                // SAFETY: The discard scratch buffer is registered at `buf_index`
+                // and its offset/length are block aligned inside an active file.
+                let pushed = unsafe {
+                    self.ring.push_read_fixed(
+                        target.file,
+                        buf,
+                        len,
+                        buf_index,
+                        offset,
+                        DISCARD_KEEPALIVE,
+                    )
+                };
+                if pushed.is_err() {
+                    return KeepaliveSubmit::PendingRetry;
+                }
+                self.queued_keepalive_target = Some(target.file);
+                self.sq_order.push_back(SqeKind::Keepalive);
+                self.keepalive_state = KeepaliveState::Queued;
+                self.discard_queued += 1;
+            }
+        }
+        let sq_before = self.ring.sq_len();
+        let mut eintr_retries = 0usize;
+        let mut last_error: Option<std::io::Error> = None;
+        loop {
+            match self.ring.submit() {
+                Ok(_) => break,
+                Err(error)
+                    if error.raw_os_error() == Some(libc::EINTR)
+                        && eintr_retries < 4
+                        && self.ring.sq_len() == sq_before =>
+                {
+                    eintr_retries += 1;
+                }
+                Err(error) => {
+                    last_error = Some(error);
+                    break;
+                }
+            }
+        }
+        let (consumed, pads) = self.reconcile_sq_consumed(sq_before, stats);
+        if pads != 0 {
+            stats.pad_reads.fetch_add(pads, Ordering::Relaxed);
+        }
+        if consumed || self.keepalive_state == KeepaliveState::InFlight {
+            return KeepaliveSubmit::Submitted;
+        }
+        match last_error {
+            Some(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EAGAIN | libc::EBUSY | libc::EINTR)
+                ) =>
+            {
+                KeepaliveSubmit::PendingRetry
+            }
+            Some(error) => {
+                let reason = format!("submit Engram keepalive: {error}");
+                self.broken = Some(reason);
+                self.drain_held();
+                KeepaliveSubmit::Unavailable
+            }
+            None => KeepaliveSubmit::PendingRetry,
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn issue_keepalive_read(&mut self, stats: &Stats) -> KeepaliveSubmit {
+        if self.discard_targets.is_empty() {
+            return KeepaliveSubmit::Unavailable;
+        }
+        let target_idx = self.next_keepalive_target % self.discard_targets.len();
+        self.issue_keepalive_read_for_target(target_idx, stats)
+    }
+
+    fn issue_due_keepalive_read(
+        &mut self,
+        now: Instant,
+        interval: Duration,
+        stats: &Stats,
+    ) -> Option<KeepaliveSubmit> {
+        if self.broken.is_some()
+            || self.discard_buf_index.is_none()
+            || self.discard_targets.is_empty()
+        {
+            return Some(KeepaliveSubmit::Unavailable);
+        }
+        self.reap_completions();
+        match self.keepalive_state {
+            KeepaliveState::InFlight => {
+                if self.select_due_keepalive_target(now, interval).is_some() {
+                    Some(KeepaliveSubmit::InFlightBusy)
+                } else {
+                    None
+                }
+            }
+            KeepaliveState::Queued => Some(self.issue_keepalive_read_for_target(0, stats)),
+            KeepaliveState::Idle => {
+                let target_idx = self.select_due_keepalive_target(now, interval)?;
+                Some(self.issue_keepalive_read_for_target(target_idx, stats))
+            }
+        }
+    }
+
+    fn time_until_keepalive(&mut self, now: Instant, interval: Duration) -> Option<Duration> {
+        let reaped = self.reap_completions();
+        if self.broken.is_some() || !self.has_discard_buffer() || self.discard_targets.is_empty() {
+            return None;
+        }
+        let earliest_due = self.time_until_keepalive_at(now, interval)?;
+        if let Some(retry_at) = self.next_keepalive_retry {
+            if reaped > 0
+                && self.keepalive_state == KeepaliveState::Idle
+                && self.discard_queued + self.discard_in_flight < self.max_discards
+                && !self.ring.sq_is_full()
+            {
+                self.next_keepalive_retry = None;
+            } else {
+                let retry_wait = retry_at.saturating_duration_since(now);
+                return Some(retry_wait.max(earliest_due));
+            }
+        }
+        Some(earliest_due)
+    }
+
+    fn maybe_keepalive(&mut self, now: Instant, interval: Duration, stats: &Stats) -> bool {
+        if self.broken.is_some() || !self.has_discard_buffer() || self.discard_targets.is_empty() {
+            return false;
+        }
+        let reaped = self.reap_completions();
+        if let Some(retry_at) = self.next_keepalive_retry {
+            if reaped > 0
+                && self.keepalive_state == KeepaliveState::Idle
+                && self.discard_queued + self.discard_in_flight < self.max_discards
+                && !self.ring.sq_is_full()
+            {
+                self.next_keepalive_retry = None;
+            } else if now < retry_at {
+                return false;
+            }
+        }
+        match self.issue_due_keepalive_read(now, interval, stats) {
+            None => false,
+            Some(KeepaliveSubmit::Submitted) => {
+                self.next_keepalive_retry = None;
+                true
+            }
+            Some(KeepaliveSubmit::InFlightBusy) => {
+                self.next_keepalive_retry = Some(now + KEEPALIVE_INFLIGHT_RECHECK.min(interval));
+                false
+            }
+            Some(KeepaliveSubmit::PendingRetry) => {
+                self.next_keepalive_retry = Some(now + interval);
+                false
+            }
+            Some(KeepaliveSubmit::Unavailable) => {
+                self.next_keepalive_retry = None;
+                false
+            }
+        }
     }
 
     fn gather(
@@ -1485,28 +2576,22 @@ impl UnixLane {
     /// Wait for every completion already consumed by the kernel without
     /// resubmitting entries still sitting in the submission queue.
     fn drain_held(&mut self) {
-        let unconsumed = self.ring.submission().len();
-        let mut held = self.in_flight.saturating_sub(unconsumed);
-        while held > 0 {
-            let mut completed = 0usize;
-            for entry in self.ring.completion() {
-                self.in_flight = self.in_flight.saturating_sub(1);
-                self.free_slots.push(entry.user_data() as u16);
-                completed += 1;
+        while self.real_in_flight + self.discard_in_flight > 0 {
+            while let Some((user_data, _result)) = self.ring.pop_cqe() {
+                if (user_data & DISCARD_FLAG) != 0 {
+                    self.discard_in_flight = self.discard_in_flight.saturating_sub(1);
+                    if user_data == DISCARD_KEEPALIVE {
+                        self.keepalive_state = KeepaliveState::Idle;
+                    }
+                } else {
+                    self.real_in_flight = self.real_in_flight.saturating_sub(1);
+                    self.free_slots.push(user_data as u16);
+                }
             }
-            held = held.saturating_sub(completed);
-            if held == 0 {
+            if self.real_in_flight + self.discard_in_flight == 0 {
                 break;
             }
-            // SAFETY: Submits nothing and passes no pointer; waits for one CQE.
-            let waited = unsafe {
-                self.ring.submitter().enter::<libc::sigset_t>(
-                    0,
-                    1,
-                    EnterFlags::GETEVENTS.bits(),
-                    None,
-                )
-            };
+            let waited = self.ring.enter_getevents(1);
             if let Err(error) = waited {
                 if matches!(
                     error.raw_os_error(),
@@ -1530,6 +2615,10 @@ impl UnixLane {
         if let Some(reason) = &self.broken {
             return Err(format!("Engram io_uring lane failed earlier: {reason}").into());
         }
+        self.reap_completions();
+        if reads.is_empty() {
+            return Ok(());
+        }
         let mut timing = DiskTimings {
             stats,
             plan: 0,
@@ -1540,51 +2629,124 @@ impl UnixLane {
         let mut next_read = 0usize;
         let mut queued_reads = 0u64;
         let mut queued_bytes = 0u64;
+        let mut consumed_pads = 0u64;
         let mut failure: Option<String> = None;
 
-        while (failure.is_none() && next_read < reads.len()) || self.in_flight > 0 {
+        while (failure.is_none() && next_read < reads.len())
+            || self.real_queued > 0
+            || self.real_in_flight > 0
+        {
             let mut now = Instant::now();
             if failure.is_none() && next_read < reads.len() && !self.free_slots.is_empty() {
+                while next_read < reads.len() && !self.ring.sq_is_full() {
+                    let Some(slot) = self.free_slots.pop() else {
+                        break;
+                    };
+                    let read = &reads[next_read];
+                    let file = read.file as u32;
+                    let nbytes = read.nbytes as u32;
+                    let offset = read.offset;
+                    let buf = self.staging.at(slot as usize);
+                    // SAFETY: `slot` came from `free_slots`, so no in-flight read
+                    // references its registered buffer.
+                    if unsafe {
+                        self.ring.push_read_fixed(
+                            file,
+                            buf,
+                            nbytes,
+                            slot,
+                            offset,
+                            slot as u64,
+                        )
+                    }
+                    .is_err()
+                    {
+                        self.free_slots.push(slot);
+                        failure = Some("Engram submission queue full".to_string());
+                        break;
+                    }
+                    self.slot_read[slot as usize] = next_read;
+                    next_read += 1;
+                    self.sq_order.push_back(SqeKind::Real);
+                    self.real_queued += 1;
+                    queued_reads += 1;
+                    queued_bytes += nbytes as u64;
+                }
+                if failure.is_none()
+                    && next_read == reads.len()
+                    && reads.len() < self.depth
+                    && self.read_batch > 1
+                    && self.discard_buf_index.is_some()
                 {
-                    let mut sq = self.ring.submission();
-                    while next_read < reads.len() && !sq.is_full() {
-                        let Some(slot) = self.free_slots.pop() else {
+                    self.pad_batch_files.clear();
+                    for read in reads {
+                        if !self.pad_batch_files.contains(&read.file)
+                            && self
+                                .discard_targets
+                                .iter()
+                                .any(|target| target.file == read.file as u32)
+                        {
+                            self.pad_batch_files.push(read.file);
+                        }
+                    }
+                    let mut total_outstanding = self.real_queued
+                        + self.real_in_flight
+                        + self.discard_queued
+                        + self.discard_in_flight;
+                    let mut discard_outstanding = self.discard_queued + self.discard_in_flight;
+                    let mut pad_index = 0usize;
+                    while total_outstanding < self.depth
+                        && total_outstanding % self.read_batch != 0
+                        && discard_outstanding < self.max_discards
+                        && !self.ring.sq_is_full()
+                    {
+                        let Some((file_id, offset)) = self.next_pad_target_offset(pad_index) else {
                             break;
                         };
-                        let read = &reads[next_read];
-                        let entry = opcode::ReadFixed::new(
-                            types::Fixed(read.file as u32),
-                            self.staging.at(slot as usize),
-                            read.nbytes as u32,
-                            slot,
-                        )
-                        .offset(read.offset)
-                        .build()
-                        .user_data(slot as u64);
-                        // SAFETY: `slot` came from `free_slots`, so no in-flight read
-                        // references its registered buffer.
-                        if unsafe { sq.push(&entry) }.is_err() {
-                            self.free_slots.push(slot);
-                            failure = Some("Engram submission queue full".to_string());
+                        pad_index += 1;
+                        let buf = self.discard_buf_ptr();
+                        let len = self.read_block as u32;
+                        let buf_index = self
+                            .discard_buf_index
+                            .expect("discard buffer checked before padding");
+                        // SAFETY: The discard scratch buffer is registered at
+                        // `buf_index` and the selected offset/length are block
+                        // aligned inside an active discard target file.
+                        let pushed = unsafe {
+                            self.ring.push_read_fixed(
+                                file_id,
+                                buf,
+                                len,
+                                buf_index,
+                                offset,
+                                DISCARD_PAD,
+                            )
+                        };
+                        if pushed.is_err() {
                             break;
                         }
-                        self.slot_read[slot as usize] = next_read;
-                        next_read += 1;
-                        self.in_flight += 1;
-                        queued_reads += 1;
-                        queued_bytes += read.nbytes as u64;
+                        self.sq_order.push_back(SqeKind::Pad);
+                        self.discard_queued += 1;
+                        total_outstanding += 1;
+                        discard_outstanding += 1;
                     }
                 }
                 let after_submit = Instant::now();
                 timing.submit += after_submit.duration_since(now).as_nanos() as u64;
                 now = after_submit;
             }
-            if self.in_flight == 0 {
+            if self.real_queued == 0 && self.real_in_flight == 0 {
+                if failure.is_none() && next_read < reads.len() {
+                    failure = Some("Engram submission queue full".to_string());
+                }
                 break;
             }
+            let sq_before = self.ring.sq_len();
             let result = self.ring.submit_and_wait(1);
             let after_wait = Instant::now();
             timing.wait += after_wait.duration_since(now).as_nanos() as u64;
+            let (_, pads) = self.reconcile_sq_consumed(sq_before, stats);
+            consumed_pads += pads;
             match result {
                 Ok(_) => {}
                 Err(error)
@@ -1601,14 +2763,23 @@ impl UnixLane {
                     self.broken = Some(reason.clone());
                     stats.disk_reads.fetch_add(queued_reads, Ordering::Relaxed);
                     stats.disk_bytes.fetch_add(queued_bytes, Ordering::Relaxed);
+                    if consumed_pads != 0 {
+                        stats.pad_reads.fetch_add(consumed_pads, Ordering::Relaxed);
+                    }
                     return Err(reason.into());
                 }
             }
-            for entry in self.ring.completion() {
-                self.in_flight -= 1;
-                let slot = entry.user_data() as usize;
+            while let Some((user_data, count)) = self.ring.pop_cqe() {
+                if (user_data & DISCARD_FLAG) != 0 {
+                    self.discard_in_flight = self.discard_in_flight.saturating_sub(1);
+                    if user_data == DISCARD_KEEPALIVE {
+                        self.keepalive_state = KeepaliveState::Idle;
+                    }
+                    continue;
+                }
+                self.real_in_flight = self.real_in_flight.saturating_sub(1);
+                let slot = user_data as usize;
                 let read = &reads[self.slot_read[slot]];
-                let count = entry.result();
                 if count < 0 || (count as usize) < read.required {
                     failure.get_or_insert_with(|| {
                         format!(
@@ -1638,11 +2809,145 @@ impl UnixLane {
         // the metric aligned with armed direct-I/O requests.
         stats.disk_reads.fetch_add(queued_reads, Ordering::Relaxed);
         stats.disk_bytes.fetch_add(queued_bytes, Ordering::Relaxed);
+        if consumed_pads != 0 {
+            stats.pad_reads.fetch_add(consumed_pads, Ordering::Relaxed);
+        }
         if let Some(error) = failure {
             return Err(error.into());
         }
         Ok(())
     }
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn build_unix_lanes_inner<R: UringBackend>(
+    workers: usize,
+    total_depth: usize,
+    files: &[Arc<File>],
+    active_files: &[usize],
+    read_block: usize,
+    read_batch: usize,
+    keepalive_enabled: bool,
+) -> std::result::Result<Vec<UnixLane<R>>, LaneInitError> {
+    let depth = (total_depth / workers).max(1);
+    let mut lanes = Vec::with_capacity(workers);
+    for lane_idx in 0..workers {
+        match UnixLane::<R>::new_inner(
+            depth,
+            files,
+            active_files,
+            read_block,
+            read_batch,
+            keepalive_enabled,
+            lane_idx,
+        ) {
+            Ok(lane) => lanes.push(lane),
+            Err(LaneInitError::Memlock(err)) => {
+                if lanes.iter().any(|lane| lane.has_discard_buffer()) {
+                    drop(lanes);
+                    eprintln!(
+                        "warning: Engram io_uring aggregate discard buffer registration hit memory lock limit ({err}); retrying all {workers} lane(s) with optional keepalive/read-batch padding disabled"
+                    );
+                    let mut lanes = Vec::with_capacity(workers);
+                    for lane_idx in 0..workers {
+                        lanes.push(UnixLane::<R>::new_inner(
+                            depth,
+                            files,
+                            active_files,
+                            read_block,
+                            1,
+                            false,
+                            lane_idx,
+                        )?);
+                    }
+                    return Ok(lanes);
+                }
+                return Err(LaneInitError::Memlock(err));
+            }
+            Err(LaneInitError::Other(err)) => return Err(LaneInitError::Other(err)),
+        }
+    }
+    Ok(lanes)
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn build_unix_lanes<R: UringBackend>(
+    workers: usize,
+    total_depth: usize,
+    files: &[Arc<File>],
+    active_files: &[usize],
+    read_block: usize,
+    read_batch: usize,
+    keepalive_enabled: bool,
+) -> Result<Vec<UnixLane<R>>> {
+    build_unix_lanes_inner::<R>(
+        workers,
+        total_depth,
+        files,
+        active_files,
+        read_block,
+        read_batch,
+        keepalive_enabled,
+    )
+    .map_err(LaneInitError::into_error)
+}
+
+#[cfg(unix)]
+struct UnixLaneSetSpec<'a> {
+    active_files: &'a [usize],
+    read_block: usize,
+    read_batch: usize,
+    keepalive_enabled: bool,
+}
+
+#[cfg(unix)]
+fn build_unix_lane_sets<R: UringBackend>(
+    workers: usize,
+    total_depth: usize,
+    files: &[Arc<File>],
+    specs: &[UnixLaneSetSpec<'_>],
+) -> Result<Vec<Vec<UnixLane<R>>>> {
+    let mut lane_sets: Vec<Vec<UnixLane<R>>> = Vec::with_capacity(specs.len());
+    for spec in specs {
+        match build_unix_lanes_inner::<R>(
+            workers,
+            total_depth,
+            files,
+            spec.active_files,
+            spec.read_block,
+            spec.read_batch,
+            spec.keepalive_enabled,
+        ) {
+            Ok(lanes) => lane_sets.push(lanes),
+            Err(LaneInitError::Memlock(err)) => {
+                if lane_sets.iter().flatten().any(|lane| lane.has_discard_buffer()) {
+                    drop(lane_sets);
+                    eprintln!(
+                        "warning: Engram io_uring cross-table discard buffer registration hit memory lock limit ({err}); retrying all {} disk table(s) with optional keepalive/read-batch padding disabled",
+                        specs.len()
+                    );
+                    let mut rebuilt = Vec::with_capacity(specs.len());
+                    for spec in specs {
+                        rebuilt.push(build_unix_lanes::<R>(
+                            workers,
+                            total_depth,
+                            files,
+                            spec.active_files,
+                            spec.read_block,
+                            1,
+                            false,
+                        )?);
+                    }
+                    return Ok(rebuilt);
+                }
+                return Err(err.into());
+            }
+            Err(LaneInitError::Other(err)) => return Err(err),
+        }
+    }
+    Ok(lane_sets)
 }
 
 pub(crate) struct DiskReader {
@@ -1656,6 +2961,9 @@ pub(crate) struct DiskReader {
     _files: Vec<Arc<File>>,
     fragments: Vec<Fragment>,
     reads: Vec<Read>,
+    read_block: usize,
+    #[cfg(unix)]
+    keepalive_interval: Option<Duration>,
     resident_scales: Option<Resident>,
     /// Bounded coalesced multi-lane batch capacity and reusable scratch buffers
     /// (populated only for uncached `Data::Disk`; zero-sized when owned by `CachedReader`).
@@ -1703,6 +3011,9 @@ impl DiskReader {
             _files: Vec::new(),
             fragments: Vec::new(),
             reads: Vec::new(),
+            read_block: BLOCK,
+            #[cfg(unix)]
+            keepalive_interval: None,
             resident_scales: None,
             max_batch_rows: 0,
             batch_reqs: Vec::new(),
@@ -1714,44 +3025,225 @@ impl DiskReader {
         }
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     fn from_files_with_depth(
         files: &[Arc<File>],
         stats: Arc<Stats>,
         workers: usize,
-        #[cfg_attr(windows, allow(unused_variables))] total_depth: usize,
+        total_depth: usize,
     ) -> Result<Self> {
+        let planes = Planes::single(Plane {
+            segments: (0..files.len())
+                .map(|file| PlaneSegment {
+                    file,
+                    offset: 0,
+                    nbytes: 1,
+                })
+                .collect(),
+            nbytes: files.len(),
+            row_bytes: 1,
+        });
+        Self::from_files_with_config(
+            files,
+            &planes,
+            false,
+            stats,
+            workers,
+            total_depth,
+            DiskConfig::disabled(),
+        )
+    }
+
+    fn from_files_with_config(
+        files: &[Arc<File>],
+        planes: &Planes,
+        resident_scales: bool,
+        stats: Arc<Stats>,
+        workers: usize,
+        total_depth: usize,
+        config: DiskConfig,
+    ) -> Result<Self> {
+        Self::from_files_with_alignment_probe(
+            files,
+            planes,
+            resident_scales,
+            stats,
+            workers,
+            total_depth,
+            config,
+            |file| crate::os::direct_io_alignment(file),
+        )
+    }
+
+    fn from_tables_with_config(
+        files: &[Arc<File>],
+        table_plans: &[(&Planes, bool)],
+        stats: Arc<Stats>,
+        workers: usize,
+        total_depth: usize,
+        config: DiskConfig,
+    ) -> Result<Vec<Self>> {
+        Self::from_tables_with_alignment_probe(
+            files,
+            table_plans,
+            stats,
+            workers,
+            total_depth,
+            config,
+            |file| crate::os::direct_io_alignment(file),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_tables_with_alignment_probe(
+        files: &[Arc<File>],
+        table_plans: &[(&Planes, bool)],
+        stats: Arc<Stats>,
+        workers: usize,
+        #[cfg_attr(windows, allow(unused_variables))] total_depth: usize,
+        config: DiskConfig,
+        align_of: impl Fn(&File) -> usize,
+    ) -> Result<Vec<Self>> {
         if !matches!(workers, 1 | 2 | 4 | 8) {
             return Err("embedding table workers must be 1, 2, 4, or 8".into());
         }
+        if table_plans.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut per_table = Vec::with_capacity(table_plans.len());
+        for &(planes, resident_scales) in table_plans {
+            let active_files = active_disk_file_indices(planes, resident_scales);
+            #[cfg(unix)]
+            let detected_block = if active_files.is_empty() {
+                BLOCK
+            } else {
+                active_files
+                    .iter()
+                    .filter_map(|&idx| files.get(idx))
+                    .map(|file| align_of(file.as_ref()))
+                    .max()
+                    .unwrap_or(BLOCK)
+            };
+            #[cfg(not(unix))]
+            let detected_block = {
+                let _ = (&active_files, &align_of);
+                BLOCK
+            };
+            #[cfg(test)]
+            let detected_block = config.read_block_override.unwrap_or(detected_block);
+            let read_block = if (MIN_READ_BLOCK..=BLOCK).contains(&detected_block)
+                && detected_block.is_power_of_two()
+                && BLOCK % detected_block == 0
+                && CHUNK % detected_block == 0
+            {
+                detected_block
+            } else {
+                BLOCK
+            };
+            let read_batch = config
+                .read_batch
+                .unwrap_or_else(|| {
+                    if cfg!(target_os = "linux") && read_block == MIN_READ_BLOCK {
+                        8
+                    } else {
+                        1
+                    }
+                })
+                .max(1);
+            per_table.push((active_files, read_block, read_batch));
+        }
         #[cfg(unix)]
-        let lanes = {
-            let depth = (total_depth / workers).max(1);
-            let mut lanes = Vec::with_capacity(workers);
-            for _ in 0..workers {
-                lanes.push(UnixLane::new(depth, files)?);
-            }
-            lanes
+        let lane_sets = {
+            let specs: Vec<UnixLaneSetSpec<'_>> = per_table
+                .iter()
+                .map(|(active_files, read_block, read_batch)| UnixLaneSetSpec {
+                    active_files,
+                    read_block: *read_block,
+                    read_batch: *read_batch,
+                    keepalive_enabled: config.keepalive_ms > 0,
+                })
+                .collect();
+            build_unix_lane_sets::<RealUring>(workers, total_depth, files, &specs)?
         };
         #[cfg(windows)]
-        let windows = windows::Readers::new(files, workers)?;
-        Ok(Self {
+        let windows_readers = {
+            let mut windows = Vec::with_capacity(per_table.len());
+            for _ in &per_table {
+                windows.push(windows::Readers::new(files, workers)?);
+            }
+            windows
+        };
+        #[cfg(not(unix))]
+        {
+            let _ = (&config.keepalive_ms, &per_table);
+        }
+        #[cfg(unix)]
+        let mut lane_sets = lane_sets.into_iter();
+        #[cfg(windows)]
+        let mut windows_readers = windows_readers.into_iter();
+        let mut readers = Vec::with_capacity(per_table.len());
+        for (_, read_block, _) in per_table {
+            #[cfg(unix)]
+            let lanes = lane_sets
+                .next()
+                .expect("one lane set per disk table");
+            #[cfg(unix)]
+            let keepalive_interval = (config.keepalive_ms > 0
+                && lanes.first().is_some_and(UnixLane::has_discard_buffer))
+            .then(|| Duration::from_millis(config.keepalive_ms));
             #[cfg(windows)]
-            windows,
-            #[cfg(unix)]
-            lanes,
-            #[cfg(unix)]
-            _files: files.to_vec(),
-            fragments: Vec::new(),
-            reads: Vec::new(),
-            resident_scales: None,
-            max_batch_rows: 0,
-            batch_reqs: Vec::new(),
-            batch_unique_ids: Vec::new(),
-            batch_groups: Vec::new(),
-            batch_scratch: Vec::new(),
+            let windows = windows_readers
+                .next()
+                .expect("one windows reader set per disk table");
+            readers.push(Self {
+                #[cfg(windows)]
+                windows,
+                #[cfg(unix)]
+                lanes,
+                #[cfg(unix)]
+                _files: files.to_vec(),
+                fragments: Vec::new(),
+                reads: Vec::new(),
+                read_block,
+                #[cfg(unix)]
+                keepalive_interval,
+                resident_scales: None,
+                max_batch_rows: 0,
+                batch_reqs: Vec::new(),
+                batch_unique_ids: Vec::new(),
+                batch_groups: Vec::new(),
+                batch_scratch: Vec::new(),
+                stats: stats.clone(),
+                numa_node: None,
+            });
+        }
+        Ok(readers)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_files_with_alignment_probe(
+        files: &[Arc<File>],
+        planes: &Planes,
+        resident_scales: bool,
+        stats: Arc<Stats>,
+        workers: usize,
+        #[cfg_attr(windows, allow(unused_variables))] total_depth: usize,
+        config: DiskConfig,
+        align_of: impl Fn(&File) -> usize,
+    ) -> Result<Self> {
+        let mut readers = Self::from_tables_with_alignment_probe(
+            files,
+            &[(planes, resident_scales)],
             stats,
-            numa_node: None,
-        })
+            workers,
+            total_depth,
+            config,
+            align_of,
+        )?;
+        readers
+            .pop()
+            .ok_or_else(|| "embedding table reader was not constructed".into())
     }
 
     pub(super) fn workers(&self) -> usize {
@@ -1804,6 +3296,49 @@ impl DiskReader {
         }
     }
 
+    #[cfg(unix)]
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn can_keepalive(&self) -> bool {
+        self.keepalive_interval.is_some()
+            && !self.lanes.is_empty()
+            && self.lanes[0].broken.is_none()
+            && self.lanes[0].has_discard_buffer()
+            && !self.lanes[0].discard_targets.is_empty()
+    }
+
+    fn time_until_keepalive(&mut self) -> Option<Duration> {
+        #[cfg(unix)]
+        {
+            let interval = self.keepalive_interval?;
+            self.lanes
+                .first_mut()
+                .and_then(|lane| lane.time_until_keepalive(Instant::now(), interval))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self;
+            None
+        }
+    }
+
+    fn maybe_keepalive(&mut self) -> bool {
+        #[cfg(unix)]
+        {
+            let Some(interval) = self.keepalive_interval else {
+                return false;
+            };
+            let stats = &self.stats;
+            self.lanes
+                .first_mut()
+                .is_some_and(|lane| lane.maybe_keepalive(Instant::now(), interval, stats))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self;
+            false
+        }
+    }
+
     fn gather(
         &mut self,
         planes: &Planes,
@@ -1820,6 +3355,7 @@ impl DiskReader {
             complete: 0,
         };
         let begin = Instant::now();
+        let read_block = self.read_block;
         self.fragments.clear();
         let mut base = 0;
         for (ordinal, plane) in planes.iter().enumerate() {
@@ -1851,7 +3387,8 @@ impl DiskReader {
                 let mut copied = 0;
                 while copied < plane.row_bytes {
                     let address = source + copied as u64;
-                    let nbytes = (plane.row_bytes - copied).min(BLOCK - address as usize % BLOCK);
+                    let nbytes = (plane.row_bytes - copied)
+                        .min(read_block - (address as usize & (read_block - 1)));
                     self.fragments.push(Fragment {
                         file,
                         source: address,
@@ -1865,14 +3402,16 @@ impl DiskReader {
         }
         self.fragments.sort_unstable_by_key(|f| (f.file, f.source));
         self.reads.clear();
+        let block_u64 = read_block as u64;
+        let block_mask = !(block_u64 - 1);
         for (i, fragment) in self.fragments.iter().enumerate() {
-            let block = fragment.source / BLOCK as u64 * BLOCK as u64;
+            let block = fragment.source & block_mask;
             if let Some(read) = self.reads.last_mut().filter(|r| {
                 r.file == fragment.file
                     && block <= r.offset + r.nbytes as u64
-                    && block + BLOCK as u64 <= r.offset + CHUNK as u64
+                    && block + block_u64 <= r.offset + CHUNK as u64
             }) {
-                read.nbytes = (block - read.offset) as usize + BLOCK;
+                read.nbytes = ((block - read.offset) as usize + read_block).max(read.nbytes);
                 read.required = read
                     .required
                     .max((fragment.source - read.offset) as usize + fragment.nbytes);
@@ -1881,13 +3420,18 @@ impl DiskReader {
                 self.reads.push(Read {
                     file: fragment.file,
                     offset: block,
-                    nbytes: BLOCK,
+                    nbytes: read_block,
                     required: (fragment.source - block) as usize + fragment.nbytes,
                     fragments: i..i + 1,
                 });
             }
         }
         timing.plan = begin.elapsed().as_nanos() as u64;
+        #[cfg(unix)]
+        let prev_keepalive_state = self
+            .lanes
+            .first()
+            .map_or(KeepaliveState::Idle, |lane| lane.keepalive_state);
         #[cfg(unix)]
         {
             let output = UnixOutput {
@@ -1937,6 +3481,24 @@ impl DiskReader {
         #[cfg(windows)]
         self.windows
             .gather(&self.reads, &self.fragments, output, &self.stats)?;
+
+        #[cfg(unix)]
+        if !self.reads.is_empty() {
+            let now = Instant::now();
+            let mut previous_file = None;
+            for read in &self.reads {
+                let file = read.file as u32;
+                if previous_file != Some(file) {
+                    self.lanes[0].mark_file_activity(file, now);
+                    previous_file = Some(file);
+                }
+            }
+            if prev_keepalive_state != KeepaliveState::Idle
+                && self.lanes[0].keepalive_state != prev_keepalive_state
+            {
+                self.lanes[0].next_keepalive_retry = None;
+            }
+        }
 
         Ok(())
     }
@@ -2217,7 +3779,13 @@ impl CachedReader {
         RowCache::check_budget(payload_budget, rows, planes.row_bytes()).is_ok()
     }
 
-    fn new(disk: DiskReader, planes: &Planes, budget: usize, max_rows: usize) -> Result<Self> {
+    fn new(
+        disk: DiskReader,
+        planes: &Planes,
+        budget: usize,
+        max_rows: usize,
+        mlock_row_cache: bool,
+    ) -> Result<Self> {
         let row_bytes = planes.row_bytes();
         let workspace = Self::workspace_bytes(planes, max_rows)?;
         let payload_budget = budget
@@ -2244,11 +3812,20 @@ impl CachedReader {
         miss_groups.clear();
         hit_groups.clear();
         let miss_output = allocated(max_rows * row_bytes, 0u8)?;
-        let cache = RowCache::new(
-            payload_budget,
-            planes.weights.nbytes / planes.weights.row_bytes,
-            row_bytes,
-        )?;
+        let cache = if mlock_row_cache {
+            RowCache::new_with_mlock(
+                payload_budget,
+                planes.weights.nbytes / planes.weights.row_bytes,
+                row_bytes,
+                true,
+            )?
+        } else {
+            RowCache::new(
+                payload_budget,
+                planes.weights.nbytes / planes.weights.row_bytes,
+                row_bytes,
+            )?
+        };
         let bytes = cache.bytes() + workspace;
         disk.stats
             .capacity_rows
@@ -3471,6 +5048,8 @@ impl Reader {
             #[cfg(target_os = "linux")]
             None,
             None,
+            DiskConfig::disabled(),
+            None,
         )
     }
 
@@ -3505,6 +5084,45 @@ impl Reader {
             None,
             #[cfg(target_os = "linux")]
             None,
+            None,
+            DiskConfig::disabled(),
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_files_with_disk_config(
+        files: &[Arc<File>],
+        planes: &Planes,
+        resident: bool,
+        cache_bytes: usize,
+        max_rows: usize,
+        stats: Arc<Stats>,
+        workers: usize,
+        resident_scales: bool,
+        disk_config: DiskConfig,
+    ) -> Result<Self> {
+        Self::from_files_impl(
+            files,
+            planes,
+            resident,
+            RowCacheInit::from_budget(cache_bytes),
+            max_rows,
+            stats,
+            workers,
+            resident_scales,
+            DEFAULT_DISK_DEPTH,
+            ThpAdvice::Default,
+            MAX_LOAD_READERS,
+            None,
+            None,
+            None,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+            None,
+            disk_config,
             None,
         )
     }
@@ -3546,10 +5164,12 @@ impl Reader {
             #[cfg(target_os = "linux")]
             sharing,
             None,
+            DiskConfig::disabled(),
         )
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn from_files_with_progress_cancel_on_node(
         files: &[Arc<File>],
         planes: &Planes,
@@ -3567,6 +5187,7 @@ impl Reader {
         cancel: Option<&std::sync::atomic::AtomicBool>,
         #[cfg(target_os = "linux")] sharing: Option<&super::SharedResident>,
         numa_node: Option<u32>,
+        disk_config: DiskConfig,
     ) -> Result<Self> {
         Self::from_files_impl(
             files,
@@ -3587,7 +5208,85 @@ impl Reader {
             #[cfg(target_os = "linux")]
             sharing,
             numa_node,
+            disk_config,
+            None,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_files_with_prebuilt_disk_on_node(
+        files: &[Arc<File>],
+        planes: &Planes,
+        resident: bool,
+        row_cache: RowCacheInit,
+        max_rows: usize,
+        stats: Arc<Stats>,
+        workers: usize,
+        resident_scales: bool,
+        thp: ThpAdvice,
+        load_readers: usize,
+        budget: Option<&LoaderBudget>,
+        progress_phase: Option<&Phase>,
+        progress_bytes: Option<&std::sync::atomic::AtomicU64>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        #[cfg(target_os = "linux")] sharing: Option<&super::SharedResident>,
+        numa_node: Option<u32>,
+        disk_config: DiskConfig,
+        prebuilt_disk: Option<DiskReader>,
+    ) -> Result<Self> {
+        Self::from_files_impl(
+            files,
+            planes,
+            resident,
+            row_cache,
+            max_rows,
+            stats,
+            workers,
+            resident_scales,
+            DEFAULT_DISK_DEPTH,
+            thp,
+            load_readers,
+            budget,
+            progress_phase,
+            progress_bytes,
+            cancel,
+            #[cfg(target_os = "linux")]
+            sharing,
+            numa_node,
+            disk_config,
+            prebuilt_disk,
+        )
+    }
+
+    pub(super) fn build_disk_readers_for_tables(
+        files: &[Arc<File>],
+        table_specs: &[(&Planes, bool, bool)],
+        stats: Arc<Stats>,
+        workers: usize,
+        disk_config: DiskConfig,
+    ) -> Result<Vec<Option<DiskReader>>> {
+        let mut output: Vec<Option<DiskReader>> = Vec::with_capacity(table_specs.len());
+        let mut disk_indices = Vec::new();
+        let mut disk_inputs = Vec::new();
+        for (idx, &(planes, table_ram, table_resident_scales)) in table_specs.iter().enumerate() {
+            output.push(None);
+            if !table_ram {
+                disk_indices.push(idx);
+                disk_inputs.push((planes, table_resident_scales));
+            }
+        }
+        let disks = DiskReader::from_tables_with_config(
+            files,
+            &disk_inputs,
+            stats,
+            workers,
+            DEFAULT_DISK_DEPTH,
+            disk_config,
+        )?;
+        for (idx, disk) in disk_indices.into_iter().zip(disks) {
+            output[idx] = Some(disk);
+        }
+        Ok(output)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3609,6 +5308,8 @@ impl Reader {
         cancel: Option<&std::sync::atomic::AtomicBool>,
         #[cfg(target_os = "linux")] sharing: Option<&super::SharedResident>,
         numa_node: Option<u32>,
+        disk_config: DiskConfig,
+        prebuilt_disk: Option<DiskReader>,
     ) -> Result<Self> {
         if resident && !matches!(row_cache, RowCacheInit::Disabled) {
             return Err("embedding row cache requires disk table storage".into());
@@ -3720,8 +5421,18 @@ impl Reader {
                 Data::Ram(Arc::new(weights), None)
             }
         } else {
-            let mut disk =
-                DiskReader::from_files_with_depth(files, stats.clone(), workers, total_depth)?;
+            let mut disk = match prebuilt_disk {
+                Some(disk) => disk,
+                None => DiskReader::from_files_with_config(
+                    files,
+                    planes,
+                    resident_scales,
+                    stats.clone(),
+                    workers,
+                    total_depth,
+                    disk_config,
+                )?,
+            };
             disk.numa_node = numa_node;
             if resident_scales {
                 if let Some(scale_plane) = &planes.scales {
@@ -3750,6 +5461,7 @@ impl Reader {
                     planes,
                     cache_bytes,
                     max_rows,
+                    disk_config.mlock_row_cache,
                 )?)),
                 RowCacheInit::Deferred => Data::Disk(disk),
                 RowCacheInit::Disabled => {
@@ -3773,6 +5485,7 @@ impl Reader {
         planes: &Planes,
         budget: usize,
         max_rows: usize,
+        mlock_row_cache: bool,
     ) -> Result<Self> {
         let Self {
             data,
@@ -3793,7 +5506,7 @@ impl Reader {
             return Err("embedding row cache requires a nonzero budget".into());
         }
         let _pin = crate::numa::pin_scope(numa_node, "flare-engram-cache");
-        let cached = CachedReader::new(disk, planes, budget, max_rows)?;
+        let cached = CachedReader::new(disk, planes, budget, max_rows, mlock_row_cache)?;
         Ok(Self {
             data: Data::Cached(Box::new(cached)),
             stats,
@@ -3860,6 +5573,22 @@ impl Reader {
             Data::Disk(disk) => disk.workers(),
             Data::Cached(cached) => cached.disk.workers(),
             Data::Ram(_, _) => 0,
+        }
+    }
+
+    pub(super) fn time_until_keepalive(&mut self) -> Option<Duration> {
+        match &mut self.data {
+            Data::Disk(disk) => disk.time_until_keepalive(),
+            Data::Cached(cached) => cached.disk.time_until_keepalive(),
+            Data::Ram(_, _) => None,
+        }
+    }
+
+    pub(super) fn maybe_keepalive(&mut self) -> bool {
+        match &mut self.data {
+            Data::Disk(disk) => disk.maybe_keepalive(),
+            Data::Cached(cached) => cached.disk.maybe_keepalive(),
+            Data::Ram(_, _) => false,
         }
     }
 
@@ -5508,7 +7237,8 @@ mod tests {
             .map(|p| Arc::new(open_file(p).unwrap()))
             .collect();
         let stats = Arc::new(Stats::default());
-        let mut lane = UnixLane::new(8, &files).unwrap();
+        let mut lane =
+            UnixLane::<RealUring>::new(8, &files, &[0, 1], BLOCK, 1, false, 0).unwrap();
         let reads: Vec<Read> = (0..64)
             .map(|i| Read {
                 file: i % 2,
@@ -5540,7 +7270,10 @@ mod tests {
                 &data[i % 2][i * BLOCK..(i + 1) * BLOCK]
             );
         }
-        assert_eq!(lane.in_flight, 0);
+        assert_eq!(lane.real_queued, 0);
+        assert_eq!(lane.real_in_flight, 0);
+        assert_eq!(lane.discard_queued, 0);
+        assert_eq!(lane.discard_in_flight, 0);
         assert_eq!(lane.free_slots.len(), 8);
         assert!(lane.broken.is_none());
 
@@ -5552,17 +7285,19 @@ mod tests {
         };
         assert!(lane.gather(&reads, &fragments, bad_output, &stats).is_err());
         assert!(lane.broken.is_some());
-        assert_eq!(lane.in_flight, 0);
+        assert_eq!(lane.real_in_flight, 0);
+        assert_eq!(lane.discard_in_flight, 0);
         // A poisoned lane must refuse subsequent gathers instead of reusing slots.
         assert!(lane.gather(&reads, &fragments, output, &stats).is_err());
 
         // An unconsumed SQE left behind after a hard submit failure must not block
         // `drain_held` waiting for a completion the kernel never received.
-        let entry = opcode::Nop::new().build().user_data(0);
-        unsafe { lane.ring.submission().push(&entry) }.unwrap();
-        lane.in_flight += 1;
+        assert!(unsafe { lane.ring.push_nop(0) }.is_ok());
+        assert_eq!(lane.ring.sq_len(), 1);
         lane.drain_held();
-        assert_eq!(lane.in_flight, 1);
+        assert_eq!(lane.real_in_flight, 0);
+        assert_eq!(lane.discard_in_flight, 0);
+        assert_eq!(lane.ring.sq_len(), 1);
         assert!(lane.gather(&reads, &fragments, output, &stats).is_err());
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -6233,6 +7968,7 @@ mod tests {
             planes,
             cache_budget,
             max_rows,
+            false,
         )
         .unwrap()
     }
@@ -6549,6 +8285,7 @@ mod tests {
                     &planes,
                     cache_bytes,
                     max_rows,
+                    false,
                 )
                 .unwrap(),
             )),
@@ -6838,6 +8575,7 @@ mod tests {
                     #[cfg(target_os = "linux")]
                     None,
                     numa_node,
+                    DiskConfig::disabled(),
                 )
                 .unwrap()
                 .with_gather_threads(4)
@@ -6848,4 +8586,2567 @@ mod tests {
             }
         }
     }
+
+    fn unique_test_path(prefix: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "{prefix}-{}-{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn parameterized_read_block_parity_sparse_bytes_and_boundary_crossings() {
+        let rows = 30_000usize;
+        let w_row = 80usize;
+        let s_row = 16usize;
+        let weights_offset = 137usize;
+        let weights_nbytes = rows * w_row;
+        let scales_offset = weights_offset + weights_nbytes + 53;
+        let scales_nbytes = rows * s_row;
+        let total_bytes = scales_offset + scales_nbytes;
+        let bytes: Vec<u8> = (0..total_bytes)
+            .map(|index| ((index * 37 + index / 251) & 0xff) as u8)
+            .collect();
+        let path = unique_test_path("helios-engram-read-block-parity");
+        std::fs::write(&path, &bytes).unwrap();
+        let planes = Planes::two(
+            Plane::single(0, weights_offset as u64, weights_nbytes, w_row),
+            Plane::single(0, scales_offset as u64, scales_nbytes, s_row),
+        );
+        // Row 4 crosses a 512 B boundary and row 203 crosses a 4096 B boundary
+        // for the unaligned weights plane; the sparse rows sit >64 KiB apart.
+        let ids = [-1i64, 4, 203, 5_003, 10_007, 15_013, 20_011, 25_003];
+        let mut expected = vec![0u8; ids.len() * (w_row + s_row)];
+        let scale_base = ids.len() * w_row;
+        for (slot, &id) in ids.iter().enumerate() {
+            if id < 0 {
+                continue;
+            }
+            let row = id as usize;
+            let source = weights_offset + row * w_row;
+            expected[slot * w_row..(slot + 1) * w_row]
+                .copy_from_slice(&bytes[source..source + w_row]);
+            let scale_source = scales_offset + row * s_row;
+            expected[scale_base + slot * s_row..scale_base + (slot + 1) * s_row]
+                .copy_from_slice(&bytes[scale_source..scale_source + s_row]);
+        }
+        // The full parameterized geometry check runs on buffered file handles so
+        // it is portable to both 512e and 4Kn filesystems.
+        let buffered = [Arc::new(File::open(&path).unwrap())];
+        let mut bytes_by_block = Vec::new();
+        for read_block in [512usize, 1024, 2048, 4096] {
+            let config = DiskConfig {
+                keepalive_ms: 0,
+                read_batch: Some(1),
+                mlock_row_cache: false,
+                read_block_override: Some(read_block),
+            };
+            let stats = Arc::new(Stats::default());
+            let mut reader = DiskReader::from_files_with_config(
+                &buffered,
+                &planes,
+                false,
+                stats.clone(),
+                1,
+                4,
+                config,
+            )
+            .unwrap();
+            assert_eq!(reader.read_block, read_block);
+            let mut output = vec![0xA5u8; expected.len()];
+            reader
+                .gather(
+                    &planes,
+                    &ids,
+                    &mut output,
+                    GatherPriority {
+                        sequence: 0,
+                        layer: 0,
+                    },
+                    false,
+                )
+                .unwrap();
+            assert_eq!(output, expected, "buffered read_block {read_block}");
+            assert!(stats.disk_reads.load(Ordering::Relaxed) > 0);
+            assert_eq!(stats.pad_reads.load(Ordering::Relaxed), 0);
+            bytes_by_block.push(stats.disk_bytes.load(Ordering::Relaxed));
+        }
+        assert!(
+            bytes_by_block.windows(2).all(|pair| pair[0] < pair[1]),
+            "larger sparse read blocks must transfer more bytes: {bytes_by_block:?}"
+        );
+        // Live O_DIRECT coverage uses 4096 B plus whatever alignment the file
+        // actually accepts, never forcing 512 B O_DIRECT on a 4Kn filesystem.
+        let direct = [Arc::new(open_file(&path).unwrap())];
+        let detected = crate::os::direct_io_alignment(direct[0].as_ref());
+        let mut direct_blocks = vec![4096usize];
+        if detected < 4096 {
+            direct_blocks.push(detected);
+        }
+        for read_block in direct_blocks {
+            let config = DiskConfig {
+                keepalive_ms: 0,
+                read_batch: Some(1),
+                mlock_row_cache: false,
+                read_block_override: Some(read_block),
+            };
+            let stats = Arc::new(Stats::default());
+            let mut reader = DiskReader::from_files_with_config(
+                &direct,
+                &planes,
+                false,
+                stats.clone(),
+                1,
+                4,
+                config,
+            )
+            .unwrap();
+            assert_eq!(reader.read_block, read_block);
+            let mut output = vec![0xA5u8; expected.len()];
+            reader
+                .gather(
+                    &planes,
+                    &ids,
+                    &mut output,
+                    GatherPriority {
+                        sequence: 0,
+                        layer: 0,
+                    },
+                    false,
+                )
+                .unwrap();
+            assert_eq!(output, expected, "direct read_block {read_block}");
+            assert!(stats.disk_reads.load(Ordering::Relaxed) > 0);
+            assert_eq!(stats.pad_reads.load(Ordering::Relaxed), 0);
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn parameterized_read_block_accepts_eof_short_reads_and_reports_truncation() {
+        fn run_eof_case(read_block: usize, direct: bool) {
+            let path = unique_test_path("helios-engram-read-block-eof");
+            let row_bytes = 40usize;
+            let plane_offset = read_block + 10;
+            let plane_nbytes = row_bytes * 2;
+            let file_len = read_block + 100;
+            let bytes: Vec<u8> = (0..file_len)
+                .map(|index| ((index * 31 + 11) & 0xff) as u8)
+                .collect();
+            std::fs::write(&path, &bytes).unwrap();
+            let file = if direct {
+                open_file(&path).unwrap()
+            } else {
+                File::open(&path).unwrap()
+            };
+            let files = [Arc::new(file)];
+            let planes = Planes::single(Plane::single(
+                0,
+                plane_offset as u64,
+                plane_nbytes,
+                row_bytes,
+            ));
+            let config = DiskConfig {
+                keepalive_ms: 0,
+                read_batch: Some(1),
+                mlock_row_cache: false,
+                read_block_override: Some(read_block),
+            };
+            let stats = Arc::new(Stats::default());
+            let mut reader = DiskReader::from_files_with_config(
+                &files,
+                &planes,
+                false,
+                stats.clone(),
+                1,
+                4,
+                config,
+            )
+            .unwrap();
+            assert_eq!(reader.read_block, read_block);
+            let ids = [0i64, 1];
+            let mut output = vec![0u8; plane_nbytes];
+            reader
+                .gather(
+                    &planes,
+                    &ids,
+                    &mut output,
+                    GatherPriority {
+                        sequence: 0,
+                        layer: 0,
+                    },
+                    false,
+                )
+                .unwrap();
+            assert_eq!(
+                output,
+                bytes[plane_offset..plane_offset + plane_nbytes],
+                "short read at EOF must be accepted when count >= required (direct={direct}, block={read_block})"
+            );
+
+            // Truncate below the required span: the same aligned read returns
+            // fewer bytes than the fragment needs and must fail.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_len((read_block + 10) as u64)
+                .unwrap();
+            let mut second = vec![0u8; plane_nbytes];
+            assert!(
+                reader
+                    .gather(
+                        &planes,
+                        &ids,
+                        &mut second,
+                        GatherPriority {
+                            sequence: 1,
+                            layer: 0,
+                        },
+                        false,
+                    )
+                    .is_err(),
+                "truncated read at block {read_block} (direct={direct}) must fail"
+            );
+            std::fs::remove_file(&path).unwrap();
+        }
+
+        // Buffered handles cover every geometry on every filesystem.
+        for read_block in [512usize, 1024, 4096] {
+            run_eof_case(read_block, false);
+        }
+
+        // Live O_DIRECT coverage uses 4096 B plus the probed alignment when
+        // smaller than 4096 B; a 4Kn filesystem never sees a forced 512 B read.
+        let probe_path = unique_test_path("helios-engram-read-block-align-probe");
+        std::fs::write(&probe_path, vec![0u8; 16 * BLOCK]).unwrap();
+        let probe = open_file(&probe_path).unwrap();
+        let detected = crate::os::direct_io_alignment(&probe);
+        drop(probe);
+        std::fs::remove_file(&probe_path).unwrap();
+        run_eof_case(4096, true);
+        if detected < 4096 {
+            run_eof_case(detected, true);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unix_lane_read_batch_padding_namespace_and_keepalive_isolation() {
+        let path = unique_test_path("helios-engram-lane-discard");
+        let file_bytes: Vec<u8> = (0..256 * BLOCK)
+            .map(|index| ((index * 17 + index / 97) & 0xff) as u8)
+            .collect();
+        std::fs::write(&path, &file_bytes).unwrap();
+        let files = [Arc::new(open_file(&path).unwrap())];
+
+        // Small sparse batch: depth 8 and read_batch 8 emit 5 pads.
+        let mut lane =
+            UnixLane::<RealUring>::new(8, &files, &[0], BLOCK, 8, false, 0).unwrap();
+        let stats = Arc::new(Stats::default());
+        let reads: Vec<Read> = [0u64, 4, 16]
+            .iter()
+            .map(|&block| Read {
+                file: 0,
+                offset: block * BLOCK as u64,
+                nbytes: BLOCK,
+                required: BLOCK,
+                fragments: 0..1,
+            })
+            .enumerate()
+            .map(|(index, mut read)| {
+                read.fragments = index..index + 1;
+                read
+            })
+            .collect();
+        let fragments: Vec<Fragment> = reads
+            .iter()
+            .enumerate()
+            .map(|(index, read)| Fragment {
+                file: 0,
+                source: read.offset,
+                destination: index * BLOCK,
+                nbytes: BLOCK,
+            })
+            .collect();
+        let mut output = vec![0u8; 3 * BLOCK];
+        lane.gather(
+            &reads,
+            &fragments,
+            UnixOutput {
+                address: output.as_mut_ptr() as usize,
+                len: output.len(),
+            },
+            &stats,
+        )
+        .unwrap();
+        assert_eq!(stats.disk_reads.load(Ordering::Relaxed), 3);
+        assert_eq!(stats.pad_reads.load(Ordering::Relaxed), 5);
+        // Foreground completion is decoupled from late pad completions; drain
+        // explicitly only where the test asserts zero leftover discards.
+        lane.drain_held();
+        assert_eq!(lane.real_queued, 0);
+        assert_eq!(lane.real_in_flight, 0);
+        assert_eq!(lane.discard_queued, 0);
+        assert_eq!(lane.discard_in_flight, 0);
+        assert_eq!(lane.free_slots.len(), 8);
+        assert_eq!(lane.keepalive_state, KeepaliveState::Idle);
+        for (index, read) in reads.iter().enumerate() {
+            let start = read.offset as usize;
+            assert_eq!(
+                &output[index * BLOCK..(index + 1) * BLOCK],
+                &file_bytes[start..start + BLOCK]
+            );
+        }
+        // 8 reads at depth 8 already meet the batch threshold: zero pads.
+        let stats8 = Arc::new(Stats::default());
+        let reads8: Vec<Read> = (0..8)
+            .map(|index| Read {
+                file: 0,
+                offset: (index * 4 * BLOCK) as u64,
+                nbytes: BLOCK,
+                required: BLOCK,
+                fragments: index..index + 1,
+            })
+            .collect();
+        let fragments8: Vec<Fragment> = reads8
+            .iter()
+            .enumerate()
+            .map(|(index, read)| Fragment {
+                file: 0,
+                source: read.offset,
+                destination: index * BLOCK,
+                nbytes: BLOCK,
+            })
+            .collect();
+        let mut output8 = vec![0u8; 8 * BLOCK];
+        lane.gather(
+            &reads8,
+            &fragments8,
+            UnixOutput {
+                address: output8.as_mut_ptr() as usize,
+                len: output8.len(),
+            },
+            &stats8,
+        )
+        .unwrap();
+        assert_eq!(stats8.disk_reads.load(Ordering::Relaxed), 8);
+        assert_eq!(stats8.pad_reads.load(Ordering::Relaxed), 0);
+        lane.drain_held();
+        assert_eq!(lane.discard_in_flight, 0);
+
+        // 20 reads through an 8-slot lane still emit zero pads.
+        let stats20 = Arc::new(Stats::default());
+        let reads20: Vec<Read> = (0..20)
+            .map(|index| Read {
+                file: 0,
+                offset: (index * 3 * BLOCK) as u64,
+                nbytes: BLOCK,
+                required: BLOCK,
+                fragments: index..index + 1,
+            })
+            .collect();
+        let fragments20: Vec<Fragment> = reads20
+            .iter()
+            .enumerate()
+            .map(|(index, read)| Fragment {
+                file: 0,
+                source: read.offset,
+                destination: index * BLOCK,
+                nbytes: BLOCK,
+            })
+            .collect();
+        let mut output20 = vec![0u8; 20 * BLOCK];
+        lane.gather(
+            &reads20,
+            &fragments20,
+            UnixOutput {
+                address: output20.as_mut_ptr() as usize,
+                len: output20.len(),
+            },
+            &stats20,
+        )
+        .unwrap();
+        assert_eq!(stats20.disk_reads.load(Ordering::Relaxed), 20);
+        assert_eq!(stats20.pad_reads.load(Ordering::Relaxed), 0);
+        lane.drain_held();
+        assert_eq!(lane.discard_in_flight, 0);
+
+        drop(lane);
+        // read_batch = 1 disables padding entirely.
+        {
+            let mut lane_one =
+                UnixLane::<RealUring>::new(8, &files, &[0], BLOCK, 1, false, 0).unwrap();
+            assert!(!lane_one.has_discard_buffer());
+            let stats_one = Arc::new(Stats::default());
+            let mut output_one = vec![0u8; 3 * BLOCK];
+            lane_one
+                .gather(
+                    &reads,
+                    &fragments,
+                    UnixOutput {
+                        address: output_one.as_mut_ptr() as usize,
+                        len: output_one.len(),
+                    },
+                    &stats_one,
+                )
+                .unwrap();
+            assert_eq!(stats_one.disk_reads.load(Ordering::Relaxed), 3);
+            assert_eq!(stats_one.pad_reads.load(Ordering::Relaxed), 0);
+        }
+
+        // Keepalive discard completion never corrupts output, slots, or slot_read.
+        {
+            let mut lane_ka =
+                UnixLane::<RealUring>::new(8, &files, &[0], BLOCK, 1, true, 0).unwrap();
+            let stats_ka = Arc::new(Stats::default());
+            assert_eq!(
+                lane_ka.issue_keepalive_read(&stats_ka),
+                KeepaliveSubmit::Submitted
+            );
+            assert_eq!(stats_ka.keepalive_reads.load(Ordering::Relaxed), 1);
+            assert_eq!(lane_ka.keepalive_state, KeepaliveState::InFlight);
+            assert_eq!(lane_ka.discard_in_flight, 1);
+            let mut output_ka = vec![0xA5u8; 3 * BLOCK];
+            lane_ka
+                .gather(
+                    &reads,
+                    &fragments,
+                    UnixOutput {
+                        address: output_ka.as_mut_ptr() as usize,
+                        len: output_ka.len(),
+                    },
+                    &stats_ka,
+                )
+                .unwrap();
+            lane_ka.drain_held();
+            assert_eq!(stats_ka.keepalive_reads.load(Ordering::Relaxed), 1);
+            assert_eq!(stats_ka.disk_reads.load(Ordering::Relaxed), 3);
+            assert_eq!(stats_ka.pad_reads.load(Ordering::Relaxed), 0);
+            assert_eq!(lane_ka.keepalive_state, KeepaliveState::Idle);
+            assert_eq!(lane_ka.real_queued, 0);
+            assert_eq!(lane_ka.real_in_flight, 0);
+            assert_eq!(lane_ka.discard_queued, 0);
+            assert_eq!(lane_ka.discard_in_flight, 0);
+            let mut free: Vec<_> = lane_ka.free_slots.iter().copied().collect();
+            free.sort_unstable();
+            assert_eq!(free, (0..8).collect::<Vec<u16>>());
+            assert!(lane_ka.slot_read.iter().all(|&read| read < 3));
+            for (index, read) in reads.iter().enumerate() {
+                let start = read.offset as usize;
+                assert_eq!(
+                    &output_ka[index * BLOCK..(index + 1) * BLOCK],
+                    &file_bytes[start..start + BLOCK]
+                );
+            }
+        }
+
+        // drain_held waits for a submitted keepalive completion and never
+        // returns its DISCARD user_data as a free slot.
+        {
+            let mut lane_drain =
+                UnixLane::<RealUring>::new(8, &files, &[0], BLOCK, 1, true, 0).unwrap();
+            let stats_drain = Arc::new(Stats::default());
+            assert_eq!(
+                lane_drain.issue_keepalive_read(&stats_drain),
+                KeepaliveSubmit::Submitted
+            );
+            assert_eq!(lane_drain.keepalive_state, KeepaliveState::InFlight);
+            lane_drain.drain_held();
+            assert_eq!(lane_drain.keepalive_state, KeepaliveState::Idle);
+            assert_eq!(lane_drain.discard_in_flight, 0);
+            assert_eq!(lane_drain.real_in_flight, 0);
+            let mut drained_slots: Vec<_> = lane_drain.free_slots.iter().copied().collect();
+            drained_slots.sort_unstable();
+            assert_eq!(drained_slots, (0..8).collect::<Vec<u16>>());
+        }
+
+        // A mid-window panic with a keepalive in flight drains both real and
+        // discard completions without pushing a discard tag into free_slots.
+        {
+            let mut lane_panic =
+                UnixLane::<RealUring>::new(8, &files, &[0], BLOCK, 1, true, 0).unwrap();
+            let stats_panic = Arc::new(Stats::default());
+            assert_eq!(
+                lane_panic.issue_keepalive_read(&stats_panic),
+                KeepaliveSubmit::Submitted
+            );
+            let mut scratch = vec![0u8; 3 * BLOCK];
+            let bad_output = UnixOutput {
+                address: scratch.as_mut_ptr() as usize,
+                len: 0,
+            };
+            assert!(
+                lane_panic
+                    .gather(&reads, &fragments, bad_output, &stats_panic)
+                    .is_err()
+            );
+            assert!(lane_panic.broken.is_some());
+            assert_eq!(lane_panic.real_in_flight, 0);
+            assert_eq!(lane_panic.discard_in_flight, 0);
+            assert_eq!(lane_panic.real_queued, 0);
+            assert_eq!(lane_panic.discard_queued, 0);
+            assert_eq!(lane_panic.keepalive_state, KeepaliveState::Idle);
+            let mut panic_slots: Vec<_> = lane_panic.free_slots.iter().copied().collect();
+            panic_slots.sort_unstable();
+            assert_eq!(
+                panic_slots.len(),
+                7,
+                "the panicking real slot stays quarantined, while other real slots return and no discard tag is pushed"
+            );
+            assert!(panic_slots.windows(2).all(|pair| pair[0] != pair[1]));
+            assert!(panic_slots.iter().all(|&slot| (slot as usize) < 8));
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn disk_reader_read_batch_and_keepalive_methods_track_stats_cleanly() {
+        let row_bytes = 64usize;
+        let root = std::env::temp_dir().join(format!(
+            "helios-engram-disk-reader-pad-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let paths: Vec<_> = (0..3).map(|index| root.join(format!("{index}.bin"))).collect();
+        let file_contents: Vec<Vec<u8>> = (0..3)
+            .map(|index| {
+                (0..16 * BLOCK)
+                    .map(|offset| ((offset * 19 + index * 53) & 0xff) as u8)
+                    .collect()
+            })
+            .collect();
+        for (path, bytes) in paths.iter().zip(&file_contents) {
+            std::fs::write(path, bytes).unwrap();
+        }
+        let planes = Planes::single(
+            Plane::from_segments(
+                (0..3)
+                    .map(|file| PlaneSegment {
+                        file,
+                        offset: 0,
+                        nbytes: row_bytes,
+                    })
+                    .collect(),
+                row_bytes,
+            )
+            .unwrap(),
+        );
+        let run_case = |files: &[Arc<File>], override_block: Option<usize>, expected_block: usize| {
+            let config = DiskConfig {
+                keepalive_ms: 5,
+                read_batch: Some(8),
+                mlock_row_cache: false,
+                read_block_override: override_block,
+            };
+            let stats = Arc::new(Stats::default());
+            let mut reader = DiskReader::from_files_with_config(
+                files,
+                &planes,
+                false,
+                stats.clone(),
+                1,
+                8,
+                config,
+            )
+            .unwrap();
+            assert_eq!(reader.read_block, expected_block);
+            assert!(reader.can_keepalive());
+            assert!(reader.time_until_keepalive().is_some());
+            std::thread::sleep(Duration::from_millis(6));
+            assert!(reader.maybe_keepalive());
+            assert_eq!(stats.keepalive_reads.load(Ordering::Relaxed), 1);
+            // Reap the keepalive completion before counting batch pads so its
+            // in-flight discard does not shift the padding threshold.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while reader.lanes[0].keepalive_state != KeepaliveState::Idle {
+                reader.lanes[0].reap_completions();
+                assert!(Instant::now() < deadline, "keepalive read did not complete");
+                std::thread::yield_now();
+            }
+            let ids = [0i64, 1, 2];
+            let mut output = vec![0x5Au8; 3 * row_bytes];
+            reader
+                .gather(
+                    &planes,
+                    &ids,
+                    &mut output,
+                    GatherPriority {
+                        sequence: 0,
+                        layer: 0,
+                    },
+                    false,
+                )
+                .unwrap();
+            assert_eq!(stats.disk_reads.load(Ordering::Relaxed), 3);
+            assert_eq!(stats.pad_reads.load(Ordering::Relaxed), 5);
+            assert_eq!(
+                stats.disk_bytes.load(Ordering::Relaxed),
+                3 * expected_block as u64
+            );
+            assert_eq!(stats.keepalive_reads.load(Ordering::Relaxed), 1);
+            assert!(reader.lanes[0].broken.is_none());
+            reader.lanes[0].drain_held();
+            assert_eq!(reader.lanes[0].real_queued, 0);
+            assert_eq!(reader.lanes[0].real_in_flight, 0);
+            assert_eq!(reader.lanes[0].discard_queued, 0);
+            assert_eq!(reader.lanes[0].discard_in_flight, 0);
+            assert_eq!(reader.lanes[0].keepalive_state, KeepaliveState::Idle);
+            let mut free: Vec<_> = reader.lanes[0].free_slots.iter().copied().collect();
+            free.sort_unstable();
+            assert_eq!(free, (0..8).collect::<Vec<u16>>());
+            for (row, &id) in ids.iter().enumerate() {
+                let bytes = &file_contents[id as usize];
+                assert_eq!(
+                    &output[row * row_bytes..(row + 1) * row_bytes],
+                    &bytes[..row_bytes]
+                );
+            }
+        };
+
+        // Buffered files verify exact 512 B accounting on every filesystem.
+        let buffered: Vec<_> = paths
+            .iter()
+            .map(|path| Arc::new(File::open(path).unwrap()))
+            .collect();
+        run_case(&buffered, Some(512), 512);
+        drop(buffered);
+
+        // Live O_DIRECT uses the probed alignment (512 on 512e, 4096 on 4Kn).
+        let direct: Vec<_> = paths
+            .iter()
+            .map(|path| Arc::new(open_file(path).unwrap()))
+            .collect();
+        let detected = crate::os::direct_io_alignment(direct[0].as_ref());
+        run_case(&direct, None, detected);
+        drop(direct);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    fn run_full_depth_fake_lane_reads(
+        lane: &mut UnixLane<FakeUring>,
+        file_bytes: &[u8],
+        depth: usize,
+    ) {
+        let reads: Vec<Read> = (0..depth)
+            .map(|index| Read {
+                file: 0,
+                offset: (index * BLOCK) as u64,
+                nbytes: BLOCK,
+                required: BLOCK,
+                fragments: index..index + 1,
+            })
+            .collect();
+        let fragments: Vec<Fragment> = (0..depth)
+            .map(|index| Fragment {
+                file: 0,
+                source: (index * BLOCK) as u64,
+                destination: index * BLOCK,
+                nbytes: BLOCK,
+            })
+            .collect();
+        let mut output = vec![0u8; depth * BLOCK];
+        let stats = Stats::default();
+        lane.gather(
+            &reads,
+            &fragments,
+            UnixOutput {
+                address: output.as_mut_ptr() as usize,
+                len: output.len(),
+            },
+            &stats,
+        )
+        .unwrap();
+        assert_eq!(stats.disk_reads.load(Ordering::Relaxed), depth as u64);
+        assert_eq!(
+            stats.disk_bytes.load(Ordering::Relaxed),
+            (depth * BLOCK) as u64
+        );
+        assert_eq!(stats.pad_reads.load(Ordering::Relaxed), 0);
+        assert_eq!(lane.real_queued, 0);
+        assert_eq!(lane.real_in_flight, 0);
+        assert_eq!(lane.discard_queued, 0);
+        assert_eq!(lane.discard_in_flight, 0);
+        assert_eq!(lane.free_slots.len(), depth);
+        for index in 0..depth {
+            assert_eq!(
+                &output[index * BLOCK..(index + 1) * BLOCK],
+                &file_bytes[index * BLOCK..(index + 1) * BLOCK]
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unix_lane_optional_discard_registration_and_enomem_fallback() {
+        let file_bytes: Vec<u8> = (0..160 * BLOCK)
+            .map(|index| ((index * 29 + index / 71) & 0xff) as u8)
+            .collect();
+        let guard = TempFileGuard::new("helios-engram-fake-w105", &file_bytes);
+        let files = [Arc::new(File::open(&guard.0).unwrap())];
+
+        // Optional discard I/O disabled: exact real depth staging and ring size.
+        {
+            let env = FakeEnvHandle::install(Some(128 * CHUNK));
+            let mut lane =
+                UnixLane::<FakeUring>::new(128, &files, &[0], BLOCK, 1, false, 0).unwrap();
+            assert!(!lane.has_discard_buffer());
+            assert_eq!(lane.read_batch, 1);
+            assert_eq!(lane.max_discards, 0);
+            assert_eq!(lane.discard_buf_index, None);
+            {
+                let guard = env.env.lock().unwrap();
+                assert_eq!(guard.created_entries, vec![128]);
+                assert_eq!(guard.register_attempts.len(), 1);
+                let attempt = &guard.register_attempts[0];
+                assert_eq!(attempt.error, None);
+                assert_eq!(attempt.iov_lens.len(), 128);
+                assert!(attempt.iov_lens.iter().all(|&len| len == CHUNK));
+                assert_eq!(attempt.total_bytes, 128 * CHUNK);
+                assert_eq!(guard.registered_bytes, 128 * CHUNK);
+            }
+            run_full_depth_fake_lane_reads(&mut lane, &file_bytes, 128);
+            drop(lane);
+            let guard = env.env.lock().unwrap();
+            assert_eq!(guard.registered_bytes, 0);
+            assert_eq!(guard.unregister_count, 1);
+            assert_eq!(guard.unregistered_inflight_counts, vec![0]);
+        }
+
+        // Optional discard I/O enabled under an exact real-depth memlock budget:
+        // the 129th iovec hits ENOMEM, the retry registers 128 iovecs, and full
+        // real depth remains operational with discard routing disabled.
+        {
+            let env = FakeEnvHandle::install(Some(128 * CHUNK));
+            let mut lane =
+                UnixLane::<FakeUring>::new(128, &files, &[0], BLOCK, 8, true, 0).unwrap();
+            assert!(!lane.has_discard_buffer());
+            assert_eq!(lane.read_batch, 1);
+            assert_eq!(lane.max_discards, 0);
+            assert_eq!(lane.discard_buf_index, None);
+            {
+                let guard = env.env.lock().unwrap();
+                assert_eq!(guard.created_entries, vec![136, 128]);
+                assert_eq!(guard.register_attempts.len(), 2);
+                let first = &guard.register_attempts[0];
+                assert_eq!(first.error, Some(libc::ENOMEM));
+                assert_eq!(first.iov_lens.len(), 129);
+                assert_eq!(first.total_bytes, 128 * CHUNK + BLOCK);
+                let second = &guard.register_attempts[1];
+                assert_eq!(second.error, None);
+                assert_eq!(second.iov_lens.len(), 128);
+                assert!(second.iov_lens.iter().all(|&len| len == CHUNK));
+                assert_eq!(second.total_bytes, 128 * CHUNK);
+                assert_eq!(guard.registered_bytes, 128 * CHUNK);
+            }
+            run_full_depth_fake_lane_reads(&mut lane, &file_bytes, 128);
+            drop(lane);
+            assert_eq!(env.env.lock().unwrap().registered_bytes, 0);
+        }
+
+        // Mandatory real-buffer registration failures stay fatal.
+        for (keepalive, read_batch, expected_attempts) in
+            [(false, 1usize, 1usize), (true, 8usize, 2usize)]
+        {
+            let env = FakeEnvHandle::install(Some(128 * CHUNK - BLOCK));
+            let result = UnixLane::<FakeUring>::new(
+                128, &files, &[0], BLOCK, read_batch, keepalive, 0,
+            );
+            let Err(error) = result else {
+                panic!("mandatory real registration must fail");
+            };
+            assert!(
+                error.to_string().contains("register Engram staging"),
+                "unexpected error: {error}"
+            );
+            let guard = env.env.lock().unwrap();
+            assert_eq!(guard.register_attempts.len(), expected_attempts);
+            assert!(
+                guard
+                    .register_attempts
+                    .iter()
+                    .all(|attempt| attempt.error == Some(libc::ENOMEM))
+            );
+            assert_eq!(guard.registered_bytes, 0);
+        }
+
+        // Repeated construction and drop across worker counts stays within an
+        // exact 128 * CHUNK aggregate budget and releases every registration.
+        let env = FakeEnvHandle::install(Some(128 * CHUNK));
+        for _round in 0..2 {
+            for workers in [1usize, 2, 4, 8] {
+                let depth = 128 / workers;
+                let start_attempts = env.env.lock().unwrap().register_attempts.len();
+                let start_created = env.env.lock().unwrap().created_entries.len();
+                let start_unregisters = env.env.lock().unwrap().unregister_count;
+                let mut lanes: Vec<UnixLane<FakeUring>> = Vec::with_capacity(workers);
+                for lane_idx in 0..workers {
+                    let lane = UnixLane::<FakeUring>::new(
+                        depth, &files, &[0], BLOCK, 1, false, lane_idx,
+                    )
+                    .unwrap();
+                    assert!(!lane.has_discard_buffer());
+                    lanes.push(lane);
+                    assert_eq!(
+                        env.env.lock().unwrap().registered_bytes,
+                        (lane_idx + 1) * depth * CHUNK
+                    );
+                }
+                {
+                    let guard = env.env.lock().unwrap();
+                    assert_eq!(guard.registered_bytes, 128 * CHUNK);
+                    assert_eq!(
+                        guard.created_entries[start_created..],
+                        vec![depth as u32; workers]
+                    );
+                    let attempts = &guard.register_attempts[start_attempts..];
+                    assert_eq!(attempts.len(), workers);
+                    assert!(attempts.iter().all(|attempt| attempt.error.is_none()));
+                    assert_eq!(
+                        attempts
+                            .iter()
+                            .map(|attempt| attempt.total_bytes)
+                            .sum::<usize>(),
+                        128 * CHUNK
+                    );
+                    assert!(
+                        attempts
+                            .iter()
+                            .all(|attempt| attempt.iov_lens.len() == depth)
+                    );
+                }
+                drop(lanes);
+                let guard = env.env.lock().unwrap();
+                assert_eq!(guard.registered_bytes, 0);
+                assert_eq!(guard.unregister_count, start_unregisters + workers);
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn build_unix_lanes_aggregates_multi_worker_pinning_fallback() {
+        let file_bytes: Vec<u8> = (0..160 * BLOCK)
+            .map(|index| ((index * 29 + index / 71) & 0xff) as u8)
+            .collect();
+        let guard = TempFileGuard::new("helios-engram-fake-w105-aggregate", &file_bytes);
+        let files = [Arc::new(File::open(&guard.0).unwrap())];
+
+        for (keepalive_enabled, read_batch) in [(true, 8usize), (true, 1usize)] {
+            for workers in [1usize, 2, 4, 8] {
+                let env = FakeEnvHandle::install(Some(128 * CHUNK));
+                let mut lanes = build_unix_lanes::<FakeUring>(
+                    workers,
+                    128,
+                    &files,
+                    &[0],
+                    BLOCK,
+                    read_batch,
+                    keepalive_enabled,
+                )
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "aggregate fallback must fit {workers} worker(s), keepalive={keepalive_enabled}, read_batch={read_batch}: {error}"
+                    )
+                });
+                assert_eq!(lanes.len(), workers);
+                let depth = 128 / workers;
+                for lane in &lanes {
+                    assert!(!lane.has_discard_buffer());
+                    assert_eq!(lane.read_batch, 1);
+                    assert_eq!(lane.max_discards, 0);
+                }
+                {
+                    let guard = env.env.lock().unwrap();
+                    assert_eq!(guard.registered_bytes, 128 * CHUNK);
+                    if workers == 2 {
+                        let first = &guard.register_attempts[0];
+                        assert_eq!(first.error, None);
+                        assert_eq!(first.total_bytes, 64 * CHUNK + BLOCK);
+                        assert!(
+                            guard
+                                .register_attempts
+                                .iter()
+                                .any(|attempt| attempt.error == Some(libc::ENOMEM)
+                                    && attempt.total_bytes == 64 * CHUNK)
+                        );
+                        if read_batch > 1 {
+                            assert!(guard.register_attempts.iter().any(|attempt| {
+                                attempt.error == Some(libc::ENOMEM)
+                                    && attempt.total_bytes == 64 * CHUNK + BLOCK
+                            }));
+                        }
+                    }
+                }
+                for lane in &mut lanes {
+                    run_full_depth_fake_lane_reads(lane, &file_bytes, depth);
+                }
+                drop(lanes);
+                {
+                    let guard = env.env.lock().unwrap();
+                    assert_eq!(guard.registered_bytes, 0);
+                    assert_eq!(
+                        guard.unregister_count,
+                        guard
+                            .register_attempts
+                            .iter()
+                            .filter(|attempt| attempt.error.is_none())
+                            .count()
+                    );
+                }
+            }
+        }
+
+        for (keepalive_enabled, read_batch) in [(true, 8usize), (true, 1usize)] {
+            for workers in [1usize, 2, 4, 8] {
+                let env = FakeEnvHandle::install(Some(128 * CHUNK - BLOCK));
+                let result = build_unix_lanes::<FakeUring>(
+                    workers,
+                    128,
+                    &files,
+                    &[0],
+                    BLOCK,
+                    read_batch,
+                    keepalive_enabled,
+                );
+                assert!(
+                    result.is_err(),
+                    "insufficient mandatory budget must fail for {workers} worker(s), keepalive={keepalive_enabled}, read_batch={read_batch}"
+                );
+                let guard = env.env.lock().unwrap();
+                assert_eq!(guard.registered_bytes, 0);
+                assert_eq!(
+                    guard.unregister_count,
+                    guard
+                        .register_attempts
+                        .iter()
+                        .filter(|attempt| attempt.error.is_none())
+                        .count()
+                );
+                assert!(
+                    guard
+                        .register_attempts
+                        .iter()
+                        .any(|attempt| attempt.error == Some(libc::ENOMEM))
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn build_unix_lane_sets_coordinates_cross_table_pinning_fallback() {
+        let file_bytes: Vec<u8> = (0..160 * BLOCK)
+            .map(|index| ((index * 29 + index / 71) & 0xff) as u8)
+            .collect();
+        let guard = TempFileGuard::new("helios-engram-fake-w105-cross-table", &file_bytes);
+        let files = [Arc::new(File::open(&guard.0).unwrap())];
+        let active_files = [0usize];
+
+        // Exact counterexample: two tables x one worker x depth 128 under an
+        // aggregate 16 MiB registration budget. Table 0 succeeds with its 4 KiB
+        // optional discard buffer; table 1 is 4 KiB short even after its local
+        // real-only retry, so the earlier table must be dropped and both tables
+        // rebuilt without optional discard buffers.
+        for (keepalive_enabled, read_batch) in [(true, 8usize), (true, 1usize)] {
+            let env = FakeEnvHandle::install(Some(2 * 128 * CHUNK));
+            let specs = [
+                UnixLaneSetSpec {
+                    active_files: &active_files,
+                    read_block: BLOCK,
+                    read_batch,
+                    keepalive_enabled,
+                },
+                UnixLaneSetSpec {
+                    active_files: &active_files,
+                    read_block: BLOCK,
+                    read_batch,
+                    keepalive_enabled,
+                },
+            ];
+            let mut lane_sets =
+                build_unix_lane_sets::<FakeUring>(1, 128, &files, &specs).unwrap_or_else(|error| {
+                    panic!(
+                        "cross-table fallback must fit 2 tables, keepalive={keepalive_enabled}, read_batch={read_batch}: {error}"
+                    )
+                });
+            assert_eq!(lane_sets.len(), 2);
+            {
+                let guard = env.env.lock().unwrap();
+                assert_eq!(guard.registered_bytes, 2 * 128 * CHUNK);
+                let first = &guard.register_attempts[0];
+                assert_eq!(first.error, None);
+                assert_eq!(first.total_bytes, 128 * CHUNK + BLOCK);
+                assert!(
+                    guard.register_attempts.iter().any(|attempt| {
+                        attempt.error == Some(libc::ENOMEM)
+                            && attempt.total_bytes == 128 * CHUNK + BLOCK
+                    }),
+                    "table 1 discard registration should hit ENOMEM"
+                );
+                assert!(
+                    guard.register_attempts.iter().any(|attempt| {
+                        attempt.error == Some(libc::ENOMEM)
+                            && attempt.total_bytes == 128 * CHUNK
+                    }),
+                    "table 1 real-only retry should still be 4 KiB short"
+                );
+                assert_eq!(
+                    guard.unregister_count, 1,
+                    "dropping table 0 must synchronously unregister its discard buffer"
+                );
+            }
+            for lanes in &lane_sets {
+                assert_eq!(lanes.len(), 1);
+                for lane in lanes {
+                    assert!(!lane.has_discard_buffer());
+                    assert_eq!(lane.read_batch, 1);
+                    assert_eq!(lane.max_discards, 0);
+                }
+            }
+            for lanes in &mut lane_sets {
+                for lane in lanes {
+                    run_full_depth_fake_lane_reads(lane, &file_bytes, 128);
+                }
+            }
+            drop(lane_sets);
+            {
+                let guard = env.env.lock().unwrap();
+                assert_eq!(guard.registered_bytes, 0);
+                assert_eq!(
+                    guard.unregister_count,
+                    guard
+                        .register_attempts
+                        .iter()
+                        .filter(|attempt| attempt.error.is_none())
+                        .count()
+                );
+            }
+        }
+
+        // Two tables x two workers x depth 128 retries cleanly across the
+        // multi-worker per-table aggregate boundary.
+        {
+            let env = FakeEnvHandle::install(Some(2 * 128 * CHUNK));
+            let specs = [
+                UnixLaneSetSpec {
+                    active_files: &active_files,
+                    read_block: BLOCK,
+                    read_batch: 8,
+                    keepalive_enabled: true,
+                },
+                UnixLaneSetSpec {
+                    active_files: &active_files,
+                    read_block: BLOCK,
+                    read_batch: 8,
+                    keepalive_enabled: true,
+                },
+            ];
+            let mut lane_sets = build_unix_lane_sets::<FakeUring>(2, 128, &files, &specs)
+                .expect("2 tables x 2 workers must fit the exact mandatory budget");
+            assert_eq!(lane_sets.len(), 2);
+            assert_eq!(env.env.lock().unwrap().registered_bytes, 2 * 128 * CHUNK);
+            for lanes in &lane_sets {
+                assert_eq!(lanes.len(), 2);
+                for lane in lanes {
+                    assert!(!lane.has_discard_buffer());
+                    assert_eq!(lane.read_batch, 1);
+                    assert_eq!(lane.max_discards, 0);
+                }
+            }
+            for lanes in &mut lane_sets {
+                for lane in lanes {
+                    run_full_depth_fake_lane_reads(lane, &file_bytes, 64);
+                }
+            }
+            drop(lane_sets);
+            let guard = env.env.lock().unwrap();
+            assert_eq!(guard.registered_bytes, 0);
+            assert_eq!(
+                guard.unregister_count,
+                guard
+                    .register_attempts
+                    .iter()
+                    .filter(|attempt| attempt.error.is_none())
+                    .count()
+            );
+        }
+
+        // Three tables x one worker x depth 128 also coordinate the fallback.
+        {
+            let env = FakeEnvHandle::install(Some(3 * 128 * CHUNK));
+            let specs: Vec<_> = (0..3)
+                .map(|_| UnixLaneSetSpec {
+                    active_files: &active_files,
+                    read_block: BLOCK,
+                    read_batch: 8,
+                    keepalive_enabled: true,
+                })
+                .collect();
+            let mut lane_sets = build_unix_lane_sets::<FakeUring>(1, 128, &files, &specs)
+                .expect("3 tables x 1 worker must fit the exact mandatory budget");
+            assert_eq!(lane_sets.len(), 3);
+            assert_eq!(env.env.lock().unwrap().registered_bytes, 3 * 128 * CHUNK);
+            for lanes in &lane_sets {
+                assert_eq!(lanes.len(), 1);
+                for lane in lanes {
+                    assert!(!lane.has_discard_buffer());
+                    assert_eq!(lane.read_batch, 1);
+                    assert_eq!(lane.max_discards, 0);
+                }
+            }
+            for lanes in &mut lane_sets {
+                for lane in lanes {
+                    run_full_depth_fake_lane_reads(lane, &file_bytes, 128);
+                }
+            }
+            drop(lane_sets);
+            let guard = env.env.lock().unwrap();
+            assert_eq!(guard.registered_bytes, 0);
+            assert_eq!(
+                guard.unregister_count,
+                guard
+                    .register_attempts
+                    .iter()
+                    .filter(|attempt| attempt.error.is_none())
+                    .count()
+            );
+        }
+
+        // Below the mandatory real-buffer budget stays fatal and leaks no registrations.
+        {
+            let env = FakeEnvHandle::install(Some(2 * 128 * CHUNK - BLOCK));
+            let specs = [
+                UnixLaneSetSpec {
+                    active_files: &active_files,
+                    read_block: BLOCK,
+                    read_batch: 8,
+                    keepalive_enabled: true,
+                },
+                UnixLaneSetSpec {
+                    active_files: &active_files,
+                    read_block: BLOCK,
+                    read_batch: 8,
+                    keepalive_enabled: true,
+                },
+            ];
+            assert!(
+                build_unix_lane_sets::<FakeUring>(1, 128, &files, &specs).is_err(),
+                "insufficient mandatory budget must fail"
+            );
+            let guard = env.env.lock().unwrap();
+            assert_eq!(guard.registered_bytes, 0);
+            assert_eq!(
+                guard.unregister_count,
+                guard
+                    .register_attempts
+                    .iter()
+                    .filter(|attempt| attempt.error.is_none())
+                    .count()
+            );
+            assert!(
+                guard
+                    .register_attempts
+                    .iter()
+                    .any(|attempt| attempt.error == Some(libc::ENOMEM))
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unix_lane_keepalive_submission_state_machine_recovers_from_transient_errors() {
+        let env = FakeEnvHandle::install(None);
+        let file_bytes: Vec<u8> = (0..64 * BLOCK)
+            .map(|index| ((index * 23 + 7) & 0xff) as u8)
+            .collect();
+        let guard = TempFileGuard::new("helios-engram-fake-w106", &file_bytes);
+        let files = [Arc::new(File::open(&guard.0).unwrap())];
+
+        let run_case = |script: Vec<FakeSubmitAction>| {
+            let mut lane =
+                UnixLane::<FakeUring>::new(8, &files, &[0], BLOCK, 1, true, 0).unwrap();
+            lane.ring
+                .state
+                .lock()
+                .unwrap()
+                .submit_script
+                .extend(script);
+            let stats = Stats::default();
+            let pushed_before = env.env.lock().unwrap().pushed_sqes.len();
+            assert_eq!(
+                lane.issue_keepalive_read(&stats),
+                KeepaliveSubmit::PendingRetry
+            );
+            assert_eq!(stats.keepalive_reads.load(Ordering::Relaxed), 0);
+            assert_eq!(lane.keepalive_state, KeepaliveState::Queued);
+            assert_eq!(lane.discard_queued, 1);
+            assert_eq!(lane.discard_in_flight, 0);
+            assert!(lane.broken.is_none());
+            {
+                let guard = env.env.lock().unwrap();
+                assert_eq!(guard.pushed_sqes.len(), pushed_before + 1);
+                let sqe = guard.pushed_sqes.last().unwrap();
+                assert_eq!(sqe.kind, FakeKind::Keepalive);
+                assert_eq!(sqe.file, 0);
+            }
+            assert_eq!(
+                lane.issue_keepalive_read(&stats),
+                KeepaliveSubmit::Submitted
+            );
+            assert_eq!(stats.keepalive_reads.load(Ordering::Relaxed), 1);
+            assert_eq!(lane.keepalive_state, KeepaliveState::InFlight);
+            assert_eq!(lane.discard_queued, 0);
+            assert_eq!(lane.discard_in_flight, 1);
+            assert!(lane.broken.is_none());
+            assert_eq!(env.env.lock().unwrap().pushed_sqes.len(), pushed_before + 1);
+            lane.reap_completions();
+            assert_eq!(lane.keepalive_state, KeepaliveState::Idle);
+            assert_eq!(lane.discard_in_flight, 0);
+
+            // Real reads keep working cleanly after recovery.
+            let reads = [Read {
+                file: 0,
+                offset: BLOCK as u64,
+                nbytes: BLOCK,
+                required: BLOCK,
+                fragments: 0..1,
+            }];
+            let fragments = [Fragment {
+                file: 0,
+                source: BLOCK as u64,
+                destination: 0,
+                nbytes: BLOCK,
+            }];
+            let mut output = vec![0u8; BLOCK];
+            lane.gather(
+                &reads,
+                &fragments,
+                UnixOutput {
+                    address: output.as_mut_ptr() as usize,
+                    len: output.len(),
+                },
+                &stats,
+            )
+            .unwrap();
+            assert_eq!(output, &file_bytes[BLOCK..2 * BLOCK]);
+            assert_eq!(stats.disk_reads.load(Ordering::Relaxed), 1);
+            assert_eq!(stats.pad_reads.load(Ordering::Relaxed), 0);
+            assert!(lane.broken.is_none());
+            assert_eq!(lane.real_in_flight, 0);
+            drop(lane);
+        };
+
+        let complete_keepalive = FakeCompletePlan::Only {
+            real: 0,
+            pads: 0,
+            keepalive: 1,
+        };
+        run_case(vec![
+            FakeSubmitAction::Error(libc::EAGAIN),
+            FakeSubmitAction::Ok {
+                consume: Some(1),
+                complete: complete_keepalive.clone(),
+            },
+        ]);
+        run_case(vec![
+            FakeSubmitAction::Error(libc::EBUSY),
+            FakeSubmitAction::Ok {
+                consume: Some(1),
+                complete: complete_keepalive.clone(),
+            },
+        ]);
+        run_case(vec![
+            FakeSubmitAction::Ok {
+                consume: Some(0),
+                complete: FakeCompletePlan::Only {
+                    real: 0,
+                    pads: 0,
+                    keepalive: 0,
+                },
+            },
+            FakeSubmitAction::Ok {
+                consume: Some(1),
+                complete: complete_keepalive.clone(),
+            },
+        ]);
+        let mut eintr = vec![FakeSubmitAction::Error(libc::EINTR); 5];
+        eintr.push(FakeSubmitAction::Ok {
+            consume: Some(1),
+            complete: complete_keepalive,
+        });
+        run_case(eintr);
+
+        // A fatal submit error marks the lane broken and drains only genuinely
+        // kernel-owned requests without hanging on the unconsumed keepalive SQE.
+        {
+            let mut lane =
+                UnixLane::<FakeUring>::new(16, &files, &[0], BLOCK, 8, true, 0).unwrap();
+            lane.ring
+                .state
+                .lock()
+                .unwrap()
+                .submit_script
+                .push_back(FakeSubmitAction::Ok {
+                    consume: None,
+                    complete: FakeCompletePlan::Only {
+                        real: usize::MAX,
+                        pads: 0,
+                        keepalive: 0,
+                    },
+                });
+            let stats = Stats::default();
+            let reads = [Read {
+                file: 0,
+                offset: 0,
+                nbytes: BLOCK,
+                required: BLOCK,
+                fragments: 0..1,
+            }];
+            let fragments = [Fragment {
+                file: 0,
+                source: 0,
+                destination: 0,
+                nbytes: BLOCK,
+            }];
+            let mut output = vec![0u8; BLOCK];
+            lane.gather(
+                &reads,
+                &fragments,
+                UnixOutput {
+                    address: output.as_mut_ptr() as usize,
+                    len: output.len(),
+                },
+                &stats,
+            )
+            .unwrap();
+            assert_eq!(output, &file_bytes[..BLOCK]);
+            assert_eq!(stats.disk_reads.load(Ordering::Relaxed), 1);
+            assert_eq!(stats.pad_reads.load(Ordering::Relaxed), 7);
+            assert_eq!(lane.discard_in_flight, 7);
+            assert_eq!(lane.discard_queued, 0);
+            assert_eq!(lane.keepalive_state, KeepaliveState::Idle);
+
+            lane.ring
+                .state
+                .lock()
+                .unwrap()
+                .submit_script
+                .push_back(FakeSubmitAction::Error(libc::EIO));
+            assert_eq!(
+                lane.issue_keepalive_read(&stats),
+                KeepaliveSubmit::Unavailable
+            );
+            assert!(lane.broken.is_some());
+            assert_eq!(stats.keepalive_reads.load(Ordering::Relaxed), 0);
+            assert_eq!(lane.keepalive_state, KeepaliveState::Queued);
+            assert_eq!(lane.discard_queued, 1);
+            assert_eq!(lane.discard_in_flight, 0);
+            assert_eq!(lane.real_queued, 0);
+            assert_eq!(lane.real_in_flight, 0);
+            assert_eq!(lane.ring.sq_len(), 1);
+            drop(lane);
+            let guard = env.env.lock().unwrap();
+            assert_eq!(guard.unregistered_inflight_counts.last(), Some(&0));
+        }
+
+        // Partial SQ consumption FIFO interleaving: a real read completes while
+        // its trailing pad remains unconsumed in the SQ; a later keepalive pushed
+        // behind that pad must NOT be marked InFlight when only the pad is consumed.
+        {
+            let mut lane =
+                UnixLane::<FakeUring>::new(8, &files, &[0], BLOCK, 2, true, 0).unwrap();
+            lane.ring
+                .state
+                .lock()
+                .unwrap()
+                .submit_script
+                .extend([
+                    // Consume only the 1 real read; leave the 1 pad queued in the SQ.
+                    FakeSubmitAction::Ok {
+                        consume: Some(1),
+                        complete: FakeCompletePlan::Only {
+                            real: 1,
+                            pads: 0,
+                            keepalive: 0,
+                        },
+                    },
+                    // First keepalive submit consumes only the older queued pad.
+                    FakeSubmitAction::Ok {
+                        consume: Some(1),
+                        complete: FakeCompletePlan::Only {
+                            real: 0,
+                            pads: 1,
+                            keepalive: 0,
+                        },
+                    },
+                    // Second keepalive submit consumes the keepalive SQE itself.
+                    FakeSubmitAction::Ok {
+                        consume: Some(1),
+                        complete: FakeCompletePlan::Only {
+                            real: 0,
+                            pads: 0,
+                            keepalive: 1,
+                        },
+                    },
+                ]);
+            let stats = Stats::default();
+            let reads = [Read {
+                file: 0,
+                offset: 0,
+                nbytes: BLOCK,
+                required: BLOCK,
+                fragments: 0..1,
+            }];
+            let fragments = [Fragment {
+                file: 0,
+                source: 0,
+                destination: 0,
+                nbytes: BLOCK,
+            }];
+            let mut output = vec![0u8; BLOCK];
+            lane.gather(
+                &reads,
+                &fragments,
+                UnixOutput {
+                    address: output.as_mut_ptr() as usize,
+                    len: output.len(),
+                },
+                &stats,
+            )
+            .unwrap();
+            assert_eq!(output, &file_bytes[..BLOCK]);
+            assert_eq!(stats.pad_reads.load(Ordering::Relaxed), 0);
+            assert_eq!(lane.discard_queued, 1);
+            assert_eq!(lane.discard_in_flight, 0);
+            assert_eq!(lane.ring.sq_len(), 1);
+
+            assert_eq!(
+                lane.issue_keepalive_read(&stats),
+                KeepaliveSubmit::PendingRetry
+            );
+            assert_eq!(stats.pad_reads.load(Ordering::Relaxed), 1);
+            assert_eq!(stats.keepalive_reads.load(Ordering::Relaxed), 0);
+            assert_eq!(lane.keepalive_state, KeepaliveState::Queued);
+            assert_eq!(lane.discard_queued, 1);
+            assert_eq!(lane.discard_in_flight, 1);
+            assert_eq!(lane.ring.sq_len(), 1);
+
+            assert_eq!(
+                lane.issue_keepalive_read(&stats),
+                KeepaliveSubmit::Submitted
+            );
+            assert_eq!(stats.keepalive_reads.load(Ordering::Relaxed), 1);
+            assert_eq!(lane.keepalive_state, KeepaliveState::InFlight);
+            assert_eq!(lane.discard_queued, 0);
+            assert_eq!(lane.discard_in_flight, 1);
+            lane.reap_completions();
+            assert_eq!(lane.keepalive_state, KeepaliveState::Idle);
+            assert_eq!(lane.discard_in_flight, 0);
+            assert!(lane.sq_order.is_empty());
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unix_lane_decouples_foreground_return_from_late_discard_completions() {
+        let file_bytes: Vec<u8> = (0..64 * BLOCK)
+            .map(|index| ((index * 13 + index / 29) & 0xff) as u8)
+            .collect();
+        let guard = TempFileGuard::new("helios-engram-fake-w108", &file_bytes);
+        let files = [Arc::new(File::open(&guard.0).unwrap())];
+
+        // Real-first completion: foreground returns with all 7 pads still in flight.
+        {
+            let env = FakeEnvHandle::install(None);
+            let mut lane =
+                UnixLane::<FakeUring>::new(8, &files, &[0], BLOCK, 8, false, 0).unwrap();
+            lane.ring
+                .state
+                .lock()
+                .unwrap()
+                .submit_script
+                .push_back(FakeSubmitAction::Ok {
+                    consume: None,
+                    complete: FakeCompletePlan::Only {
+                        real: usize::MAX,
+                        pads: 0,
+                        keepalive: 0,
+                    },
+                });
+            let stats = Stats::default();
+            let reads = [Read {
+                file: 0,
+                offset: (5 * BLOCK) as u64,
+                nbytes: BLOCK,
+                required: BLOCK,
+                fragments: 0..1,
+            }];
+            let fragments = [Fragment {
+                file: 0,
+                source: (5 * BLOCK) as u64,
+                destination: 0,
+                nbytes: BLOCK,
+            }];
+            let mut output = vec![0u8; BLOCK];
+            lane.gather(
+                &reads,
+                &fragments,
+                UnixOutput {
+                    address: output.as_mut_ptr() as usize,
+                    len: output.len(),
+                },
+                &stats,
+            )
+            .unwrap();
+            assert_eq!(output, &file_bytes[5 * BLOCK..6 * BLOCK]);
+            assert_eq!(stats.disk_reads.load(Ordering::Relaxed), 1);
+            assert_eq!(stats.pad_reads.load(Ordering::Relaxed), 7);
+            assert_eq!(lane.real_queued, 0);
+            assert_eq!(lane.real_in_flight, 0);
+            assert_eq!(lane.discard_queued, 0);
+            assert_eq!(lane.discard_in_flight, 7);
+            assert_eq!(lane.keepalive_state, KeepaliveState::Idle);
+            assert_eq!(lane.free_slots.len(), 8);
+            assert!(lane.broken.is_none());
+
+            // A subsequent gather reaps the late pads alongside its real read
+            // without starving real completion.
+            let reads2 = [Read {
+                file: 0,
+                offset: (9 * BLOCK) as u64,
+                nbytes: BLOCK,
+                required: BLOCK,
+                fragments: 0..1,
+            }];
+            let fragments2 = [Fragment {
+                file: 0,
+                source: (9 * BLOCK) as u64,
+                destination: 0,
+                nbytes: BLOCK,
+            }];
+            let stats2 = Stats::default();
+            let mut output2 = vec![0u8; BLOCK];
+            lane.gather(
+                &reads2,
+                &fragments2,
+                UnixOutput {
+                    address: output2.as_mut_ptr() as usize,
+                    len: output2.len(),
+                },
+                &stats2,
+            )
+            .unwrap();
+            assert_eq!(output2, &file_bytes[9 * BLOCK..10 * BLOCK]);
+            assert_eq!(stats2.disk_reads.load(Ordering::Relaxed), 1);
+            assert_eq!(stats2.pad_reads.load(Ordering::Relaxed), 0);
+            assert_eq!(lane.discard_queued, 0);
+            assert_eq!(lane.discard_in_flight, 0);
+            assert_eq!(lane.real_queued, 0);
+            assert_eq!(lane.real_in_flight, 0);
+            assert_eq!(lane.free_slots.len(), 8);
+
+            // Leave a fresh batch of late pads outstanding and verify Drop drains
+            // them before unregistering the staging buffers.
+            lane.ring
+                .state
+                .lock()
+                .unwrap()
+                .submit_script
+                .push_back(FakeSubmitAction::Ok {
+                    consume: None,
+                    complete: FakeCompletePlan::Only {
+                        real: usize::MAX,
+                        pads: 0,
+                        keepalive: 0,
+                    },
+                });
+            let reads3 = [Read {
+                file: 0,
+                offset: (12 * BLOCK) as u64,
+                nbytes: BLOCK,
+                required: BLOCK,
+                fragments: 0..1,
+            }];
+            let fragments3 = [Fragment {
+                file: 0,
+                source: (12 * BLOCK) as u64,
+                destination: 0,
+                nbytes: BLOCK,
+            }];
+            let stats3 = Stats::default();
+            let mut output3 = vec![0u8; BLOCK];
+            lane.gather(
+                &reads3,
+                &fragments3,
+                UnixOutput {
+                    address: output3.as_mut_ptr() as usize,
+                    len: output3.len(),
+                },
+                &stats3,
+            )
+            .unwrap();
+            assert_eq!(output3, &file_bytes[12 * BLOCK..13 * BLOCK]);
+            assert_eq!(lane.discard_in_flight, 7);
+            drop(lane);
+            let guard = env.env.lock().unwrap();
+            assert_eq!(guard.unregister_count, 1);
+            assert_eq!(guard.unregistered_inflight_counts, vec![0]);
+            assert_eq!(guard.registered_bytes, 0);
+        }
+
+        // Pad-first completion: early pad CQEs are ignored until the real CQE
+        // arrives, then the foreground returns with remaining pads still in flight.
+        {
+            let env = FakeEnvHandle::install(None);
+            let mut lane =
+                UnixLane::<FakeUring>::new(8, &files, &[0], BLOCK, 8, false, 0).unwrap();
+            {
+                let mut state = lane.ring.state.lock().unwrap();
+                state.submit_script.push_back(FakeSubmitAction::Ok {
+                    consume: None,
+                    complete: FakeCompletePlan::Only {
+                        real: 0,
+                        pads: 3,
+                        keepalive: 0,
+                    },
+                });
+                state.submit_script.push_back(FakeSubmitAction::Ok {
+                    consume: None,
+                    complete: FakeCompletePlan::Only {
+                        real: usize::MAX,
+                        pads: 0,
+                        keepalive: 0,
+                    },
+                });
+            }
+            let stats = Stats::default();
+            let reads = [Read {
+                file: 0,
+                offset: (15 * BLOCK) as u64,
+                nbytes: BLOCK,
+                required: BLOCK,
+                fragments: 0..1,
+            }];
+            let fragments = [Fragment {
+                file: 0,
+                source: (15 * BLOCK) as u64,
+                destination: 0,
+                nbytes: BLOCK,
+            }];
+            let mut output = vec![0u8; BLOCK];
+            lane.gather(
+                &reads,
+                &fragments,
+                UnixOutput {
+                    address: output.as_mut_ptr() as usize,
+                    len: output.len(),
+                },
+                &stats,
+            )
+            .unwrap();
+            assert_eq!(output, &file_bytes[15 * BLOCK..16 * BLOCK]);
+            assert_eq!(stats.disk_reads.load(Ordering::Relaxed), 1);
+            assert_eq!(stats.pad_reads.load(Ordering::Relaxed), 7);
+            assert_eq!(lane.real_queued, 0);
+            assert_eq!(lane.real_in_flight, 0);
+            assert_eq!(lane.discard_queued, 0);
+            assert_eq!(lane.discard_in_flight, 4);
+            assert_eq!(lane.free_slots.len(), 8);
+            drop(lane);
+            let guard = env.env.lock().unwrap();
+            assert_eq!(guard.unregister_count, 1);
+            assert_eq!(guard.unregistered_inflight_counts, vec![0]);
+        }
+
+        // Delayed keepalive completion stays in flight across an entire
+        // foreground gather; its late CQE clears Idle on reap and a still-late
+        // keepalive is drained on Drop.
+        {
+            let env = FakeEnvHandle::install(None);
+            let mut lane =
+                UnixLane::<FakeUring>::new(8, &files, &[0], BLOCK, 1, true, 0).unwrap();
+            lane.ring
+                .state
+                .lock()
+                .unwrap()
+                .submit_script
+                .push_back(FakeSubmitAction::Ok {
+                    consume: Some(1),
+                    complete: FakeCompletePlan::Only {
+                        real: 0,
+                        pads: 0,
+                        keepalive: 0,
+                    },
+                });
+            let stats = Stats::default();
+            assert_eq!(
+                lane.issue_keepalive_read(&stats),
+                KeepaliveSubmit::Submitted
+            );
+            assert_eq!(stats.keepalive_reads.load(Ordering::Relaxed), 1);
+            assert_eq!(lane.keepalive_state, KeepaliveState::InFlight);
+            assert_eq!(lane.discard_in_flight, 1);
+            lane.ring
+                .state
+                .lock()
+                .unwrap()
+                .submit_script
+                .push_back(FakeSubmitAction::Ok {
+                    consume: None,
+                    complete: FakeCompletePlan::Only {
+                        real: usize::MAX,
+                        pads: 0,
+                        keepalive: 0,
+                    },
+                });
+            let reads = [Read {
+                file: 0,
+                offset: (21 * BLOCK) as u64,
+                nbytes: BLOCK,
+                required: BLOCK,
+                fragments: 0..1,
+            }];
+            let fragments = [Fragment {
+                file: 0,
+                source: (21 * BLOCK) as u64,
+                destination: 0,
+                nbytes: BLOCK,
+            }];
+            let mut output = vec![0u8; BLOCK];
+            lane.gather(
+                &reads,
+                &fragments,
+                UnixOutput {
+                    address: output.as_mut_ptr() as usize,
+                    len: output.len(),
+                },
+                &stats,
+            )
+            .unwrap();
+            assert_eq!(output, &file_bytes[21 * BLOCK..22 * BLOCK]);
+            assert_eq!(stats.disk_reads.load(Ordering::Relaxed), 1);
+            assert_eq!(stats.pad_reads.load(Ordering::Relaxed), 0);
+            assert_eq!(stats.keepalive_reads.load(Ordering::Relaxed), 1);
+            assert_eq!(lane.real_queued, 0);
+            assert_eq!(lane.real_in_flight, 0);
+            assert_eq!(lane.discard_in_flight, 1);
+            assert_eq!(lane.keepalive_state, KeepaliveState::InFlight);
+            assert_eq!(lane.free_slots.len(), 8);
+
+            lane.ring
+                .state
+                .lock()
+                .unwrap()
+                .complete(FakeCompletePlan::Only {
+                    real: 0,
+                    pads: 0,
+                    keepalive: 1,
+                });
+            lane.reap_completions();
+            assert_eq!(lane.keepalive_state, KeepaliveState::Idle);
+            assert_eq!(lane.discard_in_flight, 0);
+
+            lane.ring
+                .state
+                .lock()
+                .unwrap()
+                .submit_script
+                .push_back(FakeSubmitAction::Ok {
+                    consume: Some(1),
+                    complete: FakeCompletePlan::Only {
+                        real: 0,
+                        pads: 0,
+                        keepalive: 0,
+                    },
+                });
+            assert_eq!(
+                lane.issue_keepalive_read(&stats),
+                KeepaliveSubmit::Submitted
+            );
+            assert_eq!(stats.keepalive_reads.load(Ordering::Relaxed), 2);
+            assert_eq!(lane.discard_in_flight, 1);
+            drop(lane);
+            let guard = env.env.lock().unwrap();
+            assert_eq!(guard.unregister_count, 1);
+            assert_eq!(guard.unregistered_inflight_counts, vec![0]);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn disk_reader_uses_active_table_alignment_and_routes_discards_to_active_files() {
+        use std::os::fd::AsRawFd;
+        let root = std::env::temp_dir().join(format!(
+            "helios-engram-active-files-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Heterogeneous 2-file fixture: unused file 0 probes 4096 B, active file 1
+        // probes 512 B. Alignment selection must ignore the unused file.
+        let path0 = root.join("file0.bin");
+        let path1 = root.join("file1.bin");
+        let bytes0: Vec<u8> = (0..10 * BLOCK)
+            .map(|index| ((index * 7 + 3) & 0xff) as u8)
+            .collect();
+        let bytes1: Vec<u8> = (0..20 * BLOCK)
+            .map(|index| ((index * 11 + 5) & 0xff) as u8)
+            .collect();
+        std::fs::write(&path0, &bytes0).unwrap();
+        std::fs::write(&path1, &bytes1).unwrap();
+        let files = [
+            Arc::new(File::open(&path0).unwrap()),
+            Arc::new(File::open(&path1).unwrap()),
+        ];
+        let planes = Planes::single(Plane::single(1, 0, 64 * 8, 64));
+        let file0_fd = files[0].as_raw_fd();
+        let file1_fd = files[1].as_raw_fd();
+        let align_of = |file: &File| {
+            let fd = file.as_raw_fd();
+            if fd == file0_fd {
+                4096
+            } else if fd == file1_fd {
+                512
+            } else {
+                4096
+            }
+        };
+        let stats = Arc::new(Stats::default());
+        let reader = DiskReader::from_files_with_alignment_probe(
+            &files,
+            &planes,
+            false,
+            stats,
+            1,
+            4,
+            DiskConfig {
+                keepalive_ms: 0,
+                read_batch: None,
+                mlock_row_cache: false,
+                read_block_override: None,
+            },
+            align_of,
+        )
+        .unwrap();
+        assert_eq!(reader.read_block, 512);
+        assert_eq!(
+            reader.lanes[0].read_batch,
+            if cfg!(target_os = "linux") { 8 } else { 1 }
+        );
+        assert_eq!(
+            reader.lanes[0]
+                .discard_targets
+                .iter()
+                .map(|target| (target.file, target.len))
+                .collect::<Vec<_>>(),
+            vec![(1, bytes1.len() as u64)]
+        );
+        assert!(
+            reader.lanes[0]
+                .discard_targets
+                .iter()
+                .all(|target| target.file != 0)
+        );
+        drop(reader);
+
+        // Active-file derivation excludes resident scales.
+        let planes_with_scales = Planes::two(
+            Plane::single(1, 0, 64 * 8, 64),
+            Plane::single(0, 0, 64 * 4, 64),
+        );
+        assert_eq!(
+            active_disk_file_indices(&planes_with_scales, false),
+            vec![0, 1]
+        );
+        assert_eq!(
+            active_disk_file_indices(&planes_with_scales, true),
+            vec![1]
+        );
+
+        // FakeUring SQE log: every keepalive and pad discard targets Fixed(1).
+        let active = active_disk_file_indices(&planes, false);
+        assert_eq!(active, vec![1]);
+        let env = FakeEnvHandle::install(None);
+        let mut lane =
+            UnixLane::<FakeUring>::new(8, &files, &active, 512, 8, true, 0).unwrap();
+        assert_eq!(
+            lane.discard_targets
+                .iter()
+                .map(|target| (target.file, target.len))
+                .collect::<Vec<_>>(),
+            vec![(1, bytes1.len() as u64)]
+        );
+        lane.ring
+            .state
+            .lock()
+            .unwrap()
+            .submit_script
+            .extend([
+                FakeSubmitAction::Ok {
+                    consume: Some(1),
+                    complete: FakeCompletePlan::Only {
+                        real: 0,
+                        pads: 0,
+                        keepalive: 1,
+                    },
+                },
+                FakeSubmitAction::Ok {
+                    consume: None,
+                    complete: FakeCompletePlan::All,
+                },
+            ]);
+        let stats = Stats::default();
+        assert_eq!(
+            lane.issue_keepalive_read(&stats),
+            KeepaliveSubmit::Submitted
+        );
+        lane.reap_completions();
+        assert_eq!(lane.keepalive_state, KeepaliveState::Idle);
+        let reads = [Read {
+            file: 1,
+            offset: 0,
+            nbytes: 512,
+            required: 512,
+            fragments: 0..1,
+        }];
+        let fragments = [Fragment {
+            file: 1,
+            source: 0,
+            destination: 0,
+            nbytes: 512,
+        }];
+        let mut output = vec![0u8; 512];
+        lane.gather(
+            &reads,
+            &fragments,
+            UnixOutput {
+                address: output.as_mut_ptr() as usize,
+                len: output.len(),
+            },
+            &stats,
+        )
+        .unwrap();
+        assert_eq!(output, &bytes1[..512]);
+        {
+            let guard = env.env.lock().unwrap();
+            let discards: Vec<_> = guard
+                .pushed_sqes
+                .iter()
+                .filter(|sqe| matches!(sqe.kind, FakeKind::Keepalive | FakeKind::Pad))
+                .collect();
+            assert!(discards.iter().any(|sqe| sqe.kind == FakeKind::Keepalive));
+            assert!(discards.iter().any(|sqe| sqe.kind == FakeKind::Pad));
+            assert!(discards.iter().all(|sqe| sqe.file == 1));
+            assert!(discards.iter().all(|sqe| sqe.file != 0));
+            assert!(discards.iter().all(|sqe| sqe.buf_index == 8));
+            assert!(
+                guard
+                    .pushed_sqes
+                    .iter()
+                    .filter(|sqe| sqe.kind == FakeKind::Real)
+                    .all(|sqe| sqe.buf_index < 8)
+            );
+        }
+        drop(lane);
+        drop(env);
+
+        // Striped table over two active files (unused file 0): keepalive rotates
+        // across Fixed(1)/Fixed(2) using each file's own length, and padding
+        // targets the active batch files.
+        let path2 = root.join("file2.bin");
+        let bytes2: Vec<u8> = (0..17 * BLOCK)
+            .map(|index| ((index * 17 + 9) & 0xff) as u8)
+            .collect();
+        std::fs::write(&path2, &bytes2).unwrap();
+        let striped_files = [
+            Arc::new(File::open(&path0).unwrap()),
+            Arc::new(File::open(&path1).unwrap()),
+            Arc::new(File::open(&path2).unwrap()),
+        ];
+        let striped_planes = Planes::single(Plane {
+            segments: vec![
+                PlaneSegment {
+                    file: 1,
+                    offset: 0,
+                    nbytes: 64 * 8,
+                },
+                PlaneSegment {
+                    file: 2,
+                    offset: 0,
+                    nbytes: 64 * 4,
+                },
+            ],
+            nbytes: 64 * 12,
+            row_bytes: 64,
+        });
+        let striped_active = active_disk_file_indices(&striped_planes, false);
+        assert_eq!(striped_active, vec![1, 2]);
+        let env2 = FakeEnvHandle::install(None);
+        let mut striped = UnixLane::<FakeUring>::new(
+            8,
+            &striped_files,
+            &striped_active,
+            BLOCK,
+            8,
+            true,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            striped
+                .discard_targets
+                .iter()
+                .map(|target| (target.file, target.len))
+                .collect::<Vec<_>>(),
+            vec![(1, bytes1.len() as u64), (2, bytes2.len() as u64)]
+        );
+        let stats = Stats::default();
+        let mut keepalive_files = Vec::new();
+        for _ in 0..6 {
+            let before = env2.env.lock().unwrap().pushed_sqes.len();
+            assert_eq!(
+                striped.issue_keepalive_read(&stats),
+                KeepaliveSubmit::Submitted
+            );
+            striped.reap_completions();
+            assert_eq!(striped.keepalive_state, KeepaliveState::Idle);
+            let sqe = env2.env.lock().unwrap().pushed_sqes[before].clone();
+            assert_eq!(sqe.kind, FakeKind::Keepalive);
+            let target_len = if sqe.file == 1 {
+                bytes1.len() as u64
+            } else if sqe.file == 2 {
+                bytes2.len() as u64
+            } else {
+                panic!("keepalive sent to inactive file {}", sqe.file);
+            };
+            assert_eq!(sqe.offset % BLOCK as u64, 0);
+            assert!(sqe.offset + BLOCK as u64 <= target_len);
+            keepalive_files.push(sqe.file);
+        }
+        assert_eq!(keepalive_files, vec![1, 2, 1, 2, 1, 2]);
+
+        let gathered_before = env2.env.lock().unwrap().pushed_sqes.len();
+        let reads = [
+            Read {
+                file: 1,
+                offset: 0,
+                nbytes: BLOCK,
+                required: BLOCK,
+                fragments: 0..1,
+            },
+            Read {
+                file: 2,
+                offset: 0,
+                nbytes: BLOCK,
+                required: BLOCK,
+                fragments: 1..2,
+            },
+        ];
+        let fragments = [
+            Fragment {
+                file: 1,
+                source: 0,
+                destination: 0,
+                nbytes: BLOCK,
+            },
+            Fragment {
+                file: 2,
+                source: 0,
+                destination: BLOCK,
+                nbytes: BLOCK,
+            },
+        ];
+        let mut output = vec![0u8; 2 * BLOCK];
+        striped
+            .gather(
+                &reads,
+                &fragments,
+                UnixOutput {
+                    address: output.as_mut_ptr() as usize,
+                    len: output.len(),
+                },
+                &stats,
+            )
+            .unwrap();
+        assert_eq!(&output[..BLOCK], &bytes1[..BLOCK]);
+        assert_eq!(&output[BLOCK..], &bytes2[..BLOCK]);
+        {
+            let guard = env2.env.lock().unwrap();
+            let pads: Vec<_> = guard.pushed_sqes[gathered_before..]
+                .iter()
+                .filter(|sqe| sqe.kind == FakeKind::Pad)
+                .collect();
+            assert_eq!(pads.len(), 6);
+            let mut pad_files = Vec::new();
+            for sqe in pads {
+                let target_len = if sqe.file == 1 {
+                    bytes1.len() as u64
+                } else if sqe.file == 2 {
+                    bytes2.len() as u64
+                } else {
+                    panic!("pad sent to inactive file {}", sqe.file);
+                };
+                assert_eq!(sqe.offset % BLOCK as u64, 0);
+                assert!(sqe.offset + BLOCK as u64 <= target_len);
+                pad_files.push(sqe.file);
+            }
+            assert_eq!(pad_files, vec![1, 2, 1, 2, 1, 2]);
+        }
+        drop(striped);
+        drop(env2);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn striped_lane_keepalive_tracks_per_target_idle_deadlines() {
+        let bytes0: Vec<u8> = (0..8 * BLOCK)
+            .map(|index| ((index * 7 + 1) & 0xff) as u8)
+            .collect();
+        let bytes1: Vec<u8> = (0..9 * BLOCK)
+            .map(|index| ((index * 13 + 3) & 0xff) as u8)
+            .collect();
+        let bytes2: Vec<u8> = (0..10 * BLOCK)
+            .map(|index| ((index * 17 + 5) & 0xff) as u8)
+            .collect();
+        let guard0 = TempFileGuard::new("helios-engram-fake-w109-unused", &bytes0);
+        let guard1 = TempFileGuard::new("helios-engram-fake-w109-a", &bytes1);
+        let guard2 = TempFileGuard::new("helios-engram-fake-w109-b", &bytes2);
+        let files = [
+            Arc::new(File::open(&guard0.0).unwrap()),
+            Arc::new(File::open(&guard1.0).unwrap()),
+            Arc::new(File::open(&guard2.0).unwrap()),
+        ];
+        let env = FakeEnvHandle::install(None);
+        let mut lane =
+            UnixLane::<FakeUring>::new(8, &files, &[1, 2], BLOCK, 1, true, 0).unwrap();
+        assert_eq!(lane.discard_buf_index, Some(8));
+        assert_eq!(
+            lane.discard_targets
+                .iter()
+                .map(|target| target.file)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        let interval = Duration::from_millis(5);
+        let t0 = Instant::now();
+        for target in &mut lane.discard_targets {
+            target.last_io = t0;
+        }
+        let stats = Stats::default();
+        lane.mark_file_activity(1, t0 + Duration::from_millis(2));
+        lane.mark_file_activity(1, t0 + Duration::from_millis(4));
+        assert_eq!(
+            lane.time_until_keepalive_at(t0 + Duration::from_millis(4), interval),
+            Some(Duration::from_millis(1))
+        );
+        assert_eq!(
+            lane.issue_due_keepalive_read(t0 + Duration::from_millis(4), interval, &stats),
+            None
+        );
+        let t6 = t0 + Duration::from_millis(6);
+        lane.mark_file_activity(1, t6);
+        assert_eq!(
+            lane.time_until_keepalive_at(t6, interval),
+            Some(Duration::ZERO)
+        );
+        while Instant::now() < t6 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let pushed_before = env.env.lock().unwrap().pushed_sqes.len();
+        assert_eq!(
+            lane.issue_due_keepalive_read(t6, interval, &stats),
+            Some(KeepaliveSubmit::Submitted)
+        );
+        {
+            let guard = env.env.lock().unwrap();
+            assert_eq!(guard.pushed_sqes.len(), pushed_before + 1);
+            let sqe = &guard.pushed_sqes[pushed_before];
+            assert_eq!(sqe.kind, FakeKind::Keepalive);
+            assert_eq!(sqe.file, 2);
+            assert_ne!(sqe.file, 1);
+            assert_ne!(sqe.file, 0);
+            assert_eq!(sqe.buf_index, 8);
+        }
+        lane.reap_completions();
+        assert_eq!(lane.keepalive_state, KeepaliveState::Idle);
+        assert!(lane.discard_targets[1].last_io >= t6);
+        assert_eq!(lane.discard_targets[0].last_io, t6);
+        assert_eq!(stats.keepalive_reads.load(Ordering::Relaxed), 1);
+
+        // Both backing files overdue with equal-age idle deadlines: each
+        // keepalive refreshes one target, then none remains due.
+        for target in &mut lane.discard_targets {
+            target.last_io = t0;
+        }
+        let now = t0 + Duration::from_millis(10);
+        while Instant::now() < now {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let stats = Stats::default();
+        assert_eq!(lane.next_keepalive_target, 0);
+        let pushed_before = env.env.lock().unwrap().pushed_sqes.len();
+        assert_eq!(
+            lane.issue_due_keepalive_read(now, interval, &stats),
+            Some(KeepaliveSubmit::Submitted)
+        );
+        assert_eq!(env.env.lock().unwrap().pushed_sqes[pushed_before].file, 1);
+        lane.reap_completions();
+        assert_eq!(lane.keepalive_state, KeepaliveState::Idle);
+        let pushed_before = env.env.lock().unwrap().pushed_sqes.len();
+        assert_eq!(
+            lane.issue_due_keepalive_read(now, interval, &stats),
+            Some(KeepaliveSubmit::Submitted)
+        );
+        assert_eq!(env.env.lock().unwrap().pushed_sqes[pushed_before].file, 2);
+        lane.reap_completions();
+        assert_eq!(lane.keepalive_state, KeepaliveState::Idle);
+        let pushed_before = env.env.lock().unwrap().pushed_sqes.len();
+        assert_eq!(
+            lane.issue_due_keepalive_read(now, interval, &stats),
+            None
+        );
+        assert_eq!(env.env.lock().unwrap().pushed_sqes.len(), pushed_before);
+        assert_eq!(stats.keepalive_reads.load(Ordering::Relaxed), 2);
+        drop(lane);
+        drop(env);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn striped_lane_inflight_keepalive_uses_bounded_recheck_and_preserves_earliest_deadline() {
+        let bytes0: Vec<u8> = (0..8 * BLOCK)
+            .map(|index| ((index * 7 + 1) & 0xff) as u8)
+            .collect();
+        let bytes1: Vec<u8> = (0..9 * BLOCK)
+            .map(|index| ((index * 13 + 3) & 0xff) as u8)
+            .collect();
+        let bytes2: Vec<u8> = (0..10 * BLOCK)
+            .map(|index| ((index * 17 + 5) & 0xff) as u8)
+            .collect();
+        let guard0 = TempFileGuard::new("helios-engram-fake-w109-busy-unused", &bytes0);
+        let guard1 = TempFileGuard::new("helios-engram-fake-w109-busy-a", &bytes1);
+        let guard2 = TempFileGuard::new("helios-engram-fake-w109-busy-b", &bytes2);
+        let files = [
+            Arc::new(File::open(&guard0.0).unwrap()),
+            Arc::new(File::open(&guard1.0).unwrap()),
+            Arc::new(File::open(&guard2.0).unwrap()),
+        ];
+        let interval = Duration::from_millis(20);
+
+        // Case A: both targets are overdue while file 1's keepalive is in flight.
+        {
+            let env = FakeEnvHandle::install(None);
+            let mut lane =
+                UnixLane::<FakeUring>::new(8, &files, &[1, 2], BLOCK, 1, true, 0).unwrap();
+            assert_eq!(
+                lane.discard_targets
+                    .iter()
+                    .map(|target| target.file)
+                    .collect::<Vec<_>>(),
+                vec![1, 2]
+            );
+            let stats = Stats::default();
+            let now = Instant::now();
+            let overdue = now - Duration::from_millis(25);
+            for target in &mut lane.discard_targets {
+                target.last_io = overdue;
+            }
+            lane.ring
+                .state
+                .lock()
+                .unwrap()
+                .submit_script
+                .push_back(FakeSubmitAction::Ok {
+                    consume: Some(1),
+                    complete: FakeCompletePlan::Only {
+                        real: 0,
+                        pads: 0,
+                        keepalive: 0,
+                    },
+                });
+            assert!(lane.maybe_keepalive(now, interval, &stats));
+            assert_eq!(lane.keepalive_state, KeepaliveState::InFlight);
+            assert_eq!(lane.next_keepalive_retry, None);
+            assert!(lane.discard_targets[0].last_io >= now);
+            assert_eq!(lane.discard_targets[1].last_io, overdue);
+            assert_eq!(stats.keepalive_reads.load(Ordering::Relaxed), 1);
+            {
+                let guard = env.env.lock().unwrap();
+                let sqe = guard.pushed_sqes.last().unwrap();
+                assert_eq!(sqe.kind, FakeKind::Keepalive);
+                assert_eq!(sqe.file, 1);
+                assert_eq!(sqe.buf_index, 8);
+            }
+            assert_eq!(
+                lane.time_until_keepalive(now, interval),
+                Some(Duration::ZERO)
+            );
+            let pushed_before = env.env.lock().unwrap().pushed_sqes.len();
+            assert!(!lane.maybe_keepalive(now, interval, &stats));
+            assert_eq!(
+                lane.next_keepalive_retry,
+                Some(now + KEEPALIVE_INFLIGHT_RECHECK)
+            );
+            assert_eq!(
+                lane.time_until_keepalive(now, interval),
+                Some(Duration::from_millis(1))
+            );
+            let half = now + Duration::from_micros(500);
+            assert_eq!(
+                lane.time_until_keepalive(half, interval),
+                Some(Duration::from_micros(500))
+            );
+            assert!(!lane.maybe_keepalive(half, interval, &stats));
+            assert_eq!(env.env.lock().unwrap().pushed_sqes.len(), pushed_before);
+            let one_ms = now + Duration::from_millis(1);
+            assert!(!lane.maybe_keepalive(one_ms, interval, &stats));
+            assert_eq!(
+                lane.time_until_keepalive(one_ms, interval),
+                Some(Duration::from_millis(1))
+            );
+            assert_eq!(env.env.lock().unwrap().pushed_sqes.len(), pushed_before);
+            lane.ring
+                .state
+                .lock()
+                .unwrap()
+                .complete(FakeCompletePlan::Only {
+                    real: 0,
+                    pads: 0,
+                    keepalive: 1,
+                });
+            lane.ring
+                .state
+                .lock()
+                .unwrap()
+                .submit_script
+                .push_back(FakeSubmitAction::Ok {
+                    consume: Some(1),
+                    complete: FakeCompletePlan::Only {
+                        real: 0,
+                        pads: 0,
+                        keepalive: 1,
+                    },
+                });
+            let done = now + Duration::from_micros(1200);
+            assert_eq!(
+                lane.time_until_keepalive(done, interval),
+                Some(Duration::ZERO)
+            );
+            assert_eq!(lane.next_keepalive_retry, None);
+            assert_eq!(lane.keepalive_state, KeepaliveState::Idle);
+            assert!(lane.maybe_keepalive(done, interval, &stats));
+            assert_eq!(lane.keepalive_state, KeepaliveState::InFlight);
+            assert_eq!(stats.keepalive_reads.load(Ordering::Relaxed), 2);
+            {
+                let guard = env.env.lock().unwrap();
+                assert_eq!(guard.pushed_sqes.len(), pushed_before + 1);
+                let sqe = guard.pushed_sqes.last().unwrap();
+                assert_eq!(sqe.kind, FakeKind::Keepalive);
+                assert_eq!(sqe.file, 2);
+                assert_eq!(sqe.buf_index, 8);
+            }
+            drop(lane);
+        }
+
+        // Case B: file 1 is overdue while file 2 is still 7 ms from its deadline.
+        // An in-flight keepalive must preserve file 2's exact deadline and not
+        // arm the 1 ms completion recheck.
+        {
+            let env = FakeEnvHandle::install(None);
+            let mut lane =
+                UnixLane::<FakeUring>::new(8, &files, &[1, 2], BLOCK, 1, true, 0).unwrap();
+            let stats = Stats::default();
+            let now = Instant::now();
+            lane.discard_targets[0].last_io = now - Duration::from_millis(25);
+            lane.discard_targets[1].last_io = now - Duration::from_millis(13);
+            lane.ring
+                .state
+                .lock()
+                .unwrap()
+                .submit_script
+                .push_back(FakeSubmitAction::Ok {
+                    consume: Some(1),
+                    complete: FakeCompletePlan::Only {
+                        real: 0,
+                        pads: 0,
+                        keepalive: 0,
+                    },
+                });
+            assert!(lane.maybe_keepalive(now, interval, &stats));
+            assert_eq!(lane.keepalive_state, KeepaliveState::InFlight);
+            assert_eq!(lane.next_keepalive_retry, None);
+            assert_eq!(
+                lane.time_until_keepalive(now, interval),
+                Some(Duration::from_millis(7))
+            );
+            assert!(!lane.maybe_keepalive(now, interval, &stats));
+            assert_eq!(lane.next_keepalive_retry, None);
+            {
+                let guard = env.env.lock().unwrap();
+                assert_eq!(guard.pushed_sqes.len(), 1);
+                let sqe = &guard.pushed_sqes[0];
+                assert_eq!(sqe.kind, FakeKind::Keepalive);
+                assert_eq!(sqe.file, 1);
+                assert_eq!(sqe.buf_index, 8);
+            }
+            drop(lane);
+        }
+
+        // Case C: transient EAGAIN keeps the SQE queued and preserves the full
+        // keepalive interval backoff rather than the short completion recheck.
+        {
+            let env = FakeEnvHandle::install(None);
+            let mut lane =
+                UnixLane::<FakeUring>::new(8, &files, &[1, 2], BLOCK, 1, true, 0).unwrap();
+            let stats = Stats::default();
+            let now = Instant::now();
+            lane.discard_targets[0].last_io = now - Duration::from_millis(25);
+            lane.ring
+                .state
+                .lock()
+                .unwrap()
+                .submit_script
+                .push_back(FakeSubmitAction::Error(libc::EAGAIN));
+            assert!(!lane.maybe_keepalive(now, interval, &stats));
+            assert_eq!(lane.keepalive_state, KeepaliveState::Queued);
+            assert_eq!(stats.keepalive_reads.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                lane.time_until_keepalive(now, interval),
+                Some(interval)
+            );
+            {
+                let guard = env.env.lock().unwrap();
+                assert_eq!(guard.pushed_sqes.len(), 1);
+                let sqe = &guard.pushed_sqes[0];
+                assert_eq!(sqe.kind, FakeKind::Keepalive);
+                assert_eq!(sqe.file, 1);
+            }
+            drop(lane);
+        }
+        drop(files);
+        drop((guard0, guard1, guard2));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn disk_reader_keepalive_refreshes_idle_striped_backing_file() {
+        let bytes0: Vec<u8> = (0..8 * BLOCK)
+            .map(|index| ((index * 11 + 7) & 0xff) as u8)
+            .collect();
+        let bytes1: Vec<u8> = (0..8 * BLOCK)
+            .map(|index| ((index * 23 + 9) & 0xff) as u8)
+            .collect();
+        let guard0 = TempFileGuard::new("helios-engram-w109-live-a", &bytes0);
+        let guard1 = TempFileGuard::new("helios-engram-w109-live-b", &bytes1);
+        let files = [
+            Arc::new(File::open(&guard0.0).unwrap()),
+            Arc::new(File::open(&guard1.0).unwrap()),
+        ];
+        let plane = Plane::from_segments(
+            vec![
+                PlaneSegment {
+                    file: 0,
+                    offset: 0,
+                    nbytes: 8 * BLOCK,
+                },
+                PlaneSegment {
+                    file: 1,
+                    offset: 0,
+                    nbytes: 8 * BLOCK,
+                },
+            ],
+            BLOCK,
+        )
+        .unwrap();
+        let planes = Planes::single(plane);
+        let stats = Arc::new(Stats::default());
+        let mut reader = DiskReader::from_files_with_config(
+            &files,
+            &planes,
+            false,
+            stats.clone(),
+            1,
+            4,
+            DiskConfig {
+                keepalive_ms: 5,
+                read_batch: Some(1),
+                mlock_row_cache: false,
+                read_block_override: Some(BLOCK),
+            },
+        )
+        .unwrap();
+        assert_eq!(reader.read_block, BLOCK);
+        assert_eq!(
+            reader.lanes[0]
+                .discard_targets
+                .iter()
+                .map(|target| target.file)
+                .collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        let initial_file1_last_io = reader.lanes[0].discard_targets[1].last_io;
+        let ids = [0i64];
+        let expected = &bytes0[..BLOCK];
+        let deadline = Instant::now() + Duration::from_millis(15);
+        let mut gathers = 0u64;
+        while gathers < 8 || Instant::now() < deadline {
+            let mut output = vec![0x5Au8; BLOCK];
+            reader
+                .gather(
+                    &planes,
+                    &ids,
+                    &mut output,
+                    GatherPriority {
+                        sequence: 0,
+                        layer: 0,
+                    },
+                    false,
+                )
+                .unwrap();
+            assert_eq!(output, expected);
+            gathers += 1;
+            reader.maybe_keepalive();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(gathers > 0);
+        assert!(stats.disk_reads.load(Ordering::Relaxed) >= gathers);
+        assert!(
+            stats.keepalive_reads.load(Ordering::Relaxed) >= 1,
+            "continuous file 0 traffic must not starve file 1 keepalives"
+        );
+        assert!(
+            reader.lanes[0].discard_targets[1].last_io > initial_file1_last_io,
+            "keepalive must refresh the idle file 1 target timestamp"
+        );
+        let drain_deadline = Instant::now() + Duration::from_secs(2);
+        while reader.lanes[0].keepalive_state != KeepaliveState::Idle
+            || reader.lanes[0].discard_in_flight > 0
+        {
+            reader.lanes[0].reap_completions();
+            assert!(
+                Instant::now() < drain_deadline,
+                "keepalive read did not complete"
+            );
+            std::thread::yield_now();
+        }
+        reader.lanes[0].drain_held();
+        assert_eq!(reader.lanes[0].real_queued, 0);
+        assert_eq!(reader.lanes[0].real_in_flight, 0);
+        assert_eq!(reader.lanes[0].discard_queued, 0);
+        assert_eq!(reader.lanes[0].discard_in_flight, 0);
+        assert!(reader.lanes[0].broken.is_none());
+        assert_eq!(reader.lanes[0].free_slots.len(), 4);
+        drop(reader);
+    }
+
 }

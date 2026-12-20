@@ -9,7 +9,10 @@
 //! Unix directory-descriptor helpers support Linux, Android, macOS, iOS, and FreeBSD.
 
 mod process;
-pub use process::{ProcessMetrics, process_metrics};
+pub use process::{
+    ProcessMetrics, parse_proc_status_kib_bytes, process_metrics, process_vm_locked_bytes,
+    process_vm_swap_bytes,
+};
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
@@ -24,6 +27,19 @@ pub mod completion;
 pub mod ioring;
 
 use std::{fs::File, io};
+
+/// Result of a best-effort `mlock` request for a host mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MlockOutcome {
+    Locked,
+    SkippedInsufficientLimit {
+        requested: u64,
+        current_locked: u64,
+        soft_limit: u64,
+    },
+    Failed(i32),
+    Unsupported,
+}
 
 /// Transparent-hugepage advice for a newly mapped host region.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

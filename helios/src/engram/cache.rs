@@ -25,9 +25,212 @@ struct EntrySet([Entry; WAYS]);
 
 const _: () = assert!(size_of::<EntrySet>() == 64 && align_of::<EntrySet>() == 64);
 
+#[cfg(unix)]
+fn prefault_mapping(ptr: *mut libc::c_void, bytes: usize) {
+    #[cfg(target_os = "linux")]
+    {
+        if unsafe { libc::madvise(ptr, bytes, libc::MADV_POPULATE_WRITE) } == 0 {
+            return;
+        }
+    }
+    let bytes_ptr = ptr.cast::<u8>();
+    let mut offset = 0usize;
+    while offset < bytes {
+        unsafe { bytes_ptr.add(offset).write_volatile(0) };
+        offset += 4096;
+    }
+}
+
+struct MappedStorage<T: Copy> {
+    #[cfg(unix)]
+    ptr: *mut T,
+    #[cfg(unix)]
+    mapped_bytes: usize,
+    #[cfg(not(unix))]
+    data: Vec<T>,
+    logical_len: usize,
+    #[cfg(test)]
+    mlock_outcome: Option<crate::os::MlockOutcome>,
+}
+
+// The mapping is exclusively owned by its `MappedStorage`; moving it between
+// threads transfers that ownership without aliasing.
+unsafe impl<T: Copy + Send> Send for MappedStorage<T> {}
+unsafe impl<T: Copy + Sync> Sync for MappedStorage<T> {}
+
+impl<T: Copy> MappedStorage<T> {
+    fn new(
+        byte_len: usize,
+        logical_len: usize,
+        init: T,
+        fill: bool,
+        mlock: bool,
+        label: &str,
+    ) -> Result<Self> {
+        let expected_bytes = logical_len
+            .checked_mul(size_of::<T>())
+            .ok_or_else(|| format!("embedding row cache {label} size overflow"))?;
+        if expected_bytes != byte_len {
+            return Err(format!("embedding row cache {label} size mismatch").into());
+        }
+        #[cfg(unix)]
+        {
+            let mapped_bytes = byte_len
+                .max(1)
+                .checked_next_multiple_of(crate::os::page_size())
+                .ok_or_else(|| format!("embedding row cache {label} mapping size overflow"))?;
+            let raw = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    mapped_bytes,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if raw == libc::MAP_FAILED {
+                return Err(format!(
+                    "embedding row cache {label} mmap: {}",
+                    std::io::Error::last_os_error()
+                )
+                .into());
+            }
+            let ptr = raw.cast::<T>();
+            #[cfg(target_os = "linux")]
+            let _ = unsafe { libc::madvise(raw, mapped_bytes, libc::MADV_HUGEPAGE) };
+            prefault_mapping(raw, mapped_bytes);
+            #[cfg(test)]
+            let mut mlock_outcome = None;
+            if mlock {
+                let outcome =
+                    unsafe { crate::os::try_mlock_best_effort(ptr as usize, mapped_bytes) };
+                #[cfg(test)]
+                {
+                    mlock_outcome = Some(outcome);
+                }
+                use crate::os::MlockOutcome;
+                match outcome {
+                    MlockOutcome::Locked | MlockOutcome::Unsupported => {}
+                    MlockOutcome::SkippedInsufficientLimit {
+                        requested,
+                        current_locked,
+                        soft_limit,
+                    } => eprintln!(
+                        "warning: skipping mlock for Engram row cache {label}: requested {requested} bytes with {current_locked} bytes already locked exceeds RLIMIT_MEMLOCK soft limit {soft_limit} bytes"
+                    ),
+                    MlockOutcome::Failed(errno) => eprintln!(
+                        "warning: skipping mlock for Engram row cache {label}: mlock failed with errno {errno}"
+                    ),
+                }
+            }
+            if fill {
+                for index in 0..logical_len {
+                    unsafe { ptr.add(index).write(init) };
+                }
+            }
+            Ok(Self {
+                ptr,
+                mapped_bytes,
+                logical_len,
+                #[cfg(test)]
+                mlock_outcome,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let mut data = Vec::new();
+            data.try_reserve_exact(logical_len)
+                .map_err(|e| format!("embedding row cache {label}: {e}"))?;
+            data.resize(logical_len, init);
+            let bytes = logical_len * size_of::<T>();
+            for offset in (0..bytes).step_by(4096) {
+                unsafe {
+                    let address = (data.as_mut_ptr() as *mut u8).add(offset);
+                    let value = address.read_volatile();
+                    address.write_volatile(value);
+                }
+            }
+            let _ = (byte_len, fill, mlock);
+            Ok(Self {
+                data,
+                logical_len,
+                #[cfg(test)]
+                mlock_outcome: None,
+            })
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[T] {
+        #[cfg(unix)]
+        {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.logical_len) }
+        }
+        #[cfg(not(unix))]
+        {
+            &self.data[..self.logical_len]
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        #[cfg(unix)]
+        {
+            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.logical_len) }
+        }
+        #[cfg(not(unix))]
+        {
+            &mut self.data[..self.logical_len]
+        }
+    }
+
+    #[inline]
+    fn logical_bytes(&self) -> usize {
+        self.logical_len * size_of::<T>()
+    }
+}
+
+impl<T: Copy> std::ops::Deref for MappedStorage<T> {
+    type Target = [T];
+
+    #[inline]
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T: Copy> std::ops::DerefMut for MappedStorage<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.as_mut_slice()
+    }
+}
+
+impl<T: Copy + PartialEq> PartialEq for MappedStorage<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<T: Copy + std::fmt::Debug> std::fmt::Debug for MappedStorage<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_slice().fmt(f)
+    }
+}
+
+#[cfg(unix)]
+impl<T: Copy> Drop for MappedStorage<T> {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.ptr.cast(), self.mapped_bytes);
+        }
+    }
+}
+
 pub(super) struct RowCache {
-    entries: Vec<EntrySet>,
-    payload: Vec<u8>,
+    entries: MappedStorage<EntrySet>,
+    payload: MappedStorage<u8>,
     row_bytes: usize,
     clock: u64,
     frequency: Frequency,
@@ -110,13 +313,22 @@ impl RowCache {
     }
 
     pub fn new(budget: usize, rows: usize, row_bytes: usize) -> Result<Self> {
+        Self::new_with_mlock(budget, rows, row_bytes, false)
+    }
+
+    pub(super) fn new_with_mlock(
+        budget: usize,
+        rows: usize,
+        row_bytes: usize,
+        mlock: bool,
+    ) -> Result<Self> {
         let (history_bytes, capacity) = Self::check_budget(budget, rows, row_bytes)?;
         let sets = capacity / WAYS;
-        let mut entries = Vec::new();
-        entries
-            .try_reserve_exact(sets)
-            .map_err(|e| format!("embedding row cache index: {e}"))?;
-        entries.resize(
+        let entries_bytes = sets
+            .checked_mul(size_of::<EntrySet>())
+            .ok_or("embedding row cache index size overflow")?;
+        let entries = MappedStorage::new(
+            entries_bytes,
             sets,
             EntrySet(
                 [Entry {
@@ -124,17 +336,21 @@ impl RowCache {
                     accessed: 0,
                 }; WAYS],
             ),
-        );
-        let mut payload = Vec::new();
-        payload
-            .try_reserve_exact(capacity * row_bytes)
-            .map_err(|e| format!("embedding row cache payload: {e}"))?;
-        payload.resize(capacity * row_bytes, 0);
-        // Commit every host page at startup so live gathers avoid first-touch page faults
-        // and immediate allocations are reflected in host memory before cache sizing.
-        for page in payload.chunks_mut(4096) {
-            unsafe { page.as_mut_ptr().write_volatile(0) };
-        }
+            true,
+            mlock,
+            "index",
+        )?;
+        let payload_bytes = capacity
+            .checked_mul(row_bytes)
+            .ok_or("embedding row cache payload size overflow")?;
+        let payload = MappedStorage::new(
+            payload_bytes,
+            payload_bytes,
+            0u8,
+            false,
+            mlock,
+            "payload",
+        )?;
         let mut counters = Vec::new();
         counters
             .try_reserve_exact(history_bytes)
@@ -160,9 +376,27 @@ impl RowCache {
     }
 
     pub fn bytes(&self) -> usize {
-        self.entries.capacity() * size_of::<EntrySet>()
-            + self.payload.capacity()
+        self.entries_logical_bytes()
+            + self.payload_logical_bytes()
             + self.frequency.counters.capacity()
+    }
+
+    fn entries_logical_bytes(&self) -> usize {
+        self.entries.logical_bytes()
+    }
+
+    fn payload_logical_bytes(&self) -> usize {
+        self.payload.logical_bytes()
+    }
+
+    #[cfg(test)]
+    pub(super) fn entries_mlock_outcome(&self) -> Option<crate::os::MlockOutcome> {
+        self.entries.mlock_outcome
+    }
+
+    #[cfg(test)]
+    pub(super) fn payload_mlock_outcome(&self) -> Option<crate::os::MlockOutcome> {
+        self.payload.mlock_outcome
     }
 
     #[inline]
@@ -444,7 +678,7 @@ impl RowCache {
 
     #[cfg(test)]
     pub(super) fn truncate_payload_for_test(&mut self) {
-        self.payload.clear();
+        self.payload.logical_len = 0;
     }
 }
 
@@ -967,4 +1201,94 @@ mod tests {
             }
         }
     }
+
+    #[cfg(target_os = "linux")]
+    fn smaps_mapping_has_hugepage_advice(smaps: &str, address: usize, len: usize) -> bool {
+        let end = address.saturating_add(len);
+        let mut in_range = false;
+        for line in smaps.lines() {
+            let Some(first) = line.split_whitespace().next() else {
+                continue;
+            };
+            if let Some((start, stop)) = first.split_once('-')
+                && let (Ok(start), Ok(stop)) = (
+                    usize::from_str_radix(start, 16),
+                    usize::from_str_radix(stop, 16),
+                )
+            {
+                in_range = start <= address && address < stop;
+                if in_range {
+                    assert!(end <= stop, "mapping [{start:#x}, {stop:#x}) ends before {end:#x}");
+                }
+            } else if in_range
+                && let Some(flags) = line.strip_prefix("VmFlags:")
+            {
+                return flags.split_whitespace().any(|flag| flag == "hg");
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn mmap_backed_row_cache_with_best_effort_mlock_preserves_data_and_budget() {
+        for mlock in [false, true] {
+            let budget = 1 << 20;
+            let rows = 4096usize;
+            let row_bytes = 64usize;
+            let mut cache = RowCache::new_with_mlock(budget, rows, row_bytes, mlock).unwrap();
+            assert!(cache.bytes() <= budget);
+            assert_eq!(cache.capacity() % WAYS, 0);
+            let weights: Vec<u8> = (0..48).map(|i| (i as u8).wrapping_mul(3)).collect();
+            let scales: Vec<u8> = (0..16).map(|i| (i as u8).wrapping_add(7)).collect();
+            let mut expected = weights.clone();
+            expected.extend_from_slice(&scales);
+            for id in 0..32i64 {
+                cache.insert(id, &weights, &scales);
+                assert_eq!(cache.get(id), Some(expected.as_slice()));
+            }
+            if mlock {
+                for outcome in [
+                    cache
+                        .entries_mlock_outcome()
+                        .expect("entries mlock outcome must be recorded"),
+                    cache
+                        .payload_mlock_outcome()
+                        .expect("payload mlock outcome must be recorded"),
+                ] {
+                    assert!(
+                        matches!(
+                            outcome,
+                            crate::os::MlockOutcome::Locked
+                                | crate::os::MlockOutcome::SkippedInsufficientLimit { .. }
+                                | crate::os::MlockOutcome::Failed(_)
+                        ),
+                        "unexpected mlock outcome {outcome:?}"
+                    );
+                }
+            } else {
+                assert_eq!(cache.entries_mlock_outcome(), None);
+                assert_eq!(cache.payload_mlock_outcome(), None);
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let entries_ptr = cache.entries.as_ptr() as usize;
+                let payload_ptr = cache.payload.as_ptr() as usize;
+                assert_eq!(entries_ptr % crate::os::page_size(), 0);
+                assert_eq!(payload_ptr % crate::os::page_size(), 0);
+                assert_eq!(cache.entries.as_ptr() as usize % 64, 0);
+                if std::path::Path::new("/sys/kernel/mm/transparent_hugepage/enabled").exists() {
+                    let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+                    assert!(
+                        smaps_mapping_has_hugepage_advice(
+                            &smaps,
+                            payload_ptr,
+                            cache.payload.logical_bytes()
+                        ),
+                        "payload mapping must carry MADV_HUGEPAGE advice"
+                    );
+                }
+            }
+        }
+    }
+
 }
