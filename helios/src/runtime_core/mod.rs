@@ -8269,27 +8269,6 @@ fn prefault_slices(allocations: impl Iterator<Item = (usize, usize)>) -> Vec<(us
     slices
 }
 
-#[cfg(test)]
-fn registration_chunks(span_addr: u64, span_bytes: usize) -> Vec<(u64, usize)> {
-    let mut chunks = Vec::new();
-    let Some(span_end) = span_addr.checked_add(span_bytes as u64) else {
-        return chunks;
-    };
-    let align = REGISTER_CHUNK_BYTES as u64;
-    let mut cur = span_addr;
-    while cur < span_end {
-        let next_aligned = (cur.saturating_add(align)) & !(align - 1);
-        let next = if next_aligned > cur {
-            next_aligned.min(span_end)
-        } else {
-            span_end
-        };
-        chunks.push((cur, (next - cur) as usize));
-        cur = next;
-    }
-    chunks
-}
-
 /// Splits a coalesced host span at 512 MiB PMD boundaries while keeping each
 /// `MappedHost` allocation contained in a single registration chunk. When a PMD
 /// boundary falls inside an allocation, the cut is extended to the page-aligned
@@ -8351,7 +8330,7 @@ mod startup_overlap_tests {
         let align = REGISTER_CHUNK_BYTES as u64;
         let start = 4 * align + (128 << 20);
         let len = 1280 << 20;
-        let chunks = registration_chunks(start, len);
+        let chunks = registration_chunks_preserving_allocations(start, len, []);
         assert_eq!(
             chunks,
             vec![
@@ -8361,14 +8340,14 @@ mod startup_overlap_tests {
             ]
         );
         assert_eq!(
-            registration_chunks(2 * align, 2 * REGISTER_CHUNK_BYTES),
+            registration_chunks_preserving_allocations(2 * align, 2 * REGISTER_CHUNK_BYTES, []),
             vec![
                 (2 * align, REGISTER_CHUNK_BYTES),
                 (3 * align, REGISTER_CHUNK_BYTES),
             ]
         );
         assert_eq!(
-            registration_chunks(0x1000_0000, 64 << 20),
+            registration_chunks_preserving_allocations(0x1000_0000, 64 << 20, []),
             vec![(0x1000_0000, 64 << 20)]
         );
     }
