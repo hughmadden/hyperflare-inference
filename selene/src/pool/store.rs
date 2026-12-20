@@ -251,6 +251,8 @@ pub struct PooledStore<S: crate::store::TierStore, P: PoolPort = PoolClient> {
     direct_stored: u64,
     direct_store_failed: u64,
     direct_bytes_out: u64,
+    /// While true, shutdown drain owns direct puts and refuses to queue retries.
+    draining_direct_puts: bool,
     pub(crate) drain_on_shutdown: Duration,
     collect_cascade_puts: bool,
     /// Restores that were wholly from the pool, which the local tiers did not count.
@@ -343,6 +345,7 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
             direct_stored: 0,
             direct_store_failed: 0,
             direct_bytes_out: 0,
+            draining_direct_puts: false,
             drain_on_shutdown: Duration::ZERO,
             collect_cascade_puts: false,
             pool_fetched: [0; 3],
@@ -564,7 +567,7 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
             }
             PutOutcome::Refused(
                 reason @ (crate::pool::PutRefusal::Budget | crate::pool::PutRefusal::Inflight),
-            ) if dp.failures == 0 => {
+            ) if dp.failures == 0 && !self.draining_direct_puts => {
                 // Match the local cascade: a temporary Budget/Inflight refusal retries
                 // the same put once after a short backoff, keeping the GPU source pinned
                 // and suppressing the terminal Stored event until the retry resolves.
@@ -777,6 +780,7 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
         if self.direct_puts.is_empty() && self.direct_retries.is_empty() {
             return;
         }
+        self.draining_direct_puts = true;
         let records = self.direct_puts.len() + self.direct_retries.len();
         eprintln!("prefix cache shutdown drain: records={records} bytes=0");
         let started = Instant::now();
@@ -824,6 +828,12 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
             }
             let progress = self.direct_progress;
             let result = self.poll(&mut events);
+            if !self.direct_retries.is_empty() {
+                self.abandon_direct_retries(
+                    "direct pool put retry was queued during shutdown drain",
+                    &mut events,
+                );
+            }
             for event in events.drain(..) {
                 match event {
                     StoreEvent::Stored { result: Ok(0), .. } => skipped += 1,
@@ -857,6 +867,7 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
                 self.pool.wait_events(wait.min(crate::store::DRAIN_WAIT_CAP));
             }
         }
+        self.draining_direct_puts = false;
         let left = self.direct_puts.len() + self.direct_retries.len();
         eprintln!(
             "prefix cache shutdown drain: moved={moved} skipped={skipped} failed={failed} left={left} stopped={stopped}"

@@ -2615,6 +2615,42 @@ fn direct_gpu_put_pending_retry_expires_when_pool_keeps_refusing_submission() {
 }
 
 #[test]
+fn direct_gpu_put_shutdown_with_queued_refusal_creates_no_pending_retry() {
+    let mut rig = rig();
+    rig.store.enable_direct_gpu_put();
+    rig.ready(true);
+    let now = Instant::now();
+    rig.store.cascade.now = Some(now);
+    let (put_tx, put_rx) = std::sync::mpsc::channel();
+    rig.pool.lock().unwrap().put_tx = Some(put_tx);
+    let checkpoint = direct_checkpoint(&rig, 4 * PT, 51, 0);
+    assert_eq!(rig.store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
+    let id = put_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    // Queue the temporary refusal immediately before close, with no intervening poll:
+    // shutdown drain's first poll observes it while the active put becomes empty.
+    rig.end(id, PutOutcome::Refused(PutRefusal::Budget));
+    assert_eq!(rig.store.direct_puts.len(), 1);
+    assert!(rig.store.direct_retries.is_empty());
+    assert_eq!(rig.store.stats().outbound_in_flight, 1);
+
+    rig.store.drain_on_shutdown = Duration::from_secs(5);
+    let started = Instant::now();
+    rig.store.close().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "shutdown must not wait for a retry queued by its own drain poll (elapsed={:?})",
+        started.elapsed()
+    );
+    assert!(rig.store.direct_puts.is_empty());
+    assert!(rig.store.direct_retries.is_empty());
+    assert!(rig.store.direct_put_keys.is_empty());
+    assert_eq!(rig.store.stats().outbound_in_flight, 0);
+    assert_eq!(rig.store.stats().store_failed, 1);
+    assert_eq!(rig.store.stats().refusal_drops[3], 1);
+    assert!(put_rx.try_recv().is_err());
+}
+
+#[test]
 fn direct_gpu_put_shutdown_during_backoff_fails_pending_retry_promptly() {
     let mut rig = rig();
     rig.store.enable_direct_gpu_put();
