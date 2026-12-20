@@ -529,11 +529,9 @@ fn t033_tool_choice_none_suppresses_repeated_dsml_blocks_separated_by_prose() {
     let content = message["content"]
         .as_str()
         .expect("tool_choice=none response must retain assistant content");
-    assert!(
-        content.contains("First visible.")
-            && content.contains("Middle prose.")
-            && content.contains("Last visible."),
-        "prose between or around stripped tool blocks was dropped: {content:?}"
+    assert_eq!(
+        content, "First visible.\nMiddle prose.\nLast visible.",
+        "prose between or around stripped tool blocks was dropped or joined: {content:?}"
     );
     assert_eq!(
         message["reasoning_content"].as_str(),

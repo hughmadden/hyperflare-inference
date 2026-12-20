@@ -106,7 +106,9 @@ impl<const SPACED: bool> DsmlOutput<SPACED> {
             parse_tool_calls: true,
             starts_in_tool_calls: false,
             parse_json_output: false,
-            thinking_initial_stage: None,
+            // Content resumes after a stripped tool block; initial content mode
+            // would strip the leading newlines that separate surviving prose.
+            thinking_initial_stage: Some(ThinkingInitialStage::ContentContinuation),
             ..ParsingOptions::default()
         })
     }
