@@ -2312,6 +2312,56 @@ fn requested_logprob_ids_require_enablement_and_validate_before_deduplication() 
     }
 }
 
+#[test]
+fn cache_salt_request_decoding_contract() {
+    for (protocol, base) in [
+        (
+            Protocol::Chat,
+            json!({"messages": [{"role": "user", "content": "x"}], "max_tokens": 2}),
+        ),
+        (
+            Protocol::Completions,
+            json!({"prompt": "x", "max_tokens": 2}),
+        ),
+        (
+            Protocol::Messages,
+            json!({"messages": [{"role": "user", "content": "x"}], "max_tokens": 2}),
+        ),
+        (
+            Protocol::Responses,
+            json!({"input": "x", "max_output_tokens": 2}),
+        ),
+    ] {
+        assert_eq!(
+            decode(protocol, base.clone(), false).unwrap().request.options.cache_salt,
+            None
+        );
+        let mut body = base.clone();
+        body["cache_salt"] = json!("tenant-a");
+        assert_eq!(
+            decode(protocol, body, false).unwrap().request.options.cache_salt,
+            Some("tenant-a".to_owned())
+        );
+        for empty in [Value::Null, json!("")] {
+            let mut body = base.clone();
+            body["cache_salt"] = empty;
+            assert_eq!(
+                decode(protocol, body, false).unwrap().request.options.cache_salt,
+                None
+            );
+        }
+        for invalid in [json!(7), json!(true), json!(["a"]), json!({"a": 1})] {
+            let mut body = base.clone();
+            body["cache_salt"] = invalid;
+            let error = decode(protocol, body, false).err().unwrap().to_string();
+            assert!(
+                error.contains("cache_salt must be a string"),
+                "{protocol:?}: {error}"
+            );
+        }
+    }
+}
+
 
 #[test]
 fn strict_function_tools_decode_and_gate_streaming_and_buffered_output_across_protocols() {

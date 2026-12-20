@@ -273,6 +273,28 @@ fn finish_prompt_checkpoint(
     max_new: u32,
 ) -> Option<CheckpointId> {
     let handle = s.admit(spec_request(prompt, max_new)).unwrap();
+    finish_admitted_prompt(s, handle, max_new)
+}
+
+fn finish_prompt_checkpoint_with_salt(
+    s: &mut RequestScheduler,
+    prompt: Vec<u32>,
+    max_new: u32,
+    cache_salt: Option<&str>,
+) -> Option<CheckpointId> {
+    let spec = spec_request(prompt, max_new);
+    let plan = s
+        .plan_admission_with_core_parameters_and_salt(&spec, &Default::default(), cache_salt)
+        .unwrap();
+    let handle = s.admit_planned(spec, plan, None).unwrap().handle;
+    finish_admitted_prompt(s, handle, max_new)
+}
+
+fn finish_admitted_prompt(
+    s: &mut RequestScheduler,
+    handle: RequestHandle,
+    max_new: u32,
+) -> Option<CheckpointId> {
     initialize_handle(s, handle);
     let prefill = s.plan().unwrap();
     assert!(
@@ -1637,29 +1659,37 @@ fn t009_cache_salt_namespace_isolation_contract_and_digest_behavior() {
     unsalted_b.append(&tokens, &[]).unwrap();
     assert_eq!(unsalted_a.aligned_boundaries(), unsalted_b.aligned_boundaries());
 
-    // Feature contract: salted history root digest + protocol parsing + admission/fanout threading.
-    let hash_src = include_str!("../cache/hash.rs");
-    let decode_src = include_str!("../server/protocol/decode.rs");
-    let scheduler_src = include_str!("../scheduler.rs");
-    let inference_src = include_str!("../server/inference.rs");
-
-    assert!(
-        hash_src.contains("with_core_parameters_and_salt"),
-        "PrefixHistory has no with_core_parameters_and_salt constructor; distinct cache_salt tenants share root digests"
-    );
-    assert!(
-        hash_src.contains("flare-prefix-salt-v1"),
-        "PrefixHistory root digest has no domain-separated cache_salt mixer"
-    );
-    assert!(
-        decode_src.contains("cache_salt") && decode_src.contains("cache_salt must be a string"),
-        "request decode does not parse top-level cache_salt with non-string rejection"
-    );
-    assert!(
-        scheduler_src.contains("plan_admission_with_core_parameters_and_salt")
-            || (scheduler_src.contains("fanout_prompt_hash") && inference_src.contains("cache_salt")),
-        "admission/fan-out grouping is not threaded with cache_salt"
-    );
+    // Same-salt GPU lookup isolates cross-salt requests, including an unaligned 70-token
+    // checkpoint endpoint (not a page or hash-block multiple).
+    let mut s = super::tests::scheduler(4, 64, 16);
+    let shared: Vec<u32> = (10..80).collect();
+    assert!(finish_prompt_checkpoint_with_salt(&mut s, shared.clone(), 1, Some("tenant-a")).is_some());
+    let longer: Vec<u32> = shared.iter().copied().chain(1000..1060).collect();
+    let plan = |s: &mut RequestScheduler, salt: Option<&str>| {
+        s.plan_admission_with_core_parameters_and_salt(
+            &spec_request(longer.clone(), 4),
+            &Default::default(),
+            salt,
+        )
+        .unwrap()
+        .resident_tokens()
+    };
+    assert_eq!(plan(&mut s, Some("tenant-a")), 70);
+    assert_eq!(plan(&mut s, Some("tenant-b")), 0);
+    assert_eq!(plan(&mut s, None), 0);
+    assert_eq!(plan(&mut s, Some("")), 0);
+    let cross_plan = s
+        .plan_admission_with_core_parameters_and_salt(
+            &spec_request(longer.clone(), 4),
+            &Default::default(),
+            Some("tenant-b"),
+        )
+        .unwrap();
+    let admitted = s
+        .admit_planned(spec_request(longer, 4), cross_plan, None)
+        .unwrap();
+    assert_eq!(s.request(admitted.handle).unwrap().reused_prompt_tokens(), 0);
+    assert_eq!(s.request(admitted.handle).unwrap().gpu_lookup_tokens(), 0);
 }
 
 // ---------------------------------------------------------------------------

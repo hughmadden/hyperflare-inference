@@ -3182,6 +3182,60 @@ fn admission_gpu_prefix_histogram_records_original_gpu_lookup_length() {
 }
 
 #[test]
+fn host_lookup_cache_salt_isolates_same_and_cross_salt_unaligned_hits() {
+    let tokens = vec![0u32; 70];
+    let salted_history = |fixture: &Fixture, salt: &str| {
+        let mut history = crate::cache::PrefixHistory::with_core_parameters_and_salt(
+            fixture.config.identity,
+            [],
+            Some(salt),
+        );
+        history.append(&tokens, &[]).unwrap();
+        history
+    };
+
+    // Same salt: the unaligned 70-token host hit matches and is fetched.
+    {
+        let fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let (mut incoming, _generation) = fixture.incoming(tokens.clone(), 4);
+        incoming.prompt.cache_salt = Some("tenant-a".into());
+        let hit = host_hit(&salted_history(&fixture, "tenant-a"), 70);
+        let expected_key = hit.key;
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let mut worker = fixture.worker(receiver);
+        worker.attach_store(Some(Box::new(FakeStore::new(Some(hit)))));
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let handle = worker.active[0].as_ref().unwrap().request;
+        let live = worker.scheduler.request(handle).unwrap();
+        assert_eq!(live.phase, RequestPhase::Inbound);
+        assert_eq!(live.reused_prompt_tokens(), 70);
+        let (fetched, _ticket) = fake_store(&mut worker).fetched.pop().unwrap();
+        assert_eq!(fetched.key, expected_key);
+    }
+
+    // Cross salt: a store hit keyed under tenant-a must not be returned or fetched for
+    // tenant-b even though the prompt tokens and unaligned endpoint are identical.
+    {
+        let fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let (mut incoming, _generation) = fixture.incoming(tokens.clone(), 4);
+        incoming.prompt.cache_salt = Some("tenant-b".into());
+        let hit = host_hit(&salted_history(&fixture, "tenant-a"), 70);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let mut worker = fixture.worker(receiver);
+        worker.attach_store(Some(Box::new(FakeStore::new(Some(hit)))));
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let handle = worker.active[0].as_ref().unwrap().request;
+        let live = worker.scheduler.request(handle).unwrap();
+        assert_eq!(live.phase, RequestPhase::Initialize);
+        assert_eq!(live.reused_prompt_tokens(), 0);
+        assert_eq!(live.gpu_lookup_tokens(), 0);
+        assert!(fake_store(&mut worker).fetched.is_empty());
+    }
+}
+
+#[test]
 fn host_hit_recomputes_when_snapshot_backing_would_prevent_admission() {
     let fixture = Fixture::new();
     let (sender, receiver) = mpsc::channel();
