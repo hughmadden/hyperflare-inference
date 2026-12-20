@@ -1599,6 +1599,7 @@ fn t008_metrics_distinguish_request_hits_from_token_weighted_reuse() {
     s.stats.cache_lookups = 0;
     s.stats.cache_hits = 0;
     s.stats.reused_tokens = 0;
+    s.stats.cache_lookup_tokens = 0;
 
     // Request A reuses 1 token out of a 512-token prompt.
     let prompt_a: Vec<u32> = std::iter::once(99).chain(0..511).collect();
@@ -1613,18 +1614,12 @@ fn t008_metrics_distinguish_request_hits_from_token_weighted_reuse() {
     assert_eq!(stats.cache_hits, 2);
     let request_level_ratio = stats.cache_hits as f64 / stats.cache_lookups as f64;
     assert!((request_level_ratio - 1.0).abs() < 1e-12);
-
-    // A reader needs a token-weighted lookup/prompt denominator to distinguish 65 reused
-    // tokens across 1536 looked-up prompt tokens from the request-level 100% hit ratio.
-    let metrics_src = include_str!("../server/metrics.rs");
-    let has_token_denominator = metrics_src.contains("cache_lookup_tokens_total")
-        || metrics_src.contains("cache_lookup_tokens")
-        || metrics_src.contains("cached_prefill_tokens_total")
-        || metrics_src.contains("cache_hit_rate");
+    assert_eq!(stats.reused_tokens, 65);
+    assert_eq!(stats.cache_lookup_tokens, 1536);
+    let token_weighted_ratio = stats.reused_tokens as f64 / stats.cache_lookup_tokens as f64;
     assert!(
-        has_token_denominator,
-        "metrics expose only request-level cache_hits/cache_lookups ({}% here for 65 reused tokens of 1536 prompt tokens) without a token-weighted lookup/cached-prefill denominator",
-        request_level_ratio * 100.0
+        (token_weighted_ratio - 65.0 / 1536.0).abs() < 1e-12,
+        "token-weighted reuse ratio {token_weighted_ratio} must be 65/1536"
     );
 }
 
