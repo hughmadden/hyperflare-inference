@@ -3235,6 +3235,131 @@ fn host_lookup_cache_salt_isolates_same_and_cross_salt_unaligned_hits() {
     }
 }
 
+fn coalescing_worker<'a>(
+    fixture: &'a Fixture,
+    receiver: mpsc::Receiver<WorkerMessage>,
+) -> Worker<'a> {
+    let mut worker = fixture.worker(receiver);
+    let mut policy = crate::scheduler::PolicyConfig::throughput();
+    policy.prefix_coalesce_wait_fraction = 1.5;
+    policy.prefix_coalesce_min_wait_ms = 50;
+    policy.prefix_coalesce_max_wait_ms = 1000;
+    worker.scheduler.configure_policy(policy).unwrap();
+    worker
+}
+
+fn coalescing_pair(fixture: &Fixture) -> (Incoming, Generation, Incoming, Generation) {
+    let leader_tokens = vec![7u32; 64];
+    let follower_tokens: Vec<u32> = leader_tokens
+        .iter()
+        .copied()
+        .chain(std::iter::repeat(8).take(32))
+        .collect();
+    let (leader, leader_generation) = fixture.incoming(leader_tokens, 4);
+    let (follower, follower_generation) = fixture.incoming(follower_tokens, 4);
+    (leader, leader_generation, follower, follower_generation)
+}
+
+#[test]
+fn prefix_coalesce_publication_wakes_follower_with_gpu_prefix_hit() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let (leader, _leader_generation, follower, _follower_generation) =
+        coalescing_pair(&fixture);
+    sender
+        .send(WorkerMessage::Text(vec![leader, follower]))
+        .unwrap();
+    let mut worker = coalescing_worker(&fixture, receiver);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let leader_handle = worker.active[0].as_ref().unwrap().request;
+    assert_eq!(worker.active.iter().flatten().count(), 1);
+    assert_eq!(worker.pending.len(), 1);
+    assert!(worker.pending[0].coalesce_wait.is_waiting());
+
+    // Drive the leader through init, prefill, and boundary snapshot publication.
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(1));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.pending.is_empty());
+    assert_eq!(worker.active.iter().flatten().count(), 2);
+    let follower_handle = worker
+        .active
+        .iter()
+        .flatten()
+        .map(|active| active.request)
+        .find(|handle| *handle != leader_handle)
+        .expect("follower must be admitted after leader publication");
+    let live = worker.scheduler.request(follower_handle).unwrap();
+    assert_eq!(live.reused_prompt_tokens(), 64);
+    assert_eq!(live.gpu_lookup_tokens(), 64);
+    assert!(worker.active(follower_handle).unwrap().incoming.coalesce_wait.completed);
+}
+
+#[test]
+fn prefix_coalesce_timeout_admits_follower_cold_once() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let (leader, _leader_generation, follower, _follower_generation) =
+        coalescing_pair(&fixture);
+    sender
+        .send(WorkerMessage::Text(vec![leader, follower]))
+        .unwrap();
+    let mut worker = coalescing_worker(&fixture, receiver);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let leader_handle = worker.active[0].as_ref().unwrap().request;
+    assert_eq!(worker.pending.len(), 1);
+    assert!(worker.pending[0].coalesce_wait.is_waiting());
+
+    // Deterministic deadline expiry without sleeping.
+    worker.pending[0].coalesce_wait.deadline =
+        Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.pending.is_empty());
+    assert_eq!(worker.active.iter().flatten().count(), 2);
+    let follower_handle = worker
+        .active
+        .iter()
+        .flatten()
+        .map(|active| active.request)
+        .find(|handle| *handle != leader_handle)
+        .expect("timed-out follower must be admitted");
+    let live = worker.scheduler.request(follower_handle).unwrap();
+    assert_eq!(live.reused_prompt_tokens(), 0);
+    assert_eq!(live.gpu_lookup_tokens(), 0);
+    assert!(worker.active(follower_handle).unwrap().incoming.coalesce_wait.completed);
+}
+
+#[test]
+fn prefix_coalesce_leader_cancellation_wakes_follower() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let (leader, leader_generation, follower, _follower_generation) =
+        coalescing_pair(&fixture);
+    sender
+        .send(WorkerMessage::Text(vec![leader, follower]))
+        .unwrap();
+    let mut worker = coalescing_worker(&fixture, receiver);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let leader_handle = worker.active[0].as_ref().unwrap().request;
+    assert_eq!(worker.pending.len(), 1);
+    assert!(worker.pending[0].coalesce_wait.is_waiting());
+
+    leader_generation.cancelled.store(true, Ordering::Release);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.pending.is_empty());
+    assert_eq!(worker.active.iter().flatten().count(), 1);
+    let follower_handle = worker.active[0].as_ref().unwrap().request;
+    let live = worker.scheduler.request(follower_handle).unwrap();
+    assert_eq!(live.reused_prompt_tokens(), 0);
+    assert_eq!(live.gpu_lookup_tokens(), 0);
+    assert!(worker.active(follower_handle).unwrap().incoming.coalesce_wait.completed);
+    assert!(
+        worker.scheduler.request(leader_handle).is_err(),
+        "cancelled leader must be removed before follower admission"
+    );
+}
+
 #[test]
 fn host_hit_recomputes_when_snapshot_backing_would_prevent_admission() {
     let fixture = Fixture::new();

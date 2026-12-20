@@ -1443,9 +1443,10 @@ impl RequestScheduler {
     }
 
     /// Planned checkpoint cut endpoints after the request's current prefill cursor,
-    /// in ascending endpoint order, without mutating request accounting.
+    /// in ascending endpoint order, without mutating request accounting. Quotes snapshot
+    /// storage so leader detection only exposes cuts the actual checkpoint selection can capture.
     pub(super) fn planned_checkpoint_cuts(&self, request: &LiveRequest) -> Vec<u64> {
-        let (accounting, _, _) = self.checkpoint_selection_cached(request, false);
+        let (accounting, _, _) = self.checkpoint_selection_cached(request, true);
         let start = Self::prefill_cursor(request);
         accounting
             .cuts

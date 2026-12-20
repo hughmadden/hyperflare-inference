@@ -1698,43 +1698,88 @@ fn t009_cache_salt_namespace_isolation_contract_and_digest_behavior() {
 
 #[test]
 fn t010_inflight_prefix_coalesce_wait_contract_and_cold_follower_behavior() {
-    // Characterise baseline default: a follower arriving while a leader is still prefilling
+    // Characterise baseline default-off: a follower arriving while a leader is still prefilling
     // the shared prefix sees no ready resident checkpoint and would admit cold.
-    let mut s = super::tests::scheduler(4, 32, 16);
-    s.policy.checkpoint_extra_work_fraction = 2.0;
+    let mut baseline = super::tests::scheduler(4, 32, 16);
+    baseline.policy.checkpoint_extra_work_fraction = 2.0;
     let mut leader_spec = spec_request(vec![7; 128], 8);
     leader_spec.message_boundaries = vec![64];
-    let leader = s.admit(leader_spec.clone()).unwrap();
-    let follower_plan = s.plan_admission(&leader_spec).unwrap();
+    let leader = baseline.admit(leader_spec.clone()).unwrap();
+    let follower_plan = baseline.plan_admission(&leader_spec).unwrap();
     assert_eq!(follower_plan.resident_tokens(), 0);
-    let follower = s.admit(leader_spec).unwrap();
-    let stats = s.stats();
-    assert_eq!(s.request(follower).unwrap().reused_prompt_tokens(), 0);
+    let follower = baseline.admit(leader_spec).unwrap();
+    let stats = baseline.stats();
+    assert_eq!(baseline.request(follower).unwrap().reused_prompt_tokens(), 0);
     assert_eq!(stats.cache_hits, 0);
     assert_ne!(leader, follower);
+    assert_eq!(
+        baseline.policy().prefix_coalesce_max_wait_ms,
+        0,
+        "default policy must keep coalescing wait disabled"
+    );
 
-    // Feature contract: default-off bounded coalescing knobs + in-flight leader detection.
-    let policy_src = include_str!("../scheduler/policy.rs");
-    let scheduler_src = include_str!("../scheduler.rs");
-    let config_src = include_str!("../server/config.rs");
-    let debug_policy = format!("{:?}", PolicyConfig::default());
+    // Enabled bounded coalescing identifies the in-flight leader on its planned boundary.
+    let mut enabled = campaign_engine(4, false);
+    let mut policy = PolicyConfig::throughput();
+    policy.prefix_coalesce_wait_fraction = 1.5;
+    policy.prefix_coalesce_min_wait_ms = 50;
+    policy.prefix_coalesce_max_wait_ms = 1000;
+    enabled.configure_policy(policy).unwrap();
+    assert!(enabled.policy().prefix_coalesce_max_wait_ms > 0);
+    let enabled_leader_spec = spec_request(vec![7; 128], 8);
+    let enabled_leader = enabled.admit(enabled_leader_spec.clone()).unwrap();
+    let plan = enabled.plan_admission(&enabled_leader_spec).unwrap();
+    assert_eq!(plan.resident_tokens(), 0);
+    let detected = enabled
+        .inflight_prefix_leader(&plan)
+        .expect("enabled coalescing must identify an in-flight prefix leader");
+    assert_eq!(detected.handle, enabled_leader);
+    assert!(detected.matched_tokens >= 64);
+    assert!(enabled.is_prefix_leader_active(detected));
+
+    // Snapshot pressure can make an interior storage-quoted checkpoint cut infeasible even
+    // when the non-storage estimate still lists it; leader detection must use the feasible
+    // selection so followers never wait for a checkpoint that cannot be captured.
+    let mut pressure = campaign_engine(4, false);
+    pressure.prefill_graphs(&[64, 128, 256, 512]).unwrap();
+    let mut pressure_policy = PolicyConfig::throughput();
+    pressure_policy.checkpoint_extra_work_fraction = 0.5;
+    pressure_policy.prefix_coalesce_wait_fraction = 1.5;
+    pressure_policy.prefix_coalesce_min_wait_ms = 50;
+    pressure_policy.prefix_coalesce_max_wait_ms = 1000;
+    pressure.configure_policy(pressure_policy).unwrap();
+    for cap in [64usize, 128, 256, 512] {
+        set_cost(
+            &mut pressure,
+            GraphKind::Prefill,
+            1,
+            cap,
+            cap as u64 * 100_000,
+        );
+    }
+    set_cost(&mut pressure, GraphKind::Snapshot, 1, 1, 100_000);
+    let mut long_spec = spec_request(vec![1; 200], 8);
+    long_spec.message_boundaries = vec![100, 200];
+    let long_leader = pressure.admit(long_spec).unwrap();
+    let follower_tokens: Vec<u32> = std::iter::repeat(1)
+        .take(100)
+        .chain(std::iter::repeat(2).take(100))
+        .collect();
+    let long_follower = spec_request(follower_tokens, 8);
+    let long_plan = pressure.plan_admission(&long_follower).unwrap();
+    let matched = pressure
+        .inflight_prefix_leader(&long_plan)
+        .expect("planned 100-token message cut should identify the leader before pressure");
+    assert_eq!(matched.handle, long_leader);
+    assert_eq!(matched.matched_tokens, 100);
+    let mut held = Vec::new();
+    while let Some(snapshot) = pressure.reserve_snapshot(0) {
+        held.push(snapshot);
+    }
+    assert!(pressure.free_snapshots.is_empty());
     assert!(
-        debug_policy.contains("prefix_coalesce_max_wait_ms"),
-        "PolicyConfig exposes no prefix_coalesce_max_wait_ms knob; follower admission cannot wait for a shared in-flight prefix checkpoint"
+        pressure.inflight_prefix_leader(&long_plan).is_none(),
+        "storage-infeasible 100-token cut must not identify a leader while snapshots are exhausted"
     );
-    assert!(
-        policy_src.contains("prefix_coalesce_wait_fraction")
-            && policy_src.contains("prefix_coalesce_min_wait_ms")
-            && policy_src.contains("prefix_coalesce_max_wait_ms"),
-        "PolicyConfig lacks bounded prefix-coalesce wait fields"
-    );
-    assert!(
-        scheduler_src.contains("inflight_prefix_leader")
-            && scheduler_src.contains("is_prefix_leader_active"),
-        "scheduler cannot identify a planned/armed in-flight prefix leader checkpoint for followers"
-    );
-    assert!(
-        config_src.contains("prefix_coalesce") || config_src.contains("PrefixPolicy"),
-        "server Bootstrap config does not expose scheduler prefix-coalesce options"
-    );
+    drop(held);
 }
