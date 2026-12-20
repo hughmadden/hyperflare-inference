@@ -33,6 +33,8 @@ use crate::{
 #[derive(Clone)]
 pub struct Prompt {
     pub tokens: Vec<u32>,
+    /// Tokenized OpenAI `prediction` content, used only for host copy drafting.
+    pub prediction_tokens: Vec<u32>,
     /// Sorted token counts of exact rendered message prefixes.
     pub message_boundaries: Vec<usize>,
     pub data: crate::model::PromptData,
@@ -2084,6 +2086,13 @@ impl ModelRuntime {
                                 .into_iter()
                                 .collect::<Vec<_>>(),
                         )
+                    })
+                    .and_then(|()| {
+                        let copy_graphs = crate::model::copy_graphs_with_manifest(
+                            &worker_config,
+                            executor.manifest(),
+                        )?;
+                        scheduler.configure_copy_graphs(copy_graphs)
                     })
                 {
                     let mut shutdown = executor.close();
@@ -5213,6 +5222,19 @@ impl<'a> Worker<'a> {
                 }
                 continue;
             }
+            let copy_disabled = incoming.prompt.logprobs
+                || !incoming.prompt.logprob_token_ids.is_empty()
+                || incoming.prompt.prompt_logprobs
+                || incoming.one_shot_mask.is_some()
+                || incoming.prompt.grammar.is_some()
+                || incoming.prompt.tml_guard.is_some();
+            self.scheduler.configure_request_copy(
+                handle,
+                &incoming.prompt.prediction_tokens,
+                &incoming.prompt.data.vision_token_indices,
+                copy_disabled,
+                incoming.prompt.sampling.is_stochastic(),
+            )?;
             let initial_prompt_tokens = parked
                 .as_ref()
                 .and_then(|parked| parked.carried.prompt_tokens)
@@ -8311,6 +8333,18 @@ mod tests {
     use crate::scheduler::SchedulerCapabilities;
 
     #[test]
+    fn fanout_prompt_hash_ignores_prediction_tokens() {
+        let (base, _base_generation) = stream(4);
+        let (mut with_a, _a_generation) = stream(4);
+        let (mut with_b, _b_generation) = stream(4);
+        with_a.prompt.prediction_tokens = vec![1, 2, 3, 4];
+        with_b.prompt.prediction_tokens = vec![9, 8, 7, 6, 5];
+        assert_eq!(fanout_prompt_hash(&base), fanout_prompt_hash(&with_a));
+        assert_eq!(fanout_prompt_hash(&base), fanout_prompt_hash(&with_b));
+        assert_eq!(fanout_prompt_hash(&with_a), fanout_prompt_hash(&with_b));
+    }
+
+    #[test]
     fn general_sampler_handles_mixed_positive_temperatures_with_matching_epochs() {
         use crate::scheduler::ScheduledLane;
 
@@ -8566,6 +8600,7 @@ mod tests {
             publications: Default::default(),
             prompt: Prompt {
                 tokens: vec![7],
+                prediction_tokens: vec![],
                 message_boundaries: vec![],
                 data: PromptData {
                     positions: vec![[0; 3]],

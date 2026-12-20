@@ -641,6 +641,22 @@ pub struct CompletionCursor {
     pub lag_tokens: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    serde(deny_unknown_fields)
+)]
+pub struct CopyProposalCapability {
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub copy_only: bool,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub stochastic_exact: bool,
+}
+
 #[derive(Clone, Debug)]
 #[cfg_attr(
     any(feature = "frontend", feature = "runtime-core"),
@@ -662,6 +678,8 @@ pub struct GraphContract {
     pub tuned_bindings: Vec<TunedBinding>,
     #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
     pub outputs: Vec<OutputBinding>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub copy_proposals: Option<CopyProposalCapability>,
 }
 
 impl GraphContract {
@@ -1455,6 +1473,34 @@ impl PreparedContract {
                 ) && !matches!(descriptor.kind, GraphKind::Speculative | GraphKind::Mixed)
             }) {
                 return Err("copy proposals require a verification operation".into());
+            }
+            if let Some(capability) = graph.copy_proposals {
+                if !matches!(descriptor.kind, GraphKind::Speculative | GraphKind::Mixed)
+                    || descriptor.token_capacity <= 1
+                {
+                    return Err("copy proposal capability requires a speculative or mixed graph wider than one token".into());
+                }
+                if descriptor.kind == GraphKind::Speculative && descriptor.draft_tokens == 0 {
+                    return Err("copy proposal capability requires positive speculative draft depth".into());
+                }
+                for source in [
+                    ValueSource::CopyTokenIds,
+                    ValueSource::CopyTokenCount,
+                    ValueSource::CopyConsumedTokens,
+                    ValueSource::CopyGeneration,
+                ] {
+                    if !graph.inputs.iter().any(|input| input.source == source) {
+                        return Err("copy proposal capability requires all copy proposal inputs".into());
+                    }
+                }
+                if capability.copy_only
+                    && !(descriptor.kind == GraphKind::Speculative
+                        && graph.draft_cursor.is_none()
+                        && descriptor.confidence_width == 0
+                        && prefix.is_empty())
+                {
+                    return Err("copy-only graph requires host prefix allocation, no confidence output, and no draft cursor".into());
+                }
             }
             if let Some(cursor) = &graph.draft_cursor {
                 cursor.state.validate(manifest)?;
@@ -2365,7 +2411,7 @@ mod tests {
                 page_tables: vec![],
             },
             graphs: vec![
-                GraphContract {
+                GraphContract { copy_proposals: None,
                     graph: "encode_b1".into(), kind: GraphOperation::DiffusionEncode,
                     inputs: vec![
                         ValueBinding { buffer: "prompt_tokens".into(), source: ValueSource::PromptToken, indexing: InputIndexing::PackedToken, value_offset: 0, padding: 0, tensor: String::new(), parameter: String::new() },
@@ -2373,7 +2419,7 @@ mod tests {
                     ],
                     state: vec![], state_rows_per_request: 1, draft_cursor: None, embedding_tables: vec![], pending_token: None, tuned_bindings: vec![], outputs: vec![],
                 },
-                GraphContract {
+                GraphContract { copy_proposals: None,
                     graph: "denoise_b1_2048".into(), kind: GraphOperation::DiffusionDenoise,
                     inputs: vec![
                         ValueBinding { buffer: "step_idx".into(), source: ValueSource::DiffusionStepIndex, indexing: InputIndexing::SubmissionRow, value_offset: 0, padding: 0, tensor: String::new(), parameter: String::new() },
@@ -2384,12 +2430,12 @@ mod tests {
                     ],
                     state: vec![], state_rows_per_request: 1, draft_cursor: None, embedding_tables: vec![], pending_token: None, tuned_bindings: vec![], outputs: vec![],
                 },
-                GraphContract {
+                GraphContract { copy_proposals: None,
                     graph: "decode_b1_1024x512".into(), kind: GraphOperation::DiffusionDecode,
                     inputs: vec![], state: vec![], state_rows_per_request: 1, draft_cursor: None, embedding_tables: vec![], pending_token: None, tuned_bindings: vec![],
                     outputs: vec![OutputBinding { buffer: "rgb_landscape".into(), kind: OutputKind::ImageRgbU8, rate_hz: 0, default_variant: true }],
                 },
-                GraphContract {
+                GraphContract { copy_proposals: None,
                     graph: "decode_b1_512x1024".into(), kind: GraphOperation::DiffusionDecode,
                     inputs: vec![], state: vec![], state_rows_per_request: 1, draft_cursor: None, embedding_tables: vec![], pending_token: None, tuned_bindings: vec![],
                     outputs: vec![OutputBinding { buffer: "rgb_portrait".into(), kind: OutputKind::ImageRgbU8, rate_hz: 0, default_variant: false }],
@@ -2765,7 +2811,7 @@ mod tests {
             }],
             grammar_delivery: false,
         });
-        omni_contract.graphs.push(GraphContract {
+        omni_contract.graphs.push(GraphContract { copy_proposals: None,
             graph: "decode_image".into(),
             kind: GraphOperation::DiffusionDecode,
             inputs: vec![],
@@ -2978,7 +3024,7 @@ mod tests {
                 output_bindings: readbacks,
                 grammar_delivery: false,
             });
-            config.contract.graphs.push(GraphContract {
+            config.contract.graphs.push(GraphContract { copy_proposals: None,
                 graph: name.into(),
                 kind: op,
                 inputs: if op == GraphOperation::DiffusionDenoise {
@@ -3203,7 +3249,7 @@ mod tests {
             output_bindings: vec![],
             grammar_delivery: false,
         });
-        config.contract.graphs.push(GraphContract {
+        config.contract.graphs.push(GraphContract { copy_proposals: None,
             graph: "vision_64".into(),
             kind: GraphOperation::Vision,
             inputs: vision_semantic,
@@ -3270,7 +3316,7 @@ mod tests {
             output_bindings: vec![],
             grammar_delivery: false,
         });
-        config.contract.graphs.push(GraphContract {
+        config.contract.graphs.push(GraphContract { copy_proposals: None,
             graph: "diffusion_encode_64".into(),
             kind: GraphOperation::DiffusionEncode,
             inputs: vec![
@@ -3303,7 +3349,7 @@ mod tests {
             output_bindings: vec![],
             grammar_delivery: false,
         });
-        config.contract.graphs.push(GraphContract {
+        config.contract.graphs.push(GraphContract { copy_proposals: None,
             graph: "diffusion_denoise_b1_t64".into(),
             kind: GraphOperation::DiffusionDenoise,
             inputs: vec![guidance_binding.clone()],
@@ -3336,7 +3382,7 @@ mod tests {
             }],
             grammar_delivery: false,
         });
-        config.contract.graphs.push(GraphContract {
+        config.contract.graphs.push(GraphContract { copy_proposals: None,
             graph: "diffusion_decode_32x32".into(),
             kind: GraphOperation::DiffusionDecode,
             inputs: vec![],

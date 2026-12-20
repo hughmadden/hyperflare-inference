@@ -326,13 +326,30 @@ def graph_contracts(signatures, inputs, *, continuation, pending=None, cursor=No
             )
         else:
             graph_outputs = []
+        copy_supported = getattr(signature, "copy_proposals_supported", False)
+        copy_only = getattr(signature, "copy_only", False) is True
+        copy_fields = (
+            {
+                "copy_proposals": {
+                    "copy_only": copy_only,
+                    "stochastic_exact": getattr(signature, "stochastic_copy_exact", False) is True,
+                }
+            }
+            if copy_supported is True
+            else {}
+        )
         result.append(dict(graph=name, kind=p.GraphOperation.Value(kind.upper()), inputs=values, outputs=graph_outputs,
             state=states, tuned_bindings=[],
             state_rows_per_request=signature.token_capacity if rows is None and kind == "speculative" else (rows or 1),
-            draft_cursor=cursor if signature.speculation_enabled and kind in ("speculative", "mixed") else None,
+            draft_cursor=(
+                None
+                if copy_only
+                else (cursor if signature.speculation_enabled and kind in ("speculative", "mixed") else None)
+            ),
             embedding_tables=list(embedding_tables) if kind in (
                 "prefill", "terminal_prefill", "scored_prefill", "decode", "speculative", "mixed") else [],
-            pending_token=pending if kind not in ("init", "restore", "snapshot", "vision", "audio_encode", *_DIFFUSION_KINDS) else None))
+            pending_token=pending if kind not in ("init", "restore", "snapshot", "vision", "audio_encode", *_DIFFUSION_KINDS) else None,
+            **copy_fields))
     return result
 
 

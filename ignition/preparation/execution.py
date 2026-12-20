@@ -102,6 +102,9 @@ class GraphSignature:
     confidence_width: int = 0
     output_bindings: tuple[OutputReadback, ...] = ()
     grammar_delivery: bool = False
+    copy_proposals_supported: bool = False
+    copy_only: bool = False
+    stochastic_copy_exact: bool = False
 
     def __post_init__(self):
         if self.kind not in ("init", "restore", "snapshot", "prefill", "terminal_prefill", "scored_prefill",
@@ -210,6 +213,25 @@ class GraphSignature:
                 or (self.confidence_width and (self.kind != "speculative"
                     or self.confidence_width != self.draft_tokens))):
             raise ValueError("confidence width must equal the producing round's draft depth")
+        for field_name, value in (
+            ("copy_proposals_supported", self.copy_proposals_supported),
+            ("copy_only", self.copy_only),
+            ("stochastic_copy_exact", self.stochastic_copy_exact),
+        ):
+            if type(value) is not bool:
+                raise TypeError(f"graph {field_name} must be a bool")
+        if self.copy_proposals_supported and (
+            self.kind not in ("speculative", "mixed") or self.token_capacity <= 1
+        ):
+            raise ValueError("copy proposals require a speculative or mixed graph wider than one token")
+        if self.copy_only and not (
+            self.copy_proposals_supported
+            and self.kind == "speculative"
+            and self.confidence_width == 0
+        ):
+            raise ValueError("copy-only graphs require supported speculative verification without confidence output")
+        if self.stochastic_copy_exact and not self.copy_proposals_supported:
+            raise ValueError("stochastic exact copy verification requires copy proposals")
         if len(set(self.inputs)) != len(self.inputs):
             raise ValueError("graph input names must be unique")
         object.__setattr__(self, "inputs", tuple(field for field in self.inputs
@@ -823,6 +845,11 @@ class PreparedExecution(PreparedGraphBundle):
                 ]
             if signature.grammar_delivery:
                 graphs[-1]["grammar_delivery"] = True
+            if signature.copy_proposals_supported:
+                graphs[-1]["copy_proposals"] = {
+                    "copy_only": signature.copy_only,
+                    "stochastic_exact": signature.stochastic_copy_exact,
+                }
         abi_version = 6
         return {"abi_version": abi_version, "completion_token_capacity": self.completion_token_capacity,
                 "context": context, "device": self.device,

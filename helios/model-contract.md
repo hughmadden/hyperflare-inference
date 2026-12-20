@@ -42,8 +42,10 @@ re-export. Container framing, compression, and signatures are specified in
 `ServingContract` declares served names/aliases, cache identity, context and
 prefill extents, prepared page/snapshot capacities, selected concurrency,
 speculative widths, and serving defaults. Load-time selection may narrow
-concurrency and speculative width, ignores any `COPY_DRAFT` graphs, and packs
-inactive sentinels into bound `COPY_TOKEN_*` or `COPY_GRAMMAR_*` inputs.
+concurrency and speculative width, ignores legacy `COPY_DRAFT` graphs, and packs
+inactive sentinels into legacy bound `COPY_TOKEN_*` or `COPY_GRAMMAR_*` inputs
+unless a graph explicitly declares `copy_proposals` (`copy_only`,
+`stochastic_exact`).
 Physical cache capacities replace preparation counts after graph load. Core
 defaults fill missing settings while explicit startup options win. Optional
 preparation metadata and weight catalogs do not affect serving even when absent

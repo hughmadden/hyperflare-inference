@@ -363,6 +363,34 @@ impl Forecasts {
             .is_some_and(|forecast| forecast.request == handle)
     }
 
+    #[cfg(test)]
+    pub(super) fn gpu_learning_snapshot(
+        &self,
+        handle: RequestHandle,
+    ) -> (Option<f64>, f32, f32, usize, bool, f64, f64) {
+        let prefix0 = self.requests[handle.slot as usize]
+            .as_ref()
+            .filter(|forecast| forecast.request == handle)
+            .and_then(|forecast| forecast.prefixes.first())
+            .map(|ema| ema.mean());
+        let pop0 = self.population.first().copied().unwrap_or(0.0);
+        let pop_w0 = self.population_weight.first().copied().unwrap_or(0.0);
+        let surplus_len = self.surplus.deep.len() + self.surplus.depth_one.len();
+        let (cal_obs, cal_realized, cal_pred) = self
+            .calibration
+            .first()
+            .map_or((false, 0.0, 0.0), |c| (c.observed, c.realized, c.predicted));
+        (
+            prefix0,
+            pop0,
+            pop_w0,
+            surplus_len,
+            cal_obs,
+            cal_realized,
+            cal_pred,
+        )
+    }
+
     pub(super) fn new(token_capacity: usize) -> Self {
         let depths = token_capacity - 1;
         let population: Vec<f32> = (0..depths)
@@ -767,18 +795,26 @@ impl RequestScheduler {
     pub(super) fn speculative_duration(&self, request: &LiveRequest, batch: usize, width: usize) -> Option<u64> {
         let spec_bin = cost::spec_context_bin_for_pos(request.scheduled_consumed);
         if self.speculative_fixed_width.is_none() {
-            // The full B x W graph is among the rounds this table minimizes over.
+            // The full B x W graph is among the ordinary rounds this table minimizes over.
             return self.costs.packed_round_duration_for_bin(spec_bin, batch, width);
         }
         let length = self.speculative_tokens(request, width);
-        self.costs.packed_round_shapes_for_bin(spec_bin).filter(|shape| shape.batch == batch && shape.width == width
-            && shape.drafts + 1 >= length && shape.tokens >= length)
-            .fold(None, |best, shape| cost::min_measured_duration(best, shape.nanos))
+        self.costs.with_ordinary_packed_shapes_for_bin(spec_bin, |shapes| {
+            shapes
+                .iter()
+                .filter(|shape| {
+                    shape.batch == batch
+                        && shape.width == width
+                        && shape.drafts + 1 >= length
+                        && shape.tokens >= length
+                })
+                .fold(None, |best, shape| cost::min_measured_duration(best, shape.nanos))
+        })
     }
 
     pub(super) fn observe_packed_forecasts(&mut self, step: &ScheduledStep,
         records: &[CompletionRecord], confidence: &[Vec<f32>],
-        observed_realized: &[(usize, usize, f64)]) {
+        observed_realized: &[(usize, usize, f64)], copy_offered: &[u16; REQUEST_LANES]) {
         // A model that does not report GPU confidence feeds the population from host estimates instead.
         let gpu_confidence = self.gpu_confidence();
         let mut round_cal = if gpu_confidence {
@@ -796,6 +832,9 @@ impl RequestScheduler {
                 cursor += 1;
             }
             let row_realized = &observed_realized[row_start..cursor];
+            if copy_offered[lane.request.slot as usize] > 0 {
+                continue;
+            }
             let record = &records[lane.request.slot as usize];
             let Some(vector) = record.vector.as_ref() else { continue; };
             if !matches!(record.status, 1 | 2)
@@ -1078,6 +1117,7 @@ pub(super) struct RoundsScratch {
     forecasts_len: usize,
     fixed_prefixes: Vec<((u64, usize, usize), Vec<(usize, usize, f64)>)>,
     fixed_prefixes_len: usize,
+    copy_prefixes: Vec<(usize, usize, f64)>,
     host_rankings: Vec<((u64, usize, usize), HostPrefixRanking)>,
     host_rankings_len: usize,
 }
@@ -1093,6 +1133,7 @@ impl Default for RoundsScratch {
             forecasts_len: 0,
             fixed_prefixes: Vec::with_capacity(4),
             fixed_prefixes_len: 0,
+            copy_prefixes: Vec::with_capacity(REQUEST_LANES),
             host_rankings: Vec::with_capacity(4),
             host_rankings_len: 0,
         }
@@ -1124,6 +1165,7 @@ impl RequestScheduler {
             if let Some(request) = entry.request.as_ref()
                 && request.phase == RequestPhase::Decode
                 && self.eligible(request)
+                && !(request.pending > 0 && self.request_wants_copy_drain(request))
             {
                 scratch.available.push(slot);
             }
@@ -1146,7 +1188,8 @@ impl RequestScheduler {
         }
         let all_mask = shallow_mask | deep_mask;
         let mixed_bins = shallow_mask != 0 && deep_mask != 0;
-        for (shape, deep_shape) in self.costs.packed_round_shapes_both_bins() {
+        self.costs.with_ordinary_packed_shapes_both_bins(|ordinary_shallow, ordinary_deep| {
+            for (shape, deep_shape) in ordinary_shallow.iter().zip(ordinary_deep.iter()) {
             if shape.batch > self.limits.request_slots
                 || !self.speculative_widths_for(shape.batch).contains(&shape.width) { continue; }
             let alpha = self.policy.alpha_for_batch(shape.batch);
@@ -1185,7 +1228,7 @@ impl RequestScheduler {
                     pos
                 };
                 if !mixed_bins {
-                    let priced = if deep_mask != 0 { &deep_shape } else { &shape };
+                    let priced = if deep_mask != 0 { deep_shape } else { shape };
                     if let Some(candidate) = self.fixed_round_candidate(
                         priced,
                         &scratch.fixed_prefixes[prefix_idx].1,
@@ -1198,7 +1241,7 @@ impl RequestScheduler {
                     }
                 } else {
                     if let Some(candidate) = self.fixed_round_candidate(
-                        &shape,
+                        shape,
                         &scratch.fixed_prefixes[prefix_idx].1,
                         values,
                         age,
@@ -1208,7 +1251,7 @@ impl RequestScheduler {
                         output.push(candidate);
                     }
                     if let Some(candidate) = self.fixed_round_candidate(
-                        &deep_shape,
+                        deep_shape,
                         &scratch.fixed_prefixes[prefix_idx].1,
                         values,
                         age,
@@ -1325,7 +1368,7 @@ impl RequestScheduler {
             };
             let pass_count = if mixed_bins { 2 } else { 1 };
             for &(allowed_mask, require_deep_mask, expected_bin) in &pass_specs[..pass_count] {
-                let pass_shape = if expected_bin == 1 { &deep_shape } else { &shape };
+                let pass_shape = if expected_bin == 1 { deep_shape } else { shape };
                 let est_kv = self.estimated_cohort_kv(allowed_mask, shape.batch.min(shape.tokens));
                 let nanos = pass_shape.duration_for(est_kv);
                 let mut base = [0.0; REQUEST_LANES];
@@ -1480,6 +1523,89 @@ impl RequestScheduler {
                         });
                 }
             }
+            }
+        });
+        if !self.copy_graphs.is_empty() {
+            self.costs.with_copy_only_packed_shapes_both_bins(|copy_shallow, copy_deep| {
+                for (shape, deep_shape) in copy_shallow.iter().zip(copy_deep.iter()) {
+                    if shape.batch > self.limits.request_slots
+                        || !self.speculative_widths_for(shape.batch).contains(&shape.width)
+                    {
+                        continue;
+                    }
+                    let Some(spec) = self.copy_graph_spec((
+                        GraphKind::Speculative,
+                        shape.batch,
+                        shape.drafts,
+                        shape.width,
+                        shape.tokens,
+                        0,
+                    )) else {
+                        continue;
+                    };
+                    scratch.copy_prefixes.clear();
+                    let mut copy_shallow_mask = 0u64;
+                    let mut copy_deep_mask = 0u64;
+                    for &slot in &scratch.available {
+                        let request = self.slots[slot].request.as_ref().unwrap();
+                        let drafts = self.ready_copy_draft_count_for_spec(request, spec);
+                        if drafts == 0 || 1 + drafts > shape.width || 1 + drafts > shape.tokens {
+                            continue;
+                        }
+                        let expected = request
+                            .copy_state
+                            .as_ref()
+                            .map_or(1.0, |copy| copy.expected_tokens(drafts));
+                        scratch.copy_prefixes.push((slot, 1 + drafts, expected));
+                        if cost::spec_context_bin_for_pos(request.scheduled_consumed) == 0 {
+                            copy_shallow_mask |= 1u64 << slot;
+                        } else {
+                            copy_deep_mask |= 1u64 << slot;
+                        }
+                    }
+                    if scratch.copy_prefixes.is_empty() {
+                        continue;
+                    }
+                    let copy_all_mask = copy_shallow_mask | copy_deep_mask;
+                    if copy_shallow_mask != 0 && copy_deep_mask != 0 {
+                        if let Some(mut candidate) = self.fixed_round_candidate(
+                            shape,
+                            &scratch.copy_prefixes,
+                            values,
+                            age,
+                            copy_shallow_mask,
+                            0,
+                        ) {
+                            candidate.feedback = true;
+                            output.push(candidate);
+                        }
+                        if let Some(mut candidate) = self.fixed_round_candidate(
+                            deep_shape,
+                            &scratch.copy_prefixes,
+                            values,
+                            age,
+                            copy_all_mask,
+                            copy_deep_mask,
+                        ) {
+                            candidate.feedback = true;
+                            output.push(candidate);
+                        }
+                    } else {
+                        let priced = if copy_deep_mask != 0 { deep_shape } else { shape };
+                        if let Some(mut candidate) = self.fixed_round_candidate(
+                            priced,
+                            &scratch.copy_prefixes,
+                            values,
+                            age,
+                            copy_all_mask,
+                            0,
+                        ) {
+                            candidate.feedback = true;
+                            output.push(candidate);
+                        }
+                    }
+                }
+            });
         }
     }
 }

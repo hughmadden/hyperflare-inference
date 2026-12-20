@@ -189,7 +189,7 @@ pub fn metadata() -> PreparedContract {
                         ]);
                     }
                 }
-                graphs.push(GraphContract { tuned_bindings: vec![],
+                graphs.push(GraphContract { copy_proposals: None, tuned_bindings: vec![],
                     graph: format!("{kind:?}-{batch}-{width}"),
                     kind: kind.try_into().unwrap(),
                     inputs,

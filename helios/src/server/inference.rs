@@ -161,6 +161,7 @@ pub struct Options {
     pub constraint: Option<Constraint>,
     pub ignore_eos: bool,
     pub cache_salt: Option<String>,
+    pub prediction: Option<String>,
     pub template: Map<String, Value>,
 }
 #[derive(Clone, Debug, PartialEq)]

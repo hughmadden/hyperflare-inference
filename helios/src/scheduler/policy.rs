@@ -1144,6 +1144,19 @@ impl RequestScheduler {
             return false;
         }
         if smaller.kind == GraphKind::Speculative {
+            if self.is_copy_only_speculative(
+                smaller.batch,
+                smaller.draft_tokens,
+                smaller.capacity,
+                smaller.packed_token_capacity,
+            ) != self.is_copy_only_speculative(
+                larger.batch,
+                larger.draft_tokens,
+                larger.capacity,
+                larger.packed_token_capacity,
+            ) {
+                return false;
+            }
             let gpu_smaller = self.gpu_prefix_allocation(
                 smaller.batch, smaller.draft_tokens, smaller.capacity, smaller.packed_token_capacity,
             );
@@ -1805,36 +1818,38 @@ impl RequestScheduler {
             } else {
                 let spec_bin = self.active_decode_spec_bin();
                 let mut saw_packed = false;
-                for shape in self.costs.packed_round_shapes_for_bin(spec_bin) {
-                    saw_packed = true;
-                    if shape.batch > self.limits.request_slots
-                        || !self.speculative_widths_for(shape.batch).contains(&shape.width)
-                    {
-                        continue;
+                self.costs.with_ordinary_packed_shapes_for_bin(spec_bin, |shapes| {
+                    for shape in shapes {
+                        saw_packed = true;
+                        if shape.batch > self.limits.request_slots
+                            || !self.speculative_widths_for(shape.batch).contains(&shape.width)
+                        {
+                            continue;
+                        }
+                        let served = n_streams.min(shape.batch);
+                        let active_kv = active_kv_for(n_streams, served);
+                        let ns = shape.duration_for(active_kv);
+                        if ns == 0 {
+                            continue;
+                        }
+                        let max_per_lane = (shape.drafts + 1).min(shape.width) as f64;
+                        let packed_per_lane = if shape.tokens > 0 {
+                            shape.tokens as f64 / served as f64
+                        } else {
+                            max_per_lane
+                        };
+                        let eff_width = max_per_lane.min(packed_per_lane).max(1.0);
+                        let per_lane = expected_at(shape.batch, eff_width);
+                        let mean_out = decoder_rems[..decoder_count]
+                            .iter()
+                            .map(|&rem| per_lane.min(rem as f64).max(1.0))
+                            .sum::<f64>()
+                            / decoder_count as f64;
+                        let ms = ns as f64 / 1e6;
+                        best = best.max(served as f64 * mean_out / ms);
                     }
-                    let served = n_streams.min(shape.batch);
-                    let active_kv = active_kv_for(n_streams, served);
-                    let ns = shape.duration_for(active_kv);
-                    if ns == 0 {
-                        continue;
-                    }
-                    let max_per_lane = (shape.drafts + 1).min(shape.width) as f64;
-                    let packed_per_lane = if shape.tokens > 0 {
-                        shape.tokens as f64 / served as f64
-                    } else {
-                        max_per_lane
-                    };
-                    let eff_width = max_per_lane.min(packed_per_lane).max(1.0);
-                    let per_lane = expected_at(shape.batch, eff_width);
-                    let mean_out = decoder_rems[..decoder_count]
-                        .iter()
-                        .map(|&rem| per_lane.min(rem as f64).max(1.0))
-                        .sum::<f64>()
-                        / decoder_count as f64;
-                    let ms = ns as f64 / 1e6;
-                    best = best.max(served as f64 * mean_out / ms);
-                }
-                if !saw_packed {
+                });
+                if !saw_packed && self.copy_graphs.is_empty() {
                     for &(batch, ref widths) in &self.speculative_catalog {
                         let served = n_streams.min(batch);
                         let active_kv = active_kv_for(n_streams, served);
@@ -2688,7 +2703,9 @@ impl RequestScheduler {
         } else {
             for &(batch, ref widths) in &self.speculative_catalog {
                 for &width in widths {
-                    consider(GraphKind::Speculative, batch, width, 0);
+                    if self.has_non_copy_only_speculative(batch, width) {
+                        consider(GraphKind::Speculative, batch, width, 0);
+                    }
                 }
             }
         }
@@ -3744,7 +3761,12 @@ impl RequestScheduler {
                 entry
                     .request
                     .as_ref()
-                    .filter(|r| self.eligible(r) && self.request_kind(r) == Some(expected))
+                    .filter(|r| {
+                        self.eligible(r)
+                            && self.request_kind(r) == Some(expected)
+                            && (!matches!(expected, GraphKind::Decode | GraphKind::Speculative)
+                                || !(r.pending > 0 && self.request_wants_copy_drain(r)))
+                    })
                     .map(|_| 1u64 << slot)
             })
             .fold(0, |a, b| a | b)
@@ -3960,6 +3982,8 @@ impl RequestScheduler {
             let Some(predictor) = self.costs.mixed_entry(batch, width, prefill) else {
                 continue;
             };
+            let mixed_copy_spec =
+                self.copy_graph_spec((GraphKind::Mixed, batch, 0, width, 0, prefill));
             let decode_ns = predictor.map_or(0, |p| p.predict(0, 0));
             let prefill_unmeasured = predictor.is_none_or(|p| !p.has_positive_fill());
             let variable_cost = predictor.is_some_and(|p| !p.is_constant());
@@ -3997,6 +4021,15 @@ impl RequestScheduler {
                         prefill_count += 1;
                     }
                     Some(kind) if kind == decode => {
+                        if r.pending > 0 && self.request_wants_copy_drain(r) {
+                            continue;
+                        }
+                        if let Some(spec) = mixed_copy_spec
+                            && spec.copy_only
+                            && self.ready_copy_draft_count_for_spec(r, spec) == 0
+                        {
+                            continue;
+                        }
                         decoder_slots[decoder_count] = slot;
                         decoder_count += 1;
                     }
@@ -4010,7 +4043,31 @@ impl RequestScheduler {
                 let mut decoders = [(0usize, 0.0); REQUEST_LANES];
                 for (idx, &slot) in decoder_slots[..decoder_count].iter().enumerate() {
                     let r = self.slots[slot].request.as_ref().unwrap();
-                    let val = if optimistic {
+                    let copy_expected = if let Some(spec) = mixed_copy_spec {
+                        let drafts = self.ready_copy_draft_count_for_spec(r, spec);
+                        if drafts > 0 {
+                            let expected = r
+                                .copy_state
+                                .as_ref()
+                                .map_or(1.0, |copy| copy.expected_tokens(drafts));
+                            if spec.copy_only {
+                                Some(expected)
+                            } else {
+                                let tokens = self.speculative_tokens(r, width);
+                                let neural = self.cached_expected_tokens(
+                                    r, batch, tokens, optimistic, curves,
+                                );
+                                Some(expected.max(neural))
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let val = if let Some(expected) = copy_expected {
+                        values[slot].decode(expected, duration_ns as f64 / 1e6)
+                    } else if optimistic {
                         let tokens = self.speculative_tokens(r, width);
                         values[slot].decode(
                             self.cached_expected_tokens(r, batch, tokens, true, curves),

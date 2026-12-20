@@ -9731,7 +9731,7 @@ Threads:\t48
         );
 
         let mut video_contract = base_contract;
-        video_contract.graphs.push(crate::model::contract::GraphContract {
+        video_contract.graphs.push(crate::model::contract::GraphContract { copy_proposals: None,
             graph: "decode_video".into(),
             kind: crate::model::contract::GraphOperation::DiffusionDecode,
             inputs: vec![],

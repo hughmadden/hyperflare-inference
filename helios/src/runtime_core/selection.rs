@@ -277,8 +277,10 @@ impl LoadOptions {
         };
         let captured_fixed = captured_fixed.filter(|width| widths.contains(width));
         let maximum = execution.graphs.iter()
-            .filter(|g| g.kind == "speculative" && g.draft_source == 1)
+            .filter(|g| g.kind == "speculative" && g.draft_source == 1 && !is_copy_only_graph(g))
             .filter_map(|g| g.draft_tokens).max().unwrap_or(0) as usize;
+        let has_copy_only_graphs = execution.graphs.iter().any(|g|
+            g.kind == "speculative" && g.draft_source == 1 && is_copy_only_graph(g));
         let drafts = self.mtp_draft_tokens.unwrap_or(maximum);
         if drafts > maximum {
             return Err(invalid(format!("runtime MTP draft tokens must be 0 through the captured maximum {maximum}")));
@@ -296,15 +298,33 @@ impl LoadOptions {
             .unwrap_or(active as u64);
         let eligible_widths: BTreeSet<_> = execution.graphs.iter().filter(|graph|
             graph.kind == "speculative" && graph.batch_capacity <= speculative_max_batch
-                && graph.draft_source == 1 && graph.draft_tokens.is_some_and(|depth| depth <= drafts as u32)
+                && graph.draft_source == 1
+                && (is_copy_only_graph(graph)
+                    || graph.draft_tokens.is_some_and(|depth| depth <= drafts as u32))
                 && widths.contains(&(graph.token_capacity as usize))
                 && (graph.token_capacity == 1 || graph.packed_token_capacity <= token_capacity))
             .map(|graph| graph.token_capacity as usize).collect();
-        let fixed = if adaptive || drafts == 0 || widths.is_empty() { None }
+        let non_copy_only_widths: BTreeSet<_> = execution.graphs.iter().filter(|graph|
+            graph.kind == "speculative" && graph.batch_capacity <= speculative_max_batch
+                && graph.draft_source == 1
+                && !is_copy_only_graph(graph)
+                && graph.draft_tokens.is_some_and(|depth| depth <= drafts as u32)
+                && widths.contains(&(graph.token_capacity as usize))
+                && (graph.token_capacity == 1 || graph.packed_token_capacity <= token_capacity))
+            .map(|graph| graph.token_capacity as usize).collect();
+        let fixed = if adaptive || widths.is_empty() { None }
             else if let Some(width) = captured_fixed { Some(width) }
-            else { Some(eligible_widths.iter().copied().filter(|width| *width > 1).max()
-                .ok_or_else(|| invalid("no captured speculative width fits the requested draft depth"))?) };
-        let enabled = drafts > 0 && fixed != Some(1) && !widths.is_empty();
+            else if drafts > 0 || (self.mtp_draft_tokens != Some(0) && has_copy_only_graphs) {
+                Some(
+                    eligible_widths.iter().copied()
+                        .filter(|width| *width > 1 && non_copy_only_widths.contains(width))
+                        .max()
+                        .or_else(|| eligible_widths.iter().copied().filter(|width| *width > 1).max())
+                        .ok_or_else(|| invalid("no captured speculative width fits the requested draft depth"))?,
+                )
+            } else { None };
+        let enabled = (drafts > 0 || (self.mtp_draft_tokens != Some(0) && has_copy_only_graphs))
+            && fixed != Some(1) && !widths.is_empty();
         let fixed = enabled.then_some(fixed).flatten();
         if enabled && (eligible_widths.iter().all(|width| *width == 1)
             || fixed.is_some_and(|width| !eligible_widths.contains(&width))) {
@@ -347,6 +367,58 @@ impl LoadOptions {
                     saw_text_lifecycle = true;
                 }
                 crate::execution::SamplingMode::try_from(graph.sampling_mode.as_str())?;
+                if let Some(capability) = &graph.copy_proposals {
+                    if !matches!(graph.kind.as_str(), "speculative" | "mixed")
+                        || graph.token_capacity <= 1
+                    {
+                        return Err(invalid(
+                            "copy proposals require a speculative or mixed verification graph wider than one token",
+                        ));
+                    }
+                    if capability.copy_only
+                        && !(graph.kind == "speculative"
+                            && graph.draft_source == 1
+                            && graph.confidence_width == 0
+                            && graph.draft_tokens.is_some_and(|draft| draft > 0))
+                    {
+                        return Err(invalid(
+                            "copy-only graph requires a speculative neural-source verifier with draft depth and no confidence output",
+                        ));
+                    }
+                }
+                if let Some(contract_graphs) = config
+                    .pointer("/model_contract/graphs")
+                    .and_then(Value::as_array)
+                    && let Some(semantic) = contract_graphs.iter().find(|candidate| {
+                        candidate.get("graph").and_then(Value::as_str)
+                            == Some(graph.name.as_str())
+                    })
+                {
+                    let semantic_capability = semantic
+                        .get("copy_proposals")
+                        .filter(|value| !value.is_null())
+                        .map(|value| {
+                            (
+                                value
+                                    .get("copy_only")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                                value
+                                    .get("stochastic_exact")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                            )
+                        });
+                    let execution_capability = graph
+                        .copy_proposals
+                        .as_ref()
+                        .map(|capability| (capability.copy_only, capability.stochastic_exact));
+                    if semantic_capability != execution_capability {
+                        return Err(invalid(
+                            "execution graph copy_proposals disagrees with model contract",
+                        ));
+                    }
+                }
                 let speculative = kind == GraphKind::Speculative || (kind == GraphKind::Mixed && graph.speculation_enabled == Some(true));
                 let valid = match kind {
                     GraphKind::Mixed => (2..=REQUEST_LANES as u64).contains(&graph.batch_capacity)
@@ -425,6 +497,7 @@ impl LoadOptions {
                     || !names.insert(graph.name.clone())
                     || !variants.insert((graph.kind.clone(), graph.sampling_mode.clone(), graph.batch_capacity,
                         graph.token_capacity, graph.prefill_capacity, graph.packed_token_capacity, graph.draft_tokens, graph.draft_source, graph.speculation_enabled,
+                        graph.copy_proposals.as_ref().map(|capability| (capability.copy_only, capability.stochastic_exact)),
                         output_key)) {
                     return Err(invalid("invalid or duplicate serving graph variant"));
                 }
@@ -467,7 +540,8 @@ impl LoadOptions {
                     && (graph.kind != "decode" || !enabled)
                     && (!(graph.kind == "speculative" || graph.kind == "mixed" && enabled)
                         || enabled && graph.draft_source == 1
-                            && graph.draft_tokens.is_some_and(|depth| depth <= drafts as u32)
+                            && (is_copy_only_graph(graph)
+                                || graph.draft_tokens.is_some_and(|depth| depth <= drafts as u32))
                             && widths.contains(&(graph.token_capacity as usize))
                             && (graph.token_capacity == 1 || fixed.is_none_or(|width| graph.token_capacity == width as u64)))
                     && (graph.kind != "speculative" || graph.token_capacity == 1
@@ -487,6 +561,39 @@ impl LoadOptions {
             execution.graphs.retain(|graph| graph.draft_tokens.is_none_or(|depth|
                 depths[&(graph.kind.clone(), graph.batch_capacity, graph.token_capacity,
                     graph.packed_token_capacity, graph.prefill_capacity, graph.sampling_mode.clone())] == depth));
+            if let Some(fixed_width) = fixed {
+                let mut any_fixed = false;
+                let mut all_fixed_copy_only = true;
+                for graph in execution.graphs.iter().filter(|graph| {
+                    graph.kind == "speculative" && graph.token_capacity == fixed_width as u64
+                }) {
+                    any_fixed = true;
+                    if !is_copy_only_graph(graph) {
+                        all_fixed_copy_only = false;
+                        break;
+                    }
+                }
+                if any_fixed && all_fixed_copy_only {
+                    let batches: BTreeSet<u64> = execution
+                        .graphs
+                        .iter()
+                        .filter(|graph| graph.kind == "speculative")
+                        .map(|graph| graph.batch_capacity)
+                        .collect();
+                    for batch in batches {
+                        if !execution.graphs.iter().any(|graph| {
+                            graph.kind == "speculative"
+                                && graph.batch_capacity == batch
+                                && graph.token_capacity == 1
+                                && !is_copy_only_graph(graph)
+                        }) {
+                            return Err(invalid(format!(
+                                "rank {rank} fixed copy-only speculative width requires an unconditional width-1 fallback graph"
+                            )));
+                        }
+                    }
+                }
+            }
             if !saw_diffusion && !saw_text {
                 return Err(invalid(format!(
                     "rank {rank} lacks serving graphs within selected geometry"
@@ -593,6 +700,9 @@ impl LoadOptions {
                     g.sampling_mode.clone(),
                     (g.batch_capacity, g.token_capacity, g.prefill_capacity, g.packed_token_capacity),
                     (g.draft_tokens, g.verify_tokens, g.draft_source, g.confidence_width),
+                    g.copy_proposals
+                        .as_ref()
+                        .map(|capability| (capability.copy_only, capability.stochastic_exact)),
                     g.output_bindings
                         .iter()
                         .map(|binding| (binding.buffer_name.clone(), binding.rank_zero_only))
@@ -639,6 +749,13 @@ pub(super) fn codec_gpu_module(config: &Value) -> Option<&str> {
     config
         .pointer("/model_contract/cache/codec_layout/gpu_module")
         .and_then(|v| v.as_str())
+}
+
+fn is_copy_only_graph(graph: &super::protobuf::wire::ExecutionGraph) -> bool {
+    graph
+        .copy_proposals
+        .as_ref()
+        .is_some_and(|capability| capability.copy_only)
 }
 
 fn is_diffusion_kind(kind: &str) -> bool {
@@ -1378,6 +1495,335 @@ mod tests {
         assert_eq!(
             selected_graphs.iter().filter(|g| g.kind == "decode").count(),
             3
+        );
+    }
+
+    fn copy_capability(
+        copy_only: bool,
+        stochastic_exact: bool,
+    ) -> wire::CopyProposalCapability {
+        wire::CopyProposalCapability {
+            copy_only,
+            stochastic_exact,
+        }
+    }
+
+    fn fixed_copy_selection_core(with_width_one: bool) -> Core {
+        let mut core = core();
+        let execution = core.execution.as_mut().unwrap();
+        execution.max_active = 1;
+        execution.completion_token_capacity = 16;
+        execution
+            .graphs
+            .retain(|graph| graph.batch_capacity == 1 && graph.kind != "speculative");
+        if with_width_one {
+            execution.graphs.push(wire::ExecutionGraph {
+                name: "fixed-copy-w1".into(),
+                kind: "speculative".into(),
+                sampling_mode: "general".into(),
+                estimated_duration_ns: 1000,
+                batch_capacity: 1,
+                token_capacity: 1,
+                packed_token_capacity: 1,
+                draft_tokens: Some(0),
+                verify_tokens: Some(1),
+                draft_source: 1,
+                confidence_width: 0,
+                ..Default::default()
+            });
+        }
+        execution.graphs.push(wire::ExecutionGraph {
+            name: "fixed-copy-w16".into(),
+            kind: "speculative".into(),
+            sampling_mode: "general".into(),
+            estimated_duration_ns: 1000,
+            batch_capacity: 1,
+            token_capacity: 16,
+            packed_token_capacity: 16,
+            draft_tokens: Some(15),
+            verify_tokens: Some(16),
+            draft_source: 1,
+            confidence_width: 0,
+            copy_proposals: Some(copy_capability(true, false)),
+            ..Default::default()
+        });
+        refresh_graph_resources(&mut core);
+        core
+    }
+
+    #[test]
+    fn fixed_copy_only_width_selection_preserves_width_one_fallback() {
+        let mut config = config();
+        config["speculative_widths"] = serde_json::json!([1, 16]);
+        config["speculative_fixed_width"] = 16.into();
+        config["model_contract"] = serde_json::json!({
+            "graphs": [
+                {"graph": "fixed-copy-w1"},
+                {"graph": "fixed-copy-w16", "copy_proposals": {
+                    "copy_only": true,
+                    "stochastic_exact": false,
+                }},
+            ],
+        });
+        let mut selected = fixed_copy_selection_core(true);
+        LoadOptions {
+            max_concurrency: Some(1),
+            ..Default::default()
+        }
+        .select(std::slice::from_mut(&mut selected), &mut config)
+        .unwrap();
+        assert_eq!(config["speculative_widths"], serde_json::json!([1, 16]));
+        assert_eq!(config["speculative_fixed_width"], serde_json::json!(16));
+        let graphs = &selected.execution.as_ref().unwrap().graphs;
+        let widths: BTreeSet<u64> = graphs
+            .iter()
+            .filter(|graph| graph.kind == "speculative")
+            .map(|graph| graph.token_capacity)
+            .collect();
+        assert_eq!(widths, BTreeSet::from([1, 16]));
+        assert!(graphs.iter().any(|graph| {
+            graph.token_capacity == 1 && graph.copy_proposals.is_none()
+        }));
+        assert!(graphs.iter().any(|graph| {
+            graph.token_capacity == 16
+                && graph
+                    .copy_proposals
+                    .as_ref()
+                    .is_some_and(|capability| capability.copy_only)
+        }));
+
+        let mut rejected_config = config.clone();
+        rejected_config["model_contract"] = serde_json::json!({
+            "graphs": [
+                {"graph": "fixed-copy-w16", "copy_proposals": {
+                    "copy_only": true,
+                    "stochastic_exact": false,
+                }},
+            ],
+        });
+        let mut rejected_core = fixed_copy_selection_core(false);
+        let error = LoadOptions {
+            max_concurrency: Some(1),
+            ..Default::default()
+        }
+        .select(std::slice::from_mut(&mut rejected_core), &mut rejected_config)
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("unconditional width-1 fallback graph"),
+            "{error}"
+        );
+    }
+
+    fn copy_selection_core() -> Core {
+        let mut core = core();
+        let execution = core.execution.as_mut().unwrap();
+        execution.max_active = 1;
+        execution.completion_token_capacity = 16;
+        execution
+            .graphs
+            .retain(|graph| graph.batch_capacity == 1 && graph.kind != "speculative");
+        for (name, width, drafts, copy_proposals) in [
+            ("copy-spec-w1", 1u64, 0u32, None),
+            (
+                "copy-spec-w8",
+                8,
+                7,
+                Some(copy_capability(false, true)),
+            ),
+            (
+                "copy-spec-w16",
+                16,
+                15,
+                Some(copy_capability(true, false)),
+            ),
+        ] {
+            execution.graphs.push(wire::ExecutionGraph {
+                name: name.into(),
+                kind: "speculative".into(),
+                sampling_mode: "general".into(),
+                estimated_duration_ns: 1000,
+                batch_capacity: 1,
+                token_capacity: width,
+                packed_token_capacity: width,
+                draft_tokens: Some(drafts),
+                verify_tokens: Some(width as u32),
+                draft_source: 1,
+                confidence_width: 0,
+                copy_proposals,
+                ..Default::default()
+            });
+        }
+        refresh_graph_resources(&mut core);
+        core
+    }
+
+    fn copy_selection_config() -> Value {
+        serde_json::json!({
+            "speculative_token_capacity": 24,
+            "speculative_widths": [1, 8, 16],
+            "speculative_fixed_width": null,
+            "model_contract": {
+                "graphs": [
+                    {"graph": "copy-spec-w1"},
+                    {"graph": "copy-spec-w8", "copy_proposals": {
+                        "copy_only": false,
+                        "stochastic_exact": true,
+                    }},
+                    {"graph": "copy-spec-w16", "copy_proposals": {
+                        "copy_only": true,
+                        "stochastic_exact": false,
+                    }},
+                ],
+            },
+        })
+    }
+
+    #[test]
+    fn copy_proposals_selection_cross_validates_contract_and_preserves_legacy_neutral() {
+        // A legacy core with no declared copy capability selects cleanly when the contract
+        // leaves copy_proposals absent.
+        let mut legacy = core();
+        let mut legacy_config = config();
+        let legacy_names: Vec<String> = legacy
+            .execution
+            .as_ref()
+            .unwrap()
+            .graphs
+            .iter()
+            .filter(|graph| graph.kind == "speculative")
+            .map(|graph| graph.name.clone())
+            .collect();
+        legacy_config["model_contract"] = serde_json::json!({
+            "graphs": legacy_names
+                .iter()
+                .map(|name| serde_json::json!({"graph": name}))
+                .collect::<Vec<_>>(),
+        });
+        LoadOptions::default()
+            .select(std::slice::from_mut(&mut legacy), &mut legacy_config)
+            .unwrap();
+        assert!(
+            legacy
+                .execution
+                .as_ref()
+                .unwrap()
+                .graphs
+                .iter()
+                .filter(|graph| graph.kind == "speculative")
+                .all(|graph| graph.copy_proposals.is_none())
+        );
+
+        // A declared copy-capable core passes selection when execution and model contract
+        // agree for both hybrid and copy-only graphs.
+        let mut config = copy_selection_config();
+        let mut selected = copy_selection_core();
+        LoadOptions {
+            max_concurrency: Some(1),
+            ..Default::default()
+        }
+        .select(std::slice::from_mut(&mut selected), &mut config)
+        .unwrap();
+        let widths: BTreeSet<u64> = selected
+            .execution
+            .as_ref()
+            .unwrap()
+            .graphs
+            .iter()
+            .filter(|graph| graph.kind == "speculative")
+            .map(|graph| graph.token_capacity)
+            .collect();
+        assert_eq!(widths, BTreeSet::from([1, 8, 16]));
+
+        // --mtp-draft-tokens narrows neural draft graphs without dropping copy-only graphs.
+        let mut narrowed_config = copy_selection_config();
+        let mut narrowed = copy_selection_core();
+        LoadOptions {
+            max_concurrency: Some(1),
+            mtp_draft_tokens: Some(3),
+            ..Default::default()
+        }
+        .select(std::slice::from_mut(&mut narrowed), &mut narrowed_config)
+        .unwrap();
+        let narrowed_graphs = &narrowed.execution.as_ref().unwrap().graphs;
+        let narrowed_widths: BTreeSet<u64> = narrowed_graphs
+            .iter()
+            .filter(|graph| graph.kind == "speculative")
+            .map(|graph| graph.token_capacity)
+            .collect();
+        assert_eq!(narrowed_widths, BTreeSet::from([1, 16]));
+        assert!(narrowed_graphs.iter().any(|graph| {
+            graph.token_capacity == 16
+                && graph
+                    .copy_proposals
+                    .as_ref()
+                    .is_some_and(|capability| capability.copy_only)
+        }));
+        assert!(!narrowed_graphs.iter().any(|graph| {
+            graph.kind == "speculative" && graph.token_capacity == 8
+        }));
+
+        // Disagreement between ExecutionGraph.copy_proposals and model_contract.graphs fails.
+        for replacement in [
+            serde_json::json!({"copy_only": true, "stochastic_exact": true}),
+            Value::Null,
+        ] {
+            let mut mismatch_config = copy_selection_config();
+            mismatch_config["model_contract"]["graphs"][1]["copy_proposals"] = replacement;
+            let mut mismatch_core = copy_selection_core();
+            let error = LoadOptions {
+                max_concurrency: Some(1),
+                ..Default::default()
+            }
+            .select(
+                std::slice::from_mut(&mut mismatch_core),
+                &mut mismatch_config,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains("execution graph copy_proposals disagrees with model contract"),
+                "{error}"
+            );
+        }
+
+        // A legacy execution graph also fails when the contract declares copy proposals.
+        let mut legacy_core = core();
+        let mut legacy_core_config = self::config();
+        let first_speculative = legacy_core
+            .execution
+            .as_ref()
+            .unwrap()
+            .graphs
+            .iter()
+            .find(|graph| graph.kind == "speculative")
+            .map(|graph| graph.name.clone());
+        let contract_graphs: Vec<Value> = legacy_core
+            .execution
+            .as_ref()
+            .unwrap()
+            .graphs
+            .iter()
+            .filter(|graph| graph.kind == "speculative")
+            .map(|graph| {
+                if Some(&graph.name) == first_speculative.as_ref() {
+                    serde_json::json!({
+                        "graph": graph.name,
+                        "copy_proposals": {"copy_only": false, "stochastic_exact": false},
+                    })
+                } else {
+                    serde_json::json!({"graph": graph.name})
+                }
+            })
+            .collect();
+        legacy_core_config["model_contract"] = serde_json::json!({"graphs": contract_graphs});
+        let error = LoadOptions::default()
+            .select(std::slice::from_mut(&mut legacy_core), &mut legacy_core_config)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("execution graph copy_proposals disagrees with model contract"),
+            "{error}"
         );
     }
 
