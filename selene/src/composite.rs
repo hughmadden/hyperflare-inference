@@ -2308,6 +2308,79 @@ impl CompositeStore {
         }
         events.push(StoreEvent::Fetched { key, result });
     }
+
+    fn can_retry_slabs_decided(
+        &self,
+        checkpoint: &PublishedCheckpoint,
+        exclude_dram_only: bool,
+    ) -> bool {
+        if Self::validate_tail(checkpoint).is_err() {
+            return true;
+        }
+        let key = checkpoint.key;
+        if let Some(outbound) = self.outbound.get(&key) {
+            let covered = self.covered_endpoint(checkpoint);
+            // Preserve the immediate `Present` path (and writing role-promotion
+            // `Retry(Inflight)` transition) when a usable resident copy exists.
+            if self.parked.contains_key(&key) && self.resident(&key, outbound.tail_pages, !covered)
+            {
+                return true;
+            }
+            let Some(parked) = self.parked.get(&key) else {
+                // Non-parked outbound write in flight: `store` returns `Retry(Inflight)`.
+                return true;
+            };
+            if parked.writing {
+                // Parked write already in flight: `store` returns `Retry(Inflight)`.
+                return true;
+            }
+            if covered {
+                // Idle parked record without a usable resident copy; `store` skips
+                // `spill(key)` when `covered` and would return `Retry(Slabs)` again.
+                return false;
+            }
+            // Idle parked endpoint reoffered as a row-requiring recapture (`!covered`):
+            // `unwritten_ancestor` returns the root-most unwritten ancestor, so checking
+            // `can_start_spill_key(target)` mirrors `try_spill`'s recursive target.
+            let target = self.unwritten_ancestor(&key).unwrap_or(key);
+            return self.can_start_spill_key(target);
+        }
+        if self.dram_only.contains(&key)
+            || self.disk.index().contains(&key)
+            || self.disk.has_pending_reclaim(key)
+            || self.memory.index().contains(&key)
+            || self.covered_endpoint(checkpoint)
+        {
+            return true;
+        }
+        let (_, tail_pages) = self.disk.plan_record_meta_excluding(
+            checkpoint,
+            exclude_dram_only.then_some(&self.dram_only),
+        );
+        let needed = self.memory.layout().record_slots(tail_pages, true);
+        if needed == 0 || !self.memory.fits(needed) {
+            return true;
+        }
+        let short = self.memory.shortfall(needed);
+        if short == 0 {
+            return true;
+        }
+        if !self.thinning.is_empty() {
+            let mut thinnable_slots = 0usize;
+            for key in &self.thinning {
+                thinnable_slots += self.thinnable_non_durable_row_slots(key);
+                if thinnable_slots >= short {
+                    return true;
+                }
+            }
+        }
+        if !self.has_spillable_slots(short) {
+            return true;
+        }
+        let (writing, covered_slots) = self.writing_spills();
+        writing < MAX_SPILLS && covered_slots < short && self.has_startable_spill()
+    }
+
 }
 
 impl HostStore for CompositeStore {
@@ -2575,72 +2648,10 @@ impl HostStore for CompositeStore {
     }
 
     fn can_retry_slabs(&self, checkpoint: &PublishedCheckpoint) -> bool {
-        if Self::validate_tail(checkpoint).is_err() {
-            return true;
-        }
-        let key = checkpoint.key;
-        if let Some(outbound) = self.outbound.get(&key) {
-            let covered = self.covered_endpoint(checkpoint);
-            // Preserve the immediate `Present` path (and writing role-promotion
-            // `Retry(Inflight)` transition) when a usable resident copy exists.
-            if self.parked.contains_key(&key) && self.resident(&key, outbound.tail_pages, !covered)
-            {
-                return true;
-            }
-            let Some(parked) = self.parked.get(&key) else {
-                // Non-parked outbound write in flight: `store` returns `Retry(Inflight)`.
-                return true;
-            };
-            if parked.writing {
-                // Parked write already in flight: `store` returns `Retry(Inflight)`.
-                return true;
-            }
-            if covered {
-                // Idle parked record without a usable resident copy; `store` skips
-                // `spill(key)` when `covered` and would return `Retry(Slabs)` again.
-                return false;
-            }
-            // Idle parked endpoint reoffered as a row-requiring recapture (`!covered`):
-            // `unwritten_ancestor` returns the root-most unwritten ancestor, so checking
-            // `can_start_spill_key(target)` mirrors `try_spill`'s recursive target.
-            let target = self.unwritten_ancestor(&key).unwrap_or(key);
-            return self.can_start_spill_key(target);
-        }
-        if self.dram_only.contains(&key)
-            || self.disk.index().contains(&key)
-            || self.disk.has_pending_reclaim(key)
-            || self.memory.index().contains(&key)
-            || self.covered_endpoint(checkpoint)
-        {
-            return true;
-        }
-        let exclude_dram_only = self.excludes_dram_only_ancestors(checkpoint);
-        let (_, tail_pages) = self.disk.plan_record_meta_excluding(
+        self.can_retry_slabs_decided(
             checkpoint,
-            exclude_dram_only.then_some(&self.dram_only),
-        );
-        let needed = self.memory.layout().record_slots(tail_pages, true);
-        if needed == 0 || !self.memory.fits(needed) {
-            return true;
-        }
-        let short = self.memory.shortfall(needed);
-        if short == 0 {
-            return true;
-        }
-        if !self.thinning.is_empty() {
-            let mut thinnable_slots = 0usize;
-            for key in &self.thinning {
-                thinnable_slots += self.thinnable_non_durable_row_slots(key);
-                if thinnable_slots >= short {
-                    return true;
-                }
-            }
-        }
-        if !self.has_spillable_slots(short) {
-            return true;
-        }
-        let (writing, covered_slots) = self.writing_spills();
-        writing < MAX_SPILLS && covered_slots < short && self.has_startable_spill()
+            self.excludes_dram_only_ancestors(checkpoint),
+        )
     }
 
     fn can_fetch(&self, hit: &HostHit) -> bool {

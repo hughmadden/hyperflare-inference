@@ -359,3 +359,103 @@ fn t023_composite_delegated_restore_applies_deadline_and_cancels_before_upload()
     drop(store);
     let _ = fs::remove_dir_all(directory);
 }
+
+
+#[test]
+fn t020_can_retry_slabs_old_exclusion_predicate_fails_new_shared_plan_succeeds() {
+    let Some(directory) = test_directory("composite", "campaign-dram-only-retry-differential")
+    else {
+        return;
+    };
+    let geom = geometry();
+    let layout = Layout::new(&geom).unwrap();
+    let row_slots = layout.row_slots();
+    let delta_slots = layout.record_slots(1, true);
+    let parent_slots = layout.record_slots(4, true);
+    let parked_each = layout.record_slots(1, true);
+    let retention = parent_slots + 2 * parked_each + delta_slots;
+    let page_slots = retention - row_slots; // composite(page_slots, 1) retention = page_slots + row_slots
+    let mut store = composite(&directory, page_slots, 1, 1 << 30);
+    let (copier, _) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
+    store.memory = MemoryStore::new_flat(IDENTITY, store.memory.pool().clone(), copier).unwrap();
+    let full = history(512);
+    let mut ids = Ids::new();
+    let mut events = Vec::new();
+
+    let mut parent = checkpoint(
+        &mut ids,
+        &full,
+        256,
+        None,
+        pages(0..4),
+        4,
+        StateSlotId(1),
+    );
+    parent.prefill_saved_ns = 20_000;
+    assert_eq!(store.store(&parent).unwrap(), StoreOutcome::Queued);
+    poll_until(&mut store, &mut events, |s| s.dram_only.contains(&parent.key));
+
+    // A parked pair with the root write in flight: spillable capacity exists
+    // (8 slots) but nothing is startable because the child is blocked behind
+    // the uncommitted root. This prevents the old predicate's insufficient
+    // spill capacity fallback from masking the DRAM-only planning mismatch.
+    let (parked_root, parked_child) = parked_pair(&mut store, &mut ids, 77);
+    assert_eq!(store.memory.free_retention_slots(), delta_slots);
+    // Pin the DRAM-only parent so only the parked spill capacity can cover a
+    // full-chain root plan; otherwise evicting the parent masks the mismatch.
+    store.memory.pin_record(&parent.key).unwrap();
+    assert_eq!(store.memory.free_retention_slots(), delta_slots);
+    assert_eq!(store.spill(parked_root.key), Some(parked_root.key));
+    assert!(store.parked.get(&parked_root.key).unwrap().writing);
+    assert!(!store.parked.get(&parked_child.key).unwrap().writing);
+    assert!(!store.has_startable_spill());
+
+    let mut child = checkpoint(
+        &mut ids,
+        &full,
+        320,
+        Some(256),
+        pages(0..5),
+        1,
+        StateSlotId(2),
+    );
+    child.prefill_saved_ns = 1;
+    assert!(!store.excludes_dram_only_ancestors(&child));
+
+    let (_, old_tail) = store
+        .disk
+        .plan_record_meta_excluding(&child, Some(&store.dram_only));
+    let (_, new_tail) = store
+        .disk
+        .plan_record_meta_excluding(&child, None);
+    assert_eq!(old_tail, 5);
+    assert_eq!(new_tail, 1);
+    let old_needed = layout.record_slots(old_tail, true);
+    let new_needed = layout.record_slots(new_tail, true);
+    let old_short = store.memory.shortfall(old_needed);
+    let new_short = store.memory.shortfall(new_needed);
+    assert_eq!(new_short, 0);
+    assert!(old_short > 0);
+    assert!(store.memory.fits(old_needed));
+    assert_eq!(store.thinning.len(), 0);
+    assert!(store.has_spillable_slots(old_short));
+    assert!(store.writing_spills().1 >= old_short);
+    assert!(
+        !store.can_retry_slabs_decided(&child, true),
+        "old forced-exclusion predicate must return false in this non-masked state"
+    );
+    assert!(
+        store.can_retry_slabs_decided(&child, false),
+        "shared DRAM-only delta plan must be retryable"
+    );
+    assert!(store.can_retry_slabs(&child));
+
+    assert_eq!(store.store(&child).unwrap(), StoreOutcome::Queued);
+    assert_eq!(store.outbound[&child.key].parent, Some(parent.key));
+    assert_eq!(store.outbound[&child.key].tail_pages, 1);
+    store.memory.unpin_record(&parent.key).unwrap();
+
+    store.close().unwrap();
+    drop(store);
+    fs::remove_dir_all(directory).unwrap();
+}
