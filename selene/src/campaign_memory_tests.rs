@@ -347,6 +347,11 @@ fn t021_handoff_tracks_active_export_pin_and_requests_put_cancellation() {
     let put_id = *manager.pending.keys().next().expect("active put submitted");
     assert!(store.core.handed_off.contains(&cp.key));
     assert_eq!(store.index()[&cp.key].pins(), 2, "hold plus active export pin");
+    assert_eq!(
+        store.core.fallback_removable_slots(),
+        0,
+        "a handed-off hold with an extra export pin is not immediately removable"
+    );
 
     let incoming = published(&history(PT, 701), PT, None, 10, 2);
     assert!(store.can_retry_slabs(&incoming));
@@ -523,6 +528,152 @@ fn t021_active_predecessor_put_in_flight_with_wedged_descendant_requests_cancell
     assert_eq!(cascade.in_progress(), 0);
     assert_eq!(store.index()[&root.key].pins(), 0);
     assert!(store.core.held.is_empty());
+    let _ = store.poll(&mut Vec::new());
+    let _ = store.close();
+}
+
+#[test]
+fn t021_predecessor_cancellation_delayed_ack_frees_root_for_full_capacity_restore() {
+    use crate::pool::cascade::Cascade;
+    use crate::pool::{
+        Announcer, HostPin, IndexEntry, LookupTicket, PoolEvent, PoolFetch, PoolPort, PutOutcome,
+        PutRequest, Tier,
+    };
+    use crate::testing::SimulatedGpu;
+    use crate::{ExportChain, ExportId, ExportRefusal};
+    use std::collections::HashMap;
+
+    struct DelayedPredecessorPool {
+        next_id: u64,
+        pending: HashMap<u64, PutRequest>,
+        submitted: Vec<(u64, PrefixKey)>,
+        cancelled: Vec<u64>,
+    }
+    impl PoolPort for DelayedPredecessorPool {
+        fn begin_lookup(&self, _: &dyn crate::History, _: u64) -> LookupTicket {
+            unreachable!()
+        }
+        fn fetch(&mut self, _: PoolFetch) -> Result<u64> {
+            unreachable!()
+        }
+        fn poll(&mut self, _: &mut Vec<PoolEvent>) -> Result<()> {
+            Ok(())
+        }
+        fn saved(&self, _: IndexEntry) {}
+        fn evicted(&self, _: PrefixKey, _: Tier, _: Option<IndexEntry>) {}
+        fn evictions_lost(&self) {}
+        fn put(&mut self, request: PutRequest) -> Result<u64> {
+            self.next_id += 1;
+            let id = self.next_id;
+            self.submitted.push((id, request.key));
+            self.pending.insert(id, request);
+            Ok(id)
+        }
+        fn cancel_put(&mut self, id: u64) {
+            // Delayed acknowledgement: cancellation is requested but the put
+            // keeps its export pin until the terminal outcome is delivered.
+            self.cancelled.push(id);
+        }
+        fn announcer(&self) -> Announcer {
+            unreachable!()
+        }
+        fn host_pinned(&mut self, _: ExportId, _: Box<dyn HostPin>) {}
+        fn export_pinned(&mut self, _: ExportId, _: ExportChain) {}
+        fn export_refused(&mut self, _: ExportId, _: ExportRefusal) {}
+        fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn ready(&self) -> bool {
+            true
+        }
+    }
+
+    let geom = [geometry(PT, &[("kv", PAGE)], ROW)];
+    let layout = Layout::new(&geom).unwrap();
+    let intake = crate::offload::intake_slots(&layout, 1);
+    let pool = crate::slab::SlabPool::new(PAGE, 6 + intake, intake).unwrap();
+    let (transfers, gpu) = SimulatedGpu::shared_mapped(&geom).unwrap();
+    let mut store = MemoryStore::new(IDENTITY, pool, transfers).unwrap();
+    let announcer = Announcer::new(Arc::new(tokio::sync::Notify::new()));
+    store.announce_records(announcer).unwrap();
+    store.core.set_spill(true);
+    for page in 0..3u32 {
+        gpu.pages.lock().unwrap().insert(page, vec![page as u8 + 1; PAGE as usize]);
+        gpu.rows.lock().unwrap().insert(page + 1, vec![page as u8 + 2; ROW as usize]);
+    }
+    let chain = history(3 * PT, 730);
+    let root = published(&chain, PT, None, 0, 1);
+    let mid = published(&chain, 2 * PT, Some(PT), 0, 2);
+    let leaf = published(&chain, 3 * PT, Some(2 * PT), 0, 3);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for cp in [&root, &mid, &leaf] {
+        assert_eq!(store.store(cp).unwrap(), StoreOutcome::Queued);
+        while store.announced_sums(&cp.key).is_none() {
+            assert!(Instant::now() < deadline, "record was not announced");
+            store.poll(&mut Vec::new()).unwrap();
+            std::thread::yield_now();
+        }
+    }
+    assert!(store.core.retire_for(3));
+    let mut cascade = Cascade::new(&layout);
+    let mut manager = DelayedPredecessorPool {
+        next_id: 0,
+        pending: HashMap::new(),
+        submitted: Vec::new(),
+        cancelled: Vec::new(),
+    };
+    cascade.pump(&mut store, &mut manager);
+    let (put_id, put_key) = *manager.submitted.first().expect("predecessor put submitted");
+    assert_eq!(put_key, root.key);
+    assert_eq!(store.index()[&root.key].pins(), 1);
+
+    // Demand the full six retention slots (five pages plus the row) so the
+    // root itself must become reclaimable, not just the descendant records.
+    let incoming_h = history(5 * PT, 731);
+    let incoming = published(&incoming_h, 5 * PT, None, 200, 200);
+    assert_eq!(layout.record_slots(5, true), 6);
+    assert_eq!(store.store(&incoming).unwrap(), StoreOutcome::Retry(StoreReason::Slabs));
+    assert!(store.index().contains(&root.key));
+    assert_eq!(
+        store.index()[&root.key].pins(),
+        1,
+        "active predecessor export pin still holds the root before cancellation"
+    );
+    cascade.pump(&mut store, &mut manager);
+    assert_eq!(manager.cancelled, vec![put_id]);
+    assert!(manager.pending.contains_key(&put_id), "cancel acknowledgement delayed");
+    assert_eq!(
+        store.index()[&root.key].pins(),
+        1,
+        "delayed cancellation acknowledgement keeps the root export pin live"
+    );
+    assert_eq!(
+        store.store(&incoming).unwrap(),
+        StoreOutcome::Retry(StoreReason::Slabs),
+        "root capacity is unavailable until the delayed cancellation pin is released"
+    );
+    assert!(store.index().contains(&root.key));
+
+    // Deliver the delayed terminal cancellation; its discard is keyed by put
+    // identity and the root pin is released, allowing full-capacity admission.
+    let request = manager.pending.remove(&put_id).unwrap();
+    drop(request);
+    assert!(cascade.ended(&mut store, put_id, &PutOutcome::Cancelled));
+    assert_eq!(cascade.in_progress(), 0);
+    let _ = store.poll(&mut Vec::new());
+    assert_eq!(store.index()[&root.key].pins(), 0);
+    assert!(store.core.held.is_empty());
+    // Prevent poll maintenance from starting a fresh retirement of the now
+    // unpinned root so this exercises local capacity reclamation directly.
+    store.core.set_spill(false);
+    assert_eq!(
+        store.store(&incoming).unwrap(),
+        StoreOutcome::Queued,
+        "releasing the delayed predecessor pin must admit a full-capacity restore"
+    );
+    assert!(!store.index().contains(&root.key), "root must be evicted under full demand");
+    assert!(!store.index().contains(&mid.key));
+    assert!(!store.index().contains(&leaf.key));
     let _ = store.poll(&mut Vec::new());
     let _ = store.close();
 }

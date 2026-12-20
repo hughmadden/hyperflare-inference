@@ -273,9 +273,10 @@ pub(crate) struct Cascade {
     pending: VecDeque<Move>,
     /// Records whose put is running, by put id.
     moving: HashMap<u64, Move>,
-    /// Moves whose local handoff was revoked; finished puts are discarded
-    /// without notifying the local tier.
-    discarded: HashSet<crate::PrefixKey>,
+    /// In-flight puts whose local handoff was revoked; their terminal outcomes
+    /// are discarded by put identity without notifying the local tier. Keying by
+    /// put id keeps an overlapping retirement of the same prefix key live.
+    discarded: HashSet<u64>,
     retry_after: Instant,
     refused_until: Instant,
     #[cfg(test)]
@@ -366,11 +367,10 @@ impl Cascade {
                     .collect();
                 // An active move can be putting an ancestor chain whose endpoint
                 // excludes the abandoned leaf key, so its export pin still holds
-                // the chain. Request cancellation before discarding completions.
-                if !ids.is_empty() {
-                    self.discarded.insert(*key);
-                }
+                // the chain. Request cancellation and discard only these put ids;
+                // a fresh retirement of the same prefix key must stay live.
                 for id in ids {
+                    self.discarded.insert(id);
                     pool.cancel_put(id);
                 }
             }
@@ -390,9 +390,7 @@ impl Cascade {
             let queued = self.pending.iter().any(|entry| entry.record.key == key);
             if queued {
                 self.pending.retain(|entry| entry.record.key != key);
-                self.discarded.insert(key);
                 inner.retired(key, Tier::Dram, Retirement::Failed, &[]);
-                self.discarded.remove(&key);
             }
         }
         let up = pool.ready();
@@ -443,9 +441,6 @@ impl Cascade {
         pool: &mut P,
         mut entry: Move,
     ) {
-        if self.discarded.contains(&entry.record.key) {
-            return;
-        }
         let key = entry.path.front().copied().unwrap_or(entry.record.key);
         let is_predecessor = key != entry.record.key;
         let current = (entry.record.tier == Tier::Dram || is_predecessor)
@@ -558,7 +553,7 @@ impl Cascade {
         let Some(mut entry) = self.moving.remove(&id) else {
             return false;
         };
-        if self.discarded.remove(&entry.record.key) {
+        if self.discarded.remove(&id) {
             return true;
         }
         let completed = entry.in_flight.take();
@@ -3911,5 +3906,233 @@ mod tests {
             assert_eq!(memory.stats().spill_skipped_unprofitable_bytes, [0, 0]);
             memory.close().unwrap();
         }
+    }
+
+    #[test]
+    fn abandoned_put_discard_is_tracked_by_put_id_across_overlapping_same_key_retirement() {
+        use crate::store::TierStore;
+        use crate::pool::pins::host_chain;
+        use crate::pool::exporter::HostPin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ReusePin {
+            chain: crate::pool::HostChain,
+            held: Arc<AtomicUsize>,
+        }
+        impl HostPin for ReusePin {
+            fn chain(&self) -> &crate::pool::HostChain {
+                &self.chain
+            }
+            fn read(
+                &mut self,
+                _: &crate::pool::HostWindow,
+                _: &mut [u8],
+            ) -> Result<crate::pool::exporter::Checksums> {
+                unreachable!()
+            }
+        }
+        impl Drop for ReusePin {
+            fn drop(&mut self) {
+                self.held.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        struct HandoffStore {
+            records: HashMap<PrefixKey, Retiring>,
+            retiring: Vec<Retiring>,
+            abandoned: Vec<PrefixKey>,
+            cancel: Vec<PrefixKey>,
+            retired: Vec<(PrefixKey, Retirement)>,
+            held_pins: Arc<AtomicUsize>,
+        }
+        impl crate::store::HostStore for HandoffStore {
+            fn lookup(&mut self, _: &dyn crate::History, _: u64, _: u64) -> Option<crate::HostHit> {
+                None
+            }
+            fn store(&mut self, _: &crate::PublishedCheckpoint) -> crate::Result<crate::StoreOutcome> {
+                unreachable!()
+            }
+            fn fetch(&mut self, _: crate::HostHit, _: crate::InboundTicket) -> crate::Result<()> {
+                unreachable!()
+            }
+            fn poll(&mut self, _: &mut Vec<crate::StoreEvent>) -> crate::Result<()> {
+                Ok(())
+            }
+            fn stats(&self) -> crate::StoreStats {
+                crate::StoreStats::default()
+            }
+            fn close(&mut self) -> crate::Result<()> {
+                Ok(())
+            }
+        }
+        impl TierStore for HandoffStore {
+            fn pin_export(
+                &mut self,
+                _: Tier,
+                _: PrefixKey,
+                _: u64,
+                _: bool,
+            ) -> std::result::Result<Box<dyn HostPin>, crate::ExportRefusal> {
+                self.held_pins.fetch_add(1, Ordering::SeqCst);
+                let k = key(32, 1);
+                Ok(Box::new(ReusePin {
+                    chain: host_chain(16, 0, true, &[(k, 1)]),
+                    held: self.held_pins.clone(),
+                }))
+            }
+            fn retirement_predecessor(&self, k: PrefixKey, _: bool) -> Option<Retiring> {
+                self.records.get(&k).cloned()
+            }
+            fn take_retiring(&mut self) -> Vec<Retiring> {
+                std::mem::take(&mut self.retiring)
+            }
+            fn take_abandoned_handoffs(&mut self) -> Vec<PrefixKey> {
+                std::mem::take(&mut self.abandoned)
+            }
+            fn take_cancel_handoffs(&mut self) -> Vec<PrefixKey> {
+                std::mem::take(&mut self.cancel)
+            }
+            fn retired(&mut self, k: PrefixKey, _: Tier, how: Retirement, _: &[Retiring]) {
+                self.retired.push((k, how));
+            }
+        }
+
+        struct DelayedCancelPool {
+            next_id: u64,
+            pending: HashMap<u64, PutRequest>,
+        }
+        impl PoolPort for DelayedCancelPool {
+            fn begin_lookup(&self, _: &dyn crate::History, _: u64) -> crate::pool::LookupTicket {
+                unreachable!()
+            }
+            fn fetch(&mut self, _: crate::pool::PoolFetch) -> Result<u64> {
+                unreachable!()
+            }
+            fn poll(&mut self, _: &mut Vec<crate::pool::PoolEvent>) -> Result<()> {
+                Ok(())
+            }
+            fn saved(&self, _: crate::pool::IndexEntry) {}
+            fn evicted(&self, _: PrefixKey, _: Tier, _: Option<crate::pool::IndexEntry>) {}
+            fn evictions_lost(&self) {}
+            fn put(&mut self, request: PutRequest) -> Result<u64> {
+                self.next_id += 1;
+                let id = self.next_id;
+                self.pending.insert(id, request);
+                Ok(id)
+            }
+            fn cancel_put(&mut self, _: u64) {
+                // Delayed acknowledgement: the request keeps its export pin
+                // until the terminal outcome is delivered below.
+            }
+            fn announcer(&self) -> crate::pool::Announcer {
+                unreachable!()
+            }
+            fn host_pinned(&mut self, _: crate::ExportId, _: Box<dyn HostPin>) {}
+            fn export_pinned(&mut self, _: crate::ExportId, _: crate::ExportChain) {}
+            fn export_refused(&mut self, _: crate::ExportId, _: crate::ExportRefusal) {}
+            fn close(&mut self) -> Result<()> {
+                Ok(())
+            }
+            fn ready(&self) -> bool {
+                true
+            }
+        }
+
+        let k = key(32, 1);
+        let record = Retiring {
+            tier: Tier::Dram,
+            key: k,
+            parent: None,
+            ancestor_keys: Vec::new(),
+            bucket: [0; 16],
+            tail_pages: 1,
+            row: true,
+            capture_role: crate::CaptureRole::Endpoint,
+            child_paths: 1,
+            descendant_row: true,
+        };
+        let held_pins = Arc::new(AtomicUsize::new(0));
+        let mut store = HandoffStore {
+            records: HashMap::from([(k, record.clone())]),
+            retiring: vec![record.clone()],
+            abandoned: Vec::new(),
+            cancel: Vec::new(),
+            retired: Vec::new(),
+            held_pins: held_pins.clone(),
+        };
+        let mut pool = DelayedCancelPool {
+            next_id: 0,
+            pending: HashMap::new(),
+        };
+        let mut cascade = Cascade::new(&Arc::new(crate::Layout {
+            page_tokens: 16,
+            page_record_bytes: 64,
+            row_record_bytes: 32,
+            ranks: vec![crate::geometry::RankLayout {
+                page_offset: 0,
+                plane_offsets: vec![0],
+                plane_bytes: vec![64],
+                row_bytes: 32,
+                row_offset: 0,
+            }],
+        }));
+
+        cascade.pump(&mut store, &mut pool);
+        assert_eq!(pool.pending.len(), 1, "old put started");
+        assert_eq!(held_pins.load(Ordering::SeqCst), 1);
+        let old_id = 1;
+
+        // The local tier revokes its old handoff while the put is still active.
+        store.abandoned.push(k);
+        cascade.pump(&mut store, &mut pool);
+        assert_eq!(cascade.in_progress(), 1);
+        assert_eq!(held_pins.load(Ordering::SeqCst), 1, "delayed cancel pin held");
+
+        // A fresh retirement of the same prefix key arrives before the old
+        // cancellation is acknowledged. It must start its own put instead of
+        // being dropped by a prefix-key discard marker.
+        store.retiring.push(record.clone());
+        cascade.pump(&mut store, &mut pool);
+        assert_eq!(
+            pool.pending.len(),
+            2,
+            "fresh same-key retirement must submit a new put while old cancel is pending"
+        );
+        assert_eq!(cascade.in_progress(), 2);
+        assert!(store.retired.is_empty());
+
+        // Old terminal event is discarded by put identity and must not complete
+        // or release the fresh retirement.
+        let old_request = pool.pending.remove(&old_id).unwrap();
+        drop(old_request);
+        assert_eq!(
+            held_pins.load(Ordering::SeqCst),
+            1,
+            "old acknowledgement releases only the old put's export pin"
+        );
+        assert!(cascade.ended(&mut store, old_id, &PutOutcome::Cancelled));
+        assert!(store.retired.is_empty(), "discarded old put must not retire fresh hold");
+        assert_eq!(cascade.in_progress(), 1);
+        assert_eq!(held_pins.load(Ordering::SeqCst), 1);
+
+        // The fresh put completes normally and notifies the local tier.
+        let (&new_id, _) = pool.pending.iter().next().unwrap();
+        pool.pending.remove(&new_id);
+        assert_eq!(
+            held_pins.load(Ordering::SeqCst),
+            0,
+            "fresh put terminal releases its own export pin"
+        );
+        assert!(cascade.ended(
+            &mut store,
+            new_id,
+            &PutOutcome::Stored {
+                bytes: 64,
+                pages: 1,
+                linked: None,
+            }
+        ));
+        assert_eq!(store.retired, vec![(k, Retirement::Moved)]);
+        assert_eq!(cascade.in_progress(), 0);
     }
 }

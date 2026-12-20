@@ -2417,11 +2417,10 @@ impl Core {
                     continue;
                 }
                 let hold_removable = node.pins() == 0
-                    || (self.held.contains_key(&node.key)
-                        && self.handed_off.contains(&node.key))
                     || (node.pins() == 1
                         && self.held.contains_key(&node.key)
-                        && self.retiring.iter().any(|r| r.key == node.key));
+                        && (self.handed_off.contains(&node.key)
+                            || self.retiring.iter().any(|r| r.key == node.key)));
                 if !hold_removable {
                     continue;
                 }
@@ -2519,6 +2518,17 @@ impl Core {
                 if self.pool.free_slots().saturating_add(removable) >= required {
                     return true;
                 }
+            }
+            // A handed-off hold whose export pin adds pins beyond its local hold
+            // is not locally removable, but retrying lets `allocate_slots` request
+            // cancellation of that put and make progress once it is acknowledged.
+            if self.handed_off.iter().any(|key| {
+                self.held.contains_key(key)
+                    && self.index.node(key).is_some_and(|node| {
+                        node.ready && node.location.durable && node.pins() > 1
+                    })
+            }) {
+                return true;
             }
             if !self.held.is_empty() {
                 return false;
