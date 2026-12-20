@@ -498,6 +498,7 @@ class CollectivePreparation:
         dist.all_gather_object(gathered, local, group=self.group)
         decl_participants = {}
         chosen_name, name_participants = {}, {}
+        name_home_decl = {}
         name_decls = {}
         rank_request_decls = []
         for rank_entries in gathered:
@@ -508,6 +509,7 @@ class CollectivePreparation:
                     seen_decl.add(decl_key)
                     decl_participants[decl_key] = decl_participants.get(decl_key, 0) + 1
                 chosen_name.setdefault(name_key, (payload, config))
+                name_home_decl.setdefault(name_key, decl_key)
                 name_decls.setdefault(name_key, set()).add(decl_key)
                 if name_key not in seen_name:
                     seen_name.add(name_key)
@@ -541,16 +543,26 @@ class CollectivePreparation:
             decls = name_decls[name_key]
             return len(decls) == 1 or not (decls <= common_decl)
 
+        # Select each declaration key's representative from entries that actually carry
+        # that declaration, never from a request-name fallback whose rank-zero entry
+        # carries a different declaration. A name reconciled by `chosen_name` represents
+        # only its home declaration; other declaration keys it also carries must use a
+        # representative from their own matching declarations. Rank order remains
+        # authoritative, with unqualified entries only as a last-resort fallback.
+        def owns_declaration(name_key, decl_key):
+            return not uses_chosen_name(name_key) or name_home_decl.get(name_key) == decl_key
+
         chosen_decl = {}
+        chosen_decl_fallback = {}
         for rank_entries in gathered:
             for decl_key, name_key, request_component, payload, config in rank_entries:
-                if decl_key in chosen_decl:
-                    continue
-                req_key = (name_key[0], request_component)
-                if req_key not in divergent_shared_requests and uses_chosen_name(name_key):
-                    chosen_decl[decl_key] = chosen_name[name_key]
-                else:
-                    chosen_decl[decl_key] = (payload, config)
+                chosen_decl_fallback.setdefault(decl_key, (payload, config))
+                if (name_key[0], request_component) in divergent_shared_requests or owns_declaration(
+                    name_key, decl_key
+                ):
+                    chosen_decl.setdefault(decl_key, (payload, config))
+        for decl_key, choice in chosen_decl_fallback.items():
+            chosen_decl.setdefault(decl_key, choice)
 
         def target_for(decl_key, name_key, req_key):
             if req_key not in divergent_shared_requests and uses_chosen_name(name_key):

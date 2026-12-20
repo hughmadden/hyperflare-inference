@@ -978,3 +978,52 @@ def _gloo_reconcile_cross_component_worker(rank, store_path, queue):
 
 def test_reconcile_selections_keys_divergent_cohorts_by_name_and_component(tmp_path):
     _run_gloo_workers(_gloo_reconcile_cross_component_worker, 2, tmp_path, "gloo_reconcile_cross_comp_store")
+
+
+def _gloo_reconcile_partially_shared_rotated_order_worker(rank, store_path, queue):
+    from datetime import timedelta
+    import torch.distributed as dist
+
+    dist.init_process_group("gloo", init_method=f"file://{store_path}", rank=rank, world_size=3,
+                            timeout=timedelta(seconds=30))
+    try:
+        coordinator = CollectivePreparation(dist.group.WORLD)
+        for order in ("xy", "yx"):
+            sizes = {"x": (32, 64, 64)[rank], "y": (96, 64, 96)[rank]}
+            configs = {"x": (1, 2, 2)[rank], "y": (2, 2, 2)[rank]}
+            reqs = {}
+            for name in ("x", "y"):
+                req = request(name, sizes[name])
+                _set_plan_config(req.plan, configs[name])
+                reqs[name] = req
+            ordered = (reqs["x"], reqs["y"]) if order == "xy" else (reqs["y"], reqs["x"])
+            changes, changed = coordinator.reconcile_selections(ordered)
+            assert changed is True
+            for plan, cfg in changes.items():
+                _set_plan_config(plan, cfg)
+            # Matching declaration ranks select config 2 for y regardless of request order;
+            # x reconciles by name to rank zero's config 1 on every rank.
+            assert reqs["y"].plan.selection.config == 2, (
+                f"rank {rank} order {order}: y adopted {reqs['y'].plan.selection.config}"
+            )
+            assert reqs["x"].plan.selection.config == 1, (
+                f"rank {rank} order {order}: x retained {reqs['x'].plan.selection.config}"
+            )
+            coordinator.agree_selections(_selection_entries((reqs["x"], reqs["y"])))
+            assert coordinator.reconcile_selections(ordered) == ({}, False)
+            coordinator.agree_selections(_selection_entries((reqs["x"], reqs["y"])))
+        queue.put((rank, "ok"))
+    except BaseException as exc:
+        queue.put((rank, repr(exc)))
+        raise
+    finally:
+        dist.destroy_process_group()
+
+
+def test_reconcile_selections_is_order_independent_for_partially_shared_rotated_requests(tmp_path):
+    _run_gloo_workers(
+        _gloo_reconcile_partially_shared_rotated_order_worker,
+        3,
+        tmp_path,
+        "gloo_reconcile_partially_shared_rotated_order_store",
+    )
