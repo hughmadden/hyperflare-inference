@@ -146,6 +146,13 @@ impl AcceptanceProfile {
         // it with the running minimum raw UCB. Both envelopes are non-increasing, so their max is
         // non-increasing and dominates cumulative mean survival without lifting deeper
         // conditionals above shallower caps.
+        //
+        // Calibration trade-off (K3r B003): the pooled log-space envelope can exceed the raw
+        // shallow UCB materially when deeper conditional means are much higher than depth 0. On
+        // the 7-step mixture fixture `[0.30, 0.90, ...]` the raw depth-0 UCB is ~0.49351 while
+        // the pooled optimistic conditional is ~0.76928, accepting +0.27576 of exploration
+        // inflation in exchange for non-increasing optimistic conditionals and preserved
+        // cumulative mean dominance. This contract is pinned by unit tests and campaign T003.
         let mut blocks: Vec<(f64, usize)> = Vec::with_capacity(self.steps.len());
         for step in &self.steps {
             let mean = step.mean().clamp(0.0, 1.0);
@@ -275,6 +282,52 @@ mod tests {
         let unchanged = AcceptanceProfile::seeded(8, &geometric);
         assert_eq!(unchanged.curve(0, true), fresh.curve(0, true));
         assert_eq!(unchanged.curve(0, false), fresh.curve(0, false));
+    }
+
+    #[test]
+    fn pooled_optimistic_envelope_may_exceed_raw_shallow_ucb_for_conditionals() {
+        let mut population = Vec::with_capacity(7);
+        let mut prev = 0.30f32;
+        population.push(prev);
+        for _ in 1..7 {
+            prev *= 0.90;
+            population.push(prev);
+        }
+        let mut profile = AcceptanceProfile::seeded(8, &population);
+        let survival_depth0 = [0.30f32];
+        for _ in 0..256 {
+            profile.observe(0, 1, 0, true, Some(&survival_depth0));
+        }
+        let raw_shallow_ucb = profile.steps[0].upper(0);
+        let optimistic = profile.curve(0, true);
+        let mean = profile.curve(0, false);
+        assert!(
+            (raw_shallow_ucb - 0.49351137801024747).abs() < 1e-6,
+            "raw shallow UCB {raw_shallow_ucb}"
+        );
+        assert!(
+            (optimistic[0] - 0.769276259916437).abs() < 1e-6,
+            "pooled optimistic conditional {}",
+            optimistic[0]
+        );
+        assert!(
+            optimistic[0] > raw_shallow_ucb + 0.27,
+            "documented pooled-envelope inflation contract changed: raw {raw_shallow_ucb} pooled {}",
+            optimistic[0]
+        );
+        for depth in 0..optimistic.len() {
+            assert!(optimistic[depth] + 1e-12 >= mean[depth], "depth {depth}");
+        }
+        let mut previous = 1.0f64;
+        let conditionals: Vec<f64> = optimistic
+            .iter()
+            .map(|&survival| {
+                let conditional = survival / previous;
+                previous = survival;
+                conditional
+            })
+            .collect();
+        assert!(conditionals.windows(2).all(|w| w[0] + 1e-9 >= w[1]));
     }
 
     #[test]

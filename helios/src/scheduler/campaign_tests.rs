@@ -1159,6 +1159,23 @@ fn t003_speculation_ucb_monotone_forgetting_and_wakeup_probe_value_rate() {
                         ));
                     }
                 }
+                // Accepted calibration contract (K3r B003): log-space pooling that keeps
+                // optimistic conditionals non-increasing can lift the first conditional well
+                // above the raw shallow UCB (0.49351 -> 0.76928 on this fixture). Pin the
+                // documented pooled-envelope inflation explicitly instead of leaving it implicit.
+                let expected_pooled = 0.769276259916437f64;
+                if (u[0] - expected_pooled).abs() > 1e-6 {
+                    return Err(format!(
+                        "mixture pooled optimistic first conditional {:.6} deviated from documented 0.769276 inflation contract",
+                        u[0]
+                    ));
+                }
+                if !(u[0] > 0.74) {
+                    return Err(format!(
+                        "mixture pooled optimistic first conditional unexpectedly stayed near raw shallow UCB: {}",
+                        u[0]
+                    ));
+                }
 
                 // Per-depth conditional acceptance is the ratio of consecutive survival
                 // probabilities. Optimistic conditionals must stay non-increasing; flooring the
