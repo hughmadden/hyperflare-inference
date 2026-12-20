@@ -3071,6 +3071,24 @@ impl crate::store::TierStore for CompositeStore {
             return;
         }
         let started = Instant::now();
+        // Promote the DRAM-only ancestor chain required by every outbound
+        // record before snapshotting drain work, root first, so linked children
+        // and their newly promoted parents are drained together.
+        let mut promote = Vec::new();
+        let mut seen = HashSet::new();
+        for &key in self.outbound.keys() {
+            let mut cursor = self.disk.index().node(&key).and_then(|n| n.parent);
+            while let Some(parent) = cursor {
+                if self.dram_only.contains(&parent) && seen.insert(parent) {
+                    promote.push(parent);
+                }
+                cursor = self.disk.index().node(&parent).and_then(|n| n.parent);
+            }
+        }
+        promote.sort_by_key(|key| key.consumed_tokens);
+        for key in promote {
+            self.promote_dram_only(key);
+        }
         let mut remaining: HashSet<_> = self.outbound.keys().copied().collect();
         let records = remaining.len();
         let layout = self.disk.layout();
@@ -3194,7 +3212,16 @@ impl crate::store::TierStore for CompositeStore {
                 }
                 continue;
             }
-            if self.spill_for_drain(key, cutoff).is_none() && self.disk.pending_bytes() > 0 {
+            let started_key = self.spill_for_drain(key, cutoff);
+            if started_key.is_some_and(|started| started != key) {
+                // Spilling promoted and started a DRAM-only ancestor's write;
+                // keep this record pending until its own write can start.
+                if key == candidate {
+                    mru.push((accessed, candidate));
+                }
+                continue;
+            }
+            if started_key.is_none() && self.disk.pending_bytes() > 0 {
                 if key == candidate {
                     mru.push((accessed, candidate));
                 }
@@ -8756,6 +8783,87 @@ mod tests {
         store.close().unwrap();
         assert_eq!(store.stats().disk_records, 2);
         drop(store);
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn shutdown_drain_promotes_dram_only_parent_and_restores_linked_child() {
+        let Some(directory) = test_directory("composite", "drain-dram-only-parent-child") else {
+            return;
+        };
+        let mut store = composite(&directory, 32, 8, 1 << 30);
+        let (copier, _) = crate::testing::SimulatedGpu::shared_mapped(&geometry()).unwrap();
+        store.memory = MemoryStore::new_flat(IDENTITY, store.memory.pool().clone(), copier).unwrap();
+
+        let full = history(512);
+        let mut ids = Ids::new();
+        let mut turn1 = checkpoint(&mut ids, &full, 64, None, pages(0..1), 1, StateSlotId(1));
+        turn1.prefill_saved_ns = 20_000;
+        assert_eq!(store.store(&turn1).unwrap(), StoreOutcome::Queued);
+        let mut events = Vec::new();
+        poll_until(&mut store, &mut events, |s| {
+            s.disk.index().contains(&turn1.key)
+        });
+        assert!(store.dram_only.contains(&turn1.key));
+
+        let mut turn2 = checkpoint(
+            &mut ids,
+            &full,
+            256,
+            Some(64),
+            pages(0..4),
+            3,
+            StateSlotId(2),
+        );
+        turn2.prefill_saved_ns = 50_000_000;
+        assert_eq!(store.store(&turn2).unwrap(), StoreOutcome::Queued);
+        poll_until(&mut store, &mut events, |s| {
+            s.disk.index().contains(&turn2.key)
+        });
+        assert!(store.parked.contains_key(&turn2.key));
+        assert_eq!(
+            store.disk.index().node(&turn2.key).unwrap().parent,
+            Some(turn1.key)
+        );
+        assert_eq!(store.disk.index().node(&turn2.key).unwrap().tail_pages, 3);
+        assert!(
+            store.dram_only.contains(&turn1.key),
+            "setup must leave the parent DRAM-only without a manual spill"
+        );
+
+        // A direct close() must promote and write the DRAM-only parent and
+        // then schedule the linked child's own write within the same drain.
+        store.drain_on_shutdown = Duration::from_secs(10);
+        store.close().unwrap();
+        assert_eq!(store.stats().disk_records, 2);
+        drop(store);
+
+        let mut recovered = composite(&directory, 64, 8, 1 << 30);
+        assert!(
+            recovered
+                .disk
+                .index()
+                .node(&turn1.key)
+                .is_some_and(|n| n.ready)
+        );
+        assert!(
+            recovered
+                .disk
+                .index()
+                .node(&turn2.key)
+                .is_some_and(|n| n.ready)
+        );
+        let child = recovered.disk.index().node(&turn2.key).unwrap();
+        assert_eq!(child.parent, Some(turn1.key));
+        assert_eq!(child.tail_pages, 3);
+        let hit = recovered
+            .lookup(&full, 0, u64::MAX)
+            .expect("linked child must be restorable after reopen");
+        assert_eq!(hit.key, turn2.key);
+        assert_eq!(hit.pages, 4);
+        assert_eq!(hit.chain.nodes, [turn1.key, turn2.key]);
+        recovered.close().unwrap();
+        drop(recovered);
         fs::remove_dir_all(&directory).unwrap();
     }
 
