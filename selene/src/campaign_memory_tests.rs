@@ -54,19 +54,35 @@ fn t019_async_host_codec_counts_outbound_records_until_stored() {
 #[test]
 fn t021_saturated_warm_l1_retirement_evicts_cold_leaves_and_makes_progress() {
     let geom = [geometry(PT, &[("kv", PAGE)], ROW)];
-    let mut core = Core::new(IDENTITY, host_pool(4), Layout::new(&geom).unwrap(), false);
+    // Three chained records (1 page + 1 row = 2 slots each) fill all 6 warm slots.
+    // The downstream cascade is stalled: all records are announced and eligible
+    // for pool retirement, but no transfer ever completes.
+    let mut core = Core::new(IDENTITY, host_pool(6), Layout::new(&geom).unwrap(), false);
     core.set_spill(true);
-    for i in 0..2u32 {
-        let h = history(PT, 100 + i);
-        let cp = published(&h, PT, None, i, 1 + i);
-        assert!(core.store(&cp).unwrap());
+    let chain = history(3 * PT, 100);
+    let root = published(&chain, PT, None, 0, 1);
+    let mid = published(&chain, 2 * PT, Some(PT), 0, 2);
+    let leaf = published(&chain, 3 * PT, Some(2 * PT), 0, 3);
+    for cp in [&root, &mid, &leaf] {
+        assert!(core.store(cp).unwrap());
         finish(&mut core);
     }
     announce_all(&mut core);
     assert_eq!(core.reclaimable_clean_slots(), 0);
 
-    // Needs 3 warm slots (2 pages + row) while all 4 local warm slots are
-    // announced and held for pool retirement whose downstream never drains.
+    // A single held tip pins its entire 3-record ancestor chain (all 6 slots,
+    // 100% of retention), which must be recognized as saturating even with
+    // held.len() == 1.
+    assert!(core.retire_for(3));
+    assert_eq!(core.held.len(), 1, "one long chain hold must saturate");
+    assert!(
+        core.retirement_saturated(),
+        "one chain hold pinning >=80% of retention must count as saturated"
+    );
+
+    // Needs 3 warm slots (2 pages + row) while every local warm slot is pinned
+    // by the stalled retirement. Saturated fallback must evict cold local leaves
+    // and make progress instead of returning Retry(Slabs).
     let incoming_h = history(2 * PT, 999);
     let incoming = published(&incoming_h, 2 * PT, None, 200, 200);
     assert!(

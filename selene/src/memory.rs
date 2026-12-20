@@ -1246,8 +1246,9 @@ impl Core {
     }
 
     /// True when warm L1 retirement holds saturate local retention capacity
-    /// (`MOVES_MAX`, or >=80% of slots with at least two holds). Prevents a
-    /// backed-up downstream pool from pinning local DRAM and starving admission.
+    /// (`MOVES_MAX` holds, or one or more holds pinning >=80% of retention slots
+    /// across their ancestor chains). Prevents a backed-up downstream pool from
+    /// pinning local DRAM and starving admission.
     fn retirement_saturated(&self) -> bool {
         if self.pass_through || self.held.is_empty() {
             return false;
@@ -1259,9 +1260,8 @@ impl Core {
             .pool
             .slot_count()
             .saturating_sub(self.pool.intake_slots());
-        self.held.len() >= 2
-            && self.retirement_pinned_slots().saturating_mul(5)
-                >= retention_cap.saturating_mul(4)
+        self.retirement_pinned_slots().saturating_mul(5)
+            >= retention_cap.saturating_mul(4)
     }
 
     /// Hold bounded cold leaves until they cover the missing slots.
@@ -2437,8 +2437,9 @@ impl Core {
                         fallback_slots = fallback_slots.saturating_add(node.location.slots());
                     }
                 }
-                let available = reclaimable.saturating_add(fallback_slots);
-                if available >= short {
+                // `short` is already net of `free + reclaimable`; fallback slots are
+                // the additional cold leaves / pending holds not counted there.
+                if fallback_slots >= short {
                     return true;
                 }
             }
@@ -10211,6 +10212,131 @@ mod tests {
         assert_eq!(store.store(&child_of_large).unwrap(), StoreOutcome::Queued);
 
         store.close().unwrap();
+    }
+
+    #[test]
+    fn can_retry_slabs_unsaturated_policy_transition_gates_then_admits_before_and_after_policy() {
+        let moves_max = crate::pool::cascade::MOVES_MAX;
+        let leaf_count = moves_max + 2;
+        // 6 leaves * 2 slots = 12 slots, plus 2 spare retention slots.
+        let mut core = Core::new(
+            IDENTITY,
+            host_pool(leaf_count * 2 + 2),
+            Layout::new(&[geometry(PT, &[("kv", PAGE)], ROW)]).unwrap(),
+            false,
+        );
+        core.set_spill(true);
+        for i in 0..leaf_count {
+            let h = history(PT, 700 + i as u32);
+            let mut cp = published(&h, PT, None, i as u32, 1 + i as u32);
+            cp.prefill_saved_ns = if i < moves_max { 10_000_000_000 } else { 1 };
+            assert!(core.store(&cp).unwrap());
+            finish(&mut core);
+        }
+        announce_all(&mut core);
+        assert!(core.reclaimable_clean_slots() == 0);
+        // Unsaturated: 2 held leaves (4 slots) are far below 80% of 14 slots.
+        assert!(core.retire_for(4));
+        assert_eq!(core.held.len(), 2);
+        assert!(
+            !core.retirement_saturated(),
+            "two of six leaves must not saturate a 14-slot retention pool"
+        );
+
+        // A small publication that fits the 2 spare slots is admitted even
+        // before any policy change, proving ordinary admission still works.
+        let h_small = history(PT, 950);
+        let small = published(&h_small, PT, None, 90, 90);
+        assert!(core.can_retry_slabs(&small));
+        assert!(core.store(&small).unwrap());
+        finish(&mut core);
+        announce_all(&mut core);
+        assert_eq!(core.reclaimable_clean_slots(), 0);
+
+        // A 4-slot publication is gated while the saturated-cascade holds are
+        // unsaturated and cover the shortfall; it must not be admitted yet.
+        let incoming_h = history(3 * PT, 951);
+        let incoming = published(&incoming_h, 3 * PT, None, 200, 200); // 4 slots
+        assert!(
+            !core.can_retry_slabs(&incoming),
+            "unsaturated retirement holds covering the shortfall must gate the next publication"
+        );
+        assert!(!core.store(&incoming).unwrap());
+        assert_eq!(core.reclaimable_clean_slots(), 0);
+
+        // Tightening policy makes the 2 unheld idle leaves unprofitable, so they
+        // become locally evictable and flip can_retry_slabs false -> true; then
+        // the waiting publication is successfully admitted.
+        let prog_before = core.stats().progress;
+        core.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
+            level: crate::levels::Level::RemoteNvme,
+            rate_bytes_per_sec: 1_000_000.0,
+        }));
+        assert_eq!(core.stats().progress, prog_before + 1);
+        assert_eq!(core.reclaimable_clean_slots(), 4);
+        assert!(
+            core.can_retry_slabs(&incoming),
+            "policy change must flip can_retry_slabs false -> true for unheld idle leaves"
+        );
+        assert!(core.store(&incoming).unwrap());
+        finish(&mut core);
+    }
+
+    #[test]
+    fn can_retry_slabs_saturated_fallback_does_not_double_count_clean_slots() {
+        // Retention capacity 20 slots. Four held leaves pin 8 slots
+        // (held.len == MOVES_MAX, saturated), one unannounced durable leaf is
+        // locally clean (2 reclaimable slots), and five pinned leaves occupy
+        // the remaining 10 slots with no evictable/fallback contribution.
+        let mut core = Core::new(
+            IDENTITY,
+            host_pool(20),
+            Layout::new(&[geometry(PT, &[("kv", PAGE)], ROW)]).unwrap(),
+            false,
+        );
+        core.set_spill(true);
+        for i in 0..4u32 {
+            let h = history(PT, 800 + i);
+            let cp = published(&h, PT, None, i, 1 + i);
+            assert!(core.store(&cp).unwrap());
+            finish(&mut core);
+        }
+        announce_all(&mut core);
+        assert!(core.retire_for(8));
+        assert_eq!(core.held.len(), 4);
+
+        let h_clean = history(PT, 820);
+        let clean = published(&h_clean, PT, None, 30, 30);
+        assert!(core.store(&clean).unwrap());
+        finish(&mut core);
+
+        let mut pinned_keys = Vec::new();
+        for i in 0..5u32 {
+            let h = history(PT, 830 + i);
+            let cp = published(&h, PT, None, 40 + i, 40 + i);
+            assert!(core.store(&cp).unwrap());
+            finish(&mut core);
+            pinned_keys.push(cp.key);
+        }
+        for key in &pinned_keys {
+            core.pin_record(key).unwrap();
+        }
+        assert_eq!(core.free_retention_slots(), 0);
+        assert_eq!(core.reclaimable_clean_slots(), 2);
+
+        // Needs 12 slots (11 pages + row). Correct availability is free 0 +
+        // reclaimable 2 + fallback 8 (held leaves) = 10 < 12, so retry must be
+        // gated; adding reclaimable again would falsely report 10 >= short 10.
+        let incoming_h = history(11 * PT, 900);
+        let incoming = published(&incoming_h, 11 * PT, None, 200, 200);
+        assert!(
+            !core.can_retry_slabs(&incoming),
+            "retry accounting must not count reclaimable clean slots twice"
+        );
+        assert!(
+            !core.store(&incoming).unwrap(),
+            "store must also fail to allocate more slots than actually reclaimable"
+        );
     }
 
     #[test]
