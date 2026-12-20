@@ -74,6 +74,9 @@ struct FetchNode {
 }
 
 struct Inbound {
+    /// Unique restore job identity, independent of the endpoint prefix key so
+    /// late replies cannot collide with a subsequent restore of the same key.
+    generation: u64,
     ticket: InboundTicket,
     chain: Match,
     /// When the fetch started, bounding NVMe-to-RAM reads and uploads.
@@ -148,7 +151,11 @@ struct Parked {
 #[derive(Clone, Copy)]
 enum DiskJob {
     Write(PrefixKey),
-    Read { fetch: PrefixKey, node: PrefixKey },
+    Read {
+        fetch: PrefixKey,
+        generation: u64,
+        node: PrefixKey,
+    },
 }
 
 pub struct CompositeStore {
@@ -159,8 +166,11 @@ pub struct CompositeStore {
     outbound: HashMap<PrefixKey, Outbound>,
     inbound: HashMap<PrefixKey, Inbound>,
     /// Timed-out RAM restores whose scheduler-facing failure was delivered but
-    /// whose host reads still own memory slots and disk index pins.
-    quarantined: HashMap<PrefixKey, QuarantinedInbound>,
+    /// whose host reads still own memory slots and disk index pins, keyed by
+    /// restore generation so a subsequent restore of the same key is isolated.
+    quarantined: HashMap<u64, QuarantinedInbound>,
+    /// Next unique restore generation.
+    next_inbound: u64,
     jobs: HashMap<JobId, DiskJob>,
     /// Memory copies of records that left the disk index while a job still
     /// pinned them; removed once their pins are released.
@@ -288,6 +298,7 @@ impl CompositeStore {
             outbound: HashMap::new(),
             inbound: HashMap::new(),
             quarantined: HashMap::new(),
+            next_inbound: 1,
             jobs: HashMap::new(),
             stale: HashSet::new(),
             disk_outbound_rate: Rate::new(INITIAL_STAGED_DISK_RATE),
@@ -1981,6 +1992,7 @@ impl CompositeStore {
     fn start_read(
         &mut self,
         fetch: PrefixKey,
+        generation: u64,
         key: PrefixKey,
         tail_pages: usize,
         bucket: [u8; 16],
@@ -2038,7 +2050,14 @@ impl CompositeStore {
             let _ = self.memory.complete_record(&key, false);
             return Err(error);
         }
-        self.jobs.insert(id, DiskJob::Read { fetch, node: key });
+        self.jobs.insert(
+            id,
+            DiskJob::Read {
+                fetch,
+                generation,
+                node: key,
+            },
+        );
         Ok(())
     }
 
@@ -2046,6 +2065,7 @@ impl CompositeStore {
     /// reads for those no job owns. A node whose read cannot start fails the fetch.
     fn advance(&mut self, inbound: &mut Inbound) {
         let fetch = inbound.ticket.key;
+        let generation = inbound.generation;
         for index in 0..inbound.nodes.len() {
             if !matches!(inbound.nodes[index].state, NodeState::Waiting) {
                 continue;
@@ -2095,7 +2115,7 @@ impl CompositeStore {
                 }
                 continue;
             }
-            match self.start_read(fetch, key, tail_pages, bucket, row) {
+            match self.start_read(fetch, generation, key, tail_pages, bucket, row) {
                 Ok(()) => {
                     inbound.disk_started.get_or_insert_with(Instant::now);
                     inbound.used_disk = true;
@@ -2140,8 +2160,8 @@ impl CompositeStore {
 
     /// Release one late read's host slots and, once every quarantined read has
     /// settled, the remaining quarantined nodes and disk index pins.
-    fn finish_quarantined_read(&mut self, fetch: PrefixKey, node: PrefixKey) -> bool {
-        let Some(batch) = self.quarantined.get_mut(&fetch) else {
+    fn finish_quarantined_read(&mut self, generation: u64, node: PrefixKey) -> bool {
+        let Some(batch) = self.quarantined.get_mut(&generation) else {
             return false;
         };
         let _ = self.memory.complete_record(&node, false);
@@ -2152,7 +2172,7 @@ impl CompositeStore {
         }
         batch.reads = batch.reads.saturating_sub(1);
         if batch.reads == 0 {
-            let batch = self.quarantined.remove(&fetch).unwrap();
+            let batch = self.quarantined.remove(&generation).unwrap();
             self.release_nodes(batch.nodes, batch.disk_pinned);
             self.stats.progress += 1;
         }
@@ -2215,18 +2235,29 @@ impl CompositeStore {
 
     /// A read of one chain node's file into memory slots has finished.
     fn disk_read(&mut self, id: JobId, result: Result<u64>, events: &mut Vec<StoreEvent>) {
-        let Some(DiskJob::Read { fetch, node }) = self.jobs.get(&id).copied() else {
+        let Some(DiskJob::Read {
+            fetch,
+            generation,
+            node,
+        }) = self.jobs.get(&id).copied()
+        else {
             return;
         };
         self.jobs.remove(&id);
-        let Some(mut inbound) = self.inbound.remove(&fetch) else {
-            // A timed-out fetch may own quarantined host buffers and disk pins;
-            // its late reply still frees the slots without starting an upload.
+        let active_generation = self.inbound.get(&fetch).map(|inbound| inbound.generation);
+        let Some(mut inbound) = (active_generation == Some(generation))
+            .then(|| self.inbound.remove(&fetch))
+            .flatten()
+        else {
+            // A timed-out or superseded generation may own quarantined host
+            // buffers and disk pins; its late reply still frees only that
+            // generation without touching a subsequent same-key restore.
             let _ = self
                 .staged()
                 .ok()
                 .and_then(|staged| staged.take_packed_read(id));
-            if !self.finish_quarantined_read(fetch, node) {
+            if !self.finish_quarantined_read(generation, node) && !self.inbound.contains_key(&fetch)
+            {
                 let _ = self.memory.complete_record(&node, false);
             }
             return;
@@ -2452,28 +2483,28 @@ impl CompositeStore {
         let timed_out: Vec<PrefixKey> = self
             .inbound
             .iter()
-            .filter(|(_, inbound)| {
-                inbound.error.is_none()
-                    && inbound.used_disk
-                    && inbound.started.elapsed() >= self.restore_timeout
-            })
+            .filter(|(_, inbound)| inbound.started.elapsed() >= self.restore_timeout)
             .map(|(key, _)| *key)
             .collect();
         for fetch in timed_out {
+            let Some((generation, uploading, reads)) = self.inbound.get_mut(&fetch).map(|inbound| {
+                inbound.error = Some(DiskStore::restore_timeout_error());
+                (inbound.generation, inbound.uploading, inbound.reads)
+            }) else {
+                continue;
+            };
             let jobs: Vec<JobId> = self
                 .jobs
                 .iter()
                 .filter_map(|(&id, job)| match job {
-                    DiskJob::Read { fetch: owner, .. } if *owner == fetch => Some(id),
+                    DiskJob::Read {
+                        fetch: owner,
+                        generation: owner_generation,
+                        ..
+                    } if *owner == fetch && *owner_generation == generation => Some(id),
                     _ => None,
                 })
                 .collect();
-            let Some((uploading, reads)) = self.inbound.get_mut(&fetch).map(|inbound| {
-                inbound.error = Some(DiskStore::restore_timeout_error());
-                (inbound.uploading, inbound.reads)
-            }) else {
-                continue;
-            };
             for id in jobs {
                 let _ = self.disk.transport_mut().cancel_fetch(id);
             }
@@ -2488,7 +2519,7 @@ impl CompositeStore {
             let nodes = std::mem::take(&mut inbound.nodes);
             let disk_pinned = std::mem::take(&mut inbound.disk_pinned);
             self.quarantined.insert(
-                fetch,
+                generation,
                 QuarantinedInbound {
                     nodes,
                     disk_pinned,
@@ -2840,7 +2871,10 @@ impl HostStore for CompositeStore {
                 chain.pages
             )));
         }
+        let generation = self.next_inbound;
+        self.next_inbound = self.next_inbound.wrapping_add(1).max(1);
         let mut inbound = Inbound {
+            generation,
             tokens: chain.consumed_tokens.saturating_sub(chain.resident_tokens),
             ticket,
             chain,
@@ -8574,7 +8608,7 @@ mod tests {
 
         // Reading `cold` (16 slots) cannot fit without spilling `parked` (short=1).
         let err = store
-            .start_read(cold.key, cold.key, 13, cold.bucket, true)
+            .start_read(cold.key, 1, cold.key, 13, cold.bucket, true)
             .unwrap_err();
         assert!(
             err.to_string()

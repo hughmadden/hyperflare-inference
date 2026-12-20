@@ -774,3 +774,444 @@ fn t023_composite_timeout_preserves_fencing_for_inflight_gpu_upload() {
     drop(store);
     let _ = fs::remove_dir_all(directory);
 }
+
+
+#[test]
+fn t023_composite_late_reply_cannot_corrupt_subsequent_same_key_restore() {
+    let Some(RamFittingRig {
+        directory,
+        mut store,
+        hit,
+        gate,
+        uploads,
+    }) = t023_ram_fitting_rig("campaign-t023-same-key-retry")
+    else {
+        return;
+    };
+    store
+        .fetch(
+            hit.clone(),
+            InboundTicket {
+                key: hit.key,
+                pages: pages(500..500 + hit.pages as u32),
+                slot: StateSlotId(9),
+            },
+        )
+        .unwrap();
+    let mut events = Vec::new();
+    store.poll(&mut events).unwrap();
+    assert!(events.is_empty());
+
+    store.set_restore_timeout(Duration::from_nanos(1));
+    store.poll(&mut events).unwrap();
+    assert!(
+        matches!(
+            events.as_slice(),
+            [StoreEvent::Fetched { key, result: Err(error) }]
+                if *key == hit.key && error.to_string().contains("timed out")
+        ),
+        "first restore must emit one timeout MISS: {events:?}"
+    );
+    assert_eq!(store.quarantined.len(), 1);
+    assert_eq!(store.disk.index().node(&hit.key).unwrap().pins(), 1);
+    events.clear();
+
+    // A replacement restore for the same endpoint key is accepted while the
+    // timed-out generation still owns the hung host read and disk pin.
+    store.set_restore_timeout(Duration::from_secs(30));
+    store
+        .fetch(
+            hit.clone(),
+            InboundTicket {
+                key: hit.key,
+                pages: pages(600..600 + hit.pages as u32),
+                slot: StateSlotId(11),
+            },
+        )
+        .unwrap();
+    assert_eq!(store.inbound_records(), 1);
+    assert_eq!(store.quarantined.len(), 1);
+    assert!(store.inbound.contains_key(&hit.key));
+
+    // Let the old hung reply arrive while the replacement restore is active,
+    // and let the replacement complete its own fresh read and GPU upload.
+    *uploads.gate_open.lock().unwrap() = true;
+    *gate.lock().unwrap() = true;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while store.disk_jobs() != 0
+        || store.inbound_records() != 0
+        || !store.quarantined.is_empty()
+        || store.disk.index().node(&hit.key).unwrap().pins() != 0
+    {
+        assert!(
+            Instant::now() < deadline,
+            "replacement restore did not settle (jobs {}, inbound {}, quarantined {}, pins {})",
+            store.disk_jobs(),
+            store.inbound_records(),
+            store.quarantined.len(),
+            store.disk.index().node(&hit.key).unwrap().pins()
+        );
+        let mut drain = Vec::new();
+        store.poll(&mut drain).unwrap();
+        events.extend(drain);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        matches!(
+            events.as_slice(),
+            [StoreEvent::Fetched { key, result: Ok(_) }] if *key == hit.key
+        ),
+        "late old reply must not fail or duplicate the replacement restore: {events:?}"
+    );
+    assert_eq!(store.stats().fetch_failed, 1, "only the first restore failed");
+    assert_eq!(uploads.submissions.lock().unwrap().len(), 1);
+    assert_eq!(uploads.executed.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(store.quarantined.len(), 0);
+    assert_eq!(store.disk.index().node(&hit.key).unwrap().pins(), 0);
+
+    store.close().unwrap();
+    drop(store);
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn t023_composite_waiting_restore_without_own_disk_read_emits_timeout_miss() {
+    let Some(RamFittingRig {
+        directory,
+        mut store,
+        hit,
+        gate,
+        ..
+    }) = t023_ram_fitting_rig("campaign-t023-waiting-deadline")
+    else {
+        return;
+    };
+    store
+        .fetch(
+            hit.clone(),
+            InboundTicket {
+                key: hit.key,
+                pages: pages(700..700 + hit.pages as u32),
+                slot: StateSlotId(13),
+            },
+        )
+        .unwrap();
+    let mut events = Vec::new();
+    store.poll(&mut events).unwrap();
+    assert!(events.is_empty());
+    // Keep the first restore's host read hung after it times out.
+    store.set_restore_timeout(Duration::from_nanos(1));
+    store.poll(&mut events).unwrap();
+    assert!(
+        matches!(
+            events.as_slice(),
+            [StoreEvent::Fetched { key, result: Err(error) }]
+                if *key == hit.key && error.to_string().contains("timed out")
+        ),
+        "first restore must deliver timeout MISS: {events:?}"
+    );
+    events.clear();
+
+    // The replacement same-key restore waits on the old incomplete memory
+    // record and has not started its own disk read (used_disk == false), yet
+    // its deadline must still be enforced.
+    store
+        .fetch(
+            hit.clone(),
+            InboundTicket {
+                key: hit.key,
+                pages: pages(800..800 + hit.pages as u32),
+                slot: StateSlotId(15),
+            },
+        )
+        .unwrap();
+    assert_eq!(store.inbound_records(), 1);
+    assert!(!store.inbound[&hit.key].used_disk);
+    assert!(!gate.lock().unwrap().clone());
+    store.poll(&mut events).unwrap();
+    assert!(
+        matches!(
+            events.as_slice(),
+            [StoreEvent::Fetched { key, result: Err(error) }]
+                if *key == hit.key && error.to_string().contains("timed out")
+        ),
+        "waiting restore must deliver timeout MISS without starting its own read: {events:?}"
+    );
+    assert_eq!(store.inbound_records(), 0);
+    assert_eq!(store.stats().fetch_failed, 2);
+    // Old generation still owns its quarantined disk pin; the timed-out waiting
+    // restore released its own extra pin.
+    assert_eq!(store.disk.index().node(&hit.key).unwrap().pins(), 1);
+
+    // Release the old hung read so close can unwind cleanly.
+    *gate.lock().unwrap() = true;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while store.disk_jobs() != 0
+        || !store.quarantined.is_empty()
+        || store.disk.index().node(&hit.key).unwrap().pins() != 0
+    {
+        assert!(Instant::now() < deadline);
+        let mut drain = Vec::new();
+        store.poll(&mut drain).unwrap();
+        assert!(drain.is_empty(), "quarantine cleanup emitted extra events: {drain:?}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    store.close().unwrap();
+    drop(store);
+    let _ = fs::remove_dir_all(directory);
+}
+
+struct CompositeFaultTransport {
+    inner: Staged,
+    faults: Arc<Mutex<CompositeFaults>>,
+}
+
+#[derive(Default)]
+struct CompositeFaults {
+    fail: Option<JobId>,
+    hold: Option<JobId>,
+    held_events: Vec<crate::disk_store::TransportEvent>,
+    release_held: bool,
+}
+
+impl DiskTransport for CompositeFaultTransport {
+    fn store(
+        &mut self,
+        id: JobId,
+        header: Header,
+        temporary: std::path::PathBuf,
+        path: std::path::PathBuf,
+        checkpoint: &PublishedCheckpoint,
+        detect: bool,
+    ) -> Result<()> {
+        self.inner
+            .store(id, header, temporary, path, checkpoint, detect)
+    }
+    fn store_empty(
+        &mut self,
+        id: JobId,
+        header: Header,
+        temporary: std::path::PathBuf,
+        path: std::path::PathBuf,
+    ) -> Result<()> {
+        self.inner.store_empty(id, header, temporary, path)
+    }
+    fn fetch(&mut self, id: JobId, plan: Vec<FetchSegment>, ticket: &InboundTicket) -> Result<()> {
+        self.inner.fetch(id, plan, ticket)
+    }
+    fn cancel_fetch(&mut self, id: JobId) -> Result<FetchCancel> {
+        if self.faults.lock().unwrap().hold == Some(id) {
+            return Ok(FetchCancel::Pending);
+        }
+        self.inner.cancel_fetch(id)
+    }
+    fn truncate(&mut self, id: JobId, path: std::path::PathBuf, length: u64) -> Result<()> {
+        self.inner.truncate(id, path, length)
+    }
+    fn unlink(&mut self, id: JobId, path: std::path::PathBuf) -> Result<()> {
+        self.inner.unlink(id, path)
+    }
+    fn poll(&mut self, events: &mut Vec<crate::disk_store::TransportEvent>) -> Result<()> {
+        let mut inner_events = Vec::new();
+        self.inner.poll(&mut inner_events)?;
+        let mut faults = self.faults.lock().unwrap();
+        for event in inner_events {
+            match &event {
+                crate::disk_store::TransportEvent::Fetched { id, .. }
+                    if faults.fail == Some(*id) =>
+                {
+                    faults.fail = None;
+                    events.push(crate::disk_store::TransportEvent::Fetched {
+                        id: *id,
+                        result: Err(Error::new("injected restore read failure")),
+                        excluded_wait: Duration::ZERO,
+                    });
+                }
+                crate::disk_store::TransportEvent::Fetched { id, .. }
+                    if faults.hold == Some(*id) =>
+                {
+                    faults.held_events.push(event);
+                }
+                _ => events.push(event),
+            }
+        }
+        if faults.release_held {
+            faults.release_held = false;
+            events.append(&mut faults.held_events);
+        }
+        Ok(())
+    }
+    fn close(&mut self) -> Result<()> {
+        self.inner.close()
+    }
+    fn staged(&self) -> Option<&Staged> {
+        Some(&self.inner)
+    }
+    fn staged_mut(&mut self) -> Option<&mut Staged> {
+        Some(&mut self.inner)
+    }
+    fn codec_receive_profiles(&self) -> Vec<[u8; 32]> {
+        self.inner.codec_receive_profiles()
+    }
+    fn decode_counters(&self) -> Option<crate::codec_copy::DecodeCounters> {
+        self.inner.decode_counters()
+    }
+    fn take_shard_packed(&mut self, id: JobId) -> Option<crate::shared::packed::ShardPacked> {
+        self.inner.take_shard_packed(id)
+    }
+}
+
+#[test]
+fn t023_composite_errored_multi_read_restore_with_hung_read_emits_timeout_miss() {
+    let Some(directory) = test_directory("composite", "campaign-t023-errored-multi-read") else {
+        return;
+    };
+    let geom = geometry();
+    let layout = Layout::new(&geom).unwrap();
+    let full = history(256);
+    let mut ids = Ids::new();
+    let root_cp = checkpoint(
+        &mut ids,
+        &full,
+        128,
+        None,
+        pages(0..2),
+        2,
+        StateSlotId(1),
+    );
+    let child_cp = checkpoint(
+        &mut ids,
+        &full,
+        192,
+        Some(128),
+        pages(0..3),
+        1,
+        StateSlotId(2),
+    );
+    let mut writer = composite(&directory, 12, 4, 1 << 30);
+    let _ = written(&mut writer, &root_cp, None, 1);
+    let _ = written(&mut writer, &child_cp, Some(root_cp.key), 2);
+    writer.close().unwrap();
+    drop(writer);
+
+    let intake = crate::offload::intake_slots(&layout, 1);
+    let record_slots = layout.record_slots(2, true);
+    let pool = SlabPool::new(PAGE_RECORD, 2 * record_slots + intake + 4, intake).unwrap();
+    let (inner, _gpu) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
+    let uploads = HeldUploadCopier::wrap(inner, &geom);
+    let faults = Arc::new(Mutex::new(CompositeFaults::default()));
+    let staged = Staged::new(
+        Some(pool.clone()),
+        StoppedCopier::shared(&geom).unwrap(),
+        crate::disk::DiskThread::start("campaign-t023-errored-multi-read").unwrap(),
+    );
+    let transport = CompositeFaultTransport {
+        inner: staged,
+        faults: faults.clone(),
+    };
+    let directory_lock = crate::testing::directory_lock(&directory).unwrap();
+    let scanned = crate::record::scan(
+        &directory_lock,
+        &IDENTITY,
+        &FINGERPRINT,
+        geom[0].page_tokens,
+        &crate::record::rank_sizes(&geom),
+    )
+    .unwrap();
+    let disk = DiskStore::new(
+        directory_lock,
+        IDENTITY,
+        FINGERPRINT,
+        1 << 30,
+        geom,
+        scanned,
+        Box::new(transport),
+    )
+    .unwrap();
+    let memory = MemoryStore::new_flat(IDENTITY, pool, uploads.copier.clone()).unwrap();
+    let mut store = CompositeStore::new(memory, disk).unwrap();
+    store.set_restore_timeout(Duration::from_secs(30));
+
+    let hit = store.lookup(&full, 0, u64::MAX).unwrap();
+    assert_eq!(hit.chain.nodes.len(), 2, "restore must read two disk records");
+    assert!(store.retains_chain(&hit.chain));
+    store
+        .fetch(
+            hit.clone(),
+            InboundTicket {
+                key: hit.key,
+                pages: pages(900..900 + hit.pages as u32),
+                slot: StateSlotId(17),
+            },
+        )
+        .unwrap();
+    let mut reads: Vec<(JobId, PrefixKey)> = store
+        .jobs
+        .iter()
+        .filter_map(|(&id, job)| match job {
+            DiskJob::Read { node, .. } => Some((id, *node)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reads.len(), 2, "two disk read jobs must be in flight");
+    reads.sort_by_key(|&(_, key)| key.consumed_tokens);
+    let (fail_id, _) = reads[0];
+    let (hold_id, _) = reads[1];
+    {
+        let mut state = faults.lock().unwrap();
+        state.fail = Some(fail_id);
+        state.hold = Some(hold_id);
+    }
+
+    // Let the first read fail while the second remains permanently hung.
+    let mut events = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while store.inbound[&hit.key].error.is_none() {
+        assert!(Instant::now() < deadline, "injected read failure did not arrive");
+        store.poll(&mut events).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(events.is_empty(), "errored restore must wait for its hung read");
+    assert_eq!(store.inbound[&hit.key].reads, 1);
+
+    // The deadline must still fire for an inbound that already carries an error
+    // while another read hangs.
+    store.set_restore_timeout(Duration::from_nanos(1));
+    store.poll(&mut events).unwrap();
+    assert!(
+        matches!(
+            events.as_slice(),
+            [StoreEvent::Fetched { key, result: Err(error) }]
+                if *key == hit.key && error.to_string().contains("timed out")
+        ),
+        "errored multi-read restore must deliver a timeout MISS: {events:?}"
+    );
+    assert_eq!(store.inbound_records(), 0);
+    assert_eq!(store.stats().fetch_failed, 1);
+    assert!(uploads.submissions.lock().unwrap().is_empty());
+
+    // Release the held late Fetched event; quarantine cleanup must not emit
+    // another failure or submit a late GPU upload.
+    events.clear();
+    faults.lock().unwrap().release_held = true;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while store.disk_jobs() != 0
+        || !store.quarantined.is_empty()
+        || store.disk.index().node(&root_cp.key).unwrap().pins() != 0
+        || store.disk.index().node(&child_cp.key).unwrap().pins() != 0
+    {
+        assert!(Instant::now() < deadline, "held read did not settle");
+        let mut drain = Vec::new();
+        store.poll(&mut drain).unwrap();
+        events.extend(drain);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(events.is_empty(), "late held read emitted duplicate event: {events:?}");
+    assert!(uploads.submissions.lock().unwrap().is_empty());
+    assert_eq!(uploads.executed.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(store.stats().fetch_failed, 1);
+
+    store.close().unwrap();
+    drop(store);
+    let _ = fs::remove_dir_all(directory);
+}
