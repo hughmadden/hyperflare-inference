@@ -417,9 +417,11 @@ fn official(
 
 /// Prompt rendering marks grounding tokens in assistant content and reasoning,
 /// but tool-call arguments are rendered as DSML parameter text. Mark grounding
-/// tokens in assistant messages there too so replayed calls keep the special
-/// token IDs the model originally generated.
+/// tokens only in replayed argument keys and rendered values so function names,
+/// user text, tool results, and markup stay plain text.
 fn extend_tool_call_argument_grounding(
+    encoder: PromptEncoder,
+    conversation: &Conversation,
     rendered: &mut deepseek_recipe_encoding::RenderedPrompt,
 ) {
     const GROUNDING: [SpecialToken; 8] = [
@@ -432,35 +434,161 @@ fn extend_tool_call_argument_grounding(
         SpecialToken::Polygon,
         SpecialToken::PolygonEnd,
     ];
+    if !matches!(
+        encoder,
+        PromptEncoder::DeepseekV4 | PromptEncoder::DeepseekV41
+    ) {
+        return;
+    }
+    fn push_tracked(
+        block: &mut String,
+        text: &str,
+        tracked: &mut Vec<std::ops::Range<usize>>,
+    ) {
+        let start = block.len();
+        block.push_str(text);
+        tracked.push(start..block.len());
+    }
+    fn arguments(call: &ToolCall) -> serde_json::Map<String, serde_json::Value> {
+        serde_json::from_str(&call.arguments).unwrap_or_else(|_| {
+            let mut fallback = serde_json::Map::new();
+            fallback.insert(
+                "arguments".into(),
+                serde_json::Value::String(call.arguments.clone()),
+            );
+            fallback
+        })
+    }
+    let assistant_calls: Vec<Option<&[ToolCall]>> = conversation
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            InputMessage::Assistant { tool_calls, .. } => Some(tool_calls.as_deref()),
+            _ => None,
+        })
+        .collect();
     let assistant = SpecialToken::Assistant.default_str();
-    let mut messages = Vec::new();
+    let eos = SpecialToken::Eos.default_str();
+    let dsml = SpecialToken::Dsml.default_str();
+    let mut additions = Vec::new();
+    let mut assistant_index = 0usize;
     for bounds in rendered.message_boundaries.windows(2) {
+        let (message_start, message_end) = (bounds[0], bounds[1]);
         let is_assistant = rendered.special_ranges.iter().any(|range| {
-            range.start >= bounds[0]
-                && range.end <= bounds[1]
+            range.start >= message_start
+                && range.end <= message_end
                 && &rendered.prompt[range.clone()] == assistant
         });
-        if is_assistant {
-            messages.push((bounds[0], bounds[1]));
+        if !is_assistant {
+            continue;
         }
-    }
-    let mut additions = Vec::new();
-    for (start, end) in messages {
-        for token in GROUNDING {
-            let marker = token.default_str();
-            for (offset, _) in rendered.prompt[start..end].match_indices(marker) {
-                let range = start + offset..start + offset + marker.len();
-                let overlaps = rendered
-                    .special_ranges
-                    .iter()
-                    .any(|existing| existing.start < range.end && range.start < existing.end)
-                    || additions
+        let calls = assistant_calls
+            .get(assistant_index)
+            .copied()
+            .flatten();
+        assistant_index += 1;
+        let Some(calls) = calls else { continue };
+        let has_block = match encoder {
+            PromptEncoder::DeepseekV4 => true,
+            PromptEncoder::DeepseekV41 => !calls.is_empty(),
+            _ => false,
+        };
+        if !has_block {
+            continue;
+        }
+        let Some(eos_range) = rendered.special_ranges.iter().rev().find(|range| {
+            range.start >= message_start
+                && range.end <= message_end
+                && rendered.prompt[range.start..range.end] == *eos
+        }) else {
+            continue;
+        };
+        let block_end = eos_range.start;
+        let mut block = String::new();
+        let mut tracked = Vec::new();
+        match encoder {
+            PromptEncoder::DeepseekV4 => {
+                block.push_str(&format!("\n\n<{dsml}tool_calls>\n"));
+                let mut sorted: Vec<&ToolCall> = calls.iter().collect();
+                sorted.sort_by(|a, b| a.id.cmp(&b.id));
+                for call in sorted {
+                    block.push_str(&format!("<{dsml}invoke name=\"{}\">\n", call.name));
+                    for (key, value) in arguments(call) {
+                        let (is_str, value) = match value.as_str() {
+                            Some(value) => ("true", value.to_owned()),
+                            None => (
+                                "false",
+                                deepseek_recipe_core::json::stringify_spaced(&value),
+                            ),
+                        };
+                        block.push_str(&format!("<{dsml}parameter name=\""));
+                        push_tracked(&mut block, &key, &mut tracked);
+                        block.push_str(&format!("\" string=\"{is_str}\">"));
+                        push_tracked(&mut block, &value, &mut tracked);
+                        block.push_str(&format!("</{dsml}parameter>\n"));
+                    }
+                    block.push_str(&format!("</{dsml}invoke>\n"));
+                }
+                block.push_str(&format!("</{dsml}tool_calls>"));
+            }
+            PromptEncoder::DeepseekV41 => {
+                block.push_str(&format!("\n\n<{dsml} calls>\n"));
+                for (index, call) in calls.iter().enumerate() {
+                    if index > 0 {
+                        block.push('\n');
+                    }
+                    block.push_str(&format!("<{dsml} invoke name=\"{}\">\n", call.name));
+                    for (arg_index, (key, value)) in
+                        arguments(call).into_iter().enumerate()
+                    {
+                        if arg_index > 0 {
+                            block.push('\n');
+                        }
+                        let (is_str, value) = match value.as_str() {
+                            Some(value) => ("true", value.to_owned()),
+                            None => (
+                                "false",
+                                deepseek_recipe_core::json::stringify_python_style(&value),
+                            ),
+                        };
+                        block.push_str(&format!("<{dsml} parameter name=\""));
+                        push_tracked(&mut block, &key, &mut tracked);
+                        block.push_str(&format!("\" string=\"{is_str}\">"));
+                        push_tracked(&mut block, &value, &mut tracked);
+                        block.push_str(&format!("</{dsml} parameter>"));
+                    }
+                    block.push_str(&format!("\n</{dsml} invoke>"));
+                }
+                block.push_str(&format!("\n</{dsml} calls>"));
+            }
+            _ => continue,
+        }
+        if block_end < message_start || block_end < block.len() {
+            continue;
+        }
+        let block_start = block_end - block.len();
+        if rendered.prompt[block_start..block_end] != block {
+            continue;
+        }
+        for tracked_range in tracked {
+            let segment = &block[tracked_range.clone()];
+            for token in GROUNDING {
+                let marker = token.default_str();
+                for (offset, _) in segment.match_indices(marker) {
+                    let start = block_start + tracked_range.start + offset;
+                    let range = start..start + marker.len();
+                    let overlaps = rendered
+                        .special_ranges
                         .iter()
-                        .any(|existing: &std::ops::Range<usize>| {
-                            existing.start < range.end && range.start < existing.end
-                        });
-                if !overlaps {
-                    additions.push(range);
+                        .any(|existing| existing.start < range.end && range.start < existing.end)
+                        || additions
+                            .iter()
+                            .any(|existing: &std::ops::Range<usize>| {
+                                existing.start < range.end && range.start < existing.end
+                            });
+                    if !overlaps {
+                        additions.push(range);
+                    }
                 }
             }
         }
@@ -470,7 +598,6 @@ fn extend_tool_call_argument_grounding(
         rendered.special_ranges.sort_by_key(|range| range.start);
     }
 }
-
 pub(super) fn render(
     frontend: &Frontend,
     messages: &[Json],
@@ -493,7 +620,7 @@ pub(super) fn render_with_prefix(
         &conversation,
         reasoning_effort_score,
     )?;
-    extend_tool_call_argument_grounding(&mut rendered);
+    extend_tool_call_argument_grounding(frontend.prompt_encoder, &conversation, &mut rendered);
     let image_sources = rendered
         .image_sources
         .into_iter()

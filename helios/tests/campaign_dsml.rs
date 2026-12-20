@@ -147,9 +147,12 @@ fn block_tags(spaced: bool) -> (&'static str, &'static str) {
 }
 
 #[cfg(feature = "frontend")]
-fn t043_frontend(grounding_tokens: &[&str]) -> flare_helios::frontend::Frontend {
+fn t043_frontend(
+    encoder: flare_helios::frontend::PromptEncoder,
+    grounding_tokens: &[&str],
+) -> flare_helios::frontend::Frontend {
     use flare_helios::frontend::{
-        Asset, Frontend, FrontendAssets, FrontendSettings, PromptEncoder, TokenizerSettings,
+        Asset, Frontend, FrontendAssets, FrontendSettings, TokenizerSettings,
     };
     use sha2::{Digest, Sha256};
     use tokenizers::{AddedToken, Tokenizer};
@@ -187,7 +190,7 @@ fn t043_frontend(grounding_tokens: &[&str]) -> flare_helios::frontend::Frontend 
     let settings: FrontendSettings = serde_json::from_value(json!({
         "tokenizer": {},
         "eos_token_ids": [],
-        "prompt_encoder": i32::from(PromptEncoder::DeepseekV41),
+        "prompt_encoder": i32::from(encoder),
         "image_placeholder_token_id": null,
         "template_encoding": 0
     }))
@@ -209,6 +212,19 @@ fn t043_frontend(grounding_tokens: &[&str]) -> flare_helios::frontend::Frontend 
     frontend.unwrap()
 }
 
+#[cfg(feature = "frontend")]
+fn grounding_id_count(
+    frontend: &flare_helios::frontend::Frontend,
+    prompt: &flare_helios::frontend::RenderedPrompt,
+    marker: &str,
+) -> usize {
+    let id = frontend
+        .tokenizer()
+        .token_to_id(marker)
+        .unwrap_or_else(|| panic!("synthetic tokenizer lacks {marker}"));
+    prompt.token_ids.iter().filter(|&&t| t == id).count()
+}
+
 #[test]
 fn t043_replayed_tool_call_arguments_preserve_grounding_token_ids() {
     use flare_helios::frontend::PromptEncoder;
@@ -223,8 +239,6 @@ fn t043_replayed_tool_call_arguments_preserve_grounding_token_ids() {
         "<｜polygon｜>",
         "<｜/polygon｜>",
     ];
-    let frontend = t043_frontend(&grounding);
-
     let arguments = json!({
         "<｜ref｜>item<｜/ref｜>": "<｜box｜>target<｜/box｜>",
         "nested": {
@@ -247,32 +261,88 @@ fn t043_replayed_tool_call_arguments_preserve_grounding_token_ids() {
         json!({"role": "user", "content": "Continue."}),
     ];
     let options = json!({"enable_thinking": false});
-    let prompt = frontend
-        .render_chat(&messages, options.as_object().unwrap())
-        .unwrap();
+    for encoder in [PromptEncoder::DeepseekV4, PromptEncoder::DeepseekV41] {
+        let frontend = t043_frontend(encoder, &grounding);
+        let prompt = frontend
+            .render_chat(&messages, options.as_object().unwrap())
+            .unwrap();
 
-    // Every grounding marker is present in the rendered DSML argument text.
-    assert!(prompt.text.contains("name=\"<｜ref｜>item<｜/ref｜>\""));
-    assert!(prompt.text.contains("string=\"true\"><｜box｜>target<｜/box｜>"));
+        // Every grounding marker is present in the rendered DSML argument text.
+        assert!(prompt.text.contains("name=\"<｜ref｜>item<｜/ref｜>\""));
+        assert!(prompt.text.contains("string=\"true\"><｜box｜>target<｜/box｜>"));
 
-    // The rendered special token IDs, not plain BPE/character IDs, must carry
-    // each marker in the replayed tool-call arguments (PR #3/#4, vLLM #74951).
-    // Each grounding marker appears once across the argument keys and values.
-    for marker in grounding {
-        let id = frontend
-            .tokenizer()
-            .token_to_id(marker)
-            .unwrap_or_else(|| panic!("synthetic tokenizer lacks {marker}"));
-        let count = prompt.token_ids.iter().filter(|&&t| t == id).count();
-        assert_eq!(
-            count, 1,
-            "grounding marker {marker} (id {id}) appears {count} times in encoded tool arguments; \
-             rendered prompt snippet: {:?}",
-            prompt.text
-        );
+        // The rendered special token IDs, not plain BPE/character IDs, must carry
+        // each marker in the replayed tool-call arguments (PR #3/#4, vLLM #74951).
+        // Each grounding marker appears once across the argument keys and values.
+        for marker in grounding {
+            assert_eq!(
+                grounding_id_count(&frontend, &prompt, marker),
+                1,
+                "{encoder:?}: grounding marker {marker} must appear once in encoded tool arguments; \
+                 rendered prompt snippet: {:?}",
+                prompt.text
+            );
+        }
+        assert_eq!(frontend.prompt_encoder(), encoder);
     }
-    // The configured encoder really is the V4.1 official encoder.
-    assert_eq!(frontend.prompt_encoder(), PromptEncoder::DeepseekV41);
+}
+
+#[test]
+fn t043b_grounding_matching_is_limited_to_replayed_tool_arguments() {
+    use flare_helios::frontend::PromptEncoder;
+
+    let grounding = [
+        "<｜ref｜>",
+        "<｜/ref｜>",
+        "<｜box｜>",
+        "<｜/box｜>",
+        "<｜point｜>",
+        "<｜/point｜>",
+        "<｜polygon｜>",
+        "<｜/polygon｜>",
+    ];
+    let arguments = json!({
+        "<｜point｜>key": "value<｜/point｜>",
+        "plain": "ok"
+    })
+    .to_string();
+    let messages = [
+        json!({"role": "user", "content": "User prose has <｜ref｜> literally."}),
+        json!({
+            "role": "assistant",
+            "content": "Assistant <｜/ref｜> prose.",
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "fn_<｜box｜>", "arguments": arguments}
+            }]
+        }),
+        json!({"role": "tool", "tool_call_id": "call_1", "content": "Tool ignores <｜polygon｜> result."}),
+    ];
+    let options = json!({"enable_thinking": false});
+    for encoder in [PromptEncoder::DeepseekV4, PromptEncoder::DeepseekV41] {
+        let frontend = t043_frontend(encoder, &grounding);
+        let prompt = frontend
+            .render_chat(&messages, options.as_object().unwrap())
+            .unwrap();
+        // Dependency rendering still marks grounding tokens in assistant prose.
+        assert_eq!(grounding_id_count(&frontend, &prompt, "<｜/ref｜>"), 1);
+        // Only replayed argument keys and values gain special-token marking.
+        assert_eq!(grounding_id_count(&frontend, &prompt, "<｜point｜>"), 1);
+        assert_eq!(grounding_id_count(&frontend, &prompt, "<｜/point｜>"), 1);
+        for (label, marker) in [
+            ("user text", "<｜ref｜>"),
+            ("function name", "<｜/box｜>"),
+            ("tool result", "<｜polygon｜>"),
+        ] {
+            assert_eq!(
+                grounding_id_count(&frontend, &prompt, marker),
+                0,
+                "{encoder:?}: {label} marker {marker} must remain plain text: {:?}",
+                prompt.text
+            );
+        }
+    }
 }
 
 #[test]
