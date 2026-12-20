@@ -1177,3 +1177,80 @@ def test_reconcile_selections_preserves_name_fallback_for_uneven_tails(tmp_path)
         tmp_path,
         "gloo_reconcile_uneven_tail_store",
     )
+
+
+def _gloo_reconcile_aliased_uneven_tail_worker(rank, store_path, queue):
+    from datetime import timedelta
+    import torch.distributed as dist
+
+    dist.init_process_group("gloo", init_method=f"file://{store_path}", rank=rank, world_size=3,
+                            timeout=timedelta(seconds=30))
+    try:
+        coordinator = CollectivePreparation(dist.group.WORLD)
+
+        def assert_agreement_rejects(entries, context):
+            try:
+                coordinator.agree_selections(entries)
+            except RuntimeError as exc:
+                assert "kernel selections differ" in str(exc), (context, str(exc))
+            else:
+                raise AssertionError(f"agree_selections must reject divergent selections: {context}")
+
+        # Aliased non-rotated uneven tails: two declaration-equivalent names on each rank,
+        # with one rank carrying a unique declaration and the others sharing one. Rank-zero
+        # request-name fallback must govern every alias at every unique-rank placement and
+        # in either input order, and agreement must reject stale pre-adoption selections.
+        for unique_rank in (0, 1, 2):
+            for order in ("xy", "yx"):
+                for forced in (False, True):
+                    sizes = [32, 32, 32]
+                    sizes[unique_rank] = 99
+                    original = {"x": (1, 2, 2)[rank], "y": (1, 2, 2)[rank]}
+                    if forced:
+                        if rank == 1:
+                            original["y"] = 3
+                        elif rank == 2:
+                            original["x"] = 3
+                    reqs = {}
+                    for name in ("x", "y"):
+                        req = request(name, sizes[rank])
+                        _set_plan_config(req.plan, original[name])
+                        reqs[name] = req
+                    ordered = tuple(reqs[name] for name in order)
+                    context = f"rank {rank} unique_rank={unique_rank} order={order} forced={forced}"
+                    assert_agreement_rejects(
+                        _selection_entries(ordered), f"{context} pre-reconcile"
+                    )
+                    changes, changed = coordinator.reconcile_selections(ordered)
+                    # Reconciliation publishes agreement metadata before callers adopt the
+                    # new selections. Stale rows must still be rejected at this point, even
+                    # when rank zero carries the unique declaration and the shared cohort
+                    # internally agrees on a different configuration.
+                    assert_agreement_rejects(
+                        _selection_entries(ordered), f"{context} pre-adoption"
+                    )
+                    effective = _effective_after_b12x_alias_expansion(
+                        ordered, changes, changed, original
+                    )
+                    assert effective == {"x": 1, "y": 1}, (
+                        f"{context}: effective={effective} expected={{'x': 1, 'y': 1}}"
+                    )
+                    for name in ("x", "y"):
+                        _set_plan_config(reqs[name].plan, effective[name])
+                    assert coordinator.reconcile_selections(ordered) == ({}, False), context
+                    coordinator.agree_selections(_selection_entries(ordered))
+        queue.put((rank, "ok"))
+    except BaseException as exc:
+        queue.put((rank, repr(exc)))
+        raise
+    finally:
+        dist.destroy_process_group()
+
+
+def test_reconcile_selections_preserves_name_fallback_for_aliased_uneven_tails(tmp_path):
+    _run_gloo_workers(
+        _gloo_reconcile_aliased_uneven_tail_worker,
+        3,
+        tmp_path,
+        "gloo_reconcile_aliased_uneven_tail_store",
+    )

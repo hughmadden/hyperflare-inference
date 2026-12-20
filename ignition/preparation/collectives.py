@@ -441,10 +441,18 @@ class CollectivePreparation:
                     if root[name] != gathered[index][name]:
                         differing.add(name)
                 continue
+            if all(cohorts[index][2] for index in present):
+                # Name-fallback components (ordinary uneven tails, including aliased
+                # ones) must agree on every rank, even when only rank zero carries a
+                # unique declaration and the shared declaration cohort matches itself.
+                root = gathered[present[0]]
+                if any(root[name] != gathered[index][name] for index in present[1:]):
+                    cohort_differing.add(name)
+                continue
             position_set = set(positions)
             checked_sigs = set()
             for index in present:
-                sig, _ = cohorts[index]
+                sig, _, _ = cohorts[index]
                 if sig in checked_sigs:
                     continue
                 checked_sigs.add(sig)
@@ -644,17 +652,28 @@ class CollectivePreparation:
         for index in range(len(records)):
             components.setdefault(find(index), []).append(index)
         component_targets = {}
+        component_name_fallback = {}
         for root, indices in components.items():
             ordered = sorted(indices, key=lambda index: records[index]["order"])
             component_names = {records[index]["name_key"] for index in ordered}
-            if len(component_names) == 1:
-                only_name = next(iter(component_names))
-                if uses_chosen_name(only_name):
-                    # Ordinary uneven tails (and any single-name component) reconcile by
-                    # rank-zero request name, even when a shared declaration has only a
-                    # higher rank as representative.
-                    component_targets[root] = chosen_name[only_name]
-                    continue
+            chosen_targets = {
+                name: chosen_name[name] for name in component_names
+                if uses_chosen_name(name)
+            }
+            # Ordinary uneven tails reconcile by rank-zero request name across every
+            # alias and declaration cohort, as long as all component names use name
+            # fallback and their representatives agree on the selected payload. This
+            # preserves rank-zero determinism for non-rotated aliases while rotated
+            # multi-name components (whose names include declaration-only cohorts)
+            # remain declaration anchored.
+            if len(chosen_targets) == len(component_names) and len(
+                {target[0] for target in chosen_targets.values()}
+            ) == 1:
+                component_targets[root] = chosen_targets[
+                    records[ordered[0]]["name_key"]
+                ]
+                component_name_fallback[root] = True
+                continue
             anchored = [
                 index for index in ordered
                 if records[index]["decl_key"] in common_decl
@@ -674,6 +693,7 @@ class CollectivePreparation:
                     first = ordered[0]
                     target = (records[first]["payload"], records[first]["config"])
             component_targets[root] = target
+            component_name_fallback[root] = False
 
         changed = any(
             record["payload"] != component_targets[find(index)][0]
@@ -707,27 +727,48 @@ class CollectivePreparation:
             configs[plan] = config
 
         # Publish declaration-cohort metadata only after conflict checks succeed.
+        record_fallback = {}
+        for index in range(len(records)):
+            record_fallback[index] = component_name_fallback[find(index)]
+        record_by_position = {
+            (record["rank_pos"], record["local_idx"]): index
+            for index, record in enumerate(records)
+        }
         rank_request_decls = []
-        for rank_entries in gathered:
+        for rank_pos, rank_entries in enumerate(gathered):
             by_request = {}
-            for decl_key, name_key, request_component, *_ in rank_entries:
+            for local_idx, (decl_key, name_key, request_component, *_rest) in enumerate(rank_entries):
                 _, variant, child_component = name_key
+                record_index = record_by_position[(rank_pos, local_idx)]
                 by_request.setdefault((name_key[0], request_component), []).append(
-                    (variant, child_component, decl_key)
+                    (
+                        variant,
+                        child_component,
+                        decl_key,
+                        record_fallback[record_index],
+                    )
                 )
             rank_request_decls.append({
-                req_key: tuple(sorted(items, key=lambda item: (item[0], item[1], repr(item[2]))))
+                req_key: (
+                    tuple(sorted(
+                        ((variant, child, decl) for variant, child, decl, _ in items),
+                        key=lambda item: (item[0], item[1], repr(item[2])),
+                    )),
+                    all(fallback for *_, fallback in items),
+                )
                 for req_key, items in by_request.items()
             })
         cohorts = {}
         members = {}
         for rank_pos, by_request in enumerate(rank_request_decls):
-            for req_key, decl_sig in by_request.items():
+            for req_key, (decl_sig, name_fallback) in by_request.items():
                 has_unique = any(
                     decl_participants.get(decl_key, 0) <= 1
                     for _, _, decl_key in decl_sig
                 )
-                cohorts.setdefault(req_key, {})[rank_pos] = (decl_sig, has_unique)
+                cohorts.setdefault(req_key, {})[rank_pos] = (
+                    decl_sig, has_unique, name_fallback
+                )
                 members.setdefault(decl_sig, []).append(
                     (rank_pos, req_key[0], req_key[1])
                 )
