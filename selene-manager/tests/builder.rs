@@ -424,6 +424,7 @@ fn multi_host_pool_only_joins_and_restores_across_rank_processes() {
             shard: None,
             integrated: false,
             max_sequence_pages: None,
+            rank_numa_nodes: None,
         },
         &IdentityRegistrar,
     )
@@ -500,6 +501,7 @@ fn multi_host_pool_only_joins_and_restores_across_rank_processes() {
                 shard: Some((1, 2)),
                 integrated: false,
                 max_sequence_pages: None,
+                rank_numa_nodes: None,
             },
             &IdentityRegistrar,
         )
@@ -536,6 +538,7 @@ fn multi_host_pool_only_joins_and_restores_across_rank_processes() {
             shard: Some((0, 2)),
             integrated: false,
             max_sequence_pages: None,
+            rank_numa_nodes: None,
         },
         &IdentityRegistrar,
     )
@@ -702,6 +705,7 @@ fn multi_host_pool_only_join_rejects_mismatched_and_single_process_bindings() {
             shard: None,
             integrated: false,
             max_sequence_pages: None,
+            rank_numa_nodes: None,
         },
         &IdentityRegistrar,
     )
@@ -763,6 +767,7 @@ fn multi_host_pool_only_join_rejects_mismatched_and_single_process_bindings() {
             shard: Some((0, 2)),
             integrated: false,
             max_sequence_pages: None,
+            rank_numa_nodes: None,
         },
         &IdentityRegistrar,
     )
@@ -812,6 +817,7 @@ fn multi_host_pool_only_join_rejects_mismatched_and_single_process_bindings() {
             shard: Some((0, 2)),
             integrated: false,
             max_sequence_pages: None,
+            rank_numa_nodes: None,
         },
         &IdentityRegistrar,
     )

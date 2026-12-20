@@ -209,7 +209,13 @@ impl PrefixCacheOffload {
         let split = !disk && self.pool.is_none() && self.compression == KvCompression::Off;
         let slab_total = pinned + intake;
         let mapped = mapped_slab_bytes(slab_total, ranks.max(1), split);
-        let hugetlb_fits = slab_fits_hugetlb_2mb(slab_total, ranks.max(1), split);
+        let hugetlb_fits = slab_fits_hugetlb_2mb(
+            layout,
+            slab_total,
+            ranks.max(1),
+            split,
+            inputs.rank_numa_nodes.as_deref(),
+        );
         // All tiers share the rank worker and its codec workspace. Pool regions
         // and remote data staging are budgeted separately at startup.
         let device = if capture.is_some() || memory != 0 || disk || self.pool.is_some() {
@@ -261,10 +267,17 @@ fn slab_page_table_bytes(mapped: u64, hugetlb_fits: bool) -> u64 {
 
 /// Whether a host prefix slab of `total_bytes` fits cleanly into currently free 2 MiB
 /// hugepages without falling back to 4 KiB mappings.
-fn hugetlb_fits_slab_budget(
+///
+/// Placement demand is charged to the nodes that actually back it: rank-split
+/// parts use each rank's real layout share and device NUMA affinity, while a
+/// shared mapping or a rank without affinity interleaves its pages round-robin
+/// (with remainder pages on the earliest allowed nodes) across the allowed
+/// nodes. Each node's shortfall above local free bytes draws from the single
+/// shared overcommit allowance.
+fn hugetlb_fits_slab_placement(
     total_bytes: u64,
-    ranks: usize,
-    split: bool,
+    split_parts: Option<&[u64]>,
+    rank_numa_nodes: Option<&[Option<u32>]>,
     budget: &flare_eos::Hugetlb2mbBudget,
 ) -> bool {
     const HUGETLB_2MB_U64: u64 = flare_eos::HUGETLB_2MB as u64;
@@ -273,46 +286,92 @@ fn hugetlb_fits_slab_budget(
     }
     let nodes = &budget.per_node_available_bytes;
     let local_nodes = &budget.per_node_local_bytes;
-    if nodes.is_empty() || nodes.len() != local_nodes.len() {
+    if nodes.is_empty()
+        || nodes.len() != local_nodes.len()
+        || nodes.len() != budget.node_ids.len()
+    {
         return false;
     }
-    let node_needs: Vec<u64> = if split && ranks > 1 {
-        let per_rank = total_bytes.div_ceil(ranks as u64);
-        let Some(per_rank_rounded) = per_rank.checked_next_multiple_of(HUGETLB_2MB_U64) else {
-            return false;
-        };
-        let Some(all_ranks_rounded) = per_rank_rounded.checked_mul(ranks as u64) else {
-            return false;
-        };
-        if budget.total_available_bytes < all_ranks_rounded {
+    let add_interleaved = |node_needs: &mut [u64], rounded: u64| -> bool {
+        let pages = rounded / HUGETLB_2MB_U64;
+        let count = node_needs.len() as u64;
+        let base = pages / count;
+        let remainder = pages % count;
+        for (index, need) in node_needs.iter_mut().enumerate() {
+            let share_pages = base + u64::from((index as u64) < remainder);
+            let Some(share) = share_pages.checked_mul(HUGETLB_2MB_U64) else {
+                return false;
+            };
+            let Some(next) = need.checked_add(share) else {
+                return false;
+            };
+            *need = next;
+        }
+        true
+    };
+    let mut node_needs = vec![0u64; nodes.len()];
+    if let Some(parts) = split_parts {
+        if parts.is_empty()
+            || rank_numa_nodes.is_some_and(|rank_nodes| rank_nodes.len() != parts.len())
+        {
             return false;
         }
-        let ranks_per_node = (ranks as u64).div_ceil(nodes.len() as u64);
-        let Some(node_need) = per_rank_rounded.checked_mul(ranks_per_node) else {
+        let mut total_demand = 0u64;
+        for (rank, &raw_part) in parts.iter().enumerate() {
+            if raw_part == 0 {
+                return false;
+            }
+            let Some(rounded) = raw_part.checked_next_multiple_of(HUGETLB_2MB_U64) else {
+                return false;
+            };
+            let Some(next_total) = total_demand.checked_add(rounded) else {
+                return false;
+            };
+            total_demand = next_total;
+            let node = rank_numa_nodes.and_then(|rank_nodes| rank_nodes[rank]);
+            match node.and_then(|node_id| {
+                budget
+                    .node_ids
+                    .iter()
+                    .position(|&allowed| allowed == node_id)
+            }) {
+                Some(index) => {
+                    let Some(next) = node_needs[index].checked_add(rounded) else {
+                        return false;
+                    };
+                    node_needs[index] = next;
+                }
+                None => {
+                    // A rank without NUMA affinity, or whose affinity is outside
+                    // the allowed set, maps with `MPOL_INTERLEAVE` across nodes.
+                    if !add_interleaved(&mut node_needs, rounded) {
+                        return false;
+                    }
+                }
+            }
+        }
+        if budget.total_available_bytes < total_demand {
             return false;
-        };
-        vec![node_need; nodes.len()]
+        }
     } else {
-        let Some(rounded) = total_bytes.checked_next_multiple_of(HUGETLB_2MB_U64) else {
-            return false;
-        };
         // A non-split store allocates one process-local mapping and registers it
         // once for every rank context; each device maps that same slab, which is
         // charged separately in `mapped_slab_bytes`. The hugepage fit therefore
         // needs one physical rounded slab, interleaved across the allowed nodes.
-        if budget.total_available_bytes < rounded {
-            return false;
-        }
-        // `MPOL_INTERLEAVE` distributes this single mapping's pages across
-        // every allowed node, so each node must back its rounded page share.
-        let pages = rounded / HUGETLB_2MB_U64;
-        let share_pages = pages.div_ceil(nodes.len() as u64);
-        let Some(node_need) = share_pages.checked_mul(HUGETLB_2MB_U64) else {
+        let Some(rounded) = total_bytes.checked_next_multiple_of(HUGETLB_2MB_U64) else {
             return false;
         };
-        vec![node_need; nodes.len()]
-    };
-    if nodes.iter().zip(&node_needs).any(|(&available, &need)| available < need) {
+        if budget.total_available_bytes < rounded
+            || !add_interleaved(&mut node_needs, rounded)
+        {
+            return false;
+        }
+    }
+    if nodes
+        .iter()
+        .zip(&node_needs)
+        .any(|(&available, &need)| available < need)
+    {
         return false;
     }
     // Every deficient node draws its shortfall from the one shared overcommit
@@ -327,9 +386,80 @@ fn hugetlb_fits_slab_budget(
     shortfall <= budget.shared_overcommit_bytes
 }
 
+/// Per-rank unrounded allocation bytes for a rank-split slab. Each rank part is
+/// `page_share * slot_count`, matching `SlabPool::try_sized_by_rank`. Synthetic
+/// callers with a different rank count fall back to equal parts.
+fn split_rank_slab_bytes(layout: &Layout, total_bytes: u64, ranks: usize) -> Option<Vec<u64>> {
+    if ranks == 0 {
+        return None;
+    }
+    if ranks != layout.ranks.len() {
+        let per_rank = total_bytes.div_ceil(ranks as u64);
+        return Some(vec![per_rank; ranks]);
+    }
+    let slots = total_bytes / layout.page_record_bytes;
+    if slots == 0 {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(ranks);
+    for rank in 0..ranks {
+        parts.push(layout.page_share(rank).checked_mul(slots as u64)?);
+    }
+    Some(parts)
+}
+
+/// Pure placement check for a slab described by layout shares and rank NUMA
+/// affinity. Production planning supplies the full budget snapshot and the
+/// actual device node per rank.
+fn hugetlb_fits_slab_budget_with_layout(
+    layout: &Layout,
+    total_bytes: u64,
+    ranks: usize,
+    split: bool,
+    rank_numa_nodes: Option<&[Option<u32>]>,
+    budget: &flare_eos::Hugetlb2mbBudget,
+) -> bool {
+    if total_bytes == 0 {
+        return false;
+    }
+    let parts = if split {
+        let Some(parts) = split_rank_slab_bytes(layout, total_bytes, ranks) else {
+            return false;
+        };
+        Some(parts)
+    } else {
+        None
+    };
+    hugetlb_fits_slab_placement(
+        total_bytes,
+        parts.as_deref(),
+        rank_numa_nodes,
+        budget,
+    )
+}
+
+/// Equal-share placement wrapper kept for reproducible arithmetic checks.
+#[cfg_attr(not(test), allow(dead_code))]
+fn hugetlb_fits_slab_budget(
+    total_bytes: u64,
+    ranks: usize,
+    split: bool,
+    budget: &flare_eos::Hugetlb2mbBudget,
+) -> bool {
+    if total_bytes == 0 || ranks == 0 {
+        return false;
+    }
+    let parts = split.then(|| {
+        let per_rank = total_bytes.div_ceil(ranks as u64);
+        vec![per_rank; ranks]
+    });
+    hugetlb_fits_slab_placement(total_bytes, parts.as_deref(), None, budget)
+}
+
 /// Legacy placement-budget wrapper for callers that supply per-node available
 /// bytes directly. Production planning supplies the full snapshot through
-/// [`hugetlb_fits_slab_budget`], including local bytes and shared overcommit.
+/// [`hugetlb_fits_slab_budget_with_layout`], including local bytes, shared
+/// overcommit, layout rank shares and device NUMA topology.
 #[cfg_attr(not(test), allow(dead_code))]
 fn hugetlb_fits_slab_counts(
     total_bytes: u64,
@@ -349,14 +479,28 @@ fn hugetlb_fits_slab_counts(
     }
     let budget = flare_eos::Hugetlb2mbBudget {
         total_available_bytes,
+        node_ids: (0..per_node_available_bytes.len() as u32).collect(),
         per_node_available_bytes: per_node_available_bytes.to_vec(),
         per_node_local_bytes: per_node_available_bytes.to_vec(),
         shared_overcommit_bytes: 0,
     };
-    hugetlb_fits_slab_budget(total_bytes, ranks, split, &budget)
+    if total_bytes == 0 || ranks == 0 {
+        return false;
+    }
+    let parts = split.then(|| {
+        let per_rank = total_bytes.div_ceil(ranks as u64);
+        vec![per_rank; ranks]
+    });
+    hugetlb_fits_slab_placement(total_bytes, parts.as_deref(), None, &budget)
 }
 
-fn slab_fits_hugetlb_2mb(total_bytes: u64, ranks: usize, split: bool) -> bool {
+fn slab_fits_hugetlb_2mb(
+    layout: &Layout,
+    total_bytes: u64,
+    ranks: usize,
+    split: bool,
+    rank_numa_nodes: Option<&[Option<u32>]>,
+) -> bool {
     if !flare_eos::host_hugetlb_enabled() {
         return false;
     }
@@ -368,7 +512,14 @@ fn slab_fits_hugetlb_2mb(total_bytes: u64, ranks: usize, split: bool) -> bool {
     let Some(budget) = flare_eos::available_hugetlb_2mb_budget() else {
         return false;
     };
-    hugetlb_fits_slab_budget(total_bytes, ranks, split, &budget)
+    hugetlb_fits_slab_budget_with_layout(
+        layout,
+        total_bytes,
+        ranks,
+        split,
+        rank_numa_nodes,
+        &budget,
+    )
 }
 
 /// Slots for two publication bursts and two streaming windows (the non-borrowable
@@ -480,7 +631,7 @@ pub struct Resolved {
 }
 
 /// Runtime sizing and topology inputs for [`prepare_with_inputs`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct PrepareInputs {
     /// Maximum concurrent active sequences (`max_active`) for intake row sizing.
     pub max_active: usize,
@@ -495,6 +646,10 @@ pub struct PrepareInputs {
     /// When `Some(limit)`, `headroom_inner` bounds `pool_only()`'s capture chain to
     /// `local_pages.min(limit.get())` because no single sequence chain exceeds `limit` pages.
     pub max_sequence_pages: Option<NonZeroU64>,
+    /// Actual host NUMA node for each rank's split mapping, in rank order.
+    /// `None` per rank means that rank interleaves across allowed nodes; `None`
+    /// for the whole vector leaves legacy even-distribution planning.
+    pub rank_numa_nodes: Option<Vec<Option<u32>>>,
 }
 
 /// Elapsed durations for host prefix-cache startup sub-steps.
@@ -836,6 +991,14 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
     mut on_step: impl FnMut(&str),
     scan_observer: Option<std::sync::Arc<dyn ScanObserver>>,
 ) -> Result<Preparation> {
+    let headroom_inputs = PrepareInputs {
+        max_active: inputs.max_active,
+        input_staging: inputs.input_staging,
+        shard: inputs.shard,
+        integrated: inputs.integrated,
+        max_sequence_pages: inputs.max_sequence_pages,
+        rank_numa_nodes: inputs.rank_numa_nodes.clone(),
+    };
     let PrepareInputs {
         max_active,
         input_staging,
@@ -920,7 +1083,7 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
         let (_, host) = effective.headroom_inner(
             contexts.len(),
             &layout,
-            inputs,
+            headroom_inputs,
             local_pages,
             host_budget,
         )?;

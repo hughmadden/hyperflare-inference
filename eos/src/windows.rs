@@ -313,6 +313,7 @@ pub fn hugetlb_2mb_budget_from_node_free_pages(
         .collect();
     crate::Hugetlb2mbBudget {
         total_available_bytes,
+        node_ids: (0..node_free_pages.len() as u32).collect(),
         per_node_available_bytes,
         per_node_local_bytes,
         shared_overcommit_bytes: shared_overcommit_pages.saturating_mul(page_bytes),

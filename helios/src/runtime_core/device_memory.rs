@@ -26,6 +26,9 @@ pub struct DeviceCapability {
     /// fast path where NVML does not expose SM count without initializing CUDA.
     #[serde(default)]
     pub multi_processor_count: Option<u32>,
+    /// Host NUMA node closest to this device, or `None` when unknown or not applicable.
+    #[serde(default)]
+    pub host_numa_node: Option<u32>,
 }
 
 fn nvml_error(operation: &str, status: c_int) -> crate::Error {
@@ -182,6 +185,10 @@ impl NativeResources {
                         .min(super::memory::commit_available()?)
                 }
             };
+            let mut host_numa_node: c_int = -1;
+            let numa_status = (driver.device_attribute)(&mut host_numa_node, 134, device);
+            let host_numa_node =
+                (numa_status == 0 && host_numa_node >= 0).then_some(host_numa_node as u32);
             Ok(DeviceCapability {
                 architecture: [major, minor],
                 integrated: integrated != 0,
@@ -190,6 +197,7 @@ impl NativeResources {
                     total: total as u64,
                 },
                 multi_processor_count: Some(sms.max(0) as u32),
+                host_numa_node,
             })
         }
     }
@@ -347,6 +355,27 @@ fn nvml_indices_match_cuda_order(
     })
 }
 
+#[cfg(target_os = "linux")]
+fn pci_host_numa_node(bus_id: &str) -> Option<u32> {
+    let trimmed = bus_id.trim();
+    let parts: Vec<_> = trimmed.split(':').collect();
+    let normalized = match parts.as_slice() {
+        [domain, bus, device] if domain.len() > 4 => {
+            format!("{}:{}:{}", &domain[domain.len() - 4..], bus, device)
+        }
+        _ => trimmed.to_owned(),
+    };
+    let text = std::fs::read_to_string(format!("/sys/bus/pci/devices/{normalized}/numa_node"))
+        .ok()?;
+    let node: i32 = text.trim().parse().ok()?;
+    (node >= 0).then_some(node as u32)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pci_host_numa_node(_bus_id: &str) -> Option<u32> {
+    None
+}
+
 fn nvml_device_capability(
     nvml: &Nvml,
     handle: NvmlDevice,
@@ -377,6 +406,7 @@ fn nvml_device_capability(
             total: memory.total,
         },
         multi_processor_count: None,
+        host_numa_node: pci_host_numa_node(&pci.bus_id_lossy()),
     };
     Some((identity, capability))
 }

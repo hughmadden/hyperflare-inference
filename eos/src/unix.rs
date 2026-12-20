@@ -524,15 +524,17 @@ pub fn available_hugetlb_2mb_budget() -> Option<crate::Hugetlb2mbBudget> {
             return None;
         }
         let mut free_pages = Vec::with_capacity(nodes.len());
-        for node in nodes {
+        for &node in &nodes {
             free_pages.push(free_hugetlb_2mb_bytes_on_node(node)? / HUGETLB_2MB as u64);
         }
-        Some(hugetlb_2mb_budget_from_node_free_pages(
+        let mut budget = hugetlb_2mb_budget_from_node_free_pages(
             &free_pages,
             counters.reserved_pages,
             counters.overcommit_pages,
             counters.surplus_pages,
-        ))
+        );
+        budget.node_ids = nodes;
+        Some(budget)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -584,6 +586,7 @@ pub fn hugetlb_2mb_budget_from_node_free_pages(
         .collect();
     crate::Hugetlb2mbBudget {
         total_available_bytes,
+        node_ids: (0..node_free_pages.len() as u32).collect(),
         per_node_available_bytes,
         per_node_local_bytes,
         shared_overcommit_bytes: shared_overcommit_pages.saturating_mul(page_bytes),

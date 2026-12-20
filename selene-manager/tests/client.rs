@@ -3254,6 +3254,7 @@ fn offload_startup_and_restore_cover_every_tier_combination() {
                         shard: None,
                         integrated: false,
                         max_sequence_pages: None,
+                        rank_numa_nodes: None,
                     },
                     registrar.as_ref(),
                 )
@@ -3508,6 +3509,7 @@ fn prepared_pool_store_with_geometry(
             shard: None,
             integrated: false,
             max_sequence_pages: None,
+            rank_numa_nodes: None,
         },
         &OkRegistrar,
     )

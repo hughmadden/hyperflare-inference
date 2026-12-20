@@ -833,6 +833,7 @@ impl DeploymentCapabilities {
         execution_rows: u64,
         minimum_pages: u64,
         integrated: bool,
+        rank_numa_nodes: Option<&[Option<u32>]>,
         options: &LoadOptions,
         initial_host_budget: impl FnOnce(u64) -> Result<u64>,
     ) -> Result<PrefixCachePlan> {
@@ -857,6 +858,7 @@ impl DeploymentCapabilities {
                 self.source_window_bytes,
                 shard,
                 integrated,
+                rank_numa_nodes,
                 max_seq_pages,
                 minimum_pages,
                 initial_host_budget,
@@ -925,6 +927,7 @@ impl DeploymentCapabilities {
             self.source_window_bytes,
             shard,
             integrated,
+            rank_numa_nodes,
             max_seq_pages,
             minimum_pages,
             initial_host_budget,
@@ -1572,6 +1575,11 @@ fn check_deployment_feasibility(
             });
         }
     }
+    let rank_numa_nodes: Vec<Option<u32>> = selected_ranks
+        .iter()
+        .zip(devices.iter())
+        .map(|(_, dev)| dev.host_numa_node)
+        .collect();
     let headroom = cap.serving_headroom_bytes();
     let discrete_ranks = devices
         .iter()
@@ -1710,6 +1718,7 @@ fn check_deployment_feasibility(
             integrated_execution_rows,
             integrated_minimum_pages,
             true,
+            Some(&rank_numa_nodes),
             options,
             |future| {
                 Ok(integrated_offload_host_budget(
@@ -1888,6 +1897,7 @@ fn check_deployment_feasibility(
         discrete_execution_rows,
         discrete_minimum_pages,
         false,
+        Some(&rank_numa_nodes),
         options,
         |future| {
             Ok(if host_ram.total > 0 {
@@ -2475,6 +2485,7 @@ mod tests {
                 total: total_gib * GIB,
             },
             multi_processor_count: Some(188),
+            host_numa_node: None,
         }
     }
 
@@ -2761,6 +2772,7 @@ mod tests {
                 total: 128 * GIB,
             },
             multi_processor_count: Some(48),
+            host_numa_node: None,
         };
         // 110 GiB fixed + reserve + min KV > 112 GiB free unified DRAM -> falls back to pooled.
         let chosen = select_deployment(
@@ -3037,6 +3049,7 @@ mod tests {
                 total: 128 * GIB,
             },
             multi_processor_count: Some(48),
+            host_numa_node: None,
         };
 
         // `--pool-vram 100M` below Sizing.minimum (338 MiB) must reject on integrated GPUs too.
@@ -3202,6 +3215,7 @@ mod tests {
                 total: 128 * GIB,
             },
             multi_processor_count: Some(48),
+            host_numa_node: None,
         };
         let spark_res = select_cluster_deployment(
             &[res_spark.clone(), pool_spark.clone()],
@@ -3315,6 +3329,7 @@ mod tests {
                 total: 128 * GIB,
             },
             multi_processor_count: Some(48),
+            host_numa_node: None,
         };
         let mut spark_pooled = qwen38_pooled(2);
         spark_pooled.architecture = [12, 1];
@@ -3729,6 +3744,7 @@ mod tests {
                     total: 96 * GIB,
                 },
                 multi_processor_count: Some(188),
+                host_numa_node: None,
             };
             assert_eq!(
                 cap.check_feasibility(&[exact_dev], ram(200 * GIB, 256 * GIB), None, &options)
@@ -3987,6 +4003,7 @@ mod tests {
                 total: 128 * GIB,
             },
             multi_processor_count: Some(48),
+            host_numa_node: None,
         };
         // On 128 GiB DGX Spark (unified DRAM):
         // - Unpartitioned 107 GiB Engram in RAM + 20 GiB weights > 112 GiB free -> infeasible.
@@ -4114,6 +4131,7 @@ mod tests {
                 total: 128 * GIB,
             },
             multi_processor_count: Some(48),
+            host_numa_node: None,
         };
         // Without --prefix-cache-memory, 69 GiB resident fits on 128 GiB DGX Spark.
         let sel_plain = select_deployment(
@@ -4391,6 +4409,7 @@ mod tests {
                 total: 96 * GIB,
             },
             multi_processor_count: Some(188),
+            host_numa_node: None,
         };
         // Non-TMA SM120 fits resident; TMA SM120 routes to pooled.
         assert_eq!(
@@ -4525,6 +4544,7 @@ mod tests {
                 total: 128 * GIB,
             },
             multi_processor_count: Some(48),
+            host_numa_node: None,
         };
         let host = ram(40 * GIB, 128 * GIB);
 
@@ -4574,6 +4594,7 @@ mod tests {
                 total: 32 * GIB,
             },
             multi_processor_count: Some(96),
+            host_numa_node: None,
         };
         let tight_host = ram(1 * GIB, 8 * GIB);
         // Combined VRAM after fixed+headroom (~7.25 GiB) minus 1.25 GiB state_bytes + 1 GiB host
@@ -4831,6 +4852,7 @@ mod tests {
                 total: 8 * GIB,
             },
             multi_processor_count: Some(96),
+            host_numa_node: None,
         };
         let host = ram(200 * GIB, 256 * GIB);
         let opts = LoadOptions {
@@ -4864,6 +4886,7 @@ mod tests {
                 total: 16 * GIB,
             },
             multi_processor_count: Some(96),
+            host_numa_node: None,
         };
         let ok = cap
             .check_feasibility(&[big_dev], host, None, &opts)
@@ -4895,6 +4918,7 @@ mod tests {
                 total: 13 * GIB,
             },
             multi_processor_count: Some(96),
+            host_numa_node: None,
         };
         let tight_res = tight_cap
             .check_feasibility(&[tight_dev], host, None, &opts)

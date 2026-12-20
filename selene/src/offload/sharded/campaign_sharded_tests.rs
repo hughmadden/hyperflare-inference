@@ -119,6 +119,7 @@ fn t028_sharded_recovery_rejects_unreadable_agreed_v4_checkpoint_without_local_u
                 shard: Some((rank, 2)),
                 integrated: false,
                 max_sequence_pages: None,
+                rank_numa_nodes: None,
             },
             &IdentityRegistrar,
         )

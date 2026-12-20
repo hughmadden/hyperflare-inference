@@ -144,6 +144,7 @@ mod tests {
                     total: 128 << 30,
                 },
                 multi_processor_count: Some(48),
+                host_numa_node: None,
             }],
             host_ram: Some(MemorySnapshot {
                 free: 112 << 30,

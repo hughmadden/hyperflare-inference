@@ -2151,6 +2151,7 @@ pub(super) fn plan_prefix_cache_overhead(
     source_window: u64,
     shard: Option<(usize, usize)>,
     integrated: bool,
+    rank_numa_nodes: Option<&[Option<u32>]>,
     max_sequence_pages: Option<NonZeroU64>,
     minimum_pages: u64,
     initial_host_budget: impl FnOnce(u64) -> Result<u64>,
@@ -2258,6 +2259,7 @@ pub(super) fn plan_prefix_cache_overhead(
                 shard,
                 integrated,
                 max_sequence_pages,
+                rank_numa_nodes: rank_numa_nodes.map(|nodes| nodes.to_vec()),
             },
             capture.then_some(minimum_pages),
             initial_budget,
@@ -3307,6 +3309,11 @@ impl NativeModel {
         };
         #[cfg(not(feature = "images"))]
         let source_window = 0;
+        let rank_numa_nodes: Vec<Option<u32>> = self
+            .ranks
+            .iter()
+            .map(|rank| crate::numa::device_numa_node(rank.device))
+            .collect();
         let prefix_plan = match plan_prefix_cache_overhead(
             cfg,
             &geometry,
@@ -3316,6 +3323,7 @@ impl NativeModel {
             source_window,
             self.cluster().map(|cluster| (cluster.rank, cluster.world)),
             integrated > 0,
+            Some(&rank_numa_nodes),
             max_sequence_pages,
             minimum_pages,
             &host_budget_for,
@@ -4797,6 +4805,7 @@ mod tests {
             shard: None,
             integrated: true,
             max_sequence_pages: None,
+            rank_numa_nodes: None,
         };
         let disk_only = crate::offload::PrefixCacheOffload {
             memory_bytes: Some(0),
@@ -4812,7 +4821,7 @@ mod tests {
         let initial_disk_budget = integrated_offload_host_budget(gb10, 20 * gib, limit, 0);
         assert_eq!(initial_disk_budget, 80 * gib);
         let (disk_dev, disk_host) = disk_only
-            .headroom_with_inputs_for_budget(1, &layout, inputs, None, initial_disk_budget)
+            .headroom_with_inputs_for_budget(1, &layout, inputs.clone(), None, initial_disk_budget)
             .unwrap();
         assert_eq!(disk_host, bounded);
         let kv_budget =
@@ -4827,7 +4836,7 @@ mod tests {
         };
         let orin_warm_budget = integrated_offload_host_budget(orin8, 4 * gib, None, warm_bytes);
         let (_, warm_host) = warm_and_disk
-            .headroom_with_inputs_for_budget(1, &layout, inputs, None, orin_warm_budget)
+            .headroom_with_inputs_for_budget(1, &layout, inputs.clone(), None, orin_warm_budget)
             .unwrap();
         assert_eq!(warm_host, warm_bytes + bounded);
         let discrete_inputs = crate::offload::PrepareInputs {
@@ -5099,7 +5108,7 @@ mod tests {
         let pages = 128;
         let required = (pages + layout.row_slots() as u64) * layout.page_record_bytes;
         let plan = |budget| plan_prefix_cache_overhead(
-            &cfg, &geometry, 1, 2, 0, 0, None, true, NonZeroU64::new(pages), pages, |_| Ok(budget),
+            &cfg, &geometry, 1, 2, 0, 0, None, true, None, NonZeroU64::new(pages), pages, |_| Ok(budget),
         );
         assert!(matches!(plan(required - 1), Err(crate::Error::Execution(crate::ExecutionError::Capacity(_)))));
         assert!(plan(required).is_ok());

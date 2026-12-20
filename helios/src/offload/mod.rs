@@ -180,11 +180,19 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
     identity: [u8; 32],
     geometry: Vec<CacheGeometry>,
     contexts: Vec<(usize, i32)>,
-    inputs: PrepareInputs,
+    mut inputs: PrepareInputs,
     host_budget: Option<u64>,
     on_step: impl FnMut(&str),
     scan_observer: Option<std::sync::Arc<dyn ScanObserver>>,
 ) -> Result<Preparation> {
+    if inputs.rank_numa_nodes.is_none() {
+        inputs.rank_numa_nodes = Some(
+            contexts
+                .iter()
+                .map(|(_, device)| crate::numa::device_numa_node(*device))
+                .collect(),
+        );
+    }
     Ok(flare_selene::offload::prepare_with_inputs_budget_with_scan_progress(
         options,
         identity,

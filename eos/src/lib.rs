@@ -35,6 +35,8 @@ use std::{fs::File, io};
 pub struct Hugetlb2mbBudget {
     /// Aggregate available bytes across all allowed nodes.
     pub total_available_bytes: u64,
+    /// Logical NUMA node id for each entry in the per-node vectors, in order.
+    pub node_ids: Vec<u32>,
     /// Per-node bytes available for each node's conservative fit check.
     pub per_node_available_bytes: Vec<u64>,
     /// Per-node unreserved local free bytes excluding shared overcommit.
