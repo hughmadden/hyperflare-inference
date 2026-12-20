@@ -709,11 +709,12 @@ impl Incoming {
             .restore_wait
             .outbound_pin_retry_at
             .is_some_and(|deadline| now >= deadline)
+            && matches!(self.blocked, Some(AdmissionBlock::OutboundPins))
         {
-            self.restore_wait.outbound_pin_retry_at = None;
-            if matches!(self.blocked, Some(AdmissionBlock::OutboundPins)) {
-                self.blocked = None;
-            }
+            // Wake the request once so deferral can observe the expired deadline
+            // and admit instead of granting a fresh wait forever. The deadline
+            // itself is cleared only by the deferral decision.
+            self.blocked = None;
         }
     }
 
@@ -1113,6 +1114,11 @@ pub struct SleepReport {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WakeReport {
     pub restored_bytes: u64,
+}
+
+struct PendingCacheReset {
+    reply: mpsc::SyncSender<Result<crate::execution::CacheResetReport>>,
+    started: std::time::Instant,
 }
 
 enum AdminCommand {
@@ -2675,6 +2681,8 @@ struct Worker<'a> {
     outbound_pin_admission_wait: std::time::Duration,
     store_outbound_in_flight: usize,
     offload_background_urgent: bool,
+    /// Non-blocking cache-reset drain in progress, advanced each worker pass.
+    pending_cache_reset: Option<PendingCacheReset>,
 }
 
 fn close_store(store: Option<Box<dyn flare_selene::HostStore>>, shutdown: &mut Shutdown) {
@@ -2759,6 +2767,7 @@ impl<'a> Worker<'a> {
             outbound_pin_admission_wait: DEFAULT_OUTBOUND_PIN_ADMISSION_WAIT,
             store_outbound_in_flight: 0,
             offload_background_urgent: false,
+            pending_cache_reset: None,
         }
     }
 
@@ -3095,6 +3104,7 @@ impl<'a> Worker<'a> {
             }
             progress |= self.publish()?;
             progress |= self.service_store()?;
+            progress |= self.advance_cache_reset()?;
             progress |= self.admit_waiting(Some(executor))?;
             let (step, planned) = self.plan_unified()?;
             progress |= planned;
@@ -3197,33 +3207,50 @@ impl<'a> Worker<'a> {
         Ok(true)
     }
 
-    /// Drain completed outbound host-store transfers for cache reset, polling
-    /// until `outbound_in_flight == 0` or the bounded wait expires. Runs with
-    /// `draining_for_sleep` set so no new publications/deferred stores start.
-    fn drain_outbound_for_cache_reset(&mut self) -> Result<bool> {
-        if self.store.is_none() {
-            return Ok(true);
+    /// Advance a pending cache reset without blocking the worker loop. The
+    /// caller has already polled the host store this pass; when outbound
+    /// transfers (including async compression awaiting Stored) have drained or
+    /// the bounded wait expired, reset the cache and answer the admin request.
+    fn advance_cache_reset(&mut self) -> Result<bool> {
+        let Some(pending) = self.pending_cache_reset.as_ref() else {
+            return Ok(false);
+        };
+        let outbound = self
+            .store
+            .as_ref()
+            .map_or(0, |store| store.stats().outbound_in_flight);
+        let drained = outbound == 0;
+        let timed_out = self.stop.load(Ordering::Acquire)
+            || pending.started.elapsed() >= self.cache_reset_drain_timeout;
+        if !drained && !timed_out {
+            return Ok(false);
         }
-        let started = std::time::Instant::now();
-        loop {
-            self.service_store()?;
-            let Some(store) = self.store.as_ref() else {
-                return Ok(true);
-            };
-            let stats = store.stats();
-            if stats.outbound_in_flight == 0 {
-                return Ok(true);
+        let pending = self.pending_cache_reset.take().unwrap();
+        self.draining_for_sleep = false;
+        let result = self.scheduler.reset_prefix_cache();
+        self.flush_store_evictions();
+        self.update_metrics();
+        match (drained, result) {
+            (true, result) => {
+                let _ = pending.reply.send(result);
             }
-            if self.stop.load(Ordering::Acquire)
-                || started.elapsed() >= self.cache_reset_drain_timeout
-            {
-                return Ok(false);
+            (false, Ok(report)) => {
+                let stats = self.store.as_ref().map(|s| s.stats()).unwrap_or_default();
+                let _ = pending.reply.send(Err(Error::admission(
+                    AdmissionError::Conflict,
+                    format!(
+                        "cache reset could not drain host-cache outbound pins within {:?}: {} outbound transfer(s) in flight, {} checkpoint(s) still resident",
+                        self.cache_reset_drain_timeout,
+                        stats.outbound_in_flight,
+                        report.remaining_checkpoints,
+                    ),
+                )));
             }
-            let remaining = self
-                .cache_reset_drain_timeout
-                .saturating_sub(started.elapsed());
-            thread::sleep(remaining.min(std::time::Duration::from_millis(1)));
+            (false, Err(error)) => {
+                let _ = pending.reply.send(Err(error));
+            }
         }
+        Ok(true)
     }
 
     /// True when admitting `incoming` now would spill a VRAM-fitting request to
@@ -3237,10 +3264,16 @@ impl<'a> Worker<'a> {
             && self.scheduler.device_page_capacity() < self.config.limits.pages;
         if !has_outbound_pins {
             incoming.restore_wait.outbound_pin_retry_at = None;
+            if matches!(incoming.blocked, Some(AdmissionBlock::OutboundPins)) {
+                incoming.blocked = None;
+            }
             return Ok(false);
         }
         if self.scheduler.active_request_count() != 0 {
             incoming.restore_wait.outbound_pin_retry_at = None;
+            if matches!(incoming.blocked, Some(AdmissionBlock::OutboundPins)) {
+                incoming.blocked = None;
+            }
             return Ok(false);
         }
         let spec = incoming.spec(false);
@@ -3258,12 +3291,18 @@ impl<'a> Worker<'a> {
         };
         if demand.tail_pages <= self.scheduler.free_device_page_count() {
             incoming.restore_wait.outbound_pin_retry_at = None;
+            if matches!(incoming.blocked, Some(AdmissionBlock::OutboundPins)) {
+                incoming.blocked = None;
+            }
             return Ok(false);
         }
         let now = std::time::Instant::now();
         if let Some(deadline) = incoming.restore_wait.outbound_pin_retry_at {
             if now >= deadline {
                 incoming.restore_wait.outbound_pin_retry_at = None;
+                if matches!(incoming.blocked, Some(AdmissionBlock::OutboundPins)) {
+                    incoming.blocked = None;
+                }
                 return Ok(false);
             }
         } else {
@@ -3285,43 +3324,31 @@ impl<'a> Worker<'a> {
                     let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
                     return Ok(());
                 }
-                // Poll host-store completions in bounded wait mode (releasing outbound
-                // GPU pins and suppressing new submissions) until transfers drain or
-                // the reset timeout expires. Then reset unpinned cache entries; if
-                // pins could not drain, report the failure honestly instead of
-                // returning a successful reset with pinned checkpoints left behind.
-                let was_draining = self.draining_for_sleep;
-                self.draining_for_sleep = true;
-                let drained = self.drain_outbound_for_cache_reset();
-                self.draining_for_sleep = was_draining;
-                let drained = drained?;
-                let result = self.scheduler.reset_prefix_cache();
-                self.flush_store_evictions();
-                self.update_metrics();
-                match (drained, result) {
-                    (true, result) => {
-                        let _ = reply.send(result);
-                    }
-                    (false, Ok(report)) => {
-                        let stats = self
-                            .store
-                            .as_ref()
-                            .map(|store| store.stats())
-                            .unwrap_or_default();
-                        let _ = reply.send(Err(Error::admission(
-                            AdmissionError::Conflict,
-                            format!(
-                                "cache reset could not drain host-cache outbound pins within {:?}: {} outbound transfer(s) in flight, {} checkpoint(s) still resident",
-                                self.cache_reset_drain_timeout,
-                                stats.outbound_in_flight,
-                                report.remaining_checkpoints,
-                            ),
-                        )));
-                    }
-                    (false, Err(error)) => {
-                        let _ = reply.send(Err(error));
-                    }
+                if self.pending_cache_reset.is_some() {
+                    let _ = reply.send(Err(Error::admission(
+                        AdmissionError::Conflict,
+                        "cache reset is already in progress",
+                    )));
+                    return Ok(());
                 }
+                if self.store.is_none() {
+                    let result = self.scheduler.reset_prefix_cache();
+                    self.flush_store_evictions();
+                    self.update_metrics();
+                    let _ = reply.send(result);
+                    return Ok(());
+                }
+                // Poll host-store completions in bounded drain mode across worker
+                // passes (releasing outbound GPU pins and suppressing new
+                // submissions) instead of sleeping inside the admin handler and
+                // stalling executor polling for concurrent requests.
+                self.draining_for_sleep = true;
+                self.pending_cache_reset = Some(PendingCacheReset {
+                    reply,
+                    started: std::time::Instant::now(),
+                });
+                let _ = self.service_store()?;
+                self.advance_cache_reset()?;
                 Ok(())
             }
             AdminCommand::Sleep {
@@ -3329,6 +3356,13 @@ impl<'a> Worker<'a> {
                 timeout,
                 reply,
             } => {
+                if self.pending_cache_reset.is_some() {
+                    let _ = reply.send(Err(Error::admission(
+                        AdmissionError::Conflict,
+                        "cache reset is in progress",
+                    )));
+                    return Ok(());
+                }
                 let result = self.handle_sleep(executor, level, timeout);
                 let fatal = result
                     .as_ref()
@@ -3347,6 +3381,13 @@ impl<'a> Worker<'a> {
                 }
             }
             AdminCommand::Wake(reply) => {
+                if self.pending_cache_reset.is_some() {
+                    let _ = reply.send(Err(Error::admission(
+                        AdmissionError::Conflict,
+                        "cache reset is in progress",
+                    )));
+                    return Ok(());
+                }
                 let result = self.handle_wake(executor);
                 let fatal = result
                     .as_ref()

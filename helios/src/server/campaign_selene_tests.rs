@@ -379,6 +379,24 @@ fn t020_shutdown_flush_retries_inflight_child_and_descendants_until_parent_lands
     }
 }
 
+/// Drive a non-blocking cache reset to completion the way the worker run loop
+/// does: poll the store, advance the pending reset, and yield between passes.
+fn drive_cache_reset(
+    worker: &mut Worker<'_>,
+    reply_rx: &mpsc::Receiver<Result<crate::execution::CacheResetReport>>,
+) -> Result<crate::execution::CacheResetReport> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(reply) = reply_rx.try_recv() {
+            return reply;
+        }
+        assert!(Instant::now() < deadline, "cache reset did not complete");
+        worker.service_store().unwrap();
+        worker.advance_cache_reset().unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 struct DelayedOutboundStore {
     store_ids: Arc<Mutex<Vec<crate::cache::CheckpointId>>>,
     pending: VecDeque<(Instant, flare_selene::StoreEvent)>,
@@ -501,8 +519,8 @@ fn t022_cache_reset_bounded_drains_delayed_outbound_completion_before_reset() {
             super::super::AdminCommand::CacheReset(reply_tx),
         )
         .unwrap();
+    let report = drive_cache_reset(&mut worker, &reply_rx).unwrap();
     let elapsed = started.elapsed();
-    let report = reply_rx.recv().unwrap().unwrap();
     assert!(
         elapsed >= Duration::from_millis(20),
         "reset should wait for the delayed outbound completion (elapsed {elapsed:?})"
@@ -553,9 +571,7 @@ fn t022_cache_reset_reports_timeout_honestly_when_outbound_pin_never_drains() {
             super::super::AdminCommand::CacheReset(reply_tx),
         )
         .unwrap();
-    let error = reply_rx
-        .recv()
-        .unwrap()
+    let error = drive_cache_reset(&mut worker, &reply_rx)
         .expect_err("a reset that cannot drain pinned outbound work must not report success");
     assert!(
         error.to_string().contains("could not drain host-cache outbound pins"),
@@ -673,4 +689,265 @@ fn t022_sleep_drain_preserves_queued_publications() {
         1,
         "sleep drain must not discard queued publications; they should submit after drain"
     );
+}
+
+
+#[test]
+fn t022_cache_reset_does_not_block_concurrent_request_progress() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = super::prompt_capture_worker(&fixture, receiver);
+    worker.cache_reset_drain_timeout = Duration::from_millis(500);
+    let store_ids = Arc::new(Mutex::new(Vec::new()));
+    worker.attach_store(Some(Box::new(DelayedOutboundStore::new(
+        store_ids.clone(),
+        Duration::from_millis(120),
+        false,
+    ))));
+
+    let _first = super::capture_store_prompt(&fixture, &mut worker, &sender, 3, 1, 1);
+    assert!(worker.service_store().unwrap());
+    let checkpoint = store_ids.lock().unwrap()[0];
+    assert!(worker.publish().unwrap());
+    assert_eq!(super::pins(&worker, checkpoint), 1);
+
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    let mut executor = super::TimingStubExecutor::new(&fixture.config);
+    let started = Instant::now();
+    worker
+        .handle_admin_command(
+            &mut executor,
+            super::super::AdminCommand::CacheReset(reply_tx),
+        )
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(50),
+        "cache reset handler blocked the worker loop for {:?}",
+        started.elapsed()
+    );
+    assert!(
+        reply_rx.try_recv().is_err(),
+        "reset must remain pending while the delayed outbound transfer is draining"
+    );
+
+    // While the reset drains, the worker loop can still admit and run another
+    // request instead of stalling executor polling.
+    let (incoming, _generation) = fixture.incoming(vec![5; 64], 1);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(
+        worker.scheduler.active_request_count(),
+        1,
+        "concurrent request must be admitted while cache reset drains"
+    );
+    let handle = worker.active.iter().flatten().next().unwrap().request;
+    worker.scheduler.cancel(handle).unwrap();
+
+    let report = drive_cache_reset(&mut worker, &reply_rx).unwrap();
+    assert_eq!(report.remaining_checkpoints, 0);
+    assert!(worker.scheduler.prefix_cache_empty());
+    let pins_after = worker
+        .scheduler
+        .cache()
+        .checkpoint(checkpoint)
+        .ok()
+        .map_or(0, |cp| cp.pin_count());
+    assert_eq!(pins_after, 0);
+}
+
+#[test]
+fn t022_outbound_pin_admission_deadline_expires_instead_of_restarting_forever() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = super::prompt_capture_worker(&fixture, receiver);
+    worker.scheduler.set_device_pages(2);
+    worker.outbound_pin_admission_wait = Duration::from_millis(15);
+    let store_ids = Arc::new(Mutex::new(Vec::new()));
+    worker.attach_store(Some(Box::new(DelayedOutboundStore::new(
+        store_ids.clone(),
+        Duration::ZERO,
+        true, // completion never arrives: the pin stays for the whole test
+    ))));
+
+    let _first = super::capture_store_prompt(&fixture, &mut worker, &sender, 3, 1, 1);
+    assert!(worker.service_store().unwrap());
+    let checkpoint = store_ids.lock().unwrap()[0];
+    assert!(worker.publish().unwrap());
+    assert_eq!(super::pins(&worker, checkpoint), 1);
+
+    let (incoming, _generation) = fixture.incoming(vec![4; 64], 1);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    let _ = worker.admit().unwrap();
+    assert_eq!(
+        worker.scheduler.active_request_count(),
+        0,
+        "first pass defers briefly while outbound pins hold device pages"
+    );
+    assert!(
+        !worker.pending.is_empty(),
+        "deferred request remains queued behind its admission deadline"
+    );
+    assert!(worker.pending[0].restore_wait.outbound_pin_retry_at.is_some());
+    std::thread::sleep(Duration::from_millis(25));
+    let _ = worker.admit().unwrap();
+    assert_eq!(
+        worker.scheduler.active_request_count(),
+        1,
+        "expired admission deadline must admit the request instead of granting a fresh wait"
+    );
+    let handle = worker.active.iter().flatten().next().unwrap().request;
+    worker.scheduler.cancel(handle).unwrap();
+}
+
+#[test]
+fn t022_outbound_pin_admission_recovers_after_outbound_completion() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = super::prompt_capture_worker(&fixture, receiver);
+    worker.scheduler.set_device_pages(2);
+    worker.outbound_pin_admission_wait = Duration::from_millis(500);
+    let store_ids = Arc::new(Mutex::new(Vec::new()));
+    worker.attach_store(Some(Box::new(DelayedOutboundStore::new(
+        store_ids.clone(),
+        Duration::from_millis(40),
+        false,
+    ))));
+
+    let _first = super::capture_store_prompt(&fixture, &mut worker, &sender, 3, 1, 1);
+    assert!(worker.service_store().unwrap());
+    let checkpoint = store_ids.lock().unwrap()[0];
+    assert!(worker.publish().unwrap());
+    assert_eq!(super::pins(&worker, checkpoint), 1);
+
+    let (incoming, _generation) = fixture.incoming(vec![4; 64], 1);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.scheduler.active_request_count(), 0);
+    assert!(!worker.pending.is_empty());
+    assert!(worker.pending[0].restore_wait.outbound_pin_retry_at.is_some());
+
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(worker.service_store().unwrap());
+    assert_eq!(super::pins(&worker, checkpoint), 0);
+    let _ = worker.admit().unwrap();
+    assert!(
+        worker.pending.is_empty(),
+        "completed outbound transfer must clear deferral and admit the waiting request"
+    );
+    assert_eq!(worker.scheduler.active_request_count(), 1);
+    let handle = worker.active.iter().flatten().next().unwrap().request;
+    worker.scheduler.cancel(handle).unwrap();
+}
+
+#[test]
+fn t022_async_compression_outbound_in_flight_blocks_reset_until_stored() {
+    struct AsyncCompressionStore {
+        pending: Option<(crate::cache::CheckpointId, flare_selene::PrefixKey)>,
+        compressing: bool,
+        release: Arc<std::sync::atomic::AtomicBool>,
+        stored: Arc<Mutex<Vec<crate::cache::CheckpointId>>>,
+    }
+    impl flare_selene::HostStore for AsyncCompressionStore {
+        fn lookup(
+            &mut self,
+            _: &dyn flare_selene::History,
+            _: u64,
+            _: u64,
+        ) -> Option<flare_selene::HostHit> {
+            None
+        }
+        fn store(
+            &mut self,
+            checkpoint: &flare_selene::PublishedCheckpoint,
+        ) -> flare_selene::Result<flare_selene::StoreOutcome> {
+            self.stored.lock().unwrap().push(checkpoint.id);
+            self.pending = Some((checkpoint.id, checkpoint.key));
+            self.compressing = true;
+            Ok(flare_selene::StoreOutcome::Queued)
+        }
+        fn fetch(
+            &mut self,
+            _: flare_selene::HostHit,
+            _: flare_selene::InboundTicket,
+        ) -> flare_selene::Result<()> {
+            Err("unused".into())
+        }
+        fn poll(
+            &mut self,
+            events: &mut Vec<flare_selene::StoreEvent>,
+        ) -> flare_selene::Result<()> {
+            if self.release.load(std::sync::atomic::Ordering::SeqCst)
+                && let Some((checkpoint, key)) = self.pending.take()
+            {
+                self.compressing = false;
+                events.push(flare_selene::StoreEvent::Stored {
+                    checkpoint,
+                    key,
+                    result: Ok(4096),
+                });
+            }
+            Ok(())
+        }
+        fn stats(&self) -> flare_selene::StoreStats {
+            flare_selene::StoreStats {
+                // Async compression awaiting its Stored event counts as outbound.
+                outbound_in_flight: usize::from(self.compressing),
+                ..Default::default()
+            }
+        }
+        fn close(&mut self) -> flare_selene::Result<()> {
+            Ok(())
+        }
+    }
+
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = super::prompt_capture_worker(&fixture, receiver);
+    worker.cache_reset_drain_timeout = Duration::from_millis(500);
+    let stored = Arc::new(Mutex::new(Vec::new()));
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    worker.attach_store(Some(Box::new(AsyncCompressionStore {
+        pending: None,
+        compressing: false,
+        release: release.clone(),
+        stored: stored.clone(),
+    })));
+
+    let _first = super::capture_store_prompt(&fixture, &mut worker, &sender, 3, 1, 1);
+    assert!(worker.service_store().unwrap());
+    let checkpoint = {
+        assert!(worker.publish().unwrap());
+        let _ = worker.service_store().unwrap();
+        stored.lock().unwrap()[0]
+    };
+    assert_eq!(super::pins(&worker, checkpoint), 1);
+
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    let mut executor = super::TimingStubExecutor::new(&fixture.config);
+    worker
+        .handle_admin_command(
+            &mut executor,
+            super::super::AdminCommand::CacheReset(reply_tx),
+        )
+        .unwrap();
+    assert!(reply_rx.try_recv().is_err());
+    worker.service_store().unwrap();
+    worker.advance_cache_reset().unwrap();
+    assert!(
+        reply_rx.try_recv().is_err(),
+        "reset must wait while async compression is awaiting Stored"
+    );
+    assert_eq!(super::pins(&worker, checkpoint), 1);
+
+    release.store(true, std::sync::atomic::Ordering::SeqCst);
+    let report = drive_cache_reset(&mut worker, &reply_rx).unwrap();
+    assert_eq!(report.remaining_checkpoints, 0);
+    assert!(worker.scheduler.prefix_cache_empty());
+    let pins_after = worker
+        .scheduler
+        .cache()
+        .checkpoint(checkpoint)
+        .ok()
+        .map_or(0, |cp| cp.pin_count());
+    assert_eq!(pins_after, 0);
 }
