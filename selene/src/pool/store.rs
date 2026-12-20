@@ -55,6 +55,14 @@ pub trait PoolPort {
     fn export_refused(&mut self, export: ExportId, reason: ExportRefusal);
     /// Whether a put can be accepted now: the session is open and the manager ready.
     fn ready(&self) -> bool;
+    /// Current pool lifecycle status. Test doubles may implement only `ready`.
+    fn status(&self) -> super::shared::PoolStatus {
+        if self.ready() {
+            super::shared::PoolStatus::Ready
+        } else {
+            super::shared::PoolStatus::Local
+        }
+    }
     /// Block up to `timeout` until at least one pool event is ready.
     /// Default fallback sleeps up to 1ms for test doubles without a condvar.
     fn wait_events(&self, timeout: Duration) -> bool {
@@ -111,6 +119,9 @@ impl PoolPort for PoolClient {
     fn ready(&self) -> bool {
         PoolClient::status(self) == super::shared::PoolStatus::Ready
     }
+    fn status(&self) -> super::shared::PoolStatus {
+        PoolClient::status(self)
+    }
     fn wait_events(&self, timeout: Duration) -> bool {
         PoolClient::wait_events(self, timeout)
     }
@@ -147,6 +158,8 @@ struct Restore {
     started: Instant,
 }
 const DIRECT_PUT_RETRY_DELAY: Duration = Duration::from_millis(50);
+/// Upper bound on a pending direct-put retry waiting for backoff/capacity/pool.
+const DIRECT_PUT_RETRY_TIMEOUT: Duration = Duration::from_secs(1);
 
 struct DirectPut {
     checkpoint: crate::CheckpointId,
@@ -159,6 +172,13 @@ struct DirectPut {
     capture_role: crate::CaptureRole,
     slot: crate::StateSlotId,
     failures: u8,
+    last_refusal: Option<crate::pool::PutRefusal>,
+}
+
+struct PendingRetry {
+    submit_at: Instant,
+    expires_at: Instant,
+    put: DirectPut,
 }
 
 impl DirectPut {
@@ -174,6 +194,7 @@ impl DirectPut {
             capture_role: checkpoint.capture_role,
             slot: checkpoint.slot,
             failures: 0,
+            last_refusal: None,
         }
     }
 
@@ -223,7 +244,7 @@ pub struct PooledStore<S: crate::store::TierStore, P: PoolPort = PoolClient> {
     /// from GPU VRAM into pool windows via `PutSource::Gpu` with no private capture slab.
     direct_gpu_put: bool,
     direct_puts: HashMap<u64, DirectPut>,
-    direct_retries: VecDeque<(Instant, DirectPut)>,
+    direct_retries: VecDeque<PendingRetry>,
     direct_put_keys: HashSet<PrefixKey>,
     direct_progress: u64,
     direct_queue_full: bool,
@@ -372,8 +393,9 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
             if self.direct_put_keys.contains(&checkpoint.key) {
                 return Ok(StoreOutcome::Retry(StoreReason::Inflight));
             }
-            if self.direct_puts.len() >= crate::shared::limits::MAX_OPEN_PUTS as usize
-                || !self.pool.ready()
+            if self.direct_puts.len() + self.direct_retries.len()
+                >= crate::shared::limits::MAX_OPEN_PUTS as usize
+                || self.pool.status() != super::shared::PoolStatus::Ready
             {
                 return Ok(StoreOutcome::Retry(StoreReason::Queue));
             }
@@ -396,27 +418,103 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
         self.inner.store(checkpoint)
     }
 
+    fn finish_abandoned_direct_put(
+        &mut self,
+        mut dp: DirectPut,
+        message: String,
+        events: &mut Vec<StoreEvent>,
+    ) {
+        self.direct_put_keys.remove(&dp.key);
+        self.direct_progress = self.direct_progress.wrapping_add(1);
+        if let Some(reason) = dp.last_refusal.take()
+            && let Some(index) = match reason {
+                crate::pool::PutRefusal::Invalid => Some(0),
+                crate::pool::PutRefusal::Unlinked => Some(1),
+                crate::pool::PutRefusal::Oversize => Some(2),
+                crate::pool::PutRefusal::Budget => Some(3),
+                crate::pool::PutRefusal::Inflight => Some(4),
+                _ => None,
+            }
+        {
+            self.cascade.refusal_drops[index] += 1;
+        }
+        self.direct_store_failed += 1;
+        events.push(StoreEvent::Stored {
+            checkpoint: dp.checkpoint,
+            key: dp.key,
+            result: Err(Error::new(message)),
+        });
+    }
+
+    fn abandon_direct_retries(&mut self, message: &str, events: &mut Vec<StoreEvent>) {
+        while let Some(pending) = self.direct_retries.pop_front() {
+            self.finish_abandoned_direct_put(
+                pending.put,
+                message.to_owned(),
+                events,
+            );
+        }
+    }
+
+    fn abandon_active_direct_puts(&mut self, message: &str, events: &mut Vec<StoreEvent>) {
+        let active: Vec<DirectPut> = self.direct_puts.drain().map(|(_, dp)| dp).collect();
+        for dp in active {
+            self.finish_abandoned_direct_put(dp, message.to_owned(), events);
+        }
+    }
+
     /// Submit backed-off direct GPU put retries as capacity and the pool permit.
-    fn pump_direct_retries(&mut self) {
+    /// Pending retries are bounded in count by admission and in time by expiry;
+    /// losing the pool terminates them so Helios can release their GPU pins.
+    fn pump_direct_retries(&mut self, events: &mut Vec<StoreEvent>) {
+        if !self.direct_gpu_put {
+            return;
+        }
+        match self.pool.status() {
+            super::shared::PoolStatus::Ready => {}
+            super::shared::PoolStatus::Disabled(reason) => {
+                let message = format!("pool disabled: {reason}");
+                self.abandon_active_direct_puts(&message, events);
+                self.abandon_direct_retries(&message, events);
+                return;
+            }
+            status => {
+                if !self.direct_retries.is_empty() {
+                    self.abandon_direct_retries(
+                        &format!("pool unavailable while direct put retry was pending ({status:?})"),
+                        events,
+                    );
+                }
+                return;
+            }
+        }
         loop {
-            let deadline = match self.direct_retries.front() {
-                Some((deadline, _)) => *deadline,
-                None => break,
+            let Some(front) = self.direct_retries.front() else {
+                break;
             };
-            if self.cascade.current_time() < deadline
-                || !self.pool.ready()
+            let now = self.cascade.current_time();
+            if now >= front.expires_at {
+                let pending = self.direct_retries.pop_front().expect("front");
+                self.finish_abandoned_direct_put(
+                    pending.put,
+                    "direct pool put retry expired".into(),
+                    events,
+                );
+                continue;
+            }
+            if now < front.submit_at
                 || self.direct_puts.len() >= crate::shared::limits::MAX_OPEN_PUTS as usize
             {
                 break;
             }
-            let (_, dp) = self.direct_retries.pop_front().expect("front");
-            match self.pool.put(dp.request()) {
+            let pending = self.direct_retries.pop_front().expect("front");
+            match self.pool.put(pending.put.request()) {
                 Ok(id) => {
-                    self.direct_puts.insert(id, dp);
+                    self.direct_puts.insert(id, pending.put);
                     self.direct_progress = self.direct_progress.wrapping_add(1);
                 }
                 Err(_) => {
-                    self.direct_retries.push_front((deadline, dp));
+                    self.direct_retries.push_front(pending);
                     self.direct_queue_full = true;
                     break;
                 }
@@ -465,16 +563,21 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
                 });
             }
             PutOutcome::Refused(
-                crate::pool::PutRefusal::Budget | crate::pool::PutRefusal::Inflight,
+                reason @ (crate::pool::PutRefusal::Budget | crate::pool::PutRefusal::Inflight),
             ) if dp.failures == 0 => {
                 // Match the local cascade: a temporary Budget/Inflight refusal retries
                 // the same put once after a short backoff, keeping the GPU source pinned
                 // and suppressing the terminal Stored event until the retry resolves.
                 let mut dp = dp;
                 dp.failures = 1;
-                let deadline = self.cascade.current_time() + DIRECT_PUT_RETRY_DELAY;
+                dp.last_refusal = Some(reason);
+                let now = self.cascade.current_time();
                 self.direct_put_keys.insert(dp.key);
-                self.direct_retries.push_back((deadline, dp));
+                self.direct_retries.push_back(PendingRetry {
+                    submit_at: now + DIRECT_PUT_RETRY_DELAY,
+                    expires_at: now + DIRECT_PUT_RETRY_TIMEOUT,
+                    put: dp,
+                });
             }
             PutOutcome::Refused(reason) => {
                 if let Some(index) = match reason {
@@ -683,12 +786,39 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
         let mut events = Vec::new();
         let mut stopped = "done";
         let mut next_progress = started + crate::store::DRAIN_PROGRESS_INTERVAL;
-        while !self.direct_puts.is_empty() || !self.direct_retries.is_empty() {
+        if !self.direct_retries.is_empty() {
+            if self.pool.status() == super::shared::PoolStatus::Ready {
+                self.abandon_direct_retries(
+                    "pool closing while direct put retry was pending",
+                    &mut events,
+                );
+            } else {
+                let status = self.pool.status();
+                self.abandon_direct_retries(
+                    &format!("pool unavailable during shutdown drain ({status:?})"),
+                    &mut events,
+                );
+            }
+            failed += events
+                .drain(..)
+                .filter(|event| matches!(event, StoreEvent::Stored { result: Err(_), .. }))
+                .count() as u64;
+        }
+        while !self.direct_puts.is_empty() {
             if started.elapsed() >= timeout {
                 stopped = "deadline";
                 break;
             }
-            if !self.pool.ready() {
+            if self.pool.status() != super::shared::PoolStatus::Ready {
+                let status = self.pool.status();
+                self.abandon_active_direct_puts(
+                    &format!("pool unavailable during shutdown drain ({status:?})"),
+                    &mut events,
+                );
+                failed += events
+                    .drain(..)
+                    .filter(|event| matches!(event, StoreEvent::Stored { result: Err(_), .. }))
+                    .count() as u64;
                 stopped = "pool_unavailable";
                 break;
             }
@@ -719,9 +849,7 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
                 );
                 next_progress = now + crate::store::DRAIN_PROGRESS_INTERVAL;
             }
-            if self.direct_progress == progress
-                && (!self.direct_puts.is_empty() || !self.direct_retries.is_empty())
-            {
+            if self.direct_progress == progress && !self.direct_puts.is_empty() {
                 let Some(wait) = timeout.checked_sub(started.elapsed()) else {
                     stopped = "deadline";
                     break;
@@ -1003,8 +1131,24 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
                     }
                 }
                 PoolEvent::Status(status) => {
-                    if self.direct_gpu_put && status == super::shared::PoolStatus::Ready {
-                        self.direct_progress = self.direct_progress.wrapping_add(1);
+                    if self.direct_gpu_put {
+                        match status {
+                            super::shared::PoolStatus::Ready => {
+                                self.direct_progress = self.direct_progress.wrapping_add(1);
+                            }
+                            super::shared::PoolStatus::Disabled(reason) => {
+                                let message = format!("pool disabled: {reason}");
+                                self.abandon_active_direct_puts(&message, events);
+                                self.abandon_direct_retries(&message, events);
+                            }
+                            status if !self.direct_retries.is_empty() => {
+                                self.abandon_direct_retries(
+                                    &format!("pool unavailable while direct put retry was pending ({status:?})"),
+                                    events,
+                                );
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -1014,7 +1158,7 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
             self.direct_queue_full = false;
             self.direct_progress = self.direct_progress.wrapping_add(1);
         }
-        self.pump_direct_retries();
+        self.pump_direct_retries(events);
         self.sync_pool_spill_policy();
         self.cascade.pump(&mut self.inner, &mut self.pool);
         inner.and(pool)

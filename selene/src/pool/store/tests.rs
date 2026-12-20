@@ -229,6 +229,8 @@ struct PoolState {
     evicted: Vec<(PrefixKey, Tier, Option<IndexEntry>)>,
     lost: usize,
     ready: bool,
+    /// Optional explicit lifecycle status for status-transition tests.
+    status: Option<crate::pool::shared::PoolStatus>,
     /// Puts accepted, by id; the test ends them with a [`PoolEvent::Put`].
     puts: Vec<(u64, PutRequest)>,
     /// Refuse every put as a pool whose command queue is full does.
@@ -312,7 +314,23 @@ impl PoolPort for FakePool {
         self.0.lock().unwrap().refused.push((export, reason));
     }
     fn ready(&self) -> bool {
-        self.0.lock().unwrap().ready
+        let state = self.0.lock().unwrap();
+        state
+            .status
+            .as_ref()
+            .map_or(state.ready, |status| {
+                *status == crate::pool::shared::PoolStatus::Ready
+            })
+    }
+    fn status(&self) -> crate::pool::shared::PoolStatus {
+        let state = self.0.lock().unwrap();
+        state.status.clone().unwrap_or_else(|| {
+            if state.ready {
+                crate::pool::shared::PoolStatus::Ready
+            } else {
+                crate::pool::shared::PoolStatus::Local
+            }
+        })
     }
     fn wait_events(&self, timeout: Duration) -> bool {
         let mut state = self.0.lock().unwrap();
@@ -898,13 +916,18 @@ impl Rig {
     }
 
     fn ready(&self, ready: bool) {
-        let mut pool = self.pool.lock().unwrap();
-        pool.ready = ready;
-        pool.events.push(PoolEvent::Status(if ready {
+        self.status(if ready {
             crate::pool::shared::PoolStatus::Ready
         } else {
             crate::pool::shared::PoolStatus::Local
-        }));
+        });
+    }
+
+    fn status(&self, status: crate::pool::shared::PoolStatus) {
+        let mut pool = self.pool.lock().unwrap();
+        pool.ready = status == crate::pool::shared::PoolStatus::Ready;
+        pool.status = Some(status.clone());
+        pool.events.push(PoolEvent::Status(status));
     }
 
     /// The ids of the puts started and not yet answered, with their keys.
@@ -2405,4 +2428,221 @@ fn direct_gpu_put_exhausted_temporary_refusal_and_permanent_refusals_are_termina
         rig.store.poll(&mut events).unwrap();
         assert!(put_rx.try_recv().is_err(), "{reason:?} must not retry");
     }
+}
+
+#[test]
+fn direct_gpu_put_temporary_refusal_retry_is_abandoned_when_pool_disconnects() {
+    let mut rig = rig();
+    rig.store.enable_direct_gpu_put();
+    rig.ready(true);
+    let now = Instant::now();
+    rig.store.cascade.now = Some(now);
+    let (put_tx, put_rx) = std::sync::mpsc::channel();
+    rig.pool.lock().unwrap().put_tx = Some(put_tx);
+    let checkpoint = direct_checkpoint(&rig, 4 * PT, 10, 0);
+    assert_eq!(rig.store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
+    let first_id = put_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    rig.end(first_id, PutOutcome::Refused(PutRefusal::Budget));
+    let mut events = Vec::new();
+    rig.store.poll(&mut events).unwrap();
+    assert!(events.is_empty());
+    assert_eq!(rig.store.stats().outbound_in_flight, 1);
+    assert_eq!(rig.store.direct_retries.len(), 1);
+
+    // The retry was never submitted, so session loss/disconnect must terminate it.
+    rig.status(crate::pool::shared::PoolStatus::Local);
+    let mut events = Vec::new();
+    rig.store.poll(&mut events).unwrap();
+    assert!(matches!(
+        events.as_slice(),
+        [StoreEvent::Stored { checkpoint: id, key, result: Err(_) }]
+            if *id == checkpoint.id && *key == checkpoint.key
+    ));
+    let stats = rig.store.stats();
+    assert_eq!(stats.outbound_in_flight, 0);
+    assert_eq!(stats.store_failed, 1);
+    assert_eq!(stats.refusal_drops[3], 1);
+    assert!(rig.store.direct_put_keys.is_empty());
+    assert!(rig.store.direct_retries.is_empty());
+
+    // No late retry is submitted once time advances.
+    rig.store.cascade.now = Some(now + Duration::from_millis(200));
+    rig.store.poll(&mut events).unwrap();
+    assert!(put_rx.try_recv().is_err());
+}
+
+#[test]
+fn direct_gpu_put_retry_and_active_put_terminate_when_pool_is_permanently_disabled() {
+    let mut rig = rig();
+    rig.store.enable_direct_gpu_put();
+    rig.ready(true);
+    let now = Instant::now();
+    rig.store.cascade.now = Some(now);
+    let (put_tx, put_rx) = std::sync::mpsc::channel();
+    rig.pool.lock().unwrap().put_tx = Some(put_tx);
+    let retried = direct_checkpoint(&rig, 4 * PT, 11, 0);
+    let active = direct_checkpoint(&rig, 6 * PT, 12, 1);
+    assert_eq!(rig.store.store(&retried).unwrap(), StoreOutcome::Queued);
+    let retried_id = put_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(rig.store.store(&active).unwrap(), StoreOutcome::Queued);
+    let _active_id = put_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    rig.end(retried_id, PutOutcome::Refused(PutRefusal::Inflight));
+    let mut events = Vec::new();
+    rig.store.poll(&mut events).unwrap();
+    assert!(events.is_empty());
+    assert_eq!(rig.store.stats().outbound_in_flight, 2);
+    assert_eq!(rig.store.direct_retries.len(), 1);
+    assert_eq!(rig.store.direct_puts.len(), 1);
+
+    rig.status(crate::pool::shared::PoolStatus::Disabled(
+        "manager protocol mismatch".into(),
+    ));
+    let mut events = Vec::new();
+    rig.store.poll(&mut events).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, StoreEvent::Stored { result: Err(_), .. }))
+            .count(),
+        2,
+        "disabling the pool must retire both the retry and the active direct put"
+    );
+    let stats = rig.store.stats();
+    assert_eq!(stats.outbound_in_flight, 0);
+    assert_eq!(stats.store_failed, 2);
+    assert_eq!(stats.refusal_drops[4], 1);
+    assert!(rig.store.direct_put_keys.is_empty());
+    assert!(rig.store.direct_retries.is_empty());
+    assert!(rig.store.direct_puts.is_empty());
+    rig.store.cascade.now = Some(now + Duration::from_millis(200));
+    rig.store.poll(&mut events).unwrap();
+    assert!(put_rx.try_recv().is_err());
+}
+
+#[test]
+fn direct_gpu_put_admission_counts_backed_off_retries_against_the_ceiling() {
+    let mut rig = rig();
+    rig.store.enable_direct_gpu_put();
+    rig.ready(true);
+    let now = Instant::now();
+    rig.store.cascade.now = Some(now);
+    let (put_tx, put_rx) = std::sync::mpsc::channel();
+    rig.pool.lock().unwrap().put_tx = Some(put_tx);
+    let mut ids = Vec::new();
+    for index in 0..4u64 {
+        let checkpoint = direct_checkpoint(&rig, (4 + index * 2) * PT, 20 + index, index as u32);
+        assert_eq!(rig.store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
+        ids.push(put_rx.recv_timeout(Duration::from_secs(1)).unwrap());
+    }
+    let fifth = direct_checkpoint(&rig, 20 * PT, 30, 4);
+    assert_eq!(
+        rig.store.store(&fifth).unwrap(),
+        StoreOutcome::Retry(StoreReason::Queue)
+    );
+    assert_eq!(rig.store.stats().outbound_in_flight, 4);
+
+    // One put backs off; the active count drops to three but the retry still owns a
+    // publication slot, so admission must still refuse a fifth publication.
+    rig.end(ids[0], PutOutcome::Refused(PutRefusal::Budget));
+    rig.store.poll(&mut Vec::new()).unwrap();
+    assert_eq!(rig.store.direct_puts.len(), 3);
+    assert_eq!(rig.store.direct_retries.len(), 1);
+    assert_eq!(rig.store.stats().outbound_in_flight, 4);
+    assert_eq!(
+        rig.store.store(&fifth).unwrap(),
+        StoreOutcome::Retry(StoreReason::Queue)
+    );
+    assert!(put_rx.try_recv().is_err());
+
+    // The retry resubmits at the ceiling and still keeps total pinned publications at four.
+    rig.store.cascade.now = Some(now + Duration::from_millis(50));
+    rig.store.poll(&mut Vec::new()).unwrap();
+    let retry_id = put_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(rig.store.direct_puts.len(), 4);
+    assert_eq!(rig.store.direct_retries.len(), 0);
+    assert_eq!(
+        rig.store.store(&fifth).unwrap(),
+        StoreOutcome::Retry(StoreReason::Queue)
+    );
+
+    // Completing one publication frees exactly one slot for the waiting fifth.
+    rig.end(retry_id, stored());
+    let events = rig.poll();
+    assert!(matches!(
+        events.as_slice(),
+        [StoreEvent::Stored { result: Ok(_), .. }]
+    ));
+    assert_eq!(rig.store.stats().outbound_in_flight, 3);
+    assert_eq!(rig.store.store(&fifth).unwrap(), StoreOutcome::Queued);
+    put_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(rig.store.stats().outbound_in_flight, 4);
+}
+
+#[test]
+fn direct_gpu_put_pending_retry_expires_when_pool_keeps_refusing_submission() {
+    let mut rig = rig();
+    rig.store.enable_direct_gpu_put();
+    rig.ready(true);
+    let now = Instant::now();
+    rig.store.cascade.now = Some(now);
+    let (put_tx, put_rx) = std::sync::mpsc::channel();
+    rig.pool.lock().unwrap().put_tx = Some(put_tx);
+    let checkpoint = direct_checkpoint(&rig, 4 * PT, 40, 0);
+    assert_eq!(rig.store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
+    let id = put_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    rig.end(id, PutOutcome::Refused(PutRefusal::Budget));
+    rig.store.poll(&mut Vec::new()).unwrap();
+    assert_eq!(rig.store.direct_retries.len(), 1);
+
+    // Submission keeps failing while the pool claims to be ready; the retry deadline
+    // bounds how long the pinned publication can remain pending.
+    rig.pool.lock().unwrap().put_error = true;
+    rig.store.cascade.now = Some(now + Duration::from_millis(50));
+    let mut events = Vec::new();
+    rig.store.poll(&mut events).unwrap();
+    assert!(events.is_empty());
+    assert_eq!(rig.store.direct_retries.len(), 1);
+    rig.store.cascade.now = Some(now + DIRECT_PUT_RETRY_TIMEOUT);
+    rig.store.poll(&mut events).unwrap();
+    assert!(matches!(
+        events.as_slice(),
+        [StoreEvent::Stored { key, result: Err(_), .. }] if *key == checkpoint.key
+    ));
+    assert!(rig.store.direct_retries.is_empty());
+    assert!(rig.store.direct_put_keys.is_empty());
+    assert_eq!(rig.store.stats().outbound_in_flight, 0);
+    assert_eq!(rig.store.stats().store_failed, 1);
+}
+
+#[test]
+fn direct_gpu_put_shutdown_during_backoff_fails_pending_retry_promptly() {
+    let mut rig = rig();
+    rig.store.enable_direct_gpu_put();
+    rig.ready(true);
+    let now = Instant::now();
+    rig.store.cascade.now = Some(now);
+    let (put_tx, put_rx) = std::sync::mpsc::channel();
+    rig.pool.lock().unwrap().put_tx = Some(put_tx);
+    let checkpoint = direct_checkpoint(&rig, 4 * PT, 50, 0);
+    assert_eq!(rig.store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
+    let id = put_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    rig.end(id, PutOutcome::Refused(PutRefusal::Budget));
+    rig.store.poll(&mut Vec::new()).unwrap();
+    assert_eq!(rig.store.direct_retries.len(), 1);
+    assert_eq!(rig.store.stats().outbound_in_flight, 1);
+
+    rig.store.drain_on_shutdown = Duration::from_secs(5);
+    let started = Instant::now();
+    rig.store.close().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "shutdown must not wait for a backed-off retry (elapsed={:?})",
+        started.elapsed()
+    );
+    assert!(rig.store.direct_retries.is_empty());
+    assert!(rig.store.direct_puts.is_empty());
+    assert!(rig.store.direct_put_keys.is_empty());
+    assert_eq!(rig.store.stats().outbound_in_flight, 0);
+    assert_eq!(rig.store.stats().store_failed, 1);
+    assert_eq!(rig.store.stats().refusal_drops[3], 1);
 }
