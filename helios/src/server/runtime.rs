@@ -3209,8 +3209,9 @@ impl<'a> Worker<'a> {
 
     /// Advance a pending cache reset without blocking the worker loop. The
     /// caller has already polled the host store this pass; when outbound
-    /// transfers (including async compression awaiting Stored) have drained or
-    /// the bounded wait expired, reset the cache and answer the admin request.
+    /// transfers (including async compression awaiting Stored) and GPU export
+    /// pins have drained or the bounded wait expired, reset the cache and
+    /// answer the admin request.
     fn advance_cache_reset(&mut self) -> Result<bool> {
         let Some(pending) = self.pending_cache_reset.as_ref() else {
             return Ok(false);
@@ -3219,7 +3220,8 @@ impl<'a> Worker<'a> {
             .store
             .as_ref()
             .map_or(0, |store| store.stats().outbound_in_flight);
-        let drained = outbound == 0;
+        let export_pins = self.exports.len();
+        let drained = outbound == 0 && export_pins == 0;
         let timed_out = self.stop.load(Ordering::Acquire)
             || pending.started.elapsed() >= self.cache_reset_drain_timeout;
         if !drained && !timed_out {
@@ -3239,9 +3241,10 @@ impl<'a> Worker<'a> {
                 let _ = pending.reply.send(Err(Error::admission(
                     AdmissionError::Conflict,
                     format!(
-                        "cache reset could not drain host-cache outbound pins within {:?}: {} outbound transfer(s) in flight, {} checkpoint(s) still resident",
+                        "cache reset could not drain host-cache outbound pins within {:?}: {} outbound transfer(s) and {} GPU export pin(s) in flight, {} checkpoint(s) still resident",
                         self.cache_reset_drain_timeout,
                         stats.outbound_in_flight,
+                        export_pins,
                         report.remaining_checkpoints,
                     ),
                 )));
@@ -3254,12 +3257,13 @@ impl<'a> Worker<'a> {
     }
 
     /// True when admitting `incoming` now would spill a VRAM-fitting request to
-    /// host VMM pages because outbound host-cache transfers still pin GPU
-    /// checkpoints. Defers once for a bounded wait so completed transfers can
-    /// unpin before the request is admitted.
+    /// host VMM pages because outbound host-cache transfers or independently
+    /// tracked GPU exports still pin device checkpoints. Defers once for a
+    /// bounded wait so completed transfers or ended exports can unpin before
+    /// the request is admitted.
     fn defer_admission_for_outbound_pins(&mut self, incoming: &mut Incoming) -> Result<bool> {
         let has_outbound_pins = self.store.is_some()
-            && self.store_outbound_in_flight > 0
+            && (self.store_outbound_in_flight > 0 || !self.exports.is_empty())
             && self.scheduler.has_pinned_checkpoints()
             && self.scheduler.device_page_capacity() < self.config.limits.pages;
         if !has_outbound_pins {

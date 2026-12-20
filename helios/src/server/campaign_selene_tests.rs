@@ -399,6 +399,7 @@ fn drive_cache_reset(
 
 struct DelayedOutboundStore {
     store_ids: Arc<Mutex<Vec<crate::cache::CheckpointId>>>,
+    injected: Arc<Mutex<VecDeque<flare_selene::StoreEvent>>>,
     pending: VecDeque<(Instant, flare_selene::StoreEvent)>,
     delay: Duration,
     never: bool,
@@ -411,8 +412,23 @@ impl DelayedOutboundStore {
         delay: Duration,
         never: bool,
     ) -> Self {
+        Self::new_with_injected(
+            store_ids,
+            delay,
+            never,
+            Arc::new(Mutex::new(VecDeque::new())),
+        )
+    }
+
+    fn new_with_injected(
+        store_ids: Arc<Mutex<Vec<crate::cache::CheckpointId>>>,
+        delay: Duration,
+        never: bool,
+        injected: Arc<Mutex<VecDeque<flare_selene::StoreEvent>>>,
+    ) -> Self {
         Self {
             store_ids,
+            injected,
             pending: VecDeque::new(),
             delay,
             never,
@@ -459,6 +475,9 @@ impl flare_selene::HostStore for DelayedOutboundStore {
         &mut self,
         events: &mut Vec<flare_selene::StoreEvent>,
     ) -> flare_selene::Result<()> {
+        if let Ok(mut injected) = self.injected.lock() {
+            events.extend(injected.drain(..));
+        }
         let now = Instant::now();
         while self.pending.front().is_some_and(|(ready, _)| now >= *ready) {
             events.push(self.pending.pop_front().unwrap().1);
@@ -950,4 +969,257 @@ fn t022_async_compression_outbound_in_flight_blocks_reset_until_stored() {
         .ok()
         .map_or(0, |cp| cp.pin_count());
     assert_eq!(pins_after, 0);
+}
+
+
+fn t022_prompt_key(fixture: &Fixture, token: u32) -> crate::cache::PrefixKey {
+    let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
+    history.append(&[token; 64], &[]).unwrap();
+    history.key_at(64).unwrap()
+}
+
+fn t022_export_request(key: crate::cache::PrefixKey, export: u64) -> flare_selene::StoreEvent {
+    flare_selene::StoreEvent::ExportRequested {
+        export: flare_selene::ExportId(export),
+        key,
+        begin_tokens: 0,
+        want_row: true,
+        reserved_bytes: 1 << 20,
+    }
+}
+
+fn t022_export_ended(export: u64) -> flare_selene::StoreEvent {
+    flare_selene::StoreEvent::ExportEnded {
+        export: flare_selene::ExportId(export),
+    }
+}
+
+fn t022_step_with_executor(
+    worker: &mut Worker<'_>,
+    executor: &mut super::TimingStubExecutor,
+    kind: GraphKind,
+    token: Option<u32>,
+) -> u64 {
+    let (step, _) = worker.plan().unwrap();
+    let step = step.expect("planned step");
+    assert_eq!(step.kind, kind);
+    let fence = executor.next_fence().unwrap().0;
+    assert!(worker.submit(executor, &step).unwrap());
+    let frame = super::completion(worker, &step, fence, token);
+    worker.complete(kind, frame).unwrap();
+    fence
+}
+
+#[test]
+fn t022_export_pin_blocks_reset_completeness_and_defers_admission_until_export_ends() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = super::prompt_capture_worker(&fixture, receiver);
+    worker.scheduler.set_device_pages(2);
+    worker.cache_reset_drain_timeout = Duration::from_millis(1000);
+    worker.outbound_pin_admission_wait = Duration::from_millis(500);
+    let store_ids = Arc::new(Mutex::new(Vec::new()));
+    let injected = Arc::new(Mutex::new(VecDeque::new()));
+    worker.attach_store(Some(Box::new(DelayedOutboundStore::new_with_injected(
+        store_ids.clone(),
+        Duration::from_millis(1),
+        false,
+        injected.clone(),
+    ))));
+
+    let _first = super::capture_store_prompt(&fixture, &mut worker, &sender, 3, 1, 1);
+    assert!(worker.service_store().unwrap());
+    let checkpoint = store_ids.lock().unwrap()[0];
+    assert!(worker.publish().unwrap());
+    assert_eq!(super::pins(&worker, checkpoint), 1);
+    std::thread::sleep(Duration::from_millis(10));
+    assert!(worker.service_store().unwrap());
+    assert_eq!(
+        super::pins(&worker, checkpoint),
+        0,
+        "outbound publication pin must drain before the export pin is established"
+    );
+
+    let key = t022_prompt_key(&fixture, 3);
+    injected
+        .lock()
+        .unwrap()
+        .push_back(t022_export_request(key, 7));
+    assert!(worker.service_store().unwrap());
+    assert_eq!(worker.exports.len(), 1);
+    assert_eq!(super::pins(&worker, checkpoint), 1, "export pin holds checkpoint");
+    assert_eq!(
+        worker.store.as_ref().unwrap().stats().outbound_in_flight,
+        0,
+        "store outbound count alone is zero; the export pin is tracked separately"
+    );
+
+    // Reset must not report success while an independently tracked GPU export
+    // still pins a checkpoint, even though the store reports no outbound work.
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    let mut executor = super::TimingStubExecutor::new(&fixture.config);
+    worker
+        .handle_admin_command(
+            &mut executor,
+            super::super::AdminCommand::CacheReset(reply_tx),
+        )
+        .unwrap();
+    assert!(
+        reply_rx.try_recv().is_err(),
+        "cache reset reported success while a GPU export pin survived"
+    );
+    assert!(worker.pending_cache_reset.is_some());
+
+    // A VRAM-fitting request must defer rather than spill to host VMM pages
+    // while that export pin holds device pages.
+    let (incoming, _generation) = fixture.incoming(vec![4; 64], 1);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(
+        worker.scheduler.active_request_count(),
+        0,
+        "export-pinned admission must defer instead of spilling immediately"
+    );
+    assert!(!worker.pending.is_empty());
+    assert!(matches!(
+        worker.pending[0].blocked,
+        Some(AdmissionBlock::OutboundPins)
+    ));
+    assert!(worker.pending[0].restore_wait.outbound_pin_retry_at.is_some());
+
+    for _ in 0..4 {
+        let _ = worker.service_store().unwrap();
+        worker.advance_cache_reset().unwrap();
+        assert!(
+            reply_rx.try_recv().is_err(),
+            "reset completed before the export pin ended"
+        );
+    }
+
+    injected.lock().unwrap().push_back(t022_export_ended(7));
+    assert!(worker.service_store().unwrap());
+    assert!(worker.exports.is_empty());
+    assert_eq!(super::pins(&worker, checkpoint), 0);
+
+    let report = drive_cache_reset(&mut worker, &reply_rx).unwrap();
+    assert_eq!(report.remaining_checkpoints, 0);
+    assert!(worker.scheduler.prefix_cache_empty());
+
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.scheduler.active_request_count(), 1);
+    let handle = worker.active.iter().flatten().next().unwrap().request;
+    let live = worker.scheduler.request(handle).unwrap();
+    let pages: Vec<_> = live
+        .pages()
+        .chain(live.campaign_reserved_pages().iter().copied())
+        .collect();
+    let spilled: Vec<_> = pages.iter().filter(|page| page.0 >= 2).collect();
+    worker.scheduler.cancel(handle).unwrap();
+    assert!(
+        spilled.is_empty(),
+        "deferred VRAM-fitting request spilled to host VMM pages {spilled:?}"
+    );
+}
+
+#[test]
+fn t022_cache_reset_pending_under_export_pin_allows_continuous_decode_progress() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = super::prompt_capture_worker(&fixture, receiver);
+    worker.scheduler.set_device_pages(2);
+    worker.cache_reset_drain_timeout = Duration::from_millis(1000);
+    worker.outbound_pin_admission_wait = Duration::from_millis(15);
+    let store_ids = Arc::new(Mutex::new(Vec::new()));
+    let injected = Arc::new(Mutex::new(VecDeque::new()));
+    worker.attach_store(Some(Box::new(DelayedOutboundStore::new_with_injected(
+        store_ids.clone(),
+        Duration::from_millis(1),
+        false,
+        injected.clone(),
+    ))));
+
+    let _first = super::capture_store_prompt(&fixture, &mut worker, &sender, 3, 1, 1);
+    assert!(worker.service_store().unwrap());
+    let checkpoint = store_ids.lock().unwrap()[0];
+    assert!(worker.publish().unwrap());
+    std::thread::sleep(Duration::from_millis(10));
+    assert!(worker.service_store().unwrap());
+    assert_eq!(super::pins(&worker, checkpoint), 0);
+
+    let key = t022_prompt_key(&fixture, 3);
+    injected
+        .lock()
+        .unwrap()
+        .push_back(t022_export_request(key, 11));
+    assert!(worker.service_store().unwrap());
+    assert_eq!(super::pins(&worker, checkpoint), 1);
+
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    let mut executor = super::TimingStubExecutor::new(&fixture.config);
+    executor.next_fence = 4;
+    worker
+        .handle_admin_command(
+            &mut executor,
+            super::super::AdminCommand::CacheReset(reply_tx),
+        )
+        .unwrap();
+    assert!(
+        reply_rx.try_recv().is_err(),
+        "reset must await the export pin rather than completing immediately"
+    );
+
+    // The concurrent request first defers on the export pin, then admits when
+    // its bounded wait expires while the export and reset remain pending.
+    let (incoming, _generation) = fixture.incoming(vec![5; 64], 8);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.scheduler.active_request_count(), 0);
+    std::thread::sleep(Duration::from_millis(25));
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(
+        worker.scheduler.active_request_count(),
+        1,
+        "expired admission deferral must admit alongside the pinned export"
+    );
+    assert!(worker.pending_cache_reset.is_some());
+    assert!(reply_rx.try_recv().is_err());
+    let handle = worker.active.iter().flatten().next().unwrap().request;
+
+    // Continuous executor-driven decode progress while the reset drains behind
+    // the export pin: every step is submitted and completed through the worker.
+    let fences = [
+        t022_step_with_executor(&mut worker, &mut executor, GraphKind::Init, None),
+        t022_step_with_executor(&mut worker, &mut executor, GraphKind::Prefill, Some(1)),
+        t022_step_with_executor(&mut worker, &mut executor, GraphKind::Snapshot, None),
+    ];
+    let mut last_fence = *fences.last().unwrap();
+    for token in 2..=5u32 {
+        let fence = t022_step_with_executor(
+            &mut worker,
+            &mut executor,
+            GraphKind::Decode,
+            Some(token),
+        );
+        assert!(fence > last_fence);
+        last_fence = fence;
+        assert_eq!(
+            worker.scheduler.request(handle).unwrap().generated_tokens,
+            token,
+            "decode token progress must continue during pending reset"
+        );
+        let _ = worker.service_store().unwrap();
+        worker.advance_cache_reset().unwrap();
+        assert!(reply_rx.try_recv().is_err());
+        assert_eq!(super::pins(&worker, checkpoint), 1);
+    }
+    assert_eq!(executor.next_fence.wrapping_sub(1), last_fence);
+    worker.scheduler.cancel(handle).unwrap();
+
+    injected.lock().unwrap().push_back(t022_export_ended(11));
+    assert!(worker.service_store().unwrap());
+    assert!(worker.exports.is_empty());
+    assert_eq!(super::pins(&worker, checkpoint), 0);
+    let report = drive_cache_reset(&mut worker, &reply_rx).unwrap();
+    assert_eq!(report.remaining_checkpoints, 0);
+    assert!(worker.scheduler.prefix_cache_empty());
 }
