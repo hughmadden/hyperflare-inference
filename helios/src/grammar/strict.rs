@@ -9,7 +9,8 @@
 
 use super::{
     GrammarCompiler, MAX_GRAMMAR_BYTES, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, OutputEnvelope,
-    RequestGrammar, TextGrammar, rewrite_unsupported_regex, validate_lark, validate_schema_nodes,
+    RequestGrammar, TextGrammar, normalize_json_schema, rewrite_unsupported_regex, validate_lark,
+    validate_schema_nodes,
 };
 use crate::{AdmissionError, Error, Result, model::contract::ToolParserKind};
 use llguidance::api::{GrammarWithLexer, TopLevelGrammar};
@@ -2191,7 +2192,7 @@ fn push_json_param_subgrammar(
     root_schema: &Value,
     param_schema: &Value,
 ) -> String {
-    let embedded = embed_subschema_with_defs(root_schema, param_schema);
+    let embedded = normalize_json_schema(&embed_subschema_with_defs(root_schema, param_schema));
     let mut g = TopLevelGrammar::from_json_schema(embedded)
         .grammars
         .remove(0);
@@ -2387,14 +2388,15 @@ impl GrammarCompiler {
                 Ok(true)
             }
             Some(AnswerConstraint::Json(schema)) => {
+                let schema = normalize_json_schema(schema);
                 if schema.to_string().len() > MAX_GRAMMAR_BYTES {
                     return Err(grammar_err(format!(
                         "JSON schema exceeds {MAX_GRAMMAR_BYTES} bytes"
                     )));
                 }
                 let mut nodes = 0;
-                validate_schema_nodes(schema, "$", 0, &mut nodes)?;
-                let mut g = TopLevelGrammar::from_json_schema(schema.clone())
+                validate_schema_nodes(&schema, "$", 0, &mut nodes)?;
+                let mut g = TopLevelGrammar::from_json_schema(schema)
                     .grammars
                     .remove(0);
                 g.name = Some("answer".into());
@@ -2451,6 +2453,7 @@ impl GrammarCompiler {
                 }),
             };
             budget.value(&wrapper)?;
+            let wrapper = normalize_json_schema(&wrapper);
             let mut payload = TopLevelGrammar::from_json_schema(wrapper)
                 .grammars
                 .remove(0);
@@ -3825,6 +3828,42 @@ mod tests {
                 .all(|b| unknown.advance((*b).into()).is_ok())
                 || unknown.advance(invoke_id).is_err()
         );
+
+        // TML JSON wrapper generation must also normalize the Decimal pattern.
+        let decimal_schema = json!({
+            "type": "object",
+            "properties": {
+                "amount": {
+                    "type": "string",
+                    "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$"
+                }
+            },
+            "required": ["amount"],
+            "additionalProperties": false
+        });
+        let decimal_plan = ToolGrammarPlan {
+            tools: vec![StrictToolSpec {
+                name: "tree".into(),
+                strict_schema: Some(&decimal_schema),
+            }],
+            syntax: Some((ToolParserKind::TmlJson, 0, String::new())),
+            dsml_token: None,
+            allow_undeclared: false,
+            require_call: true,
+            single_call: true,
+        };
+        let mut decimal_grammar = compiler
+            .compile_with_strict_tools(None, Some(&env), &decimal_plan)
+            .unwrap_or_else(|error| panic!("TML Decimal wrapper rejected: {error}"));
+        for &b in b"tree" {
+            assert!(decimal_grammar.advance(b.into()).is_ok());
+        }
+        assert!(decimal_grammar.advance(invoke_id).is_ok());
+        for &b in br#"{"name":"tree","args":{"amount":"12.50"}}"# {
+            assert!(decimal_grammar.advance(b.into()).is_ok());
+        }
+        assert!(decimal_grammar.advance(end_id).is_ok());
+        assert!(decimal_grammar.advance(256).is_ok());
     }
 
     #[test]

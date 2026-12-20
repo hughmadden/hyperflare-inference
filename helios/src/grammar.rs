@@ -908,7 +908,7 @@ fn normalize_json_schema_array(schema: &Value) -> Value {
     Value::Array(entries.iter().map(normalize_json_schema).collect())
 }
 
-fn normalize_json_schema(schema: &Value) -> Value {
+pub(crate) fn normalize_json_schema(schema: &Value) -> Value {
     let Some(entries) = schema.as_object() else {
         return schema.clone();
     };

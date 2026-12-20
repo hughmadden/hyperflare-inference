@@ -970,6 +970,102 @@ fn t047_strict_pydantic_decimal_lookahead() {
 }
 
 #[test]
+fn t047b_strict_decimal_generation_paths_are_normalized() {
+    const DECIMAL: &str = "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$";
+    let (frontend, compiler, config) = native(PromptEncoder::DeepseekV41);
+    let prepare = |body: Value| {
+        let decoded = decode(Protocol::Chat, body, false)?;
+        crate::server::request::prepare_inference(
+            &frontend,
+            None,
+            &compiler,
+            &config,
+            &decoded.request,
+            0,
+            false,
+        )
+    };
+
+    let nested_schema = json!({
+        "type": "object",
+        "properties": {
+            "payload": {
+                "type": "object",
+                "properties": {
+                    "qty": {
+                        "anyOf": [
+                            {"type": "number"},
+                            {"type": "string", "pattern": DECIMAL}
+                        ]
+                    },
+                    "note": {"type": "string"}
+                },
+                "required": ["qty", "note"],
+                "additionalProperties": false
+            }
+        },
+        "required": ["payload"],
+        "additionalProperties": false
+    });
+    let tool = json!({
+        "type": "function",
+        "function": {
+            "name": "price",
+            "strict": true,
+            "parameters": nested_schema
+        }
+    });
+    let nested = prepare(json!({
+        "model": config.model_id,
+        "messages": [{"role": "user", "content": "price"}],
+        "tools": [tool],
+        "tool_choice": "required"
+    }))
+    .unwrap_or_else(|error| panic!("nested Decimal strict tool generation grammar failed: {error}"));
+    assert!(
+        nested.prompt.grammar.is_some(),
+        "nested Decimal strict tool prepared without a generation grammar"
+    );
+
+    let answer_schema = json!({
+        "type": "object",
+        "properties": {
+            "total": {"type": "string", "pattern": DECIMAL}
+        },
+        "required": ["total"]
+    });
+    let combined = prepare(json!({
+        "model": config.model_id,
+        "messages": [{"role": "user", "content": "price"}],
+        "tools": [json!({
+            "type": "function",
+            "function": {
+                "name": "price",
+                "strict": true,
+                "parameters": {
+                    "type": "object",
+                    "properties": {"qty": {"type": "number"}},
+                    "required": ["qty"],
+                    "additionalProperties": false
+                }
+            }
+        })],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "answer", "schema": answer_schema}
+        }
+    }))
+    .unwrap_or_else(|error| {
+        panic!("combined strict tool + Decimal JSON answer grammar failed: {error}")
+    });
+    assert!(
+        combined.prompt.grammar.is_some(),
+        "combined strict tool + Decimal JSON answer prepared without a generation grammar"
+    );
+}
+
+
+#[test]
 fn t048_messages_empty_mcp_servers_container() {
     for field in ["mcp_servers", "container"] {
         let mut body = json!({
