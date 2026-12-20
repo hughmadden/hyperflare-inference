@@ -498,6 +498,13 @@ fn hugetlb_request_fits(rounded_bytes: usize, available_pages: u64) -> bool {
     available_pages.saturating_mul(HUGETLB_2MB as u64) >= rounded_bytes as u64
 }
 
+/// Fail-closed precheck: unavailable counters cannot prove the mapping fits,
+/// so the caller falls back to a standard mapping instead of risking SIGBUS.
+#[cfg(target_os = "linux")]
+fn hugetlb_precheck_fits(rounded_bytes: usize, available_pages: Option<u64>) -> bool {
+    available_pages.is_some_and(|available| hugetlb_request_fits(rounded_bytes, available))
+}
+
 /// Available 2 MiB HugeTLB bytes after subtracting reservations and already
 /// consumed surplus from all cpuset-allowed nodes. `None` when counters are
 /// unavailable, which both planning and mapping treat as not fitting.
@@ -824,24 +831,18 @@ fn try_map_hugetlb_2mb_raw_on_node(
             // remaining global overcommit quota) before mapping so per-rank
             // allocations fall back locally rather than spilling across sockets
             // or risking SIGBUS under exhaustion.
-            if let Some(node_available) = hugetlb_available_pages_on_node(node)
-                && !hugetlb_request_fits(rounded, node_available)
-            {
+            if !hugetlb_precheck_fits(rounded, hugetlb_available_pages_on_node(node)) {
                 return Err(io::Error::from_raw_os_error(libc::ENOMEM));
             }
             (MPOL_PREFERRED, Some(node_mask))
         } else {
-            if let Some(available) = hugetlb_available_pages_current()
-                && !hugetlb_request_fits(rounded, available)
-            {
+            if !hugetlb_precheck_fits(rounded, hugetlb_available_pages_current()) {
                 return Err(io::Error::from_raw_os_error(libc::ENOMEM));
             }
             (MPOL_INTERLEAVE, online_allowed_numa_interleave_mask())
         }
     } else {
-        if let Some(available) = hugetlb_available_pages_current()
-            && !hugetlb_request_fits(rounded, available)
-        {
+        if !hugetlb_precheck_fits(rounded, hugetlb_available_pages_current()) {
             return Err(io::Error::from_raw_os_error(libc::ENOMEM));
         }
         (MPOL_INTERLEAVE, online_allowed_numa_interleave_mask())
@@ -4040,31 +4041,56 @@ VmFlags: rd wr mr mw me ac hg sd
         assert!(hugetlb_request_fits(2 * page, 2));
         assert!(!hugetlb_request_fits(3 * page, 2));
         assert!(hugetlb_request_fits(usize::MAX, u64::MAX));
+        // Unavailable counters fail closed so mapping falls back instead of risking SIGBUS.
+        assert!(!hugetlb_precheck_fits(2 * page, None));
+        assert!(hugetlb_precheck_fits(2 * page, Some(2)));
+        assert!(!hugetlb_precheck_fits(3 * page, Some(2)));
+        // Planning uses the same reservation-aware arithmetic.
+        assert_eq!(hugetlb_available_pages(8, 0, 4, 0), 12);
+        assert_eq!(hugetlb_available_pages(8, 4, 4, 0), 8);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn t018_unmap_holds_tracking_lock_across_munmap_for_address_reuse() {
         // Exercise the tracking critical section without touching a real mapping.
+        // The unmap closure runs synchronously and deterministically proves the
+        // tracking lock is held while munmap is outside the lock in the buggy
+        // implementation; a competing reuse then blocks until removal completes.
         let address = 0x1000usize;
         let requested = HUGETLB_2MB;
         let reused_len = 3 * HUGETLB_2MB;
         assert!(!is_hugetlb_mapping(address));
         record_hugetlb_mapping(address, HUGETLB_2MB);
 
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let unmap = std::thread::spawn(move || {
+            unmap_host_tracked_with(address, requested, move |_, _| {
+                assert!(
+                    hugetlb_mappings().try_lock().is_err(),
+                    "tracking lock must be held across munmap"
+                );
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                Ok(())
+            })
+        });
+        entered_rx.recv().unwrap();
+
+        let (reuse_tx, reuse_rx) = std::sync::mpsc::channel();
         let reuse = std::thread::spawn(move || {
             record_hugetlb_mapping(address, reused_len);
-            let _ = done_tx.send(());
+            let _ = reuse_tx.send(());
         });
-        unmap_host_tracked_with(address, requested, move |_, _| {
-            // If the tracking lock is released before munmap returns, the
-            // concurrent reuse can insert its entry here and be removed by the
-            // unmap cleanup below. The fixed path blocks it until after removal.
-            let _ = done_rx.recv_timeout(std::time::Duration::from_millis(100));
-            Ok(())
-        })
-        .expect("simulated unmap succeeds");
+        assert!(
+            reuse_rx
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .is_err(),
+            "competing tracking insertion must wait until the old unmap removes its entry"
+        );
+        release_tx.send(()).unwrap();
+        unmap.join().unwrap().expect("simulated unmap succeeds");
         reuse.join().unwrap();
 
         assert!(
