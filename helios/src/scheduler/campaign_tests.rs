@@ -1548,6 +1548,69 @@ fn t006_retracted_request_retains_arrival_age_and_aging_prevents_long_prefill_st
                 Ok(())
             }),
         ),
+        (
+            "bounded-progress-under-shorter-arrivals",
+            Box::new(|| {
+                let mut s = campaign_engine(4, false);
+                let old = add_req(&mut s, 1, 1024, 32);
+                let old_arrival = s.now_ns;
+                s.set_arrival(old, old_arrival, None).unwrap();
+                initialize_handle(&mut s, old);
+                let mut short_next = 0u32;
+                // Fill remaining active lanes with much shorter arrivals, then keep replenishing
+                // them as they finish while the old long prefill is still pending.
+                while short_next < 3 && s.has_available_slot() {
+                    let short = add_req(&mut s, 100 + short_next, 64, 1);
+                    initialize_handle(&mut s, short);
+                    short_next += 1;
+                }
+                let mut old_progress_rounds = 0usize;
+                for round in 0..128 {
+                    if s.request(old).map(|r| r.phase).ok() != Some(RequestPhase::Prefill) {
+                        break;
+                    }
+                    if short_next < 8 && s.has_available_slot() {
+                        let short = add_req(&mut s, 100 + short_next, 64, 1);
+                        initialize_handle(&mut s, short);
+                        short_next += 1;
+                    }
+                    let plan = s.plan().ok_or_else(|| "plan failed".to_string())?;
+                    let fence = Fence(s.submitted.0 + 1);
+                    s.commit(&plan, fence).map_err(|error| format!("commit failed: {error}"))?;
+                    s.advance_to(s.now_ns + plan.estimated_duration_ns())
+                        .map_err(|error| format!("advance failed: {error}"))?;
+                    complete_timed(
+                        &mut s,
+                        &plan,
+                        fence,
+                        0,
+                        true,
+                        gpu_time(plan.estimated_duration_ns()),
+                    );
+                    if plan
+                        .lanes
+                        .iter()
+                        .any(|lane| lane.request.slot == old.slot)
+                    {
+                        old_progress_rounds += 1;
+                    }
+                    if round == 127 && s.request(old).map(|r| r.phase).ok() == Some(RequestPhase::Prefill) {
+                        return Err(format!(
+                            "old 1024-token prefill remained starved after 128 rounds with {short_next} shorter arrivals"
+                        ));
+                    }
+                }
+                if old_progress_rounds == 0 {
+                    return Err("old long prefill never received a scheduled round".into());
+                }
+                if short_next < 3 {
+                    return Err(format!(
+                        "only {short_next} shorter arrivals were introduced; expected bounded-progress contention"
+                    ));
+                }
+                Ok(())
+            }),
+        ),
     ];
     run_cases(cases);
 }
