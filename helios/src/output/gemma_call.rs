@@ -4,6 +4,13 @@
  */
 
 //! Brace-delimited calls with bare keys and `<|"|>`-quoted strings.
+//!
+//! Syntax is parsed once into a depth-bounded tree, then resolved against the
+//! tool schema in one traversal per syntax node under `MAX_VALUE_WORK`. Object
+//! siblings are provisioned before their children, and branch compatibility is
+//! evaluated once per object scope within `MAX_SCHEMA_WORK`, so branch checks
+//! cannot re-descend or repeatedly evaluate subtrees. Exhausted schema work
+//! fails open to the parsed natural value while resolved siblings stay intact.
 
 use crate::{Result, output::tagged::Candidate};
 use serde_json::{Map, Value};
@@ -534,6 +541,30 @@ impl Constraint {
     }
 }
 
+fn constraint_has_literal(constraint: &Constraint, work: usize) -> bool {
+    fn walk(constraint: &Constraint, work: &mut usize) -> bool {
+        if *work == 0 {
+            return false;
+        }
+        *work -= 1;
+        match constraint {
+            Constraint::Any => false,
+            Constraint::Leaf(leaf) => {
+                leaf.strings.is_some()
+                    || leaf.booleans.is_some()
+                    || leaf.integers.is_some()
+                    || leaf.fractions.is_some()
+            }
+            Constraint::All(parts) | Constraint::AnyOf(parts) | Constraint::OneOf(parts) => {
+                parts.iter().any(|part| walk(part, work))
+            }
+            Constraint::Nullable(inner) => walk(inner, work),
+        }
+    }
+    let mut work = work;
+    walk(constraint, &mut work)
+}
+
 #[derive(Clone)]
 enum Step {
     Prop(String),
@@ -546,19 +577,28 @@ struct ParsedSibling {
     bare: Option<String>,
 }
 
+struct SiblingScope {
+    level: usize,
+    id: usize,
+    fields: std::collections::BTreeMap<String, ParsedSibling>,
+}
+
 struct SchemaBudget<'a> {
     root: Option<&'a Value>,
     path: Vec<Step>,
     remaining: usize,
-    /// Shared work budget for container traversal across resolution and retries.
+    /// Shared work budget for container traversal during schema resolution.
     value_work: usize,
-    /// Parsed fields of enclosing objects, keyed by schema path depth.
-    siblings: Vec<(usize, std::collections::BTreeMap<String, ParsedSibling>)>,
+    /// Provisional fields of enclosing objects, keyed by schema path depth.
+    siblings: Vec<SiblingScope>,
     /// True while checking a branch against sibling values, to avoid recursing.
     matching_siblings: bool,
     /// Set when budget/depth prevents a complete evaluation; readers fail open or keep
     /// previously resolved values rather than committing a truncated constraint.
     exhausted: bool,
+    next_scope_id: usize,
+    /// Branch selection per (schema node, depth, sibling scope, combiner).
+    branch_cache: std::collections::HashMap<(usize, usize, usize, usize), Vec<usize>>,
 }
 impl<'a> SchemaBudget<'a> {
     fn eval(
@@ -567,7 +607,7 @@ impl<'a> SchemaBudget<'a> {
         at: usize,
         is_tuple: &mut bool,
         depth: usize,
-        siblings: &[(usize, std::collections::BTreeMap<String, ParsedSibling>)],
+        siblings: &[SiblingScope],
     ) -> Option<Constraint> {
         if self.remaining == 0 || depth >= MAX_SCHEMA_DEPTH {
             self.exhausted = true;
@@ -625,47 +665,30 @@ impl<'a> SchemaBudget<'a> {
         } else {
             Constraint::local(obj)
         };
-        for (key, all) in COMBINERS {
+        for (combiner_index, (key, all)) in COMBINERS.iter().enumerate() {
             let Some(bs) = obj
-                .get(key)
+                .get(*key)
                 .and_then(Value::as_array)
-                .filter(|b| all || !b.is_empty())
+                .filter(|b| *all || !b.is_empty())
             else {
                 continue;
             };
-            let selected: Vec<&'a Value> = if !all && !siblings.is_empty() {
-                bs.iter()
-                    .filter(|b| self.branch_matches_siblings(b, at, siblings, depth + 1))
-                    .collect()
+            let selected = if *all {
+                None
             } else {
-                Vec::new()
+                self.select_branches(node, combiner_index, bs, at, siblings, depth + 1)
             };
-            let candidates: &[&'a Value] =
-                if !all && !selected.is_empty() && selected.len() < bs.len() {
-                    &selected
-                } else {
-                    // Keep the original slice when sibling context is unavailable or rejects
-                    // every branch (malformed input fails open rather than dropping constraints).
-                    &[]
-                };
-            if key == "oneOf" {
-                let mut branches = Vec::with_capacity(bs.len());
-                let use_candidates = !candidates.is_empty();
-                let count = if use_candidates {
-                    candidates.len()
-                } else {
-                    bs.len()
-                };
-                for index in 0..count {
+            let candidates: Vec<&'a Value> = match &selected {
+                Some(indices) => indices.iter().map(|&index| &bs[index]).collect(),
+                None => bs.iter().collect(),
+            };
+            if *key == "oneOf" {
+                let mut branches = Vec::with_capacity(candidates.len());
+                for b in candidates {
                     if self.remaining == 0 {
                         self.exhausted = true;
                         return Some(Constraint::any());
                     }
-                    let b = if use_candidates {
-                        candidates[index]
-                    } else {
-                        &bs[index]
-                    };
                     if let Some(branch) = self.eval(b, at, is_tuple, depth + 1, siblings) {
                         branches.push(branch);
                     }
@@ -681,31 +704,20 @@ impl<'a> SchemaBudget<'a> {
                 continue;
             }
             let mut sub: Option<Constraint> = all.then(Constraint::any);
-            let use_candidates = !all && !candidates.is_empty();
-            let count = if use_candidates {
-                candidates.len()
-            } else {
-                bs.len()
-            };
-            for index in 0..count {
-                let b = if use_candidates {
-                    candidates[index]
-                } else {
-                    &bs[index]
-                };
+            for b in candidates {
                 let bm = self.eval(b, at, is_tuple, depth + 1, siblings);
                 if self.remaining == 0 {
                     self.exhausted = true;
                     return Some(Constraint::any());
                 }
-                sub = match (all, sub, bm) {
+                sub = match (*all, sub, bm) {
                     (true, Some(a), Some(b)) => Some(a.intersect(b)),
                     (true, _, _) => None,
                     (false, Some(a), Some(b)) => Some(a.union(b)),
                     (false, a, b) => a.or(b),
                 };
-                if (all && sub.is_none())
-                    || (!all
+                if (*all && sub.is_none())
+                    || (!*all
                         && sub.as_ref().is_some_and(|c| c.is_any_bounded(self))
                         && (*is_tuple || !matches!(self.path.last(), Some(Step::Item(None)))))
                 {
@@ -722,34 +734,93 @@ impl<'a> SchemaBudget<'a> {
         }
         Some(constraint)
     }
-    fn branch_matches_siblings(
+    fn select_branches(
         &mut self,
-        branch: &'a Value,
+        node: &'a Value,
+        combiner_index: usize,
+        bs: &'a [Value],
         at: usize,
-        siblings: &[(usize, std::collections::BTreeMap<String, ParsedSibling>)],
+        siblings: &[SiblingScope],
         branch_depth: usize,
-    ) -> bool {
-        if self.matching_siblings {
-            return true;
+    ) -> Option<Vec<usize>> {
+        if self.matching_siblings || bs.is_empty() {
+            return None;
         }
         if self.remaining == 0 {
             self.exhausted = true;
-            return true;
+            return None;
         }
-        let Some((_, parsed)) = siblings.iter().rev().find(|(level, _)| *level == at) else {
-            return true;
+        let scope = siblings.iter().rev().find(|scope| scope.level == at)?;
+        if scope.fields.is_empty() {
+            return None;
+        }
+        let cache_key = (node as *const Value as usize, at, scope.id, combiner_index);
+        if let Some(selected) = self.branch_cache.get(&cache_key) {
+            return Some(selected.clone());
+        }
+        let sibling_count = scope.fields.len();
+        let mut scores = Vec::with_capacity(bs.len());
+        for branch in bs {
+            if self.remaining == 0 {
+                self.exhausted = true;
+                return None;
+            }
+            let score = self.branch_score(branch, at, siblings, branch_depth, &scope.fields);
+            if self.remaining == 0 {
+                self.exhausted = true;
+                return None;
+            }
+            scores.push(score);
+        }
+        let compatible: Vec<(usize, (usize, usize))> = scores
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, score)| score.map(|score| (index, score)))
+            .collect();
+        if compatible.is_empty() {
+            return None;
+        }
+        let fully_direct: Vec<usize> = compatible
+            .iter()
+            .filter_map(|(index, (direct, _))| (*direct == sibling_count).then_some(*index))
+            .collect();
+        let selected = if !fully_direct.is_empty() {
+            fully_direct
+        } else {
+            let best_weight = compatible
+                .iter()
+                .map(|(_, (_, weight))| *weight)
+                .max()
+                .expect("compatible branch");
+            vec![
+                compatible
+                    .iter()
+                    .find(|(_, (_, weight))| *weight == best_weight)
+                    .map(|(index, _)| *index)
+                    .expect("best branch"),
+            ]
         };
-        if parsed.is_empty() {
-            return true;
-        }
+        self.branch_cache.insert(cache_key, selected.clone());
+        Some(selected)
+    }
+
+    fn branch_score(
+        &mut self,
+        branch: &'a Value,
+        at: usize,
+        siblings: &[SiblingScope],
+        branch_depth: usize,
+        fields: &std::collections::BTreeMap<String, ParsedSibling>,
+    ) -> Option<(usize, usize)> {
         let old_path = std::mem::take(&mut self.path);
         let old_matching = self.matching_siblings;
         self.matching_siblings = true;
+        let mut direct = 0usize;
+        let mut weight = 0usize;
         let mut compatible = true;
-        for (key, sibling) in parsed {
+        for (key, sibling) in fields {
             if self.remaining == 0 {
                 self.exhausted = true;
-                compatible = true;
                 break;
             }
             let mut path = Vec::with_capacity(at + 1);
@@ -759,40 +830,41 @@ impl<'a> SchemaBudget<'a> {
             let mut is_tuple = false;
             match self.eval(branch, at, &mut is_tuple, branch_depth, siblings) {
                 Some(constraint) => {
-                    let mut permitted = constraint.permits_bounded(&sibling.value, self);
-                    if !permitted && !self.exhausted {
-                        if let Some(raw) = sibling.bare.as_deref() {
-                            // Only a still-uncoerced provisional sibling literal can
-                            // change type under this branch (for example numeric `1`
-                            // under a string schema). A sibling already narrowed by a
-                            // branch keeps its resolved type while checking alternatives.
-                            if bare_natural(raw) == sibling.value {
-                                // Probe on a copy so branch filtering cannot consume or
-                                // exhaust the shared parse budget for later properties.
-                                let mut probe = SchemaBudget {
-                                    root: self.root,
-                                    path: Vec::new(),
-                                    remaining: self.remaining,
-                                    value_work: self.value_work,
-                                    siblings: Vec::new(),
-                                    matching_siblings: true,
-                                    exhausted: false,
-                                };
-                                let coerced =
-                                    parse_bare_literal(raw, Some(&constraint), &mut probe);
-                                permitted = if probe.exhausted {
-                                    true
-                                } else {
-                                    constraint.permits_bounded(&coerced, &mut probe)
-                                };
-                            }
-                        }
-                    }
-                    if !permitted {
-                        compatible = false;
+                    let permitted = constraint.permits_bounded(&sibling.value, self);
+                    if self.exhausted {
                         break;
                     }
-                    if self.exhausted {
+                    if permitted {
+                        direct += 1;
+                        weight += if constraint_has_literal(&constraint, self.remaining) {
+                            2
+                        } else {
+                            1
+                        };
+                        continue;
+                    }
+                    let mut coerced = false;
+                    if let Some(raw) = sibling.bare.as_deref() {
+                        let mut probe = SchemaBudget {
+                            root: self.root,
+                            path: Vec::new(),
+                            remaining: self.remaining,
+                            value_work: self.value_work,
+                            siblings: Vec::new(),
+                            matching_siblings: true,
+                            exhausted: false,
+                            next_scope_id: 0,
+                            branch_cache: std::collections::HashMap::new(),
+                        };
+                        let value = parse_bare_literal(raw, Some(&constraint), &mut probe);
+                        coerced = if probe.exhausted {
+                            true
+                        } else {
+                            constraint.permits_bounded(&value, &mut probe)
+                        };
+                    }
+                    if !coerced {
+                        compatible = false;
                         break;
                     }
                 }
@@ -807,7 +879,7 @@ impl<'a> SchemaBudget<'a> {
         }
         self.path = old_path;
         self.matching_siblings = old_matching;
-        compatible
+        compatible.then_some((direct, weight))
     }
     fn constraint(&mut self, is_tuple: &mut bool) -> Constraint {
         let Some(root) = self.root else {
@@ -1039,77 +1111,36 @@ fn resolve_syntax(
         }
         SyntaxValue::Object(entries) => {
             let level = budget.path.len();
-            budget
-                .siblings
-                .push((level, std::collections::BTreeMap::new()));
-            let mut deferred: Vec<(String, usize)> = Vec::new();
-            for (index, (key, child)) in entries.iter().enumerate() {
-                budget.path.push(Step::Prop(key.clone()));
-                let parsed = resolve_syntax(child, None, budget);
-                budget.path.pop();
-                if !matches!(child, SyntaxValue::Quoted(_)) {
-                    deferred.push((key.clone(), index));
-                }
+            let scope_id = budget.next_scope_id;
+            budget.next_scope_id += 1;
+            let mut fields = std::collections::BTreeMap::new();
+            for (key, child) in entries {
                 let bare = match child {
                     SyntaxValue::Bare(raw) => Some(raw.clone()),
                     _ => None,
                 };
-                if let Some((_, fields)) = budget.siblings.last_mut() {
-                    fields.insert(
-                        key.clone(),
-                        ParsedSibling {
-                            value: parsed,
-                            bare,
-                        },
-                    );
-                }
+                fields.insert(
+                    key.clone(),
+                    ParsedSibling {
+                        value: plain_syntax(child),
+                        bare,
+                    },
+                );
             }
-            let (_, mut fields) = budget.siblings.pop().expect("object siblings");
-            // A single-property object has no sibling context to change between its
-            // initial resolution and a retry, so never re-resolve its child subtree.
-            if entries.len() > 1
-                && budget.root.is_some()
-                && budget.value_work > 0
-                && !budget.exhausted
-                && !deferred.is_empty()
-            {
-                for (key, child_index) in deferred {
-                    if budget.value_work == 0 || budget.exhausted {
-                        break;
-                    }
-                    let Some(previous) = fields.remove(&key) else {
-                        continue;
-                    };
-                    budget.siblings.push((level, fields));
-                    budget.path.push(Step::Prop(key.clone()));
-                    let resolved = if budget.value_work > 0 && !budget.exhausted {
-                        resolve_syntax(&entries[child_index].1, None, budget)
-                    } else {
-                        previous.value.clone()
-                    };
-                    budget.path.pop();
-                    let (_, mut restored) = budget.siblings.pop().expect("object siblings");
-                    let resolved = if budget.exhausted {
-                        previous.value
-                    } else {
-                        resolved
-                    };
-                    restored.insert(
-                        key,
-                        ParsedSibling {
-                            value: resolved,
-                            bare: previous.bare,
-                        },
-                    );
-                    fields = restored;
-                }
+            budget.siblings.push(SiblingScope {
+                level,
+                id: scope_id,
+                fields,
+            });
+            let mut values = std::collections::BTreeMap::new();
+            for (key, child) in entries {
+                budget.path.push(Step::Prop(key.clone()));
+                let parsed = resolve_syntax(child, None, budget);
+                budget.path.pop();
+                values.insert(key.clone(), parsed);
             }
-            Value::Object(
-                fields
-                    .into_iter()
-                    .map(|(key, sibling)| (key, sibling.value))
-                    .collect(),
-            )
+            budget.siblings.pop().expect("object siblings");
+            Value::Object(values.into_iter().collect())
         }
     }
 }
@@ -1145,6 +1176,8 @@ impl GemmaCall {
             siblings: Vec::new(),
             matching_siblings: false,
             exhausted: false,
+            next_scope_id: 0,
+            branch_cache: std::collections::HashMap::new(),
         };
         let syntax = match parse_syntax(&mut rest, 0) {
             Ok(syntax) => syntax,
@@ -2071,5 +2104,177 @@ nested_exclusive:{v:1,kind:b}}",
         assert_eq!(arr.len(), n);
         assert_eq!(arr[0], json!("1"));
         assert_eq!(arr[n - 1], json!(1));
+    }
+
+    #[test]
+    fn object_alternative_probing_keeps_coherent_coerced_branch() {
+        let branches = json!([
+            {"type": "object", "required": ["kind", "x"], "properties": {
+                "kind": {"const": 1},
+                "x": {"type": "string"}
+            }},
+            {"type": "object", "required": ["kind", "x"], "properties": {
+                "kind": {"const": "1"},
+                "x": {"type": "integer"}
+            }}
+        ]);
+        let tools = [json!({"function": {"name": "discriminate", "parameters": {
+            "type": "object", "properties": {
+                "one": {"oneOf": branches},
+                "any": {"anyOf": branches}
+            }
+        }}})];
+        for body in [
+            "call:discriminate{one:{kind:1,x:2},any:{kind:1,x:2}}",
+            "call:discriminate{any:{x:2,kind:1},one:{x:2,kind:1}}",
+        ] {
+            assert_eq!(
+                parse(body, &tools).unwrap().1,
+                json!({
+                    "one": {"kind": 1, "x": "2"},
+                    "any": {"kind": 1, "x": "2"}
+                }),
+                "{body}"
+            );
+        }
+        for body in [
+            "call:discriminate{one:{kind:<|\"|>1<|\"|>,x:2},any:{kind:<|\"|>1<|\"|>,x:2}}",
+            "call:discriminate{any:{x:2,kind:<|\"|>1<|\"|>},one:{x:2,kind:<|\"|>1<|\"|>}}",
+        ] {
+            assert_eq!(
+                parse(body, &tools).unwrap().1,
+                json!({
+                    "one": {"kind": "1", "x": 2},
+                    "any": {"kind": "1", "x": 2}
+                }),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_property_chains_preserve_later_typed_siblings_in_either_order() {
+        const DEPTH: usize = 18;
+        let mut chain_schema = json!({"type": "string"});
+        for _ in 0..DEPTH {
+            chain_schema = json!({"type": "object", "properties": {
+                "n": chain_schema,
+                "s": {"type": "string"}
+            }});
+        }
+        let tools = [json!({"function": {"name": "chain", "parameters": {
+            "type": "object", "properties": {
+                "chain": chain_schema,
+                "tail": {"type": "string"}
+            }
+        }}})];
+        for chain_first in [true, false] {
+            for n_first in [true, false] {
+                let mut chain = String::new();
+                for _ in 0..DEPTH {
+                    if n_first {
+                        chain.push_str("{n:");
+                    } else {
+                        chain.push_str("{s:<|\"|>side<|\"|>,n:");
+                    }
+                }
+                chain.push_str("<|\"|>leaf<|\"|>");
+                for _ in 0..DEPTH {
+                    if n_first {
+                        chain.push_str(",s:<|\"|>side<|\"|>}");
+                    } else {
+                        chain.push('}');
+                    }
+                }
+                let body = if chain_first {
+                    format!("call:chain{{chain:{chain},tail:456}}")
+                } else {
+                    format!("call:chain{{tail:456,chain:{chain}}}")
+                };
+                let mut expected_chain = json!("leaf");
+                for _ in 0..DEPTH {
+                    expected_chain = json!({"n": expected_chain, "s": "side"});
+                }
+                assert_eq!(
+                    parse(&body, &tools).unwrap().1,
+                    json!({"chain": expected_chain, "tail": "456"}),
+                    "chain_first={chain_first} n_first={n_first}"
+                );
+            }
+        }
+
+        // An undeclared (absent-schema) chain must not starve a later typed sibling.
+        let tail_only_tools = [json!({"function": {"name": "chain", "parameters": {
+            "type": "object", "properties": {"tail": {"type": "string"}}
+        }}})];
+        for tail_first in [false, true] {
+            let mut chain = String::new();
+            for _ in 0..DEPTH {
+                chain.push_str("{n:");
+            }
+            chain.push_str("<|\"|>leaf<|\"|>");
+            for _ in 0..DEPTH {
+                chain.push_str(",s:<|\"|>side<|\"|>}");
+            }
+            let body = if tail_first {
+                format!("call:chain{{tail:456,chain:{chain}}}")
+            } else {
+                format!("call:chain{{chain:{chain},tail:456}}")
+            };
+            let mut expected_chain = json!("leaf");
+            for _ in 0..DEPTH {
+                expected_chain = json!({"n": expected_chain, "s": "side"});
+            }
+            assert_eq!(
+                parse(&body, &tail_only_tools).unwrap().1,
+                json!({"chain": expected_chain, "tail": "456"}),
+                "tail_first={tail_first}"
+            );
+        }
+    }
+
+    #[test]
+    fn wide_discriminated_object_resolves_with_late_discriminator_and_typed_tail() {
+        const FIELDS: usize = 128;
+        let mut props_a = serde_json::Map::new();
+        let mut props_b = serde_json::Map::new();
+        props_a.insert("kind".into(), json!({"const": "a"}));
+        props_b.insert("kind".into(), json!({"const": "b"}));
+        for index in 0..FIELDS {
+            props_a.insert(format!("f{index}"), json!({"type": "string"}));
+            props_b.insert(format!("f{index}"), json!({"type": "integer"}));
+        }
+        let tools = [json!({"function": {"name": "wide_late", "parameters": {
+            "type": "object", "properties": {
+                "wide": {"oneOf": [
+                    {"type": "object", "required": ["kind"], "properties": props_a},
+                    {"type": "object", "required": ["kind"], "properties": props_b}
+                ]},
+                "tail": {"type": "string"}
+            }
+        }}})];
+        for (kind, string_fields) in [("a", true), ("b", false)] {
+            let mut body = String::from("call:wide_late{wide:{");
+            for index in 0..FIELDS {
+                body.push_str(&format!("f{index}:123,"));
+            }
+            body.push_str(&format!("kind:{kind}}},tail:456}}"));
+            let parsed = parse(&body, &tools).unwrap().1;
+            assert_eq!(parsed["tail"], "456");
+            let wide = parsed["wide"].as_object().unwrap();
+            assert_eq!(wide["kind"], kind);
+            for index in 0..FIELDS {
+                let expected = if string_fields {
+                    json!("123")
+                } else {
+                    json!(123)
+                };
+                assert_eq!(
+                    wide[&format!("f{index}")],
+                    expected,
+                    "field f{index} lost its resolved type for kind={kind}"
+                );
+            }
+        }
     }
 }
