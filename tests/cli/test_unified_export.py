@@ -711,9 +711,10 @@ def test_child_export_bypasses_core_cache_and_preserves_kernel_cache(tmp_path, m
 
     observed = {}
 
-    def _fake_prepare(args, *, destination=None):
+    def _fake_prepare(args, *, destination=None, weight_source=None):
         opts = core_snapshot._OPTIONS.get()
         observed["destination"] = destination
+        observed["weight_source"] = weight_source
         observed["cache"] = opts.cache
         observed["kernel_cache"] = opts.kernel_cache
         observed["lcm_atom_dir"] = opts.lcm_atom_dir
@@ -743,6 +744,7 @@ def test_child_export_bypasses_core_cache_and_preserves_kernel_cache(tmp_path, m
     )
     assert serve_mod.export(args_child) == 0
     assert observed["destination"] == child_dest
+    assert observed["weight_source"] is None
     assert observed["cache"] is None
     assert observed["kernel_cache"] == cfg.directory("kernel_cache")
     assert observed["lcm_atom_dir"] == atom_dir
