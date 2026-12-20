@@ -777,6 +777,115 @@ fn t023_composite_timeout_preserves_fencing_for_inflight_gpu_upload() {
 
 
 #[test]
+fn t023_composite_delayed_successful_dram_only_upload_ignores_nvme_deadline() {
+    let Some(RamFittingRig {
+        directory,
+        mut store,
+        hit,
+        gate,
+        uploads,
+    }) = t023_ram_fitting_rig("campaign-t023-dram-only-upload")
+    else {
+        return;
+    };
+    // A first successful restore leaves the chain entirely resident in DRAM.
+    *gate.lock().unwrap() = true;
+    *uploads.gate_open.lock().unwrap() = true;
+    store
+        .fetch(
+            hit.clone(),
+            InboundTicket {
+                key: hit.key,
+                pages: pages(900..900 + hit.pages as u32),
+                slot: StateSlotId(17),
+            },
+        )
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut events = Vec::new();
+    while events.is_empty() {
+        assert!(Instant::now() < deadline, "initial DRAM restore did not complete");
+        store.poll(&mut events).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        matches!(
+            events.as_slice(),
+            [StoreEvent::Fetched { key, result: Ok(_) }] if *key == hit.key
+        ),
+        "initial restore must populate DRAM: {events:?}"
+    );
+    events.clear();
+
+    // Delay a subsequent restore whose chain is fully resident: no disk reads
+    // start, used_disk stays false, and only the GPU upload is in flight.
+    *uploads.gate_open.lock().unwrap() = false;
+    store.set_restore_timeout(Duration::from_secs(30));
+    store
+        .fetch(
+            hit.clone(),
+            InboundTicket {
+                key: hit.key,
+                pages: pages(910..910 + hit.pages as u32),
+                slot: StateSlotId(18),
+            },
+        )
+        .unwrap();
+    assert_eq!(store.inbound_records(), 1);
+    let inbound = &store.inbound[&hit.key];
+    assert!(!inbound.used_disk);
+    assert!(inbound.uploading);
+    assert!(
+        inbound
+            .nodes
+            .iter()
+            .all(|node| matches!(node.state, NodeState::Resident)),
+        "all chain nodes must be DRAM resident before the delayed upload"
+    );
+
+    // Expire the NVMe restore deadline while the upload is still delayed: a
+    // pure DRAM upload must not receive a timeout error or release its ticket.
+    store.set_restore_timeout(Duration::from_nanos(1));
+    let mut extra = Vec::new();
+    for _ in 0..4 {
+        store.poll(&mut extra).unwrap();
+        assert!(
+            extra.is_empty(),
+            "pure DRAM upload must not emit an NVMe timeout MISS: {extra:?}"
+        );
+    }
+    assert_eq!(store.inbound_records(), 1);
+    assert_eq!(store.stats().fetch_failed, 0);
+    assert_eq!(store.stats().inbound_in_flight, 1);
+    assert!(store.inbound[&hit.key].uploading);
+
+    // Releasing the delayed upload must complete successfully rather than
+    // substituting the expired NVMe deadline.
+    *uploads.gate_open.lock().unwrap() = true;
+    while events.is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "delayed DRAM-only upload did not complete after release"
+        );
+        store.poll(&mut events).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        matches!(
+            events.as_slice(),
+            [StoreEvent::Fetched { key, result: Ok(_) }] if *key == hit.key
+        ),
+        "delayed successful DRAM-only upload must not become a timeout failure: {events:?}"
+    );
+    assert_eq!(store.stats().fetch_failed, 0);
+    assert_eq!(store.inbound_records(), 0);
+
+    store.close().unwrap();
+    drop(store);
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
 fn t023_composite_late_reply_cannot_corrupt_subsequent_same_key_restore() {
     let Some(RamFittingRig {
         directory,
@@ -956,6 +1065,240 @@ fn t023_composite_waiting_restore_without_own_disk_read_emits_timeout_miss() {
         assert!(drain.is_empty(), "quarantine cleanup emitted extra events: {drain:?}");
         std::thread::sleep(Duration::from_millis(1));
     }
+    store.close().unwrap();
+    drop(store);
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn t023_composite_distinct_endpoint_waiting_on_shared_ancestor_times_out_cleanly() {
+    let Some(directory) = test_directory("composite", "campaign-t023-shared-ancestor")
+    else {
+        return;
+    };
+    const TOKENS: u32 = 192;
+    const SHARED_TOKENS: u32 = 128;
+    let mut shared_tokens = PrefixHistory::new(IDENTITY);
+    let mut branch_tokens = PrefixHistory::new(IDENTITY);
+    let tokens_for = |branch: Option<u32>| -> Vec<u32> {
+        (0..TOKENS)
+            .map(|token| {
+                let base = token.wrapping_mul(2654435761);
+                match branch {
+                    Some(marker) if token >= SHARED_TOKENS => base ^ marker.wrapping_mul(0x9e37_79b9),
+                    _ => base,
+                }
+            })
+            .collect()
+    };
+    shared_tokens.append(&tokens_for(None), &[]).unwrap();
+    branch_tokens.append(&tokens_for(Some(17)), &[]).unwrap();
+    assert_eq!(
+        shared_tokens.key_at(u64::from(SHARED_TOKENS)),
+        branch_tokens.key_at(u64::from(SHARED_TOKENS)),
+        "branches must share the ancestor prefix key"
+    );
+
+    let mut ids = Ids::new();
+    let root_cp = checkpoint(
+        &mut ids,
+        &shared_tokens,
+        u64::from(SHARED_TOKENS),
+        None,
+        pages(0..2),
+        2,
+        StateSlotId(1),
+    );
+    let leaf_a = checkpoint(
+        &mut ids,
+        &shared_tokens,
+        u64::from(TOKENS),
+        Some(u64::from(SHARED_TOKENS)),
+        pages(0..3),
+        1,
+        StateSlotId(2),
+    );
+    let leaf_b = checkpoint(
+        &mut ids,
+        &branch_tokens,
+        u64::from(TOKENS),
+        Some(u64::from(SHARED_TOKENS)),
+        pages(0..3),
+        1,
+        StateSlotId(3),
+    );
+    assert_ne!(leaf_a.key, leaf_b.key);
+    assert_eq!(leaf_a.parent(), Some(root_cp.key));
+    assert_eq!(leaf_b.parent(), Some(root_cp.key));
+
+    let mut writer = composite(&directory, 32, 8, 1 << 30);
+    let _ = written(&mut writer, &root_cp, None, 1);
+    let _ = written(&mut writer, &leaf_a, Some(root_cp.key), 2);
+    let _ = written(&mut writer, &leaf_b, Some(root_cp.key), 3);
+    writer.close().unwrap();
+    drop(writer);
+
+    let geom = geometry();
+    let layout = Layout::new(&geom).unwrap();
+    let intake = crate::offload::intake_slots(&layout, 1);
+    let record_slots = layout.record_slots(2, true);
+    let pool = SlabPool::new(PAGE_RECORD, 4 * record_slots + intake + 8, intake).unwrap();
+    let (memory_inner, _gpu) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
+    let uploads = HeldUploadCopier::wrap(memory_inner, &geom);
+    let memory = MemoryStore::new_flat(IDENTITY, pool.clone(), uploads.copier.clone()).unwrap();
+    let gate = Arc::new(Mutex::new(false));
+    let staged = Staged::new(
+        Some(pool),
+        StoppedCopier::shared(&geom).unwrap(),
+        crate::disk::DiskThread::start("campaign-t023-shared-ancestor").unwrap(),
+    );
+    let transport = CompositeGatedTransport {
+        inner: staged,
+        gate: gate.clone(),
+    };
+    let directory_lock = crate::testing::directory_lock(&directory).unwrap();
+    let scanned = crate::record::scan(
+        &directory_lock,
+        &IDENTITY,
+        &FINGERPRINT,
+        geom[0].page_tokens,
+        &crate::record::rank_sizes(&geom),
+    )
+    .unwrap();
+    let disk = DiskStore::new(
+        directory_lock,
+        IDENTITY,
+        FINGERPRINT,
+        1 << 30,
+        geom,
+        scanned,
+        Box::new(transport),
+    )
+    .unwrap();
+    let mut store = CompositeStore::new(memory, disk).unwrap();
+    store.set_restore_timeout(Duration::from_secs(30));
+
+    // Preload the other endpoint's leaf so the distinct restore only waits on
+    // the shared ancestor being filled by the first restore.
+    super::landed(&mut store, leaf_b.key, leaf_b.bucket, leaf_b.tail_pages, 77);
+    assert!(store.memory.record(&leaf_b.key).is_some());
+
+    let hit_a = store.lookup(&shared_tokens, 0, u64::MAX).unwrap();
+    let hit_b = store.lookup(&branch_tokens, 0, u64::MAX).unwrap();
+    assert_eq!(hit_a.chain.nodes, vec![root_cp.key, leaf_a.key]);
+    assert_eq!(hit_b.chain.nodes, vec![root_cp.key, leaf_b.key]);
+    assert!(
+        store.retains_chain(&hit_b.chain),
+        "preloaded leaf must make the second chain eligible for composite restore"
+    );
+
+    // First restore starts hanging disk reads for the shared ancestor and its
+    // own leaf, then expires into the generation-keyed quarantine.
+    store
+        .fetch(
+            hit_a.clone(),
+            InboundTicket {
+                key: hit_a.key,
+                pages: pages(200..200 + hit_a.pages as u32),
+                slot: StateSlotId(5),
+            },
+        )
+        .unwrap();
+    let mut events = Vec::new();
+    store.poll(&mut events).unwrap();
+    assert!(events.is_empty());
+    store.set_restore_timeout(Duration::from_nanos(1));
+    store.poll(&mut events).unwrap();
+    assert!(
+        matches!(
+            events.as_slice(),
+            [StoreEvent::Fetched { key, result: Err(error) }]
+                if *key == hit_a.key && error.to_string().contains("timed out")
+        ),
+        "first distinct restore must deliver its timeout MISS: {events:?}"
+    );
+    events.clear();
+    assert_eq!(store.quarantined.len(), 1);
+    assert_eq!(store.inbound_records(), 0);
+
+    // The distinct endpoint restore attaches its resident leaf and waits on
+    // the shared ancestor's incomplete memory record without starting a disk
+    // read of its own (used_disk == false).
+    store
+        .fetch(
+            hit_b.clone(),
+            InboundTicket {
+                key: hit_b.key,
+                pages: pages(300..300 + hit_b.pages as u32),
+                slot: StateSlotId(7),
+            },
+        )
+        .unwrap();
+    assert_eq!(store.inbound_records(), 1);
+    {
+        let inbound = &store.inbound[&hit_b.key];
+        assert!(!inbound.used_disk);
+        assert_eq!(inbound.reads, 0);
+        assert!(!inbound.uploading);
+        assert_eq!(
+            inbound
+                .nodes
+                .iter()
+                .find(|node| node.key == root_cp.key)
+                .map(|node| matches!(node.state, NodeState::Waiting)),
+            Some(true),
+            "shared ancestor must be waiting on the first restore's incomplete copy"
+        );
+        assert!(
+            inbound
+                .nodes
+                .iter()
+                .find(|node| node.key == leaf_b.key)
+                .is_some_and(|node| matches!(node.state, NodeState::Resident))
+        );
+    }
+
+    // Even with no own disk read, awaiting the shared ancestor is disk-dependent
+    // work and the distinct endpoint's deadline must emit its own MISS.
+    store.poll(&mut events).unwrap();
+    assert!(
+        matches!(
+            events.as_slice(),
+            [StoreEvent::Fetched { key, result: Err(error) }]
+                if *key == hit_b.key && error.to_string().contains("timed out")
+        ),
+        "distinct endpoint waiting on the shared ancestor must deliver one timeout MISS: {events:?}"
+    );
+    assert_eq!(store.inbound_records(), 0);
+    assert_eq!(store.quarantined.len(), 1, "first generation stays quarantined");
+    assert_eq!(store.stats().fetch_failed, 2);
+    assert_eq!(store.disk.index().node(&root_cp.key).unwrap().pins(), 1);
+    assert_eq!(store.disk.index().node(&leaf_a.key).unwrap().pins(), 1);
+    assert_eq!(store.disk.index().node(&leaf_b.key).unwrap().pins(), 0);
+    assert_eq!(store.memory.index().node(&leaf_b.key).unwrap().pins(), 0);
+    assert!(store.memory.record(&leaf_b.key).is_some());
+    assert!(uploads.submissions.lock().unwrap().is_empty());
+
+    // Let the old hung reads finish: the quarantined generation releases its
+    // host slots and disk pins without emitting or uploading anything.
+    events.clear();
+    *gate.lock().unwrap() = true;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while store.disk_jobs() != 0
+        || !store.quarantined.is_empty()
+        || store.disk.index().node(&root_cp.key).unwrap().pins() != 0
+        || store.disk.index().node(&leaf_a.key).unwrap().pins() != 0
+    {
+        assert!(Instant::now() < deadline, "shared-ancestor quarantine did not drain");
+        let mut drain = Vec::new();
+        store.poll(&mut drain).unwrap();
+        assert!(drain.is_empty(), "quarantine drain emitted extra events: {drain:?}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(events.is_empty());
+    assert!(uploads.submissions.lock().unwrap().is_empty());
+    assert_eq!(uploads.executed.load(std::sync::atomic::Ordering::SeqCst), 0);
+
     store.close().unwrap();
     drop(store);
     let _ = fs::remove_dir_all(directory);

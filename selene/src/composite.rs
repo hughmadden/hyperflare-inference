@@ -97,6 +97,19 @@ struct Inbound {
     uploading: bool,
 }
 
+impl Inbound {
+    /// Whether the restore still depends on NVMe reads or disk-backed nodes.
+    /// An entirely resident DRAM chain proceeds directly to its GPU upload and
+    /// is outside the NVMe restore deadline.
+    fn awaits_disk_work(&self) -> bool {
+        self.used_disk
+            || self
+                .nodes
+                .iter()
+                .any(|node| !matches!(node.state, NodeState::Resident))
+    }
+}
+
 /// Host-buffer and disk-pin ownership retained after a timed-out NVMe-to-RAM
 /// restore has already reported its scheduler-facing failure. No GPU upload is
 /// started for this fetch; late disk reads release their memory slots, and the
@@ -389,7 +402,8 @@ impl CompositeStore {
     }
 
     /// Bound composite NVMe-to-RAM restore I/O and delegated disk restores
-    /// with the same deadline as the disk tier.
+    /// with the same deadline as the disk tier. A chain whose records are all
+    /// resident in DRAM uploads directly and is not subject to this deadline.
     pub fn set_restore_timeout(&mut self, timeout: Duration) {
         self.restore_timeout = timeout;
         self.disk.set_restore_timeout(timeout);
@@ -2483,7 +2497,10 @@ impl CompositeStore {
         let timed_out: Vec<PrefixKey> = self
             .inbound
             .iter()
-            .filter(|(_, inbound)| inbound.started.elapsed() >= self.restore_timeout)
+            .filter(|(_, inbound)| {
+                inbound.started.elapsed() >= self.restore_timeout
+                    && inbound.awaits_disk_work()
+            })
             .map(|(key, _)| *key)
             .collect();
         for fetch in timed_out {
