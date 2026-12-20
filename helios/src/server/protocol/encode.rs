@@ -21,42 +21,174 @@ pub(super) fn thinking_signature(text: &str) -> String {
     format!("flare-thinking-v1:{:x}", Sha256::digest(text.as_bytes()))
 }
 
-fn recover_custom_input(arguments: &str) -> Option<String> {
+fn skip_json_ws(bytes: &[u8], mut index: usize) -> usize {
+    while index < bytes.len() && matches!(bytes[index], b' ' | b'\t' | b'\n' | b'\r') {
+        index += 1;
+    }
+    index
+}
+
+fn json_hex4(bytes: &[u8], start: usize) -> Option<u16> {
+    let mut value = 0u16;
+    for &byte in bytes.get(start..start + 4)? {
+        let digit = match byte {
+            b'0'..=b'9' => u16::from(byte - b'0'),
+            b'a'..=b'f' => u16::from(byte - b'a' + 10),
+            b'A'..=b'F' => u16::from(byte - b'A' + 10),
+            _ => return None,
+        };
+        value = (value << 4) | digit;
+    }
+    Some(value)
+}
+
+/// Returns the end offset of a JSON string and whether its closing quote was
+/// present. An incomplete escape or UTF-16 surrogate at the end is excluded so
+/// the preceding decoded prefix remains recoverable.
+fn json_string_prefix_end(bytes: &[u8], quote: usize) -> (usize, bool) {
+    let mut index = quote + 1;
+    let mut safe = index;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' => return (index + 1, true),
+            b'\\' => {
+                let Some(&escape) = bytes.get(index + 1) else {
+                    break;
+                };
+                match escape {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                        index += 2;
+                        safe = index;
+                    }
+                    b'u' => {
+                        if index + 6 > bytes.len() {
+                            break;
+                        }
+                        let Some(code) = json_hex4(bytes, index + 2) else {
+                            break;
+                        };
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if index + 12 > bytes.len()
+                                || bytes[index + 6] != b'\\'
+                                || bytes[index + 7] != b'u'
+                            {
+                                break;
+                            }
+                            let Some(low) = json_hex4(bytes, index + 8) else {
+                                break;
+                            };
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                break;
+                            }
+                            index += 12;
+                            safe = index;
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            break;
+                        } else {
+                            index += 6;
+                            safe = index;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            byte if byte < 0x20 => break,
+            _ => {
+                index += 1;
+                safe = index;
+            }
+        }
+    }
+    (safe, false)
+}
+
+fn skip_json_value(bytes: &[u8], mut index: usize) -> usize {
+    index = skip_json_ws(bytes, index);
+    let Some(&first) = bytes.get(index) else {
+        return index;
+    };
+    if first == b'"' {
+        return json_string_prefix_end(bytes, index).0;
+    }
+    if matches!(first, b'{' | b'[') {
+        let mut depth = 0usize;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'"' => {
+                    let (end, closed) = json_string_prefix_end(bytes, index);
+                    index = end;
+                    if !closed {
+                        return index;
+                    }
+                }
+                b'{' | b'[' => {
+                    depth += 1;
+                    index += 1;
+                }
+                b'}' | b']' => {
+                    depth -= 1;
+                    index += 1;
+                    if depth == 0 {
+                        return index;
+                    }
+                }
+                _ => index += 1,
+            }
+        }
+        return index;
+    }
+    while index < bytes.len() && !matches!(bytes[index], b',' | b'}' | b']') {
+        index += 1;
+    }
+    index
+}
+
+pub(super) fn recover_custom_input(arguments: &str) -> Option<String> {
     if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(arguments) {
         return map.get("input").and_then(Value::as_str).map(str::to_owned);
     }
-    let needle = "\"input\"";
-    let key = arguments.find(needle)?;
-    let rest = arguments[key + needle.len()..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    if !rest.starts_with('"') {
+    let bytes = arguments.as_bytes();
+    let mut index = skip_json_ws(bytes, 0);
+    if bytes.get(index) != Some(&b'{') {
         return None;
     }
-    let bytes = rest.as_bytes();
-    let mut index = 1;
-    let mut escaped = false;
-    let mut closed = false;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if escaped {
-            escaped = false;
-        } else if byte == b'\\' {
-            escaped = true;
-        } else if byte == b'"' {
-            index += 1;
-            closed = true;
-            break;
+    index += 1;
+    loop {
+        index = skip_json_ws(bytes, index);
+        match bytes.get(index)? {
+            b'}' => return None,
+            b'"' => {}
+            _ => return None,
         }
-        index += 1;
-    }
-    let mut literal = rest[..index].to_owned();
-    if !closed {
-        if escaped {
-            literal.pop();
+        let (key_end, closed) = json_string_prefix_end(bytes, index);
+        if !closed {
+            return None;
         }
-        literal.push('"');
+        let key: String = serde_json::from_str(&arguments[index..key_end]).ok()?;
+        index = skip_json_ws(bytes, key_end);
+        if bytes.get(index) != Some(&b':') {
+            return None;
+        }
+        index = skip_json_ws(bytes, index + 1);
+        if key == "input" {
+            if bytes.get(index) != Some(&b'"') {
+                return None;
+            }
+            let (value_end, closed) = json_string_prefix_end(bytes, index);
+            let mut literal = arguments[index..value_end].to_owned();
+            if !closed {
+                literal.push('"');
+            }
+            return serde_json::from_str::<String>(&literal).ok();
+        }
+        index = skip_json_value(bytes, index);
+        index = skip_json_ws(bytes, index);
+        match bytes.get(index)? {
+            b',' => index += 1,
+            b'}' => return None,
+            _ => return None,
+        }
     }
-    serde_json::from_str::<String>(&literal).ok()
 }
 
 fn recover_call_text(name: &str, arguments: &str) -> String {
@@ -523,9 +655,14 @@ impl Encoder {
                 id,
                 name,
                 arguments,
+                incomplete,
                 ..
             } => {
-                json!({"type":"tool_use","id":id,"name":name,"input":if complete{serde_json::from_str::<Value>(arguments).unwrap_or(json!({}))}else{json!({})}})
+                let mut block = json!({"type":"tool_use","id":id,"name":name,"input":if complete{serde_json::from_str::<Value>(arguments).unwrap_or(json!({}))}else{json!({})}});
+                if *incomplete {
+                    block["incomplete"] = json!(true);
+                }
+                block
             }
         }
     }
@@ -551,7 +688,15 @@ impl Encoder {
                 if let Block::Reasoning(text) = &self.outputs[0].blocks[i] {
                     frames.push(self.named("content_block_delta",json!({"index":i,"delta":{"type":"signature_delta","signature":thinking_signature(text)}})));
                 }
-                frames.push(self.named("content_block_stop", json!({"index":i})));
+                let incomplete = matches!(
+                    &self.outputs[0].blocks[i],
+                    Block::Tool { incomplete: true, .. }
+                );
+                let mut stop = json!({"index":i});
+                if incomplete {
+                    stop["incomplete"] = json!(true);
+                }
+                frames.push(self.named("content_block_stop", stop));
             }
             (Protocol::Responses, Change::Start(i)) => {
                 frames.push(self.named(
@@ -821,11 +966,12 @@ impl Encoder {
         }
         let stop = if self.tool_limit_reached { None } else { stop };
         let mut frames = vec![];
+        let mut chat_recovery = None;
         if self.protocol == Protocol::Chat {
             if drops_unfinished_call(cause) {
-                let preserved = preserve_truncated
-                    && self.chats[index].recover_unfinished_call();
-                if !preserved {
+                if preserve_truncated {
+                    chat_recovery = Some(self.chats[index].recover_truncated_call());
+                } else {
                     self.chats[index].discard_unfinished_call();
                 }
             }
@@ -835,13 +981,8 @@ impl Encoder {
         for change in changes {
             if let Change::End(i) = &change {
                 if self.outputs[index].is_abandoned(*i) {
-                    if self.protocol == Protocol::Messages
-                        && preserve_truncated
-                        && self.outputs[index].blocks.len() == 1
-                        && let Block::Tool { name, arguments, .. } = &self.outputs[index].blocks[*i]
-                    {
-                        let text = recover_call_text(name, arguments);
-                        self.outputs[index].replace_abandoned_with_text(*i, text);
+                    if self.protocol == Protocol::Messages && preserve_truncated {
+                        self.outputs[index].mark_incomplete(*i);
                     } else if self.protocol == Protocol::Responses {
                         // An abandoned block is incomplete whatever ended it.
                         self.incomplete_item = Some(*i);
@@ -854,21 +995,45 @@ impl Encoder {
             }
             frames.extend(self.change(change)?);
         }
+        let mut recovery_text = None;
         if let Some(i) = self.outputs[index].abandoned_index() {
-            let keep_custom = self.protocol == Protocol::Responses
-                && preserve_truncated
-                && matches!(
-                    self.outputs[index].blocks.get(i),
-                    Some(Block::Tool { name, .. })
-                        if self.tool(name).is_some_and(|tool| tool.custom)
-                );
-            if keep_custom {
-                self.outputs[index].clear_abandoned();
-            } else {
-                self.outputs[index].discard_abandoned();
-                if self.protocol == Protocol::Responses && self.incomplete_item == Some(i) {
-                    self.incomplete_item = None;
+            match self.protocol {
+                Protocol::Messages if preserve_truncated => {
+                    if self.outputs[index].text().trim().is_empty()
+                        && let Block::Tool { name, arguments, .. } =
+                            &self.outputs[index].blocks[i]
+                    {
+                        recovery_text = Some(recover_call_text(name, arguments));
+                    }
+                    self.outputs[index].clear_abandoned();
                 }
+                Protocol::Responses if preserve_truncated => {
+                    self.outputs[index].clear_abandoned();
+                }
+                _ => {
+                    self.outputs[index].discard_abandoned();
+                    if self.protocol == Protocol::Responses && self.incomplete_item == Some(i) {
+                        self.incomplete_item = None;
+                    }
+                }
+            }
+        }
+        if let Some(text) = recovery_text {
+            let block = self.outputs[index].append_text(text.clone());
+            frames.extend(self.change(Change::Start(block))?);
+            frames.extend(self.change(Change::Delta(block, text))?);
+            frames.extend(self.change(Change::End(block))?);
+        }
+        if let Some(recovery) = chat_recovery {
+            if let Some(content) = recovery.content_added {
+                frames.push(self.chunk(index, json!({"content": content}), Value::Null));
+            }
+            for call_index in recovery.incomplete_calls {
+                frames.push(self.chunk(
+                    index,
+                    json!({"tool_calls":[{"index":call_index,"status":"incomplete"}]}),
+                    Value::Null,
+                ));
             }
         }
         if matches!(self.tool_choice, ToolChoice::Required | ToolChoice::Named(_))

@@ -55,6 +55,11 @@ struct Call {
     ended: bool,
 }
 
+pub(crate) struct ChatRecovery {
+    pub content_added: Option<String>,
+    pub incomplete_calls: Vec<usize>,
+}
+
 pub(crate) struct Accumulator {
     id: String,
     content: String,
@@ -174,26 +179,38 @@ impl Accumulator {
             self.calls.pop();
         }
     }
-    /// Retain an unfinished call when dropping it would leave an empty turn,
-    /// preserving generated input as recoverable content.
-    pub(crate) fn recover_unfinished_call(&mut self) -> bool {
-        if self.content.trim().is_empty()
-            && !self.calls.iter().any(|call| call.ended)
-            && self.calls.last().is_some_and(|call| !call.ended)
-        {
-            let recovered = {
-                let call = self.calls.last().unwrap();
-                if call.arguments.trim().is_empty() {
-                    call.name.clone()
-                } else {
-                    call.arguments.clone()
-                }
+    /// Retain an unfinished call announced before a truncating stop or output
+    /// limit, mark it incomplete, and add recoverable content when the turn has
+    /// no assistant text yet.
+    pub(crate) fn recover_truncated_call(&mut self) -> ChatRecovery {
+        let incomplete_calls: Vec<usize> = self
+            .calls
+            .iter()
+            .enumerate()
+            .filter_map(|(index, call)| (!call.ended).then_some(index))
+            .collect();
+        if incomplete_calls.is_empty() {
+            return ChatRecovery {
+                content_added: None,
+                incomplete_calls,
             };
-            self.content = recovered;
-            self.allow_unfinished = true;
-            true
+        }
+        self.allow_unfinished = true;
+        let content_added = if self.content.trim().is_empty() {
+            let call = &self.calls[*incomplete_calls.last().unwrap()];
+            let recovered = if call.arguments.trim().is_empty() {
+                call.name.clone()
+            } else {
+                call.arguments.clone()
+            };
+            self.content = recovered.clone();
+            Some(recovered)
         } else {
-            false
+            None
+        };
+        ChatRecovery {
+            content_added,
+            incomplete_calls,
         }
     }
     pub(crate) fn message(&self) -> Value {
@@ -202,7 +219,13 @@ impl Accumulator {
             message["reasoning_content"] = Value::String(self.reasoning.clone());
         }
         if !self.calls.is_empty() {
-            message["tool_calls"] = Value::Array(self.calls.iter().map(|call| json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}})).collect());
+            message["tool_calls"] = Value::Array(self.calls.iter().map(|call| {
+                let mut value = json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}});
+                if !call.ended {
+                    value["status"] = json!("incomplete");
+                }
+                value
+            }).collect());
         }
         message
     }
@@ -1719,6 +1742,7 @@ pub(super) enum Block {
         name: String,
         arguments: String,
         ended: bool,
+        incomplete: bool,
     },
 }
 #[derive(Clone, Debug)]
@@ -1795,12 +1819,15 @@ impl ResponseOutput {
             self.calls.retain(|call_index| *call_index != index);
         }
     }
-    pub fn replace_abandoned_with_text(&mut self, index: usize, text: String) {
-        self.blocks[index] = Block::Text(text);
-        self.calls.retain(|call_index| *call_index != index);
-        if self.abandoned == Some(index) {
-            self.abandoned = None;
+    pub fn mark_incomplete(&mut self, index: usize) {
+        if let Block::Tool { incomplete, .. } = &mut self.blocks[index] {
+            *incomplete = true;
         }
+    }
+    pub fn append_text(&mut self, text: String) -> usize {
+        let index = self.blocks.len();
+        self.blocks.push(Block::Text(text));
+        index
     }
     pub fn apply(&mut self, event: Event, request_id: &str) -> Result<Vec<Change>> {
         let mut changes = vec![];
@@ -1858,6 +1885,7 @@ impl ResponseOutput {
                     name,
                     arguments: String::new(),
                     ended: false,
+                    incomplete: false,
                 });
                 self.calls.push(i);
                 self.open = Some(i);

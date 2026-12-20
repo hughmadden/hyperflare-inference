@@ -552,6 +552,7 @@ fn t041_unclosed_reasoning_eos_not_empty_completed() {
 
 #[test]
 fn t042_truncated_dsml_tool_call_recoverable() {
+    use super::tests::assert_stream_matches_buffered;
     let tools_json = vec![json!({"type":"function","function":{"name":"lookup"}})];
     let truncated = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">\n<｜DSML｜ parameter name=\"x\" string=\"true\">partial🙂";
     for cause in [Termination::OutputLimit, Termination::UserStop] {
@@ -565,27 +566,24 @@ fn t042_truncated_dsml_tool_call_recoverable() {
         )
         .expect("DSML parser finishes a truncated call without error");
 
-        // Chat: buffered response must not be an empty turn, and streaming must not
-        // announce a call the buffered message drops.
+        // Chat: streaming reconstruction matches the buffered message, the turn
+        // carries recoverable content, and incomplete calls are marked.
         let mut enc = encoder(Protocol::Chat, vec![inference_tool("lookup", false)]);
         let mut frames = enc.start();
         frames.extend(enc.apply(0, events.clone()).unwrap());
         frames.extend(enc.finish(0, cause, 12, 0, None).unwrap());
         let response = enc.response();
+        assert_stream_matches_buffered(
+            Protocol::Chat,
+            &frames,
+            &response,
+            &format!("campaign T042 Chat {cause:?}"),
+        );
         let message = &response["choices"][0]["message"];
         let content = message["content"].as_str().unwrap_or("");
-        let valid_complete_tool = message["tool_calls"]
-            .as_array()
-            .is_some_and(|calls| {
-                !calls.is_empty()
-                    && calls.iter().all(|call| {
-                        let arguments = call["function"]["arguments"].as_str().unwrap_or("");
-                        serde_json::from_str::<Value>(arguments).is_ok_and(|value| value.is_object())
-                    })
-            });
         assert!(
-            !content.trim().is_empty() || valid_complete_tool,
-            "truncated DSML tool call ({cause:?}) returned an empty Chat turn: {response}"
+            !content.trim().is_empty(),
+            "truncated DSML tool call ({cause:?}) returned empty Chat content: {response}"
         );
         let streamed_calls: std::collections::BTreeSet<u64> = frames
             .iter()
@@ -594,32 +592,50 @@ fn t042_truncated_dsml_tool_call_recoverable() {
             .filter_map(|call| call["index"].as_u64())
             .collect();
         let buffered_calls = message["tool_calls"].as_array().map_or(0, Vec::len);
-        if !valid_complete_tool {
-            assert_eq!(
-                streamed_calls.len(),
-                buffered_calls,
-                "streaming announced an unfinished tool call omitted by buffered Chat: {response}"
-            );
-        }
+        assert_eq!(
+            streamed_calls.len(),
+            buffered_calls,
+            "streaming and buffered Chat disagree on announced tool calls: {response}"
+        );
+        assert!(
+            message["tool_calls"].as_array().is_none_or(|calls| calls.iter().all(
+                |call| call["status"] == "incomplete"
+            )),
+            "truncated DSML Chat call was not marked incomplete: {response}"
+        );
 
-        // Anthropic Messages: buffered response must carry recoverable text, not
-        // just an empty turn with max_tokens/stop_sequence.
+        // Anthropic Messages: streaming reconstruction matches the buffered
+        // response, recovered text is present, and tool_use blocks are marked
+        // incomplete rather than presented as executable tool calls.
         let mut messages = encoder(Protocol::Messages, vec![inference_tool("lookup", false)]);
         let mut message_frames = messages.start();
         message_frames.extend(messages.apply(0, events.clone()).unwrap());
         message_frames.extend(messages.finish(0, cause, 12, 0, None).unwrap());
         let message_response = messages.response();
-        let has_recoverable_text = message_response["content"]
-            .as_array()
-            .is_some_and(|blocks| {
-                blocks.iter().any(|block| {
-                    block["type"] == "text"
-                        && block["text"].as_str().is_some_and(|text| !text.trim().is_empty())
-                })
-            });
+        assert_stream_matches_buffered(
+            Protocol::Messages,
+            &message_frames,
+            &message_response,
+            &format!("campaign T042 Messages {cause:?}"),
+        );
+        let blocks = message_response["content"].as_array().unwrap();
         assert!(
-            has_recoverable_text,
+            blocks.iter().any(|block| {
+                block["type"] == "text"
+                    && block["text"].as_str().is_some_and(|text| !text.trim().is_empty())
+            }),
             "truncated DSML tool call ({cause:?}) returned an empty Messages turn: {message_response}"
+        );
+        assert!(
+            blocks
+                .iter()
+                .filter(|block| block["type"] == "tool_use")
+                .all(|block| block["incomplete"] == true),
+            "truncated DSML Messages tool block was not marked incomplete: {message_response}"
+        );
+        assert_ne!(
+            message_response["stop_reason"], "tool_use",
+            "truncated DSML Messages turn reported an executable tool stop: {message_response}"
         );
     }
 
@@ -674,6 +690,12 @@ fn t042_truncated_dsml_tool_call_recoverable() {
     assert_eq!(done.as_deref(), Some(expected));
     assert_eq!(item_done.as_deref(), Some(expected));
     assert_eq!(final_item.as_deref(), Some(expected));
+    assert_stream_matches_buffered(
+        Protocol::Responses,
+        &frames,
+        &response,
+        "campaign T042 Responses custom",
+    );
 
     // Complete custom calls still validate and unwrap the input wrapper.
     let complete_events = vec![

@@ -422,19 +422,30 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   closing before `string`, caps UTF-8 name+arguments at `1 MiB` (enforced on
   the crossing append without retracting streamed fragments), discards text
   after the closing calls block, and switches to verbatim structured answers
-  once answer content starts. Tagged parsers emit only complete envelopes;
-  truncated announced calls omit from buffered bodies (except natural EOS) and
-  report `incomplete` on Responses (empty input for custom calls), failing
-  required/named `tool_choice` with HTTP 500 or terminal SSE error. At natural
-  completion only, non-strict calls omitting their wrapper closer recover when
-  arguments are self-delimited with no trailing non-whitespace: GLM (≥1 closed
+  once answer content starts. Tagged parsers emit only complete envelopes.
+  When an output limit or client stop interrupts an announced non-strict call,
+  streaming and buffered responses preserve the same call and generated partial
+  input with an explicit incomplete marker: Chat keeps `tool_calls[].status =
+  "incomplete"` with `length`/`stop`; Messages keeps the `tool_use` block with
+  `incomplete: true` and a stop reason other than `tool_use`; Responses keeps
+  the item with `status: "incomplete"` and recovers the maximal valid custom
+  input prefix across JSON and Unicode escapes. Chat and Messages append the
+  generated call text as assistant text content when no assistant text exists.
+  Completed earlier calls remain intact. Required/named `tool_choice` still
+  fails with HTTP 500 or a terminal SSE error when only an incomplete call
+  exists. Natural EOS still errors; cancellation and execution errors discard
+  announced unfinished calls; strict calls are buffered until validated and
+  omitted on limit/stop. At natural completion only, non-strict calls omitting
+  their wrapper closer recover when arguments are self-delimited with no
+  trailing non-whitespace: GLM (≥1 closed
   `<arg_key>...</arg_key><arg_value>...</arg_value>` without `</tool_call>`),
   function-tag (≥1 closed `<parameter=...>...</parameter>` without `</function>`
   or closed by `</tool_call>`), Gemma 4 (balanced `{...}` without `<tool_call|>`),
   MiniMax XML (≥1 closed parameter without `</invoke>` or closed by
   `</tool_call>`), and `TAGGED_JSON` (complete JSON object, `arguments`
   object/JSON-object string/null/omitted `{}`). Bare headers, undecided openers,
-  unclosed args, strict calls, and limit/stop-truncated calls never recover.
+  unclosed args, strict calls, and limit/stop-truncated calls never recover as
+  complete calls.
   Literal outer closers inside non-JSON values stay argument text under the
   `1 MiB` bound. Qwen strips one leading/trailing wrapping newline from
   parameter values; MiMo keeps values verbatim. XTML retains the original text
