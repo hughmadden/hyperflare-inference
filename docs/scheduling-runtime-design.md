@@ -317,7 +317,21 @@ medians across 3 total active KV-token buckets (`< 6144`, `6144..24576`,
 `>= 24576`, summed across active lanes' `start_position`) with per-stratum TTL
 expiry (`estimate_ttl_ns`), interpolating unpopulated middle buckets, falling
 back to the nearest populated bucket so a measured shape never reverts to `0`,
-and retaining the flat all-context rolling median for scalar normalizers. Solo
+and retaining the flat all-context rolling median for scalar normalizers.
+Each `DECODE`/`SPECULATIVE` graph records per-stratum retained medians,
+observation timestamps, invalidation, pending-spike, and confirmation flags;
+graph-level observation state is a derived summary, where any pending or
+invalidated stratum keeps the graph stale. An isolated slowdown above 20% marks
+only the observed stratum pending while preserving its pre-spike retained median
+and the scalar replay window until a follow-up replay in that stratum confirms
+the shift; unrelated strata and pending obligations remain untouched. Sibling
+speculative contradiction compares exact measurements at the warm observation's
+KV stratum, requires that warm stratum to be confirmed, and marks the
+contradicted sibling's populated strata invalidated without clearing pending
+spike flags. Invalidated strata retain exact-stratum ranking costs but are
+excluded from fresh interpolation, clamping, cross-shape packed scaling, and
+fresh predictions; packed lookups match direct lookup, and unmeasured-stratum
+timestamps report only the neighbour measurements used for the prediction. Solo
 (`batch == 1`) pure prefill (`PREFILL`, `TERMINAL_PREFILL`, `SCORED_PREFILL`)
 and `MIXED` graphs define fill fraction `u = clamp(work, 1, capacity) / capacity`
 and context feature `h = u * (start_position / 4096)`, stratifying 9-sample

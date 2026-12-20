@@ -87,6 +87,8 @@ impl PackedRoundShape {
         }
         let s = DecodeCostModel::stratum(total_kv);
         if self.invalidated[s] {
+            // Invalidated exact strata preserve their retained ranking cost and stay
+            // excluded from fresh interpolation/clamping.
             return self.retained[s].unwrap_or(self.nanos);
         }
         if self.medians.iter().any(Option::is_some) {
@@ -126,16 +128,24 @@ fn enforce_non_decreasing_medians(medians: &mut [Option<u64>; DECODE_CTX_STRATA]
 }
 
 #[derive(Clone, Default)]
+struct DecodeStratum {
+    replays: ReplayTimes,
+    /// Retained ranking median for this KV stratum, including invalidated measurements.
+    median: Option<u64>,
+    observed_at_ns: u64,
+    /// Contradicted or held-spike stratum: retained median remains exact ranking-only and
+    /// excluded from fresh interpolation/clamping.
+    invalidated: bool,
+    /// This stratum's isolated spike awaits an independent follow-up replay.
+    pending_spike: bool,
+    /// Confirmed by repeated observations, a pending-spike confirmation, or a refresh after
+    /// invalidation. Sibling contradiction initiation requires the warm stratum to be confirmed.
+    confirmed: bool,
+}
+
+#[derive(Clone, Default)]
 struct DecodeCostModel {
-    strata: [ReplayTimes; DECODE_CTX_STRATA],
-    medians: [Option<u64>; DECODE_CTX_STRATA],
-    observed_at_ns: [u64; DECODE_CTX_STRATA],
-    /// Per-stratum invalidation for contradicted/held-single-sample graphs so a refresh in one
-    /// KV stratum cannot resurrect another retained stratum as fresh.
-    stale: [bool; DECODE_CTX_STRATA],
-    /// Per-stratum spike samples awaiting an independent follow-up replay; a pending spike in
-    /// one KV stratum must not confirm a spike observed in another stratum.
-    pending_spike: [bool; DECODE_CTX_STRATA],
+    strata: [DecodeStratum; DECODE_CTX_STRATA],
 }
 
 impl DecodeCostModel {
@@ -146,18 +156,16 @@ impl DecodeCostModel {
     #[cfg(test)]
     fn reset_constant(&mut self, nanos: u64, now_ns: u64) {
         self.strata = Default::default();
-        self.medians = [None; DECODE_CTX_STRATA];
-        self.observed_at_ns = [0; DECODE_CTX_STRATA];
-        self.stale = [false; DECODE_CTX_STRATA];
-        self.pending_spike = [false; DECODE_CTX_STRATA];
         if nanos == 0 {
             return;
         }
         for s in 0..DECODE_CTX_STRATA {
-            self.strata[s].observe(nanos, false);
-            self.medians[s] = Some(nanos);
-            self.observed_at_ns[s] = now_ns;
+            self.strata[s].replays.observe(nanos, false);
+            self.strata[s].median = Some(nanos);
+            self.strata[s].observed_at_ns = now_ns;
+            self.strata[s].confirmed = true;
         }
+        self.assert_invariants();
     }
 
     fn stratum(total_kv: u64) -> usize {
@@ -167,104 +175,257 @@ impl DecodeCostModel {
             .unwrap_or(DECODE_CTX_STRATA - 1)
     }
 
+    /// Ordinary decode observation: refresh a contradicted stratum by replacement, otherwise
+    /// update the stratum's replay window with the existing post-TTL damping rule.
     fn observe(&mut self, nanos: u64, total_kv: u64, now_ns: u64, ttl_ns: u64) {
         let s = Self::stratum(total_kv);
-        if self.stale[s] {
-            // Refreshing a contradicted stratum replaces its retained history instead of
-            // blending it with stale samples or damping against them.
-            self.strata[s] = ReplayTimes::default();
-            self.strata[s].observe(nanos, false);
-            self.medians[s] = Some(nanos);
-            self.observed_at_ns[s] = now_ns;
-            self.stale[s] = false;
-            self.pending_spike[s] = false;
+        if self.strata[s].invalidated {
+            self.reset_stratum(s, nanos, now_ns, true);
+            self.assert_invariants();
             return;
         }
+        let st = &mut self.strata[s];
         let stratum_fresh =
-            self.medians[s].is_some() && now_ns.saturating_sub(self.observed_at_ns[s]) < ttl_ns;
-        let med = match (stratum_fresh, self.medians[s]) {
+            st.median.is_some() && now_ns.saturating_sub(st.observed_at_ns) < ttl_ns;
+        let med = match (stratum_fresh, st.median) {
             (false, Some(prev)) if prev > 0 && nanos > prev => {
-                self.strata[s].observe_damped_reset(prev, nanos)
+                st.replays.observe_damped_reset(prev, nanos)
             }
-            _ => self.strata[s].observe(nanos, stratum_fresh),
+            _ => st.replays.observe(nanos, stratum_fresh),
         };
-        self.medians[s] = Some(med);
-        self.observed_at_ns[s] = now_ns;
+        st.median = Some(med);
+        st.observed_at_ns = now_ns;
+        st.invalidated = false;
+        st.pending_spike = false;
+        st.confirmed = true;
+        self.assert_invariants();
     }
 
-    /// Marks every populated KV stratum invalid so freshness cannot be resurrected by a
-    /// refresh in a different stratum; retained medians remain available for ranking.
-    fn invalidate_strata(&mut self) {
-        for s in 0..DECODE_CTX_STRATA {
-            if self.medians[s].is_some() {
-                self.stale[s] = true;
-            }
+    /// Replace one stratum's replay history with a single retained sample. This never touches
+    /// another stratum's retained median, invalidation, or pending-spike obligation.
+    fn reset_stratum(&mut self, s: usize, nanos: u64, now_ns: u64, confirmed: bool) {
+        let st = &mut self.strata[s];
+        st.replays = ReplayTimes::default();
+        st.replays.observe(nanos, false);
+        st.median = Some(nanos);
+        st.observed_at_ns = now_ns;
+        st.invalidated = false;
+        st.pending_spike = false;
+        st.confirmed = confirmed;
+    }
+
+    /// Apply one speculative replay for the observed KV stratum and return how the caller
+    /// should update the scalar replay summary:
+    /// - a pending spike is confirmed only by a replay in its own stratum;
+    /// - a contradicted stratum is refreshed by replacement;
+    /// - an isolated slow spike is held pending without mutating any retained ranking median;
+    /// - an unconfirmed substantially faster replay discards a cold-start single sample.
+    fn observe_speculative(
+        &mut self,
+        sample: u64,
+        total_kv: u64,
+        now_ns: u64,
+        ttl_ns: u64,
+        fresh: bool,
+    ) -> ObservationUpdate {
+        let s = Self::stratum(total_kv);
+        if self.strata[s].pending_spike {
+            // Independent confirmation of this stratum's pending spike. Other strata and
+            // their pending obligations remain untouched.
+            self.reset_stratum(s, sample, now_ns, true);
+            self.assert_invariants();
+            return ObservationUpdate::Reset;
         }
-        self.pending_spike = [false; DECODE_CTX_STRATA];
+        if self.strata[s].invalidated {
+            // Direct refresh of a contradicted stratum replaces only that stratum.
+            self.reset_stratum(s, sample, now_ns, true);
+            self.assert_invariants();
+            return ObservationUpdate::Reset;
+        }
+        let graph_confirmed_before = self
+            .strata
+            .iter()
+            .any(|st| st.median.is_some() && st.confirmed && !st.invalidated);
+        let had_median = self.strata[s].median.is_some();
+        let median_before = self.strata[s].median;
+        let confirmed_before = self.strata[s].confirmed;
+        // Slow-spike classification requires a confirmed observation epoch; a cold-start
+        // single sample remains eligible only for the faster-follow-up discard rule.
+        let slow_spike = confirmed_before
+            && median_before.is_some_and(|baseline| {
+                baseline > 0 && u128::from(sample) * 5 > u128::from(baseline) * 6
+            });
+        if !fresh {
+            if slow_spike {
+                self.mark_pending_spike(total_kv);
+                self.assert_invariants();
+                return ObservationUpdate::Hold;
+            }
+            self.reset_stratum(s, sample, now_ns, false);
+            self.assert_invariants();
+            return ObservationUpdate::Reset;
+        }
+        if !confirmed_before
+            && let Some(prev) = median_before
+            && prev > 0
+            && u128::from(sample) * 4 < u128::from(prev) * 3
+        {
+            // Discard an unconfirmed cold-start single sample when the follow-up is
+            // substantially faster so the spike does not bias the retained median.
+            self.reset_stratum(s, sample, now_ns, true);
+            self.assert_invariants();
+            return ObservationUpdate::Reset;
+        }
+        if slow_spike {
+            // Hold an isolated >20% slowdown at the prior ranking median until an independent
+            // follow-up replay confirms the sustained shift.
+            self.mark_pending_spike(total_kv);
+            self.assert_invariants();
+            return ObservationUpdate::Hold;
+        }
+        let st = &mut self.strata[s];
+        let stratum_fresh =
+            had_median && now_ns.saturating_sub(st.observed_at_ns) < ttl_ns;
+        let med = st.replays.observe(sample, stratum_fresh);
+        st.median = Some(med);
+        st.observed_at_ns = now_ns;
+        st.invalidated = false;
+        st.pending_spike = false;
+        // Repeated observations confirm a stratum; a first sample in a new stratum is also
+        // confirmed when another stratum of the graph already has a confirmed epoch.
+        st.confirmed = had_median || graph_confirmed_before;
+        self.assert_invariants();
+        ObservationUpdate::Keep
     }
 
-    /// Marks one KV stratum invalid without invalidating independently measured siblings.
+    /// Marks one KV stratum invalid without touching independently measured siblings or their
+    /// pending-spike confirmation obligations.
     fn invalidate_stratum(&mut self, total_kv: u64) {
         let s = Self::stratum(total_kv);
-        if self.medians[s].is_some() {
-            self.stale[s] = true;
+        if self.strata[s].median.is_some() {
+            self.strata[s].invalidated = true;
         }
+        self.assert_invariants();
+    }
+
+    /// Marks every populated stratum of a contradicted sibling graph invalid while preserving
+    /// each stratum's pending-spike flag. Unrelated graphs are not touched.
+    fn invalidate_sibling_strata(&mut self) {
+        for st in &mut self.strata {
+            if st.median.is_some() {
+                st.invalidated = true;
+            }
+            // pending_spike is a per-stratum confirmation obligation and intentionally survives
+            // sibling invalidation so a later replay in that stratum confirms instead of
+            // restarting as an initial spike.
+        }
+        self.assert_invariants();
     }
 
     /// Marks one KV stratum as awaiting independent confirmation of a detected slowdown spike.
     fn mark_pending_spike(&mut self, total_kv: u64) {
         let s = Self::stratum(total_kv);
-        self.pending_spike[s] = true;
-        self.invalidate_stratum(total_kv);
-    }
-
-    fn pending_spike_at(&self, total_kv: u64) -> bool {
-        self.pending_spike[Self::stratum(total_kv)]
-    }
-
-    /// Whether another KV stratum still awaits confirmation after the observed stratum is
-    /// confirmed.
-    fn pending_spike_elsewhere(&self, total_kv: u64) -> bool {
-        let observed = Self::stratum(total_kv);
-        self.pending_spike
-            .iter()
-            .enumerate()
-            .any(|(stratum, &pending)| pending && stratum != observed)
-    }
-
-    fn stratum_invalidated(&self, total_kv: u64) -> bool {
-        self.stale[Self::stratum(total_kv)]
+        debug_assert!(
+            self.strata[s].median.is_some(),
+            "pending spike requires a retained stratum median"
+        );
+        if self.strata[s].median.is_some() {
+            self.strata[s].pending_spike = true;
+            self.invalidate_stratum(total_kv);
+        }
+        self.assert_invariants();
     }
 
     /// Retained median for an exact KV stratum, including invalidated ranking costs.
     fn stratum_median(&self, total_kv: u64) -> Option<u64> {
-        self.medians[Self::stratum(total_kv)]
+        self.strata[Self::stratum(total_kv)].median
     }
 
-    /// Replaces one KV stratum's history with a retained replay sample, mirroring a scalar
-    /// replay-window reset so discarded cold-start/spike samples cannot bias stratum pricing.
-    fn reset_observation(&mut self, nanos: u64, total_kv: u64, now_ns: u64) {
-        let s = Self::stratum(total_kv);
-        self.strata[s] = ReplayTimes::default();
-        self.strata[s].observe(nanos, false);
-        self.medians[s] = Some(nanos);
-        self.observed_at_ns[s] = now_ns;
-        self.stale[s] = false;
-        self.pending_spike[s] = false;
+    fn medians_array(&self) -> [Option<u64>; DECODE_CTX_STRATA] {
+        std::array::from_fn(|i| self.strata[i].median)
+    }
+
+    fn invalidated_array(&self) -> [bool; DECODE_CTX_STRATA] {
+        std::array::from_fn(|i| self.strata[i].invalidated)
+    }
+
+    /// Exact KV-stratum measurement eligible for sibling contradiction comparison:
+    /// measured, not invalidated, in TTL, with its per-stratum confirmation state.
+    fn contradiction_measurement(
+        &self,
+        total_kv: u64,
+        now_ns: u64,
+        ttl_ns: u64,
+    ) -> Option<(u64, ObservationState)> {
+        let st = &self.strata[Self::stratum(total_kv)];
+        let median = st.median?;
+        if st.invalidated || now_ns.saturating_sub(st.observed_at_ns) >= ttl_ns {
+            return None;
+        }
+        let state = if st.confirmed {
+            ObservationState::Confirmed
+        } else {
+            ObservationState::SingleSample
+        };
+        Some((median, state))
+    }
+
+    /// Warm observation eligibility for initiating sibling contradiction: the observed KV
+    /// stratum must have a confirmed fresh measurement independent of graph-level summary
+    /// state. A pending spike in another stratum does not block initiation.
+    fn warm_contradiction_measurement(
+        &self,
+        total_kv: u64,
+        now_ns: u64,
+        ttl_ns: u64,
+    ) -> Option<u64> {
+        match self.contradiction_measurement(total_kv, now_ns, ttl_ns)? {
+            (value, ObservationState::Confirmed) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// Derive the graph-level summary state from per-stratum truth:
+    /// - any pending or invalidated stratum keeps the summary StaleSingleSample;
+    /// - otherwise any confirmed stratum reports Confirmed;
+    /// - otherwise a measured single-sample graph reports SingleSample.
+    fn summary_state(&self) -> ObservationState {
+        let mut any_measured = false;
+        let mut any_confirmed = false;
+        for st in &self.strata {
+            if st.median.is_none() {
+                continue;
+            }
+            any_measured = true;
+            if st.pending_spike || st.invalidated {
+                return ObservationState::StaleSingleSample;
+            }
+            if st.confirmed {
+                any_confirmed = true;
+            }
+        }
+        if !any_measured {
+            ObservationState::Unmeasured
+        } else if any_confirmed {
+            ObservationState::Confirmed
+        } else {
+            ObservationState::SingleSample
+        }
     }
 
     fn is_stratum_fresh(&self, total_kv: u64, now_ns: u64, ttl_ns: u64) -> bool {
         let s = Self::stratum(total_kv);
-        if self.medians[s].is_some() {
-            return !self.stale[s] && now_ns.saturating_sub(self.observed_at_ns[s]) < ttl_ns;
+        let st = &self.strata[s];
+        if st.median.is_some() {
+            return !st.invalidated && now_ns.saturating_sub(st.observed_at_ns) < ttl_ns;
         }
         // An unmeasured stratum interpolates from populated sibling strata; treat it as
         // fresh whenever a non-invalidated sibling stratum is fresh so KV stratum crossings
         // stay pipelined.
-        (0..DECODE_CTX_STRATA).any(|i| {
-            self.medians[i].is_some()
-                && !self.stale[i]
-                && now_ns.saturating_sub(self.observed_at_ns[i]) < ttl_ns
+        self.strata.iter().any(|sibling| {
+            sibling.median.is_some()
+                && !sibling.invalidated
+                && now_ns.saturating_sub(sibling.observed_at_ns) < ttl_ns
         })
     }
 
@@ -294,14 +455,16 @@ impl DecodeCostModel {
         ttl_ns: u64,
     ) -> Option<u64> {
         let s = Self::stratum(total_kv);
-        if self.medians[s].is_some() {
-            return Some(self.observed_at_ns[s]);
+        if self.strata[s].median.is_some() {
+            return Some(self.strata[s].observed_at_ns);
         }
+        let observed_at_ns: [u64; DECODE_CTX_STRATA] =
+            std::array::from_fn(|i| self.strata[i].observed_at_ns);
         let fresh = self.fresh_medians_array(now_ns, ttl_ns);
         if fresh.iter().any(Option::is_some) {
-            return Self::used_observed_at(&fresh, &self.observed_at_ns, s);
+            return Self::used_observed_at(&fresh, &observed_at_ns, s);
         }
-        Self::used_observed_at(&self.medians, &self.observed_at_ns, s)
+        Self::used_observed_at(&self.medians_array(), &observed_at_ns, s)
     }
 
     fn predict_from_stratum(medians: &[Option<u64>; DECODE_CTX_STRATA], s: usize) -> Option<u64> {
@@ -331,12 +494,12 @@ impl DecodeCostModel {
     ) -> [Option<u64>; DECODE_CTX_STRATA] {
         let mut fresh = [None; DECODE_CTX_STRATA];
         for i in 0..DECODE_CTX_STRATA {
-            let med = self.medians[i];
-            if !self.stale[i]
-                && med.is_some()
-                && now_ns.saturating_sub(self.observed_at_ns[i]) < ttl_ns
+            let st = &self.strata[i];
+            if !st.invalidated
+                && st.median.is_some()
+                && now_ns.saturating_sub(st.observed_at_ns) < ttl_ns
             {
-                fresh[i] = med;
+                fresh[i] = st.median;
             }
         }
         enforce_non_decreasing_medians(&mut fresh);
@@ -356,16 +519,54 @@ impl DecodeCostModel {
 
     fn predict_at(&self, total_kv: u64, now_ns: u64, ttl_ns: u64) -> Option<u64> {
         let s = Self::stratum(total_kv);
-        if self.stale[s] {
-            // Invalidated strata keep their retained ranking cost but must not participate
-            // in fresh interpolation or clamping of other strata.
-            return self.medians[s];
+        if self.strata[s].invalidated {
+            // Invalidated exact strata preserve their retained ranking cost but must not
+            // participate in fresh interpolation or clamping of other strata.
+            return self.strata[s].median;
         }
         if let Some(fresh) = self.fresh_medians_if_any(now_ns, ttl_ns) {
             return Self::predict_from_stratum(&fresh, s);
         }
-        Self::predict_from_stratum(&self.medians, s)
+        Self::predict_from_stratum(&self.medians_array(), s)
     }
+
+    #[cfg(any(debug_assertions, test))]
+    fn assert_invariants(&self) {
+        let mut any_measured = false;
+        let mut any_blocking = false;
+        let mut any_confirmed = false;
+        for st in &self.strata {
+            if st.median.is_none() {
+                assert!(!st.invalidated, "unmeasured stratum cannot be invalidated");
+                assert!(!st.pending_spike, "unmeasured stratum cannot have a pending spike");
+                assert!(!st.confirmed, "unmeasured stratum cannot be confirmed");
+                continue;
+            }
+            any_measured = true;
+            if st.pending_spike {
+                assert!(st.invalidated, "pending spike stratum must be invalidated");
+            }
+            if st.invalidated {
+                any_blocking = true;
+            }
+            if st.confirmed && !st.invalidated {
+                any_confirmed = true;
+            }
+        }
+        let expected = if !any_measured {
+            ObservationState::Unmeasured
+        } else if any_blocking {
+            ObservationState::StaleSingleSample
+        } else if any_confirmed {
+            ObservationState::Confirmed
+        } else {
+            ObservationState::SingleSample
+        };
+        assert_eq!(self.summary_state(), expected, "per-stratum summary mismatch");
+    }
+
+    #[cfg(not(any(debug_assertions, test)))]
+    fn assert_invariants(&self) {}
 }
 
 fn clamp_packed_round_shapes(shapes: &mut [PackedRoundShape]) {
@@ -490,7 +691,7 @@ fn clamp_packed_round_shapes(shapes: &mut [PackedRoundShape]) {
 #[cfg(test)]
 impl DecodeCostModel {
     fn predict(&self, total_kv: u64) -> Option<u64> {
-        Self::predict_from_medians(&self.medians, total_kv)
+        Self::predict_from_medians(&self.medians_array(), total_kv)
     }
 }
 
@@ -1175,25 +1376,42 @@ impl Estimate {
         }
     }
 
-    /// Contradiction eligibility for a sibling speculative shape. A pending spike in another
-    /// KV stratum keeps the graph-level state at `StaleSingleSample`; it must not shield an
-    /// independently fresh stratum from contradiction by a warm wider sibling.
-    fn sibling_contradiction_state(
+    /// Exact KV-stratum measurement eligible for sibling contradiction comparison, with its
+    /// per-stratum confirmation state. A pending spike in another stratum keeps the graph-level
+    /// summary StaleSingleSample but does not shield an independently measured fresh stratum.
+    fn contradiction_measurement(
         &self,
         now_ns: u64,
         ttl_ns: u64,
         total_kv: u64,
-    ) -> Option<ObservationState> {
+    ) -> Option<(u64, ObservationState)> {
         if self.nanos == 0 {
             return None;
         }
-        if self.state == ObservationState::StaleSingleSample {
-            let model = self.decode.as_ref()?;
-            return model
-                .is_stratum_fresh(total_kv, now_ns, ttl_ns)
-                .then_some(ObservationState::Confirmed);
+        if let Some(model) = self.decode.as_ref() {
+            model.contradiction_measurement(total_kv, now_ns, ttl_ns)
+        } else {
+            self.fresh(now_ns, ttl_ns)
+                .then_some((self.nanos, self.state))
         }
-        self.fresh(now_ns, ttl_ns).then_some(self.state)
+    }
+
+    /// Warm measurement eligible to initiate contradiction for its observed KV stratum.
+    fn warm_contradiction_measurement(
+        &self,
+        now_ns: u64,
+        ttl_ns: u64,
+        total_kv: u64,
+    ) -> Option<u64> {
+        if self.nanos == 0 {
+            return None;
+        }
+        if let Some(model) = self.decode.as_ref() {
+            model.warm_contradiction_measurement(total_kv, now_ns, ttl_ns)
+        } else {
+            (self.state == ObservationState::Confirmed && self.fresh(now_ns, ttl_ns))
+                .then_some(self.nanos)
+        }
     }
 }
 
@@ -2059,8 +2277,8 @@ impl ActionCosts {
                     |m| {
                         (
                             m.fresh_medians_array(self.now_ns, self.ttl_ns),
-                            m.medians,
-                            m.stale,
+                            m.medians_array(),
+                            m.invalidated_array(),
                         )
                     },
                 );
@@ -2292,88 +2510,33 @@ impl ActionCosts {
                     estimate.nanos = model.observe(sample, work, start_position, fresh);
                     estimate.state = ObservationState::Confirmed;
                 } else if key.kind == GraphKind::Speculative {
-                    let prev_nanos = estimate.nanos;
-                    let decode_pending_here = estimate
-                        .decode
-                        .as_ref()
-                        .is_some_and(|model| model.pending_spike_at(total_kv));
-                    let decode_pending_elsewhere = estimate
-                        .decode
-                        .as_ref()
-                        .is_some_and(|model| model.pending_spike_elsewhere(total_kv));
-                    let baseline = estimate
-                        .decode
-                        .as_ref()
-                        .and_then(|model| model.stratum_median(total_kv));
-                    let spike_eligible = estimate.state == ObservationState::Confirmed
-                        || (estimate.state == ObservationState::StaleSingleSample
-                            && decode_pending_elsewhere
-                            && estimate
-                                .decode
-                                .as_ref()
-                                .is_some_and(|model| !model.stratum_invalidated(total_kv)));
-                    let slow_spike = spike_eligible
-                        && match (estimate.decode.as_ref(), baseline) {
-                            (Some(_), Some(baseline)) => {
-                                baseline > 0
-                                    && u128::from(sample) * 5 > u128::from(baseline) * 6
-                            }
-                            (Some(_), None) => false,
-                            (None, _) => {
-                                prev_nanos > 0
-                                    && u128::from(sample) * 5 > u128::from(prev_nanos) * 6
-                            }
-                        };
-                    let (update, next_state, new_pending_spike) = if decode_pending_here {
-                        // This replay independently confirms (or rejects) the pending spike in
-                        // its own stratum without clearing another stratum's pending spike.
-                        (
-                            ObservationUpdate::Reset,
-                            if decode_pending_elsewhere {
-                                ObservationState::StaleSingleSample
-                            } else {
-                                ObservationState::Confirmed
-                            },
-                            false,
+                    let update = if let Some(model) = estimate.decode.as_mut() {
+                        model.observe_speculative(
+                            sample,
+                            total_kv,
+                            self.now_ns,
+                            self.ttl_ns,
+                            fresh,
                         )
-                    } else if estimate.state == ObservationState::StaleSingleSample
-                        && !decode_pending_elsewhere
-                    {
-                        (ObservationUpdate::Reset, ObservationState::Confirmed, false)
-                    } else if !fresh {
-                        if slow_spike {
-                            (ObservationUpdate::Hold, ObservationState::StaleSingleSample, true)
-                        } else {
-                            (
-                                ObservationUpdate::Reset,
-                                if decode_pending_elsewhere {
-                                    ObservationState::StaleSingleSample
-                                } else {
-                                    ObservationState::SingleSample
-                                },
-                                false,
-                            )
-                        }
-                    } else if estimate.state == ObservationState::SingleSample
-                        && u128::from(sample) * 4 < u128::from(estimate.nanos) * 3
-                    {
-                        // Discard an unconfirmed cold-start first replay when the follow-up replay
-                        // is substantially faster so the spike does not bias the median.
-                        (ObservationUpdate::Reset, ObservationState::Confirmed, false)
-                    } else if slow_spike {
-                        // Hold an isolated >20% slowdown at the prior ranking median until a
-                        // follow-up replay confirms the sustained shift.
-                        (ObservationUpdate::Hold, ObservationState::StaleSingleSample, true)
                     } else {
-                        (
-                            ObservationUpdate::Keep,
-                            if decode_pending_elsewhere {
-                                ObservationState::StaleSingleSample
+                        let prev = estimate.nanos;
+                        let slow_spike =
+                            prev > 0 && u128::from(sample) * 5 > u128::from(prev) * 6;
+                        if !fresh {
+                            if slow_spike {
+                                ObservationUpdate::Hold
                             } else {
-                                ObservationState::Confirmed
-                            },
-                            false,
-                        )
+                                ObservationUpdate::Reset
+                            }
+                        } else if estimate.state == ObservationState::SingleSample
+                            && u128::from(sample) * 4 < u128::from(prev) * 3
+                        {
+                            ObservationUpdate::Reset
+                        } else if slow_spike {
+                            ObservationUpdate::Hold
+                        } else {
+                            ObservationUpdate::Keep
+                        }
                     };
                     match update {
                         ObservationUpdate::Keep => {
@@ -2384,21 +2547,15 @@ impl ActionCosts {
                         }
                         ObservationUpdate::Hold => {}
                     }
-                    estimate.state = next_state;
-                    if let Some(model) = estimate.decode.as_mut() {
-                        match update {
-                            ObservationUpdate::Keep => {
-                                model.observe(sample, total_kv, self.now_ns, self.ttl_ns);
-                            }
-                            ObservationUpdate::Reset => {
-                                model.reset_observation(sample, total_kv, self.now_ns);
-                            }
-                            ObservationUpdate::Hold => {}
-                        }
-                        if new_pending_spike {
-                            model.mark_pending_spike(total_kv);
-                        }
-                    }
+                    estimate.state = if let Some(model) = estimate.decode.as_ref() {
+                        model.summary_state()
+                    } else if update == ObservationUpdate::Hold {
+                        ObservationState::StaleSingleSample
+                    } else if !fresh {
+                        ObservationState::SingleSample
+                    } else {
+                        ObservationState::Confirmed
+                    };
                 } else {
                     let prev_nanos = estimate.nanos;
                     estimate.nanos = if !fresh
@@ -2412,17 +2569,21 @@ impl ActionCosts {
                     };
                     if let Some(model) = estimate.decode.as_mut() {
                         model.observe(sample, total_kv, self.now_ns, self.ttl_ns);
+                        estimate.state = model.summary_state();
+                    } else {
+                        estimate.state = ObservationState::Confirmed;
                     }
-                    estimate.state = ObservationState::Confirmed;
                 }
                 estimate.observed_at_ns = self.now_ns;
                 (was, estimate.nanos > 0)
             };
-            let warm_speculative = key.kind == GraphKind::Speculative
-                && self.entries[index].1.state == ObservationState::Confirmed;
-            let warm_nanos = self.entries[index].1.nanos;
-            if warm_speculative && warm_nanos > 0 {
-                self.mark_cold_siblings_stale(key, warm_nanos, total_kv);
+            let warm_eligible = key.kind == GraphKind::Speculative
+                && self.entries[index]
+                    .1
+                    .warm_contradiction_measurement(self.now_ns, self.ttl_ns, total_kv)
+                    .is_some();
+            if warm_eligible {
+                self.mark_cold_siblings_stale(key, total_kv);
             }
             self.update_measured_counts(key, was_measured, is_measured);
             if is_measured {
@@ -2525,9 +2686,17 @@ impl ActionCosts {
     /// narrower siblings that are >10% slower than a confirmed wider sibling in the same batch
     /// (e.g., after switching from a heavier routing domain), allowing funded refresh to
     /// re-measure them without waiting for the full freshness TTL.
-    fn mark_cold_siblings_stale(&mut self, warm_key: Key, warm_nanos: u64, warm_total_kv: u64) {
+    fn mark_cold_siblings_stale(&mut self, warm_key: Key, warm_total_kv: u64) {
         let now_ns = self.now_ns;
         let ttl_ns = self.ttl_ns;
+        let Some(warm_value) = self
+            .entry(warm_key)
+            .and_then(|estimate| {
+                estimate.warm_contradiction_measurement(now_ns, ttl_ns, warm_total_kv)
+            })
+        else {
+            return;
+        };
         for (other_key, other) in &mut self.entries {
             if *other_key == warm_key
                 || other_key.kind != GraphKind::Speculative
@@ -2535,8 +2704,8 @@ impl ActionCosts {
             {
                 continue;
             }
-            let Some(other_state) =
-                other.sibling_contradiction_state(now_ns, ttl_ns, warm_total_kv)
+            let Some((other_value, other_state)) =
+                other.contradiction_measurement(now_ns, ttl_ns, warm_total_kv)
             else {
                 continue;
             };
@@ -2546,20 +2715,22 @@ impl ActionCosts {
             let anomalous = match other_state {
                 ObservationState::SingleSample => {
                     if other_key.tokens <= warm_key.tokens && other_key.packed <= warm_key.packed {
-                        other.nanos > warm_nanos
+                        other_value > warm_value
                     } else {
-                        u128::from(other.nanos) * 4 > u128::from(warm_nanos) * 5
+                        u128::from(other_value) * 4 > u128::from(warm_value) * 5
                     }
                 }
                 ObservationState::Confirmed if strictly_narrower => {
-                    u128::from(other.nanos) * 10 > u128::from(warm_nanos) * 11
+                    u128::from(other_value) * 10 > u128::from(warm_value) * 11
                 }
                 _ => false,
             };
             if anomalous {
                 other.state = ObservationState::StaleSingleSample;
                 if let Some(model) = other.decode.as_mut() {
-                    model.invalidate_strata();
+                    // Target the contradicted sibling graph's populated strata while preserving
+                    // every per-stratum pending-spike confirmation obligation.
+                    model.invalidate_sibling_strata();
                 }
             }
         }
@@ -4285,5 +4456,171 @@ mod tests {
         let t4 = t3 + ttl + 10;
         model.observe(100_000_000, 2_097_152, t4, ttl);
         assert_eq!(model.predict_at(2_097_152, t4 + 1, ttl), Some(20_000_000));
+    }
+
+    #[test]
+    fn decode_cost_model_ttl_expiry_uses_fresh_neighbors_then_all_stale_fallback() {
+        let mut model = super::DecodeCostModel::new();
+        let ttl = 10_000u64;
+        model.observe(12_000_000, 10_000, 1_000, ttl);
+        model.observe(9_000_000, 1_000, 2_000, ttl);
+        // At exact TTL equality for the deeper observation, fresh shallow data prices
+        // lookups while the exact stratum timestamp remains its observation time.
+        let deep_expiry = 1_000 + ttl;
+        assert_eq!(model.predict_at(10_000, deep_expiry, ttl), Some(9_000_000));
+        assert_eq!(model.predict_at(1_000, deep_expiry, ttl), Some(9_000_000));
+        assert_eq!(model.predict_at(40_000, deep_expiry, ttl), Some(9_000_000));
+        assert_eq!(model.stratum_observed_at_ns(10_000, deep_expiry, ttl), Some(1_000));
+        assert_eq!(model.stratum_observed_at_ns(40_000, deep_expiry, ttl), Some(2_000));
+
+        // Once every stratum is stale, retained medians are the all-stale fallback while
+        // unmeasured timestamps report the retained neighbour actually used.
+        let shallow_expiry = 2_000 + ttl;
+        assert_eq!(model.predict_at(10_000, shallow_expiry, ttl), Some(12_000_000));
+        assert_eq!(model.predict_at(1_000, shallow_expiry, ttl), Some(9_000_000));
+        assert_eq!(model.predict_at(40_000, shallow_expiry, ttl), Some(12_000_000));
+        assert_eq!(model.stratum_observed_at_ns(40_000, shallow_expiry, ttl), Some(1_000));
+        model.assert_invariants();
+    }
+
+    #[test]
+    fn decode_cost_model_isolated_spike_hold_keeps_ranking_and_pending_obligation() {
+        let mut model = super::DecodeCostModel::new();
+        let ttl = 30_000_000_000u64;
+        let ms = 1_000_000u64;
+        let short = 1_000u64;
+        let deep = 10_000u64;
+        let s_short = super::DecodeCostModel::stratum(short);
+        let s_deep = super::DecodeCostModel::stratum(deep);
+
+        model.observe_speculative(12 * ms, short, 10 * ms, ttl, false);
+        model.observe_speculative(12 * ms, short, 20 * ms, ttl, true);
+        model.observe_speculative(14 * ms, deep, 30 * ms, ttl, true);
+        let update = model.observe_speculative(28 * ms, deep, 40 * ms, ttl, true);
+        assert_eq!(update, super::ObservationUpdate::Hold);
+        assert_eq!(model.stratum_median(deep), Some(14 * ms));
+        assert!(model.strata[s_deep].pending_spike);
+        assert_eq!(model.summary_state(), super::ObservationState::StaleSingleSample);
+
+        model.invalidate_sibling_strata();
+        assert!(model.strata[s_short].invalidated);
+        assert!(model.strata[s_deep].pending_spike);
+        assert_eq!(model.summary_state(), super::ObservationState::StaleSingleSample);
+
+        assert_eq!(
+            model.observe_speculative(9 * ms, short, 50 * ms, ttl, false),
+            super::ObservationUpdate::Reset
+        );
+        assert_eq!(model.stratum_median(short), Some(9 * ms));
+        assert!(model.strata[s_short].confirmed);
+        assert!(!model.strata[s_short].invalidated);
+        assert!(model.strata[s_deep].pending_spike);
+        assert_eq!(model.stratum_median(deep), Some(14 * ms));
+
+        assert_eq!(
+            model.observe_speculative(28 * ms, deep, 60 * ms, ttl, false),
+            super::ObservationUpdate::Reset
+        );
+        assert_eq!(model.stratum_median(deep), Some(28 * ms));
+        assert!(model.strata[s_deep].confirmed);
+        assert!(!model.strata[s_deep].pending_spike);
+        assert!(!model.strata[s_deep].invalidated);
+        assert_eq!(model.summary_state(), super::ObservationState::Confirmed);
+        model.assert_invariants();
+    }
+
+    #[test]
+    fn decode_cost_model_invariants_hold_over_exhaustive_two_stratum_sequences() {
+        let ttl = 30_000_000_000u64;
+        let ms = 1_000_000u64;
+        let kvs = [1_000u64, 10_000u64];
+        let samples = [9 * ms, 10 * ms, 15 * ms];
+        let choices: Vec<(usize, u64)> = (0..kvs.len())
+            .flat_map(|stratum| samples.into_iter().map(move |sample| (stratum, sample)))
+            .collect();
+        let sequence_count = choices.len().pow(4);
+        for code in 0..sequence_count {
+            let mut remaining = code;
+            let mut sequence = [(0usize, 0u64); 4];
+            for slot in &mut sequence {
+                *slot = choices[remaining % choices.len()];
+                remaining /= choices.len();
+            }
+            let mut model = super::DecodeCostModel::new();
+            for (step, &(stratum_index, sample)) in sequence.iter().enumerate() {
+                let total_kv = kvs[stratum_index];
+                let s = super::DecodeCostModel::stratum(total_kv);
+                let now = (step as u64 + 1) * ms;
+                let before_medians = model.medians_array();
+                let before: Vec<_> = model
+                    .strata
+                    .iter()
+                    .map(|st| {
+                        (
+                            st.median,
+                            st.observed_at_ns,
+                            st.invalidated,
+                            st.pending_spike,
+                            st.confirmed,
+                        )
+                    })
+                    .collect();
+                let graph_confirmed_before = model.strata.iter().any(|st| {
+                    st.median.is_some() && st.confirmed && !st.invalidated
+                });
+                let fresh = model.is_stratum_fresh(total_kv, now, ttl);
+                let update =
+                    model.observe_speculative(sample, total_kv, now, ttl, fresh);
+                model.assert_invariants();
+
+                // Every transition targets only the observed stratum; unrelated retained
+                // medians, invalidation, and pending obligations remain intact.
+                for (other_s, st) in model.strata.iter().enumerate() {
+                    if other_s != s {
+                        assert_eq!(
+                            (
+                                st.median,
+                                st.observed_at_ns,
+                                st.invalidated,
+                                st.pending_spike,
+                                st.confirmed,
+                            ),
+                            before[other_s],
+                            "sequence {sequence:?} step {step} mutated unrelated stratum {other_s}"
+                        );
+                    }
+                }
+
+                match update {
+                    super::ObservationUpdate::Hold => {
+                        assert_eq!(
+                            model.medians_array(),
+                            before_medians,
+                            "sequence {sequence:?} step {step}: Hold mutated retained medians"
+                        );
+                        assert!(model.strata[s].pending_spike);
+                        assert!(model.strata[s].invalidated);
+                    }
+                    super::ObservationUpdate::Reset => {
+                        if before[s].3 || before[s].2 {
+                            assert!(!model.strata[s].pending_spike);
+                            assert!(!model.strata[s].invalidated);
+                            assert!(model.strata[s].confirmed);
+                        }
+                        assert_eq!(model.stratum_median(total_kv), Some(sample));
+                    }
+                    super::ObservationUpdate::Keep => {
+                        assert!(!model.strata[s].pending_spike);
+                        assert!(!model.strata[s].invalidated);
+                        assert!(model.strata[s].median.is_some());
+                        assert_eq!(
+                            model.strata[s].confirmed,
+                            before_medians[s].is_some() || graph_confirmed_before,
+                            "sequence {sequence:?} step {step}: unexpected confirmation state"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
