@@ -333,7 +333,11 @@ def _set_plan_config(plan, config):
     object.__setattr__(
         plan,
         "_prepared",
-        SimpleNamespace(closed=False, selection=SimpleNamespace(source="autotuned", config=config)),
+        SimpleNamespace(
+            closed=False,
+            collective_tuning=None,
+            selection=SimpleNamespace(source="autotuned", config=config),
+        ),
     )
 
 
@@ -647,18 +651,39 @@ def _gloo_agree_cohort_peers_worker(rank, store_path, queue):
         assert coordinator.reconcile_selections(reqs2) == ({}, False)
         coordinator.agree_selections(_selection_entries(reqs2))
 
-        # Case 3: an unrelated non-divergent common_name request that intentionally kept a
-        # different chosen_name config than chosen_decl must not trigger a false cohort failure.
-        rot_a = request("rot_a", 32 if rank == 0 else 64)
-        rot_b = request("rot_b", 64 if rank == 0 else 32)
-        pinned = request("pinned", 32)
-        _set_plan_config(rot_a.plan, 10 if rank == 0 else 20)
-        _set_plan_config(rot_b.plan, 20 if rank == 0 else 10)
-        _set_plan_config(pinned.plan, 1)
+        # Case 3: declaration-equivalent aliases reconcile one configuration per actual
+        # alias group: pinned and the rotated requests share the size-32 declaration, so
+        # the canonical rank-zero choice (pinned=1) governs the whole cohort.
+        def make_case3():
+            rot_a = request("rot_a", 32 if rank == 0 else 64)
+            rot_b = request("rot_b", 64 if rank == 0 else 32)
+            pinned = request("pinned", 32)
+            _set_plan_config(rot_a.plan, 10 if rank == 0 else 20)
+            _set_plan_config(rot_b.plan, 20 if rank == 0 else 10)
+            _set_plan_config(pinned.plan, 1)
+            return rot_a, rot_b, pinned
+
+        rot_a, rot_b, pinned = make_case3()
         reqs3 = (rot_a, rot_b, pinned)
+        configs3, changed3 = coordinator.reconcile_selections(reqs3)
+        assert changed3 is True
+        assert configs3 == ({rot_a.plan: 1} if rank == 0 else {rot_b.plan: 1})
+        for plan, cfg in configs3.items():
+            _set_plan_config(plan, cfg)
         assert coordinator.reconcile_selections(reqs3) == ({}, False)
         coordinator.agree_selections(_selection_entries(reqs3))
+        # Permuting request order must produce the same configuration choice.
+        rot_a, rot_b, pinned = make_case3()
+        permuted = (pinned, rot_b, rot_a)
+        pconfigs, pchanged = coordinator.reconcile_selections(permuted)
+        assert pchanged is True
+        assert pconfigs == ({rot_a.plan: 1} if rank == 0 else {rot_b.plan: 1})
+        for plan, cfg in pconfigs.items():
+            _set_plan_config(plan, cfg)
+        assert coordinator.reconcile_selections(permuted) == ({}, False)
+        coordinator.agree_selections(_selection_entries(permuted))
         queue.put((rank, "ok"))
+
     except BaseException as exc:
         queue.put((rank, repr(exc)))
         raise
@@ -939,29 +964,39 @@ def _gloo_reconcile_cross_component_worker(rank, store_path, queue):
             assert "kernel selections differ" in str(exc)
         else:
             raise AssertionError("reconcile_selections must reset prior _divergent_decl_cohorts")
-        # If reconcile_selections raises due to conflicting targets on one aliased Plan object,
-        # the coordinator must keep its reset empty cohort state rather than publishing partial cohorts.
+        # If one shared Plan is bound into two declaration cohorts with conflicting
+        # rank-shared targets, the coordinator must reject it and keep its reset state empty.
         if rank == 0:
-            r_x = request("conflict.x", 32)
-            r_y = request("conflict.y", 32)
+            dep_a = request("dep_a", 16)
+            dep_b = request("dep_b", 48)
+            _set_plan_config(dep_a.plan, 1)
+            _set_plan_config(dep_b.plan, 1)
+            r_x = request("conflict.x", 32, dependencies=("dep_a",))
+            r_y = request("conflict.y", 32, dependencies=("dep_b",))
             _set_plan_config(r_x.plan, 1)
             _set_plan_config(r_y.plan, 2)
-            conflict_reqs = (r_x, r_y)
+            conflict_reqs = (dep_a, dep_b, r_x, r_y)
         else:
-            shared_plan = request("conflict.x", 32).plan
+            dep_a = request("dep_a", 16)
+            dep_b = request("dep_b", 48)
+            _set_plan_config(dep_a.plan, 1)
+            _set_plan_config(dep_b.plan, 1)
+            shared_plan = request("conflict.x", 32, dependencies=("dep_a",)).plan
             _set_plan_config(shared_plan, 9)
-            r_x = shared_plan.request(name="conflict.x", prepare_call=lambda s: None, benchmark_call=lambda s: None)
-            r_y = shared_plan.request(name="conflict.y", prepare_call=lambda s: None, benchmark_call=lambda s: None)
-            conflict_reqs = (r_x, r_y)
-        rot_x = request("conflict.rot_a", 48 if rank == 0 else 64)
-        rot_y = request("conflict.rot_b", 64 if rank == 0 else 48)
-        _set_plan_config(rot_x.plan, 1 if rank == 0 else 2)
-        _set_plan_config(rot_y.plan, 2 if rank == 0 else 1)
+            r_x = shared_plan.request(
+                name="conflict.x", dependencies=("dep_a",),
+                prepare_call=lambda s: None, benchmark_call=lambda s: None,
+            )
+            r_y = shared_plan.request(
+                name="conflict.y", dependencies=("dep_b",),
+                prepare_call=lambda s: None, benchmark_call=lambda s: None,
+            )
+            conflict_reqs = (dep_a, dep_b, r_x, r_y)
         if rank == 0:
-            coordinator.reconcile_selections((*conflict_reqs, rot_x, rot_y))
+            coordinator.reconcile_selections(conflict_reqs)
         else:
             try:
-                coordinator.reconcile_selections((*conflict_reqs, rot_x, rot_y))
+                coordinator.reconcile_selections(conflict_reqs)
             except ValueError as exc:
                 assert "conflicting rank-shared configurations" in str(exc)
             else:
@@ -980,6 +1015,26 @@ def test_reconcile_selections_keys_divergent_cohorts_by_name_and_component(tmp_p
     _run_gloo_workers(_gloo_reconcile_cross_component_worker, 2, tmp_path, "gloo_reconcile_cross_comp_store")
 
 
+def _effective_after_b12x_alias_expansion(requests, configs, changed, original):
+    """Exercise PreparationSession.begin() alias expansion without compiling kernels."""
+    from b12x.preparation import DetectedDevice, PreparationSession
+
+    if not changed:
+        return dict(original)
+    session = PreparationSession(
+        device=DetectedDevice(None, None), autotune=False, compile_workers=0
+    )
+    job = session.begin(requests, autotune=False, selected_configs=configs)
+    try:
+        expanded = dict(job._selected_configs)
+    finally:
+        job.close()
+    return {
+        req.name: expanded.get(req.plan, original[req.name])
+        for req in requests
+    }
+
+
 def _gloo_reconcile_partially_shared_rotated_order_worker(rank, store_path, queue):
     from datetime import timedelta
     import torch.distributed as dist
@@ -988,30 +1043,73 @@ def _gloo_reconcile_partially_shared_rotated_order_worker(rank, store_path, queu
                             timeout=timedelta(seconds=30))
     try:
         coordinator = CollectivePreparation(dist.group.WORLD)
-        for order in ("xy", "yx"):
-            sizes = {"x": (32, 64, 64)[rank], "y": (96, 64, 96)[rank]}
-            configs = {"x": (1, 2, 2)[rank], "y": (2, 2, 2)[rank]}
-            reqs = {}
-            for name in ("x", "y"):
-                req = request(name, sizes[name])
-                _set_plan_config(req.plan, configs[name])
-                reqs[name] = req
-            ordered = (reqs["x"], reqs["y"]) if order == "xy" else (reqs["y"], reqs["x"])
-            changes, changed = coordinator.reconcile_selections(ordered)
-            assert changed is True
-            for plan, cfg in changes.items():
-                _set_plan_config(plan, cfg)
-            # Matching declaration ranks select config 2 for y regardless of request order;
-            # x reconciles by name to rank zero's config 1 on every rank.
-            assert reqs["y"].plan.selection.config == 2, (
-                f"rank {rank} order {order}: y adopted {reqs['y'].plan.selection.config}"
-            )
-            assert reqs["x"].plan.selection.config == 1, (
-                f"rank {rank} order {order}: x retained {reqs['x'].plan.selection.config}"
-            )
-            coordinator.agree_selections(_selection_entries((reqs["x"], reqs["y"])))
-            assert coordinator.reconcile_selections(ordered) == ({}, False)
-            coordinator.agree_selections(_selection_entries((reqs["x"], reqs["y"])))
+        seen = {}
+        for forced in (False, True):
+            for order in ("xy", "yx", "xyz", "zyx"):
+                if len(order) == 2:
+                    names = ("x", "y")
+                    sizes = {"x": (32, 64, 64)[rank], "y": (96, 64, 96)[rank]}
+                    configs = {"x": (1, 2, 2)[rank], "y": (2, 2, 2)[rank]}
+                    if forced and rank == 1:
+                        configs["y"] = 3
+                    expected = {
+                        "x": 1 if rank == 0 else 2,
+                        "y": 2,
+                    }
+                else:
+                    names = ("x", "y", "z")
+                    sizes = {
+                        "x": (32, 64, 64)[rank],
+                        "y": (96, 64, 96)[rank],
+                        "z": (64, 96, 96)[rank],
+                    }
+                    configs = {
+                        "x": (1, 2, 2)[rank],
+                        "y": (2, 2, 2)[rank],
+                        "z": (2, 2, 2)[rank],
+                    }
+                    if forced and rank == 1:
+                        configs["y"] = 3
+                    if forced and rank == 2:
+                        configs["z"] = 3
+                    expected = {
+                        "x": 1 if rank == 0 else 2,
+                        "y": 2,
+                        "z": 2,
+                    }
+                original = dict(configs)
+                reqs = {}
+                for name in names:
+                    req = request(name, sizes[name])
+                    _set_plan_config(req.plan, configs[name])
+                    reqs[name] = req
+                ordered = tuple(reqs[name] for name in order)
+                changes, changed = coordinator.reconcile_selections(ordered)
+                effective = _effective_after_b12x_alias_expansion(
+                    ordered, changes, changed, original
+                )
+                assert effective == expected, (
+                    f"rank {rank} forced={forced} order {order}: "
+                    f"effective={effective} expected={expected}"
+                )
+                for name in names:
+                    _set_plan_config(reqs[name].plan, effective[name])
+                assert coordinator.reconcile_selections(ordered) == ({}, False)
+                coordinator.agree_selections([
+                    {
+                        "name": req.name,
+                        "component": req.plan.component_id,
+                        "config": req.plan.contract.config_payload(effective[req.name]).to_dict(),
+                    }
+                    for req in ordered
+                ])
+                key = (len(order), forced)
+                if key in seen:
+                    assert seen[key] == effective, (
+                        f"rank {rank} forced={forced}: request order changed effective selections"
+                    )
+                else:
+                    seen[key] = effective
         queue.put((rank, "ok"))
     except BaseException as exc:
         queue.put((rank, repr(exc)))
