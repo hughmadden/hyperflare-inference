@@ -983,6 +983,118 @@ fn t002_post_ttl_partial_prefill_caps_extrapolation_and_splits_low_fill_strata()
                 Ok(())
             }),
         ),
+        (
+            "mixed-borrowed-slope-preserves-measured-decode-only-cost",
+            Box::new(|| {
+                use crate::scheduler::MixedStep;
+                let ttl = PolicyConfig::default().estimate_ttl_ns;
+                let make_mixed = |name: &str, batch: usize, width: usize, prefill: usize| GraphDescriptor {
+                    output_bindings: vec![],
+                    tuned_bindings: vec![],
+                    confidence_width: 0,
+                    draft_tokens: 0,
+                    packed_token_capacity: 0,
+                    name: name.into(),
+                    kind: GraphKind::Mixed,
+                    sampling_mode: SamplingMode::General,
+                    handle: 1,
+                    batch_capacity: batch,
+                    token_capacity: width,
+                    prefill_capacity: prefill,
+                    estimated_duration_ns: 0,
+                    input_bindings: vec![],
+                };
+                let mixed_step = |batch: usize,
+                                  width: usize,
+                                  prefill: usize,
+                                  prompt: Option<(usize, u64)>| ScheduledStep {
+                    draft_tokens: 0,
+                    kind: GraphKind::Mixed,
+                    batch_capacity: batch,
+                    token_capacity: width,
+                    packed_token_capacity: 0,
+                    mixed: Some(MixedStep {
+                        prefill_capacity: prefill,
+                        prefill_row: prompt.map(|_| 0),
+                        speculative: width > 1,
+                    }),
+                    lanes: match prompt {
+                        Some((tokens, start_position)) => vec![
+                            ScheduledLane {
+                                request: RequestHandle { slot: 0, generation: 1 },
+                                start_position,
+                                tokens,
+                            },
+                            ScheduledLane {
+                                request: RequestHandle { slot: 1, generation: 1 },
+                                start_position: 128,
+                                tokens: width,
+                            },
+                        ],
+                        None => vec![ScheduledLane {
+                            request: RequestHandle { slot: 1, generation: 1 },
+                            start_position: 128,
+                            tokens: width,
+                        }],
+                    },
+                    requires_feedback: true,
+                };
+                let graphs = vec![
+                    make_mixed("m4-1-1024", 4, 1, 1024),
+                    make_mixed("m4-1-512", 4, 1, 512),
+                ];
+                let mut costs = ActionCosts::prepared(&graphs, 1).unwrap();
+                costs.advance_to(1_000_000, ttl);
+                // Larger peer: decode-only 15 ms, full 100 ms at pos 0, 180 ms at pos 32768
+                // (h=8), so the 512-token Mixed graph borrows 5 ms per h.
+                costs.observe(&mixed_step(4, 1, 1024, None), gpu_time(15 * MS));
+                costs.observe(&mixed_step(4, 1, 1024, Some((1024, 0))), gpu_time(100 * MS));
+                costs.observe(
+                    &mixed_step(4, 1, 1024, Some((1024, 32_768))),
+                    gpu_time(180 * MS),
+                );
+                // Smaller Mixed graph: measured decode-only 10 ms and nonzero-context full
+                // observation at pos 2048 (h=0.5) of 60 ms.
+                costs.observe(&mixed_step(4, 1, 512, None), gpu_time(10 * MS));
+                costs.observe(
+                    &mixed_step(4, 1, 512, Some((512, 2048))),
+                    gpu_time(60 * MS),
+                );
+                let decode_only = costs.mixed_duration(4, 1, 512, 0, 0);
+                if decode_only != Some(10 * MS) {
+                    return Err(format!(
+                        "borrowed context slope corrupted measured decode-only Mixed pricing: got {decode_only:?}; expected 10 ms"
+                    ));
+                }
+                let observed = costs.mixed_duration(4, 1, 512, 512, 2048);
+                if observed != Some(60 * MS) {
+                    return Err(format!(
+                        "borrowed context slope changed observed nonzero-context Mixed cost: got {observed:?}; expected 60 ms"
+                    ));
+                }
+                let pos0 = costs
+                    .mixed_duration(4, 1, 512, 512, 0)
+                    .ok_or("missing mixed pos0 prediction")?;
+                if !(57 * MS..=58 * MS).contains(&pos0) {
+                    return Err(format!(
+                        "borrowed context slope pos0 expected ~57.5 ms, got {pos0} ns"
+                    ));
+                }
+                let affine = costs
+                    .mixed_entry(4, 1, 512)
+                    .flatten()
+                    .ok_or("missing mixed predictor")?
+                    .full_chunk_affine();
+                if (affine.intercept_ns - 57_500_000.0).abs() > 1_000.0
+                    || (affine.slope_per_pos_ns - 5_000_000.0 / 4096.0).abs() > 10.0
+                {
+                    return Err(format!(
+                        "mixed full-chunk affine did not preserve zero-fill anchor: {affine:?}"
+                    ));
+                }
+                Ok(())
+            }),
+        ),
     ];
     run_cases(cases);
 }

@@ -423,8 +423,29 @@ impl PrefillPredictor {
             // moving the slope into theta_2, so start_position = 0 is de-biased by removing the
             // borrowed context term instead of leaving theta_0 at the context-inflated fit.
             let delta = theta2 - self.theta[2];
-            self.theta[0] = (self.theta[0] - delta * self.pos_h_at_umax).max(0.0);
-            self.theta[2] = theta2;
+            if self.has_zero_fill && self.theta[0] > 0.0 {
+                // A measured zero-fill (decode-only) observation anchors theta_0. Borrowing a
+                // context slope must not move that intercept (which would corrupt Mixed
+                // decode-only pricing). Absorb the borrowed term in the fill slope theta_1
+                // instead, preserving both the zero-fill anchor and the observed point at
+                // (pos_u_max, pos_h_at_umax); borrow only as much slope as theta_1 can absorb.
+                if delta > 0.0 {
+                    let needed_fill = delta * self.pos_h_at_umax / self.pos_u_max;
+                    if needed_fill <= self.theta[1] {
+                        self.theta[1] -= needed_fill;
+                        self.theta[2] = theta2;
+                    } else {
+                        self.theta[2] += self.theta[1] * self.pos_u_max / self.pos_h_at_umax;
+                        self.theta[1] = 0.0;
+                    }
+                } else if delta < 0.0 {
+                    self.theta[1] -= delta * self.pos_h_at_umax / self.pos_u_max;
+                    self.theta[2] = theta2;
+                }
+            } else {
+                self.theta[0] = (self.theta[0] - delta * self.pos_h_at_umax).max(0.0);
+                self.theta[2] = theta2;
+            }
             self.constant_nanos = None;
         }
         self
@@ -3025,6 +3046,109 @@ mod tests {
         costs.observe(&mixed_step(4, 1, 2048, Some((128, 0))), make_test_timing(20_000_000));
         let guarded = costs.mixed_duration(4, 1, 2048, 2048, 0).unwrap();
         assert_eq!(guarded, 80_000_000);
+    }
+
+    #[test]
+    fn mixed_borrowed_context_slope_preserves_measured_zero_fill_decode_cost() {
+        use crate::scheduler::{MixedStep, RequestHandle, ScheduledLane};
+
+        let make_mixed = |name: &str, batch: usize, width: usize, prefill: usize| GraphDescriptor {
+            output_bindings: vec![],
+            tuned_bindings: vec![],
+            confidence_width: 0,
+            draft_tokens: 0,
+            packed_token_capacity: 0,
+            name: name.into(),
+            kind: GraphKind::Mixed,
+            sampling_mode: SamplingMode::General,
+            handle: 1,
+            batch_capacity: batch,
+            token_capacity: width,
+            prefill_capacity: prefill,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+        };
+        let mixed_step = |batch: usize,
+                          width: usize,
+                          prefill: usize,
+                          prompt: Option<(usize, u64)>| ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::Mixed,
+            batch_capacity: batch,
+            token_capacity: width,
+            packed_token_capacity: 0,
+            mixed: Some(MixedStep {
+                prefill_capacity: prefill,
+                prefill_row: prompt.map(|_| 0),
+                speculative: width > 1,
+            }),
+            lanes: match prompt {
+                Some((tokens, start_position)) => vec![
+                    ScheduledLane {
+                        request: RequestHandle { slot: 0, generation: 1 },
+                        start_position,
+                        tokens,
+                    },
+                    ScheduledLane {
+                        request: RequestHandle { slot: 1, generation: 1 },
+                        start_position: 128,
+                        tokens: width,
+                    },
+                ],
+                None => vec![ScheduledLane {
+                    request: RequestHandle { slot: 1, generation: 1 },
+                    start_position: 128,
+                    tokens: width,
+                }],
+            },
+            requires_feedback: true,
+        };
+
+        // Larger same-(batch,width) peer measures decode-only 15 ms, full shallow 100 ms,
+        // and full deep-context 180 ms at pos 32768 (h=8), giving a 10 ms-per-h slope
+        // (5 ms borrowed by the 512-token Mixed graph).
+        let graphs = vec![
+            make_mixed("m4-1-1024", 4, 1, 1024),
+            make_mixed("m4-1-512", 4, 1, 512),
+        ];
+        let mut costs = ActionCosts::prepared(&graphs, 1).unwrap();
+        let ttl = 30_000_000_000u64;
+        costs.advance_to(1_000_000, ttl);
+        costs.observe(&mixed_step(4, 1, 1024, None), make_test_timing(15_000_000));
+        costs.observe(&mixed_step(4, 1, 1024, Some((1024, 0))), make_test_timing(100_000_000));
+        costs.observe(
+            &mixed_step(4, 1, 1024, Some((1024, 32_768))),
+            make_test_timing(180_000_000),
+        );
+
+        // Smaller Mixed graph has a real zero-fill (decode-only) observation at 10 ms and a
+        // nonzero-context full observation at h=0.5 (pos 2048) of 60 ms.
+        costs.observe(&mixed_step(4, 1, 512, None), make_test_timing(10_000_000));
+        costs.observe(
+            &mixed_step(4, 1, 512, Some((512, 2048))),
+            make_test_timing(60_000_000),
+        );
+
+        // Borrowed context slope must not move the measured zero-fill decode-only cost.
+        assert_eq!(
+            costs.mixed_duration(4, 1, 512, 0, 0),
+            Some(10_000_000),
+            "borrowed context slope corrupted measured decode-only Mixed pricing"
+        );
+        // The observed nonzero-context point remains anchored at 60 ms, while pos 0 is
+        // de-biased to 57.5 ms (10 ms zero-fill + 47.5 ms fill; 5 ms borrowed slope * h=0.5).
+        assert_eq!(
+            costs.mixed_duration(4, 1, 512, 512, 2048),
+            Some(60_000_000)
+        );
+        let pos0 = costs.mixed_duration(4, 1, 512, 512, 0).unwrap();
+        assert!(
+            (57_000_000..=58_000_000).contains(&pos0),
+            "expected de-biased pos0 ~57.5 ms, got {pos0}"
+        );
+        let affine = costs.mixed_entry(4, 1, 512).flatten().unwrap().full_chunk_affine();
+        assert!((affine.intercept_ns - 57_500_000.0).abs() < 1_000.0, "{affine:?}");
+        assert!((affine.slope_per_pos_ns - 5_000_000.0 / 4096.0).abs() < 10.0, "{affine:?}");
     }
 
     #[test]
