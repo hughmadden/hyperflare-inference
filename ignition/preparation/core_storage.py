@@ -114,6 +114,7 @@ class CoreStorage:
         self._persistent_closed = False
         self._persistent_model_owned = False
         self._enter_stacks = []
+        self._worker_sm_count = 0
         self._device_constant_scope = None
         from .tensor_metadata import NumericStorage
 
@@ -586,7 +587,29 @@ class CoreStorage:
             return None
         from .kv_codec import reserve_codec_sm_budget
 
-        return reserve_codec_sm_budget(self.device)
+        return reserve_codec_sm_budget(
+            self.device,
+            worker_sm_count=getattr(self, "_worker_sm_count", 0),
+        )
+
+    def bind_worker_sm_count(self, worker_sm_count):
+        """Include a persistent worker in the active export codec SM partition budget.
+
+        Recipes call this with the persistent worker's SM count from the preparation
+        configuration before compiling, tuning, or capturing graphs. Binding updates
+        later storage entries and tightens the active budget immediately when storage
+        is entered, so preparation computes and captures against the serve-time
+        compute partition left after both worker and codec reservations.
+        """
+        from .kv_codec import _validate_int
+
+        count = _validate_int(worker_sm_count, name="worker_sm_count", minimum=0)
+        self._worker_sm_count = count
+        stacks = getattr(self, "_enter_stacks", None)
+        if stacks:
+            cm = self._codec_sm_budget_cm()
+            if cm is not None:
+                stacks[-1].enter_context(cm)
 
     def close(self):
         """Release persistent mappings after every referencing graph and tensor has drained."""

@@ -274,8 +274,8 @@ def test_core_storage_codec_sm_budget_cm_follows_export_options(monkeypatch, tmp
     from ignition.preparation import kv_codec
 
     @contextmanager
-    def _fake_reserve(device):
-        entered.append(device)
+    def _fake_reserve(device, *, worker_sm_count=0):
+        entered.append((device, worker_sm_count))
         yield None
 
     monkeypatch.setattr(kv_codec, "reserve_codec_sm_budget", _fake_reserve)
@@ -284,7 +284,71 @@ def test_core_storage_codec_sm_budget_cm_follows_export_options(monkeypatch, tmp
         assert cm is not None
         with cm:
             pass
-    assert entered == [0]
+    assert entered == [(0, 0)]
+
+
+def test_core_storage_binds_persistent_worker_sms_to_codec_budget(monkeypatch, tmp_path):
+    import contextlib
+    import b12x._lib.utils.device as b12x_dev
+    from ignition.preparation import kv_codec
+    from ignition.preparation.core_snapshot import export_options
+    from ignition.preparation.core_storage import CoreStorage
+
+    def _query(device=None, *, worker_sm_count=0):
+        return compute_codec_sm_partition_budget(
+            148,
+            min_sm_partition_size=8,
+            sm_coscheduled_alignment=8,
+            worker_sm_count=worker_sm_count,
+        )
+
+    monkeypatch.setattr(kv_codec, "query_codec_sm_partition_budget", _query)
+    active_limits: dict[int, list[int]] = {}
+
+    @contextmanager
+    def _fake_limit_active_sm_count(max_sms, *, device=None):
+        assert isinstance(device, int) and not isinstance(device, bool)
+        active_limits.setdefault(device, []).append(int(max_sms))
+        try:
+            yield min(active_limits[device])
+        finally:
+            active_limits[device].pop()
+
+    def _fake_active_sm_count_limit(device=None):
+        stack = active_limits.get(device)
+        return min(stack) if stack else None
+
+    monkeypatch.setattr(b12x_dev, "limit_active_sm_count", _fake_limit_active_sm_count, raising=False)
+    monkeypatch.setattr(b12x_dev, "active_sm_count_limit", _fake_active_sm_count_limit, raising=False)
+
+    storage = object.__new__(CoreStorage)
+    storage.device = 0
+    storage._scope = contextlib.nullcontext()
+    storage.numeric_storage = contextlib.nullcontext()
+    storage._device_constant_allocator_cm = lambda: None
+    storage._enter_stacks = []
+    storage._persistent_arena = None
+    storage._persistent_model_owned = False
+    storage.library = SimpleNamespace(flare_core_error=lambda: None)
+    storage._persistent_closed = True
+
+    with export_options(tmp_path, reserve_kv_codec_sms=True):
+        with storage:
+            initial = active_codec_sm_budget(0)
+            assert initial is not None
+            assert (initial.worker_sms, initial.codec_sms, initial.target_compute_sms) == (0, 8, 140)
+            assert active_sm_cap(0) == 140
+
+            storage.bind_worker_sm_count(8)
+            bound = active_codec_sm_budget(0)
+            assert bound is not None
+            assert (bound.worker_sms, bound.codec_sms, bound.target_compute_sms) == (8, 8, 132)
+            assert active_sm_cap(0) == 132
+            assert active_limits[0] == [140, 132]
+            assert kv_codec.snapshot_active_sm_budget(0) == (bound, 132)
+        assert active_codec_sm_budget(0) is None
+        assert active_sm_cap(0) is None
+        assert active_limits[0] == []
 
 
 def test_forward_cache_key_distinguishes_codec_sm_budget(monkeypatch, tmp_path):
