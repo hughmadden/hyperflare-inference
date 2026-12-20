@@ -46,6 +46,7 @@ static COPY_SRC_MEMORY_TYPE: std::sync::atomic::AtomicI32 = std::sync::atomic::A
 static COPY_SRC_HOST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static COPY_SRC_DEVICE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static COPY_DST_MEMORY_TYPE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+static COPY_DST_HOST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static COPY_DST_DEVICE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 unsafe extern "C" fn stub_graph_copy(
@@ -63,6 +64,7 @@ unsafe extern "C" fn stub_graph_copy(
         COPY_SRC_HOST.store(params.source.host as usize, std::sync::atomic::Ordering::SeqCst);
         COPY_SRC_DEVICE.store(params.source.device, std::sync::atomic::Ordering::SeqCst);
         COPY_DST_MEMORY_TYPE.store(params.destination.memory_type, std::sync::atomic::Ordering::SeqCst);
+        COPY_DST_HOST.store(params.destination.host as usize, std::sync::atomic::Ordering::SeqCst);
         COPY_DST_DEVICE.store(params.destination.device, std::sync::atomic::Ordering::SeqCst);
     }
     if !out.is_null() {
@@ -71,7 +73,7 @@ unsafe extern "C" fn stub_graph_copy(
     0
 }
 
-pub(crate) fn copy_endpoint_snapshot() -> (usize, i32, usize, u64, i32, u64) {
+pub(crate) fn copy_endpoint_snapshot() -> (usize, i32, usize, u64, i32, usize, u64) {
     use std::sync::atomic::Ordering::SeqCst;
     (
         COPY_CALLS.load(SeqCst),
@@ -79,6 +81,7 @@ pub(crate) fn copy_endpoint_snapshot() -> (usize, i32, usize, u64, i32, u64) {
         COPY_SRC_HOST.load(SeqCst),
         COPY_SRC_DEVICE.load(SeqCst),
         COPY_DST_MEMORY_TYPE.load(SeqCst),
+        COPY_DST_HOST.load(SeqCst),
         COPY_DST_DEVICE.load(SeqCst),
     )
 }
@@ -90,6 +93,7 @@ pub(crate) fn reset_copy_endpoint_snapshot() {
     COPY_SRC_HOST.store(0, SeqCst);
     COPY_SRC_DEVICE.store(0, SeqCst);
     COPY_DST_MEMORY_TYPE.store(-1, SeqCst);
+    COPY_DST_HOST.store(0, SeqCst);
     COPY_DST_DEVICE.store(0, SeqCst);
 }
 

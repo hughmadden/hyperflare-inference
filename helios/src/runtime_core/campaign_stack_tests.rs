@@ -422,11 +422,16 @@ fn copy_storage(name: &str, address: u64, memory: Memory) -> (String, Storage) {
     )
 }
 
+static COPY_ENDPOINT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn t012b_copy_endpoint_uses_host_memory_type_for_registered_mapped_host() {
     use driver::driver_campaign_stub::{
         copy_endpoint_snapshot, reset_copy_endpoint_snapshot, stub_driver,
     };
+    let _guard = COPY_ENDPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
 
     let files = MemoryFiles(HashMap::from([(
         "g".into(),
@@ -446,7 +451,7 @@ fn t012b_copy_endpoint_uses_host_memory_type_for_registered_mapped_host() {
     resources.host_vmm = false;
     let result = unsafe { resources.prepare_graphs(&files, &core, &phase) };
     assert!(result.is_ok(), "non-VMM copy replay failed: {}", result.err().map(|e| e.to_string()).unwrap_or_default());
-    let (calls, src_type, src_host, src_device, dst_type, dst_device) = copy_endpoint_snapshot();
+    let (calls, src_type, src_host, src_device, dst_type, dst_host, dst_device) = copy_endpoint_snapshot();
     assert_eq!(calls, 1);
     assert_eq!(
         src_type,
@@ -456,6 +461,7 @@ fn t012b_copy_endpoint_uses_host_memory_type_for_registered_mapped_host() {
     assert_eq!(src_host, 0x1000_0000);
     assert_eq!(src_device, 0);
     assert_eq!(dst_type, driver::CU_MEMORYTYPE_DEVICE as i32);
+    assert_eq!(dst_host, 0);
     assert_eq!(dst_device, 0x2000_0000);
 
     // VMM-backed MappedHost source uses device-addressable endpoints (DEVICE type).
@@ -468,13 +474,119 @@ fn t012b_copy_endpoint_uses_host_memory_type_for_registered_mapped_host() {
     resources.host_vmm = true;
     let result = unsafe { resources.prepare_graphs(&files, &core, &phase) };
     assert!(result.is_ok(), "VMM-mapped copy replay failed: {}", result.err().map(|e| e.to_string()).unwrap_or_default());
-    let (calls, src_type, src_host, src_device, dst_type, dst_device) = copy_endpoint_snapshot();
+    let (calls, src_type, src_host, src_device, dst_type, dst_host, dst_device) = copy_endpoint_snapshot();
     assert_eq!(calls, 1);
     assert_eq!(src_type, driver::CU_MEMORYTYPE_DEVICE as i32);
     assert_eq!(src_host, 0);
     assert_eq!(src_device, 0x1000_0000);
     assert_eq!(dst_type, driver::CU_MEMORYTYPE_DEVICE as i32);
+    assert_eq!(dst_host, 0);
     assert_eq!(dst_device, 0x2000_0000);
+}
+
+#[test]
+fn t012c_copy_endpoint_uses_host_memory_type_for_mapped_host_destination() {
+    use driver::driver_campaign_stub::{
+        copy_endpoint_snapshot, reset_copy_endpoint_snapshot, stub_driver,
+    };
+    let _guard = COPY_ENDPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+
+    let files = MemoryFiles(HashMap::from([(
+        "g".into(),
+        copy_node_frame("dev_alloc", "host_alloc", 1024),
+    )]));
+    let core = copy_graph_core("dev_alloc", "host_alloc", Memory::Device, Memory::MappedHost);
+    let phase = crate::startup::StartupProgress::silent().phase("T012c", Some(2));
+
+    // Registered (non-VMM) MappedHost destination: source stays DEVICE (2) while the
+    // destination endpoint must use CU_MEMORYTYPE_HOST (1) with the host pointer.
+    reset_copy_endpoint_snapshot();
+    let mut resources = stub_resources(Arc::new(stub_driver()));
+    resources.allocations = HashMap::from([
+        copy_storage("dev_alloc", 0x2000_0000, Memory::Device),
+        copy_storage("host_alloc", 0x1000_0000, Memory::MappedHost),
+    ]);
+    resources.host_vmm = false;
+    let result = unsafe { resources.prepare_graphs(&files, &core, &phase) };
+    assert!(
+        result.is_ok(),
+        "non-VMM destination copy replay failed: {}",
+        result.err().map(|e| e.to_string()).unwrap_or_default()
+    );
+    let (calls, src_type, src_host, src_device, dst_type, dst_host, dst_device) = copy_endpoint_snapshot();
+    assert_eq!(calls, 1);
+    assert_eq!(src_type, driver::CU_MEMORYTYPE_DEVICE as i32);
+    assert_eq!(src_host, 0);
+    assert_eq!(src_device, 0x2000_0000);
+    assert_eq!(
+        dst_type,
+        driver::CU_MEMORYTYPE_HOST as i32,
+        "registered MappedHost copy destination must use CU_MEMORYTYPE_HOST"
+    );
+    assert_eq!(dst_host, 0x1000_0000);
+    assert_eq!(dst_device, 0);
+
+    // VMM-backed MappedHost destination uses device-addressable endpoints (DEVICE type).
+    reset_copy_endpoint_snapshot();
+    let mut resources = stub_resources(Arc::new(stub_driver()));
+    resources.allocations = HashMap::from([
+        copy_storage("dev_alloc", 0x2000_0000, Memory::Device),
+        copy_storage("host_alloc", 0x1000_0000, Memory::MappedHost),
+    ]);
+    resources.host_vmm = true;
+    let result = unsafe { resources.prepare_graphs(&files, &core, &phase) };
+    assert!(
+        result.is_ok(),
+        "VMM destination copy replay failed: {}",
+        result.err().map(|e| e.to_string()).unwrap_or_default()
+    );
+    let (calls, src_type, src_host, src_device, dst_type, dst_host, dst_device) = copy_endpoint_snapshot();
+    assert_eq!(calls, 1);
+    assert_eq!(src_type, driver::CU_MEMORYTYPE_DEVICE as i32);
+    assert_eq!(src_host, 0);
+    assert_eq!(src_device, 0x2000_0000);
+    assert_eq!(dst_type, driver::CU_MEMORYTYPE_DEVICE as i32);
+    assert_eq!(dst_host, 0);
+    assert_eq!(dst_device, 0x1000_0000);
+}
+
+#[test]
+fn t012d_copy_endpoint_maps_source_and_destination_memory_types_without_replay() {
+    let storage = |address: u64, memory: Memory| Storage {
+        base: address,
+        address,
+        nbytes: 4096,
+        memory,
+        fixed: memory != Memory::Device,
+        mappings: Vec::new(),
+    };
+    let device = storage(0x2000_0000, Memory::Device);
+    let host = storage(0x1000_0000, Memory::MappedHost);
+    let peer = storage(0x3000_0000, Memory::Peer);
+
+    let endpoint = copy_endpoint(&host, 64, 512, false);
+    assert_eq!(endpoint.memory_type, driver::CU_MEMORYTYPE_HOST as i32);
+    assert_eq!(endpoint.host as usize, 0x1000_0040);
+    assert_eq!(endpoint.device, 0);
+    assert_eq!(endpoint.pitch, 512);
+    assert_eq!(endpoint.height, 1);
+
+    let endpoint = copy_endpoint(&host, 64, 512, true);
+    assert_eq!(endpoint.memory_type, driver::CU_MEMORYTYPE_DEVICE as i32);
+    assert_eq!(endpoint.host as usize, 0);
+    assert_eq!(endpoint.device, 0x1000_0040);
+
+    let endpoint = copy_endpoint(&device, 64, 512, false);
+    assert_eq!(endpoint.memory_type, driver::CU_MEMORYTYPE_DEVICE as i32);
+    assert_eq!(endpoint.host as usize, 0);
+    assert_eq!(endpoint.device, 0x2000_0040);
+
+    let endpoint = copy_endpoint(&peer, 64, 512, false);
+    assert_eq!(endpoint.memory_type, driver::CU_MEMORYTYPE_DEVICE as i32);
+    assert_eq!(endpoint.host as usize, 0);
+    assert_eq!(endpoint.device, 0x3000_0040);
 }
 
 // ---------------------------------------------------------------------------
