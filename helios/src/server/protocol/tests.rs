@@ -4497,6 +4497,7 @@ pub(super) fn reconstruct_stream(protocol: Protocol, frames: &[Frame]) -> Value 
                     }
                     Some("content_block_stop") => {
                         let index = frame.data["index"].as_u64().expect("block index") as usize;
+                        let incomplete = frame.data["incomplete"] == json!(true);
                         if blocks[index]["type"] == "tool_use" {
                             let partial = blocks[index]
                                 .as_object_mut()
@@ -4504,10 +4505,32 @@ pub(super) fn reconstruct_stream(protocol: Protocol, frames: &[Frame]) -> Value 
                                 .remove("partial_json")
                                 .and_then(|value| value.as_str().map(str::to_owned))
                                 .unwrap_or_default();
-                            blocks[index]["input"] =
-                                serde_json::from_str(&partial).unwrap_or(json!({}));
+                            if incomplete {
+                                // Keep the generated JSON text so an incomplete
+                                // block cannot match a buffered response that
+                                // discarded it behind an `{}` fallback.
+                                blocks[index]["partial_json"] = json!(partial);
+                                blocks[index]["input"] =
+                                    serde_json::from_str::<Value>(&partial)
+                                        .ok()
+                                        .filter(Value::is_object)
+                                        .unwrap_or_else(|| json!({}));
+                            } else {
+                                let input: Value = serde_json::from_str(&partial)
+                                    .unwrap_or_else(|error| {
+                                        panic!(
+                                            "streamed complete tool_use input is invalid JSON: \
+                                             {error}: {partial:?}"
+                                        )
+                                    });
+                                assert!(
+                                    input.is_object(),
+                                    "streamed complete tool_use input must be a JSON object: {partial:?}"
+                                );
+                                blocks[index]["input"] = input;
+                            }
                         }
-                        if frame.data["incomplete"] == json!(true) {
+                        if incomplete {
                             blocks[index]["incomplete"] = json!(true);
                         }
                     }
@@ -4878,6 +4901,245 @@ fn a_truncated_second_call_keeps_the_completed_first_call() {
                 }
                 _ => unreachable!(),
             }
+        }
+    }
+}
+
+#[test]
+fn continuation_history_excludes_incomplete_calls_and_keeps_completed_calls() {
+    use crate::server::inference::Part as InferencePart;
+    let cases = [
+        ("invalid partial JSON", r#"{"query":"par"#),
+        ("valid-looking unfinished arguments", r#"{"query":"one"}"#),
+    ];
+    for protocol in [Protocol::Chat, Protocol::Messages, Protocol::Responses] {
+        for cause in [Termination::OutputLimit, Termination::UserStop] {
+            for (label, fragment) in cases {
+                // A standalone incomplete call must not enter continuation
+                // history as an executable tool call. Messages may retain
+                // recovery text, which is non-executable assistant text.
+                let mut standalone = encoder(protocol);
+                let _ = standalone.start();
+                standalone
+                    .apply(
+                        0,
+                        vec![
+                            Event::ToolBegin {
+                                index: 0,
+                                name: "lookup".into(),
+                                id: Some("call_1".into()),
+                            },
+                            Event::ToolArguments {
+                                index: 0,
+                                text: fragment.into(),
+                            },
+                        ],
+                    )
+                    .unwrap();
+                standalone.finish(0, cause, 4, 0, None).unwrap();
+                if let Some(message) = standalone.assistant_message() {
+                    assert!(
+                        message.parts.iter().all(|part| !matches!(
+                            part,
+                            InferencePart::ToolCall { .. }
+                        )),
+                        "{protocol:?} {cause:?} {label}: incomplete call entered continuation history: \
+                         {message:?}"
+                    );
+                }
+
+                // A completed earlier call remains executable while the later
+                // unfinished call is excluded regardless of whether its
+                // partial arguments already parse as JSON.
+                let mut mixed = encoder(protocol);
+                let _ = mixed.start();
+                mixed
+                    .apply(
+                        0,
+                        vec![
+                            Event::ToolBegin {
+                                index: 0,
+                                name: "lookup".into(),
+                                id: Some("call_1".into()),
+                            },
+                            Event::ToolArguments {
+                                index: 0,
+                                text: r#"{"query":"first"}"#.into(),
+                            },
+                            Event::ToolEnd { index: 0 },
+                            Event::ToolBegin {
+                                index: 1,
+                                name: "lookup".into(),
+                                id: Some("call_2".into()),
+                            },
+                            Event::ToolArguments {
+                                index: 1,
+                                text: fragment.into(),
+                            },
+                        ],
+                    )
+                    .unwrap();
+                mixed.finish(0, cause, 8, 0, None).unwrap();
+                let message = mixed
+                    .assistant_message()
+                    .expect("completed earlier call remains in continuation history");
+                let calls: Vec<_> = message
+                    .parts
+                    .iter()
+                    .filter_map(|part| match part {
+                        InferencePart::ToolCall {
+                            id,
+                            name,
+                            arguments,
+                            arguments_source,
+                        } => Some((
+                            id.clone(),
+                            name.clone(),
+                            arguments.clone(),
+                            arguments_source.clone(),
+                        )),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    calls.len(),
+                    1,
+                    "{protocol:?} {cause:?} {label}: continuation history kept the incomplete \
+                     call: {message:?}"
+                );
+                assert_eq!(calls[0].0.as_deref(), Some("call_1"));
+                assert_eq!(calls[0].1, "lookup");
+                assert_eq!(calls[0].2, json!({"query":"first"}));
+                assert_eq!(
+                    calls[0].3.as_deref(),
+                    Some(r#"{"query":"first"}"#),
+                    "{protocol:?} {cause:?} {label}: completed call input changed"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn messages_truncation_preserves_partial_input_after_preceding_text() {
+    let cases = [
+        ("invalid partial JSON", r#"{"query":"par"#, json!({})),
+        (
+            "valid-looking unfinished arguments",
+            r#"{"query":"one"}"#,
+            json!({"query":"one"}),
+        ),
+    ];
+    for cause in [Termination::OutputLimit, Termination::UserStop] {
+        for (label, partial, expected_input) in &cases {
+            let mut encoder = encoder(Protocol::Messages);
+            let mut frames = encoder.start();
+            frames.extend(
+                encoder
+                    .apply(
+                        0,
+                        vec![
+                            Event::Content("I will look that up.".into()),
+                            Event::ToolBegin {
+                                index: 0,
+                                name: "lookup".into(),
+                                id: Some("call_1".into()),
+                            },
+                            Event::ToolArguments {
+                                index: 0,
+                                text: (*partial).into(),
+                            },
+                        ],
+                    )
+                    .unwrap(),
+            );
+            frames.extend(encoder.finish(0, cause, 8, 0, None).unwrap());
+            let response = encoder.response();
+            assert_stream_matches_buffered(
+                Protocol::Messages,
+                &frames,
+                &response,
+                &format!("Messages preceding text {cause:?} {label}"),
+            );
+            let content = response["content"].as_array().unwrap();
+            assert_eq!(content[0]["type"], "text");
+            assert_eq!(content[0]["text"], "I will look that up.");
+            let tool = content
+                .iter()
+                .find(|block| block["type"] == "tool_use")
+                .expect("incomplete tool_use block");
+            assert_eq!(tool["incomplete"], true, "{cause:?} {label}");
+            assert_eq!(
+                tool["partial_json"], *partial,
+                "{cause:?} {label}: generated partial input was lost from the buffered \
+                 Messages response: {response}"
+            );
+            assert_eq!(
+                tool["input"], *expected_input,
+                "{cause:?} {label}: buffered tool_use input disagrees with the generated prefix"
+            );
+            assert!(
+                !content
+                    .iter()
+                    .skip(1)
+                    .any(|block| block["type"] == "text"),
+                "{cause:?} {label}: preceding assistant text was replaced or duplicated: {response}"
+            );
+            assert_ne!(response["stop_reason"], "tool_use", "{cause:?} {label}");
+        }
+    }
+}
+
+#[test]
+fn chat_leading_whitespace_before_a_truncated_call_reconstructs_identically() {
+    for cause in [Termination::OutputLimit, Termination::UserStop] {
+        for partial in [r#"{"query":"par"#, r#"{"query":"one"}"#] {
+            let mut encoder = encoder(Protocol::Chat);
+            let mut frames = encoder.start();
+            frames.extend(
+                encoder
+                    .apply(
+                        0,
+                        vec![
+                            Event::Content(" ".into()),
+                            Event::ToolBegin {
+                                index: 0,
+                                name: "lookup".into(),
+                                id: Some("call_1".into()),
+                            },
+                            Event::ToolArguments {
+                                index: 0,
+                                text: partial.into(),
+                            },
+                        ],
+                    )
+                    .unwrap(),
+            );
+            frames.extend(encoder.finish(0, cause, 4, 0, None).unwrap());
+            let response = encoder.response();
+            assert_stream_matches_buffered(
+                Protocol::Chat,
+                &frames,
+                &response,
+                &format!("Chat leading whitespace {cause:?} {partial:?}"),
+            );
+            let message = &response["choices"][0]["message"];
+            assert_eq!(
+                message["content"],
+                json!(format!(" {partial}")),
+                "{cause:?} {partial:?}: buffered content replaced streamed whitespace"
+            );
+            let streamed_content: String = frames
+                .iter()
+                .filter_map(|frame| frame.data["choices"][0]["delta"]["content"].as_str())
+                .collect();
+            assert_eq!(
+                streamed_content,
+                format!(" {partial}"),
+                "{cause:?} {partial:?}"
+            );
+            assert_eq!(message["tool_calls"][0]["function"]["arguments"], partial);
+            assert_eq!(message["tool_calls"][0]["status"], "incomplete");
         }
     }
 }

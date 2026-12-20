@@ -203,7 +203,10 @@ impl Accumulator {
             } else {
                 call.arguments.clone()
             };
-            self.content = recovered.clone();
+            // Streaming already published any whitespace-only content prefix.
+            // Append the recovered text instead of replacing it so the
+            // buffered message and concatenated stream deltas stay equal.
+            self.content.push_str(&recovered);
             Some(recovered)
         } else {
             None
@@ -639,6 +642,9 @@ pub(crate) mod tests {
                 if index == calls.len() {
                     calls.push(json!({"id":call["id"],"type":call["type"],"function":{"name":call["function"]["name"],"arguments":""}}));
                 }
+                if let Some(status) = call["status"].as_str() {
+                    calls[index]["status"] = json!(status);
+                }
                 if let Some(args) = call["function"]["arguments"].as_str() {
                     let prior = calls[index]["function"]["arguments"]
                         .as_str()
@@ -795,6 +801,55 @@ pub(crate) mod tests {
                 }])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn truncated_call_recovery_appends_to_streamed_whitespace_content() {
+        let mut output = Accumulator::new("x".into());
+        let mut deltas = output
+            .apply(vec![Event::Content(" ".into())])
+            .unwrap();
+        deltas.extend(
+            output
+                .apply(vec![
+                    Event::ToolBegin {
+                        index: 0,
+                        name: "lookup".into(),
+                        id: Some("call_1".into()),
+                    },
+                    Event::ToolArguments {
+                        index: 0,
+                        text: r#"{"query":"par"#.into(),
+                    },
+                ])
+                .unwrap(),
+        );
+        let recovery = output.recover_truncated_call();
+        assert_eq!(
+            recovery.content_added.as_deref(),
+            Some(r#"{"query":"par"#)
+        );
+        assert_eq!(recovery.incomplete_calls, vec![0]);
+        if let Some(content) = recovery.content_added.clone() {
+            deltas.push(json!({"content": content}));
+        }
+        for call_index in &recovery.incomplete_calls {
+            deltas.push(json!({
+                "tool_calls":[{"index":call_index,"status":"incomplete"}]
+            }));
+        }
+        assert_eq!(deltas[0]["content"], " ");
+        assert_eq!(
+            reconstruct(&deltas),
+            output.message(),
+            "buffered content must retain the streamed whitespace prefix"
+        );
+        assert_eq!(output.message()["content"], r#" {"query":"par"#);
+        assert_eq!(
+            output.message()["tool_calls"][0]["function"]["arguments"],
+            r#"{"query":"par"#
+        );
+        assert_eq!(output.message()["tool_calls"][0]["status"], "incomplete");
     }
 
     #[test]

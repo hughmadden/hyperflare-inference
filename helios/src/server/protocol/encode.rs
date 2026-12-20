@@ -429,7 +429,7 @@ impl Encoder {
     pub fn assistant_message(&self) -> Option<crate::server::inference::Message> {
         use crate::server::inference::{Message, Part, Role};
         let mut parts = Vec::new();
-        for block in &self.outputs[0].blocks {
+        for (index, block) in self.outputs[0].blocks.iter().enumerate() {
             match block {
                 Block::Text(text) => parts.push(Part::Text(text.clone())),
                 Block::Reasoning(text) => parts.push(Part::Reasoning(text.clone())),
@@ -437,8 +437,16 @@ impl Encoder {
                     id,
                     name,
                     arguments,
+                    incomplete,
                     ..
                 } => {
+                    // An unfinished call was never executable and may contain
+                    // invalid or truncated arguments. Keep it out of canonical
+                    // assistant history instead of replaying it as an ordinary
+                    // tool call, possibly with an invented empty object.
+                    if *incomplete || self.incomplete_item == Some(index) {
+                        continue;
+                    }
                     let parsed = serde_json::from_str::<Value>(arguments)
                         .ok()
                         .filter(Value::is_object)
@@ -658,9 +666,24 @@ impl Encoder {
                 incomplete,
                 ..
             } => {
-                let mut block = json!({"type":"tool_use","id":id,"name":name,"input":if complete{serde_json::from_str::<Value>(arguments).unwrap_or(json!({}))}else{json!({})}});
+                let parsed = serde_json::from_str::<Value>(arguments)
+                    .ok()
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({}));
+                let mut block = json!({
+                    "type":"tool_use",
+                    "id":id,
+                    "name":name,
+                    "input":if complete{parsed}else{json!({})},
+                });
                 if *incomplete {
                     block["incomplete"] = json!(true);
+                    if complete {
+                        // `input` must remain a JSON object for Anthropic
+                        // compatibility. Preserve the exact generated JSON
+                        // text so an unparseable truncated prefix is not lost.
+                        block["partial_json"] = json!(arguments);
+                    }
                 }
                 block
             }
@@ -985,6 +1008,7 @@ impl Encoder {
                         self.outputs[index].mark_incomplete(*i);
                     } else if self.protocol == Protocol::Responses {
                         // An abandoned block is incomplete whatever ended it.
+                        self.outputs[index].mark_incomplete(*i);
                         self.incomplete_item = Some(*i);
                     }
                 } else if self.protocol == Protocol::Responses

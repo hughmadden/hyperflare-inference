@@ -427,10 +427,23 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   streaming and buffered responses preserve the same call and generated partial
   input with an explicit incomplete marker: Chat keeps `tool_calls[].status =
   "incomplete"` with `length`/`stop`; Messages keeps the `tool_use` block with
-  `incomplete: true` and a stop reason other than `tool_use`; Responses keeps
-  the item with `status: "incomplete"` and recovers the maximal valid custom
-  input prefix across JSON and Unicode escapes. Chat and Messages append the
-  generated call text as assistant text content when no assistant text exists.
+  `incomplete: true`, a JSON object `input` when the generated prefix already
+  parses as an object (otherwise `{}`), the exact generated argument text in
+  `partial_json`, and a stop reason other than `tool_use`; Responses keeps the
+  item with `status: "incomplete"` and recovers the maximal valid custom input
+  prefix across JSON and Unicode escapes. Chat and Messages append the generated
+  call text as assistant text content when no assistant text exists; with
+  preceding assistant text, Chat keeps the raw arguments in the incomplete call,
+  Messages keeps them in `partial_json`, and the preceding text is unchanged.
+  Incomplete calls are non-executable: canonical assistant history used by
+  `previous_response_id` continuation omits them (including valid-looking
+  arguments and prefixes that parse as JSON) while retaining text, reasoning,
+  and completed earlier calls, so an incomplete call is never replayed as an
+  ordinary tool call. The Chat `tool_calls[].status`, Messages
+  `tool_use.incomplete`, `content_block_stop.incomplete`, and buffered
+  `tool_use.partial_json` fields are additive nonstandard markers; clients that
+  execute tool calls must check the incomplete marker first, and clients with
+  strict OpenAI or Anthropic schemas may ignore unknown fields or reject them.
   Completed earlier calls remain intact. Required/named `tool_choice` still
   fails with HTTP 500 or a terminal SSE error when only an incomplete call
   exists. Natural EOS still errors; cancellation and execution errors discard
