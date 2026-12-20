@@ -1784,18 +1784,28 @@ fn hugetlb_budget_counts_global_overcommit_once_across_nodes() {
         overcommit_pages,
         surplus_pages,
     );
-    // Aggregate: (112 - 40 + 8 - 4) GiB = 76 GiB. A naive sum of per-node
-    // availability would report 2 * (56 - 40 + 8 - 4) = 40 GiB? or count the
-    // shared overcommit/reservation per node; assert the global terms once.
+    // Aggregate: (112 - 40 + 8 - 4) GiB = 76 GiB. The tuple form reports each
+    // node's unreserved local free bytes (excluding the shared overcommit
+    // allowance), so the global terms are never granted once per node.
     assert_eq!(total, 76 * GIB);
-    assert_eq!(nodes, vec![20 * GIB, 20 * GIB]);
+    assert_eq!(nodes, vec![16 * GIB, 16 * GIB]);
     assert_ne!(
         total,
         nodes.iter().copied().fold(0u64, u64::saturating_add),
         "aggregate budget must not be reconstructed by summing per-node availability"
     );
-    // With no free pool left, the overcommit allowance is still granted once
-    // to the aggregate rather than once per node.
+    let budget = flare_eos::hugetlb_2mb_budget_from_node_free_pages(
+        &per_node_free_pages,
+        reserved_pages,
+        overcommit_pages,
+        surplus_pages,
+    );
+    assert_eq!(budget.total_available_bytes, 76 * GIB);
+    assert_eq!(budget.per_node_available_bytes, vec![20 * GIB, 20 * GIB]);
+    assert_eq!(budget.per_node_local_bytes, vec![16 * GIB, 16 * GIB]);
+    assert_eq!(budget.shared_overcommit_bytes, 4 * GIB);
+    // With no free pool left, the overcommit allowance is exposed once as
+    // shared capacity, not granted to each node as local capacity.
     let (total, nodes) = flare_eos::available_hugetlb_2mb_budget_from_node_free_pages(
         &[0, 0],
         0,
@@ -1803,7 +1813,81 @@ fn hugetlb_budget_counts_global_overcommit_once_across_nodes() {
         0,
     );
     assert_eq!(total, 8 * GIB);
-    assert_eq!(nodes, vec![8 * GIB, 8 * GIB]);
+    assert_eq!(nodes, vec![0, 0]);
+    let budget = flare_eos::hugetlb_2mb_budget_from_node_free_pages(
+        &[0, 0],
+        0,
+        overcommit_pages,
+        0,
+    );
+    assert_eq!(budget.shared_overcommit_bytes, 8 * GIB);
+    assert_eq!(budget.per_node_available_bytes, vec![8 * GIB, 8 * GIB]);
+    assert_eq!(budget.per_node_local_bytes, vec![0, 0]);
+}
+
+#[test]
+fn hugetlb_tuple_budget_shared_overcommit_discriminator() {
+    const GIB: u64 = 1u64 << 30;
+    const PAGE: u64 = flare_eos::HUGETLB_2MB as u64;
+    let free_pages = [0, 0, 16 * GIB / PAGE, 16 * GIB / PAGE];
+    let (total, local_nodes) = flare_eos::available_hugetlb_2mb_budget_from_node_free_pages(
+        &free_pages,
+        0,
+        8 * GIB / PAGE,
+        0,
+    );
+    // Runtime fail-before discriminator: prior arithmetic returned per-node
+    // availability [8, 8, 24, 24] GiB and admitted this 32 GiB request even
+    // though the two deficient nodes together need 16 GiB of overcommit.
+    assert!(
+        !hugetlb_fits_slab_counts(32 * GIB, 4, false, Some(total), Some(&local_nodes)),
+        "deficient nodes collectively need 16 GiB but shared overcommit is only 8 GiB"
+    );
+    assert_eq!(total, 40 * GIB);
+    assert_eq!(local_nodes, vec![0, 0, 16 * GIB, 16 * GIB]);
+}
+
+#[test]
+fn hugetlb_shared_overcommit_not_duplicated_across_deficient_nodes() {
+    const GIB: u64 = 1u64 << 30;
+    const PAGE: u64 = flare_eos::HUGETLB_2MB as u64;
+    let free_pages = [
+        0,
+        0,
+        16 * GIB / PAGE,
+        16 * GIB / PAGE,
+    ];
+    let overcommit_pages = 8 * GIB / PAGE;
+    let budget = flare_eos::hugetlb_2mb_budget_from_node_free_pages(
+        &free_pages,
+        0,
+        overcommit_pages,
+        0,
+    );
+    assert_eq!(budget.shared_overcommit_bytes, 8 * GIB);
+    assert_eq!(
+        budget.per_node_available_bytes,
+        vec![8 * GIB, 8 * GIB, 24 * GIB, 24 * GIB]
+    );
+    assert!(
+        !hugetlb_fits_slab_budget(32 * GIB, 4, false, &budget),
+        "placement must reject summed shortfalls above the shared allowance"
+    );
+    // The same placement fits when the shared overcommit covers both shortfalls.
+    let generous = flare_eos::hugetlb_2mb_budget_from_node_free_pages(
+        &free_pages,
+        0,
+        16 * GIB / PAGE,
+        0,
+    );
+    assert_eq!(generous.shared_overcommit_bytes, 16 * GIB);
+    assert!(hugetlb_fits_slab_budget(32 * GIB, 4, false, &generous));
+
+    // Split placement applies the same shared shortfall rule: eight ranks across
+    // four nodes need two 4 GiB rank slices (8 GiB) per node, and the two
+    // deficient nodes need 16 GiB of shared overcommit.
+    assert!(!hugetlb_fits_slab_budget(32 * GIB, 8, true, &budget));
+    assert!(hugetlb_fits_slab_budget(32 * GIB, 8, true, &generous));
 }
 
 #[test]

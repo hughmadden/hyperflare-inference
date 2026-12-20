@@ -505,13 +505,13 @@ fn hugetlb_precheck_fits(rounded_bytes: usize, available_pages: Option<u64>) -> 
     available_pages.is_some_and(|available| hugetlb_request_fits(rounded_bytes, available))
 }
 
-/// Aggregate and per-node available 2 MiB HugeTLB budgets from one counter
-/// snapshot. The aggregate applies the global reservation, surplus and
-/// overcommit terms once to the sum of allowed-node free pages; each per-node
-/// entry applies them only for its own fit check. Callers must not reconstruct
-/// the aggregate by summing per-node availability because that would duplicate
-/// the global overcommit allowance on every node.
-pub fn available_hugetlb_2mb_budget() -> Option<(u64, Vec<(u32, u64)>)> {
+/// Aggregate and per-node 2 MiB HugeTLB budgets from one counter snapshot.
+/// The aggregate applies the global reservation, surplus and overcommit terms
+/// once to the sum of allowed-node free pages. Each per-node availability view
+/// applies the same terms conservatively for legacy checks, while placement
+/// accounting charges each deficient node's shortfall against the single
+/// shared overcommit allowance exposed here.
+pub fn available_hugetlb_2mb_budget() -> Option<crate::Hugetlb2mbBudget> {
     #[cfg(target_os = "linux")]
     {
         let counters = hugetlb_global_counters()?;
@@ -523,26 +523,16 @@ pub fn available_hugetlb_2mb_budget() -> Option<(u64, Vec<(u32, u64)>)> {
         if nodes.is_empty() {
             return None;
         }
-        let mut total_free_pages = 0u64;
-        let mut per_node = Vec::with_capacity(nodes.len());
+        let mut free_pages = Vec::with_capacity(nodes.len());
         for node in nodes {
-            let free_pages = free_hugetlb_2mb_bytes_on_node(node)? / HUGETLB_2MB as u64;
-            total_free_pages = total_free_pages.saturating_add(free_pages);
-            let pages = hugetlb_available_pages(
-                free_pages,
-                counters.reserved_pages,
-                counters.overcommit_pages,
-                counters.surplus_pages,
-            );
-            per_node.push((node, pages.saturating_mul(HUGETLB_2MB as u64)));
+            free_pages.push(free_hugetlb_2mb_bytes_on_node(node)? / HUGETLB_2MB as u64);
         }
-        let total_pages = hugetlb_available_pages(
-            total_free_pages,
+        Some(hugetlb_2mb_budget_from_node_free_pages(
+            &free_pages,
             counters.reserved_pages,
             counters.overcommit_pages,
             counters.surplus_pages,
-        );
-        Some((total_pages.saturating_mul(HUGETLB_2MB as u64), per_node))
+        ))
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -550,29 +540,33 @@ pub fn available_hugetlb_2mb_budget() -> Option<(u64, Vec<(u32, u64)>)> {
     }
 }
 
-/// Pure budget arithmetic used by [`available_hugetlb_2mb_budget`] and tests:
-/// returns aggregate available bytes and each node's available bytes for the
-/// supplied per-node free page counts. The global overcommit allowance is
-/// applied once to the aggregate, never once per node.
-pub fn available_hugetlb_2mb_budget_from_node_free_pages(
+/// Pure budget arithmetic shared by [`available_hugetlb_2mb_budget`] and
+/// tests. The global reservation, consumed surplus and overcommit allowance
+/// are applied once to the aggregate. Per-node local bytes exclude overcommit so
+/// placement checks can charge the summed node shortfalls against the single
+/// shared overcommit allowance.
+pub fn hugetlb_2mb_budget_from_node_free_pages(
     node_free_pages: &[u64],
     reserved_pages: u64,
     overcommit_pages: u64,
     surplus_pages: u64,
-) -> (u64, Vec<u64>) {
+) -> crate::Hugetlb2mbBudget {
     let page_bytes = HUGETLB_2MB as u64;
     let total_free_pages = node_free_pages
         .iter()
         .copied()
         .fold(0u64, u64::saturating_add);
-    let total_bytes = hugetlb_available_pages(
+    let total_available_bytes = hugetlb_available_pages(
         total_free_pages,
         reserved_pages,
         overcommit_pages,
         surplus_pages,
     )
     .saturating_mul(page_bytes);
-    let per_node = node_free_pages
+    let shared_overcommit_pages = overcommit_pages.saturating_sub(
+        surplus_pages.max(reserved_pages.saturating_sub(total_free_pages)),
+    );
+    let per_node_available_bytes = node_free_pages
         .iter()
         .map(|&free_pages| {
             hugetlb_available_pages(
@@ -584,7 +578,36 @@ pub fn available_hugetlb_2mb_budget_from_node_free_pages(
             .saturating_mul(page_bytes)
         })
         .collect();
-    (total_bytes, per_node)
+    let per_node_local_bytes = node_free_pages
+        .iter()
+        .map(|&free_pages| free_pages.saturating_sub(reserved_pages).saturating_mul(page_bytes))
+        .collect();
+    crate::Hugetlb2mbBudget {
+        total_available_bytes,
+        per_node_available_bytes,
+        per_node_local_bytes,
+        shared_overcommit_bytes: shared_overcommit_pages.saturating_mul(page_bytes),
+    }
+}
+
+/// Aggregate available bytes and per-node local (non-overcommit) bytes for the
+/// supplied per-node free page counts. Kept as the compact tuple form for
+/// callers that only need placement-local capacity; production planning uses
+/// the full [`crate::Hugetlb2mbBudget`] from
+/// [`hugetlb_2mb_budget_from_node_free_pages`].
+pub fn available_hugetlb_2mb_budget_from_node_free_pages(
+    node_free_pages: &[u64],
+    reserved_pages: u64,
+    overcommit_pages: u64,
+    surplus_pages: u64,
+) -> (u64, Vec<u64>) {
+    let budget = hugetlb_2mb_budget_from_node_free_pages(
+        node_free_pages,
+        reserved_pages,
+        overcommit_pages,
+        surplus_pages,
+    );
+    (budget.total_available_bytes, budget.per_node_local_bytes)
 }
 
 /// Available 2 MiB HugeTLB bytes after subtracting reservations and already

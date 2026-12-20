@@ -25,6 +25,24 @@ pub mod ioring;
 
 use std::{fs::File, io};
 
+/// One snapshot of 2 MiB HugeTLB capacity for aggregate and placement checks.
+///
+/// Aggregate availability applies global reservations, consumed surplus and the
+/// overcommit allowance once to the sum of allowed-node free pages. Placement
+/// checks use each node's unreserved local free bytes plus at most the single
+/// shared overcommit allowance across all deficient nodes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hugetlb2mbBudget {
+    /// Aggregate available bytes across all allowed nodes.
+    pub total_available_bytes: u64,
+    /// Per-node bytes available for each node's conservative fit check.
+    pub per_node_available_bytes: Vec<u64>,
+    /// Per-node unreserved local free bytes excluding shared overcommit.
+    pub per_node_local_bytes: Vec<u64>,
+    /// Remaining overcommit allowance shared by all placement shortfalls.
+    pub shared_overcommit_bytes: u64,
+}
+
 /// Transparent-hugepage advice for a newly mapped host region.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThpAdvice {

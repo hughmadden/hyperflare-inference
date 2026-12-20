@@ -261,18 +261,22 @@ fn slab_page_table_bytes(mapped: u64, hugetlb_fits: bool) -> u64 {
 
 /// Whether a host prefix slab of `total_bytes` fits cleanly into currently free 2 MiB
 /// hugepages without falling back to 4 KiB mappings.
-fn hugetlb_fits_slab_counts(
+fn hugetlb_fits_slab_budget(
     total_bytes: u64,
     ranks: usize,
     split: bool,
-    total_available_bytes: Option<u64>,
-    per_node_available_bytes: Option<&[u64]>,
+    budget: &flare_eos::Hugetlb2mbBudget,
 ) -> bool {
     const HUGETLB_2MB_U64: u64 = flare_eos::HUGETLB_2MB as u64;
     if total_bytes == 0 {
         return false;
     }
-    if split && ranks > 1 {
+    let nodes = &budget.per_node_available_bytes;
+    let local_nodes = &budget.per_node_local_bytes;
+    if nodes.is_empty() || nodes.len() != local_nodes.len() {
+        return false;
+    }
+    let node_needs: Vec<u64> = if split && ranks > 1 {
         let per_rank = total_bytes.div_ceil(ranks as u64);
         let Some(per_rank_rounded) = per_rank.checked_next_multiple_of(HUGETLB_2MB_U64) else {
             return false;
@@ -280,23 +284,14 @@ fn hugetlb_fits_slab_counts(
         let Some(all_ranks_rounded) = per_rank_rounded.checked_mul(ranks as u64) else {
             return false;
         };
-        if !total_available_bytes.is_some_and(|available| available >= all_ranks_rounded) {
-            return false;
-        }
-        // Per-rank mappings are placed on specific NUMA nodes. Without every
-        // allowed node's budget, a total-only fit cannot prove any rank will
-        // map hugepages, so fail closed and keep the 4 KiB PTE reserve.
-        let Some(nodes) = per_node_available_bytes else {
-            return false;
-        };
-        if nodes.is_empty() {
+        if budget.total_available_bytes < all_ranks_rounded {
             return false;
         }
         let ranks_per_node = (ranks as u64).div_ceil(nodes.len() as u64);
         let Some(node_need) = per_rank_rounded.checked_mul(ranks_per_node) else {
             return false;
         };
-        nodes.iter().all(|&free| free >= node_need)
+        vec![node_need; nodes.len()]
     } else {
         let Some(rounded) = total_bytes.checked_next_multiple_of(HUGETLB_2MB_U64) else {
             return false;
@@ -305,25 +300,60 @@ fn hugetlb_fits_slab_counts(
         // once for every rank context; each device maps that same slab, which is
         // charged separately in `mapped_slab_bytes`. The hugepage fit therefore
         // needs one physical rounded slab, interleaved across the allowed nodes.
-        if !total_available_bytes.is_some_and(|available| available >= rounded) {
+        if budget.total_available_bytes < rounded {
             return false;
         }
         // `MPOL_INTERLEAVE` distributes this single mapping's pages across
         // every allowed node, so each node must back its rounded page share.
-        // Missing or empty per-node budgets fail closed to the 4 KiB PTE reserve.
-        let Some(nodes) = per_node_available_bytes else {
-            return false;
-        };
-        if nodes.is_empty() {
-            return false;
-        }
         let pages = rounded / HUGETLB_2MB_U64;
         let share_pages = pages.div_ceil(nodes.len() as u64);
         let Some(node_need) = share_pages.checked_mul(HUGETLB_2MB_U64) else {
             return false;
         };
-        nodes.iter().all(|&free| free >= node_need)
+        vec![node_need; nodes.len()]
+    };
+    if nodes.iter().zip(&node_needs).any(|(&available, &need)| available < need) {
+        return false;
     }
+    // Every deficient node draws its shortfall from the one shared overcommit
+    // allowance. Summing shortfalls prevents granting that allowance separately
+    // to each node.
+    let shortfall: u64 = local_nodes
+        .iter()
+        .zip(&node_needs)
+        .fold(0u64, |sum, (&local, &need)| {
+            sum.saturating_add(need.saturating_sub(local))
+        });
+    shortfall <= budget.shared_overcommit_bytes
+}
+
+/// Legacy placement-budget wrapper for callers that supply per-node available
+/// bytes directly. Production planning supplies the full snapshot through
+/// [`hugetlb_fits_slab_budget`], including local bytes and shared overcommit.
+#[cfg_attr(not(test), allow(dead_code))]
+fn hugetlb_fits_slab_counts(
+    total_bytes: u64,
+    ranks: usize,
+    split: bool,
+    total_available_bytes: Option<u64>,
+    per_node_available_bytes: Option<&[u64]>,
+) -> bool {
+    let Some(total_available_bytes) = total_available_bytes else {
+        return false;
+    };
+    let Some(per_node_available_bytes) = per_node_available_bytes else {
+        return false;
+    };
+    if per_node_available_bytes.is_empty() {
+        return false;
+    }
+    let budget = flare_eos::Hugetlb2mbBudget {
+        total_available_bytes,
+        per_node_available_bytes: per_node_available_bytes.to_vec(),
+        per_node_local_bytes: per_node_available_bytes.to_vec(),
+        shared_overcommit_bytes: 0,
+    };
+    hugetlb_fits_slab_budget(total_bytes, ranks, split, &budget)
 }
 
 fn slab_fits_hugetlb_2mb(total_bytes: u64, ranks: usize, split: bool) -> bool {
@@ -332,20 +362,13 @@ fn slab_fits_hugetlb_2mb(total_bytes: u64, ranks: usize, split: bool) -> bool {
     }
     // Match the mapping precheck: subtract reservations and consumed surplus
     // from free pages, and fail closed if counters are unavailable so a later
-    // regular-mapping fallback does not invalidate the 4 KiB PTE budget. Both
-    // budgets come from one snapshot; summing per-node availability would count
-    // the global overcommit allowance once per node.
-    let Some((total_available, per_node)) = flare_eos::available_hugetlb_2mb_budget() else {
+    // regular-mapping fallback does not invalidate the 4 KiB PTE budget. One
+    // snapshot supplies the aggregate, per-node and shared-overcommit budgets;
+    // summing per-node availability would count global overcommit once per node.
+    let Some(budget) = flare_eos::available_hugetlb_2mb_budget() else {
         return false;
     };
-    let node_bytes: Vec<u64> = per_node.into_iter().map(|(_, bytes)| bytes).collect();
-    hugetlb_fits_slab_counts(
-        total_bytes,
-        ranks,
-        split,
-        Some(total_available),
-        Some(&node_bytes),
-    )
+    hugetlb_fits_slab_budget(total_bytes, ranks, split, &budget)
 }
 
 /// Slots for two publication bursts and two streaming windows (the non-borrowable
