@@ -221,6 +221,9 @@ fn wire_allocation_extent(allocation: &super::wire::Allocation) -> Result<u64> {
     match &allocation.sizing {
         Some(sizing) => {
             if allocation.nbytes != 0
+                || allocation.address.is_none()
+                || allocation.file.is_some()
+                || !allocation.data_spans.is_empty()
                 || !allocation.relocations.is_empty()
                 || allocation.memory != super::wire::Memory::Device as i32
                 || !matches!(sizing.capacity, 0 | 1 | 2)
@@ -228,16 +231,20 @@ fn wire_allocation_extent(allocation: &super::wire::Allocation) -> Result<u64> {
                 || sizing.unit_bytes == 0
                 || sizing.maximum == 0
                 || sizing.minimum > sizing.maximum
+                || sizing.maximum > i32::MAX as u64
                 || !allocation.alignment.is_power_of_two()
             {
                 return Err(invalid("invalid runtime-sized allocation"));
             }
-            sizing
+            let bytes = sizing
                 .unit_bytes
                 .checked_mul(sizing.maximum)
                 .and_then(|bytes| bytes.checked_add(allocation.alignment - 1))
-                .map(|bytes| bytes / allocation.alignment * allocation.alignment)
-                .ok_or_else(|| invalid("invalid runtime-sized allocation"))
+                .ok_or_else(|| invalid("invalid runtime-sized allocation"))?;
+            if bytes > usize::MAX as u64 {
+                return Err(invalid("invalid runtime-sized allocation"));
+            }
+            Ok(bytes / allocation.alignment * allocation.alignment)
         }
         None => Ok(allocation.nbytes),
     }
@@ -268,13 +275,13 @@ pub fn validate_device_reservations(
         return Err(invalid("device address reservations overlap"));
     }
     for allocation in allocations {
+        let extent = wire_allocation_extent(allocation)?;
         if allocation.memory != super::wire::Memory::Device as i32 {
             continue;
         }
         let Some(address) = allocation.address else {
             continue;
         };
-        let extent = wire_allocation_extent(allocation)?;
         if extent == 0 || address == 0 {
             return Err(invalid("invalid recorded allocation address"));
         }
@@ -1351,6 +1358,96 @@ mod tests {
             &[sized],
         )
         .is_err());
+
+        // The wire helper rejects the same malformed runtime sizing as the loader.
+        let sized_with = |address: Option<u64>,
+                          maximum: u64,
+                          file: Option<String>,
+                          data_spans: Vec<wire::Span>|
+         -> wire::Allocation {
+            wire::Allocation {
+                name: "pool".into(),
+                nbytes: 0,
+                alignment: 4096,
+                address,
+                file,
+                data_spans,
+                memory: wire::Memory::Device as i32,
+                sizing: Some(wire::Sizing {
+                    capacity: 2,
+                    unit_bytes: 4096,
+                    maximum,
+                    minimum: 0,
+                    pin_in_device: false,
+                }),
+                ..Default::default()
+            }
+        };
+        let loader_error = |allocation: &wire::Allocation| -> String {
+            let mut value = core();
+            let target = &mut value.allocations[0];
+            target.name = allocation.name.clone();
+            target.nbytes = allocation.nbytes as usize;
+            target.alignment = allocation.alignment as usize;
+            target.file = allocation.file.clone();
+            target.data_spans = allocation
+                .data_spans
+                .iter()
+                .map(|span| [span.offset as usize, span.nbytes as usize])
+                .collect();
+            target.address = allocation.address;
+            target.memory = Memory::Device;
+            target.sizing = allocation.sizing.clone();
+            value.validate().unwrap_err().to_string()
+        };
+        let address = Some(0x2000_0000_0000);
+
+        let oversized = sized_with(address, i32::MAX as u64 + 1, None, vec![]);
+        let helper = validate_device_reservations(
+            &[reservation(0x2000_0000_0000, 8 << 40)],
+            std::slice::from_ref(&oversized),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(helper.contains("invalid runtime-sized allocation"), "{helper}");
+        assert_eq!(helper, loader_error(&oversized));
+
+        let addressless = sized_with(None, 4, None, vec![]);
+        let helper = validate_device_reservations(
+            &[reservation(0x2000_0000_0000, 16384)],
+            std::slice::from_ref(&addressless),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(helper.contains("invalid runtime-sized allocation"), "{helper}");
+        assert_eq!(helper, loader_error(&addressless));
+
+        let with_file = sized_with(address, 4, Some("unexpected.bin".into()), vec![]);
+        let helper = validate_device_reservations(
+            &[reservation(0x2000_0000_0000, 16384)],
+            std::slice::from_ref(&with_file),
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(helper, loader_error(&with_file));
+
+        let with_span = sized_with(
+            address,
+            4,
+            None,
+            vec![wire::Span {
+                offset: 0,
+                nbytes: 4096,
+                filename: String::new(),
+            }],
+        );
+        let helper = validate_device_reservations(
+            &[reservation(0x2000_0000_0000, 16384)],
+            std::slice::from_ref(&with_span),
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(helper, loader_error(&with_span));
     }
 
     #[test]

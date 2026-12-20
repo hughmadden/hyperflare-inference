@@ -208,3 +208,14 @@ def test_device_allocate_sets_pin_in_device_and_runtime_core_serializes_sizing(m
     alloc_by_name = {a.name: a for a in core.allocations}
     assert alloc_by_name["kv_index"].sizing["pin_in_device"] is True
     assert alloc_by_name["kv_latent"].sizing["pin_in_device"] is False
+    # Production dynamic allocations carry their positive aligned maximum extent,
+    # matching the native capture-side runtime-sizing validation contract.
+    for region in core_storage.dynamic_regions:
+        allocation = by_name[region.name]
+        aligned_extent = -(
+            -(region.maximum * region.unit_bytes) // core_storage.granularity
+        ) * core_storage.granularity
+        assert region.extent == aligned_extent > 0
+        assert allocation["nbytes"] == region.extent
+        assert allocation["sizing"]["maximum"] == region.maximum
+        assert allocation["sizing"]["unit_bytes"] == region.unit_bytes

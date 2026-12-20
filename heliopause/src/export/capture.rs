@@ -1899,6 +1899,7 @@ fn allocation_extent(allocation: &Allocation) -> ExportResult<u64> {
                 || sizing.unit_bytes == 0
                 || sizing.maximum == 0
                 || sizing.minimum > sizing.maximum
+                || sizing.maximum > i32::MAX as u64
             {
                 return Err(invalid(format!(
                     "fixed device allocation {:?} has invalid runtime sizing",
@@ -8224,13 +8225,20 @@ mod tests {
         assert!(err.contains("overlap"), "{err}");
 
         // Runtime-sized fixed device allocations use their aligned maximum extent.
-        let mut sized = make("fixed-sized", fixed_low, 0, true);
+        // Production dynamic allocations carry the positive backed extent
+        // (`ignition/preparation/runtime_core.py`), while the wire allocation keeps
+        // nbytes=0 plus its sizing descriptor.
+        let mut sized = make("fixed-sized", fixed_low, 6 << 20, true);
         sized.sizing = Some(serde_json::json!({
             "capacity": "DEVICE_POOL",
             "unit_bytes": 2 << 20,
             "maximum": 3
         }));
-        let sized_allocations = vec![sized];
+        let sized_allocations = vec![sized.clone()];
+        validate_allocations(&sized_allocations).unwrap();
+        let mut zero_extent = make("fixed-sized-zero", fixed_low, 0, true);
+        zero_extent.sizing = sized.sizing.clone();
+        assert!(validate_allocations(&[zero_extent]).is_err());
         let emitted = emit(&request(vec![]), &sized_allocations, None).unwrap();
         assert_eq!(emitted, vec![(fixed_low, fixed_low + (1 << 30))]);
         let err = emit(
@@ -8248,6 +8256,71 @@ mod tests {
         )
         .unwrap();
         assert_eq!(emitted, vec![(fixed_low, fixed_low + (8 << 20))]);
+
+        // Capture and the wire helper enforce the loader's runtime-sizing ceiling.
+        let mut oversized = make("fixed-oversized", fixed_low, 8 << 40, true);
+        oversized.sizing = Some(serde_json::json!({
+            "capacity": "DEVICE_POOL",
+            "unit_bytes": 4096,
+            "maximum": (i32::MAX as u64) + 1
+        }));
+        let err = emit(&request(vec![]), &[oversized], None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("invalid runtime sizing"), "{err}");
+        let oversized_wire = wire::Allocation {
+            name: "fixed-oversized".into(),
+            nbytes: 0,
+            alignment: granule,
+            address: Some(fixed_low),
+            memory: wire::Memory::Device as i32,
+            sizing: Some(wire::Sizing {
+                capacity: 2,
+                unit_bytes: 4096,
+                maximum: (i32::MAX as u64) + 1,
+                minimum: 0,
+                pin_in_device: false,
+            }),
+            ..Default::default()
+        };
+        let err = validate_device_reservations(
+            &[wire::Reservation {
+                address: fixed_low,
+                nbytes: 8 << 40,
+            }],
+            &[oversized_wire],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("invalid runtime-sized allocation"), "{err}");
+
+        // Addressless runtime-sized allocations are rejected by the wire helper,
+        // matching the loader's recorded-address requirement.
+        let addressless_wire = wire::Allocation {
+            name: "fixed-sized-addressless".into(),
+            nbytes: 0,
+            alignment: granule,
+            address: None,
+            memory: wire::Memory::Device as i32,
+            sizing: Some(wire::Sizing {
+                capacity: 2,
+                unit_bytes: 2 << 20,
+                maximum: 3,
+                minimum: 0,
+                pin_in_device: false,
+            }),
+            ..Default::default()
+        };
+        let err = validate_device_reservations(
+            &[wire::Reservation {
+                address: fixed_low,
+                nbytes: 1 << 30,
+            }],
+            &[addressless_wire],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("invalid runtime-sized allocation"), "{err}");
 
         // The generated/index wire result is validated against the loader contract:
         // an index allocation missing from capture coverage is rejected even when
