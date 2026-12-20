@@ -966,6 +966,8 @@ def _gloo_reconcile_cross_component_worker(rank, store_path, queue):
             raise AssertionError("reconcile_selections must reset prior _divergent_decl_cohorts")
         # If one shared Plan is bound into two declaration cohorts with conflicting
         # rank-shared targets, the coordinator must reject it and keep its reset state empty.
+        # Detection must not depend on the shared plan initially matching either target, so
+        # cover initial configuration 1 (matching x), 2 (matching y) and 9 (matching neither).
         if rank == 0:
             dep_a = request("dep_a", 16)
             dep_b = request("dep_b", 48)
@@ -982,7 +984,6 @@ def _gloo_reconcile_cross_component_worker(rank, store_path, queue):
             _set_plan_config(dep_a.plan, 1)
             _set_plan_config(dep_b.plan, 1)
             shared_plan = request("conflict.x", 32, dependencies=("dep_a",)).plan
-            _set_plan_config(shared_plan, 9)
             r_x = shared_plan.request(
                 name="conflict.x", dependencies=("dep_a",),
                 prepare_call=lambda s: None, benchmark_call=lambda s: None,
@@ -993,16 +994,22 @@ def _gloo_reconcile_cross_component_worker(rank, store_path, queue):
             )
             conflict_reqs = (dep_a, dep_b, r_x, r_y)
         if rank == 0:
-            coordinator.reconcile_selections(conflict_reqs)
-        else:
-            try:
+            for _initial in (9, 1, 2):
                 coordinator.reconcile_selections(conflict_reqs)
-            except ValueError as exc:
-                assert "conflicting rank-shared configurations" in str(exc)
-            else:
-                raise AssertionError("aliased plan with conflicting rank-shared configs must raise ValueError")
-            assert coordinator._divergent_decl_cohorts == {}
-            assert coordinator._decl_key_members == {}
+        else:
+            for initial in (9, 1, 2):
+                _set_plan_config(shared_plan, initial)
+                try:
+                    coordinator.reconcile_selections(conflict_reqs)
+                except ValueError as exc:
+                    assert "conflicting rank-shared configurations" in str(exc)
+                else:
+                    raise AssertionError(
+                        f"aliased plan with conflicting rank-shared configs must raise ValueError "
+                        f"(initial={initial})"
+                    )
+                assert coordinator._divergent_decl_cohorts == {}
+                assert coordinator._decl_key_members == {}
         queue.put((rank, "ok"))
     except BaseException as exc:
         queue.put((rank, repr(exc)))
@@ -1124,4 +1131,49 @@ def test_reconcile_selections_is_order_independent_for_partially_shared_rotated_
         3,
         tmp_path,
         "gloo_reconcile_partially_shared_rotated_order_store",
+    )
+
+
+def _gloo_reconcile_uneven_tail_worker(rank, store_path, queue):
+    from datetime import timedelta
+    import torch.distributed as dist
+
+    dist.init_process_group("gloo", init_method=f"file://{store_path}", rank=rank, world_size=3,
+                            timeout=timedelta(seconds=30))
+    try:
+        coordinator = CollectivePreparation(dist.group.WORLD)
+        # Ordinary non-rotated uneven tails: for every placement of the rank-unique
+        # declaration, rank-zero request-name fallback must govern all ranks.
+        for unique_rank in (0, 1, 2):
+            sizes = [32, 32, 32]
+            sizes[unique_rank] = 99
+            original = {"tail.stage": (1, 2, 2)[rank]}
+            tail = request("tail.stage", sizes[rank])
+            _set_plan_config(tail.plan, original["tail.stage"])
+            changes, changed = coordinator.reconcile_selections((tail,))
+            effective = _effective_after_b12x_alias_expansion(
+                (tail,), changes, changed, original
+            )
+            assert effective == {"tail.stage": 1}, (
+                f"rank {rank} unique_rank={unique_rank}: "
+                f"effective={effective} expected={{'tail.stage': 1}}"
+            )
+            for plan, config in changes.items():
+                _set_plan_config(plan, config)
+            assert coordinator.reconcile_selections((tail,)) == ({}, False)
+            coordinator.agree_selections(_selection_entries((tail,)))
+        queue.put((rank, "ok"))
+    except BaseException as exc:
+        queue.put((rank, repr(exc)))
+        raise
+    finally:
+        dist.destroy_process_group()
+
+
+def test_reconcile_selections_preserves_name_fallback_for_uneven_tails(tmp_path):
+    _run_gloo_workers(
+        _gloo_reconcile_uneven_tail_worker,
+        3,
+        tmp_path,
+        "gloo_reconcile_uneven_tail_store",
     )

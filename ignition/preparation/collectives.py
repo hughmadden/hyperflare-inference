@@ -646,6 +646,15 @@ class CollectivePreparation:
         component_targets = {}
         for root, indices in components.items():
             ordered = sorted(indices, key=lambda index: records[index]["order"])
+            component_names = {records[index]["name_key"] for index in ordered}
+            if len(component_names) == 1:
+                only_name = next(iter(component_names))
+                if uses_chosen_name(only_name):
+                    # Ordinary uneven tails (and any single-name component) reconcile by
+                    # rank-zero request name, even when a shared declaration has only a
+                    # higher rank as representative.
+                    component_targets[root] = chosen_name[only_name]
+                    continue
             anchored = [
                 index for index in ordered
                 if records[index]["decl_key"] in common_decl
@@ -670,6 +679,21 @@ class CollectivePreparation:
             record["payload"] != component_targets[find(index)][0]
             for index, record in enumerate(records)
         )
+        # Check every target associated with each local shared Plan before filtering
+        # unchanged records: an initially matching binding must not hide a conflict with
+        # another declaration cohort bound to the same Plan object.
+        plan_targets = {}
+        for index, record in enumerate(records):
+            if record["rank_pos"] != self._local_index():
+                continue
+            plan = entries[record["local_idx"]][0]
+            target_payload, config = component_targets[find(index)]
+            computed_payload = plan.contract.config_payload(config)
+            previous_payload = plan_targets.get(record["slot"])
+            if previous_payload is None:
+                plan_targets[record["slot"]] = computed_payload
+            elif previous_payload != computed_payload:
+                raise ValueError("one plan has conflicting rank-shared configurations")
         configs = {}
         for index, record in enumerate(records):
             target_payload, config = component_targets[find(index)]
