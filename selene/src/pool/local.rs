@@ -177,6 +177,18 @@ impl crate::store::TierStore for Tiers {
             .map(|tiers| tiers.take_retiring())
             .unwrap_or_default()
     }
+    fn take_abandoned_handoffs(&mut self) -> Vec<PrefixKey> {
+        self.0
+            .as_mut()
+            .map(|tiers| tiers.take_abandoned_handoffs())
+            .unwrap_or_default()
+    }
+    fn take_cancel_handoffs(&mut self) -> Vec<PrefixKey> {
+        self.0
+            .as_mut()
+            .map(|tiers| tiers.take_cancel_handoffs())
+            .unwrap_or_default()
+    }
     fn retired(
         &mut self,
         key: PrefixKey,

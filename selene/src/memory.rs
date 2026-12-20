@@ -406,6 +406,15 @@ struct Core {
     spill: bool,
     /// Records chosen for the manager and not yet taken by the pool store.
     retiring: Vec<Retiring>,
+    /// Held records whose retirement queue entries were taken by the pool
+    /// cascade. They remain cancelable by the local tier while no export pin
+    /// reads their slots.
+    handed_off: HashSet<PrefixKey>,
+    /// Handed-off holds revoked locally; the cascade drops their stale moves.
+    abandoned_handoffs: Vec<PrefixKey>,
+    /// Handed-off holds whose in-flight transport put must be cancelled before
+    /// the local tier can reclaim their slots.
+    cancel_handoffs: Vec<PrefixKey>,
     /// Records held until their moves end, with their slot counts.
     held: HashMap<PrefixKey, usize>,
     /// Records whose moves ended and that leave once nothing reads them.
@@ -512,6 +521,9 @@ impl Core {
             next_job: 1,
             spill: false,
             retiring: Vec::new(),
+            handed_off: HashSet::new(),
+            abandoned_handoffs: Vec::new(),
+            cancel_handoffs: Vec::new(),
             held: HashMap::new(),
             finishing: Vec::new(),
             thinning: HashSet::new(),
@@ -922,21 +934,62 @@ impl Core {
         }
     }
 
+    /// Abandon one pending hold, or request cancellation of a handed-off hold
+    /// whose slots an export pin still protects. Returns true only when a hold
+    /// was revoked locally and its slots are immediately evictable.
     fn abandon_pending_retirement(&mut self) -> bool {
-        let Some(index) = self
+        if let Some(index) = self
             .retiring
             .iter()
             .position(|retiring| self.held.contains_key(&retiring.key))
-        else {
-            return false;
-        };
-        let key = self.retiring.remove(index).key;
-        if self.held.remove(&key).is_none() {
-            return false;
+        {
+            let key = self.retiring.remove(index).key;
+            if self.held.remove(&key).is_none() {
+                return false;
+            }
+            let _ = self.unpin_record(&key);
+            self.stats.progress += 1;
+            return true;
         }
-        let _ = self.unpin_record(&key);
-        self.stats.progress += 1;
-        true
+        // The cascade took the queue entry, but a handed-off hold that no
+        // export pin reads can still be revoked locally; the cascade drops its
+        // stale move on the next pump.
+        let local = self.handed_off.iter().copied().find(|key| {
+            self.held.contains_key(key)
+                && self.index.node(key).is_some_and(|node| {
+                    node.ready && node.location.durable && node.pins() == 1
+                })
+        });
+        if let Some(key) = local {
+            self.handed_off.remove(&key);
+            if self.held.remove(&key).is_none() {
+                return false;
+            }
+            let _ = self.unpin_record(&key);
+            self.abandoned_handoffs.push(key);
+            self.stats.progress += 1;
+            return true;
+        }
+        // A handed-off record whose export pin is still live belongs to the
+        // cascade until its put ends. Ask the cascade to cancel that put so the
+        // hold can be released instead of retaining the chain indefinitely.
+        let pending: Vec<PrefixKey> = self
+            .handed_off
+            .iter()
+            .copied()
+            .filter(|key| {
+                self.held.contains_key(key)
+                    && self.index.node(key).is_some_and(|node| {
+                        node.ready && node.location.durable && node.pins() > 1
+                    })
+            })
+            .collect();
+        for key in pending {
+            if !self.cancel_handoffs.contains(&key) {
+                self.cancel_handoffs.push(key);
+            }
+        }
+        false
     }
 
     fn allocate_slots(&mut self, needed: usize, row: bool) -> Option<Vec<Slot>> {
@@ -1300,6 +1353,8 @@ impl Core {
             if self.pin_record(&key).is_err() {
                 break;
             }
+            self.handed_off.remove(&key);
+            self.cancel_handoffs.retain(|cancelled| *cancelled != key);
             slots += held_slots;
             self.held.insert(key, held_slots);
             self.retiring.push(retiring);
@@ -2346,6 +2401,48 @@ impl Core {
         })
     }
 
+    /// Slots the saturated cold-leaf fallback can actually peel from the index:
+    /// every ready durable node that is unpinned (or a removable retirement
+    /// hold) and whose children are also peeled. This accounts for ancestor
+    /// capacity exposed only after successive leaf evictions.
+    fn fallback_removable_slots(&self) -> usize {
+        let mut removed: HashSet<PrefixKey> = HashSet::new();
+        loop {
+            let mut changed = false;
+            for node in self.index.nodes() {
+                if removed.contains(&node.key)
+                    || !node.ready
+                    || !node.location.durable
+                {
+                    continue;
+                }
+                let hold_removable = node.pins() == 0
+                    || (self.held.contains_key(&node.key)
+                        && self.handed_off.contains(&node.key))
+                    || (node.pins() == 1
+                        && self.held.contains_key(&node.key)
+                        && self.retiring.iter().any(|r| r.key == node.key));
+                if !hold_removable {
+                    continue;
+                }
+                if node.child_keys().iter().all(|child| {
+                    removed.contains(child) || self.index.node(child).is_none()
+                }) {
+                    removed.insert(node.key);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        removed
+            .iter()
+            .filter_map(|key| self.index.node(key))
+            .map(|node| node.location.slots())
+            .sum()
+    }
+
     fn can_retry_slabs(&self, checkpoint: &PublishedCheckpoint) -> bool {
         if self.copying_out(&checkpoint.key) {
             return true;
@@ -2414,32 +2511,12 @@ impl Core {
             // returns early whenever `!self.held.is_empty()`, before local eviction/compaction,
             // unless retirement saturation opens the cold-leaf fallback.
             if self.retirement_saturated() {
-                let mut fallback_slots = 0usize;
-                for node in self.index.nodes() {
-                    if node.ready
-                        && !node.pinned()
-                        && node.location.durable
-                        && node.children() == 0
-                        && !self.locally_evictable(node)
-                    {
-                        fallback_slots = fallback_slots.saturating_add(node.location.slots());
-                    }
-                }
-                for retiring in &self.retiring {
-                    if !self.held.contains_key(&retiring.key) {
-                        continue;
-                    }
-                    if let Some(node) = self.index.node(&retiring.key)
-                        && node.ready
-                        && node.location.durable
-                        && node.children() == 0
-                    {
-                        fallback_slots = fallback_slots.saturating_add(node.location.slots());
-                    }
-                }
-                // `short` is already net of `free + reclaimable`; fallback slots are
-                // the additional cold leaves / pending holds not counted there.
-                if fallback_slots >= short {
+                // The fallback peels cold durable leaves one at a time, exposing
+                // their ancestors. Count the whole removable peel rather than only
+                // the leaves exposed now; `free + removable` must cover the
+                // reservation including intake.
+                let removable = self.fallback_removable_slots();
+                if self.pool.free_slots().saturating_add(removable) >= required {
                     return true;
                 }
             }
@@ -2464,6 +2541,9 @@ impl Core {
     /// The move of a held record ended: retain cleanly in L1 on warm handover,
     /// drop on pass-through / refusal / leaf-only fallback, or retry on failure.
     fn retired(&mut self, key: &PrefixKey, how: Retirement, offered: &[Retiring]) {
+        self.handed_off.remove(key);
+        self.cancel_handoffs.retain(|cancelled| cancelled != key);
+        self.abandoned_handoffs.retain(|abandoned| abandoned != key);
         if self.held.remove(key).is_none() {
             return;
         }
@@ -3596,7 +3676,9 @@ impl Core {
             .sum();
         StoreStats {
             retirement_pinned_bytes: slots as u64 * self.pool.page_bytes() as u64,
-            outbound_in_flight: self.outbound.len() + self.deferred.len(),
+            outbound_in_flight: self.outbound.len()
+                + self.deferred.len()
+                + self.compressing.len(),
             inbound_in_flight: self.inbound.len(),
             memory_records: self.index.len(),
             slots_used: self.pool.slot_count() - self.pool.free_slots(),
@@ -5199,7 +5281,19 @@ impl crate::store::TierStore for MemoryStore {
         Some(record)
     }
     fn take_retiring(&mut self) -> Vec<Retiring> {
-        std::mem::take(&mut self.core.retiring)
+        let retiring = std::mem::take(&mut self.core.retiring);
+        for record in &retiring {
+            if self.core.held.contains_key(&record.key) {
+                self.core.handed_off.insert(record.key);
+            }
+        }
+        retiring
+    }
+    fn take_abandoned_handoffs(&mut self) -> Vec<PrefixKey> {
+        std::mem::take(&mut self.core.abandoned_handoffs)
+    }
+    fn take_cancel_handoffs(&mut self) -> Vec<PrefixKey> {
+        std::mem::take(&mut self.core.cancel_handoffs)
     }
     fn retired(&mut self, key: PrefixKey, tier: PoolTier, how: Retirement, offered: &[Retiring]) {
         if tier == PoolTier::Dram {

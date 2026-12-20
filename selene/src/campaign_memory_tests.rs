@@ -90,3 +90,277 @@ fn t021_saturated_warm_l1_retirement_evicts_cold_leaves_and_makes_progress() {
         "saturated warm-L1 retirement pinned all local DRAM and returned Retry(Slabs); cold local leaves must still evict to make progress"
     );
 }
+
+
+#[test]
+fn t021_retry_predicate_accounts_chained_fallback_eviction() {
+    let geom = [geometry(PT, &[("kv", PAGE)], ROW)];
+    // Three chained records fill all six warm slots (1 page + 1 row each).
+    let mut core = Core::new(IDENTITY, host_pool(6), Layout::new(&geom).unwrap(), false);
+    core.set_spill(true);
+    let chain = history(3 * PT, 610);
+    let root = published(&chain, PT, None, 0, 1);
+    let mid = published(&chain, 2 * PT, Some(PT), 0, 2);
+    let leaf = published(&chain, 3 * PT, Some(2 * PT), 0, 3);
+    for cp in [&root, &mid, &leaf] {
+        assert!(core.store(cp).unwrap());
+        finish(&mut core);
+    }
+    announce_all(&mut core);
+    assert!(core.retire_for(3));
+    assert_eq!(core.held.len(), 1);
+    assert!(core.retirement_saturated());
+
+    // Needs 4 slots (3 pages + row). The old predicate counted only the
+    // currently exposed held leaf (2 slots) and refused the retry even though
+    // successive fallback evictions expose mid then root (6 slots total).
+    let incoming_h = history(3 * PT, 611);
+    let incoming = published(&incoming_h, 3 * PT, None, 200, 200);
+    let needed = core.layout.record_slots(3, true);
+    assert_eq!(needed, 4);
+    assert!(core.can_retry_slabs(&incoming));
+    assert!(
+        core.store(&incoming).unwrap(),
+        "retry predicate and allocation must agree on chained fallback capacity"
+    );
+    assert!(!core.index.contains(&leaf.key), "leaf must be evicted first");
+    assert!(!core.index.contains(&mid.key), "evicting leaf must expose mid");
+    assert!(core.index.contains(&root.key), "root remains after four slots were freed");
+}
+
+#[test]
+fn t021_real_cascade_handoff_with_completion_withheld_reclaims_held_chain() {
+    use crate::pool::cascade::Cascade;
+    use crate::pool::{
+        Announcer, HostPin, IndexEntry, LookupTicket, PoolEvent, PoolFetch, PoolPort, PutRequest,
+        Tier,
+    };
+    use crate::{ExportChain, ExportId, ExportRefusal};
+    use crate::testing::SimulatedGpu;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct WithholdingPool {
+        next_id: u64,
+        requests: Vec<(u64, PutRequest)>,
+        cancelled: Vec<u64>,
+        peeks: Arc<AtomicUsize>,
+    }
+    impl PoolPort for WithholdingPool {
+        fn begin_lookup(&self, _: &dyn crate::History, _: u64) -> LookupTicket {
+            unreachable!()
+        }
+        fn fetch(&mut self, _: PoolFetch) -> Result<u64> {
+            unreachable!()
+        }
+        fn poll(&mut self, _: &mut Vec<PoolEvent>) -> Result<()> {
+            Ok(())
+        }
+        fn saved(&self, _: IndexEntry) {}
+        fn evicted(&self, _: PrefixKey, _: Tier, _: Option<IndexEntry>) {}
+        fn evictions_lost(&self) {}
+        fn put(&mut self, request: PutRequest) -> Result<u64> {
+            self.next_id += 1;
+            let id = self.next_id;
+            self.requests.push((id, request));
+            self.peeks.fetch_add(1, Ordering::SeqCst);
+            Ok(id)
+        }
+        fn cancel_put(&mut self, id: u64) {
+            self.cancelled.push(id);
+        }
+        fn announcer(&self) -> Announcer {
+            unreachable!()
+        }
+        fn host_pinned(&mut self, _: ExportId, _: Box<dyn HostPin>) {}
+        fn export_pinned(&mut self, _: ExportId, _: ExportChain) {}
+        fn export_refused(&mut self, _: ExportId, _: ExportRefusal) {}
+        fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn ready(&self) -> bool {
+            true
+        }
+    }
+
+    let geom = [geometry(PT, &[("kv", PAGE)], ROW)];
+    let layout = Layout::new(&geom).unwrap();
+    let intake = crate::offload::intake_slots(&layout, 1);
+    let pool = crate::slab::SlabPool::new(PAGE, 6 + intake, intake).unwrap();
+    let (transfers, gpu) = SimulatedGpu::shared_mapped(&geom).unwrap();
+    let mut store = MemoryStore::new(IDENTITY, pool, transfers).unwrap();
+    let announcer = Announcer::new(Arc::new(tokio::sync::Notify::new()));
+    store.announce_records(announcer).unwrap();
+    store.core.set_spill(true);
+
+    for page in 0..3u32 {
+        gpu.pages.lock().unwrap().insert(page, vec![page as u8 + 1; PAGE as usize]);
+        gpu.rows.lock().unwrap().insert(page + 1, vec![page as u8 + 2; ROW as usize]);
+    }
+    let chain = history(3 * PT, 620);
+    let root = published(&chain, PT, None, 0, 1);
+    let mid = published(&chain, 2 * PT, Some(PT), 0, 2);
+    let leaf = published(&chain, 3 * PT, Some(2 * PT), 0, 3);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for cp in [&root, &mid, &leaf] {
+        assert_eq!(store.store(cp).unwrap(), StoreOutcome::Queued);
+        while store.announced_sums(&cp.key).is_none() {
+            assert!(Instant::now() < deadline, "record was not announced");
+            store.poll(&mut Vec::new()).unwrap();
+            std::thread::yield_now();
+        }
+    }
+    assert!(store.core.retire_for(3));
+    assert_eq!(store.core.retiring.len(), 1);
+
+    let mut cascade = Cascade::new(&layout);
+    let mut manager = WithholdingPool {
+        next_id: 0,
+        requests: Vec::new(),
+        cancelled: Vec::new(),
+        peeks: Arc::new(AtomicUsize::new(0)),
+    };
+    cascade.pump(&mut store, &mut manager);
+    assert!(
+        store.core.retiring.is_empty(),
+        "cascade consumed the retirement queue"
+    );
+    assert!(store.core.handed_off.contains(&leaf.key));
+    assert_eq!(manager.requests.len(), 1, "root put started and completion withheld");
+    assert_eq!(manager.peeks.load(Ordering::SeqCst), 1);
+
+    // The cascade never completes the root put. Local saturated fallback must
+    // still revoke the handed-off leaf hold and evict the chain levels it can.
+    let incoming_h = history(3 * PT, 621);
+    let incoming = published(&incoming_h, 3 * PT, None, 200, 200);
+    assert!(
+        store.can_retry_slabs(&incoming),
+        "handed-off saturation must remain retryable after the cascade consumed the queue"
+    );
+    assert_eq!(
+        store.store(&incoming).unwrap(),
+        StoreOutcome::Queued,
+        "local fallback must reclaim handed-off chain slots with completion withheld"
+    );
+    assert!(!store.index().contains(&leaf.key));
+    assert!(!store.index().contains(&mid.key));
+    assert!(
+        store.core.held.is_empty(),
+        "abandoned handed-off hold must no longer pin the local tier"
+    );
+    cascade.pump(&mut store, &mut manager);
+    assert!(
+        manager.peeks.load(Ordering::SeqCst) == 1,
+        "holding the put must not be reported as progress to the cascade"
+    );
+    drop(manager);
+    let _ = store.poll(&mut Vec::new());
+    let _ = store.close();
+}
+
+
+#[test]
+fn t021_handoff_tracks_active_export_pin_and_requests_put_cancellation() {
+    use crate::pool::cascade::Cascade;
+    use crate::pool::{
+        Announcer, HostPin, IndexEntry, LookupTicket, PoolEvent, PoolFetch, PoolPort, PutOutcome,
+        PutRequest, Tier,
+    };
+    use crate::testing::SimulatedGpu;
+    use crate::{ExportChain, ExportId, ExportRefusal};
+    use std::collections::HashMap;
+
+    struct CancelPool {
+        next_id: u64,
+        pending: HashMap<u64, PutRequest>,
+        cancelled: Vec<u64>,
+        outcome: Option<(u64, PutOutcome)>,
+    }
+    impl PoolPort for CancelPool {
+        fn begin_lookup(&self, _: &dyn crate::History, _: u64) -> LookupTicket {
+            unreachable!()
+        }
+        fn fetch(&mut self, _: PoolFetch) -> Result<u64> {
+            unreachable!()
+        }
+        fn poll(&mut self, _: &mut Vec<PoolEvent>) -> Result<()> {
+            Ok(())
+        }
+        fn saved(&self, _: IndexEntry) {}
+        fn evicted(&self, _: PrefixKey, _: Tier, _: Option<IndexEntry>) {}
+        fn evictions_lost(&self) {}
+        fn put(&mut self, request: PutRequest) -> Result<u64> {
+            self.next_id += 1;
+            let id = self.next_id;
+            self.pending.insert(id, request);
+            Ok(id)
+        }
+        fn cancel_put(&mut self, id: u64) {
+            self.cancelled.push(id);
+            // Simulates a fenced transport dropping its copy and source pin.
+            if self.pending.remove(&id).is_some() {
+                self.outcome = Some((id, PutOutcome::Cancelled));
+            }
+        }
+        fn announcer(&self) -> Announcer {
+            unreachable!()
+        }
+        fn host_pinned(&mut self, _: ExportId, _: Box<dyn HostPin>) {}
+        fn export_pinned(&mut self, _: ExportId, _: ExportChain) {}
+        fn export_refused(&mut self, _: ExportId, _: ExportRefusal) {}
+        fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn ready(&self) -> bool {
+            true
+        }
+    }
+
+    let geom = [geometry(PT, &[("kv", PAGE)], ROW)];
+    let layout = Layout::new(&geom).unwrap();
+    let intake = crate::offload::intake_slots(&layout, 1);
+    let pool = crate::slab::SlabPool::new(PAGE, 2 + intake, intake).unwrap();
+    let (transfers, gpu) = SimulatedGpu::shared_mapped(&geom).unwrap();
+    let mut store = MemoryStore::new(IDENTITY, pool, transfers).unwrap();
+    let announcer = Announcer::new(Arc::new(tokio::sync::Notify::new()));
+    store.announce_records(announcer).unwrap();
+    store.core.set_spill(true);
+    gpu.pages.lock().unwrap().insert(0, vec![7; PAGE as usize]);
+    gpu.rows.lock().unwrap().insert(1, vec![8; ROW as usize]);
+
+    let cp = published(&history(PT, 700), PT, None, 0, 1);
+    assert_eq!(store.store(&cp).unwrap(), StoreOutcome::Queued);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while store.announced_sums(&cp.key).is_none() {
+        assert!(Instant::now() < deadline);
+        store.poll(&mut Vec::new()).unwrap();
+        std::thread::yield_now();
+    }
+    assert!(store.core.retire_for(1));
+    let mut cascade = Cascade::new(&layout);
+    let mut manager = CancelPool {
+        next_id: 0,
+        pending: HashMap::new(),
+        cancelled: Vec::new(),
+        outcome: None,
+    };
+    cascade.pump(&mut store, &mut manager);
+    let put_id = *manager.pending.keys().next().expect("active put submitted");
+    assert!(store.core.handed_off.contains(&cp.key));
+    assert_eq!(store.index()[&cp.key].pins(), 2, "hold plus active export pin");
+
+    let incoming = published(&history(PT, 701), PT, None, 10, 2);
+    assert!(store.can_retry_slabs(&incoming));
+    assert_eq!(store.store(&incoming).unwrap(), StoreOutcome::Retry(StoreReason::Slabs));
+    cascade.pump(&mut store, &mut manager);
+    assert_eq!(manager.cancelled, vec![put_id], "cascade must cancel active put");
+    let (id, outcome) = manager.outcome.take().unwrap();
+    assert_eq!(id, put_id);
+    assert!(cascade.ended(&mut store, id, &outcome));
+    let _ = store.poll(&mut Vec::new());
+    assert_eq!(store.index()[&cp.key].pins(), 0);
+    assert!(store.core.held.is_empty());
+    assert!(store.core.handed_off.is_empty());
+    assert_eq!(store.store(&incoming).unwrap(), StoreOutcome::Queued);
+    let _ = store.poll(&mut Vec::new());
+    let _ = store.close();
+}

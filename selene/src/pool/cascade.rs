@@ -273,6 +273,9 @@ pub(crate) struct Cascade {
     pending: VecDeque<Move>,
     /// Records whose put is running, by put id.
     moving: HashMap<u64, Move>,
+    /// Moves whose local handoff was revoked; finished puts are discarded
+    /// without notifying the local tier.
+    discarded: HashSet<crate::PrefixKey>,
     retry_after: Instant,
     refused_until: Instant,
     #[cfg(test)]
@@ -309,6 +312,7 @@ impl Cascade {
             deeper_link_pages: 0,
             pending: VecDeque::new(),
             moving: HashMap::new(),
+            discarded: HashSet::new(),
             retry_after: now,
             refused_until: now,
             #[cfg(test)]
@@ -348,6 +352,41 @@ impl Cascade {
         inner: &mut S,
         pool: &mut P,
     ) {
+        let abandoned: HashSet<crate::PrefixKey> =
+            inner.take_abandoned_handoffs().into_iter().collect();
+        if !abandoned.is_empty() {
+            self.pending
+                .retain(|entry| !abandoned.contains(&entry.record.key));
+            for key in &abandoned {
+                if self
+                    .moving
+                    .values()
+                    .any(|entry| entry.record.key == *key)
+                {
+                    self.discarded.insert(*key);
+                }
+            }
+        }
+        for key in inner.take_cancel_handoffs() {
+            let ids: Vec<u64> = self
+                .moving
+                .iter()
+                .filter(|(_, entry)| entry.record.key == key)
+                .map(|(&id, _)| id)
+                .collect();
+            for id in ids {
+                pool.cancel_put(id);
+            }
+            // A queued move has no wire put to cancel yet; drop it and let the
+            // local tier fail its hold so fallback can reclaim the chain.
+            let queued = self.pending.iter().any(|entry| entry.record.key == key);
+            if queued {
+                self.pending.retain(|entry| entry.record.key != key);
+                self.discarded.insert(key);
+                inner.retired(key, Tier::Dram, Retirement::Failed, &[]);
+                self.discarded.remove(&key);
+            }
+        }
         let up = pool.ready();
         let ready = up && self.now() >= self.retry_after;
         inner.set_spill(ready);
@@ -396,6 +435,9 @@ impl Cascade {
         pool: &mut P,
         mut entry: Move,
     ) {
+        if self.discarded.contains(&entry.record.key) {
+            return;
+        }
         let key = entry.path.front().copied().unwrap_or(entry.record.key);
         let is_predecessor = key != entry.record.key;
         let current = (entry.record.tier == Tier::Dram || is_predecessor)
@@ -508,6 +550,9 @@ impl Cascade {
         let Some(mut entry) = self.moving.remove(&id) else {
             return false;
         };
+        if self.discarded.remove(&entry.record.key) {
+            return true;
+        }
         let completed = entry.in_flight.take();
         if let PutOutcome::Stored { pages, linked, .. } = outcome {
             let candidates = entry.candidates();

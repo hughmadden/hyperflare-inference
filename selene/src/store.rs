@@ -520,6 +520,16 @@ pub trait TierStore: HostStore {
     fn take_retiring(&mut self) -> Vec<Retiring> {
         Vec::new()
     }
+    /// Handoff keys abandoned locally after the cascade took their queue entry.
+    /// The cascade must drop any pending move for them without calling `retired`.
+    fn take_abandoned_handoffs(&mut self) -> Vec<PrefixKey> {
+        Vec::new()
+    }
+    /// Handoff keys whose in-flight transport put should be cancelled so the
+    /// local tier can reclaim the held record.
+    fn take_cancel_handoffs(&mut self) -> Vec<PrefixKey> {
+        Vec::new()
+    }
     /// Retained DRAM record on the selected path, with pool candidates when preparing its put.
     fn retirement_predecessor(&self, _key: PrefixKey, _candidates: bool) -> Option<Retiring> {
         None
