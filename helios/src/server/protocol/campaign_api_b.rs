@@ -280,6 +280,22 @@ fn t038_messages_thinking_budget_not_above_max_tokens() {
         }
     }
 
+    // Equality is rejected too: budget_tokens must be strictly less than max_tokens.
+    let equal = json!({
+        "model": config.model_id,
+        "max_tokens": 100,
+        "thinking": {"type":"enabled","budget_tokens":100},
+        "messages": [{"role":"user","content":"Hello"}]
+    });
+    let error = match decode(Protocol::Messages, equal, false) {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!("budget_tokens == max_tokens must be rejected"),
+    };
+    assert!(
+        error.contains("budget_tokens") && error.contains("max_tokens"),
+        "equality rejection must name both fields: {error}"
+    );
+
     // A budget smaller than max_tokens still installs a hard cut.
     let below = json!({
         "model": config.model_id,
