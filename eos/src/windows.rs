@@ -242,6 +242,41 @@ pub fn allowed_node_free_hugetlb_2mb_bytes() -> Option<Vec<(u32, u64)>> {
     None
 }
 
+pub fn available_hugetlb_2mb_pages(
+    free_pages: u64,
+    reserved_pages: u64,
+    overcommit_pages: u64,
+    surplus_pages: u64,
+) -> u64 {
+    let unreserved_free = free_pages.saturating_sub(reserved_pages);
+    let reserved_beyond_free = reserved_pages.saturating_sub(free_pages);
+    let overcommit_consumed = surplus_pages.max(reserved_beyond_free);
+    unreserved_free.saturating_add(overcommit_pages.saturating_sub(overcommit_consumed))
+}
+
+pub fn available_hugetlb_2mb_bytes_from_pages(
+    free_pages: u64,
+    reserved_pages: u64,
+    overcommit_pages: u64,
+    surplus_pages: u64,
+) -> u64 {
+    available_hugetlb_2mb_pages(
+        free_pages,
+        reserved_pages,
+        overcommit_pages,
+        surplus_pages,
+    )
+    .saturating_mul(2 * 1024 * 1024)
+}
+
+pub fn available_hugetlb_2mb_bytes() -> Option<u64> {
+    None
+}
+
+pub fn allowed_node_available_hugetlb_2mb_bytes() -> Option<Vec<(u32, u64)>> {
+    None
+}
+
 /// Total free 2 MiB `MAP_HUGETLB` bytes; always `None` on Windows.
 pub fn free_hugetlb_2mb_bytes() -> Option<u64> {
     None

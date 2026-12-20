@@ -407,8 +407,9 @@ struct Hugetlb2mbCounters {
 /// surplus pages. This prevents a mapping from passing the precheck while a
 /// later prefault fault delivers SIGBUS because the request exceeds remaining
 /// pool plus overcommit capacity.
-#[cfg(target_os = "linux")]
-fn hugetlb_available_pages(
+/// Reservation-aware available 2 MiB pages shared by mapping prechecks and
+/// Selene's planning budget so fallback to 4 KiB mappings is never a surprise.
+pub fn available_hugetlb_2mb_pages(
     free_pages: u64,
     reserved_pages: u64,
     overcommit_pages: u64,
@@ -418,6 +419,37 @@ fn hugetlb_available_pages(
     let reserved_beyond_free = reserved_pages.saturating_sub(free_pages);
     let overcommit_consumed = surplus_pages.max(reserved_beyond_free);
     unreserved_free.saturating_add(overcommit_pages.saturating_sub(overcommit_consumed))
+}
+
+/// Byte form of [`available_hugetlb_2mb_pages`].
+pub fn available_hugetlb_2mb_bytes_from_pages(
+    free_pages: u64,
+    reserved_pages: u64,
+    overcommit_pages: u64,
+    surplus_pages: u64,
+) -> u64 {
+    available_hugetlb_2mb_pages(
+        free_pages,
+        reserved_pages,
+        overcommit_pages,
+        surplus_pages,
+    )
+    .saturating_mul(HUGETLB_2MB as u64)
+}
+
+#[cfg(target_os = "linux")]
+fn hugetlb_available_pages(
+    free_pages: u64,
+    reserved_pages: u64,
+    overcommit_pages: u64,
+    surplus_pages: u64,
+) -> u64 {
+    available_hugetlb_2mb_pages(
+        free_pages,
+        reserved_pages,
+        overcommit_pages,
+        surplus_pages,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -464,6 +496,47 @@ fn hugetlb_available_pages_on_node(node: u32) -> Option<u64> {
 #[cfg(target_os = "linux")]
 fn hugetlb_request_fits(rounded_bytes: usize, available_pages: u64) -> bool {
     available_pages.saturating_mul(HUGETLB_2MB as u64) >= rounded_bytes as u64
+}
+
+/// Available 2 MiB HugeTLB bytes after subtracting reservations and already
+/// consumed surplus from all cpuset-allowed nodes. `None` when counters are
+/// unavailable, which both planning and mapping treat as not fitting.
+pub fn available_hugetlb_2mb_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let pages = hugetlb_available_pages_current()?;
+        Some(pages.saturating_mul(HUGETLB_2MB as u64))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Per-node available 2 MiB HugeTLB bytes using the same reservation,
+/// surplus and overcommit accounting as mapping.
+pub fn allowed_node_available_hugetlb_2mb_bytes() -> Option<Vec<(u32, u64)>> {
+    #[cfg(target_os = "linux")]
+    {
+        let online = std::fs::read_to_string("/sys/devices/system/node/online")
+            .ok()
+            .and_then(|contents| parse_node_ranges(contents.trim()));
+        let allowed = read_mems_allowed_list();
+        let nodes = online_allowed_nodes(online.as_deref(), allowed.as_deref());
+        if nodes.is_empty() {
+            return None;
+        }
+        let mut per_node = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            let pages = hugetlb_available_pages_on_node(node)?;
+            per_node.push((node, pages.saturating_mul(HUGETLB_2MB as u64)));
+        }
+        Some(per_node)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 /// Free pre-allocated 2 MiB `MAP_HUGETLB` bytes on NUMA `node`, if readable from Linux sysfs.

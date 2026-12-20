@@ -1688,3 +1688,49 @@ fn hugetlb_slab_fit_and_page_table_budget_match_dual_socket_hugepage_limits() {
     assert_eq!(mapped_slab_bytes(112 * GIB, 8, true), 14 * GIB);
     assert_eq!(mapped_slab_bytes(112 * GIB, 1, false), 112 * GIB);
 }
+
+
+#[test]
+fn hugetlb_planning_budget_uses_reservation_aware_availability() {
+    const GIB: u64 = 1u64 << 30;
+    const PAGE: u64 = flare_eos::HUGETLB_2MB as u64;
+    let free_pages = 112 * GIB / PAGE;
+    let reserved_pages = 40 * GIB / PAGE;
+    let overcommit_pages = 8 * GIB / PAGE;
+    let surplus_pages = 4 * GIB / PAGE;
+    let raw_free = free_pages * PAGE;
+    let available = flare_eos::available_hugetlb_2mb_bytes_from_pages(
+        free_pages,
+        reserved_pages,
+        overcommit_pages,
+        surplus_pages,
+    );
+    assert_eq!(available, (free_pages - reserved_pages + overcommit_pages - surplus_pages) * PAGE);
+    assert!(raw_free >= 112 * GIB);
+    assert!(available < 112 * GIB);
+
+    // Raw free pages would budget 4 KiB PTE overhead for a 112 GiB non-split
+    // slab; reservation-aware availability correctly reports that mapping will
+    // fall back to 4 KiB and require the larger PTE reserve.
+    assert!(hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        false,
+        Some(raw_free),
+        None,
+    ));
+    assert!(!hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        false,
+        Some(available),
+        None,
+    ));
+    assert!(hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        false,
+        Some(112 * GIB),
+        None,
+    ));
+}

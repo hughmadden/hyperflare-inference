@@ -265,8 +265,8 @@ fn hugetlb_fits_slab_counts(
     total_bytes: u64,
     ranks: usize,
     split: bool,
-    total_free_bytes: Option<u64>,
-    per_node_free_bytes: Option<&[u64]>,
+    total_available_bytes: Option<u64>,
+    per_node_available_bytes: Option<&[u64]>,
 ) -> bool {
     const HUGETLB_2MB_U64: u64 = flare_eos::HUGETLB_2MB as u64;
     if total_bytes == 0 {
@@ -280,10 +280,10 @@ fn hugetlb_fits_slab_counts(
         let Some(all_ranks_rounded) = per_rank_rounded.checked_mul(ranks as u64) else {
             return false;
         };
-        if !total_free_bytes.is_some_and(|free| free >= all_ranks_rounded) {
+        if !total_available_bytes.is_some_and(|available| available >= all_ranks_rounded) {
             return false;
         }
-        if let Some(nodes) = per_node_free_bytes {
+        if let Some(nodes) = per_node_available_bytes {
             if nodes.is_empty() {
                 return false;
             }
@@ -302,10 +302,10 @@ fn hugetlb_fits_slab_counts(
         // once for every rank context; each device maps that same slab, which is
         // charged separately in `mapped_slab_bytes`. The hugepage fit therefore
         // needs one physical rounded slab, interleaved across the allowed nodes.
-        if !total_free_bytes.is_some_and(|free| free >= rounded) {
+        if !total_available_bytes.is_some_and(|available| available >= rounded) {
             return false;
         }
-        if let Some(nodes) = per_node_free_bytes {
+        if let Some(nodes) = per_node_available_bytes {
             if nodes.is_empty() {
                 return false;
             }
@@ -326,15 +326,25 @@ fn slab_fits_hugetlb_2mb(total_bytes: u64, ranks: usize, split: bool) -> bool {
     if !flare_eos::host_hugetlb_enabled() {
         return false;
     }
-    let per_node = flare_eos::allowed_node_free_hugetlb_2mb_bytes();
+    // Match the mapping precheck: subtract reservations and consumed surplus
+    // from free pages, and fail closed if counters are unavailable so a later
+    // regular-mapping fallback does not invalidate the 4 KiB PTE budget.
+    let per_node = flare_eos::allowed_node_available_hugetlb_2mb_bytes();
     let node_bytes: Option<Vec<u64>> = per_node
         .as_ref()
         .map(|nodes| nodes.iter().map(|&(_, bytes)| bytes).collect());
-    let total_free = match &node_bytes {
-        Some(nodes) => Some(nodes.iter().copied().fold(0u64, u64::saturating_add)),
-        None => flare_eos::free_hugetlb_2mb_bytes(),
-    };
-    hugetlb_fits_slab_counts(total_bytes, ranks, split, total_free, node_bytes.as_deref())
+    let total_available = flare_eos::available_hugetlb_2mb_bytes().or_else(|| {
+        node_bytes
+            .as_ref()
+            .map(|nodes| nodes.iter().copied().fold(0u64, u64::saturating_add))
+    });
+    hugetlb_fits_slab_counts(
+        total_bytes,
+        ranks,
+        split,
+        total_available,
+        node_bytes.as_deref(),
+    )
 }
 
 /// Slots for two publication bursts and two streaming windows (the non-borrowable
