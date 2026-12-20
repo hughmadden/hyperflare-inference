@@ -622,3 +622,88 @@ def test_graph_signature_copy_proposals_validation_and_wire_serialization(monkey
         "copy_only": False,
         "stochastic_exact": True,
     }
+
+
+def test_copy_only_maintains_draft_cursor_contract_emission():
+    from google.protobuf.json_format import ParseDict
+    from ignition.preparation import contract, runtime_core_pb2
+
+    with pytest.raises(TypeError):
+        GraphSignature(
+            "speculative", 1, 16, speculation_enabled=True,
+            copy_proposals_supported=True, copy_only=True,
+            maintains_draft_cursor=1,
+        )
+    with pytest.raises(ValueError):
+        GraphSignature("decode", 1, 1, maintains_draft_cursor=True)
+    with pytest.raises(ValueError):
+        GraphSignature(
+            "speculative", 1, 16, copy_proposals_supported=True, copy_only=True,
+            maintains_draft_cursor=True,
+        )
+    with pytest.raises(ValueError):
+        GraphSignature(
+            "mixed", 2, 1, ("prefill_row",), speculation_enabled=False,
+            prefill_capacity=64, maintains_draft_cursor=True,
+        )
+
+    cursor = {
+        "state": {"buffer": "draft_kv", "offset": 0, "stride": 64, "nbytes": 64},
+        "lag_tokens": 1,
+    }
+    signatures = {
+        "neural": GraphSignature("speculative", 1, 6, speculation_enabled=True),
+        "copy-stateless": GraphSignature(
+            "speculative", 1, 16, speculation_enabled=True,
+            copy_proposals_supported=True, copy_only=True,
+        ),
+        "copy-cursor": GraphSignature(
+            "speculative", 1, 32, speculation_enabled=True,
+            copy_proposals_supported=True, copy_only=True,
+            maintains_draft_cursor=True,
+        ),
+        "hybrid-no-cursor": GraphSignature(
+            "speculative", 1, 6, speculation_enabled=True,
+            copy_proposals_supported=True, maintains_draft_cursor=False,
+        ),
+    }
+    with pytest.raises(ValueError, match="requires a draft cursor"):
+        contract.graph_contracts(
+            {"copy-cursor": signatures["copy-cursor"]},
+            {"speculative": {}},
+            continuation=None,
+            cursor=None,
+        )
+
+    emitted_list = contract.graph_contracts(
+        signatures,
+        {"speculative": {}},
+        continuation=None,
+        cursor=cursor,
+    )
+    parsed = ParseDict(
+        {"version": 3, "graphs": emitted_list},
+        runtime_core_pb2.ModelContract(),
+    )
+    parsed_by_name = {graph.graph: graph for graph in parsed.graphs}
+    assert parsed_by_name["copy-cursor"].HasField("draft_cursor")
+    assert parsed_by_name["copy-cursor"].draft_cursor.state.buffer == "draft_kv"
+    assert parsed_by_name["copy-cursor"].draft_cursor.state.offset == 0
+    assert parsed_by_name["copy-cursor"].draft_cursor.state.stride == 64
+    assert parsed_by_name["copy-cursor"].draft_cursor.state.nbytes == 64
+    assert parsed_by_name["copy-cursor"].draft_cursor.lag_tokens == 1
+    assert not parsed_by_name["copy-stateless"].HasField("draft_cursor")
+
+    emitted = {entry["graph"]: entry for entry in emitted_list}
+    assert emitted["neural"]["draft_cursor"] == cursor
+    assert emitted["copy-stateless"]["draft_cursor"] is None
+    assert emitted["copy-stateless"]["copy_proposals"] == {
+        "copy_only": True,
+        "stochastic_exact": False,
+    }
+    assert emitted["copy-cursor"]["draft_cursor"] == cursor
+    assert emitted["copy-cursor"]["copy_proposals"] == {
+        "copy_only": True,
+        "stochastic_exact": False,
+    }
+    assert emitted["hybrid-no-cursor"]["draft_cursor"] is None

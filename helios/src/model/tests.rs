@@ -5034,3 +5034,118 @@ fn stochastic_hybrid_copy_packing_follows_graph_contract() {
     assert_eq!(exact_consumed, [65]);
     assert_eq!(exact_generation, [1]);
 }
+
+#[test]
+fn copy_only_graphs_validate_with_optional_draft_cursor() {
+    let mut cfg = copy_core_config(true);
+    let target_name = "Speculative-1-8";
+    {
+        let graph = cfg
+            .contract
+            .graphs
+            .iter_mut()
+            .find(|g| g.graph == target_name)
+            .expect("Speculative-1-8 contract graph");
+        assert!(
+            graph.draft_cursor.is_some(),
+            "test fixture speculative graph should carry a draft cursor"
+        );
+        graph.copy_proposals = Some(CopyProposalCapability {
+            copy_only: true,
+            stochastic_exact: false,
+        });
+        graph
+            .inputs
+            .retain(|b| b.source != ValueSource::SpeculativePrefixLimit);
+    }
+    let mut manifest = copy_core_manifest(&cfg);
+    if let Some(desc) = manifest.graphs.iter_mut().find(|g| g.name == target_name) {
+        desc.confidence_width = 0;
+    }
+
+    // (1) copy_only=true WITH draft_cursor=Some(...) validates contract, catalog, and
+    // completion draft_cache_consumed == consumed - lag.
+    cfg.contract.validate(&manifest).unwrap();
+    catalog::validate(&cfg, &manifest).unwrap();
+    let contract_with_cursor = cfg.contract.graph(target_name).unwrap().clone();
+    let lag = contract_with_cursor.draft_cursor.as_ref().unwrap().lag_tokens as i64;
+    let mut record = CompletionRecord {
+        generation: 1,
+        submission_sequence: 1,
+        consumed_tokens: 80,
+        generated_tokens: 8,
+        token_id: 1,
+        status: 1,
+        vector: Some(crate::execution::TokenVector {
+            emitted_count: 8,
+            offered_drafts: 7,
+            accepted_drafts: 7,
+            copy_offered_mask: 0x7f,
+            model_reserved: -1,
+            draft_cache_consumed: 80 - lag,
+            verification_width: 8,
+            tokens: vec![1; 8],
+        }),
+        ..Default::default()
+    };
+    validate_completion(&cfg, &contract_with_cursor, GraphKind::Speculative, &record).unwrap();
+    record.vector.as_mut().unwrap().draft_cache_consumed = -1;
+    assert!(
+        validate_completion(&cfg, &contract_with_cursor, GraphKind::Speculative, &record).is_err(),
+        "copy_only with draft_cursor=Some must reject draft_cache_consumed == -1"
+    );
+
+    // Removing the declared state write for the draft cursor must still fail contract validation.
+    let mut missing_write = cfg.clone();
+    {
+        let graph = missing_write
+            .contract
+            .graphs
+            .iter_mut()
+            .find(|g| g.graph == target_name)
+            .unwrap();
+        let cursor_buffer = graph.draft_cursor.as_ref().unwrap().state.buffer.clone();
+        graph.state.retain(|s| s.view.buffer != cursor_buffer);
+    }
+    let err = missing_write
+        .contract
+        .validate(&manifest)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("history cursor requires a declared graph state update"),
+        "{err}"
+    );
+
+    // (2) copy_only=true WITH draft_cursor=None remains valid and expects -1.
+    let mut stateless = cfg.clone();
+    stateless
+        .contract
+        .graphs
+        .iter_mut()
+        .find(|g| g.graph == target_name)
+        .unwrap()
+        .draft_cursor = None;
+    stateless.contract.validate(&manifest).unwrap();
+    catalog::validate(&stateless, &manifest).unwrap();
+    let contract_without_cursor = stateless.contract.graph(target_name).unwrap().clone();
+    record.vector.as_mut().unwrap().draft_cache_consumed = -1;
+    validate_completion(
+        &stateless,
+        &contract_without_cursor,
+        GraphKind::Speculative,
+        &record,
+    )
+    .unwrap();
+    record.vector.as_mut().unwrap().draft_cache_consumed = 80 - lag;
+    assert!(
+        validate_completion(
+            &stateless,
+            &contract_without_cursor,
+            GraphKind::Speculative,
+            &record,
+        )
+        .is_err(),
+        "copy_only with draft_cursor=None must reject non-neutral draft_cache_consumed"
+    );
+}

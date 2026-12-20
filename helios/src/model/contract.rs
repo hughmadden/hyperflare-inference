@@ -1495,11 +1495,10 @@ impl PreparedContract {
                 }
                 if capability.copy_only
                     && !(descriptor.kind == GraphKind::Speculative
-                        && graph.draft_cursor.is_none()
                         && descriptor.confidence_width == 0
                         && prefix.is_empty())
                 {
-                    return Err("copy-only graph requires host prefix allocation, no confidence output, and no draft cursor".into());
+                    return Err("copy-only graph requires host prefix allocation and no confidence output".into());
                 }
             }
             if let Some(cursor) = &graph.draft_cursor {

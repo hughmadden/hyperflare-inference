@@ -70,6 +70,7 @@ struct LoadCatalog {
     engram: Option<protobuf::wire::Engram>,
     options: LoadOptions,
     prepared_active: usize,
+    had_copy_only: bool,
     #[cfg(target_os = "linux")]
     embedding_table_sharing: Option<crate::engram::SharedResident>,
 }
@@ -718,6 +719,9 @@ impl LoadCatalog {
         }
         server_config["assets"] = assets.into();
         let prepared_active = options.select(&mut cores, &mut server_config)?;
+        let had_copy_only = cores
+            .first()
+            .is_some_and(super::selection::has_copy_only_graphs);
         let catalog = Self {
             core_envelope_digest,
             cores,
@@ -729,6 +733,7 @@ impl LoadCatalog {
             engram: descriptor.engram,
             options,
             prepared_active,
+            had_copy_only,
             #[cfg(target_os = "linux")]
             embedding_table_sharing,
         };
@@ -1343,12 +1348,14 @@ impl NativeModel {
             roce,
             options,
             prepared_active,
+            had_copy_only,
             #[cfg(target_os = "linux")]
             embedding_table_sharing,
             ..
         } = catalog;
         let core_envelope_digest = *core_envelope_digest;
         let prepared_active = *prepared_active;
+        let had_copy_only = *had_copy_only;
         let files = &*files;
         let device_labels = options.device_labels.as_deref().unwrap_or(devices);
         let mut embedding_table_shared =
@@ -2612,6 +2619,13 @@ impl NativeModel {
                     };
                     if slots != prepared_active {
                         model.server_config["max_active"] = slots.into();
+                        if let Some(core) = cores.first() {
+                            super::selection::sync_speculative_token_capacity(
+                                &mut model.server_config,
+                                core,
+                                had_copy_only,
+                            );
+                        }
                         stage_progress
                             .phase("Select concurrency", None)
                             .finish(format!(
