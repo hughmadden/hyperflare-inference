@@ -143,7 +143,9 @@ pub(super) struct TextStops<'a> {
     spans: std::collections::VecDeque<Span>,
     visible_bytes: usize,
     reasoning_close: Option<String>,
+    reasoning_close_token: Option<u32>,
     reasoning_open: bool,
+    reasoning_hold: std::collections::VecDeque<Span>,
 }
 impl<'a> TextStops<'a> {
     pub fn matched(&self) -> Option<&str> {
@@ -159,11 +161,14 @@ impl<'a> TextStops<'a> {
             spans: std::collections::VecDeque::new(),
             visible_bytes: 0,
             reasoning_close: None,
+            reasoning_close_token: None,
             reasoning_open: false,
+            reasoning_hold: std::collections::VecDeque::new(),
         })
     }
-    pub fn with_reasoning(mut self, close: String, open: bool) -> Self {
+    pub fn with_reasoning(mut self, close: String, open: bool, close_token: Option<u32>) -> Self {
         self.reasoning_close = Some(close);
+        self.reasoning_close_token = close_token;
         self.reasoning_open = open;
         self
     }
@@ -198,6 +203,10 @@ impl<'a> TextStops<'a> {
     fn accept_span(&mut self, span: super::token_spans::Span, finish: bool) -> (Vec<crate::output::Piece>, bool) {
         let silent = !span.tokens.is_empty()
             && span.tokens.iter().all(|token| token.logprob.as_ref().is_some_and(|e| e.silent));
+        let closes_reasoning_token = self.reasoning_open
+            && self
+                .reasoning_close_token
+                .is_some_and(|close| span.tokens.iter().any(|token| token.token == close));
         for token in span.tokens {
             self.pending_tokens.push(token.token);
             if let Some(entry) = token.logprob {
@@ -210,6 +219,10 @@ impl<'a> TextStops<'a> {
                 entries: std::mem::take(&mut self.pending_entries),
             });
         }
+        if closes_reasoning_token {
+            self.reasoning_open = false;
+            return (self.accept_unscanned(span.text), false);
+        }
         self.accept_text(span.text, finish)
     }
     pub fn push(&mut self, token: u32) -> Result<(Vec<crate::output::Piece>, bool)> {
@@ -217,8 +230,12 @@ impl<'a> TextStops<'a> {
             return self.push_tracked(token, None, false);
         }
         self.pending_tokens.push(token);
-        let text = self.decoder.push(&[token])?;
-        Ok(self.accept_text(text.unwrap_or_default(), false))
+        let text = self.decoder.push(&[token])?.unwrap_or_default();
+        if self.reasoning_open && self.reasoning_close_token == Some(token) {
+            self.reasoning_open = false;
+            return Ok((self.accept_unscanned(text), false));
+        }
+        Ok(self.accept_text(text, false))
     }
     pub fn finish(&mut self, eos: Option<u32>) -> Result<(Vec<crate::output::Piece>, bool)> {
         let (mut pieces, matched) = if let Some(tracked) = &mut self.tracked {
@@ -253,32 +270,105 @@ impl<'a> TextStops<'a> {
             pieces.push(Piece::Text(span.text));
         }
     }
+    fn push_unscanned_span(&mut self, span: Span, pieces: &mut Vec<crate::output::Piece>) {
+        let length = span.text.len();
+        self.spans.push_back(span);
+        self.visible_bytes += length;
+        self.release_spans(pieces);
+    }
     fn accept_unscanned(&mut self, text: String) -> Vec<crate::output::Piece> {
+        let mut pieces = Vec::new();
         if !text.is_empty() {
-            self.spans.push_back(Span {
+            let span = Span {
                 tokens: std::mem::take(&mut self.pending_tokens),
                 entries: std::mem::take(&mut self.pending_entries),
-                text: text.clone(),
-            });
+                text,
+            };
+            self.push_unscanned_span(span, &mut pieces);
+        } else {
+            self.release_spans(&mut pieces);
         }
-        self.visible_bytes += text.len();
-        let mut pieces = Vec::new();
-        self.release_spans(&mut pieces);
         pieces
     }
-    fn accept_text(&mut self, mut text: String, finish: bool) -> (Vec<crate::output::Piece>, bool) {
+    fn flush_reasoning_hold(&mut self, pieces: &mut Vec<crate::output::Piece>) {
+        while let Some(span) = self.reasoning_hold.pop_front() {
+            self.push_unscanned_span(span, pieces);
+        }
+    }
+    fn accept_text(&mut self, text: String, finish: bool) -> (Vec<crate::output::Piece>, bool) {
         use crate::output::Piece;
         if self.reasoning_open {
-            if let Some(close) = self.reasoning_close.clone()
-                && let Some(at) = text.find(close.as_str())
-            {
-                let end = at + close.len();
-                let tail = text.split_off(end);
-                let mut pieces = self.accept_unscanned(text);
-                self.reasoning_open = false;
-                let (more, matched) = self.accept_text(tail, finish);
-                pieces.extend(more);
-                return (pieces, matched);
+            if self.reasoning_close_token.is_some() {
+                // Single-token reasoning delimiters toggle only on that token ID;
+                // ordinary text that spells the marker never ends reasoning.
+                return (self.accept_unscanned(text), false);
+            }
+            if let Some(close) = self.reasoning_close.clone() {
+                if !text.is_empty() {
+                    self.reasoning_hold.push_back(Span {
+                        tokens: std::mem::take(&mut self.pending_tokens),
+                        entries: std::mem::take(&mut self.pending_entries),
+                        text,
+                    });
+                }
+                let combined = self
+                    .reasoning_hold
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect::<String>();
+                if let Some(at) = combined.find(close.as_str()) {
+                    let end = at + close.len();
+                    let mut pieces = Vec::new();
+                    let mut offset = 0usize;
+                    let mut tail = String::new();
+                    while let Some(mut span) = self.reasoning_hold.pop_front() {
+                        let span_end = offset + span.text.len();
+                        if span_end <= end {
+                            offset = span_end;
+                            self.push_unscanned_span(span, &mut pieces);
+                        } else {
+                            let cut = end.saturating_sub(offset).min(span.text.len());
+                            tail = span.text.split_off(cut);
+                            self.push_unscanned_span(span, &mut pieces);
+                            break;
+                        }
+                    }
+                    // Any remaining held pieces follow the close marker; preserve them as tail.
+                    while let Some(span) = self.reasoning_hold.pop_front() {
+                        tail.push_str(&span.text);
+                    }
+                    self.reasoning_open = false;
+                    let (more, matched) = self.accept_text(tail, finish);
+                    pieces.extend(more);
+                    return (pieces, matched);
+                }
+                if finish {
+                    let mut pieces = Vec::new();
+                    self.flush_reasoning_hold(&mut pieces);
+                    return (pieces, false);
+                }
+                let retain = close
+                    .char_indices()
+                    .map(|(at, _)| at)
+                    .skip(1)
+                    .chain(std::iter::once(close.len()))
+                    .filter(|&length| combined.ends_with(&close[..length]))
+                    .max()
+                    .unwrap_or(0);
+                let keep_from = combined.len() - retain;
+                let mut pieces = Vec::new();
+                let mut offset = 0usize;
+                while let Some(front) = self.reasoning_hold.front() {
+                    let front_end = offset + front.text.len();
+                    if front_end <= keep_from {
+                        let span = self.reasoning_hold.pop_front().unwrap();
+                        offset = front_end;
+                        self.push_unscanned_span(span, &mut pieces);
+                    } else {
+                        break;
+                    }
+                }
+                return (pieces, false);
             }
             let pieces = self.accept_unscanned(text);
             return (pieces, false);

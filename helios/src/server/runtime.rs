@@ -4164,28 +4164,48 @@ impl<'a> Worker<'a> {
                             continue;
                         }
                     };
-                    let reasoning_scope = self
-                        .config
-                        .contract
-                        .frontend
-                        .reasoning
-                        .as_ref()
-                        .map(|reasoning| {
-                            (
-                                reasoning.close.clone(),
-                                incoming.prompt.reasoning_start.unwrap_or(true),
-                            )
-                        });
                     let text_stops = if incoming.prompt.stop_strings.is_empty() {
                         None
                     } else {
+                        let reasoning_scope = match self
+                            .config
+                            .contract
+                            .frontend
+                            .reasoning
+                            .as_ref()
+                        {
+                            Some(reasoning) => match crate::model::reasoning_delimiter_tokens(
+                                self.frontend,
+                                &self.config.contract.frontend,
+                            ) {
+                                Ok(tokens) => {
+                                    let close = reasoning.close.clone();
+                                    let close_token = tokens
+                                        .into_iter()
+                                        .find(|(_, marker)| *marker == close)
+                                        .map(|(id, _)| id);
+                                    Some((
+                                        close,
+                                        incoming.prompt.reasoning_start.unwrap_or(true),
+                                        close_token,
+                                    ))
+                                }
+                                Err(error) => {
+                                    self.scheduler.cancel(handle)?;
+                                    incoming.fail(error);
+                                    progress = true;
+                                    continue;
+                                }
+                            },
+                            None => None,
+                        };
                         match super::stops::TextStops::new(
                             self.frontend,
                             incoming.prompt.stop_strings.clone(),
                         ) {
                             Ok(mut stops) => {
-                                if let Some((close, open)) = reasoning_scope {
-                                    stops = stops.with_reasoning(close, open);
+                                if let Some((close, open, close_token)) = reasoning_scope {
+                                    stops = stops.with_reasoning(close, open, close_token);
                                 }
                                 if incoming.prompt.logprobs {
                                     stops.track(self.frontend);

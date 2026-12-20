@@ -16,10 +16,16 @@ struct StopRun {
     consumed: usize,
 }
 
-fn run_stop_stream(fixture: &Fixture, tokens: &[u32], stops: &[&str]) -> StopRun {
+fn run_stop_stream(
+    fixture: &Fixture,
+    tokens: &[u32],
+    stops: &[&str],
+    reasoning_start: Option<bool>,
+) -> StopRun {
     let (sender, receiver) = mpsc::channel();
     let (mut incoming, mut generation) = fixture.incoming(vec![0], (tokens.len() + 8) as u32);
     incoming.prompt.stop_strings = stops.iter().map(|stop| (*stop).to_owned()).collect();
+    incoming.prompt.reasoning_start = reasoning_start;
     sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     assert_eq!(
@@ -121,6 +127,7 @@ fn t035_client_stop_strings_ignore_reasoning_until_visible_content() {
         &fixture,
         &[a, b, c, think_end, d, eos],
         &["bc"],
+        Some(true),
     );
     let (generated, _, termination, stop_sequence) = reasoning_only
         .finished
@@ -153,6 +160,7 @@ fn t035_client_stop_strings_ignore_reasoning_until_visible_content() {
         &fixture,
         &[a, b, c, think_end, b, c, eos],
         &["bc"],
+        Some(true),
     );
     let (generated, _, termination, stop_sequence) = visible_match
         .finished
@@ -170,4 +178,141 @@ fn t035_client_stop_strings_ignore_reasoning_until_visible_content() {
         visible_match.consumed,
         visible_match.delivered
     );
+}
+
+
+fn with_think_tags(mut fixture: Fixture) -> Fixture {
+    fixture.config.contract.frontend.reasoning = Some(
+        crate::model::contract::ReasoningParser {
+            kind: crate::model::contract::ReasoningParserKind::ThinkTags,
+            open: "<think>".into(),
+            close: "</think>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec![],
+        },
+    );
+    fixture
+}
+
+#[test]
+fn t035_split_reasoning_close_marker_reassembles_across_pieces() {
+    let fixture = with_think_tags(Fixture::with_template(
+        b"{% mark %}{{ messages[0].content }}",
+        &["<eos>", "<think>", "</thi", "nk>"],
+        &[],
+    ));
+    let encoded = fixture.frontend.encode("</think>", false).unwrap();
+    assert_eq!(
+        encoded.len(),
+        2,
+        "fixture must split the reasoning close marker across two tokens: {encoded:?}"
+    );
+    let split = encoded.into_iter().map(|id| id as u32).collect::<Vec<_>>();
+    let token = |name: &str| fixture.frontend.tokenizer().token_to_id(name).unwrap();
+    let (a, b, c, d, eos) = (
+        token("a"),
+        token("b"),
+        token("c"),
+        token("d"),
+        token("<eos>"),
+    );
+
+    let reasoning_only = run_stop_stream(
+        &fixture,
+        &[a, b, c, split[0], split[1], d, eos],
+        &["bc"],
+        Some(true),
+    );
+    let (generated, _, termination, stop_sequence) = reasoning_only
+        .finished
+        .as_ref()
+        .expect("reasoning-only stream must finish");
+    assert_ne!(
+        *termination,
+        crate::output::Termination::UserStop,
+        "stop inside reasoning terminated generation (generated={generated}, consumed={}, stop={stop_sequence:?})",
+        reasoning_only.consumed
+    );
+    assert_eq!(*stop_sequence, None);
+
+    let visible_match = run_stop_stream(
+        &fixture,
+        &[split[0], split[1], b, c, d, eos],
+        &["bc"],
+        Some(true),
+    );
+    let (generated, _, termination, stop_sequence) = visible_match
+        .finished
+        .as_ref()
+        .expect("visible stream must finish");
+    assert_eq!(
+        *termination,
+        crate::output::Termination::UserStop,
+        "stop after a split reasoning close marker was not applied (generated={generated}, consumed={}, delivered={:?})",
+        visible_match.consumed,
+        visible_match.delivered
+    );
+    assert_eq!(stop_sequence.as_deref(), Some("bc"));
+}
+
+#[test]
+fn t035_literal_close_marker_text_does_not_toggle_single_token_delimiter() {
+    let fixture = with_think_tags(Fixture::with_template(
+        b"{% mark %}{{ messages[0].content }}",
+        &["<eos>", "<think>", "</think>"],
+        &["z</think>bc"],
+    ));
+    let literal = fixture
+        .frontend
+        .tokenizer()
+        .token_to_id("z</think>bc")
+        .unwrap();
+    let close = fixture
+        .frontend
+        .tokenizer()
+        .token_to_id("</think>")
+        .unwrap();
+    assert_eq!(
+        fixture.frontend.decode(&[literal], false).unwrap(),
+        "z</think>bc"
+    );
+    assert_ne!(literal, close);
+    let token = |name: &str| fixture.frontend.tokenizer().token_to_id(name).unwrap();
+    let (d, eos) = (token("d"), token("<eos>"));
+
+    let literal_only = run_stop_stream(
+        &fixture,
+        &[literal, close, d, eos],
+        &["bc"],
+        Some(true),
+    );
+    let (generated, _, termination, stop_sequence) = literal_only
+        .finished
+        .as_ref()
+        .expect("literal-marker stream must finish");
+    assert_ne!(
+        *termination,
+        crate::output::Termination::UserStop,
+        "literal close marker text prematurely enabled visible stops (generated={generated}, consumed={}, stop={stop_sequence:?})",
+        literal_only.consumed
+    );
+    assert_eq!(*stop_sequence, None);
+}
+
+#[test]
+fn t035_client_stop_strings_apply_when_generation_starts_visible() {
+    let fixture = Fixture::reasoning();
+    let token = |name: &str| fixture.frontend.tokenizer().token_to_id(name).unwrap();
+    let (a, b, c, eos) = (token("a"), token("b"), token("c"), token("<eos>"));
+    let visible_start = run_stop_stream(&fixture, &[a, b, c, eos], &["bc"], Some(false));
+    let (_, _, termination, stop_sequence) = visible_start
+        .finished
+        .as_ref()
+        .expect("visible-start stream must finish");
+    assert_eq!(
+        *termination,
+        crate::output::Termination::UserStop,
+        "stop string from a visible start was ignored"
+    );
+    assert_eq!(stop_sequence.as_deref(), Some("bc"));
 }

@@ -599,3 +599,32 @@ fn t034_deepseek_required_and_named_tool_choice_constrain_dsml_generation() {
     }
     assert!(failures.is_empty(), "{}", failures.join("; "));
 }
+
+#[test]
+fn t035_request_preparation_initializes_reasoning_stop_scope() {
+    let fixture = Fixture::new();
+    let chat = fixture.prepare(
+        Protocol::Chat,
+        json!({
+            "model": "campaign-model",
+            "messages": [{"role": "user", "content": "Think first, then answer."}]
+        }),
+    );
+    assert_eq!(
+        chat.prompt.reasoning_start,
+        Some(true),
+        "DeepSeek chat requests that start in reasoning must initialize reasoning_start"
+    );
+    let raw = fixture.prepare(
+        Protocol::Completions,
+        json!({
+            "model": "campaign-model",
+            "prompt": "Visible completion"
+        }),
+    );
+    assert_eq!(
+        raw.prompt.reasoning_start,
+        Some(false),
+        "direct completions start in visible content and must disable reasoning-scoped stops"
+    );
+}
