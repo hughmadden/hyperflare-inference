@@ -387,28 +387,66 @@ fn t033_tool_choice_none_does_not_leak_raw_dsml_markup() {
         &fixture.config.eos_token_ids,
         Some(output),
     );
-    let text = "thought</think>\n<｜DSML｜ calls><｜DSML｜ invoke name=\"lookup\"><｜DSML｜ parameter name=\"query\" string=\"true\">café</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>";
+    let text = "thought</think>\nVisible before.\n<｜DSML｜ calls><｜DSML｜ invoke name=\"lookup\"><｜DSML｜ parameter name=\"query\" string=\"true\">café</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>\nVisible after.";
     let ids = fixture.frontend.encode(text, false).unwrap();
     let mut accumulator = Accumulator::new("campaign".into());
+    let mut tool_events = 0usize;
     let outcome = (|| -> crate::Result<()> {
         for id in ids {
-            accumulator.apply(decoder.push(id)?)?;
+            let events = decoder.push(id)?;
+            tool_events += events
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event,
+                        crate::output::Event::ToolBegin { .. }
+                            | crate::output::Event::ToolArguments { .. }
+                            | crate::output::Event::ToolEnd { .. }
+                    )
+                })
+                .count();
+            accumulator.apply(events)?;
         }
-        accumulator.apply(decoder.finish(crate::output::Termination::Eos)?)?;
+        let events = decoder.finish(crate::output::Termination::Eos)?;
+        tool_events += events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    crate::output::Event::ToolBegin { .. }
+                        | crate::output::Event::ToolArguments { .. }
+                        | crate::output::Event::ToolEnd { .. }
+                )
+            })
+            .count();
+        accumulator.apply(events)?;
         accumulator.finish()?;
         Ok(())
     })();
-    if outcome.is_ok() {
-        let message = accumulator.message();
-        let content = message["content"].as_str().unwrap_or("");
-        assert!(
-            !content.contains("DSML")
-                && !content.contains("invoke name=")
-                && !content.contains("parameter name=")
-                && !content.contains("｜DSML｜"),
-            "raw DSML tool markup leaked into message content under tool_choice=none: {content:?}"
-        );
-    }
+    outcome.expect("tool_choice=none response must decode successfully");
+    assert_eq!(tool_events, 0, "tool_choice=none must emit no tool events");
+    assert!(!accumulator.has_tools());
+    let message = accumulator.message();
+    assert!(message.get("tool_calls").is_none());
+    let content = message["content"]
+        .as_str()
+        .expect("tool_choice=none response must retain assistant content");
+    assert!(
+        content.contains("Visible before.") && content.contains("Visible after."),
+        "surrounding assistant content was not preserved: {content:?}"
+    );
+    assert_eq!(
+        message["reasoning_content"].as_str(),
+        Some("thought"),
+        "reasoning content was not preserved: {message}"
+    );
+    assert!(
+        !content.contains("DSML")
+            && !content.contains("invoke name=")
+            && !content.contains("parameter name=")
+            && !content.contains("｜DSML｜"),
+        "raw DSML tool markup leaked into message content under tool_choice=none: {content:?}"
+    );
 }
 
 #[test]

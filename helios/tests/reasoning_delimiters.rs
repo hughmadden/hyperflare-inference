@@ -102,6 +102,7 @@ fn glm53_close_delimiter_tokens_never_become_content() {
             structured: false,
             start: OutputStart::Reasoning,
             tools: vec![],
+            strip_tool_markup: false,
         },
     });
     let marker = frontend.decode(&[close], false).unwrap();

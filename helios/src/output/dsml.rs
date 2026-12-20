@@ -13,7 +13,10 @@ use super::{
 use crate::Result;
 use deepseek_recipe::stream::{
     ParsingOptions, ThinkingInitialStage,
-    output_parser::{ArgumentsLabel, ChunkKind, OutputAction, OutputActionSegment, OutputParser},
+    output_parser::{
+        ArgumentsLabel, ChunkKind, InvalidTokenKind, OutputAction, OutputActionSegment,
+        OutputParser,
+    },
 };
 use serde::de::{Deserializer, MapAccess, Visitor};
 use serde_json::Value;
@@ -219,6 +222,16 @@ impl<const SPACED: bool> DsmlOutput<SPACED> {
                     self.spans
                         .push(Some(self.consumed + consumed..self.consumed + end));
                     events.push(Event::Content(" ".into()));
+                }
+                OutputAction::SkipInvalid {
+                    kind: InvalidTokenKind::ContentAfterFinished,
+                } if self.strip_tool_markup => {
+                    if !source.is_empty() {
+                        self.spans
+                            .push(Some(self.consumed + consumed..self.consumed + end));
+                        events.push(Event::Content(source.to_owned()));
+                        self.verbatim = self.structured && !source.trim().is_empty();
+                    }
                 }
                 _ => {}
             }
