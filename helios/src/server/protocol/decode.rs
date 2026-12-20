@@ -928,13 +928,18 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
     let disable_parallel_tool_use = flag(&body["tool_choice"], "disable_parallel_tool_use", false)?;
     let parallel_tool_calls = parallel_tool_calls && !disable_parallel_tool_use;
     reject(&body, &["audio", "prediction", "max_tool_calls"])?;
-    for key in ["mcp_servers", "container"] {
-        if present(&body, key)
-            && !matches!(&body[key], Value::Array(items) if items.is_empty())
-            && body[key] != "auto"
-        {
-            return Err(unsupported(format!("{key} is not supported")));
+    if protocol == Protocol::Messages {
+        for key in ["mcp_servers", "container"] {
+            if present(&body, key)
+                && body[key] != false
+                && body[key] != "auto"
+                && !matches!(&body[key], Value::Array(items) if items.is_empty())
+            {
+                return Err(unsupported(format!("{key} is not supported")));
+            }
         }
+    } else {
+        reject(&body, &["mcp_servers", "container"])?;
     }
     if present(&body, "context_management") {
         let context = &body["context_management"];

@@ -1064,7 +1064,6 @@ fn t047b_strict_decimal_generation_paths_are_normalized() {
     );
 }
 
-
 #[test]
 fn t048_messages_empty_mcp_servers_container() {
     for field in ["mcp_servers", "container"] {
@@ -1072,21 +1071,27 @@ fn t048_messages_empty_mcp_servers_container() {
             "max_tokens": 16,
             "messages": [{"role":"user","content":"Hi"}]
         });
-        body[field] = json!([]);
-        decode(Protocol::Messages, body.clone(), false).unwrap_or_else(|error| {
-            panic!("empty optional {field}: [] was rejected: {error}")
-        });
-
-        // Non-empty values remain unsupported.
-        body[field] = json!([{"name":"x"}]);
-        assert!(
-            decode(Protocol::Messages, body.clone(), false).is_err(),
-            "non-empty {field} must still be rejected"
-        );
-
-        body[field] = Value::Null;
-        decode(Protocol::Messages, body, false)
-            .unwrap_or_else(|error| panic!("null {field} was rejected: {error}"));
+        for accepted in [json!([]), json!("auto"), json!(false), Value::Null] {
+            body[field] = accepted.clone();
+            decode(Protocol::Messages, body.clone(), false).unwrap_or_else(|error| {
+                panic!("Messages optional {field}: {accepted} was rejected: {error}")
+            });
+        }
+        for rejected in [
+            json!([{"name":"x"}]),
+            json!(true),
+            json!("other"),
+            json!({"id":"x"}),
+        ] {
+            body[field] = rejected.clone();
+            let error = decode(Protocol::Messages, body.clone(), false)
+                .err()
+                .expect("unsupported Messages field value must be rejected");
+            assert!(
+                error.to_string().contains(field),
+                "Messages {field}: {rejected} rejected without naming the field: {error}"
+            );
+        }
     }
     decode(
         Protocol::Messages,
@@ -1100,6 +1105,35 @@ fn t048_messages_empty_mcp_servers_container() {
         false,
     )
     .expect("empty mcp_servers/container with service_tier auto must decode");
+
+    // Compatibility is Messages-only: other endpoints keep rejecting these keys
+    // except for the previously accepted boolean false / null values.
+    for (protocol, base) in [
+        (Protocol::Chat, json!({"messages":[{"role":"user","content":"Hi"}]})),
+        (Protocol::Completions, json!({"prompt":"Hi"})),
+        (Protocol::Responses, json!({"input":"Hi"})),
+    ] {
+        for field in ["mcp_servers", "container"] {
+            for accepted in [json!(false), Value::Null] {
+                let mut body = base.clone();
+                body[field] = accepted.clone();
+                decode(protocol, body, false).unwrap_or_else(|error| {
+                    panic!("{protocol:?} previously accepted {field}={accepted}: {error}")
+                });
+            }
+            for rejected in [json!([]), json!("auto"), json!([{"name":"x"}])] {
+                let mut body = base.clone();
+                body[field] = rejected.clone();
+                let error = decode(protocol, body, false)
+                    .err()
+                    .expect("non-Messages endpoints must keep rejecting active options");
+                assert!(
+                    error.to_string().contains(field),
+                    "{protocol:?} {field}={rejected} rejected without naming the field: {error}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -1210,3 +1244,4 @@ fn t049_responses_no_whitespace_message_before_tool() {
         "unexpected Responses item types for interstitial whitespace: {response}"
     );
 }
+
