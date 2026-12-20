@@ -3182,6 +3182,50 @@ fn admission_gpu_prefix_histogram_records_original_gpu_lookup_length() {
 }
 
 #[test]
+fn admission_gpu_prefix_histogram_deduplicates_worker_requeue() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 256;
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let _checkpoint = unpinned_checkpoint(&mut worker, 7, 64);
+    let (incoming, _generation) = fixture.incoming(vec![7; 70], 4);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+
+    let before = fixture.metrics.snapshot(false);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let handle = worker.active[0].as_ref().unwrap().request;
+    let live = worker.scheduler.request(handle).unwrap();
+    assert_eq!(live.reused_prompt_tokens(), 64);
+    assert_eq!(live.gpu_lookup_tokens(), 64);
+    let first = fixture.metrics.snapshot(false);
+    assert_eq!(first.admission_gpu_prefix_samples, before.admission_gpu_prefix_samples + 1);
+    assert_eq!(first.admission_gpu_prefix_tokens, before.admission_gpu_prefix_tokens + 64);
+
+    // Cancel and requeue through the worker rescinded-assignment path, then readmit.
+    // The requeued assignment must not record a second histogram sample or token total.
+    worker.scheduler.cancel(handle).unwrap();
+    worker.requeue(handle, false);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let readmitted = worker.active.iter().flatten().next().unwrap().request;
+    assert_ne!(readmitted, handle);
+    let live = worker.scheduler.request(readmitted).unwrap();
+    assert_eq!(live.reused_prompt_tokens(), 64);
+    assert_eq!(live.gpu_lookup_tokens(), 64);
+    let after = fixture.metrics.snapshot(false);
+    assert_eq!(
+        after.admission_gpu_prefix_samples, first.admission_gpu_prefix_samples,
+        "worker requeue recorded a duplicate histogram sample"
+    );
+    assert_eq!(
+        after.admission_gpu_prefix_tokens, first.admission_gpu_prefix_tokens,
+        "worker requeue double-counted GPU lookup tokens in histogram sum"
+    );
+    let rendered = fixture.metrics.render();
+    assert!(rendered.contains("flare_admission_gpu_prefix_tokens_count 1\n"));
+    assert!(rendered.contains("flare_admission_gpu_prefix_tokens_sum 64\n"));
+}
+
+#[test]
 fn host_lookup_cache_salt_isolates_same_and_cross_salt_unaligned_hits() {
     let tokens = vec![0u32; 70];
     let salted_history = |fixture: &Fixture, salt: &str| {
