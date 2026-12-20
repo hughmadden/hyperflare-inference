@@ -229,3 +229,152 @@ fn t022_cache_reset_drains_outbound_pin_and_vram_fitting_admission_stays_in_devi
         "a request fitting 2-page device VRAM spilled to host VMM pages {spilled:?}"
     );
 }
+
+#[test]
+fn t020_shutdown_flush_retries_inflight_child_and_descendants_until_parent_lands() {
+    use flare_selene::{PrefixKey, StoreOutcome, StoreReason};
+
+    #[derive(Default)]
+    struct State {
+        parent: Option<PrefixKey>,
+        child: Option<PrefixKey>,
+        grandchild: Option<PrefixKey>,
+        parent_outbound: bool,
+        calls: Vec<(PrefixKey, StoreOutcome)>,
+    }
+    struct InflightChainStore {
+        state: Arc<Mutex<State>>,
+        events: VecDeque<flare_selene::StoreEvent>,
+    }
+    impl flare_selene::HostStore for InflightChainStore {
+        fn lookup(
+            &mut self,
+            _: &dyn flare_selene::History,
+            _: u64,
+            _: u64,
+        ) -> Option<flare_selene::HostHit> {
+            None
+        }
+        fn store(
+            &mut self,
+            checkpoint: &flare_selene::PublishedCheckpoint,
+        ) -> flare_selene::Result<StoreOutcome> {
+            let mut state = self.state.lock().unwrap();
+            let outcome = if Some(checkpoint.key) == state.parent {
+                if !state.parent_outbound {
+                    state.parent_outbound = true;
+                    self.events.push_back(flare_selene::StoreEvent::Stored {
+                        checkpoint: checkpoint.id,
+                        key: checkpoint.key,
+                        result: Ok(4096),
+                    });
+                }
+                StoreOutcome::Queued
+            } else if Some(checkpoint.key) == state.child || Some(checkpoint.key) == state.grandchild {
+                if state.parent_outbound {
+                    StoreOutcome::Retry(StoreReason::Inflight)
+                } else {
+                    StoreOutcome::Queued
+                }
+            } else {
+                StoreOutcome::Queued
+            };
+            state.calls.push((checkpoint.key, outcome));
+            Ok(outcome)
+        }
+        fn fetch(
+            &mut self,
+            _: flare_selene::HostHit,
+            _: flare_selene::InboundTicket,
+        ) -> flare_selene::Result<()> {
+            Err("unused".into())
+        }
+        fn poll(
+            &mut self,
+            events: &mut Vec<flare_selene::StoreEvent>,
+        ) -> flare_selene::Result<()> {
+            while let Some(event) = self.events.pop_front() {
+                if let flare_selene::StoreEvent::Stored { .. } = &event {
+                    self.state.lock().unwrap().parent_outbound = false;
+                }
+                events.push(event);
+            }
+            Ok(())
+        }
+        fn stats(&self) -> flare_selene::StoreStats {
+            flare_selene::StoreStats {
+                outbound_in_flight: usize::from(self.state.lock().unwrap().parent_outbound),
+                ..Default::default()
+            }
+        }
+        fn close(&mut self) -> flare_selene::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut fixture = Fixture::new();
+    fixture.config.prepared_sequence_tokens = 1024;
+    fixture.config.limits.max_sequence_tokens = 1024;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.drain_store_timeout = Duration::from_secs(1);
+    let state = Arc::new(Mutex::new(State::default()));
+    worker.attach_store(Some(Box::new(InflightChainStore {
+        state: state.clone(),
+        events: VecDeque::new(),
+    })));
+
+    let parent = super::unpinned_checkpoint(&mut worker, 42, 64);
+    let child = super::unpinned_checkpoint(&mut worker, 42, 128);
+    let grandchild = super::unpinned_checkpoint(&mut worker, 42, 192);
+    let parent_pub = worker.scheduler.publication(parent).unwrap();
+    let child_pub = worker.scheduler.publication(child).unwrap();
+    let grandchild_pub = worker.scheduler.publication(grandchild).unwrap();
+    assert!(
+        child_pub.ancestors.contains(&parent_pub.key),
+        "child must chain under parent"
+    );
+    assert!(
+        grandchild_pub.ancestors.contains(&child_pub.key),
+        "grandchild must chain under child"
+    );
+    {
+        let mut state = state.lock().unwrap();
+        state.parent = Some(parent_pub.key);
+        state.child = Some(child_pub.key);
+        state.grandchild = Some(grandchild_pub.key);
+    }
+
+    let started = Instant::now();
+    worker.flush_deferred_active_copyouts_for_shutdown();
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "shutdown flush did not finish promptly"
+    );
+
+    let state = state.lock().unwrap();
+    let outcomes = |key: PrefixKey| -> Vec<StoreOutcome> {
+        state
+            .calls
+            .iter()
+            .filter(|(called, _)| *called == key)
+            .map(|(_, outcome)| *outcome)
+            .collect()
+    };
+    assert!(
+        outcomes(parent_pub.key).contains(&StoreOutcome::Queued),
+        "parent must be queued"
+    );
+    let child_calls = outcomes(child_pub.key);
+    assert!(
+        child_calls.contains(&StoreOutcome::Retry(StoreReason::Inflight)),
+        "child must initially defer for in-flight parent: {child_calls:?}"
+    );
+    for (name, key) in [("child", child_pub.key), ("grandchild", grandchild_pub.key)] {
+        let calls = outcomes(key);
+        assert!(
+            calls.contains(&StoreOutcome::Queued),
+            "shutdown must retry/defer {name} until parent lands instead of abandoning it: {calls:?}"
+        );
+    }
+}

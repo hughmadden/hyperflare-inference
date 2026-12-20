@@ -110,3 +110,63 @@ fn t029_dram_only_parent_links_delta_child_instead_of_full_chain_root() {
     drop(store);
     fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn t020_can_retry_slabs_uses_same_dram_only_plan_as_store() {
+    let Some(directory) = test_directory("composite", "campaign-dram-only-retry-plan") else {
+        return;
+    };
+    // Retention capacity starts with exactly the parent's 4 pages + row plus one
+    // spare slot, so the child's marginal delta must fit under the DRAM-only parent.
+    let mut store = composite(&directory, 5, 1, 1 << 30);
+    let (copier, _) = crate::testing::SimulatedGpu::shared_mapped(&geometry()).unwrap();
+    store.memory = MemoryStore::new_flat(IDENTITY, store.memory.pool().clone(), copier).unwrap();
+    let full = history(512);
+    let mut ids = Ids::new();
+    let mut events = Vec::new();
+
+    let mut parent = checkpoint(&mut ids, &full, 256, None, pages(0..4), 4, StateSlotId(1));
+    parent.prefill_saved_ns = 20_000;
+    assert_eq!(store.store(&parent).unwrap(), StoreOutcome::Queued);
+    poll_until(&mut store, &mut events, |s| s.dram_only.contains(&parent.key));
+
+    // Unprofitable child: `store` keeps its delta under the resident DRAM-only
+    // parent. The retry predicate must use the same delta plan, not always
+    // exclude the parent and require a full-chain root.
+    let mut child = checkpoint(
+        &mut ids,
+        &full,
+        320,
+        Some(256),
+        pages(0..5),
+        1,
+        StateSlotId(2),
+    );
+    child.prefill_saved_ns = 1;
+    assert!(
+        !store.excludes_dram_only_ancestors(&child),
+        "unprofitable child must include the DRAM-only parent in delta planning"
+    );
+    assert!(
+        store.can_retry_slabs(&child),
+        "retry predicate must plan the same marginal delta as store"
+    );
+    assert_eq!(store.store(&child).unwrap(), StoreOutcome::Queued);
+    assert_eq!(
+        store.outbound[&child.key].parent,
+        Some(parent.key),
+        "store must plan the child delta under the DRAM-only parent"
+    );
+    assert_eq!(store.outbound[&child.key].tail_pages, 1);
+    poll_until(&mut store, &mut events, |s| {
+        s.disk.index().node(&child.key).is_some()
+    });
+    assert_eq!(
+        store.disk.index().node(&child.key).map(|n| n.parent),
+        Some(Some(parent.key))
+    );
+
+    store.close().unwrap();
+    drop(store);
+    fs::remove_dir_all(directory).unwrap();
+}

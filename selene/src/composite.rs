@@ -724,6 +724,19 @@ impl CompositeStore {
         (fork, raw_bytes)
     }
 
+    /// Whether a publication's delta plan must exclude resident DRAM-only
+    /// ancestors. The store path and its retry predicate share this decision so
+    /// `can_retry_slabs` sizes the same record shape that `store` will plan.
+    fn excludes_dram_only_ancestors(&self, checkpoint: &PublishedCheckpoint) -> bool {
+        self.spill_eligible_nvme(
+            &checkpoint.key,
+            checkpoint.parent(),
+            true,
+            checkpoint.prefill_saved_ns,
+        )
+        .0
+    }
+
     /// Promote a resident DRAM-only fork prefix into `parked` / `outbound` once
     /// page-deduplication across distinct child branches saves net NVMe write bytes.
     fn promote_dram_only(&mut self, key: PrefixKey) {
@@ -2455,9 +2468,7 @@ impl HostStore for CompositeStore {
         // DRAM-only ancestor instead of duplicating the full ancestor chain;
         // profitable children still plan a durable root until the parent is
         // promoted to disk.
-        let exclude_dram_only = self
-            .spill_eligible_nvme(&key, checkpoint.parent(), true, checkpoint.prefill_saved_ns)
-            .0;
+        let exclude_dram_only = self.excludes_dram_only_ancestors(checkpoint);
         let (parent, tail) = self.disk.plan_record_slice_excluding(
             checkpoint,
             exclude_dram_only.then_some(&self.dram_only),
@@ -2598,9 +2609,11 @@ impl HostStore for CompositeStore {
         {
             return true;
         }
-        let (_, tail_pages) = self
-            .disk
-            .plan_record_meta_excluding(checkpoint, Some(&self.dram_only));
+        let exclude_dram_only = self.excludes_dram_only_ancestors(checkpoint);
+        let (_, tail_pages) = self.disk.plan_record_meta_excluding(
+            checkpoint,
+            exclude_dram_only.then_some(&self.dram_only),
+        );
         let needed = self.memory.layout().record_slots(tail_pages, true);
         if needed == 0 || !self.memory.fits(needed) {
             return true;

@@ -2896,7 +2896,8 @@ impl<'a> Worker<'a> {
                             }
                             flare_selene::StoreOutcome::Retry(
                                 flare_selene::StoreReason::Queue
-                                | flare_selene::StoreReason::Slabs,
+                                | flare_selene::StoreReason::Slabs
+                                | flare_selene::StoreReason::Inflight,
                             ) => {
                                 retry_keys.insert(publication.key);
                                 next_pending.push(publication);
@@ -2991,7 +2992,9 @@ impl<'a> Worker<'a> {
         let store_backpressure = self.deferred_stores.iter().any(|(_, reason)| {
             matches!(
                 reason,
-                flare_selene::StoreReason::Queue | flare_selene::StoreReason::Slabs
+                flare_selene::StoreReason::Queue
+                    | flare_selene::StoreReason::Slabs
+                    | flare_selene::StoreReason::Inflight
             )
         });
         let trigger = !self.exports.is_empty()
