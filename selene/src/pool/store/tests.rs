@@ -2252,3 +2252,157 @@ fn direct_gpu_put_counts_same_page_deeper_link_and_drains_on_shutdown() {
         "direct GPU shutdown drain must block in wait_events until in-flight direct puts finish"
     );
 }
+
+fn direct_checkpoint(rig: &Rig, tokens: u64, id: u64, slot: u32) -> PublishedCheckpoint {
+    PublishedCheckpoint {
+        capture_role: crate::CaptureRole::Endpoint,
+        id: CheckpointId::new(id),
+        key: rig.key(tokens),
+        ancestors: Vec::new(),
+        bucket: [id as u8; 16],
+        chain_pages: (0..tokens / PT).map(|index| PageId(index as u32)).collect(),
+        tail_pages: (tokens / PT) as usize,
+        slot: StateSlotId(slot),
+        prefill_saved_ns: 0,
+    }
+}
+
+#[test]
+fn direct_gpu_put_temporary_refusal_retries_once_after_backoff_and_succeeds() {
+    for (reason, refusal_index) in [(PutRefusal::Budget, 3), (PutRefusal::Inflight, 4)] {
+        let mut rig = rig();
+        rig.store.enable_direct_gpu_put();
+        rig.ready(true);
+        let now = Instant::now();
+        rig.store.cascade.now = Some(now);
+        let (put_tx, put_rx) = std::sync::mpsc::channel();
+        rig.pool.lock().unwrap().put_tx = Some(put_tx);
+        let checkpoint = direct_checkpoint(&rig, 4 * PT, 1, 0);
+
+        assert_eq!(rig.store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
+        let first_id = put_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        // Another direct put stays in flight through the first refusal.
+        let other = direct_checkpoint(&rig, 6 * PT, 2, 1);
+        assert_eq!(rig.store.store(&other).unwrap(), StoreOutcome::Queued);
+        let other_id = put_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        rig.end(first_id, PutOutcome::Refused(reason));
+        let mut events = Vec::new();
+        rig.store.poll(&mut events).unwrap();
+        assert!(
+            events.is_empty(),
+            "temporary {reason:?} refusal must not report terminal failure"
+        );
+        let stats = rig.store.stats();
+        assert_eq!(stats.outbound_in_flight, 2, "pending retry still owns a GPU source");
+        assert_eq!(stats.store_failed, 0);
+        assert_eq!(stats.refusal_drops[refusal_index], 0);
+        assert_eq!(
+            rig.store.store(&checkpoint).unwrap(),
+            StoreOutcome::Retry(StoreReason::Inflight)
+        );
+
+        // The retry waits for the 50 ms backoff, then resubmits the same GPU source.
+        rig.store.cascade.now = Some(now + Duration::from_millis(49));
+        rig.store.poll(&mut events).unwrap();
+        assert!(put_rx.try_recv().is_err());
+        rig.store.cascade.now = Some(now + Duration::from_millis(50));
+        rig.store.poll(&mut events).unwrap();
+        let retry_id = put_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_ne!(retry_id, first_id);
+        {
+            let pool = rig.pool.lock().unwrap();
+            let (_, request) = pool.puts.last().unwrap();
+            assert_eq!(request.key, checkpoint.key);
+            assert_eq!(request.chain_pages, 4);
+            assert_eq!(request.tail_pages, 4);
+            assert!(matches!(
+                &request.source,
+                PutSource::Gpu { pages, slot }
+                    if pages == &checkpoint.chain_pages && *slot == checkpoint.slot
+            ));
+        }
+        rig.end(other_id, stored());
+        rig.store.poll(&mut events).unwrap();
+        events.clear();
+        rig.end(retry_id, stored());
+        rig.store.poll(&mut events).unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [StoreEvent::Stored { checkpoint: id, key, result: Ok(_) }]
+                if *id == checkpoint.id && *key == checkpoint.key
+        ));
+        let stats = rig.store.stats();
+        assert_eq!(stats.outbound_in_flight, 0);
+        assert_eq!(stats.store_failed, 0);
+        assert_eq!(stats.refusal_drops[refusal_index], 0);
+        assert_eq!(stats.stored, 2);
+    }
+}
+
+#[test]
+fn direct_gpu_put_exhausted_temporary_refusal_and_permanent_refusals_are_terminal() {
+    for (reason, refusal_index) in [(PutRefusal::Budget, 3), (PutRefusal::Inflight, 4)] {
+        let mut rig = rig();
+        rig.store.enable_direct_gpu_put();
+        rig.ready(true);
+        let now = Instant::now();
+        rig.store.cascade.now = Some(now);
+        let (put_tx, put_rx) = std::sync::mpsc::channel();
+        rig.pool.lock().unwrap().put_tx = Some(put_tx);
+        let checkpoint = direct_checkpoint(&rig, 4 * PT, 3, 2);
+        assert_eq!(rig.store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
+        let first_id = put_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        rig.end(first_id, PutOutcome::Refused(reason));
+        let mut events = Vec::new();
+        rig.store.poll(&mut events).unwrap();
+        assert!(events.is_empty());
+        rig.store.cascade.now = Some(now + Duration::from_millis(50));
+        rig.store.poll(&mut events).unwrap();
+        let retry_id = put_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        rig.end(retry_id, PutOutcome::Refused(reason));
+        rig.store.poll(&mut events).unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [StoreEvent::Stored { key, result: Err(_), .. }] if *key == checkpoint.key
+        ));
+        let stats = rig.store.stats();
+        assert_eq!(stats.outbound_in_flight, 0);
+        assert_eq!(stats.store_failed, 1);
+        assert_eq!(stats.refusal_drops[refusal_index], 1);
+        assert!(rig.store.direct_put_keys.is_empty());
+        // No third attempt even after time advances.
+        rig.store.cascade.now = Some(now + Duration::from_millis(200));
+        rig.store.poll(&mut events).unwrap();
+        assert!(put_rx.try_recv().is_err());
+    }
+
+    for (reason, refusal_index) in [
+        (PutRefusal::Invalid, 0),
+        (PutRefusal::Unlinked, 1),
+        (PutRefusal::Oversize, 2),
+    ] {
+        let mut rig = rig();
+        rig.store.enable_direct_gpu_put();
+        rig.ready(true);
+        let now = Instant::now();
+        rig.store.cascade.now = Some(now);
+        let (put_tx, put_rx) = std::sync::mpsc::channel();
+        rig.pool.lock().unwrap().put_tx = Some(put_tx);
+        let checkpoint = direct_checkpoint(&rig, 4 * PT, 4, 3);
+        assert_eq!(rig.store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
+        let id = put_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        rig.end(id, PutOutcome::Refused(reason));
+        let mut events = Vec::new();
+        rig.store.poll(&mut events).unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [StoreEvent::Stored { key, result: Err(_), .. }] if *key == checkpoint.key
+        ));
+        let stats = rig.store.stats();
+        assert_eq!(stats.store_failed, 1);
+        assert_eq!(stats.refusal_drops[refusal_index], 1);
+        rig.store.cascade.now = Some(now + Duration::from_millis(200));
+        rig.store.poll(&mut events).unwrap();
+        assert!(put_rx.try_recv().is_err(), "{reason:?} must not retry");
+    }
+}

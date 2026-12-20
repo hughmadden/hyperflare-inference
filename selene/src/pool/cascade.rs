@@ -338,6 +338,11 @@ impl Cascade {
         Instant::now()
     }
 
+    /// Shared clock for direct-put retry backoff, honoring the test seam above.
+    pub(crate) fn current_time(&self) -> Instant {
+        self.now()
+    }
+
     pub(crate) fn progress(&mut self) {
         self.retry_after = self.now().max(self.refused_until);
     }
