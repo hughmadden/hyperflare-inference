@@ -358,6 +358,11 @@ impl CompositeStore {
         self.outbound.contains_key(key)
     }
 
+    /// Bound delegated NVMe restore I/O with the same deadline as the disk tier.
+    pub fn set_restore_timeout(&mut self, timeout: Duration) {
+        self.disk.set_restore_timeout(timeout);
+    }
+
     /// Records whose restore has not completed.
     pub fn inbound_records(&self) -> usize {
         self.inbound.len()
@@ -2831,6 +2836,21 @@ impl HostStore for CompositeStore {
             }
         }
         self.transport_events = transport_events;
+        // Delegated disk restores live in the disk tier's inbound/fencing maps;
+        // expire them on the same poll cadence as a standalone DiskStore so the
+        // composite path cannot bypass the per-I/O deadline.
+        let before_expire = self.disk.stats();
+        self.disk.expire_timed_out_inbounds(events);
+        let after_expire = self.disk.stats();
+        self.stats.fetched += after_expire.fetched - before_expire.fetched;
+        self.stats.fetch_failed += after_expire.fetch_failed - before_expire.fetch_failed;
+        self.stats.reused_tokens +=
+            after_expire.reused_tokens - before_expire.reused_tokens;
+        self.stats.bytes_in += after_expire.bytes_in - before_expire.bytes_in;
+        self.stats.progress = self
+            .stats
+            .progress
+            .saturating_add(after_expire.progress.saturating_sub(before_expire.progress));
         // Fetches attached to another fetch's reads advance as those copies complete.
         let waiting: Vec<PrefixKey> = self
             .inbound

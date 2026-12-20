@@ -375,6 +375,129 @@ impl PageCopier for SimulatedGpu {
     }
 }
 
+/// Wraps a copier so tests can hold inbound GPU uploads before they execute,
+/// then release them to simulate delayed DMA. Tracks every inbound submission
+/// and its original GPU page/state-slot identifiers so tests can prove a timed-out
+/// restore never submits a late upload after the store reported failure.
+pub struct HeldUploadCopier {
+    inner: crate::SharedCopier,
+    layout: Layout,
+    gate_open: std::sync::Arc<std::sync::Mutex<bool>>,
+    pending: Vec<Job>,
+    submissions: std::sync::Arc<
+        std::sync::Mutex<Vec<(crate::JobId, Vec<PageId>, Option<StateSlotId>)>>,
+    >,
+    executed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[derive(Clone)]
+pub struct HeldUploadHandles {
+    pub copier: crate::SharedCopier,
+    pub gate_open: std::sync::Arc<std::sync::Mutex<bool>>,
+    pub submissions: std::sync::Arc<
+        std::sync::Mutex<Vec<(crate::JobId, Vec<PageId>, Option<StateSlotId>)>>,
+    >,
+    pub executed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl HeldUploadCopier {
+    pub fn wrap(inner: crate::SharedCopier, geometry: &[CacheGeometry]) -> HeldUploadHandles {
+        let layout = Layout::new(geometry).expect("held upload copier layout");
+        let gate_open = std::sync::Arc::new(std::sync::Mutex::new(false));
+        let submissions = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let executed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let copier: crate::SharedCopier = std::sync::Arc::new(std::sync::Mutex::new(Self {
+            inner,
+            layout,
+            gate_open: gate_open.clone(),
+            pending: Vec::new(),
+            submissions: submissions.clone(),
+            executed: executed.clone(),
+        }));
+        HeldUploadHandles {
+            copier,
+            gate_open,
+            submissions,
+            executed,
+        }
+    }
+
+    fn execute(&mut self, job: Job) {
+        self.executed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .submit(job)
+            .expect("inner copier accepts released upload");
+    }
+}
+
+impl PageCopier for HeldUploadCopier {
+    fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    fn submit(&mut self, job: Job) -> Result<()> {
+        if job.direction == crate::Direction::In {
+            self.submissions.lock().unwrap().push((
+                job.id,
+                job.pages.iter().map(|(page, _)| *page).collect(),
+                job.row.as_ref().map(|(slot, _)| *slot),
+            ));
+            if !*self.gate_open.lock().unwrap() {
+                self.pending.push(job);
+                return Ok(());
+            }
+            self.execute(job);
+            return Ok(());
+        }
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .submit(job)
+    }
+
+    fn poll(&mut self, replies: &mut Vec<Reply>) {
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.poll(replies);
+        }
+        if *self.gate_open.lock().unwrap() && !self.pending.is_empty() {
+            let pending = std::mem::take(&mut self.pending);
+            for job in pending {
+                self.execute(job);
+            }
+            let mut released = Vec::new();
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .poll(&mut released);
+            replies.extend(released);
+        }
+    }
+
+    fn in_flight(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight()
+            + self.pending.len()
+    }
+
+    fn close(&mut self) -> Result<()> {
+        *self.gate_open.lock().unwrap() = true;
+        let pending = std::mem::take(&mut self.pending);
+        for job in pending {
+            self.execute(job);
+        }
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .close()
+    }
+}
+
 #[derive(Default)]
 pub struct Ids {
     count: u32,

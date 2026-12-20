@@ -4,6 +4,9 @@
  */
 
 use super::*;
+use crate::disk_store::{DiskTransport, FetchCancel, FetchSegment};
+use crate::testing::HeldUploadCopier;
+use std::sync::{Arc, Mutex};
 
 #[test]
 fn t020_composite_child_defers_while_parent_copy_in_flight_then_links_delta() {
@@ -169,4 +172,190 @@ fn t020_can_retry_slabs_uses_same_dram_only_plan_as_store() {
     store.close().unwrap();
     drop(store);
     fs::remove_dir_all(directory).unwrap();
+}
+
+
+struct CompositeGatedTransport {
+    inner: Staged,
+    gate: Arc<Mutex<bool>>,
+}
+
+impl DiskTransport for CompositeGatedTransport {
+    fn store(
+        &mut self,
+        id: JobId,
+        header: Header,
+        temporary: std::path::PathBuf,
+        path: std::path::PathBuf,
+        checkpoint: &PublishedCheckpoint,
+        detect: bool,
+    ) -> Result<()> {
+        self.inner
+            .store(id, header, temporary, path, checkpoint, detect)
+    }
+    fn store_empty(
+        &mut self,
+        id: JobId,
+        header: Header,
+        temporary: std::path::PathBuf,
+        path: std::path::PathBuf,
+    ) -> Result<()> {
+        self.inner.store_empty(id, header, temporary, path)
+    }
+    fn fetch(&mut self, id: JobId, plan: Vec<FetchSegment>, ticket: &InboundTicket) -> Result<()> {
+        self.inner.fetch(id, plan, ticket)
+    }
+    fn cancel_fetch(&mut self, id: JobId) -> Result<FetchCancel> {
+        self.inner.cancel_fetch(id)
+    }
+    fn truncate(&mut self, id: JobId, path: std::path::PathBuf, length: u64) -> Result<()> {
+        self.inner.truncate(id, path, length)
+    }
+    fn unlink(&mut self, id: JobId, path: std::path::PathBuf) -> Result<()> {
+        self.inner.unlink(id, path)
+    }
+    fn poll(&mut self, events: &mut Vec<TransportEvent>) -> Result<()> {
+        if *self.gate.lock().unwrap() {
+            self.inner.poll(events)
+        } else {
+            Ok(())
+        }
+    }
+    fn close(&mut self) -> Result<()> {
+        self.inner.close()
+    }
+    fn staged(&self) -> Option<&Staged> {
+        Some(&self.inner)
+    }
+    fn staged_mut(&mut self) -> Option<&mut Staged> {
+        Some(&mut self.inner)
+    }
+    fn codec_receive_profiles(&self) -> Vec<[u8; 32]> {
+        self.inner.codec_receive_profiles()
+    }
+    fn decode_counters(&self) -> Option<crate::codec_copy::DecodeCounters> {
+        self.inner.decode_counters()
+    }
+    fn take_shard_packed(&mut self, id: JobId) -> Option<crate::shared::packed::ShardPacked> {
+        self.inner.take_shard_packed(id)
+    }
+}
+
+#[test]
+fn t023_composite_delegated_restore_applies_deadline_and_cancels_before_upload() {
+    let Some(directory) = test_directory("composite", "campaign-t023-deadline") else {
+        return;
+    };
+    // Write one durable record through the normal composite memory->disk path.
+    let mut writer = composite(&directory, 8, 2, 1 << 30);
+    let full = history(128);
+    let mut ids = Ids::new();
+    let cp = checkpoint(
+        &mut ids,
+        &full,
+        128,
+        None,
+        pages(0..2),
+        2,
+        StateSlotId(1),
+    );
+    let _ = written(&mut writer, &cp, None, 1);
+    writer.close().unwrap();
+    drop(writer);
+
+    // Reopen with zero warm retention so the chain delegates to DiskStore.fetch.
+    let geometry = geometry();
+    let layout = Layout::new(&geometry).unwrap();
+    let intake = crate::offload::intake_slots(&layout, 1);
+    let pool = SlabPool::new(PAGE_RECORD, intake, intake).unwrap();
+    let (inner, _gpu) = crate::testing::SimulatedGpu::shared_mapped(&geometry).unwrap();
+    let held = HeldUploadCopier::wrap(inner, &geometry);
+    let gate = Arc::new(Mutex::new(false));
+    let staged = Staged::new(
+        Some(pool.clone()),
+        held.copier.clone(),
+        crate::disk::DiskThread::start("campaign-t023-composite").unwrap(),
+    );
+    let transport = CompositeGatedTransport {
+        inner: staged,
+        gate: gate.clone(),
+    };
+    let directory_lock = crate::testing::directory_lock(&directory).unwrap();
+    let scanned = crate::record::scan(
+        &directory_lock,
+        &IDENTITY,
+        &FINGERPRINT,
+        geometry[0].page_tokens,
+        &crate::record::rank_sizes(&geometry),
+    )
+    .unwrap();
+    let mut disk = DiskStore::new(
+        directory_lock,
+        IDENTITY,
+        FINGERPRINT,
+        1 << 30,
+        geometry.clone(),
+        scanned,
+        Box::new(transport),
+    )
+    .unwrap();
+    disk.set_restore_timeout(Duration::from_nanos(1));
+    let memory = MemoryStore::new_flat(
+        IDENTITY,
+        pool,
+        StoppedCopier::shared(&geometry).unwrap(),
+    )
+    .unwrap();
+    let mut store = CompositeStore::new(memory, disk).unwrap();
+
+    let hit = store.lookup(&full, 0, u64::MAX).unwrap();
+    assert!(
+        !store.retains_chain(&hit.chain),
+        "zero warm retention must delegate the restore to DiskStore.fetch"
+    );
+    store
+        .fetch(
+            hit.clone(),
+            InboundTicket {
+                key: hit.key,
+                pages: pages(200..200 + hit.pages as u32),
+                slot: StateSlotId(3),
+            },
+        )
+        .unwrap();
+    let mut events = Vec::new();
+    store.poll(&mut events).unwrap();
+    assert!(
+        matches!(
+            events.as_slice(),
+            [StoreEvent::Fetched { key, result: Err(_) }] if *key == hit.key
+        ),
+        "composite delegated restore must hit the disk deadline: {events:?}"
+    );
+    assert!(
+        held.submissions.lock().unwrap().is_empty(),
+        "composite timeout must cancel before any GPU upload is submitted"
+    );
+
+    *gate.lock().unwrap() = true;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while store.disk.index().node(&hit.key).is_some_and(|n| n.pins() != 0) {
+        assert!(Instant::now() < deadline);
+        let mut drain = Vec::new();
+        store.poll(&mut drain).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        held.submissions.lock().unwrap().is_empty(),
+        "composite cancelled restore submitted a late GPU upload: {:?}",
+        *held.submissions.lock().unwrap()
+    );
+    assert_eq!(
+        held.executed.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+
+    store.close().unwrap();
+    drop(store);
+    let _ = fs::remove_dir_all(directory);
 }

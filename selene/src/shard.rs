@@ -1160,6 +1160,14 @@ impl DiskTransport for Sharded {
         Ok(())
     }
 
+    fn cancel_fetch(&mut self, id: JobId) -> Result<crate::disk_store::FetchCancel> {
+        // Fence the local staged upload, but peer ranks may still execute the
+        // mirrored fetch command; retain GPU ticket resources until the shard
+        // job completes and reports its Fetched event.
+        let _ = self.local.cancel_fetch(id);
+        Ok(crate::disk_store::FetchCancel::Pending)
+    }
+
     fn fetch(&mut self, id: JobId, plan: Vec<FetchSegment>, ticket: &InboundTicket) -> Result<()> {
         self.accept()?;
         let mut writer = Writer::new(FETCH);
