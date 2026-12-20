@@ -632,6 +632,10 @@ fn t021_predecessor_cancellation_delayed_ack_frees_root_for_full_capacity_restor
     let incoming_h = history(5 * PT, 731);
     let incoming = published(&incoming_h, 5 * PT, None, 200, 200);
     assert_eq!(layout.record_slots(5, true), 6);
+    assert!(
+        store.can_retry_slabs(&incoming),
+        "scheduler predicate must accept the deferred publication before the first cancellation"
+    );
     assert_eq!(store.store(&incoming).unwrap(), StoreOutcome::Retry(StoreReason::Slabs));
     assert!(store.index().contains(&root.key));
     assert_eq!(
@@ -748,6 +752,253 @@ fn t021_predecessor_cancellation_delayed_ack_frees_root_for_full_capacity_restor
     assert!(!store.index().contains(&root.key), "root must be evicted under full demand");
     assert!(!store.index().contains(&mid.key));
     assert!(!store.index().contains(&leaf.key));
+    let _ = store.poll(&mut Vec::new());
+    let _ = store.close();
+}
+
+#[test]
+fn t021_deferred_full_capacity_publication_retries_single_pin_descendant_handoff() {
+    use crate::pool::cascade::Cascade;
+    use crate::pool::{
+        Announcer, HostPin, IndexEntry, LookupTicket, PoolEvent, PoolFetch, PoolPort, PutOutcome,
+        PutRequest, Tier,
+    };
+    use crate::testing::SimulatedGpu;
+    use crate::{ExportChain, ExportId, ExportRefusal};
+    use std::collections::HashMap;
+
+    struct DelayedPredecessorPool {
+        next_id: u64,
+        pending: HashMap<u64, PutRequest>,
+        submitted: Vec<(u64, PrefixKey)>,
+        cancelled: Vec<u64>,
+    }
+    impl PoolPort for DelayedPredecessorPool {
+        fn begin_lookup(&self, _: &dyn crate::History, _: u64) -> LookupTicket {
+            unreachable!()
+        }
+        fn fetch(&mut self, _: PoolFetch) -> Result<u64> {
+            unreachable!()
+        }
+        fn poll(&mut self, _: &mut Vec<PoolEvent>) -> Result<()> {
+            Ok(())
+        }
+        fn saved(&self, _: IndexEntry) {}
+        fn evicted(&self, _: PrefixKey, _: Tier, _: Option<IndexEntry>) {}
+        fn evictions_lost(&self) {}
+        fn put(&mut self, request: PutRequest) -> Result<u64> {
+            self.next_id += 1;
+            let id = self.next_id;
+            self.submitted.push((id, request.key));
+            self.pending.insert(id, request);
+            Ok(id)
+        }
+        fn cancel_put(&mut self, id: u64) {
+            // Delayed acknowledgement: cancellation is requested but the put
+            // keeps its export pin until the terminal outcome is delivered.
+            self.cancelled.push(id);
+        }
+        fn announcer(&self) -> Announcer {
+            unreachable!()
+        }
+        fn host_pinned(&mut self, _: ExportId, _: Box<dyn HostPin>) {}
+        fn export_pinned(&mut self, _: ExportId, _: ExportChain) {}
+        fn export_refused(&mut self, _: ExportId, _: ExportRefusal) {}
+        fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn ready(&self) -> bool {
+            true
+        }
+    }
+
+    let geom = [geometry(PT, &[("kv", PAGE)], ROW)];
+    let layout = Layout::new(&geom).unwrap();
+    let intake = crate::offload::intake_slots(&layout, 1);
+    let pool = crate::slab::SlabPool::new(PAGE, 6 + intake, intake).unwrap();
+    let (transfers, gpu) = SimulatedGpu::shared_mapped(&geom).unwrap();
+    let mut store = MemoryStore::new(IDENTITY, pool, transfers).unwrap();
+    let announcer = Announcer::new(Arc::new(tokio::sync::Notify::new()));
+    store.announce_records(announcer).unwrap();
+    store.core.set_spill(true);
+    for page in 0..4u32 {
+        gpu.pages.lock().unwrap().insert(page, vec![page as u8 + 1; PAGE as usize]);
+        gpu.rows.lock().unwrap().insert(page + 1, vec![page as u8 + 2; ROW as usize]);
+    }
+    let chain = history(4 * PT, 740);
+    let root = published(&chain, PT, None, 0, 1);
+    let child = published(&chain, 4 * PT, Some(PT), 0, 2);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for cp in [&root, &child] {
+        assert_eq!(store.store(cp).unwrap(), StoreOutcome::Queued);
+        while store.announced_sums(&cp.key).is_none() {
+            assert!(Instant::now() < deadline, "record was not announced");
+            store.poll(&mut Vec::new()).unwrap();
+            std::thread::yield_now();
+        }
+    }
+    assert_eq!(layout.record_slots(1, true), 2);
+    assert_eq!(layout.record_slots(3, true), 4);
+    assert_eq!(store.index()[&root.key].location.slots(), 2);
+    assert_eq!(store.index()[&child.key].location.slots(), 4);
+
+    // The full-capacity publication was already deferred by an earlier
+    // admission attempt. Both resident records are temporarily pinned so the
+    // deferral does not evict them before the handoff arrangement forms.
+    let incoming_h = history(5 * PT, 741);
+    let incoming = published(&incoming_h, 5 * PT, None, 200, 200);
+    assert_eq!(layout.record_slots(5, true), 6);
+    store.core.pin_record(&root.key).unwrap();
+    store.core.pin_record(&child.key).unwrap();
+    assert_eq!(store.store(&incoming).unwrap(), StoreOutcome::Retry(StoreReason::Slabs));
+    store.core.unpin_record(&root.key).unwrap();
+    store.core.unpin_record(&child.key).unwrap();
+    assert_eq!(store.index()[&root.key].pins(), 0);
+    assert_eq!(store.index()[&child.key].pins(), 0);
+
+    // The child retirement holds the four-slot child once while the cascade
+    // exports the two-slot predecessor root, leaving both records at one pin.
+    assert!(store.core.retire_for(1));
+    assert_eq!(store.core.held.len(), 1);
+    assert_eq!(store.index()[&child.key].pins(), 1);
+    let mut cascade = Cascade::new(&layout);
+    let mut manager = DelayedPredecessorPool {
+        next_id: 0,
+        pending: HashMap::new(),
+        submitted: Vec::new(),
+        cancelled: Vec::new(),
+    };
+    cascade.pump(&mut store, &mut manager);
+    let (put_id, put_key) = *manager.submitted.first().expect("predecessor put submitted");
+    assert_eq!(put_key, root.key);
+    assert!(store.core.handed_off.contains(&child.key));
+    assert_eq!(
+        store.index()[&root.key].pins(),
+        1,
+        "predecessor export pin is independent of the child hold"
+    );
+    assert_eq!(
+        store.index()[&child.key].pins(),
+        1,
+        "the handed-off child carries only its local retirement hold"
+    );
+    assert_eq!(
+        store.core.fallback_removable_slots(),
+        4,
+        "the export-pinned predecessor root is excluded from local removable slots"
+    );
+
+    // The six-slot publication is already deferred, so the scheduler must
+    // accept its retry before the first cancellation can be initiated.
+    assert!(
+        store.can_retry_slabs(&incoming),
+        "revoking the single-pin child handoff can cancel the independently pinned predecessor"
+    );
+    assert_eq!(store.store(&incoming).unwrap(), StoreOutcome::Retry(StoreReason::Slabs));
+    assert!(store.index().contains(&root.key));
+    assert_eq!(
+        store.index()[&root.key].pins(),
+        1,
+        "active predecessor export pin still holds the root before cancellation"
+    );
+    assert!(!store.index().contains(&child.key), "abandoned child hold is locally evictable");
+    cascade.pump(&mut store, &mut manager);
+    assert_eq!(manager.cancelled, vec![put_id]);
+    assert!(manager.pending.contains_key(&put_id), "cancel acknowledgement delayed");
+    assert_eq!(
+        store.index()[&root.key].pins(),
+        1,
+        "delayed cancellation acknowledgement keeps the root export pin live"
+    );
+    assert_eq!(
+        store.store(&incoming).unwrap(),
+        StoreOutcome::Retry(StoreReason::Slabs),
+        "root capacity is unavailable until the delayed cancellation pin is released"
+    );
+    assert!(store.index().contains(&root.key));
+
+    // Deliver the delayed terminal cancellation; its discard is keyed by put
+    // identity and the root pin is released. The child was already reclaimed
+    // when its locally revocable hold was abandoned, leaving the root alone.
+    let request = manager.pending.remove(&put_id).unwrap();
+    drop(request);
+    assert!(cascade.ended(&mut store, put_id, &PutOutcome::Cancelled));
+    assert_eq!(cascade.in_progress(), 0);
+    let _ = store.poll(&mut Vec::new());
+    assert_eq!(store.index()[&root.key].pins(), 0);
+    assert!(store.core.held.is_empty());
+    assert!(store.core.spill, "spilling must stay enabled through admission");
+    assert!(store.index().contains(&root.key));
+    assert!(!store.index().contains(&child.key));
+
+    // The unpinned root is announced, unpersisted and spill-eligible, so the
+    // normal cascade pump can retire it again while the downstream manager
+    // stalls. The renewed hold pins all occupied local retention (2 of 6
+    // slots, below 80% of total capacity), which must still count as saturated.
+    assert!(store.core.retire_for(2), "root must be eligible for renewed retirement");
+    assert_eq!(store.core.held.len(), 1);
+    cascade.pump(&mut store, &mut manager);
+    let (renewed_id, renewed_key) = *manager
+        .submitted
+        .last()
+        .expect("renewed predecessor put submitted");
+    assert_ne!(renewed_id, put_id);
+    assert_eq!(renewed_key, root.key);
+    assert!(manager.pending.contains_key(&renewed_id), "renewed downstream stall");
+    assert!(store.core.handed_off.contains(&root.key));
+    assert_eq!(
+        store.index()[&root.key].pins(),
+        2,
+        "renewed hold plus active export pin"
+    );
+    assert!(
+        store.can_retry_slabs(&incoming),
+        "scheduler retry predicate must stay live across the renewed stall"
+    );
+    assert_eq!(
+        store.store(&incoming).unwrap(),
+        StoreOutcome::Retry(StoreReason::Slabs)
+    );
+    cascade.pump(&mut store, &mut manager);
+    assert_eq!(manager.cancelled, vec![put_id, renewed_id]);
+    assert!(manager.pending.contains_key(&renewed_id), "renewed cancel delayed");
+    assert_eq!(
+        store.index()[&root.key].pins(),
+        2,
+        "delayed renewed cancellation keeps the root export pin live"
+    );
+    assert_eq!(
+        store.store(&incoming).unwrap(),
+        StoreOutcome::Retry(StoreReason::Slabs),
+        "root capacity stays unavailable until the renewed delayed ack arrives"
+    );
+
+    // Deliver the delayed renewed cancellation acknowledgement. The failed put
+    // releases its hold and export pin and backs spilling off until the cascade
+    // pump marks the manager ready again.
+    let renewed_request = manager.pending.remove(&renewed_id).unwrap();
+    drop(renewed_request);
+    assert!(cascade.ended(&mut store, renewed_id, &PutOutcome::Cancelled));
+    assert_eq!(cascade.in_progress(), 0);
+    let _ = store.poll(&mut Vec::new());
+    assert_eq!(store.index()[&root.key].pins(), 0);
+    assert!(store.core.held.is_empty());
+    assert!(store.core.handed_off.is_empty());
+    assert!(!store.core.spill, "failed put backoff disables spill until the cascade is ready");
+
+    cascade.now = Some(Instant::now() + Duration::from_millis(100));
+    cascade.pump(&mut store, &mut manager);
+    assert!(store.core.spill, "cascade pump must re-enable spilling when ready");
+    assert!(store.can_retry_slabs(&incoming));
+    assert_eq!(
+        store.store(&incoming).unwrap(),
+        StoreOutcome::Queued,
+        "six-slot publication must queue with spilling enabled after renewed retirement"
+    );
+    assert!(store.core.spill, "spilling remains enabled on the queued success path");
+    assert!(store.index().contains(&incoming.key));
+    assert!(!store.index().contains(&root.key), "root must be evicted under full demand");
+    assert!(!store.index().contains(&child.key));
     let _ = store.poll(&mut Vec::new());
     let _ = store.close();
 }

@@ -2407,6 +2407,25 @@ impl Core {
         })
     }
 
+    /// True when a strict ancestor of `key` carries a pin that is independent
+    /// of the local retirement hold, such as a cascade predecessor export pin.
+    /// Revoking `key`'s local hold abandons its move so the cascade pump can
+    /// cancel the predecessor put that owns that pin.
+    fn has_independently_pinned_ancestor(&self, key: &PrefixKey) -> bool {
+        let mut cursor = self.index.node(key).and_then(|node| node.parent);
+        while let Some(ancestor_key) = cursor {
+            let Some(ancestor) = self.index.node(&ancestor_key) else {
+                return false;
+            };
+            let held_pins = u32::from(self.held.contains_key(&ancestor_key));
+            if ancestor.pins() > held_pins {
+                return true;
+            }
+            cursor = ancestor.parent;
+        }
+        false
+    }
+
     /// Slots the saturated cold-leaf fallback can actually peel from the index:
     /// every ready durable node that is unpinned (or a removable retirement
     /// hold) and whose children are also peeled. This accounts for ancestor
@@ -2528,10 +2547,20 @@ impl Core {
             // A handed-off hold whose export pin adds pins beyond its local hold
             // is not locally removable, but retrying lets `allocate_slots` request
             // cancellation of that put and make progress once it is acknowledged.
+            // A single-pin descendant hold is the same case when the cascade's
+            // export pin protects an ancestor predecessor: revoking the
+            // descendant locally abandons its move, and the next cascade pump
+            // cancels the predecessor put that pins the ancestor. Without that
+            // retry, the locally revocable hold never reaches
+            // `abandon_pending_retirement`.
             if self.handed_off.iter().any(|key| {
                 self.held.contains_key(key)
                     && self.index.node(key).is_some_and(|node| {
-                        node.ready && node.location.durable && node.pins() > 1
+                        node.ready
+                            && node.location.durable
+                            && (node.pins() > 1
+                                || (node.pins() == 1
+                                    && self.has_independently_pinned_ancestor(key)))
                     })
             }) {
                 return true;
