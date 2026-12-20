@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 const QUOTE: &str = "<|\"|>";
 const MAX_SCHEMA_DEPTH: usize = 128;
 const MAX_SCHEMA_WORK: usize = 32_768;
+const MAX_VALUE_WORK: usize = 65_536;
 const COMBINERS: [(&str, bool); 3] = [("allOf", true), ("anyOf", false), ("oneOf", false)];
 const OBJ_KEYS: [&str; 4] = [
     "properties",
@@ -539,12 +540,20 @@ enum Step {
     Item(Option<usize>),
 }
 
+#[derive(Clone)]
+struct ParsedSibling {
+    value: Value,
+    bare: Option<String>,
+}
+
 struct SchemaBudget<'a> {
     root: Option<&'a Value>,
     path: Vec<Step>,
     remaining: usize,
+    /// Shared work budget for container traversal across resolution and retries.
+    value_work: usize,
     /// Parsed fields of enclosing objects, keyed by schema path depth.
-    siblings: Vec<(usize, Map<String, Value>)>,
+    siblings: Vec<(usize, std::collections::BTreeMap<String, ParsedSibling>)>,
     /// True while checking a branch against sibling values, to avoid recursing.
     matching_siblings: bool,
     /// Set when budget/depth prevents a complete evaluation; readers fail open or keep
@@ -558,7 +567,7 @@ impl<'a> SchemaBudget<'a> {
         at: usize,
         is_tuple: &mut bool,
         depth: usize,
-        siblings: &[(usize, Map<String, Value>)],
+        siblings: &[(usize, std::collections::BTreeMap<String, ParsedSibling>)],
     ) -> Option<Constraint> {
         if self.remaining == 0 || depth >= MAX_SCHEMA_DEPTH {
             self.exhausted = true;
@@ -717,7 +726,7 @@ impl<'a> SchemaBudget<'a> {
         &mut self,
         branch: &'a Value,
         at: usize,
-        siblings: &[(usize, Map<String, Value>)],
+        siblings: &[(usize, std::collections::BTreeMap<String, ParsedSibling>)],
         branch_depth: usize,
     ) -> bool {
         if self.matching_siblings {
@@ -737,7 +746,7 @@ impl<'a> SchemaBudget<'a> {
         let old_matching = self.matching_siblings;
         self.matching_siblings = true;
         let mut compatible = true;
-        for (key, value) in parsed {
+        for (key, sibling) in parsed {
             if self.remaining == 0 {
                 self.exhausted = true;
                 compatible = true;
@@ -750,7 +759,35 @@ impl<'a> SchemaBudget<'a> {
             let mut is_tuple = false;
             match self.eval(branch, at, &mut is_tuple, branch_depth, siblings) {
                 Some(constraint) => {
-                    let permitted = constraint.permits_bounded(value, self);
+                    let mut permitted = constraint.permits_bounded(&sibling.value, self);
+                    if !permitted && !self.exhausted {
+                        if let Some(raw) = sibling.bare.as_deref() {
+                            // Only a still-uncoerced provisional sibling literal can
+                            // change type under this branch (for example numeric `1`
+                            // under a string schema). A sibling already narrowed by a
+                            // branch keeps its resolved type while checking alternatives.
+                            if bare_natural(raw) == sibling.value {
+                                // Probe on a copy so branch filtering cannot consume or
+                                // exhaust the shared parse budget for later properties.
+                                let mut probe = SchemaBudget {
+                                    root: self.root,
+                                    path: Vec::new(),
+                                    remaining: self.remaining,
+                                    value_work: self.value_work,
+                                    siblings: Vec::new(),
+                                    matching_siblings: true,
+                                    exhausted: false,
+                                };
+                                let coerced =
+                                    parse_bare_literal(raw, Some(&constraint), &mut probe);
+                                permitted = if probe.exhausted {
+                                    true
+                                } else {
+                                    constraint.permits_bounded(&coerced, &mut probe)
+                                };
+                            }
+                        }
+                    }
                     if !permitted {
                         compatible = false;
                         break;
@@ -846,18 +883,20 @@ fn quoted<'a>(text: &mut &'a str) -> Option<std::result::Result<&'a str, ParseEr
     })
 }
 
-fn value(
-    text: &mut &str,
-    cached_mask: Option<&Constraint>,
-    budget: &mut SchemaBudget<'_>,
-    depth: usize,
-) -> std::result::Result<Value, ParseError> {
+enum SyntaxValue {
+    Quoted(String),
+    Bare(String),
+    Array(Vec<SyntaxValue>),
+    Object(Vec<(String, SyntaxValue)>),
+}
+
+fn parse_syntax(text: &mut &str, depth: usize) -> std::result::Result<SyntaxValue, ParseError> {
     if depth > 128 {
         return Err("tool call arguments exceed the nesting bound".into());
     }
     *text = text.trim_start();
     if let Some(string) = quoted(text) {
-        return Ok(Value::String(string?.into()));
+        return Ok(SyntaxValue::Quoted(string?.into()));
     }
     let current = *text;
     let close = if let Some(rest) = current.strip_prefix('{') {
@@ -873,61 +912,38 @@ fn value(
         if raw.is_empty() {
             return Err("tool call argument is empty".into());
         }
-        return Ok(parse_bare_literal(raw, cached_mask, budget));
+        return Ok(SyntaxValue::Bare(raw.to_owned()));
     };
-    let mut items = Vec::new();
-    let sibling_depth = if close == '}' {
-        let level = budget.path.len();
-        budget.siblings.push((level, Map::new()));
-        Some(level)
-    } else {
-        None
-    };
-    let mut deferred: Vec<(String, String)> = Vec::new();
-    let uniform_mask = if close == ']' && !text.trim_start().starts_with(']') {
-        budget.path.push(Step::Item(None));
-        let mut is_tuple = false;
-        let mask = budget.constraint(&mut is_tuple);
-        if is_tuple && budget.remaining > 0 {
-            budget.path.pop();
-            None
-        } else {
-            Some(mask)
+    if close == ']' {
+        let mut items = Vec::new();
+        loop {
+            *text = text.trim_start();
+            if let Some(rest) = text.strip_prefix(']') {
+                *text = rest;
+                break;
+            }
+            if !items.is_empty() {
+                *text = text
+                    .strip_prefix(',')
+                    .ok_or("tool call arguments require comma separators")?
+                    .trim_start();
+            }
+            items.push(parse_syntax(text, depth + 1)?);
         }
-    } else {
-        None
-    };
+        return Ok(SyntaxValue::Array(items));
+    }
+    let mut entries = Vec::new();
     loop {
         *text = text.trim_start();
-        if let Some(rest) = text.strip_prefix(close) {
+        if let Some(rest) = text.strip_prefix('}') {
             *text = rest;
             break;
         }
-        let parsed_any = if close == ']' {
-            !items.is_empty()
-        } else {
-            budget
-                .siblings
-                .last()
-                .is_some_and(|(_, fields)| !fields.is_empty())
-        };
-        if parsed_any {
+        if !entries.is_empty() {
             *text = text
                 .strip_prefix(',')
                 .ok_or("tool call arguments require comma separators")?
                 .trim_start();
-        }
-        if close == ']' {
-            let parsed = if let Some(cached) = uniform_mask.as_ref() {
-                value(text, Some(cached), budget, depth + 1)?
-            } else {
-                budget.path.push(Step::Item(Some(items.len())));
-                let parsed = value(text, None, budget, depth + 1)?;
-                budget.path.pop();
-                parsed
-            };
-            items.push(parsed);
-            continue;
         }
         let key = match quoted(text) {
             Some(key) => key?.to_owned(),
@@ -950,53 +966,152 @@ fn value(
         if key.is_empty() {
             return Err("tool call argument key is empty".into());
         }
-        budget.path.push(Step::Prop(key.clone()));
-        let before = *text;
-        let parsed = value(text, None, budget, depth + 1)?;
-        budget.path.pop();
-        let consumed = before.len().saturating_sub(text.len());
-        let raw = before[..consumed].trim();
-        if !raw.is_empty() && !raw.starts_with(QUOTE) {
-            deferred.push((key.clone(), raw.to_owned()));
-        }
-        if let Some((_, fields)) = budget.siblings.last_mut() {
-            fields.insert(key, parsed);
-        }
+        let child = parse_syntax(text, depth + 1)?;
+        entries.push((key, child));
     }
-    if uniform_mask.is_some() {
-        budget.path.pop();
+    Ok(SyntaxValue::Object(entries))
+}
+
+fn bare_natural(raw: &str) -> Value {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(value) if !value.is_object() && !value.is_array() => value,
+        _ => Value::String(raw.to_owned()),
     }
-    if let Some(level) = sibling_depth {
-        let (_, mut fields) = budget.siblings.pop().expect("object siblings");
-        // Re-resolve every non-quoted property once all siblings are known, including
-        // arrays and nested objects whose item/property schemas depend on a sibling
-        // discriminator. If the retry exhausts the remaining schema work, keep the
-        // already parsed value rather than replacing it with an unconstrained literal.
-        if budget.remaining > 0 && !budget.exhausted {
-            for (key, raw) in deferred {
-                if budget.remaining == 0 || budget.exhausted {
-                    break;
+}
+
+fn plain_syntax(node: &SyntaxValue) -> Value {
+    match node {
+        SyntaxValue::Quoted(text) => Value::String(text.clone()),
+        SyntaxValue::Bare(raw) => bare_natural(raw),
+        SyntaxValue::Array(items) => Value::Array(items.iter().map(plain_syntax).collect()),
+        SyntaxValue::Object(entries) => Value::Object(
+            entries
+                .iter()
+                .map(|(key, child)| (key.clone(), plain_syntax(child)))
+                .collect(),
+        ),
+    }
+}
+
+fn resolve_syntax(
+    node: &SyntaxValue,
+    cached_mask: Option<&Constraint>,
+    budget: &mut SchemaBudget<'_>,
+) -> Value {
+    if budget.value_work == 0 {
+        budget.exhausted = true;
+        return plain_syntax(node);
+    }
+    budget.value_work -= 1;
+    match node {
+        SyntaxValue::Quoted(text) => Value::String(text.clone()),
+        SyntaxValue::Bare(raw) => parse_bare_literal(raw, cached_mask, budget),
+        SyntaxValue::Array(items) => {
+            let uniform_mask = if !items.is_empty() {
+                budget.path.push(Step::Item(None));
+                let mut is_tuple = false;
+                let mask = budget.constraint(&mut is_tuple);
+                if is_tuple && budget.remaining > 0 {
+                    budget.path.pop();
+                    None
+                } else {
+                    Some(mask)
                 }
-                let Some(previous) = fields.remove(&key) else {
-                    continue;
+            } else {
+                None
+            };
+            let mut values = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                let parsed = if let Some(cached) = uniform_mask.as_ref() {
+                    resolve_syntax(item, Some(cached), budget)
+                } else {
+                    budget.path.push(Step::Item(Some(index)));
+                    let parsed = resolve_syntax(item, None, budget);
+                    budget.path.pop();
+                    parsed
                 };
-                budget.siblings.push((level, fields));
-                budget.path.push(Step::Prop(key.clone()));
-                let mut raw_text = raw.as_str();
-                let retry = value(&mut raw_text, None, budget, depth + 1);
-                budget.path.pop();
-                let (_, mut restored) = budget.siblings.pop().expect("object siblings");
-                let resolved = match retry {
-                    Ok(parsed) if raw_text.trim().is_empty() && !budget.exhausted => parsed,
-                    _ => previous,
-                };
-                restored.insert(key, resolved);
-                fields = restored;
+                values.push(parsed);
             }
+            if uniform_mask.is_some() {
+                budget.path.pop();
+            }
+            Value::Array(values)
         }
-        return Ok(Value::Object(fields));
+        SyntaxValue::Object(entries) => {
+            let level = budget.path.len();
+            budget
+                .siblings
+                .push((level, std::collections::BTreeMap::new()));
+            let mut deferred: Vec<(String, usize)> = Vec::new();
+            for (index, (key, child)) in entries.iter().enumerate() {
+                budget.path.push(Step::Prop(key.clone()));
+                let parsed = resolve_syntax(child, None, budget);
+                budget.path.pop();
+                if !matches!(child, SyntaxValue::Quoted(_)) {
+                    deferred.push((key.clone(), index));
+                }
+                let bare = match child {
+                    SyntaxValue::Bare(raw) => Some(raw.clone()),
+                    _ => None,
+                };
+                if let Some((_, fields)) = budget.siblings.last_mut() {
+                    fields.insert(
+                        key.clone(),
+                        ParsedSibling {
+                            value: parsed,
+                            bare,
+                        },
+                    );
+                }
+            }
+            let (_, mut fields) = budget.siblings.pop().expect("object siblings");
+            // A single-property object has no sibling context to change between its
+            // initial resolution and a retry, so never re-resolve its child subtree.
+            if entries.len() > 1
+                && budget.root.is_some()
+                && budget.value_work > 0
+                && !budget.exhausted
+                && !deferred.is_empty()
+            {
+                for (key, child_index) in deferred {
+                    if budget.value_work == 0 || budget.exhausted {
+                        break;
+                    }
+                    let Some(previous) = fields.remove(&key) else {
+                        continue;
+                    };
+                    budget.siblings.push((level, fields));
+                    budget.path.push(Step::Prop(key.clone()));
+                    let resolved = if budget.value_work > 0 && !budget.exhausted {
+                        resolve_syntax(&entries[child_index].1, None, budget)
+                    } else {
+                        previous.value.clone()
+                    };
+                    budget.path.pop();
+                    let (_, mut restored) = budget.siblings.pop().expect("object siblings");
+                    let resolved = if budget.exhausted {
+                        previous.value
+                    } else {
+                        resolved
+                    };
+                    restored.insert(
+                        key,
+                        ParsedSibling {
+                            value: resolved,
+                            bare: previous.bare,
+                        },
+                    );
+                    fields = restored;
+                }
+            }
+            Value::Object(
+                fields
+                    .into_iter()
+                    .map(|(key, sibling)| (key, sibling.value))
+                    .collect(),
+            )
+        }
     }
-    Ok(Value::Array(items))
 }
 
 pub struct GemmaCall;
@@ -1026,18 +1141,20 @@ impl GemmaCall {
             root: function.and_then(|function| function.get("parameters")),
             path: Vec::new(),
             remaining: MAX_SCHEMA_WORK,
+            value_work: MAX_VALUE_WORK,
             siblings: Vec::new(),
             matching_siblings: false,
             exhausted: false,
         };
-        let arguments = match value(&mut rest, None, &mut budget, 0) {
-            Ok(arguments) => arguments,
+        let syntax = match parse_syntax(&mut rest, 0) {
+            Ok(syntax) => syntax,
             Err(ParseError::UnterminatedQuote) => return Ok(Candidate::IncompleteValue),
             Err(ParseError::Other(error)) => return Err(error),
         };
         if !rest.trim().is_empty() {
             return Err("unexpected content after tool call arguments".into());
         }
+        let arguments = resolve_syntax(&syntax, None, &mut budget);
         Ok(Candidate::Complete(vec![(
             name.to_owned(),
             arguments.to_string(),
@@ -1802,6 +1919,109 @@ nested_exclusive:{v:1,kind:b}}",
         assert_eq!(arr.len(), n);
         assert_eq!(arr[0], json!("1"));
         assert_eq!(arr[n - 1], json!("1"));
+    }
+
+    #[test]
+    fn mutually_dependent_sibling_coercion_is_order_independent() {
+        let branches = json!([
+            {"type": "object", "required": ["kind", "x", "y"], "properties": {
+                "kind": {"const": "a"},
+                "x": {"type": "string"},
+                "y": {"type": "string"}
+            }},
+            {"type": "object", "required": ["kind", "x", "y"], "properties": {
+                "kind": {"const": "b"},
+                "x": {"type": "integer"},
+                "y": {"type": "integer"}
+            }}
+        ]);
+        let tools = [json!({"function": {"name": "mutual", "parameters": {
+            "type": "object", "properties": {
+                "one": {"oneOf": branches},
+                "any": {"anyOf": branches}
+            }
+        }}})];
+        for body in [
+            "call:mutual{one:{x:1,y:2,kind:a},any:{x:1,y:2,kind:a}}",
+            "call:mutual{one:{y:2,x:1,kind:a},any:{kind:a,y:2,x:1}}",
+            "call:mutual{one:{kind:a,x:1,y:2},any:{kind:a,x:1,y:2}}",
+        ] {
+            assert_eq!(
+                parse(body, &tools).unwrap().1,
+                json!({
+                    "one": {"kind": "a", "x": "1", "y": "2"},
+                    "any": {"kind": "a", "x": "1", "y": "2"}
+                }),
+                "{body}"
+            );
+        }
+        for body in [
+            "call:mutual{one:{x:1,y:2,kind:b},any:{x:1,y:2,kind:b}}",
+            "call:mutual{one:{kind:b,x:1,y:2},any:{kind:b,y:2,x:1}}",
+        ] {
+            assert_eq!(
+                parse(body, &tools).unwrap().1,
+                json!({
+                    "one": {"kind": "b", "x": 1, "y": 2},
+                    "any": {"kind": "b", "x": 1, "y": 2}
+                }),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_single_property_chains_keep_later_typed_siblings_resolved() {
+        const CHAIN_DEPTH: usize = 18;
+        let mut chain_schema = json!({"type": "string"});
+        for _ in 0..CHAIN_DEPTH {
+            chain_schema = json!({"type": "object", "properties": {"n": chain_schema}});
+        }
+        let tools = [json!({"function": {"name": "chain", "parameters": {
+            "type": "object", "properties": {
+                "chain": chain_schema,
+                "tail": {"type": "string"}
+            }
+        }}})];
+        let mut body = String::from("call:chain{chain:");
+        for _ in 0..CHAIN_DEPTH {
+            body.push_str("{n:");
+        }
+        body.push_str("123");
+        for _ in 0..CHAIN_DEPTH {
+            body.push('}');
+        }
+        body.push_str(",tail:456}");
+        let mut expected_chain = json!("123");
+        for _ in 0..CHAIN_DEPTH {
+            expected_chain = json!({"n": expected_chain});
+        }
+        assert_eq!(
+            parse(&body, &tools).unwrap().1,
+            json!({"chain": expected_chain, "tail": "456"})
+        );
+    }
+
+    #[test]
+    fn nested_quoted_leaf_chains_without_schema_are_balanced() {
+        const CHAIN_DEPTH: usize = 24;
+        let mut body = String::from("call:chain{chain:");
+        for _ in 0..CHAIN_DEPTH {
+            body.push_str("{n:");
+        }
+        body.push_str("<|\"|>leaf<|\"|>");
+        for _ in 0..CHAIN_DEPTH {
+            body.push('}');
+        }
+        body.push('}');
+        let mut expected_chain = json!("leaf");
+        for _ in 0..CHAIN_DEPTH {
+            expected_chain = json!({"n": expected_chain});
+        }
+        assert_eq!(
+            parse(&body, &[]).unwrap().1,
+            json!({"chain": expected_chain})
+        );
     }
 
     #[test]
