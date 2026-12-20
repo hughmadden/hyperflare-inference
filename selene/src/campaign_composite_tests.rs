@@ -459,3 +459,136 @@ fn t020_can_retry_slabs_old_exclusion_predicate_fails_new_shared_plan_succeeds()
     drop(store);
     fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn t023_composite_ram_fitting_nvme_restore_applies_deadline_and_releases_pins() {
+    let Some(directory) = test_directory("composite", "campaign-t023-ram-fitting") else {
+        return;
+    };
+    let mut writer = composite(&directory, 8, 2, 1 << 30);
+    let full = history(128);
+    let mut ids = Ids::new();
+    let cp = checkpoint(
+        &mut ids,
+        &full,
+        128,
+        None,
+        pages(0..2),
+        2,
+        StateSlotId(1),
+    );
+    let _ = written(&mut writer, &cp, None, 1);
+    writer.close().unwrap();
+    drop(writer);
+
+    let geom = geometry();
+    let layout = Layout::new(&geom).unwrap();
+    let intake = crate::offload::intake_slots(&layout, 1);
+    let record_slots = layout.record_slots(2, true);
+    let pool = SlabPool::new(
+        PAGE_RECORD,
+        record_slots + intake + 4,
+        intake,
+    )
+    .unwrap();
+    let (memory_inner, _gpu) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
+    let held_upload = HeldUploadCopier::wrap(memory_inner, &geom);
+    let memory = MemoryStore::new_flat(
+        IDENTITY,
+        pool.clone(),
+        held_upload.copier.clone(),
+    )
+    .unwrap();
+    let gate = Arc::new(Mutex::new(false));
+    let staged = Staged::new(
+        Some(pool),
+        StoppedCopier::shared(&geom).unwrap(),
+        crate::disk::DiskThread::start("campaign-t023-composite-ram").unwrap(),
+    );
+    let transport = CompositeGatedTransport {
+        inner: staged,
+        gate: gate.clone(),
+    };
+    let directory_lock = crate::testing::directory_lock(&directory).unwrap();
+    let scanned = crate::record::scan(
+        &directory_lock,
+        &IDENTITY,
+        &FINGERPRINT,
+        geom[0].page_tokens,
+        &crate::record::rank_sizes(&geom),
+    )
+    .unwrap();
+    let disk = DiskStore::new(
+        directory_lock,
+        IDENTITY,
+        FINGERPRINT,
+        1 << 30,
+        geom,
+        scanned,
+        Box::new(transport),
+    )
+    .unwrap();
+    let mut store = CompositeStore::new(memory, disk).unwrap();
+    // Use a workable default until the fetch is in flight, then expire it.
+    store.set_restore_timeout(Duration::from_secs(30));
+
+    let hit = store.lookup(&full, 0, u64::MAX).unwrap();
+    assert!(
+        store.retains_chain(&hit.chain),
+        "RAM-fitting chain must use the composite NVMe-to-RAM path"
+    );
+    store
+        .fetch(
+            hit.clone(),
+            InboundTicket {
+                key: hit.key,
+                pages: pages(200..200 + hit.pages as u32),
+                slot: StateSlotId(3),
+            },
+        )
+        .unwrap();
+    assert_eq!(store.inbound_records(), 1);
+    let mut events = Vec::new();
+    store.poll(&mut events).unwrap();
+    assert!(events.is_empty());
+    assert_eq!(store.disk.index().node(&hit.key).unwrap().pins(), 1);
+
+    store.set_restore_timeout(Duration::from_nanos(1));
+    store.poll(&mut events).unwrap();
+    assert!(
+        events.is_empty(),
+        "timed-out RAM read must wait for staged reads to drain before freeing resources: {events:?}"
+    );
+    assert_eq!(store.inbound_records(), 1);
+    assert_eq!(store.disk.index().node(&hit.key).unwrap().pins(), 1);
+
+    *gate.lock().unwrap() = true;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while store.inbound_records() != 0 || store.disk_jobs() != 0 {
+        assert!(Instant::now() < deadline, "timed-out RAM restore did not settle");
+        let mut drain = Vec::new();
+        store.poll(&mut drain).unwrap();
+        events.extend(drain);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        matches!(events.as_slice(), [StoreEvent::Fetched { key, result: Err(error) }] if *key == hit.key && error.to_string().contains("timed out")),
+        "RAM-fitting NVMe restore must fail with the deadline error: {events:?}"
+    );
+    assert_eq!(store.stats().fetch_failed, 1);
+    assert_eq!(store.disk.index().node(&hit.key).unwrap().pins(), 0);
+    assert!(!store.memory.index().contains(&hit.key));
+    assert!(
+        held_upload.submissions.lock().unwrap().is_empty(),
+        "timed-out RAM read must not submit a GPU upload: {:?}",
+        *held_upload.submissions.lock().unwrap()
+    );
+    assert_eq!(
+        held_upload.executed.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+
+    store.close().unwrap();
+    drop(store);
+    let _ = fs::remove_dir_all(directory);
+}

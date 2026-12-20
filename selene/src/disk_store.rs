@@ -200,10 +200,12 @@ pub trait DiskTransport {
     ) -> Result<()>;
     /// Fence a fetch that timed out or was cancelled. Returns whether the
     /// transport can still write the ticket's GPU page ids/state slot and
-    /// whether any staged I/O remains. A transport with no GPU uploads (for
-    /// example the mock recorder) is fully cancelled by default.
+    /// whether any staged I/O remains. Implementations must explicitly report
+    /// when it is safe to release ticket resources; the default keeps the hold
+    /// (`Pending`) so a wrapper that forgets to forward cancellation can never
+    /// recreate a late-DMA overwrite.
     fn cancel_fetch(&mut self, _id: super::JobId) -> Result<FetchCancel> {
-        Ok(FetchCancel::Cancelled)
+        Ok(FetchCancel::Pending)
     }
     /// Drop the row segment of a committed record.
     fn truncate(&mut self, id: super::JobId, path: PathBuf, length: u64) -> Result<()>;
@@ -2071,6 +2073,13 @@ impl DiskTransport for Staged {
     }
 
     fn cancel_fetch(&mut self, id: super::JobId) -> Result<FetchCancel> {
+        if let Some(record) = self.host_inbound.get_mut(&id) {
+            if record.error.is_none() {
+                record.fail(invalid("host restore cancelled after deadline"));
+            }
+            self.pump_host_inbound(id);
+            return Ok(FetchCancel::Pending);
+        }
         Ok(self.device.cancel_fetch(id))
     }
 
@@ -2572,7 +2581,7 @@ impl DiskStore {
         self.restore_timeout = timeout;
     }
 
-    fn restore_timeout_error() -> crate::Error {
+    pub(crate) fn restore_timeout_error() -> crate::Error {
         crate::Error::caused_by(
             "disk restore timed out",
             std::io::Error::new(
@@ -5014,6 +5023,10 @@ mod tests {
     }
 
     impl DiskTransport for Recorder {
+        fn cancel_fetch(&mut self, _: JobId) -> Result<FetchCancel> {
+            // The recorder never starts real I/O, so cancellation is immediately fenced.
+            Ok(FetchCancel::Cancelled)
+        }
         fn store_empty(&mut self, id: JobId, header: Header, _: PathBuf, _: PathBuf) -> Result<()> {
             self.0.borrow_mut().calls.push(Call::Empty { id, header });
             Ok(())

@@ -33,7 +33,7 @@ use super::{
     HostHit, HostStore, INITIAL_STAGED_DISK_RATE, InboundTicket, JobId, PublishedCheckpoint,
     Retirement, Retiring, StoreEvent, StoreOutcome, StoreReason, StoreStats, Tier,
     copier::CLOSE_TIMEOUT,
-    disk_store::{DiskStore, Staged, TransportEvent},
+    disk_store::{DEFAULT_RESTORE_TIMEOUT, DiskStore, Staged, TransportEvent},
     geometry::invalid,
     index::Match,
     memory::MemoryStore,
@@ -76,6 +76,8 @@ struct FetchNode {
 struct Inbound {
     ticket: InboundTicket,
     chain: Match,
+    /// When the fetch started, bounding NVMe-to-RAM reads and uploads.
+    started: Instant,
     /// Tokens the restore saves over prefill.
     tokens: u64,
     nodes: Vec<FetchNode>,
@@ -153,6 +155,8 @@ pub struct CompositeStore {
     disk_outbound_rate: Rate,
     disk_inbound_rate: Rate,
     pub drain_on_shutdown: Duration,
+    /// Deadline for composite NVMe-to-RAM restores and delegated disk restores.
+    restore_timeout: Duration,
     /// Records whose memory copy landed, by key.
     parked: HashMap<PrefixKey, Parked>,
     /// Scratch reused across polls.
@@ -275,6 +279,7 @@ impl CompositeStore {
             disk_outbound_rate: Rate::new(INITIAL_STAGED_DISK_RATE),
             disk_inbound_rate: Rate::new(INITIAL_STAGED_DISK_RATE),
             drain_on_shutdown: Duration::ZERO,
+            restore_timeout: DEFAULT_RESTORE_TIMEOUT,
             parked: HashMap::new(),
             memory_events: Vec::new(),
             transport_events: Vec::new(),
@@ -358,8 +363,10 @@ impl CompositeStore {
         self.outbound.contains_key(key)
     }
 
-    /// Bound delegated NVMe restore I/O with the same deadline as the disk tier.
+    /// Bound composite NVMe-to-RAM restore I/O and delegated disk restores
+    /// with the same deadline as the disk tier.
     pub fn set_restore_timeout(&mut self, timeout: Duration) {
+        self.restore_timeout = timeout;
         self.disk.set_restore_timeout(timeout);
     }
 
@@ -2280,6 +2287,10 @@ impl CompositeStore {
             events.push(StoreEvent::Fetched { key, result });
             return;
         };
+        let result = match inbound.error.take() {
+            Some(error) => Err(error),
+            None => result,
+        };
         self.release(&mut inbound);
         match &result {
             Ok(bytes) => {
@@ -2381,6 +2392,41 @@ impl CompositeStore {
         writing < MAX_SPILLS && covered_slots < short && self.has_startable_spill()
     }
 
+    /// Fail composite NVMe-to-RAM restores past their deadline. Cancel any
+    /// staged host reads so no late read writes into memory slots after the
+    /// failure; keep pins until those reads drain and the transport reports
+    /// them, mirroring DiskStore's fence/quarantine contract.
+    fn expire_timed_out_inbounds(&mut self) {
+        if self.restore_timeout.is_zero() {
+            return;
+        }
+        let timed_out: Vec<PrefixKey> = self
+            .inbound
+            .iter()
+            .filter(|(_, inbound)| {
+                inbound.error.is_none()
+                    && inbound.used_disk
+                    && inbound.started.elapsed() >= self.restore_timeout
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        for fetch in timed_out {
+            let jobs: Vec<JobId> = self
+                .jobs
+                .iter()
+                .filter_map(|(&id, job)| match job {
+                    DiskJob::Read { fetch: owner, .. } if *owner == fetch => Some(id),
+                    _ => None,
+                })
+                .collect();
+            if let Some(inbound) = self.inbound.get_mut(&fetch) {
+                inbound.error = Some(DiskStore::restore_timeout_error());
+            }
+            for id in jobs {
+                let _ = self.disk.transport_mut().cancel_fetch(id);
+            }
+        }
+    }
 }
 
 impl HostStore for CompositeStore {
@@ -2722,6 +2768,7 @@ impl HostStore for CompositeStore {
             tokens: chain.consumed_tokens.saturating_sub(chain.resident_tokens),
             ticket,
             chain,
+            started: Instant::now(),
             nodes,
             disk_pinned: Vec::new(),
             reads: 0,
@@ -2808,6 +2855,9 @@ impl HostStore for CompositeStore {
                 self.disk.expire(key)?;
             }
         }
+        // Expire composite NVMe-to-RAM restores before polling the transport so
+        // cancellation events produced in this pass are observed deterministically.
+        self.expire_timed_out_inbounds();
         let mut memory_events = std::mem::take(&mut self.memory_events);
         self.memory.poll(&mut memory_events)?;
         for event in memory_events.drain(..) {
@@ -2877,6 +2927,17 @@ impl HostStore for CompositeStore {
             .map(|(key, _)| *key)
             .collect();
         for key in waiting {
+            self.settle(key, events);
+        }
+        let errored: Vec<PrefixKey> = self
+            .inbound
+            .iter()
+            .filter(|(_, inbound)| {
+                inbound.error.is_some() && inbound.reads == 0 && !inbound.uploading
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        for key in errored {
             self.settle(key, events);
         }
         self.drop_evicted_copies();

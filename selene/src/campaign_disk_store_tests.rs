@@ -465,3 +465,93 @@ fn t023_timeout_cancels_pending_disk_fetch_before_any_late_upload_is_submitted()
     drop(store);
     let _ = fs::remove_dir_all(directory);
 }
+
+
+#[test]
+fn t023_default_cancel_fetch_is_pending_and_holds_ticket_resources() {
+    // A wrapper that inherits DiskTransport's default cancel_fetch must never
+    // report Cancelled: the default is Pending, so timeout keeps GPU ticket
+    // resources and disk index pins owned instead of allowing a late overwrite.
+    struct HangingTransport;
+    impl DiskTransport for HangingTransport {
+        fn store(
+            &mut self,
+            _: JobId,
+            _: Header,
+            _: std::path::PathBuf,
+            _: std::path::PathBuf,
+            _: &PublishedCheckpoint,
+            _: bool,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn fetch(
+            &mut self,
+            _: JobId,
+            _: Vec<FetchSegment>,
+            _: &InboundTicket,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn truncate(&mut self, _: JobId, _: std::path::PathBuf, _: u64) -> Result<()> {
+            Ok(())
+        }
+        fn unlink(&mut self, _: JobId, _: std::path::PathBuf) -> Result<()> {
+            Ok(())
+        }
+        fn poll(&mut self, _: &mut Vec<TransportEvent>) -> Result<()> {
+            Ok(())
+        }
+        fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let geometry = geometry();
+    let Some(directory) = crate::testing::test_directory("disk", "t023-default-cancel") else {
+        return;
+    };
+    let full = history(128);
+    let root = header(&geometry, &full, 64, None);
+    let root_key = root.key;
+    let records = vec![scanned(&directory, root, 0, true)];
+    let mut store = DiskStore::new(
+        crate::testing::directory_lock(&directory).unwrap(),
+        IDENTITY,
+        FINGERPRINT,
+        1 << 30,
+        geometry,
+        records,
+        Box::new(HangingTransport),
+    )
+    .unwrap();
+    store.set_restore_timeout(Duration::from_nanos(1));
+
+    let hit = store.lookup(&full, 0, u64::MAX).unwrap();
+    store
+        .fetch(
+            hit.clone(),
+            InboundTicket {
+                key: hit.key,
+                pages: (10..10 + hit.pages as u32).map(PageId).collect(),
+                slot: StateSlotId(1),
+            },
+        )
+        .unwrap();
+    let mut events = Vec::new();
+    store.poll(&mut events).unwrap();
+    assert!(
+        events.is_empty(),
+        "default Pending cancellation must not release ticket resources: {events:?}"
+    );
+    assert_eq!(store.stats().inbound_in_flight, 1);
+    assert_eq!(store.index().node(&root_key).unwrap().pins(), 1);
+    assert_eq!(
+        DiskTransport::cancel_fetch(&mut HangingTransport, JobId(1)).unwrap(),
+        FetchCancel::Pending
+    );
+
+    store.close().unwrap();
+    drop(store);
+    let _ = fs::remove_dir_all(directory);
+}
