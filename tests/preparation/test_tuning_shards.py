@@ -1400,3 +1400,332 @@ def test_agree_selections_rejects_cross_alias_disagreement(tmp_path):
         tmp_path,
         "gloo_agree_cross_alias_disagreement_store",
     )
+
+
+def _gloo_reconcile_partially_shared_aliased_uneven_tail_worker(rank, store_path, queue):
+    from datetime import timedelta
+    from itertools import permutations
+    import torch.distributed as dist
+
+    dist.init_process_group("gloo", init_method=f"file://{store_path}", rank=rank, world_size=3,
+                            timeout=timedelta(seconds=30))
+    try:
+        coordinator = CollectivePreparation(dist.group.WORLD)
+
+        def assert_agreement_rejects(entries, context):
+            try:
+                coordinator.agree_selections(entries)
+            except RuntimeError as exc:
+                assert "kernel selections differ" in str(exc), (context, str(exc))
+            else:
+                raise AssertionError(f"agree_selections must reject stale selections: {context}")
+
+        # L2ar5 partially-shared aliases: rank 0 carries a unique declaration for the
+        # shared names x/y while rank-local z is declaration-equivalent to x/y and shared
+        # only between ranks 1 and 2. Rank-zero shared-name precedence must govern every
+        # rank and alias, including initially stable stale (1, 2, 2) selections.
+        sizes = {0: 99, 1: 32, 2: 32}
+        scenarios = (
+            ("reviewer", (1, 2, 1)),
+            ("initially_stable", (1, 2, 2)),
+        )
+        shared_orders = {
+            0: tuple(permutations(("x", "y"))),
+            1: tuple(permutations(("x", "y", "z"))),
+            2: tuple(permutations(("x", "y", "z"))),
+        }
+        for scenario, initial_by_rank in scenarios:
+            for order0 in shared_orders[0]:
+                for order1 in shared_orders[1]:
+                    for order2 in shared_orders[2]:
+                        names = {0: order0, 1: order1, 2: order2}
+                        configs_by_rank = {
+                            0: {"x": initial_by_rank[0], "y": initial_by_rank[0]},
+                            1: {"x": initial_by_rank[1], "y": initial_by_rank[1], "z": initial_by_rank[1]},
+                            2: {"x": initial_by_rank[2], "y": initial_by_rank[2], "z": initial_by_rank[2]},
+                        }
+                        original = {name: configs_by_rank[rank][name] for name in names[rank]}
+                        reqs = {}
+                        for name in names[rank]:
+                            req = request(name, sizes[rank])
+                            _set_plan_config(req.plan, original[name])
+                            reqs[name] = req
+                        ordered = tuple(reqs[name] for name in names[rank])
+                        context = (
+                            f"rank {rank} scenario={scenario} orders=({order0},{order1},{order2})"
+                        )
+                        assert_agreement_rejects(
+                            _selection_entries(ordered), f"{context} pre-reconcile"
+                        )
+                        changes, changed = coordinator.reconcile_selections(ordered)
+                        assert changed is True, context
+                        # Metadata is published before callers adopt changes; stale rows
+                        # must fail agreement on every rank, including initially stable ones.
+                        assert_agreement_rejects(
+                            _selection_entries(ordered), f"{context} pre-adoption"
+                        )
+                        effective = _effective_after_b12x_alias_expansion(
+                            ordered, changes, changed, original
+                        )
+                        expected = {name: 1 for name in names[rank]}
+                        assert effective == expected, (
+                            f"{context}: effective={effective} expected={expected}"
+                        )
+                        for name in names[rank]:
+                            _set_plan_config(reqs[name].plan, effective[name])
+                        assert coordinator.reconcile_selections(ordered) == ({}, False), context
+                        coordinator.agree_selections(_selection_entries(ordered))
+        queue.put((rank, "ok"))
+    except BaseException as exc:
+        queue.put((rank, repr(exc)))
+        raise
+    finally:
+        dist.destroy_process_group()
+
+
+def test_reconcile_selections_preserves_name_fallback_for_partially_shared_aliases(tmp_path):
+    _run_gloo_workers(
+        _gloo_reconcile_partially_shared_aliased_uneven_tail_worker,
+        3,
+        tmp_path,
+        "gloo_reconcile_partially_shared_aliases_store",
+    )
+
+
+def _gloo_reconcile_rank_zero_declaration_precedence_worker(rank, store_path, queue):
+    from datetime import timedelta
+    import torch.distributed as dist
+
+    dist.init_process_group("gloo", init_method=f"file://{store_path}", rank=rank, world_size=3,
+                            timeout=timedelta(seconds=30))
+    try:
+        coordinator = CollectivePreparation(dist.group.WORLD)
+
+        def assert_agreement_rejects(entries, context):
+            try:
+                coordinator.agree_selections(entries)
+            except RuntimeError as exc:
+                assert "kernel selections differ" in str(exc), (context, str(exc))
+            else:
+                raise AssertionError(f"agree_selections must reject stale selections: {context}")
+
+        # L2ar5 rank-zero declaration precedence: all ranks carry the same shared
+        # declaration, rank zero names it z, and ranks 1/2 name it x. Canonical rank
+        # precedence must keep rank zero's configuration even though x is the later
+        # repeated name and its per-name selections agree with each other.
+        for rank_zero_name, other_name in (("z", "x"), ("a", "z")):
+            for initial_by_rank in ((1, 2, 2), (2, 1, 1)):
+                local_name = rank_zero_name if rank == 0 else other_name
+                req = request(local_name, 32)
+                _set_plan_config(req.plan, initial_by_rank[rank])
+                ordered = (req,)
+                context = (
+                    f"rank {rank} names=({rank_zero_name},{other_name}) "
+                    f"initial={initial_by_rank}"
+                )
+                changes, changed = coordinator.reconcile_selections(ordered)
+                assert changed is True, context
+                assert_agreement_rejects(
+                    _selection_entries(ordered), f"{context} pre-adoption"
+                )
+                effective = _effective_after_b12x_alias_expansion(
+                    ordered, changes, changed, {local_name: initial_by_rank[rank]}
+                )
+                assert effective == {local_name: initial_by_rank[0]}, (
+                    f"{context}: effective={effective}"
+                )
+                _set_plan_config(req.plan, effective[local_name])
+                assert coordinator.reconcile_selections(ordered) == ({}, False), context
+                coordinator.agree_selections(_selection_entries(ordered))
+        queue.put((rank, "ok"))
+    except BaseException as exc:
+        queue.put((rank, repr(exc)))
+        raise
+    finally:
+        dist.destroy_process_group()
+
+
+def test_reconcile_selections_preserves_rank_zero_declaration_precedence(tmp_path):
+    _run_gloo_workers(
+        _gloo_reconcile_rank_zero_declaration_precedence_worker,
+        3,
+        tmp_path,
+        "gloo_reconcile_rank_zero_declaration_precedence_store",
+    )
+
+
+def _gloo_agree_partially_shared_alias_disagreement_worker(rank, store_path, queue):
+    from datetime import timedelta
+    import torch.distributed as dist
+
+    dist.init_process_group("gloo", init_method=f"file://{store_path}", rank=rank, world_size=3,
+                            timeout=timedelta(seconds=30))
+    try:
+        coordinator = CollectivePreparation(dist.group.WORLD)
+        sizes = {0: 99, 1: 32, 2: 32}
+        names_by_rank = {
+            0: ("x",),
+            1: ("x", "z"),
+            2: ("x", "z"),
+        }
+        configs_by_rank = {
+            0: {"x": 1},
+            1: {"x": 1, "z": 2},
+            2: {"x": 1, "z": 2},
+        }
+        reqs = {}
+        for name in names_by_rank[rank]:
+            req = request(name, sizes[rank])
+            _set_plan_config(req.plan, configs_by_rank[rank][name])
+            reqs[name] = req
+        ordered = tuple(reqs[name] for name in names_by_rank[rank])
+        coordinator.reconcile_selections(ordered)
+        # Per-name agreement holds (x=1 on every rank; z=2 on ranks 1 and 2), but the
+        # partially shared declaration-equivalent aliases x/z disagree on ranks 1 and 2.
+        # Agreement must validate both checks instead of accepting the coherent-looking names.
+        entries = _selection_entries(ordered)
+        try:
+            coordinator.agree_selections(entries)
+        except RuntimeError as exc:
+            assert "kernel selections differ" in str(exc), str(exc)
+        else:
+            raise AssertionError(
+                "agree_selections must reject partially shared alias disagreement"
+            )
+        # Rank-local-only alias conflicts must also be rejected on their home rank even
+        # when every shared name agrees across ranks.
+        local_req = request("local_alias", 32)
+        other_req = request("shared_x", 32 if rank > 0 else 99)
+        _set_plan_config(local_req.plan, 1)
+        _set_plan_config(other_req.plan, 1)
+        rank_local = (local_req, other_req) if rank == 1 else (other_req,)
+        coordinator.reconcile_selections(rank_local)
+        if rank == 1:
+            conflicting = [
+                {"name": "local_alias", "component": local_req.plan.component_id,
+                 "config": other_req.plan.contract.config_payload(2).to_dict()},
+                {"name": "shared_x", "component": other_req.plan.component_id,
+                 "config": other_req.plan.contract.config_payload(1).to_dict()},
+            ]
+        else:
+            conflicting = [
+                {"name": "shared_x", "component": other_req.plan.component_id,
+                 "config": other_req.plan.contract.config_payload(1).to_dict()},
+            ]
+        try:
+            coordinator.agree_selections(conflicting)
+        except RuntimeError as exc:
+            assert "kernel selections differ" in str(exc), str(exc)
+        else:
+            raise AssertionError("agree_selections must reject rank-local alias disagreement")
+        queue.put((rank, "ok"))
+    except BaseException as exc:
+        queue.put((rank, repr(exc)))
+        raise
+    finally:
+        dist.destroy_process_group()
+
+
+def test_agree_selections_rejects_partially_shared_alias_disagreement(tmp_path):
+    _run_gloo_workers(
+        _gloo_agree_partially_shared_alias_disagreement_worker,
+        3,
+        tmp_path,
+        "gloo_agree_partially_shared_alias_disagreement_store",
+    )
+
+
+def _gloo_reconcile_asymmetric_alias_permutations_worker(rank, store_path, queue):
+    from datetime import timedelta
+    from itertools import permutations
+    import torch.distributed as dist
+
+    dist.init_process_group("gloo", init_method=f"file://{store_path}", rank=rank, world_size=3,
+                            timeout=timedelta(seconds=30))
+    try:
+        coordinator = CollectivePreparation(dist.group.WORLD)
+
+        def assert_agreement_rejects(entries, context):
+            try:
+                coordinator.agree_selections(entries)
+            except RuntimeError as exc:
+                assert "kernel selections differ" in str(exc), (context, str(exc))
+            else:
+                raise AssertionError(f"agree_selections must reject stale selections: {context}")
+
+        # L2ar4 asymmetric aliases with rank 1 adding rank-local z: exercise every
+        # per-rank request-order permutation for the reviewer, initially stable and
+        # forced-shared configurations.
+        scenarios = (
+            (
+                "reviewer",
+                {0: {"x": 1, "y": 1}, 1: {"x": 2, "y": 2, "z": 2}, 2: {"x": 1, "y": 1}},
+            ),
+            (
+                "initially_stable",
+                {0: {"x": 1, "y": 1}, 1: {"x": 2, "y": 2, "z": 2}, 2: {"x": 2, "y": 2}},
+            ),
+            (
+                "forced_shared",
+                {0: {"x": 1, "y": 1}, 1: {"x": 2, "y": 2, "z": 2}, 2: {"x": 3, "y": 2}},
+            ),
+        )
+        orders = {
+            0: tuple(permutations(("x", "y"))),
+            1: tuple(permutations(("x", "y", "z"))),
+            2: tuple(permutations(("x", "y"))),
+        }
+        sizes = {0: 99, 1: 32, 2: 32}
+        for scenario, rank_configs in scenarios:
+            for order0 in orders[0]:
+                for order1 in orders[1]:
+                    for order2 in orders[2]:
+                        names = {0: order0, 1: order1, 2: order2}
+                        original = {
+                            name: rank_configs[rank][name]
+                            for name in names[rank]
+                        }
+                        reqs = {}
+                        for name in names[rank]:
+                            req = request(name, sizes[rank])
+                            _set_plan_config(req.plan, original[name])
+                            reqs[name] = req
+                        ordered = tuple(reqs[name] for name in names[rank])
+                        context = (
+                            f"rank {rank} scenario={scenario} "
+                            f"orders=({order0},{order1},{order2})"
+                        )
+                        assert_agreement_rejects(
+                            _selection_entries(ordered), f"{context} pre-reconcile"
+                        )
+                        changes, changed = coordinator.reconcile_selections(ordered)
+                        assert changed is True, context
+                        assert_agreement_rejects(
+                            _selection_entries(ordered), f"{context} pre-adoption"
+                        )
+                        effective = _effective_after_b12x_alias_expansion(
+                            ordered, changes, changed, original
+                        )
+                        expected = {name: 1 for name in names[rank]}
+                        assert effective == expected, (
+                            f"{context}: effective={effective} expected={expected}"
+                        )
+                        for name in names[rank]:
+                            _set_plan_config(reqs[name].plan, effective[name])
+                        assert coordinator.reconcile_selections(ordered) == ({}, False), context
+                        coordinator.agree_selections(_selection_entries(ordered))
+        queue.put((rank, "ok"))
+    except BaseException as exc:
+        queue.put((rank, repr(exc)))
+        raise
+    finally:
+        dist.destroy_process_group()
+
+
+def test_reconcile_selections_preserves_name_fallback_for_asymmetric_alias_permutations(tmp_path):
+    _run_gloo_workers(
+        _gloo_reconcile_asymmetric_alias_permutations_worker,
+        3,
+        tmp_path,
+        "gloo_reconcile_asymmetric_alias_permutations_store",
+    )

@@ -7,6 +7,7 @@
 import json
 import pickle
 import struct
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
@@ -262,6 +263,26 @@ def _selected_plan_catalog(requests):
     return entries
 
 
+def _stable_declaration_text(value):
+    """Portable ordering key for declaration metadata across ranks and processes."""
+    if isinstance(value, Mapping):
+        return "{" + ",".join(
+            f"{json.dumps(str(key))}:{_stable_declaration_text(item)}"
+            for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
+        ) + "}"
+    if isinstance(value, (tuple, list)):
+        return "[" + ",".join(_stable_declaration_text(item) for item in value) + "]"
+    if isinstance(value, (set, frozenset)):
+        return "{" + ",".join(sorted(_stable_declaration_text(item) for item in value)) + "}"
+    if isinstance(value, str):
+        return json.dumps(value)
+    if value is None or isinstance(value, (bool, int, float)):
+        return repr(value)
+    if isinstance(value, bytes):
+        return "bytes:" + value.hex()
+    return f"{type(value).__name__}:{value!r}"
+
+
 class CollectivePreparation:
     """Authorize matching collective declarations and synchronize kernel entry.
 
@@ -413,7 +434,12 @@ class CollectivePreparation:
             cache.set_agreed_records(records[0])
 
     def agree_selections(self, selections):
-        """Fail before compilation when matching ranks selected different kernels."""
+        """Fail before compilation when matching ranks selected different kernels.
+
+        Per-name fallback, declaration-equivalent alias cohorts and rank-unique
+        declarations are checked independently, so partially shared aliases
+        cannot bypass validation by agreeing one name at a time.
+        """
         local = {item["name"]: (item["component"], json.dumps(item["config"], sort_keys=True))
                  for item in selections}
         gathered = [None] * len(self.ranks)
@@ -495,13 +521,16 @@ class CollectivePreparation:
     def reconcile_selections(self, requests):
         """Choose one actual configuration for matching requests or declarations across ranks.
 
-        Declaration-equivalent aliases are grouped exactly as b12x's preparation
-        session coalesces them, and those local alias groups are reconciled
-        together with cross-rank declaration cohorts. Each connected component
-        chooses one configuration deterministically from rank order and a stable
-        per-rank request order, so input request order cannot change the result.
-        Requests whose declaration is not shared across ranks still fall back to
-        rank-zero name reconciliation where the name spans multiple ranks.
+        Declaration-equivalent aliases are grouped as b12x's preparation session
+        coalesces them and reconciled with cross-rank declaration cohorts. Each
+        connected component chooses one configuration in canonical rank-first
+        order, independent of input request order. Shared-name fallback applies
+        only when every shared name in the component uses it; candidate targets
+        are then ordered by their canonical home record so rank zero keeps
+        precedence and a later rank-local or partially shared alias cannot
+        override an earlier target. Rotated declaration cohorts remain anchored
+        by shared declaration keys. Shared-plan bindings are checked for every
+        associated target before changes are returned.
         """
         self._divergent_decl_cohorts = {}
         self._decl_key_members = {}
@@ -570,7 +599,7 @@ class CollectivePreparation:
                 tuple(variant),
                 child_component,
                 request_component,
-                repr(decl_key),
+                _stable_declaration_text(decl_key),
             )
 
         records = []
@@ -614,6 +643,7 @@ class CollectivePreparation:
 
         chosen_decl = {}
         chosen_name = {}
+        chosen_name_order = {}
         chosen_name_home = {}
         name_decls = {}
         request_name_ranks = {}
@@ -621,6 +651,7 @@ class CollectivePreparation:
             chosen_decl.setdefault(record["decl_key"], (record["payload"], record["config"]))
             if record["name_key"] not in chosen_name:
                 chosen_name[record["name_key"]] = (record["payload"], record["config"])
+                chosen_name_order[record["name_key"]] = record["order"]
                 chosen_name_home[record["name_key"]] = record["rank_pos"]
             name_decls.setdefault(record["name_key"], set()).add(record["decl_key"])
             request_name_ranks.setdefault(record["name_key"][0], set()).add(record["rank_pos"])
@@ -666,24 +697,28 @@ class CollectivePreparation:
             ordered = sorted(indices, key=lambda index: records[index]["order"])
             component_names = {records[index]["name_key"] for index in ordered}
             shared_names = {name for name in component_names if name in common_name}
-            chosen_targets = {
-                name: chosen_name[name] for name in shared_names
-            }
-            # Ordinary uneven tails reconcile by rank-zero request name across every
-            # shared alias and declaration cohort, as long as all shared names use
-            # name fallback and their representatives agree on the selected payload.
-            # Rank-local aliases follow the shared target unless they share a request
-            # name across rotated child components or appear on the home rank of the
-            # selected names with a conflicting payload, which keeps declaration-
-            # equivalent rank-zero aliases declaration anchored. Rotated multi-name
-            # components (whose shared names include declaration-only cohorts) also
-            # remain declaration anchored.
-            if (
-                shared_names
-                and all(uses_chosen_name(name) for name in shared_names)
-                and len({target[0] for target in chosen_targets.values()}) == 1
-            ):
-                shared_payload = next(iter(chosen_targets.values()))[0]
+            # Ordinary uneven tails reconcile by shared request-name fallback, but
+            # every candidate target carries its canonical record order: a later name
+            # or rank-local alias can never override an earlier rank-zero declaration
+            # or shared-name target (for example a partially shared alias z that is
+            # declaration-equivalent to x/y and appears first on nonzero ranks).
+            # Rotated multi-name components (whose shared names include
+            # declaration-only cohorts) remain declaration anchored.
+            if shared_names and all(uses_chosen_name(name) for name in shared_names):
+                candidates = [
+                    (chosen_name_order[name], *chosen_name[name])
+                    for name in shared_names
+                ]
+                candidates.extend(
+                    (
+                        records[index]["order"],
+                        records[index]["payload"],
+                        records[index]["config"],
+                    )
+                    for index in ordered
+                )
+                candidates.sort(key=lambda item: item[0])
+                _, payload, config = candidates[0]
                 home_ranks = {chosen_name_home[name] for name in shared_names}
                 local_names = component_names - shared_names
                 local_conflict = any(
@@ -692,17 +727,13 @@ class CollectivePreparation:
                         records[index]["name_key"][0] in common_request_name
                         or (
                             records[index]["rank_pos"] in home_ranks
-                            and records[index]["payload"] != shared_payload
+                            and records[index]["payload"] != payload
                         )
                     )
                     for index in ordered
                 )
                 if not local_conflict:
-                    component_targets[root] = next(
-                        chosen_name[records[index]["name_key"]]
-                        for index in ordered
-                        if records[index]["name_key"] in shared_names
-                    )
+                    component_targets[root] = (payload, config)
                     component_name_fallback[root] = True
                     continue
             anchored = [
@@ -783,7 +814,7 @@ class CollectivePreparation:
                 req_key: (
                     tuple(sorted(
                         ((variant, child, decl) for variant, child, decl, _ in items),
-                        key=lambda item: (item[0], item[1], repr(item[2])),
+                        key=lambda item: (item[0], item[1], _stable_declaration_text(item[2])),
                     )),
                     all(fallback for *_, fallback in items),
                 )
