@@ -325,24 +325,86 @@ impl Constraint {
     fn local(obj: &Map<String, Value>) -> Self {
         Self::Leaf(Leaf::local(obj))
     }
-    fn mask(&self) -> u8 {
+    /// Traverse the constraint tree within the remaining schema work budget.
+    /// Each traversal is bounded by `budget.remaining` without consuming the shared
+    /// parse budget, because large arrays reuse one cached constraint per element.
+    /// Exhaustion fails open to all types so callers keep the parsed value.
+    fn mask_bounded(&self, budget: &mut SchemaBudget<'_>) -> u8 {
+        let mut work = budget.remaining;
+        let mut exhausted = false;
+        let mask = self.mask_work(&mut work, &mut exhausted);
+        if exhausted {
+            budget.exhausted = true;
+            TypeMask::ALL
+        } else {
+            mask
+        }
+    }
+    fn mask_work(&self, work: &mut usize, exhausted: &mut bool) -> u8 {
+        if *work == 0 {
+            *exhausted = true;
+            return TypeMask::ALL;
+        }
+        *work -= 1;
         match self {
             Self::Any => TypeMask::ALL,
             Self::Leaf(leaf) => leaf.mask,
-            Self::All(parts) => parts.iter().fold(TypeMask::ALL, |mask, part| mask & part.mask()),
-            Self::AnyOf(parts) | Self::OneOf(parts) => {
-                parts.iter().fold(0, |mask, part| mask | part.mask())
+            Self::All(parts) => {
+                let mut mask = TypeMask::ALL;
+                for part in parts {
+                    mask &= part.mask_work(work, exhausted);
+                    if *exhausted {
+                        return TypeMask::ALL;
+                    }
+                }
+                mask
             }
-            Self::Nullable(inner) => inner.mask() | TypeMask::NULL,
+            Self::AnyOf(parts) | Self::OneOf(parts) => {
+                let mut mask = 0;
+                for part in parts {
+                    mask |= part.mask_work(work, exhausted);
+                    if *exhausted {
+                        return TypeMask::ALL;
+                    }
+                }
+                mask
+            }
+            Self::Nullable(inner) => inner.mask_work(work, exhausted) | TypeMask::NULL,
         }
     }
-    fn is_any(&self) -> bool {
+    fn is_any_bounded(&self, budget: &mut SchemaBudget<'_>) -> bool {
+        let mut work = budget.remaining;
+        let mut exhausted = false;
+        let result = self.is_any_work(&mut work, &mut exhausted);
+        if exhausted {
+            budget.exhausted = true;
+            true
+        } else {
+            result
+        }
+    }
+    fn is_any_work(&self, work: &mut usize, exhausted: &mut bool) -> bool {
+        if *work == 0 {
+            *exhausted = true;
+            return true;
+        }
+        *work -= 1;
         match self {
             Self::Any => true,
             Self::Leaf(leaf) => leaf.is_any(),
-            Self::All(parts) | Self::AnyOf(parts) => parts.iter().all(Self::is_any),
+            Self::All(parts) | Self::AnyOf(parts) => {
+                for part in parts {
+                    if !part.is_any_work(work, exhausted) {
+                        return false;
+                    }
+                    if *exhausted {
+                        return true;
+                    }
+                }
+                true
+            }
             Self::OneOf(_) => false,
-            Self::Nullable(inner) => inner.is_any(),
+            Self::Nullable(inner) => inner.is_any_work(work, exhausted),
         }
     }
     fn with_implicit(self, obj: &Map<String, Value>) -> Self {
@@ -406,17 +468,66 @@ impl Constraint {
         }
         Self::OneOf(parts)
     }
-    fn permits(&self, value: &Value) -> bool {
+    fn permits_bounded(&self, value: &Value, budget: &mut SchemaBudget<'_>) -> bool {
+        let mut work = budget.remaining;
+        let mut exhausted = false;
+        let result = self.permits_work(value, &mut work, &mut exhausted);
+        if exhausted {
+            budget.exhausted = true;
+            true
+        } else {
+            result
+        }
+    }
+    fn permits_work(&self, value: &Value, work: &mut usize, exhausted: &mut bool) -> bool {
+        if *work == 0 {
+            *exhausted = true;
+            return true;
+        }
+        *work -= 1;
         match self {
             Self::Any => true,
             Self::Leaf(leaf) => leaf.permits(value),
-            Self::All(parts) => parts.iter().all(|part| part.permits(value)),
-            Self::AnyOf(parts) => parts.iter().any(|part| part.permits(value)),
+            Self::All(parts) => {
+                for part in parts {
+                    if !part.permits_work(value, work, exhausted) {
+                        return false;
+                    }
+                    if *exhausted {
+                        return true;
+                    }
+                }
+                true
+            }
+            Self::AnyOf(parts) => {
+                for part in parts {
+                    if part.permits_work(value, work, exhausted) {
+                        return true;
+                    }
+                    if *exhausted {
+                        return true;
+                    }
+                }
+                false
+            }
             Self::OneOf(parts) => {
-                parts.iter().filter(|part| part.permits(value)).count() == 1
+                let mut matches = 0;
+                for part in parts {
+                    if part.permits_work(value, work, exhausted) {
+                        matches += 1;
+                        if matches > 1 {
+                            return false;
+                        }
+                    }
+                    if *exhausted {
+                        return true;
+                    }
+                }
+                matches == 1
             }
             Self::Nullable(inner) => {
-                matches!(value, Value::Null) || inner.permits(value)
+                matches!(value, Value::Null)
+                    || inner.permits_work(value, work, exhausted)
             }
         }
     }
@@ -436,6 +547,9 @@ struct SchemaBudget<'a> {
     siblings: Vec<(usize, Map<String, Value>)>,
     /// True while checking a branch against sibling values, to avoid recursing.
     matching_siblings: bool,
+    /// Set when budget/depth prevents a complete evaluation; readers fail open or keep
+    /// previously resolved values rather than committing a truncated constraint.
+    exhausted: bool,
 }
 impl<'a> SchemaBudget<'a> {
     fn eval(
@@ -447,19 +561,20 @@ impl<'a> SchemaBudget<'a> {
         siblings: &[(usize, Map<String, Value>)],
     ) -> Option<Constraint> {
         if self.remaining == 0 || depth >= MAX_SCHEMA_DEPTH {
+            self.exhausted = true;
             return Some(Constraint::any());
         }
         self.remaining -= 1;
         let Value::Object(obj) = node else {
             return (*node != Value::Bool(false)).then(Constraint::any);
         };
-        let mut constraint = if let Some(step) = self.path.get(at) {
+        let mut constraint = if let Some(step) = self.path.get(at).cloned() {
             let local = Constraint::local(obj).with_implicit(obj);
-            let bit = match step {
+            let bit = match &step {
                 Step::Prop(_) => TypeMask::OBJ,
                 Step::Item(_) => TypeMask::ARR,
             };
-            if local.mask() & bit == 0 {
+            if local.mask_bounded(self) & bit == 0 {
                 return None;
             }
             let child = match step {
@@ -488,9 +603,9 @@ impl<'a> SchemaBudget<'a> {
                 Step::Item(Some(idx)) => obj
                     .get("prefixItems")
                     .and_then(Value::as_array)
-                    .and_then(|p| p.get(*idx))
+                    .and_then(|p| p.get(idx))
                     .or_else(|| match obj.get("items") {
-                        Some(Value::Array(t)) => t.get(*idx).or_else(|| obj.get("additionalItems")),
+                        Some(Value::Array(t)) => t.get(idx).or_else(|| obj.get("additionalItems")),
                         items => items,
                     }),
             };
@@ -534,6 +649,7 @@ impl<'a> SchemaBudget<'a> {
                 };
                 for index in 0..count {
                     if self.remaining == 0 {
+                        self.exhausted = true;
                         return Some(Constraint::any());
                     }
                     let b = if use_candidates {
@@ -545,6 +661,7 @@ impl<'a> SchemaBudget<'a> {
                         branches.push(branch);
                     }
                     if self.remaining == 0 {
+                        self.exhausted = true;
                         return Some(Constraint::any());
                     }
                 }
@@ -569,6 +686,7 @@ impl<'a> SchemaBudget<'a> {
                 };
                 let bm = self.eval(b, at, is_tuple, depth + 1, siblings);
                 if self.remaining == 0 {
+                    self.exhausted = true;
                     return Some(Constraint::any());
                 }
                 sub = match (all, sub, bm) {
@@ -579,7 +697,7 @@ impl<'a> SchemaBudget<'a> {
                 };
                 if (all && sub.is_none())
                     || (!all
-                        && sub.as_ref().is_some_and(Constraint::is_any)
+                        && sub.as_ref().is_some_and(|c| c.is_any_bounded(self))
                         && (*is_tuple || !matches!(self.path.last(), Some(Step::Item(None)))))
                 {
                     break;
@@ -605,6 +723,10 @@ impl<'a> SchemaBudget<'a> {
         if self.matching_siblings {
             return true;
         }
+        if self.remaining == 0 {
+            self.exhausted = true;
+            return true;
+        }
         let Some((_, parsed)) = siblings.iter().rev().find(|(level, _)| *level == at) else {
             return true;
         };
@@ -616,14 +738,31 @@ impl<'a> SchemaBudget<'a> {
         self.matching_siblings = true;
         let mut compatible = true;
         for (key, value) in parsed {
+            if self.remaining == 0 {
+                self.exhausted = true;
+                compatible = true;
+                break;
+            }
             let mut path = Vec::with_capacity(at + 1);
             path.extend_from_slice(&old_path[..at.min(old_path.len())]);
             path.push(Step::Prop(key.clone()));
             self.path = path;
             let mut is_tuple = false;
             match self.eval(branch, at, &mut is_tuple, branch_depth, siblings) {
-                Some(constraint) if constraint.permits(value) => {}
-                _ => {
+                Some(constraint) => {
+                    let permitted = constraint.permits_bounded(value, self);
+                    if !permitted {
+                        compatible = false;
+                        break;
+                    }
+                    if self.exhausted {
+                        break;
+                    }
+                }
+                None => {
+                    if self.exhausted {
+                        break;
+                    }
                     compatible = false;
                     break;
                 }
@@ -665,16 +804,16 @@ fn parse_bare_literal(
             &computed
         }
     };
-    let m = constraint.mask();
-    if constraint.is_any() || m & TypeMask::STR == 0 {
+    let m = constraint.mask_bounded(budget);
+    if constraint.is_any_bounded(budget) || m & TypeMask::STR == 0 {
         return v;
     }
     let string = Value::String(raw.into());
     if !v.is_string() {
-        if constraint.permits(&v) {
+        if constraint.permits_bounded(&v, budget) {
             return v;
         }
-        if constraint.permits(&string) {
+        if constraint.permits_bounded(&string, budget) {
             return string;
         }
         if m & TypeMask::from_value(&v) != 0 {
@@ -744,7 +883,7 @@ fn value(
     } else {
         None
     };
-    let mut deferred_bare: Vec<(String, String)> = Vec::new();
+    let mut deferred: Vec<(String, String)> = Vec::new();
     let uniform_mask = if close == ']' && !text.trim_start().starts_with(']') {
         budget.path.push(Step::Item(None));
         let mut is_tuple = false;
@@ -817,12 +956,8 @@ fn value(
         budget.path.pop();
         let consumed = before.len().saturating_sub(text.len());
         let raw = before[..consumed].trim();
-        if !raw.is_empty()
-            && !raw.starts_with('{')
-            && !raw.starts_with('[')
-            && !raw.starts_with(QUOTE)
-        {
-            deferred_bare.push((key.clone(), raw.to_owned()));
+        if !raw.is_empty() && !raw.starts_with(QUOTE) {
+            deferred.push((key.clone(), raw.to_owned()));
         }
         if let Some((_, fields)) = budget.siblings.last_mut() {
             fields.insert(key, parsed);
@@ -833,17 +968,31 @@ fn value(
     }
     if let Some(level) = sibling_depth {
         let (_, mut fields) = budget.siblings.pop().expect("object siblings");
-        // Re-resolve bare scalar fields once every sibling is known, so sibling branch
-        // context applies regardless of field order in the incoming call.
-        for (key, raw) in deferred_bare {
-            fields.remove(&key);
-            budget.siblings.push((level, fields));
-            budget.path.push(Step::Prop(key.clone()));
-            let reparsed = parse_bare_literal(&raw, None, budget);
-            budget.path.pop();
-            let (_, mut restored) = budget.siblings.pop().expect("object siblings");
-            restored.insert(key, reparsed);
-            fields = restored;
+        // Re-resolve every non-quoted property once all siblings are known, including
+        // arrays and nested objects whose item/property schemas depend on a sibling
+        // discriminator. If the retry exhausts the remaining schema work, keep the
+        // already parsed value rather than replacing it with an unconstrained literal.
+        if budget.remaining > 0 && !budget.exhausted {
+            for (key, raw) in deferred {
+                if budget.remaining == 0 || budget.exhausted {
+                    break;
+                }
+                let Some(previous) = fields.remove(&key) else {
+                    continue;
+                };
+                budget.siblings.push((level, fields));
+                budget.path.push(Step::Prop(key.clone()));
+                let mut raw_text = raw.as_str();
+                let retry = value(&mut raw_text, None, budget, depth + 1);
+                budget.path.pop();
+                let (_, mut restored) = budget.siblings.pop().expect("object siblings");
+                let resolved = match retry {
+                    Ok(parsed) if raw_text.trim().is_empty() && !budget.exhausted => parsed,
+                    _ => previous,
+                };
+                restored.insert(key, resolved);
+                fields = restored;
+            }
         }
         return Ok(Value::Object(fields));
     }
@@ -879,6 +1028,7 @@ impl GemmaCall {
             remaining: MAX_SCHEMA_WORK,
             siblings: Vec::new(),
             matching_siblings: false,
+            exhausted: false,
         };
         let arguments = match value(&mut rest, None, &mut budget, 0) {
             Ok(arguments) => arguments,
@@ -1419,6 +1569,103 @@ nested_exclusive:{v:1,kind:b}}",
                     "nested_exclusive": {"kind": "a", "v": "1"}
                 }),
                 "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn discriminated_object_nested_containers_resolve_in_either_field_order() {
+        let tools = [json!({"function":{"name":"nested","parameters":{
+            "type":"object","properties":{
+                "array_kind":{"oneOf":[
+                    {"type":"object","required":["kind","v"],"properties":{
+                        "kind":{"const":"a"},
+                        "v":{"type":"array","items":{"type":"string"}}
+                    }},
+                    {"type":"object","required":["kind","v"],"properties":{
+                        "kind":{"const":"b"},
+                        "v":{"type":"array","items":{"type":"integer"}}
+                    }}
+                ]},
+                "object_kind":{"oneOf":[
+                    {"type":"object","required":["kind","v"],"properties":{
+                        "kind":{"const":"a"},
+                        "v":{"type":"object","properties":{
+                            "n":{"type":"string"},
+                            "inner":{"type":"array","items":{"type":"string"}}
+                        }}
+                    }},
+                    {"type":"object","required":["kind","v"],"properties":{
+                        "kind":{"const":"b"},
+                        "v":{"type":"object","properties":{
+                            "n":{"type":"integer"},
+                            "inner":{"type":"array","items":{"type":"integer"}}
+                        }}
+                    }}
+                ]}
+            }
+        }}})];
+
+        for body in [
+            "call:nested{array_kind:{kind:a,v:[1,2]},object_kind:{kind:a,v:{n:1,inner:[2]}}}",
+            "call:nested{array_kind:{v:[1,2],kind:a},object_kind:{v:{n:1,inner:[2]},kind:a}}",
+        ] {
+            assert_eq!(
+                parse(body, &tools).unwrap().1,
+                json!({
+                    "array_kind": {"kind": "a", "v": ["1", "2"]},
+                    "object_kind": {"kind": "a", "v": {"n": "1", "inner": ["2"]}}
+                }),
+                "{body}"
+            );
+        }
+        for body in [
+            "call:nested{array_kind:{kind:b,v:[1,2]},object_kind:{kind:b,v:{n:1,inner:[2]}}}",
+            "call:nested{array_kind:{v:[1,2],kind:b},object_kind:{v:{n:1,inner:[2]},kind:b}}",
+        ] {
+            assert_eq!(
+                parse(body, &tools).unwrap().1,
+                json!({
+                    "array_kind": {"kind": "b", "v": [1, 2]},
+                    "object_kind": {"kind": "b", "v": {"n": 1, "inner": [2]}}
+                }),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn wide_discriminated_object_preserves_resolved_strings_within_budget() {
+        const FIELD_COUNT: usize = 128;
+        let mut props_a = serde_json::Map::new();
+        let mut props_b = serde_json::Map::new();
+        props_a.insert("kind".into(), json!({"const":"a"}));
+        props_b.insert("kind".into(), json!({"const":"b"}));
+        for index in 0..FIELD_COUNT {
+            props_a.insert(format!("f{index}"), json!({"type":"string"}));
+            props_b.insert(format!("f{index}"), json!({"type":"integer"}));
+        }
+        let tools = [json!({"function":{"name":"wide_object","parameters":{
+            "type":"object","properties":{
+                "wide":{"oneOf":[
+                    {"type":"object","required":["kind"],"properties":props_a},
+                    {"type":"object","required":["kind"],"properties":props_b}
+                ]}
+            }
+        }}})];
+        let mut body = String::from("call:wide_object{wide:{kind:a");
+        for index in 0..FIELD_COUNT {
+            body.push_str(&format!(",f{index}:123"));
+        }
+        body.push_str("}}");
+        let parsed = parse(&body, &tools).unwrap().1;
+        let wide = parsed["wide"].as_object().unwrap();
+        assert_eq!(wide["kind"], "a");
+        for index in 0..FIELD_COUNT {
+            assert_eq!(
+                wide[&format!("f{index}")],
+                json!("123"),
+                "field f{index} lost its resolved string type"
             );
         }
     }
