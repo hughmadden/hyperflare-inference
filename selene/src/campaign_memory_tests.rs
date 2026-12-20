@@ -655,7 +655,9 @@ fn t021_predecessor_cancellation_delayed_ack_frees_root_for_full_capacity_restor
     assert!(store.index().contains(&root.key));
 
     // Deliver the delayed terminal cancellation; its discard is keyed by put
-    // identity and the root pin is released, allowing full-capacity admission.
+    // identity and the root pin is released. Descendants were already
+    // reclaimed while the predecessor stalled, leaving the root as the only
+    // resident record.
     let request = manager.pending.remove(&put_id).unwrap();
     drop(request);
     assert!(cascade.ended(&mut store, put_id, &PutOutcome::Cancelled));
@@ -663,14 +665,86 @@ fn t021_predecessor_cancellation_delayed_ack_frees_root_for_full_capacity_restor
     let _ = store.poll(&mut Vec::new());
     assert_eq!(store.index()[&root.key].pins(), 0);
     assert!(store.core.held.is_empty());
-    // Prevent poll maintenance from starting a fresh retirement of the now
-    // unpinned root so this exercises local capacity reclamation directly.
-    store.core.set_spill(false);
+    assert!(store.core.spill, "spilling must stay enabled through admission");
+    assert!(store.index().contains(&root.key));
+    assert!(!store.index().contains(&mid.key));
+    assert!(!store.index().contains(&leaf.key));
+
+    // The unpinned root is announced, unpersisted and spill-eligible, so the
+    // normal cascade pump can retire it again while the downstream manager
+    // stalls. The renewed hold pins all occupied local retention (2 of 6
+    // slots, below 80% of total capacity), which must still count as saturated.
+    assert!(store.core.retire_for(2), "root must be eligible for renewed retirement");
+    assert_eq!(store.core.held.len(), 1);
+    cascade.pump(&mut store, &mut manager);
+    let (renewed_id, renewed_key) = *manager
+        .submitted
+        .last()
+        .expect("renewed predecessor put submitted");
+    assert_ne!(renewed_id, put_id);
+    assert_eq!(renewed_key, root.key);
+    assert!(manager.pending.contains_key(&renewed_id), "renewed downstream stall");
+    assert!(store.core.handed_off.contains(&root.key));
+    assert_eq!(
+        store.index()[&root.key].pins(),
+        2,
+        "renewed hold plus active export pin"
+    );
+    assert!(
+        store.can_retry_slabs(&incoming),
+        "scheduler retry predicate must stay live across the renewed stall"
+    );
+
+    // Retrying admission must reach fallback/cancellation and request
+    // cancellation of the renewed put instead of exiting before the fallback.
+    assert_eq!(
+        store.store(&incoming).unwrap(),
+        StoreOutcome::Retry(StoreReason::Slabs)
+    );
+    cascade.pump(&mut store, &mut manager);
+    assert_eq!(manager.cancelled, vec![put_id, renewed_id]);
+    assert!(
+        store.core.retirement_saturated(),
+        "a hold pinning all occupied retention must count as saturated even below 80% of capacity"
+    );
+    assert!(manager.pending.contains_key(&renewed_id), "renewed cancel acknowledgement delayed");
+    assert_eq!(
+        store.index()[&root.key].pins(),
+        2,
+        "delayed renewed cancellation keeps the root export pin live"
+    );
+    assert_eq!(
+        store.store(&incoming).unwrap(),
+        StoreOutcome::Retry(StoreReason::Slabs),
+        "root capacity stays unavailable until the renewed delayed ack arrives"
+    );
+
+    // Deliver the delayed renewed cancellation acknowledgement. The failed put
+    // releases its hold and export pin and backs spilling off until the cascade
+    // pump marks the manager ready again.
+    let renewed_request = manager.pending.remove(&renewed_id).unwrap();
+    drop(renewed_request);
+    assert!(cascade.ended(&mut store, renewed_id, &PutOutcome::Cancelled));
+    assert_eq!(cascade.in_progress(), 0);
+    let _ = store.poll(&mut Vec::new());
+    assert_eq!(store.index()[&root.key].pins(), 0);
+    assert!(store.core.held.is_empty());
+    assert!(store.core.handed_off.is_empty());
+    assert!(!store.core.spill, "failed put backoff disables spill until the cascade is ready");
+
+    // Advance the cascade clock past its retry backoff and pump normally so
+    // spilling is enabled again for the six-slot publication.
+    cascade.now = Some(Instant::now() + Duration::from_millis(100));
+    cascade.pump(&mut store, &mut manager);
+    assert!(store.core.spill, "cascade pump must re-enable spilling when ready");
+    assert!(store.can_retry_slabs(&incoming));
     assert_eq!(
         store.store(&incoming).unwrap(),
         StoreOutcome::Queued,
-        "releasing the delayed predecessor pin must admit a full-capacity restore"
+        "six-slot publication must queue with spilling enabled after renewed retirement"
     );
+    assert!(store.core.spill, "spilling remains enabled on the queued success path");
+    assert!(store.index().contains(&incoming.key));
     assert!(!store.index().contains(&root.key), "root must be evicted under full demand");
     assert!(!store.index().contains(&mid.key));
     assert!(!store.index().contains(&leaf.key));

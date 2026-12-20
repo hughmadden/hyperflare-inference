@@ -1299,9 +1299,11 @@ impl Core {
     }
 
     /// True when warm L1 retirement holds saturate local retention capacity
-    /// (`MOVES_MAX` holds, or one or more holds pinning >=80% of retention slots
-    /// across their ancestor chains). Prevents a backed-up downstream pool from
-    /// pinning local DRAM and starving admission.
+    /// (`MOVES_MAX` holds, or one or more holds pinning >=80% of retention
+    /// capacity or >=80% of the currently occupied retention slots across their
+    /// ancestor chains). Pinning all resident records counts as saturated even
+    /// when the tier is not full, so a backed-up downstream pool cannot keep
+    /// local admission waiting for a retirement that cannot cover the shortfall.
     fn retirement_saturated(&self) -> bool {
         if self.pass_through || self.held.is_empty() {
             return false;
@@ -1313,8 +1315,12 @@ impl Core {
             .pool
             .slot_count()
             .saturating_sub(self.pool.intake_slots());
-        self.retirement_pinned_slots().saturating_mul(5)
-            >= retention_cap.saturating_mul(4)
+        let occupied = retention_cap.saturating_sub(self.free_retention_slots());
+        let pinned = self.retirement_pinned_slots();
+        pinned.saturating_mul(5) >= retention_cap.saturating_mul(4)
+            || (!self.draining
+                && occupied > 0
+                && pinned.saturating_mul(5) >= occupied.saturating_mul(4))
     }
 
     /// Hold bounded cold leaves until they cover the missing slots.
