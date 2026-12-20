@@ -358,12 +358,20 @@ impl Cascade {
             self.pending
                 .retain(|entry| !abandoned.contains(&entry.record.key));
             for key in &abandoned {
-                if self
+                let ids: Vec<u64> = self
                     .moving
-                    .values()
-                    .any(|entry| entry.record.key == *key)
-                {
+                    .iter()
+                    .filter(|(_, entry)| entry.record.key == *key)
+                    .map(|(&id, _)| id)
+                    .collect();
+                // An active move can be putting an ancestor chain whose endpoint
+                // excludes the abandoned leaf key, so its export pin still holds
+                // the chain. Request cancellation before discarding completions.
+                if !ids.is_empty() {
                     self.discarded.insert(*key);
+                }
+                for id in ids {
+                    pool.cancel_put(id);
                 }
             }
         }
