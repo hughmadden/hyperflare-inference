@@ -222,8 +222,14 @@ impl DecodeCostModel {
         self.pending_spike[Self::stratum(total_kv)]
     }
 
-    fn any_pending_spike(&self) -> bool {
-        self.pending_spike.iter().any(|&pending| pending)
+    /// Whether another KV stratum still awaits confirmation after the observed stratum is
+    /// confirmed.
+    fn pending_spike_elsewhere(&self, total_kv: u64) -> bool {
+        let observed = Self::stratum(total_kv);
+        self.pending_spike
+            .iter()
+            .enumerate()
+            .any(|(stratum, &pending)| pending && stratum != observed)
     }
 
     fn stratum_invalidated(&self, total_kv: u64) -> bool {
@@ -1084,6 +1090,18 @@ enum ObservationState {
     Confirmed,
 }
 
+/// How a speculative replay updates its retained replay window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ObservationUpdate {
+    /// Insert the sample into the existing replay window.
+    Keep,
+    /// Replace the replay window with the sample.
+    Reset,
+    /// Keep the pre-spike replay window and medians unchanged while the spike awaits a
+    /// confirming replay.
+    Hold,
+}
+
 struct Estimate {
     nanos: u64,
     replays: ReplayTimes,
@@ -1155,6 +1173,27 @@ impl Estimate {
         } else {
             self.fresh(now_ns, ttl_ns)
         }
+    }
+
+    /// Contradiction eligibility for a sibling speculative shape. A pending spike in another
+    /// KV stratum keeps the graph-level state at `StaleSingleSample`; it must not shield an
+    /// independently fresh stratum from contradiction by a warm wider sibling.
+    fn sibling_contradiction_state(
+        &self,
+        now_ns: u64,
+        ttl_ns: u64,
+        total_kv: u64,
+    ) -> Option<ObservationState> {
+        if self.nanos == 0 {
+            return None;
+        }
+        if self.state == ObservationState::StaleSingleSample {
+            let model = self.decode.as_ref()?;
+            return model
+                .is_stratum_fresh(total_kv, now_ns, ttl_ns)
+                .then_some(ObservationState::Confirmed);
+        }
+        self.fresh(now_ns, ttl_ns).then_some(self.state)
     }
 }
 
@@ -2223,10 +2262,10 @@ impl ActionCosts {
             packed: step.packed_token_capacity,
         };
         if let Some(&index) = self.index.get(&key) {
+            let total_kv: u64 = step.lanes.iter().map(|lane| lane.start_position).sum();
             let (was_measured, is_measured) = {
                 let estimate = &mut self.entries[index].1;
                 let was = estimate.nanos > 0;
-                let total_kv: u64 = step.lanes.iter().map(|lane| lane.start_position).sum();
                 let fresh = if estimate.decode.is_some()
                     && matches!(key.kind, GraphKind::Decode | GraphKind::Speculative)
                 {
@@ -2258,16 +2297,17 @@ impl ActionCosts {
                         .decode
                         .as_ref()
                         .is_some_and(|model| model.pending_spike_at(total_kv));
-                    let decode_pending_other = estimate.decode.as_ref().is_some_and(|model| {
-                        model.any_pending_spike() && !model.pending_spike_at(total_kv)
-                    });
+                    let decode_pending_elsewhere = estimate
+                        .decode
+                        .as_ref()
+                        .is_some_and(|model| model.pending_spike_elsewhere(total_kv));
                     let baseline = estimate
                         .decode
                         .as_ref()
                         .and_then(|model| model.stratum_median(total_kv));
                     let spike_eligible = estimate.state == ObservationState::Confirmed
                         || (estimate.state == ObservationState::StaleSingleSample
-                            && decode_pending_other
+                            && decode_pending_elsewhere
                             && estimate
                                 .decode
                                 .as_ref()
@@ -2284,12 +2324,12 @@ impl ActionCosts {
                                     && u128::from(sample) * 5 > u128::from(prev_nanos) * 6
                             }
                         };
-                    let (keep_window, next_state, new_pending_spike) = if decode_pending_here {
+                    let (update, next_state, new_pending_spike) = if decode_pending_here {
                         // This replay independently confirms (or rejects) the pending spike in
                         // its own stratum without clearing another stratum's pending spike.
                         (
-                            false,
-                            if decode_pending_other {
+                            ObservationUpdate::Reset,
+                            if decode_pending_elsewhere {
                                 ObservationState::StaleSingleSample
                             } else {
                                 ObservationState::Confirmed
@@ -2297,16 +2337,16 @@ impl ActionCosts {
                             false,
                         )
                     } else if estimate.state == ObservationState::StaleSingleSample
-                        && !decode_pending_other
+                        && !decode_pending_elsewhere
                     {
-                        (false, ObservationState::Confirmed, false)
+                        (ObservationUpdate::Reset, ObservationState::Confirmed, false)
                     } else if !fresh {
                         if slow_spike {
-                            (true, ObservationState::StaleSingleSample, true)
+                            (ObservationUpdate::Hold, ObservationState::StaleSingleSample, true)
                         } else {
                             (
-                                false,
-                                if decode_pending_other {
+                                ObservationUpdate::Reset,
+                                if decode_pending_elsewhere {
                                     ObservationState::StaleSingleSample
                                 } else {
                                     ObservationState::SingleSample
@@ -2319,15 +2359,15 @@ impl ActionCosts {
                     {
                         // Discard an unconfirmed cold-start first replay when the follow-up replay
                         // is substantially faster so the spike does not bias the median.
-                        (false, ObservationState::Confirmed, false)
+                        (ObservationUpdate::Reset, ObservationState::Confirmed, false)
                     } else if slow_spike {
-                        // Hold an isolated >20% slowdown in the prior median until a follow-up
-                        // replay confirms the sustained shift.
-                        (true, ObservationState::StaleSingleSample, true)
+                        // Hold an isolated >20% slowdown at the prior ranking median until a
+                        // follow-up replay confirms the sustained shift.
+                        (ObservationUpdate::Hold, ObservationState::StaleSingleSample, true)
                     } else {
                         (
-                            true,
-                            if decode_pending_other {
+                            ObservationUpdate::Keep,
+                            if decode_pending_elsewhere {
                                 ObservationState::StaleSingleSample
                             } else {
                                 ObservationState::Confirmed
@@ -2335,13 +2375,25 @@ impl ActionCosts {
                             false,
                         )
                     };
-                    estimate.nanos = estimate.replays.observe(sample, keep_window);
+                    match update {
+                        ObservationUpdate::Keep => {
+                            estimate.nanos = estimate.replays.observe(sample, true);
+                        }
+                        ObservationUpdate::Reset => {
+                            estimate.nanos = estimate.replays.observe(sample, false);
+                        }
+                        ObservationUpdate::Hold => {}
+                    }
                     estimate.state = next_state;
                     if let Some(model) = estimate.decode.as_mut() {
-                        if keep_window {
-                            model.observe(sample, total_kv, self.now_ns, self.ttl_ns);
-                        } else {
-                            model.reset_observation(sample, total_kv, self.now_ns);
+                        match update {
+                            ObservationUpdate::Keep => {
+                                model.observe(sample, total_kv, self.now_ns, self.ttl_ns);
+                            }
+                            ObservationUpdate::Reset => {
+                                model.reset_observation(sample, total_kv, self.now_ns);
+                            }
+                            ObservationUpdate::Hold => {}
                         }
                         if new_pending_spike {
                             model.mark_pending_spike(total_kv);
@@ -2370,7 +2422,7 @@ impl ActionCosts {
                 && self.entries[index].1.state == ObservationState::Confirmed;
             let warm_nanos = self.entries[index].1.nanos;
             if warm_speculative && warm_nanos > 0 {
-                self.mark_cold_siblings_stale(key, warm_nanos);
+                self.mark_cold_siblings_stale(key, warm_nanos, total_kv);
             }
             self.update_measured_counts(key, was_measured, is_measured);
             if is_measured {
@@ -2473,21 +2525,25 @@ impl ActionCosts {
     /// narrower siblings that are >10% slower than a confirmed wider sibling in the same batch
     /// (e.g., after switching from a heavier routing domain), allowing funded refresh to
     /// re-measure them without waiting for the full freshness TTL.
-    fn mark_cold_siblings_stale(&mut self, warm_key: Key, warm_nanos: u64) {
+    fn mark_cold_siblings_stale(&mut self, warm_key: Key, warm_nanos: u64, warm_total_kv: u64) {
         let now_ns = self.now_ns;
         let ttl_ns = self.ttl_ns;
         for (other_key, other) in &mut self.entries {
             if *other_key == warm_key
                 || other_key.kind != GraphKind::Speculative
                 || other_key.batch != warm_key.batch
-                || !other.fresh(now_ns, ttl_ns)
             {
                 continue;
             }
+            let Some(other_state) =
+                other.sibling_contradiction_state(now_ns, ttl_ns, warm_total_kv)
+            else {
+                continue;
+            };
             let strictly_narrower = other_key.tokens <= warm_key.tokens
                 && other_key.packed <= warm_key.packed
                 && (other_key.tokens < warm_key.tokens || other_key.packed < warm_key.packed);
-            let anomalous = match other.state {
+            let anomalous = match other_state {
                 ObservationState::SingleSample => {
                     if other_key.tokens <= warm_key.tokens && other_key.packed <= warm_key.packed {
                         other.nanos > warm_nanos
