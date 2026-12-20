@@ -460,11 +460,16 @@ fn t020_can_retry_slabs_old_exclusion_predicate_fails_new_shared_plan_succeeds()
     fs::remove_dir_all(directory).unwrap();
 }
 
-#[test]
-fn t023_composite_ram_fitting_nvme_restore_applies_deadline_and_releases_pins() {
-    let Some(directory) = test_directory("composite", "campaign-t023-ram-fitting") else {
-        return;
-    };
+struct RamFittingRig {
+    directory: std::path::PathBuf,
+    store: CompositeStore,
+    hit: HostHit,
+    gate: Arc<Mutex<bool>>,
+    uploads: crate::testing::HeldUploadHandles,
+}
+
+fn t023_ram_fitting_rig(tag: &str) -> Option<RamFittingRig> {
+    let directory = test_directory("composite", tag)?;
     let mut writer = composite(&directory, 8, 2, 1 << 30);
     let full = history(128);
     let mut ids = Ids::new();
@@ -485,25 +490,20 @@ fn t023_composite_ram_fitting_nvme_restore_applies_deadline_and_releases_pins() 
     let layout = Layout::new(&geom).unwrap();
     let intake = crate::offload::intake_slots(&layout, 1);
     let record_slots = layout.record_slots(2, true);
-    let pool = SlabPool::new(
-        PAGE_RECORD,
-        record_slots + intake + 4,
-        intake,
-    )
-    .unwrap();
+    let pool = SlabPool::new(PAGE_RECORD, record_slots + intake + 4, intake).unwrap();
     let (memory_inner, _gpu) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
-    let held_upload = HeldUploadCopier::wrap(memory_inner, &geom);
+    let uploads = HeldUploadCopier::wrap(memory_inner, &geom);
     let memory = MemoryStore::new_flat(
         IDENTITY,
         pool.clone(),
-        held_upload.copier.clone(),
+        uploads.copier.clone(),
     )
     .unwrap();
     let gate = Arc::new(Mutex::new(false));
     let staged = Staged::new(
         Some(pool),
         StoppedCopier::shared(&geom).unwrap(),
-        crate::disk::DiskThread::start("campaign-t023-composite-ram").unwrap(),
+        crate::disk::DiskThread::start(tag).unwrap(),
     );
     let transport = CompositeGatedTransport {
         inner: staged,
@@ -529,14 +529,33 @@ fn t023_composite_ram_fitting_nvme_restore_applies_deadline_and_releases_pins() 
     )
     .unwrap();
     let mut store = CompositeStore::new(memory, disk).unwrap();
-    // Use a workable default until the fetch is in flight, then expire it.
     store.set_restore_timeout(Duration::from_secs(30));
-
     let hit = store.lookup(&full, 0, u64::MAX).unwrap();
     assert!(
         store.retains_chain(&hit.chain),
         "RAM-fitting chain must use the composite NVMe-to-RAM path"
     );
+    Some(RamFittingRig {
+        directory,
+        store,
+        hit,
+        gate,
+        uploads,
+    })
+}
+
+#[test]
+fn t023_composite_ram_fitting_nvme_restore_applies_deadline_and_releases_pins() {
+    let Some(RamFittingRig {
+        directory,
+        mut store,
+        hit,
+        gate,
+        uploads,
+    }) = t023_ram_fitting_rig("campaign-t023-ram-fitting")
+    else {
+        return;
+    };
     store
         .fetch(
             hit.clone(),
@@ -556,37 +575,200 @@ fn t023_composite_ram_fitting_nvme_restore_applies_deadline_and_releases_pins() 
     store.set_restore_timeout(Duration::from_nanos(1));
     store.poll(&mut events).unwrap();
     assert!(
-        events.is_empty(),
-        "timed-out RAM read must wait for staged reads to drain before freeing resources: {events:?}"
+        matches!(
+            events.as_slice(),
+            [StoreEvent::Fetched { key, result: Err(error) }]
+                if *key == hit.key && error.to_string().contains("timed out")
+        ),
+        "RAM-fitting NVMe restore must deliver one deadline MISS without waiting for the hung host read: {events:?}"
     );
-    assert_eq!(store.inbound_records(), 1);
+    assert_eq!(store.inbound_records(), 0);
+    assert_eq!(store.stats().inbound_in_flight, 0);
+    assert_eq!(store.stats().fetch_failed, 1);
     assert_eq!(store.disk.index().node(&hit.key).unwrap().pins(), 1);
+
+    // Repeated polls while the host-read gate remains closed must neither emit
+    // a second MISS nor release the quarantined ownership.
+    let mut extra = Vec::new();
+    for _ in 0..4 {
+        store.poll(&mut extra).unwrap();
+        assert!(extra.is_empty(), "duplicate timeout MISS: {extra:?}");
+    }
+    assert_eq!(store.stats().fetch_failed, 1);
+    assert_eq!(store.disk.index().node(&hit.key).unwrap().pins(), 1);
+    assert!(
+        uploads.submissions.lock().unwrap().is_empty(),
+        "timed-out RAM read must not submit a GPU upload: {:?}",
+        *uploads.submissions.lock().unwrap()
+    );
 
     *gate.lock().unwrap() = true;
     let deadline = Instant::now() + Duration::from_secs(5);
-    while store.inbound_records() != 0 || store.disk_jobs() != 0 {
+    while store.disk_jobs() != 0 || store.disk.index().node(&hit.key).unwrap().pins() != 0 {
         assert!(Instant::now() < deadline, "timed-out RAM restore did not settle");
         let mut drain = Vec::new();
         store.poll(&mut drain).unwrap();
         events.extend(drain);
         std::thread::sleep(Duration::from_millis(1));
     }
-    assert!(
-        matches!(events.as_slice(), [StoreEvent::Fetched { key, result: Err(error) }] if *key == hit.key && error.to_string().contains("timed out")),
-        "RAM-fitting NVMe restore must fail with the deadline error: {events:?}"
+    assert_eq!(
+        events.len(),
+        1,
+        "late host-read completion must not emit a duplicate failure: {events:?}"
     );
     assert_eq!(store.stats().fetch_failed, 1);
     assert_eq!(store.disk.index().node(&hit.key).unwrap().pins(), 0);
     assert!(!store.memory.index().contains(&hit.key));
     assert!(
-        held_upload.submissions.lock().unwrap().is_empty(),
-        "timed-out RAM read must not submit a GPU upload: {:?}",
-        *held_upload.submissions.lock().unwrap()
+        uploads.submissions.lock().unwrap().is_empty(),
+        "timed-out RAM read must not submit a GPU upload on late completion: {:?}",
+        *uploads.submissions.lock().unwrap()
     );
     assert_eq!(
-        held_upload.executed.load(std::sync::atomic::Ordering::SeqCst),
+        uploads.executed.load(std::sync::atomic::Ordering::SeqCst),
         0
     );
+
+    store.close().unwrap();
+    drop(store);
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn t023_composite_permanently_closed_gate_timeout_miss_precedes_safe_late_completion() {
+    let Some(RamFittingRig {
+        directory,
+        mut store,
+        hit,
+        gate,
+        uploads,
+    }) = t023_ram_fitting_rig("campaign-t023-closed-gate")
+    else {
+        return;
+    };
+    store
+        .fetch(
+            hit.clone(),
+            InboundTicket {
+                key: hit.key,
+                pages: pages(300..300 + hit.pages as u32),
+                slot: StateSlotId(5),
+            },
+        )
+        .unwrap();
+    let mut events = Vec::new();
+    store.poll(&mut events).unwrap();
+    assert!(events.is_empty());
+
+    // The transport gate is held closed across the deadline: the scheduler
+    // must still observe exactly one timeout MISS while the host read is hung.
+    *gate.lock().unwrap() = false;
+    store.set_restore_timeout(Duration::from_nanos(1));
+    store.poll(&mut events).unwrap();
+    assert!(
+        matches!(
+            events.as_slice(),
+            [StoreEvent::Fetched { key, result: Err(error) }]
+                if *key == hit.key && error.to_string().contains("timed out")
+        ),
+        "closed-gate restore must deliver one timeout MISS: {events:?}"
+    );
+    assert_eq!(store.inbound_records(), 0);
+    assert_eq!(store.disk.index().node(&hit.key).unwrap().pins(), 1);
+    let mut extra = Vec::new();
+    for _ in 0..8 {
+        store.poll(&mut extra).unwrap();
+        assert!(extra.is_empty(), "closed gate emitted extra events: {extra:?}");
+    }
+    assert_eq!(store.stats().fetch_failed, 1);
+
+    // Late completion after the closed gate opens releases quarantined host
+    // slots and disk pins without emitting a second MISS or starting uploads.
+    *gate.lock().unwrap() = true;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while store.disk_jobs() != 0 || store.disk.index().node(&hit.key).unwrap().pins() != 0 {
+        assert!(Instant::now() < deadline, "late completion did not drain");
+        let mut drain = Vec::new();
+        store.poll(&mut drain).unwrap();
+        events.extend(drain);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(events.len(), 1, "late completion emitted duplicate events: {events:?}");
+    assert_eq!(store.stats().fetch_failed, 1);
+    assert_eq!(store.disk.index().node(&hit.key).unwrap().pins(), 0);
+    assert!(!store.memory.index().contains(&hit.key));
+    assert!(uploads.submissions.lock().unwrap().is_empty());
+    assert_eq!(uploads.executed.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    store.close().unwrap();
+    drop(store);
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn t023_composite_timeout_preserves_fencing_for_inflight_gpu_upload() {
+    let Some(RamFittingRig {
+        directory,
+        mut store,
+        hit,
+        gate,
+        uploads,
+    }) = t023_ram_fitting_rig("campaign-t023-upload-fence")
+    else {
+        return;
+    };
+    store
+        .fetch(
+            hit.clone(),
+            InboundTicket {
+                key: hit.key,
+                pages: pages(400..400 + hit.pages as u32),
+                slot: StateSlotId(7),
+            },
+        )
+        .unwrap();
+    // Let disk reads finish and start the memory-store GPU upload, which the
+    // held upload copier keeps in flight.
+    *gate.lock().unwrap() = true;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut events = Vec::new();
+    while uploads.submissions.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "GPU upload was not submitted");
+        store.poll(&mut events).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(events.is_empty());
+    assert_eq!(store.stats().inbound_in_flight, 1);
+
+    store.set_restore_timeout(Duration::from_nanos(1));
+    store.poll(&mut events).unwrap();
+    assert!(
+        events.is_empty(),
+        "timeout must not release GPU ticket ids while an upload is in flight: {events:?}"
+    );
+    assert_eq!(store.stats().inbound_in_flight, 1);
+    assert_eq!(store.stats().fetch_failed, 0);
+    assert_eq!(store.disk.index().node(&hit.key).unwrap().pins(), 1);
+
+    *uploads.gate_open.lock().unwrap() = true;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while events.is_empty() {
+        assert!(Instant::now() < deadline, "fenced upload did not complete");
+        store.poll(&mut events).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        matches!(
+            events.as_slice(),
+            [StoreEvent::Fetched { key, result: Err(error) }]
+                if *key == hit.key && error.to_string().contains("timed out")
+        ),
+        "upload fence release must emit one timeout MISS: {events:?}"
+    );
+    assert_eq!(uploads.executed.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(store.stats().inbound_in_flight, 0);
+    assert_eq!(store.stats().fetch_failed, 1);
+    assert_eq!(store.disk.index().node(&hit.key).unwrap().pins(), 0);
 
     store.close().unwrap();
     drop(store);

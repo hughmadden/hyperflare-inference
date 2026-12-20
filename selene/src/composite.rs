@@ -94,6 +94,16 @@ struct Inbound {
     uploading: bool,
 }
 
+/// Host-buffer and disk-pin ownership retained after a timed-out NVMe-to-RAM
+/// restore has already reported its scheduler-facing failure. No GPU upload is
+/// started for this fetch; late disk reads release their memory slots, and the
+/// final reply releases the remaining disk index pins.
+struct QuarantinedInbound {
+    nodes: Vec<FetchNode>,
+    disk_pinned: Vec<PrefixKey>,
+    reads: usize,
+}
+
 /// Disk writes started for parked records at once.
 const MAX_SPILLS: usize = 8;
 /// Bounded GPU compaction lineage (`heir -> evicted`) retained while DRAM-only records exist.
@@ -148,6 +158,9 @@ pub struct CompositeStore {
     stats: StoreStats,
     outbound: HashMap<PrefixKey, Outbound>,
     inbound: HashMap<PrefixKey, Inbound>,
+    /// Timed-out RAM restores whose scheduler-facing failure was delivered but
+    /// whose host reads still own memory slots and disk index pins.
+    quarantined: HashMap<PrefixKey, QuarantinedInbound>,
     jobs: HashMap<JobId, DiskJob>,
     /// Memory copies of records that left the disk index while a job still
     /// pinned them; removed once their pins are released.
@@ -274,6 +287,7 @@ impl CompositeStore {
             },
             outbound: HashMap::new(),
             inbound: HashMap::new(),
+            quarantined: HashMap::new(),
             jobs: HashMap::new(),
             stale: HashSet::new(),
             disk_outbound_rate: Rate::new(INITIAL_STAGED_DISK_RATE),
@@ -2101,8 +2115,8 @@ impl CompositeStore {
 
     /// Release every pin and incomplete copy the fetch holds. Copies that
     /// were read completely stay resident.
-    fn release(&mut self, inbound: &mut Inbound) {
-        for node in inbound.nodes.drain(..) {
+    fn release_nodes(&mut self, nodes: Vec<FetchNode>, disk_pinned: Vec<PrefixKey>) {
+        for node in nodes {
             match node.state {
                 NodeState::Resident => {
                     let _ = self.memory.unpin_record(&node.key);
@@ -2113,9 +2127,36 @@ impl CompositeStore {
                 NodeState::Waiting => {}
             }
         }
-        for key in inbound.disk_pinned.drain(..) {
+        for key in disk_pinned {
             let _ = self.disk.unpin_record(&key);
         }
+    }
+
+    fn release(&mut self, inbound: &mut Inbound) {
+        let nodes = std::mem::take(&mut inbound.nodes);
+        let disk_pinned = std::mem::take(&mut inbound.disk_pinned);
+        self.release_nodes(nodes, disk_pinned);
+    }
+
+    /// Release one late read's host slots and, once every quarantined read has
+    /// settled, the remaining quarantined nodes and disk index pins.
+    fn finish_quarantined_read(&mut self, fetch: PrefixKey, node: PrefixKey) -> bool {
+        let Some(batch) = self.quarantined.get_mut(&fetch) else {
+            return false;
+        };
+        let _ = self.memory.complete_record(&node, false);
+        for entry in &mut batch.nodes {
+            if entry.key == node {
+                entry.state = NodeState::Waiting;
+            }
+        }
+        batch.reads = batch.reads.saturating_sub(1);
+        if batch.reads == 0 {
+            let batch = self.quarantined.remove(&fetch).unwrap();
+            self.release_nodes(batch.nodes, batch.disk_pinned);
+            self.stats.progress += 1;
+        }
+        true
     }
 
     fn fail_inbound(&mut self, mut inbound: Inbound, events: &mut Vec<StoreEvent>) {
@@ -2179,8 +2220,15 @@ impl CompositeStore {
         };
         self.jobs.remove(&id);
         let Some(mut inbound) = self.inbound.remove(&fetch) else {
-            // The fetch is gone: the slots allocated for the read are released.
-            let _ = self.memory.complete_record(&node, false);
+            // A timed-out fetch may own quarantined host buffers and disk pins;
+            // its late reply still frees the slots without starting an upload.
+            let _ = self
+                .staged()
+                .ok()
+                .and_then(|staged| staged.take_packed_read(id));
+            if !self.finish_quarantined_read(fetch, node) {
+                let _ = self.memory.complete_record(&node, false);
+            }
             return;
         };
         inbound.reads = inbound.reads.saturating_sub(1);
@@ -2392,11 +2440,12 @@ impl CompositeStore {
         writing < MAX_SPILLS && covered_slots < short && self.has_startable_spill()
     }
 
-    /// Fail composite NVMe-to-RAM restores past their deadline. Cancel any
-    /// staged host reads so no late read writes into memory slots after the
-    /// failure; keep pins until those reads drain and the transport reports
-    /// them, mirroring DiskStore's fence/quarantine contract.
-    fn expire_timed_out_inbounds(&mut self) {
+    /// Fail composite NVMe-to-RAM restores past their deadline. Cancel staged
+    /// host reads and deliver the scheduler-facing timeout once no GPU upload
+    /// is in flight; late reads keep quarantined host-buffer and disk-pin
+    /// ownership without starting any upload, mirroring DiskStore's
+    /// fence/quarantine contract.
+    fn expire_timed_out_inbounds(&mut self, events: &mut Vec<StoreEvent>) {
         if self.restore_timeout.is_zero() {
             return;
         }
@@ -2419,12 +2468,39 @@ impl CompositeStore {
                     _ => None,
                 })
                 .collect();
-            if let Some(inbound) = self.inbound.get_mut(&fetch) {
+            let Some((uploading, reads)) = self.inbound.get_mut(&fetch).map(|inbound| {
                 inbound.error = Some(DiskStore::restore_timeout_error());
-            }
+                (inbound.uploading, inbound.reads)
+            }) else {
+                continue;
+            };
             for id in jobs {
                 let _ = self.disk.transport_mut().cancel_fetch(id);
             }
+            // An upload already handed to the memory store keeps GPU ticket
+            // resources until `memory_fetched` fences its completion. With no
+            // upload in flight, future uploads are excluded immediately, so a
+            // hung host read must not hold the scheduler-facing failure.
+            if uploading || reads == 0 {
+                continue;
+            }
+            let mut inbound = self.inbound.remove(&fetch).unwrap();
+            let nodes = std::mem::take(&mut inbound.nodes);
+            let disk_pinned = std::mem::take(&mut inbound.disk_pinned);
+            self.quarantined.insert(
+                fetch,
+                QuarantinedInbound {
+                    nodes,
+                    disk_pinned,
+                    reads,
+                },
+            );
+            self.stats.fetch_failed += 1;
+            self.stats.progress += 1;
+            events.push(StoreEvent::Fetched {
+                key: fetch,
+                result: Err(DiskStore::restore_timeout_error()),
+            });
         }
     }
 }
@@ -2856,8 +2932,8 @@ impl HostStore for CompositeStore {
             }
         }
         // Expire composite NVMe-to-RAM restores before polling the transport so
-        // cancellation events produced in this pass are observed deterministically.
-        self.expire_timed_out_inbounds();
+        // timeout MISS delivery and cancellation events are observed in one pass.
+        self.expire_timed_out_inbounds(events);
         let mut memory_events = std::mem::take(&mut self.memory_events);
         self.memory.poll(&mut memory_events)?;
         for event in memory_events.drain(..) {
@@ -3078,13 +3154,19 @@ impl HostStore for CompositeStore {
         let mut events = Vec::new();
         loop {
             let stats = self.stats();
-            if stats.outbound_in_flight == 0 && stats.inbound_in_flight == 0 {
+            if stats.outbound_in_flight == 0
+                && stats.inbound_in_flight == 0
+                && self.quarantined.is_empty()
+            {
                 break;
             }
             let _ = self.poll(&mut events);
             events.clear();
             let stats = self.stats();
-            if stats.outbound_in_flight == 0 && stats.inbound_in_flight == 0 {
+            if stats.outbound_in_flight == 0
+                && stats.inbound_in_flight == 0
+                && self.quarantined.is_empty()
+            {
                 break;
             }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -3114,6 +3196,7 @@ impl HostStore for CompositeStore {
         self.compacted_order.clear();
         self.suppressed_fork_votes.clear();
         self.inbound.clear();
+        self.quarantined.clear();
         self.jobs.clear();
         self.stale.clear();
         Ok(())
