@@ -314,7 +314,7 @@ fn t043b_grounding_matching_is_limited_to_replayed_tool_arguments() {
             "tool_calls": [{
                 "id": "call_1",
                 "type": "function",
-                "function": {"name": "fn_<｜box｜>", "arguments": arguments}
+                "function": {"name": "fn_<｜box｜>_<｜/box｜>", "arguments": arguments}
             }]
         }),
         json!({"role": "tool", "tool_call_id": "call_1", "content": "Tool ignores <｜polygon｜> result."}),
@@ -332,7 +332,8 @@ fn t043b_grounding_matching_is_limited_to_replayed_tool_arguments() {
         assert_eq!(grounding_id_count(&frontend, &prompt, "<｜/point｜>"), 1);
         for (label, marker) in [
             ("user text", "<｜ref｜>"),
-            ("function name", "<｜/box｜>"),
+            ("function name closing", "<｜/box｜>"),
+            ("function name opening", "<｜box｜>"),
             ("tool result", "<｜polygon｜>"),
         ] {
             assert_eq!(
