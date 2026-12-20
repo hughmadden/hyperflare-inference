@@ -7529,6 +7529,62 @@ eof_line: \"*** End of File\" LF
     }
 
     #[test]
+    fn custom_lark_rejects_recursive_ignore_and_modifier_grammars_at_admission() {
+        let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let mut syntax = crate::model::testing::metadata().frontend;
+        syntax.reasoning = None;
+        syntax.tools = Some(ToolParser {
+            kind: ToolParserKind::QwenCoder,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+        });
+        let mut out_cfg = OutputConfig {
+            syntax,
+            control_tokens: vec![],
+            content: TaggedConfig {
+                structured: false,
+                start: OutputStart::Content,
+                tools: vec![json!({"type":"function","function":{"name":"bounded","parameters":{"type":"object","properties":{"input":{"type":"string"}}}}})],
+                strip_tool_markup: false,
+            },
+        };
+        let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
+        for (source, needle) in [
+            ("start: r\nr: \"a\" r | \"a\"\n", "rule cycle"),
+            ("start: a\na: b\nb: a\n", "rule cycle"),
+            ("%ignore /[ \\t]+/\nstart: \"a\"\n", "%ignore"),
+            ("!start: \"a\"\n", "modifiers"),
+            ("?start: \"a\"\n", "modifiers"),
+        ] {
+            let plan = ToolGrammarPlan {
+                tools: vec![StrictToolSpec {
+                    name: "bounded".into(),
+                    constraint: ToolConstraint::CustomGrammar {
+                        syntax: "lark",
+                        source,
+                    },
+                }],
+                syntax: Some((ToolParserKind::QwenCoder, 0, String::new())),
+                dsml_token: None,
+                allow_undeclared: false,
+                require_call: true,
+                single_call: true,
+            };
+            let error = compiler
+                .compile_presented_strict_tools(None, Some(&env), &plan, Some(&mut out_cfg.content))
+                .err()
+                .expect("grammar must be rejected at admission")
+                .to_string();
+            assert!(
+                error.contains(needle),
+                "source {source:?}: expected {needle:?}, got {error}"
+            );
+        }
+    }
+
+    #[test]
     fn custom_lark_rejects_forbidden_delimiter_split_across_terminals() {
         let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
         let mut syntax = crate::model::testing::metadata().frontend;

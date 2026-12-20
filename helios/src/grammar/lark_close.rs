@@ -2955,6 +2955,16 @@ LINE: /[^\\n]+/
     }
 
     #[test]
+    fn optional_chain_rewrite_stays_within_grammar_budget() {
+        let source = format!("start:{}", " \"a\"?".repeat(15_000));
+        let rewritten = rewrite_text(&source);
+        assert!(rewritten.len() <= MAX_GRAMMAR_BYTES, "{}", rewritten.len());
+        assert_eq!(rewritten.matches("\"a\"?").count(), 15_000);
+        assert!(rewritten.contains("FLARE_CLOSE_RULE_0:"));
+        assert!(rewritten.contains("start: flare_close_c_start"));
+    }
+
+    #[test]
     fn rule_collapse_rewrite_enforces_grammar_budget() {
         let mut source = String::from("start: r0\n");
         for index in 0..12_000 {
@@ -2967,6 +2977,28 @@ LINE: /[^\\n]+/
         )
         .unwrap_err();
         assert!(error.to_string().contains("262144"), "{error}");
+    }
+
+    #[test]
+    fn rejects_recursive_rules_ignores_and_rule_modifiers() {
+        for (source, needle) in [
+            ("start: r\nr: \"a\" r | \"a\"\n", "rule cycle"),
+            ("start: a\na: b\nb: a\n", "rule cycle"),
+            ("%ignore /[ \\t]+/\nstart: \"a\"\n", "%ignore"),
+            ("!start: \"a\"\n", "modifiers"),
+            ("?start: \"a\"\n", "modifiers"),
+        ] {
+            let error = rewrite_custom_lark_with_close(
+                source,
+                ParameterClose::Text("</parameter>"),
+                &["</parameter>"],
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains(needle),
+                "{source:?}: expected {needle:?}, got {error}"
+            );
+        }
     }
 
     #[test]
