@@ -31,6 +31,11 @@ pub(super) fn rewrite_custom_lark_with_close(
     let ast = LarkParser::new(source)?.parse_grammar()?;
     let forbid_expr = forbidden_text_expr(close_delimiter, forbidden_substrings);
     let (lower, upper) = fresh_prefixes(source);
+    let ast = if forbid_expr.is_some() {
+        collapse_rules_to_terminals(ast, &upper)?
+    } else {
+        ast
+    };
     Rewriter::new(ast, close_delimiter, forbid_expr, lower, upper).rewrite()
 }
 
@@ -46,6 +51,205 @@ fn fresh_prefixes(source: &str) -> (String, String) {
         counter += 1;
         suffix = counter.to_string();
     }
+}
+
+/// Collapse acyclic custom Lark rules into terminal definitions so the
+/// forbidden-delimiter regex can intersect the whole generated value instead of
+/// each terminal in isolation. A delimiter split across terminal boundaries is
+/// therefore rejected just like one contained in a single terminal.
+fn collapse_rules_to_terminals(mut ast: GrammarAst, upper: &str) -> Result<GrammarAst> {
+    let rule_names: HashSet<String> = ast.rules.iter().map(|rule| rule.name.clone()).collect();
+    if !rule_names.contains("start") {
+        return Err(grammar_err(
+            "custom tool Lark grammar requires a 'start' rule",
+        ));
+    }
+    if !ast.ignores.is_empty() {
+        return Err(grammar_err(
+            "custom tool Lark grammars with %ignore cannot enforce cross-terminal wire-delimiter exclusion; use regex or JSON schema tools",
+        ));
+    }
+    let mut mapping = HashMap::new();
+    let mut seen = HashSet::new();
+    for (index, rule) in ast.rules.iter().enumerate() {
+        if !seen.insert(rule.name.clone()) {
+            return Err(grammar_err(format!(
+                "custom tool Lark grammar has duplicate rule {:?}",
+                rule.name
+            )));
+        }
+        if !rule.modifiers.is_empty() {
+            return Err(grammar_err(format!(
+                "custom tool Lark rule {:?} modifiers are unsupported with wire-delimiter enforcement",
+                rule.name
+            )));
+        }
+        for alias in &rule.expansions.0 {
+            if alias.conjuncts.len() != 1 {
+                return Err(grammar_err(
+                    "conjunction '&' is only supported inside terminal definitions",
+                ));
+            }
+        }
+        mapping.insert(rule.name.clone(), format!("{upper}_RULE_{index}"));
+    }
+
+    fn collect_rule_refs(
+        expansions: &Expansions,
+        rule_names: &HashSet<String>,
+        out: &mut Vec<String>,
+    ) {
+        fn walk_atom(
+            atom: &Atom,
+            rule_names: &HashSet<String>,
+            out: &mut Vec<String>,
+        ) {
+            match atom {
+                Atom::Group(expansions) | Atom::Maybe(expansions) => {
+                    collect_rule_refs(expansions, rule_names, out)
+                }
+                Atom::Not(inner) => walk_atom(inner, rule_names, out),
+                Atom::Value(Value::Name(name)) if rule_names.contains(name) => {
+                    out.push(name.clone())
+                }
+                Atom::Value(_) => {}
+            }
+        }
+        for alias in &expansions.0 {
+            for expansion in &alias.conjuncts {
+                for expr in &expansion.0 {
+                    walk_atom(&expr.atom, rule_names, out);
+                }
+            }
+        }
+    }
+
+    fn check_cycles(
+        name: &str,
+        adjacency: &HashMap<String, Vec<String>>,
+        visiting: &mut HashSet<String>,
+        visited: &mut HashSet<String>,
+    ) -> Result<()> {
+        if visited.contains(name) {
+            return Ok(());
+        }
+        if !visiting.insert(name.to_owned()) {
+            return Err(grammar_err(format!(
+                "custom tool Lark grammar rule cycle through {name:?} cannot enforce cross-terminal wire-delimiter exclusion"
+            )));
+        }
+        if let Some(targets) = adjacency.get(name) {
+            for target in targets {
+                check_cycles(target, adjacency, visiting, visited)?;
+            }
+        }
+        visiting.remove(name);
+        visited.insert(name.to_owned());
+        Ok(())
+    }
+
+    let mut adjacency = HashMap::new();
+    for rule in &ast.rules {
+        let mut targets = Vec::new();
+        collect_rule_refs(&rule.expansions, &rule_names, &mut targets);
+        adjacency.insert(rule.name.clone(), targets);
+    }
+    let mut visiting = HashSet::new();
+    let mut visited = HashSet::new();
+    for rule in &ast.rules {
+        check_cycles(&rule.name, &adjacency, &mut visiting, &mut visited)?;
+    }
+
+    fn rewrite_atom(
+        atom: &Atom,
+        mapping: &HashMap<String, String>,
+    ) -> Result<Atom> {
+        Ok(match atom {
+            Atom::Group(expansions) => {
+                Atom::Group(rewrite_expansions(expansions, mapping)?)
+            }
+            Atom::Maybe(expansions) => {
+                Atom::Maybe(rewrite_expansions(expansions, mapping)?)
+            }
+            Atom::Not(inner) => Atom::Not(Box::new(rewrite_atom(inner, mapping)?)),
+            Atom::Value(Value::Name(name)) => Atom::Value(Value::Name(
+                mapping.get(name).cloned().unwrap_or_else(|| name.clone()),
+            )),
+            Atom::Value(value) => Atom::Value(value.clone()),
+        })
+    }
+
+    fn rewrite_expansions(
+        expansions: &Expansions,
+        mapping: &HashMap<String, String>,
+    ) -> Result<Expansions> {
+        let mut aliases = Vec::with_capacity(expansions.0.len());
+        for alias in &expansions.0 {
+            let mut conjuncts = Vec::with_capacity(alias.conjuncts.len());
+            for expansion in &alias.conjuncts {
+                let mut exprs = Vec::with_capacity(expansion.0.len());
+                for expr in &expansion.0 {
+                    exprs.push(Expr {
+                        atom: rewrite_atom(&expr.atom, mapping)?,
+                        op: expr.op,
+                        range: expr.range,
+                    });
+                }
+                conjuncts.push(Expansion(exprs));
+            }
+            aliases.push(Alias {
+                conjuncts,
+                alias: alias.alias.clone(),
+            });
+        }
+        Ok(Expansions(aliases))
+    }
+
+    // Original terminals must not depend on rules; rules are converted below.
+    for terminal in &ast.terminals {
+        let mut refs = Vec::new();
+        collect_rule_refs(&terminal.expansions, &rule_names, &mut refs);
+        if let Some(name) = refs.first() {
+            return Err(grammar_err(format!(
+                "custom tool Lark terminal {:?} references rule {name:?}",
+                terminal.name
+            )));
+        }
+    }
+    for ignore in &ast.ignores {
+        let mut refs = Vec::new();
+        collect_rule_refs(ignore, &rule_names, &mut refs);
+        if let Some(name) = refs.first() {
+            return Err(grammar_err(format!(
+                "custom tool Lark %ignore references rule {name:?}"
+            )));
+        }
+    }
+
+    let mut collapsed_terminals = Vec::with_capacity(ast.rules.len());
+    for rule in &ast.rules {
+        collapsed_terminals.push(TerminalDef {
+            name: mapping[&rule.name].clone(),
+            priority: rule.priority.clone(),
+            expansions: rewrite_expansions(&rule.expansions, &mapping)?,
+        });
+    }
+    let start_terminal = mapping["start"].clone();
+    ast.terminals.extend(collapsed_terminals);
+    ast.rules = vec![RuleDef {
+        name: "start".to_owned(),
+        modifiers: String::new(),
+        priority: None,
+        expansions: Expansions(vec![Alias {
+            conjuncts: vec![Expansion(vec![Expr {
+                atom: Atom::Value(Value::Name(start_terminal)),
+                op: None,
+                range: None,
+            }])],
+            alias: None,
+        }]),
+    }];
+    Ok(ast)
 }
 
 #[derive(Clone, Debug)]
@@ -2751,8 +2955,11 @@ LINE: /[^\\n]+/
     }
 
     #[test]
-    fn optional_chain_rewrite_enforces_grammar_budget() {
-        let source = format!("start:{}", " \"a\"?".repeat(15_000));
+    fn rule_collapse_rewrite_enforces_grammar_budget() {
+        let mut source = String::from("start: r0\n");
+        for index in 0..12_000 {
+            source.push_str(&format!("r{index}: \"a\"\n"));
+        }
         let error = rewrite_custom_lark_with_close(
             &source,
             ParameterClose::Text("</parameter>"),
@@ -2791,7 +2998,8 @@ LINE: /[^\\n]+/
     #[test]
     fn hyphenated_identifiers_and_unspaced_arrows_rewrite() {
         let rewritten = rewrite_text("start: my-rule\nmy-rule: MY-TOK\nMY-TOK: /a+/\n");
-        assert!(rewritten.contains("my-rule:"));
+        assert!(rewritten.contains("FLARE_CLOSE_RULE_"));
+        assert!(rewritten.contains("(MY-TOK)"));
         assert!(rewritten.contains("MY-TOK:"));
         let rewritten = rewrite_text("start: item->my_item\nitem: \"a\"\n");
         assert!(rewritten.contains("-> my_item"));

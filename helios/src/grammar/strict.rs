@@ -7527,4 +7527,74 @@ eof_line: \"*** End of File\" LF
         assert!(!rg.allows(u32::from(b']')));
         assert!(!rg.allows(u32::from(b'|')));
     }
+
+    #[test]
+    fn custom_lark_rejects_forbidden_delimiter_split_across_terminals() {
+        let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let mut syntax = crate::model::testing::metadata().frontend;
+        syntax.reasoning = None;
+        syntax.tools = Some(ToolParser {
+            kind: ToolParserKind::QwenCoder,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+        });
+        let mut out_cfg = OutputConfig {
+            syntax,
+            control_tokens: vec![],
+            content: TaggedConfig {
+                structured: false,
+                start: OutputStart::Content,
+                tools: vec![json!({"type":"function","function":{"name":"split","parameters":{"type":"object","properties":{"input":{"type":"string"}}}}})],
+                strip_tool_markup: false,
+            },
+        };
+        let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
+        let wire = |value: &str| {
+            format!(
+                "<tool_call><function=split><parameter=input>{value}</parameter></function></tool_call>"
+            )
+        };
+        for (source, forbidden) in [
+            (
+                "start: A B | safe\nA: \"</\"\nB: \"parameter>X\"\nsafe: \"safe\"\n",
+                "</parameter>X",
+            ),
+            (
+                "start: \"</\" \"parameter>Y\" | safe\nsafe: \"safe\"\n",
+                "</parameter>Y",
+            ),
+            (
+                "start: first second | safe\nfirst: \"</\"\nsecond: \"parameter>Z\"\nsafe: \"safe\"\n",
+                "</parameter>Z",
+            ),
+        ] {
+            let plan = ToolGrammarPlan {
+                tools: vec![StrictToolSpec {
+                    name: "split".into(),
+                    constraint: ToolConstraint::CustomGrammar {
+                        syntax: "lark",
+                        source,
+                    },
+                }],
+                syntax: Some((ToolParserKind::QwenCoder, 0, String::new())),
+                dsml_token: None,
+                allow_undeclared: false,
+                require_call: true,
+                single_call: true,
+            };
+            compiler
+                .compile_presented_strict_tools(None, Some(&env), &plan, Some(&mut out_cfg.content))
+                .unwrap();
+            assert!(
+                accepts_bytes(&compiler, &env, &plan, &wire("safe"), 256),
+                "safe value rejected for {source:?}"
+            );
+            assert!(
+                !accepts_bytes(&compiler, &env, &plan, &wire(forbidden), 256),
+                "cross-terminal forbidden delimiter {forbidden:?} was accepted for {source:?}"
+            );
+        }
+    }
 }

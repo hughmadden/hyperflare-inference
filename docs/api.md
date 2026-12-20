@@ -473,13 +473,19 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   not a valid wire identifier prevent that grammar attachment. Required and
   named selection validate ≥1 completed declared call (missing -> HTTP 500 or
   terminal SSE error).
-  Responses maps text custom tools via `{"input": string}` (post-completion
-  Lark/regex validation, unconstrained during generation) and flattens
-  namespaces to unique `namespace__name` (400 on collision/duplicate; empty
-  wrappers omitted). `parallel_tool_calls: false` / `disable_parallel_tool_use:
-  true` discards any second call (before name check) and cancels at submission
-  boundaries, completing normally with the first call (reader-paced cancel;
-  may increment `flare_requests_cancelled_total` and include opening tokens in
+  Responses maps text custom tools via `{"input": string}`. Active Lark/regex
+  custom tool grammars are compiled into the generation grammar for DSML, Qwen,
+  GLM, and TMLv0 JSON (regex only): they consume the wire closing delimiter and
+  exclude reserved delimiters throughout the generated value, including across
+  terminal boundaries; custom Lark grammars must be acyclic and cannot use
+  `%ignore` or rule modifiers so the whole generated value can be intersected
+  with the delimiter exclusion. Dialects that do not compile a custom grammar
+  validate after completion. Responses flattens namespaces to unique
+  `namespace__name` (400 on collision/duplicate; empty wrappers omitted).
+  `parallel_tool_calls: false` / `disable_parallel_tool_use: true` discards any
+  second call (before name check) and cancels at submission boundaries,
+  completing normally with the first call (reader-paced cancel; may increment
+  `flare_requests_cancelled_total` and include opening tokens in
   token IDs/logprobs). Parallel tool results with unique IDs matching the
   preceding assistant message reorder to call order (text+images together;
   missing/duplicate/unknown IDs keep supplied order; never cross another
