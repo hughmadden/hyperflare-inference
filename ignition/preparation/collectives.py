@@ -445,10 +445,11 @@ class CollectivePreparation:
                 # Name-fallback components (ordinary uneven tails, including aliased
                 # ones) must agree on every rank, even when only rank zero carries a
                 # unique declaration and the shared declaration cohort matches itself.
+                # Keep validating declaration-equivalent alias cohorts below so each
+                # name agreeing with itself cannot hide an intra-rank alias conflict.
                 root = gathered[present[0]]
                 if any(root[name] != gathered[index][name] for index in present[1:]):
                     cohort_differing.add(name)
-                continue
             position_set = set(positions)
             checked_sigs = set()
             for index in present:
@@ -613,11 +614,19 @@ class CollectivePreparation:
 
         chosen_decl = {}
         chosen_name = {}
+        chosen_name_home = {}
         name_decls = {}
+        request_name_ranks = {}
         for record in records:
             chosen_decl.setdefault(record["decl_key"], (record["payload"], record["config"]))
-            chosen_name.setdefault(record["name_key"], (record["payload"], record["config"]))
+            if record["name_key"] not in chosen_name:
+                chosen_name[record["name_key"]] = (record["payload"], record["config"])
+                chosen_name_home[record["name_key"]] = record["rank_pos"]
             name_decls.setdefault(record["name_key"], set()).add(record["decl_key"])
+            request_name_ranks.setdefault(record["name_key"][0], set()).add(record["rank_pos"])
+        common_request_name = {
+            name for name, ranks in request_name_ranks.items() if len(ranks) > 1
+        }
 
         def uses_chosen_name(name_key):
             if name_key not in common_name:
@@ -656,24 +665,46 @@ class CollectivePreparation:
         for root, indices in components.items():
             ordered = sorted(indices, key=lambda index: records[index]["order"])
             component_names = {records[index]["name_key"] for index in ordered}
+            shared_names = {name for name in component_names if name in common_name}
             chosen_targets = {
-                name: chosen_name[name] for name in component_names
-                if uses_chosen_name(name)
+                name: chosen_name[name] for name in shared_names
             }
             # Ordinary uneven tails reconcile by rank-zero request name across every
-            # alias and declaration cohort, as long as all component names use name
-            # fallback and their representatives agree on the selected payload. This
-            # preserves rank-zero determinism for non-rotated aliases while rotated
-            # multi-name components (whose names include declaration-only cohorts)
+            # shared alias and declaration cohort, as long as all shared names use
+            # name fallback and their representatives agree on the selected payload.
+            # Rank-local aliases follow the shared target unless they share a request
+            # name across rotated child components or appear on the home rank of the
+            # selected names with a conflicting payload, which keeps declaration-
+            # equivalent rank-zero aliases declaration anchored. Rotated multi-name
+            # components (whose shared names include declaration-only cohorts) also
             # remain declaration anchored.
-            if len(chosen_targets) == len(component_names) and len(
-                {target[0] for target in chosen_targets.values()}
-            ) == 1:
-                component_targets[root] = chosen_targets[
-                    records[ordered[0]]["name_key"]
-                ]
-                component_name_fallback[root] = True
-                continue
+            if (
+                shared_names
+                and all(uses_chosen_name(name) for name in shared_names)
+                and len({target[0] for target in chosen_targets.values()}) == 1
+            ):
+                shared_payload = next(iter(chosen_targets.values()))[0]
+                home_ranks = {chosen_name_home[name] for name in shared_names}
+                local_names = component_names - shared_names
+                local_conflict = any(
+                    records[index]["name_key"] in local_names
+                    and (
+                        records[index]["name_key"][0] in common_request_name
+                        or (
+                            records[index]["rank_pos"] in home_ranks
+                            and records[index]["payload"] != shared_payload
+                        )
+                    )
+                    for index in ordered
+                )
+                if not local_conflict:
+                    component_targets[root] = next(
+                        chosen_name[records[index]["name_key"]]
+                        for index in ordered
+                        if records[index]["name_key"] in shared_names
+                    )
+                    component_name_fallback[root] = True
+                    continue
             anchored = [
                 index for index in ordered
                 if records[index]["decl_key"] in common_decl

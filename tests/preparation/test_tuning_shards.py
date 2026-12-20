@@ -1254,3 +1254,149 @@ def test_reconcile_selections_preserves_name_fallback_for_aliased_uneven_tails(t
         tmp_path,
         "gloo_reconcile_aliased_uneven_tail_store",
     )
+
+
+def _gloo_reconcile_asymmetric_aliased_uneven_tail_worker(rank, store_path, queue):
+    from datetime import timedelta
+    import torch.distributed as dist
+
+    dist.init_process_group("gloo", init_method=f"file://{store_path}", rank=rank, world_size=3,
+                            timeout=timedelta(seconds=30))
+    try:
+        coordinator = CollectivePreparation(dist.group.WORLD)
+
+        def assert_agreement_rejects(entries, context):
+            try:
+                coordinator.agree_selections(entries)
+            except RuntimeError as exc:
+                assert "kernel selections differ" in str(exc), (context, str(exc))
+            else:
+                raise AssertionError(f"agree_selections must reject divergent selections: {context}")
+
+        # Asymmetric aliases: ranks 0 and 2 request x,y while rank 1 additionally carries a
+        # rank-local z with the same declaration as its shared x,y. The rank-local alias must
+        # not disable rank-zero shared-name fallback for the shared names or for itself.
+        scenarios = [
+            (
+                "reviewer",
+                {0: {"x": 1, "y": 1}, 1: {"x": 2, "y": 2, "z": 2}, 2: {"x": 1, "y": 1}},
+            ),
+            (
+                "initially_stable",
+                {0: {"x": 1, "y": 1}, 1: {"x": 2, "y": 2, "z": 2}, 2: {"x": 2, "y": 2}},
+            ),
+            (
+                "forced_shared",
+                {0: {"x": 1, "y": 1}, 1: {"x": 2, "y": 2, "z": 2}, 2: {"x": 3, "y": 2}},
+            ),
+        ]
+        for scenario, rank_configs in scenarios:
+            for common_order in ("xy", "yx"):
+                names = {
+                    0: tuple(common_order),
+                    1: tuple(common_order) + ("z",),
+                    2: tuple(common_order),
+                }
+                sizes = {0: 99, 1: 32, 2: 32}
+                original = {
+                    name: rank_configs[rank][name]
+                    for name in names[rank]
+                }
+                reqs = {}
+                for name in names[rank]:
+                    req = request(name, sizes[rank])
+                    _set_plan_config(req.plan, original[name])
+                    reqs[name] = req
+                ordered = tuple(reqs[name] for name in names[rank])
+                context = f"rank {rank} scenario={scenario} order={common_order}"
+                assert_agreement_rejects(
+                    _selection_entries(ordered), f"{context} pre-reconcile"
+                )
+                changes, changed = coordinator.reconcile_selections(ordered)
+                assert changed is True, context
+                assert_agreement_rejects(
+                    _selection_entries(ordered), f"{context} pre-adoption"
+                )
+                effective = _effective_after_b12x_alias_expansion(
+                    ordered, changes, changed, original
+                )
+                expected = {name: 1 for name in names[rank]}
+                assert effective == expected, (
+                    f"{context}: effective={effective} expected={expected}"
+                )
+                for name in names[rank]:
+                    _set_plan_config(reqs[name].plan, effective[name])
+                assert coordinator.reconcile_selections(ordered) == ({}, False), context
+                coordinator.agree_selections(_selection_entries(ordered))
+        queue.put((rank, "ok"))
+    except BaseException as exc:
+        queue.put((rank, repr(exc)))
+        raise
+    finally:
+        dist.destroy_process_group()
+
+
+def test_reconcile_selections_preserves_name_fallback_for_asymmetric_aliases(tmp_path):
+    _run_gloo_workers(
+        _gloo_reconcile_asymmetric_aliased_uneven_tail_worker,
+        3,
+        tmp_path,
+        "gloo_reconcile_asymmetric_aliased_uneven_tail_store",
+    )
+
+
+def _gloo_agree_cross_alias_disagreement_worker(rank, store_path, queue):
+    from datetime import timedelta
+    import torch.distributed as dist
+
+    dist.init_process_group("gloo", init_method=f"file://{store_path}", rank=rank, world_size=2,
+                            timeout=timedelta(seconds=30))
+    try:
+        coordinator = CollectivePreparation(dist.group.WORLD)
+        size = 99 if rank == 0 else 32
+        reqs = {}
+        for name in ("x", "y"):
+            req = request(name, size)
+            _set_plan_config(req.plan, 1 if rank == 0 else 2)
+            reqs[name] = req
+        ordered = (reqs["x"], reqs["y"])
+        changes, changed = coordinator.reconcile_selections(ordered)
+        assert changed is True
+        for plan, config in changes.items():
+            _set_plan_config(plan, config)
+        assert coordinator.reconcile_selections(ordered) == ({}, False)
+        coordinator.agree_selections(_selection_entries(ordered))
+
+        # Each name agrees across ranks, but declaration-equivalent aliases disagree
+        # with each other on every rank. Agreement must still reject the selection.
+        entries = [
+            {
+                "name": name,
+                "component": ordered[0].plan.component_id,
+                "config": ordered[0].plan.contract.config_payload(width).to_dict(),
+            }
+            for name, width in (("x", 1), ("y", 2))
+        ]
+        try:
+            coordinator.agree_selections(entries)
+        except RuntimeError as exc:
+            assert "kernel selections differ" in str(exc), str(exc)
+        else:
+            raise AssertionError(
+                "agree_selections must reject declaration-equivalent aliases that disagree"
+            )
+        queue.put((rank, "ok"))
+    except BaseException as exc:
+        queue.put((rank, repr(exc)))
+        raise
+    finally:
+        dist.destroy_process_group()
+
+
+def test_agree_selections_rejects_cross_alias_disagreement(tmp_path):
+    _run_gloo_workers(
+        _gloo_agree_cross_alias_disagreement_worker,
+        2,
+        tmp_path,
+        "gloo_agree_cross_alias_disagreement_store",
+    )
