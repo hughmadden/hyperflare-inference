@@ -322,3 +322,42 @@ fn contested_disk_record_slots_recover_a_deep_prefix_without_pinning_waiters() {
     drop(worker);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn disk_write_backoff_suppresses_budget_and_queue_store_retries() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+
+    for reason in [StoreReason::Budget, StoreReason::Queue] {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.pages = 32;
+        let (_sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let mut store = FakeStore::new(None);
+        store.disk_write_backoff = true;
+        store.store_outcomes.push_back(Retry(reason));
+        worker.attach_store(Some(Box::new(store)));
+
+        let id = unpinned_checkpoint(&mut worker, 9, 64);
+        worker.service_store().unwrap();
+        assert_eq!(worker.deferred_stores, [(id, reason)]);
+        assert_eq!(pins(&worker, id), 0);
+        assert_eq!(fake_store(&mut worker).stored.len(), 1);
+
+        // Unrelated store progress during ENOSPC backoff must not re-claim a
+        // Budget/Queue deferral and burn another store attempt.
+        fake_store(&mut worker).progress += 1;
+        fake_store(&mut worker).store_outcomes.push_back(Queued);
+        worker.service_store().unwrap();
+        assert_eq!(fake_store(&mut worker).stored.len(), 1);
+        assert_eq!(worker.deferred_stores, [(id, reason)]);
+        assert_eq!(pins(&worker, id), 0);
+
+        // The single backoff-expiry progress edge retries once and queues.
+        fake_store(&mut worker).disk_write_backoff = false;
+        fake_store(&mut worker).progress += 1;
+        worker.service_store().unwrap();
+        assert_eq!(fake_store(&mut worker).stored.len(), 2);
+        assert!(worker.deferred_stores.is_empty());
+        assert_eq!(pins(&worker, id), 1);
+    }
+}

@@ -3238,6 +3238,13 @@ impl DiskStore {
         reserve: bool,
         capture_role: crate::CaptureRole,
     ) -> Result<Option<(Header, PathBuf, PathBuf)>> {
+        // A charged reservation may reclaim space through `make_room`, so it
+        // must not evict committed records while filesystem-pressure backoff is
+        // active. Uncharged metadata (`reserve == false`) still indexes a DRAM
+        // copy without taking disk space.
+        if reserve && self.retry_after.is_some() {
+            return Ok(None);
+        }
         if self.has_pending_reclaim(key) {
             return Ok(None);
         }

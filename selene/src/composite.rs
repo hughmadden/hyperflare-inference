@@ -631,6 +631,7 @@ impl CompositeStore {
             if self.disk.preserves_all_committed()
                 || (self.disk.drain_eviction.is_some() && self.disk.pending_bytes() > 0)
                 || self.disk.has_pending_reclaim(key)
+                || self.disk.retry_after.is_some()
                 || self.disk.has_held_spills()
                 || self
                     .disk
@@ -10659,6 +10660,134 @@ mod tests {
         store.close().unwrap();
         drop(store);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn enospc_backoff_retains_committed_record_for_profitable_composite_capture() {
+        let Some(directory) = test_directory("composite", "enospc-backoff-composite-capture") else {
+            return;
+        };
+        let flag = directory.join("full");
+        let faults = crate::disk::Faults {
+            disk_full: Some(flag.clone()),
+            ..Default::default()
+        };
+        let mut store = composite_with_faults(&directory, 64, 8, 1 << 30, faults);
+        let mut ids = Ids::new();
+        fn salted(tokens: u64, salt: u32) -> PrefixHistory {
+            let mut history = PrefixHistory::new(IDENTITY);
+            let list: Vec<u32> = (0..tokens as u32)
+                .map(|t| t.wrapping_mul(2654435761).wrapping_add(salt))
+                .collect();
+            history.append(&list, &[]).unwrap();
+            history
+        }
+
+        // A committed one-page root occupies half the disk budget.
+        let committed_hist = salted(PAGE_TOKENS, 101);
+        let committed = checkpoint(
+            &mut ids,
+            &committed_hist,
+            PAGE_TOKENS,
+            None,
+            pages(0..1),
+            1,
+            StateSlotId(1),
+        );
+        written(&mut store, &committed, None, 1);
+        assert!(store.disk.index().node(&committed.key).unwrap().ready);
+        assert_eq!(store.stats().disk_records, 1);
+        let record_bytes = store.disk.index().node(&committed.key).unwrap().location.bytes;
+        assert!(record_bytes > 0);
+        store.disk.set_limit(2 * record_bytes);
+
+        // Arm filesystem-pressure backoff with a real ENOSPC on a second root.
+        fs::write(&flag, []).unwrap();
+        let failed_hist = salted(PAGE_TOKENS, 102);
+        let failed = checkpoint(
+            &mut ids,
+            &failed_hist,
+            PAGE_TOKENS,
+            None,
+            pages(1..2),
+            1,
+            StateSlotId(2),
+        );
+        let mut events = Vec::new();
+        let (_, bytes) = copy_landed(&mut store, &failed, None, 2);
+        store.memory_stored(failed.id, failed.key, Ok(bytes), &mut events);
+        assert!(matches!(
+            events.as_slice(),
+            [StoreEvent::Stored { result: Ok(_), .. }]
+        ));
+        assert!(store.parked.get(&failed.key).is_some_and(|p| p.reserved));
+        assert!(
+            store.disk.index().node(&committed.key).is_some(),
+            "committed record must survive reserving the failing capture"
+        );
+        assert_eq!(store.spill(failed.key), Some(failed.key));
+        assert!(
+            store.disk.index().node(&committed.key).is_some(),
+            "committed record must survive starting the failing write"
+        );
+        poll_until(&mut store, &mut events, |s| s.disk.retry_after.is_some());
+        let retry_at = store.disk.retry_after.expect("ENOSPC must arm backoff");
+        assert!(store.disk.index().node(&committed.key).unwrap().ready);
+        assert_eq!(store.stats().disk_records, 1);
+
+        // A newly landed profitable composite capture must not reserve charged
+        // disk space (and evict the committed record) while backoff is active.
+        let fresh_hist = salted(PAGE_TOKENS, 103);
+        let fresh = checkpoint(
+            &mut ids,
+            &fresh_hist,
+            PAGE_TOKENS,
+            None,
+            pages(2..3),
+            1,
+            StateSlotId(3),
+        );
+        let (_, bytes) = copy_landed(&mut store, &fresh, None, 3);
+        store.memory_stored(fresh.id, fresh.key, Ok(bytes), &mut events);
+        assert!(
+            store
+                .disk
+                .index()
+                .node(&committed.key)
+                .is_some_and(|n| n.ready),
+            "ENOSPC backoff must retain committed record"
+        );
+        assert_eq!(store.stats().disk_records, 1);
+        assert_eq!(store.disk.retry_after, Some(retry_at));
+        assert!(
+            store.parked.get(&fresh.key).is_some_and(|p| !p.reserved),
+            "profitable capture must stay uncharged while backoff is active"
+        );
+        assert_eq!(store.disk.stats().dropped[3], 0);
+        assert!(store.stats().held[0] > 0);
+
+        // After space returns and backoff expires, all three records commit.
+        fs::remove_file(&flag).unwrap();
+        store.disk.set_limit(4 * record_bytes);
+        store.poll_at(&mut events, retry_at).unwrap();
+        store.spill(failed.key);
+        poll_until(&mut store, &mut events, |s| {
+            s.disk.index().node(&failed.key).is_some_and(|n| n.ready)
+        });
+        store.spill(fresh.key);
+        poll_until(&mut store, &mut events, |s| {
+            s.disk.index().node(&fresh.key).is_some_and(|n| n.ready)
+        });
+        assert!(
+            store
+                .disk
+                .index()
+                .node(&committed.key)
+                .is_some_and(|n| n.ready)
+        );
+        store.close().unwrap();
+        drop(store);
+        fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

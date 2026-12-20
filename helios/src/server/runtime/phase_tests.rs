@@ -2337,6 +2337,7 @@ struct FakeStore {
     retry_slabs_ready: Option<std::collections::HashSet<crate::cache::CheckpointId>>,
     inbound_rate: f64,
     active_inbound_rate: f64,
+    disk_write_backoff: bool,
 }
 
 impl FakeStore {
@@ -2379,6 +2380,7 @@ impl FakeStore {
             retry_slabs_ready: None,
             inbound_rate: 0.0,
             active_inbound_rate: 0.0,
+            disk_write_backoff: false,
         }
     }
 }
@@ -2543,6 +2545,7 @@ impl flare_selene::HostStore for FakeStore {
             outbound_in_flight: self.outbound_in_flight,
             inbound_rate: self.inbound_rate,
             active_inbound_rate: self.active_inbound_rate,
+            disk_write_backoff: self.disk_write_backoff,
             ..Default::default()
         }
     }
