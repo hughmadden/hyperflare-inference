@@ -72,7 +72,12 @@ pub(super) struct PackedRoundShape {
     pub width: usize,
     pub tokens: usize,
     pub nanos: u64,
+    /// Fresh, non-invalidated per-stratum medians eligible for interpolation and clamping.
     medians: [Option<u64>; DECODE_CTX_STRATA],
+    /// Retained per-stratum ranking medians including invalidated exact-stratum costs.
+    retained: [Option<u64>; DECODE_CTX_STRATA],
+    /// Strata explicitly invalidated/contradicted: retained values remain exact-only ranking.
+    invalidated: [bool; DECODE_CTX_STRATA],
 }
 
 impl PackedRoundShape {
@@ -80,7 +85,15 @@ impl PackedRoundShape {
         if self.nanos == 0 {
             return 0;
         }
-        DecodeCostModel::predict_from_medians(&self.medians, total_kv).unwrap_or(self.nanos)
+        let s = DecodeCostModel::stratum(total_kv);
+        if self.invalidated[s] {
+            return self.retained[s].unwrap_or(self.nanos);
+        }
+        if self.medians.iter().any(Option::is_some) {
+            return DecodeCostModel::predict_from_stratum(&self.medians, s)
+                .unwrap_or(self.nanos);
+        }
+        DecodeCostModel::predict_from_stratum(&self.retained, s).unwrap_or(self.nanos)
     }
 }
 
@@ -120,6 +133,9 @@ struct DecodeCostModel {
     /// Per-stratum invalidation for contradicted/held-single-sample graphs so a refresh in one
     /// KV stratum cannot resurrect another retained stratum as fresh.
     stale: [bool; DECODE_CTX_STRATA],
+    /// Per-stratum spike samples awaiting an independent follow-up replay; a pending spike in
+    /// one KV stratum must not confirm a spike observed in another stratum.
+    pending_spike: [bool; DECODE_CTX_STRATA],
 }
 
 impl DecodeCostModel {
@@ -133,6 +149,7 @@ impl DecodeCostModel {
         self.medians = [None; DECODE_CTX_STRATA];
         self.observed_at_ns = [0; DECODE_CTX_STRATA];
         self.stale = [false; DECODE_CTX_STRATA];
+        self.pending_spike = [false; DECODE_CTX_STRATA];
         if nanos == 0 {
             return;
         }
@@ -160,6 +177,7 @@ impl DecodeCostModel {
             self.medians[s] = Some(nanos);
             self.observed_at_ns[s] = now_ns;
             self.stale[s] = false;
+            self.pending_spike[s] = false;
             return;
         }
         let stratum_fresh =
@@ -182,6 +200,7 @@ impl DecodeCostModel {
                 self.stale[s] = true;
             }
         }
+        self.pending_spike = [false; DECODE_CTX_STRATA];
     }
 
     /// Marks one KV stratum invalid without invalidating independently measured siblings.
@@ -190,6 +209,25 @@ impl DecodeCostModel {
         if self.medians[s].is_some() {
             self.stale[s] = true;
         }
+    }
+
+    /// Marks one KV stratum as awaiting independent confirmation of a detected slowdown spike.
+    fn mark_pending_spike(&mut self, total_kv: u64) {
+        let s = Self::stratum(total_kv);
+        self.pending_spike[s] = true;
+        self.invalidate_stratum(total_kv);
+    }
+
+    fn pending_spike_at(&self, total_kv: u64) -> bool {
+        self.pending_spike[Self::stratum(total_kv)]
+    }
+
+    fn any_pending_spike(&self) -> bool {
+        self.pending_spike.iter().any(|&pending| pending)
+    }
+
+    fn stratum_invalidated(&self, total_kv: u64) -> bool {
+        self.stale[Self::stratum(total_kv)]
     }
 
     /// Retained median for an exact KV stratum, including invalidated ranking costs.
@@ -206,6 +244,7 @@ impl DecodeCostModel {
         self.medians[s] = Some(nanos);
         self.observed_at_ns[s] = now_ns;
         self.stale[s] = false;
+        self.pending_spike[s] = false;
     }
 
     fn is_stratum_fresh(&self, total_kv: u64, now_ns: u64, ttl_ns: u64) -> bool {
@@ -223,6 +262,25 @@ impl DecodeCostModel {
         })
     }
 
+    fn used_observed_at(
+        medians: &[Option<u64>; DECODE_CTX_STRATA],
+        observed_at_ns: &[u64; DECODE_CTX_STRATA],
+        s: usize,
+    ) -> Option<u64> {
+        if medians[s].is_some() {
+            return Some(observed_at_ns[s]);
+        }
+        let lower = (0..s).rev().find_map(|i| medians[i].map(|_| observed_at_ns[i]));
+        let higher = ((s + 1)..DECODE_CTX_STRATA)
+            .find_map(|i| medians[i].map(|_| observed_at_ns[i]));
+        match (lower, higher) {
+            (Some(lo), Some(hi)) => Some(lo.max(hi)),
+            (Some(lo), None) => Some(lo),
+            (None, Some(hi)) => Some(hi),
+            (None, None) => None,
+        }
+    }
+
     fn stratum_observed_at_ns(
         &self,
         total_kv: u64,
@@ -233,22 +291,11 @@ impl DecodeCostModel {
         if self.medians[s].is_some() {
             return Some(self.observed_at_ns[s]);
         }
-        let fresh_observed_at_ns = (0..DECODE_CTX_STRATA)
-            .filter(|&i| {
-                self.medians[i].is_some()
-                    && !self.stale[i]
-                    && now_ns.saturating_sub(self.observed_at_ns[i]) < ttl_ns
-            })
-            .map(|i| self.observed_at_ns[i])
-            .max();
-        if fresh_observed_at_ns.is_some() {
-            return fresh_observed_at_ns;
+        let fresh = self.fresh_medians_array(now_ns, ttl_ns);
+        if fresh.iter().any(Option::is_some) {
+            return Self::used_observed_at(&fresh, &self.observed_at_ns, s);
         }
-        self.medians
-            .iter()
-            .zip(&self.observed_at_ns)
-            .filter_map(|(med, &obs)| med.map(|_| obs))
-            .max()
+        Self::used_observed_at(&self.medians, &self.observed_at_ns, s)
     }
 
     fn predict_from_stratum(medians: &[Option<u64>; DECODE_CTX_STRATA], s: usize) -> Option<u64> {
@@ -270,15 +317,13 @@ impl DecodeCostModel {
         Self::predict_from_stratum(medians, Self::stratum(total_kv))
     }
 
-    /// Fresh non-invalidated medians clamped only among themselves. Returns `None` when
-    /// no fresh measurements are available.
-    fn fresh_medians_if_any(
+    /// Fresh non-invalidated medians clamped only among themselves.
+    fn fresh_medians_array(
         &self,
         now_ns: u64,
         ttl_ns: u64,
-    ) -> Option<[Option<u64>; DECODE_CTX_STRATA]> {
+    ) -> [Option<u64>; DECODE_CTX_STRATA] {
         let mut fresh = [None; DECODE_CTX_STRATA];
-        let mut any_fresh = false;
         for i in 0..DECODE_CTX_STRATA {
             let med = self.medians[i];
             if !self.stale[i]
@@ -286,20 +331,21 @@ impl DecodeCostModel {
                 && now_ns.saturating_sub(self.observed_at_ns[i]) < ttl_ns
             {
                 fresh[i] = med;
-                any_fresh = true;
             }
         }
-        if any_fresh {
-            enforce_non_decreasing_medians(&mut fresh);
-            Some(fresh)
-        } else {
-            None
-        }
+        enforce_non_decreasing_medians(&mut fresh);
+        fresh
     }
 
-    fn fresh_medians(&self, now_ns: u64, ttl_ns: u64) -> [Option<u64>; DECODE_CTX_STRATA] {
-        self.fresh_medians_if_any(now_ns, ttl_ns)
-            .unwrap_or(self.medians)
+    /// Fresh non-invalidated medians clamped only among themselves. Returns `None` when
+    /// no fresh measurements are available.
+    fn fresh_medians_if_any(
+        &self,
+        now_ns: u64,
+        ttl_ns: u64,
+    ) -> Option<[Option<u64>; DECODE_CTX_STRATA]> {
+        let fresh = self.fresh_medians_array(now_ns, ttl_ns);
+        fresh.iter().any(Option::is_some).then_some(fresh)
     }
 
     fn predict_at(&self, total_kv: u64, now_ns: u64, ttl_ns: u64) -> Option<u64> {
@@ -317,47 +363,74 @@ impl DecodeCostModel {
 }
 
 fn clamp_packed_round_shapes(shapes: &mut [PackedRoundShape]) {
-    let snapshot: Vec<(u64, [Option<u64>; DECODE_CTX_STRATA])> = shapes
+    struct Snapshot {
+        nanos: u64,
+        medians: [Option<u64>; DECODE_CTX_STRATA],
+        retained: [Option<u64>; DECODE_CTX_STRATA],
+        invalidated: [bool; DECODE_CTX_STRATA],
+    }
+    let snapshot: Vec<Snapshot> = shapes
         .iter()
-        .map(|s| {
-            let mut medians = s.medians;
+        .map(|shape| {
+            let mut medians = shape.medians;
+            for s in 0..DECODE_CTX_STRATA {
+                if shape.invalidated[s] {
+                    medians[s] = None;
+                }
+            }
             enforce_non_decreasing_medians(&mut medians);
-            (s.nanos, medians)
+            Snapshot {
+                nanos: shape.nanos,
+                medians,
+                retained: shape.retained,
+                invalidated: shape.invalidated,
+            }
         })
         .collect();
-    for (i, &(orig_nanos, orig_medians)) in snapshot.iter().enumerate() {
-        if orig_nanos == 0 {
+    for (i, orig) in snapshot.iter().enumerate() {
+        if orig.nanos == 0 {
             continue;
         }
-        let mut clamped_nanos = orig_nanos;
-        let mut base_medians = orig_medians;
-        for (j, &(other_nanos, other_medians)) in snapshot.iter().enumerate() {
-            if i == j || other_nanos == 0 {
+        let mut clamped_nanos = orig.nanos;
+        let mut base_retained = orig.retained;
+        let mut base_medians = orig.medians;
+        for (j, other) in snapshot.iter().enumerate() {
+            if i == j || other.nanos == 0 {
                 continue;
             }
             // Only clamp downward within the exact same (batch, drafts, width) packed ladder
             // so narrower packed capacities cannot exceed wider capacities in the same graph
-            // family, without cross-clamping drafts=0 or unenabled width shapes.
+            // family, without cross-clamping drafts=0 or unenabled width shapes. Invalidated
+            // retained ranking measurements never alter another shape's fresh medians.
             if shapes[i].batch == shapes[j].batch
                 && shapes[i].drafts == shapes[j].drafts
                 && shapes[i].width == shapes[j].width
                 && shapes[i].tokens <= shapes[j].tokens
             {
-                clamped_nanos = clamped_nanos.min(other_nanos);
-                for (dst, &other) in base_medians.iter_mut().zip(&other_medians) {
-                    if let (Some(a), Some(b)) = (*dst, other) {
+                clamped_nanos = clamped_nanos.min(other.nanos);
+                for s in 0..DECODE_CTX_STRATA {
+                    if orig.invalidated[s] || other.invalidated[s] {
+                        continue;
+                    }
+                    if let (Some(a), Some(b)) = (base_retained[s], other.retained[s]) {
+                        base_retained[s] = Some(a.min(b));
+                    }
+                }
+                for (dst, &other_median) in base_medians.iter_mut().zip(&other.medians) {
+                    if let (Some(a), Some(b)) = (*dst, other_median) {
                         *dst = Some(a.min(b));
                     }
                 }
             }
         }
-        // Cross-stratum anti-discount: when a dominated shape `i` lacks a measurement at
-        // stratum `s` while a dominating shape `j` measured both `s` (`j_hi`) and a lower
-        // stratum (`j_lo < j_hi`), scale `i`'s nearest lower median proportionally so a
-        // 0k-only narrow shape cannot undercut a wider shape measured at deep KV.
+        // Cross-stratum anti-discount: when a dominated shape `i` lacks a fresh measurement at
+        // stratum `s` while a dominating shape `j` has fresh measurements at both `s` (`j_hi`)
+        // and a lower stratum (`j_lo < j_hi`), scale `i`'s nearest lower fresh median
+        // proportionally so a 0k-only narrow shape cannot undercut a wider shape measured at
+        // deep KV. Retained or invalidated medians are never eligible to influence other shapes.
         let mut clamped_medians = base_medians;
         for s in 0..DECODE_CTX_STRATA {
-            if base_medians[s].is_some() {
+            if orig.invalidated[s] || base_medians[s].is_some() {
                 continue;
             }
             let Some((s_i, i_lo)) = (0..s).rev().find_map(|k| base_medians[k].map(|v| (k, v)))
@@ -366,8 +439,8 @@ fn clamp_packed_round_shapes(shapes: &mut [PackedRoundShape]) {
             };
             let mut lifted: Option<u64> = None;
             let mut cap_at_s: Option<u64> = None;
-            for (j, &(other_nanos, other_medians)) in snapshot.iter().enumerate() {
-                if i == j || other_nanos == 0 {
+            for (j, other) in snapshot.iter().enumerate() {
+                if i == j || other.nanos == 0 || other.invalidated[s] {
                     continue;
                 }
                 if shapes[i].batch == shapes[j].batch
@@ -375,13 +448,13 @@ fn clamp_packed_round_shapes(shapes: &mut [PackedRoundShape]) {
                     && shapes[i].drafts <= shapes[j].drafts
                     && shapes[i].width <= shapes[j].width
                 {
-                    let Some(j_hi) = other_medians[s] else {
+                    let Some(j_hi) = other.medians[s] else {
                         continue;
                     };
                     cap_at_s = Some(cap_at_s.map_or(j_hi, |c| c.min(j_hi)));
-                    let j_lo = other_medians[s_i]
-                        .or_else(|| ((s_i + 1)..s).find_map(|k| other_medians[k]))
-                        .or_else(|| (0..s_i).rev().find_map(|k| other_medians[k]));
+                    let j_lo = other.medians[s_i]
+                        .or_else(|| ((s_i + 1)..s).find_map(|k| other.medians[k]))
+                        .or_else(|| (0..s_i).rev().find_map(|k| other.medians[k]));
                     if let Some(j_lo) = j_lo
                         && j_lo > 0
                         && j_hi > j_lo
@@ -404,6 +477,7 @@ fn clamp_packed_round_shapes(shapes: &mut [PackedRoundShape]) {
         enforce_non_decreasing_medians(&mut clamped_medians);
         shapes[i].nanos = clamped_nanos;
         shapes[i].medians = clamped_medians;
+        shapes[i].retained = base_retained;
     }
 }
 
@@ -1932,13 +2006,35 @@ impl ActionCosts {
             .entries
             .iter()
             .filter(|(key, _)| key.kind == GraphKind::Speculative && key.packed != 0)
-            .map(|(key, estimate)| PackedRoundShape {
-                batch: key.batch, drafts: key.drafts, width: key.tokens, tokens: key.packed,
-                nanos: estimate.nanos,
-                medians: estimate.decode.as_ref().map_or(
-                    [None; DECODE_CTX_STRATA],
-                    |m| m.fresh_medians(self.now_ns, self.ttl_ns),
-                ),
+            .map(|(key, estimate)| {
+                let (medians, retained, invalidated): (
+                    [Option<u64>; DECODE_CTX_STRATA],
+                    [Option<u64>; DECODE_CTX_STRATA],
+                    [bool; DECODE_CTX_STRATA],
+                ) = estimate.decode.as_ref().map_or(
+                    (
+                        [None; DECODE_CTX_STRATA],
+                        [None; DECODE_CTX_STRATA],
+                        [false; DECODE_CTX_STRATA],
+                    ),
+                    |m| {
+                        (
+                            m.fresh_medians_array(self.now_ns, self.ttl_ns),
+                            m.medians,
+                            m.stale,
+                        )
+                    },
+                );
+                PackedRoundShape {
+                    batch: key.batch,
+                    drafts: key.drafts,
+                    width: key.tokens,
+                    tokens: key.packed,
+                    nanos: estimate.nanos,
+                    medians,
+                    retained,
+                    invalidated,
+                }
             })
             .collect();
         clamp_packed_round_shapes(&mut shapes);
@@ -2158,37 +2254,86 @@ impl ActionCosts {
                     estimate.state = ObservationState::Confirmed;
                 } else if key.kind == GraphKind::Speculative {
                     let prev_nanos = estimate.nanos;
-                    let slow_spike = estimate.state == ObservationState::Confirmed
-                        && match estimate.decode.as_ref() {
-                            Some(model) => model.stratum_median(total_kv).is_some_and(|baseline| {
+                    let decode_pending_here = estimate
+                        .decode
+                        .as_ref()
+                        .is_some_and(|model| model.pending_spike_at(total_kv));
+                    let decode_pending_other = estimate.decode.as_ref().is_some_and(|model| {
+                        model.any_pending_spike() && !model.pending_spike_at(total_kv)
+                    });
+                    let baseline = estimate
+                        .decode
+                        .as_ref()
+                        .and_then(|model| model.stratum_median(total_kv));
+                    let spike_eligible = estimate.state == ObservationState::Confirmed
+                        || (estimate.state == ObservationState::StaleSingleSample
+                            && decode_pending_other
+                            && estimate
+                                .decode
+                                .as_ref()
+                                .is_some_and(|model| !model.stratum_invalidated(total_kv)));
+                    let slow_spike = spike_eligible
+                        && match (estimate.decode.as_ref(), baseline) {
+                            (Some(_), Some(baseline)) => {
                                 baseline > 0
                                     && u128::from(sample) * 5 > u128::from(baseline) * 6
-                            }),
-                            None => {
+                            }
+                            (Some(_), None) => false,
+                            (None, _) => {
                                 prev_nanos > 0
                                     && u128::from(sample) * 5 > u128::from(prev_nanos) * 6
                             }
                         };
-                    let (keep_window, next_state) = if estimate.state == ObservationState::StaleSingleSample {
-                        (false, ObservationState::Confirmed)
+                    let (keep_window, next_state, new_pending_spike) = if decode_pending_here {
+                        // This replay independently confirms (or rejects) the pending spike in
+                        // its own stratum without clearing another stratum's pending spike.
+                        (
+                            false,
+                            if decode_pending_other {
+                                ObservationState::StaleSingleSample
+                            } else {
+                                ObservationState::Confirmed
+                            },
+                            false,
+                        )
+                    } else if estimate.state == ObservationState::StaleSingleSample
+                        && !decode_pending_other
+                    {
+                        (false, ObservationState::Confirmed, false)
                     } else if !fresh {
                         if slow_spike {
-                            (true, ObservationState::StaleSingleSample)
+                            (true, ObservationState::StaleSingleSample, true)
                         } else {
-                            (false, ObservationState::SingleSample)
+                            (
+                                false,
+                                if decode_pending_other {
+                                    ObservationState::StaleSingleSample
+                                } else {
+                                    ObservationState::SingleSample
+                                },
+                                false,
+                            )
                         }
                     } else if estimate.state == ObservationState::SingleSample
                         && u128::from(sample) * 4 < u128::from(estimate.nanos) * 3
                     {
                         // Discard an unconfirmed cold-start first replay when the follow-up replay
                         // is substantially faster so the spike does not bias the median.
-                        (false, ObservationState::Confirmed)
+                        (false, ObservationState::Confirmed, false)
                     } else if slow_spike {
                         // Hold an isolated >20% slowdown in the prior median until a follow-up
                         // replay confirms the sustained shift.
-                        (true, ObservationState::StaleSingleSample)
+                        (true, ObservationState::StaleSingleSample, true)
                     } else {
-                        (true, ObservationState::Confirmed)
+                        (
+                            true,
+                            if decode_pending_other {
+                                ObservationState::StaleSingleSample
+                            } else {
+                                ObservationState::Confirmed
+                            },
+                            false,
+                        )
                     };
                     estimate.nanos = estimate.replays.observe(sample, keep_window);
                     estimate.state = next_state;
@@ -2198,8 +2343,8 @@ impl ActionCosts {
                         } else {
                             model.reset_observation(sample, total_kv, self.now_ns);
                         }
-                        if next_state == ObservationState::StaleSingleSample {
-                            model.invalidate_stratum(total_kv);
+                        if new_pending_spike {
+                            model.mark_pending_spike(total_kv);
                         }
                     }
                 } else {
@@ -3776,6 +3921,8 @@ mod tests {
                 tokens: 32,
                 nanos: 40_000_000,
                 medians: medians_at_4(45_000_000),
+                retained: medians_at_4(45_000_000),
+                invalidated: [false; super::DECODE_CTX_STRATA],
             },
             super::PackedRoundShape {
                 batch: 16,
@@ -3784,6 +3931,8 @@ mod tests {
                 tokens: 64,
                 nanos: 22_000_000,
                 medians: medians_at_4(24_000_000),
+                retained: medians_at_4(24_000_000),
+                invalidated: [false; super::DECODE_CTX_STRATA],
             },
             super::PackedRoundShape {
                 batch: 16,
@@ -3792,6 +3941,8 @@ mod tests {
                 tokens: 16,
                 nanos: 35_000_000,
                 medians: medians_at_4(36_000_000),
+                retained: medians_at_4(36_000_000),
+                invalidated: [false; super::DECODE_CTX_STRATA],
             },
             super::PackedRoundShape {
                 batch: 8,
@@ -3800,6 +3951,8 @@ mod tests {
                 tokens: 64,
                 nanos: 12_000_000,
                 medians: medians_at_4(12_000_000),
+                retained: medians_at_4(12_000_000),
+                invalidated: [false; super::DECODE_CTX_STRATA],
             },
             super::PackedRoundShape {
                 batch: 16,
@@ -3808,6 +3961,8 @@ mod tests {
                 tokens: 128,
                 nanos: 0,
                 medians: [None; super::DECODE_CTX_STRATA],
+                retained: [None; super::DECODE_CTX_STRATA],
+                invalidated: [false; super::DECODE_CTX_STRATA],
             },
         ];
         super::clamp_packed_round_shapes(&mut shapes);
@@ -3857,6 +4012,19 @@ mod tests {
     }
 
     #[test]
+    fn decode_cost_model_prediction_timestamp_reports_only_used_neighbours() {
+        let mut model = super::DecodeCostModel::new();
+        let ttl = 30_000_000_000u64;
+        // Target 50k (stratum 2) interpolates from shallow stratum 0 and deep stratum 3;
+        // the newer observation in stratum 6 is not used for the prediction.
+        model.observe(20_000_000, 4_096, 1_000, ttl);
+        model.observe(28_000_000, 131_072, 2_000, ttl);
+        model.observe(80_000_000, 2_097_152, 9_000, ttl);
+        assert_eq!(model.predict_at(50_000, 10_000, ttl), Some(24_000_000));
+        assert_eq!(model.stratum_observed_at_ns(50_000, 10_000, ttl), Some(2_000));
+    }
+
+    #[test]
     fn packed_round_shapes_anti_discounts_0k_narrow_shape_and_preserves_c1_behavior() {
         // C=16 scenario: speculative16x1 (drafts=0, width=1, tokens=16) measured only at 0k (13.5 ms)
         // vs P=48 (drafts=2, width=3, tokens=48) measured at 0k (16 ms) and 128k C=16 (~2.1M, 26 ms).
@@ -3882,6 +4050,8 @@ mod tests {
                 tokens: 16,
                 nanos: 13_500_000,
                 medians: m_narrow,
+                retained: m_narrow,
+                invalidated: [false; super::DECODE_CTX_STRATA],
             },
             super::PackedRoundShape {
                 batch: 16,
@@ -3890,6 +4060,8 @@ mod tests {
                 tokens: 48,
                 nanos: 26_000_000,
                 medians: m_wide,
+                retained: m_wide,
+                invalidated: [false; super::DECODE_CTX_STRATA],
             },
             super::PackedRoundShape {
                 batch: 1,
@@ -3898,6 +4070,8 @@ mod tests {
                 tokens: 1,
                 nanos: 14_000_000,
                 medians: m_c1_narrow,
+                retained: m_c1_narrow,
+                invalidated: [false; super::DECODE_CTX_STRATA],
             },
             super::PackedRoundShape {
                 batch: 1,
@@ -3906,6 +4080,8 @@ mod tests {
                 tokens: 8,
                 nanos: 18_000_000,
                 medians: m_c1_wide,
+                retained: m_c1_wide,
+                invalidated: [false; super::DECODE_CTX_STRATA],
             },
         ];
         super::clamp_packed_round_shapes(&mut shapes);

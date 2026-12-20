@@ -1533,6 +1533,31 @@ fn t004_speculative_cold_start_spike_and_narrow_sibling_staleness() {
                     ));
                 }
 
+                // Packed candidate pricing must preserve the retained exact-stratum stale
+                // ranking cost while pricing unmeasured strata from fresh shallow data only.
+                let packed_w4 = costs
+                    .packed_round_shapes()
+                    .find(|shape| shape.batch == 1 && shape.width == 4 && shape.tokens == 4)
+                    .ok_or("missing packed width-4 shape")?;
+                if packed_w4.duration_for(kv_deep) != 12 * MS {
+                    return Err(format!(
+                        "packed stale exact-stratum w4 at 10,000 KV priced {} ns; expected retained 12 ms ranking cost",
+                        packed_w4.duration_for(kv_deep)
+                    ));
+                }
+                if packed_w4.duration_for(kv_short) != 9 * MS {
+                    return Err(format!(
+                        "packed fresh w4 at 1,000 KV priced {} ns; expected 9 ms",
+                        packed_w4.duration_for(kv_short)
+                    ));
+                }
+                if packed_w4.duration_for(kv_unmeasured) != 9 * MS {
+                    return Err(format!(
+                        "packed unmeasured 40,000-KV w4 used invalidated deep median: priced {} ns; expected fresh 9 ms",
+                        packed_w4.duration_for(kv_unmeasured)
+                    ));
+                }
+
                 // 4. Query width 4 again at 10,000 KV: the contradicted stratum must remain
                 // stale instead of becoming eligible again because another stratum refreshed.
                 if costs.is_fresh_for_kv(key4, kv_deep) {
@@ -1648,6 +1673,245 @@ fn t004_speculative_cold_start_spike_and_narrow_sibling_staleness() {
                 }
                 if costs.is_fresh_for_kv(key4, kv_deep) {
                     return Err("contradicted deep w4 became fresh after shallow refresh".into());
+                }
+                Ok(())
+            }),
+        ),
+        (
+            "packed-pricing-excludes-entirely-invalidated-peer",
+            Box::new(|| {
+                let ttl = PolicyConfig::default().estimate_ttl_ns;
+                let graphs = vec![t002_spec_graph(8), t002_spec_graph(4), t002_spec_graph(2)];
+                let mut costs = ActionCosts::prepared(&graphs, 8).unwrap();
+                let with_kv = |width: usize, start_position: u64| {
+                    let mut step = t002_spec_step(width);
+                    step.lanes = vec![ScheduledLane {
+                        request: RequestHandle { slot: 0, generation: 1 },
+                        start_position,
+                        tokens: width,
+                    }];
+                    step
+                };
+                let w4_short = with_kv(4, 1_000);
+                let w4_deep = with_kv(4, 10_000);
+                let w2_short = with_kv(2, 1_000);
+                let w8_short = with_kv(8, 1_000);
+                let key2 = cost::Key::from_step(&w2_short);
+                let key4 = cost::Key::from_step(&w4_short);
+                let kv_deep = 10_000u64;
+
+                // Width 4 is fresh at 10 ms shallow and 20 ms deep, then width 8 at 9 ms
+                // invalidates that entire width-4 graph while width 2 remains fresh at 8 ms.
+                costs.advance_to(10 * MS, ttl);
+                costs.observe(&w4_short, gpu_time(10 * MS));
+                costs.advance_to(20 * MS, ttl);
+                costs.observe(&w4_short, gpu_time(10 * MS));
+                costs.advance_to(30 * MS, ttl);
+                costs.observe(&w4_deep, gpu_time(20 * MS));
+                costs.advance_to(40 * MS, ttl);
+                costs.observe(&w2_short, gpu_time(8 * MS));
+                costs.advance_to(50 * MS, ttl);
+                costs.observe(&w2_short, gpu_time(8 * MS));
+                costs.advance_to(60 * MS, ttl);
+                costs.observe(&w8_short, gpu_time(9 * MS));
+                costs.advance_to(70 * MS, ttl);
+                costs.observe(&w8_short, gpu_time(9 * MS));
+
+                if costs.is_fresh_for_kv(key4, kv_deep) {
+                    return Err(
+                        "setup failed: contradicted width-4 deep stratum remained fresh".into(),
+                    );
+                }
+                if !costs.is_fresh_for_kv(key2, kv_deep) {
+                    return Err(
+                        "setup failed: fresh width-2 shallow measurement is not fresh at 10,000 KV"
+                            .into(),
+                    );
+                }
+                let direct = costs.decode_duration_key(key2, kv_deep);
+                if direct != Some(8 * MS) {
+                    return Err(format!(
+                        "direct width-2 10,000-KV lookup priced {direct:?}; expected 8 ms"
+                    ));
+                }
+                let packed = costs
+                    .packed_round_shapes()
+                    .find(|shape| shape.batch == 1 && shape.width == 2 && shape.tokens == 2)
+                    .ok_or("missing packed width-2 shape")?
+                    .duration_for(kv_deep);
+                if Some(packed) != direct {
+                    return Err(format!(
+                        "packed width-2 10,000-KV lookup priced {packed} ns using entirely invalidated width-4 peer; expected direct fresh 8 ms"
+                    ));
+                }
+                Ok(())
+            }),
+        ),
+        (
+            "consecutive-spikes-in-independent-kv-strata-require-independent-confirmation",
+            Box::new(|| {
+                let ttl = PolicyConfig::default().estimate_ttl_ns;
+                let graphs = vec![t002_spec_graph(4)];
+                let mut costs = ActionCosts::prepared(&graphs, 8).unwrap();
+                let with_kv = |start_position: u64| {
+                    let mut step = t002_spec_step(4);
+                    step.lanes = vec![ScheduledLane {
+                        request: RequestHandle { slot: 0, generation: 1 },
+                        start_position,
+                        tokens: 4,
+                    }];
+                    step
+                };
+                let short = with_kv(1_000);
+                let deep = with_kv(10_000);
+                let key = cost::Key::from_step(&short);
+                let kv_short = 1_000u64;
+                let kv_deep = 10_000u64;
+
+                // Confirm shallow at 9 ms and observe deep at 10 ms.
+                costs.advance_to(10 * MS, ttl);
+                costs.observe(&short, gpu_time(9 * MS));
+                costs.advance_to(20 * MS, ttl);
+                costs.observe(&short, gpu_time(9 * MS));
+                costs.advance_to(30 * MS, ttl);
+                costs.observe(&deep, gpu_time(10 * MS));
+                if !costs.is_fresh_for_kv(key, kv_short)
+                    || !costs.is_fresh_for_kv(key, kv_deep)
+                {
+                    return Err("setup failed: shallow and deep strata are not both fresh".into());
+                }
+
+                // An isolated deep 20 ms spike awaits confirmation and must leave the
+                // independently measured shallow stratum fresh at 9 ms.
+                costs.advance_to(40 * MS, ttl);
+                costs.observe(&deep, gpu_time(20 * MS));
+                if costs.is_fresh_for_kv(key, kv_deep) {
+                    return Err(
+                        "deep 20 ms spike was accepted without independent confirmation".into(),
+                    );
+                }
+                if !costs.is_fresh_for_kv(key, kv_short)
+                    || costs.decode_duration_key(key, kv_short) != Some(9 * MS)
+                {
+                    return Err(format!(
+                        "deep pending spike disturbed independent shallow stratum: fresh={} price={:?}",
+                        costs.is_fresh_for_kv(key, kv_short),
+                        costs.decode_duration_key(key, kv_short)
+                    ));
+                }
+
+                // A shallow 15 ms spike immediately after the deep pending spike must be
+                // held and marked pending on its own stratum, not confirmed by the shared
+                // graph-level stale state.
+                costs.advance_to(50 * MS, ttl);
+                costs.observe(&short, gpu_time(15 * MS));
+                if costs.is_fresh_for_kv(key, kv_short) {
+                    return Err(
+                        "shallow 15 ms spike was confirmed using the deep stratum's pending spike instead of independent confirmation"
+                            .into(),
+                    );
+                }
+                if costs.decode_duration_key(key, kv_short) != Some(9 * MS) {
+                    return Err(format!(
+                        "shallow pending 15 ms spike displaced held 9 ms ranking cost: got {:?}",
+                        costs.decode_duration_key(key, kv_short)
+                    ));
+                }
+                if costs.is_fresh_for_kv(key, kv_deep) {
+                    return Err("shallow spike cleared the deep pending spike".into());
+                }
+
+                // Confirming the deep spike restores only the deep stratum; the shallow
+                // pending spike remains stale until its own follow-up replay.
+                costs.advance_to(60 * MS, ttl);
+                costs.observe(&deep, gpu_time(20 * MS));
+                if !costs.is_fresh_for_kv(key, kv_deep)
+                    || costs.decode_duration_key(key, kv_deep) != Some(20 * MS)
+                {
+                    return Err(format!(
+                        "deep follow-up replay did not independently confirm 20 ms: fresh={} price={:?}",
+                        costs.is_fresh_for_kv(key, kv_deep),
+                        costs.decode_duration_key(key, kv_deep)
+                    ));
+                }
+                if costs.is_fresh_for_kv(key, kv_short) {
+                    return Err(
+                        "confirming the deep spike also confirmed the shallow pending spike"
+                            .into(),
+                    );
+                }
+                if costs.decode_duration_key(key, kv_short) != Some(9 * MS) {
+                    return Err(format!(
+                        "deep spike confirmation changed held shallow 9 ms cost to {:?}",
+                        costs.decode_duration_key(key, kv_short)
+                    ));
+                }
+
+                // Its own follow-up replay confirms the shallow sustained shift.
+                costs.advance_to(70 * MS, ttl);
+                costs.observe(&short, gpu_time(15 * MS));
+                if !costs.is_fresh_for_kv(key, kv_short)
+                    || costs.decode_duration_key(key, kv_short) != Some(15 * MS)
+                {
+                    return Err(format!(
+                        "shallow follow-up replay did not independently confirm 15 ms: fresh={} price={:?}",
+                        costs.is_fresh_for_kv(key, kv_short),
+                        costs.decode_duration_key(key, kv_short)
+                    ));
+                }
+                if !costs.is_fresh_for_kv(key, kv_deep)
+                    || costs.decode_duration_key(key, kv_deep) != Some(20 * MS)
+                {
+                    return Err(format!(
+                        "shallow confirmation disturbed confirmed deep 20 ms stratum: fresh={} price={:?}",
+                        costs.is_fresh_for_kv(key, kv_deep),
+                        costs.decode_duration_key(key, kv_deep)
+                    ));
+                }
+                Ok(())
+            }),
+        ),
+        (
+            "prediction-timestamp-reports-only-used-fresh-neighbours",
+            Box::new(|| {
+                let ttl = PolicyConfig::default().estimate_ttl_ns;
+                let graphs = vec![t002_spec_graph(4)];
+                let mut costs = ActionCosts::prepared(&graphs, 8).unwrap();
+                let with_kv = |start_position: u64| {
+                    let mut step = t002_spec_step(4);
+                    step.lanes = vec![ScheduledLane {
+                        request: RequestHandle { slot: 0, generation: 1 },
+                        start_position,
+                        tokens: 4,
+                    }];
+                    step
+                };
+                let shallow = with_kv(4_096);
+                let deep = with_kv(131_072);
+                let unrelated = with_kv(2_097_152);
+                let key = cost::Key::from_step(&shallow);
+                costs.advance_to(1_000, ttl);
+                costs.observe(&shallow, gpu_time(20 * MS));
+                costs.advance_to(2_000, ttl);
+                costs.observe(&deep, gpu_time(28 * MS));
+                costs.advance_to(9_000, ttl);
+                costs.observe(&unrelated, gpu_time(80 * MS));
+                costs.advance_to(10_000, ttl);
+
+                let observed = costs
+                    .observation_for_kv(key, 50_000)
+                    .ok_or("missing observation at 50,000 KV")?;
+                if observed.0 != 24 * MS || !observed.2 {
+                    return Err(format!(
+                        "setup failed: unmeasured 50,000-KV prediction was {:?}",
+                        (observed.0, observed.2)
+                    ));
+                }
+                if observed.1 != Some(2_000) {
+                    return Err(format!(
+                        "unmeasured 50,000-KV prediction reported unrelated newer timestamp {:?}; expected used-neighbour timestamp 2000",
+                        observed.1
+                    ));
                 }
                 Ok(())
             }),
