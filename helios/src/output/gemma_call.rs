@@ -55,40 +55,212 @@ impl TypeMask {
             Value::Object(_) => Self::OBJ,
         }
     }
-    fn local(obj: &Map<String, Value>) -> u8 {
-        let mut mask = match obj.get("type") {
-            Some(Value::String(k)) => Self::from_name(k),
+}
+
+fn numbers_equal(a: &serde_json::Number, b: &serde_json::Number) -> bool {
+    if let (Some(x), Some(y)) = (a.as_i64(), b.as_i64()) {
+        return x == y;
+    }
+    if let (Some(x), Some(y)) = (a.as_u64(), b.as_u64()) {
+        return x == y;
+    }
+    match (a.as_f64(), b.as_f64()) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+fn scalar_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::String(x), Value::String(y)) => x == y,
+        (Value::Number(x), Value::Number(y)) => numbers_equal(x, y),
+        _ => false,
+    }
+}
+
+fn numbers_equal_values(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => numbers_equal(x, y),
+        _ => false,
+    }
+}
+
+fn intersect_restriction<T: Clone>(
+    a: &Option<Vec<T>>,
+    b: &Option<Vec<T>>,
+    eq: impl Fn(&T, &T) -> bool,
+) -> Option<Vec<T>> {
+    match (a, b) {
+        (None, other) | (other, None) => other.clone(),
+        (Some(x), Some(y)) => Some(
+            x.iter()
+                .filter(|v| y.iter().any(|w| eq(v, w)))
+                .cloned()
+                .collect(),
+        ),
+    }
+}
+
+fn union_restriction<T: Clone>(
+    a: &Option<Vec<T>>,
+    b: &Option<Vec<T>>,
+    a_allowed: bool,
+    b_allowed: bool,
+    eq: impl Fn(&T, &T) -> bool,
+) -> Option<Vec<T>> {
+    match (a_allowed, b_allowed) {
+        (false, false) => None,
+        (true, false) => a.clone(),
+        (false, true) => b.clone(),
+        (true, true) => match (a, b) {
+            (None, _) | (_, None) => None,
+            (Some(x), Some(y)) => {
+                let mut out = x.clone();
+                for value in y {
+                    if !out.iter().any(|existing| eq(existing, value)) {
+                        out.push(value.clone());
+                    }
+                }
+                Some(out)
+            }
+        },
+    }
+}
+
+#[derive(Clone)]
+struct Constraint {
+    mask: u8,
+    strings: Option<Vec<String>>,
+    booleans: Option<Vec<bool>>,
+    numbers: Option<Vec<Value>>,
+}
+
+impl Constraint {
+    fn with_mask(mask: u8) -> Self {
+        Self {
+            mask,
+            strings: None,
+            booleans: None,
+            numbers: None,
+        }
+    }
+    fn any() -> Self {
+        Self::with_mask(TypeMask::ALL)
+    }
+    fn literals(values: &[Value]) -> Self {
+        let mask = values
+            .iter()
+            .fold(0, |mask, value| mask | TypeMask::from_value(value));
+        Self {
+            mask,
+            strings: Some(
+                values
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect(),
+            ),
+            booleans: Some(values.iter().filter_map(Value::as_bool).collect()),
+            numbers: Some(values.iter().filter(|v| v.is_number()).cloned().collect()),
+        }
+    }
+    fn local(obj: &Map<String, Value>) -> Self {
+        let mask = match obj.get("type") {
+            Some(Value::String(k)) => TypeMask::from_name(k),
             Some(Value::Array(ks)) => ks
                 .iter()
                 .filter_map(Value::as_str)
-                .fold(0, |a, k| a | Self::from_name(k)),
-            _ => Self::ALL,
+                .fold(0, |a, k| a | TypeMask::from_name(k)),
+            _ => TypeMask::ALL,
         };
+        let mut constraint = Self::with_mask(mask);
         if let Some(c) = obj.get("const") {
-            mask &= Self::from_value(c);
+            constraint = constraint.intersect(&Self::literals(std::slice::from_ref(c)));
         }
         if let Some(vs) = obj.get("enum").and_then(Value::as_array) {
-            mask &= vs.iter().fold(0, |a, v| a | Self::from_value(v));
+            constraint = constraint.intersect(&Self::literals(vs));
         }
-        mask
+        constraint
     }
-    fn with_implicit(mask: u8, obj: &Map<String, Value>) -> u8 {
-        if mask != Self::ALL
+    fn with_implicit(mut self, obj: &Map<String, Value>) -> Self {
+        if self.mask != TypeMask::ALL
             || obj.contains_key("type")
             || obj.contains_key("const")
             || obj.contains_key("enum")
             || COMBINERS.iter().any(|(k, _)| obj.contains_key(*k))
         {
-            return mask;
+            return self;
         }
         let mut imp = 0;
         if OBJ_KEYS.iter().any(|k| obj.contains_key(*k)) {
-            imp |= Self::OBJ;
+            imp |= TypeMask::OBJ;
         }
         if ARR_KEYS.iter().any(|k| obj.contains_key(*k)) {
-            imp |= Self::ARR;
+            imp |= TypeMask::ARR;
         }
-        if imp != 0 { imp } else { mask }
+        if imp != 0 {
+            self.mask = imp;
+        }
+        self
+    }
+    fn intersect(&self, other: &Self) -> Self {
+        Self {
+            mask: self.mask & other.mask,
+            strings: intersect_restriction(&self.strings, &other.strings, |a, b| a == b),
+            booleans: intersect_restriction(&self.booleans, &other.booleans, |a, b| a == b),
+            numbers: intersect_restriction(&self.numbers, &other.numbers, numbers_equal_values),
+        }
+    }
+    fn union(&self, other: &Self) -> Self {
+        Self {
+            mask: self.mask | other.mask,
+            strings: union_restriction(
+                &self.strings,
+                &other.strings,
+                self.mask & TypeMask::STR != 0,
+                other.mask & TypeMask::STR != 0,
+                |a, b| a == b,
+            ),
+            booleans: union_restriction(
+                &self.booleans,
+                &other.booleans,
+                self.mask & TypeMask::BOOL != 0,
+                other.mask & TypeMask::BOOL != 0,
+                |a, b| a == b,
+            ),
+            numbers: union_restriction(
+                &self.numbers,
+                &other.numbers,
+                self.mask & TypeMask::INT != 0 || self.mask & TypeMask::NUM != 0,
+                other.mask & TypeMask::INT != 0 || other.mask & TypeMask::NUM != 0,
+                numbers_equal_values,
+            ),
+        }
+    }
+    fn is_any(&self) -> bool {
+        self.mask == TypeMask::ALL
+            && self.strings.is_none()
+            && self.booleans.is_none()
+            && self.numbers.is_none()
+    }
+    fn permits(&self, value: &Value) -> bool {
+        if self.mask & TypeMask::from_value(value) == 0 {
+            return false;
+        }
+        match value {
+            Value::String(s) => self
+                .strings
+                .as_ref()
+                .map_or(true, |xs| xs.iter().any(|x| x == s)),
+            Value::Bool(b) => self.booleans.as_ref().map_or(true, |xs| xs.contains(b)),
+            Value::Number(_) => self
+                .numbers
+                .as_ref()
+                .map_or(true, |xs| xs.iter().any(|x| scalar_eq(x, value))),
+            Value::Null => true,
+            _ => true,
+        }
     }
 }
 
@@ -117,21 +289,21 @@ impl<'a> SchemaBudget<'a> {
         at: usize,
         is_tuple: &mut bool,
         depth: usize,
-    ) -> Option<u8> {
+    ) -> Option<Constraint> {
         if self.remaining == 0 || depth >= MAX_SCHEMA_DEPTH {
-            return Some(TypeMask::ALL);
+            return Some(Constraint::any());
         }
         self.remaining -= 1;
         let Value::Object(obj) = node else {
-            return (*node != Value::Bool(false)).then_some(TypeMask::ALL);
+            return (*node != Value::Bool(false)).then(Constraint::any);
         };
-        let mut mask = if let Some(step) = self.path.get(at) {
-            let local = TypeMask::with_implicit(TypeMask::local(obj), obj);
+        let mut constraint = if let Some(step) = self.path.get(at) {
+            let local = Constraint::local(obj).with_implicit(obj);
             let bit = match step {
                 Step::Prop(_) => TypeMask::OBJ,
                 Step::Item(_) => TypeMask::ARR,
             };
-            if local & bit == 0 {
+            if local.mask & bit == 0 {
                 return None;
             }
             let child = match step {
@@ -168,10 +340,10 @@ impl<'a> SchemaBudget<'a> {
             };
             match child {
                 Some(c) => self.eval(c, at + 1, is_tuple, depth + 1)?,
-                None => TypeMask::ALL,
+                None => Constraint::any(),
             }
         } else {
-            TypeMask::local(obj)
+            Constraint::local(obj)
         };
         for (key, all) in COMBINERS {
             let Some(bs) = obj
@@ -181,60 +353,74 @@ impl<'a> SchemaBudget<'a> {
             else {
                 continue;
             };
-            let mut sub: Option<u8> = all.then_some(TypeMask::ALL);
+            let mut sub: Option<Constraint> = all.then(Constraint::any);
             for b in bs {
                 let bm = self.eval(b, at, is_tuple, depth + 1);
                 if self.remaining == 0 {
-                    return Some(TypeMask::ALL);
+                    return Some(Constraint::any());
                 }
                 sub = match (all, sub, bm) {
-                    (true, Some(a), Some(b)) => Some(a & b),
+                    (true, Some(a), Some(b)) => Some(a.intersect(&b)),
                     (true, _, _) => None,
-                    (false, Some(a), Some(b)) => Some(a | b),
+                    (false, Some(a), Some(b)) => Some(a.union(&b)),
                     (false, a, b) => a.or(b),
                 };
-                if matches!((all, sub), (true, None))
+                if (all && sub.is_none())
                     || (!all
-                        && sub == Some(TypeMask::ALL)
+                        && sub.as_ref().is_some_and(Constraint::is_any)
                         && (*is_tuple || !matches!(self.path.last(), Some(Step::Item(None)))))
                 {
                     break;
                 }
             }
-            mask &= sub?;
+            constraint = constraint.intersect(&sub?);
         }
         if at == self.path.len() {
-            mask = TypeMask::with_implicit(mask, obj);
+            constraint = constraint.with_implicit(obj);
             if obj.get("nullable").and_then(Value::as_bool) == Some(true) {
-                mask |= TypeMask::NULL;
+                constraint.mask |= TypeMask::NULL;
             }
         }
-        Some(mask)
+        Some(constraint)
     }
-    fn mask(&mut self, is_tuple: &mut bool) -> TypeMask {
+    fn constraint(&mut self, is_tuple: &mut bool) -> Constraint {
         let Some(root) = self.root else {
-            return TypeMask(TypeMask::ALL);
+            return Constraint::any();
         };
-        TypeMask(self.eval(root, 0, is_tuple, 0).unwrap_or(0))
+        self.eval(root, 0, is_tuple, 0)
+            .unwrap_or_else(|| Constraint::with_mask(0))
     }
 }
 
-fn parse_bare_literal(raw: &str, cached: Option<TypeMask>, budget: &mut SchemaBudget<'_>) -> Value {
+fn parse_bare_literal(
+    raw: &str,
+    cached: Option<Constraint>,
+    budget: &mut SchemaBudget<'_>,
+) -> Value {
     let Ok(v) = serde_json::from_str::<Value>(raw) else {
         return Value::String(raw.into());
     };
     if v.is_object() || v.is_array() {
         return Value::String(raw.into());
     }
-    let m = cached.unwrap_or_else(|| budget.mask(&mut false)).0;
-    if m == TypeMask::ALL
-        || m & TypeMask::STR == 0
-        || (!v.is_string() && m & TypeMask::from_value(&v) != 0)
-    {
-        v
-    } else {
-        Value::String(raw.into())
+    let constraint = cached.unwrap_or_else(|| budget.constraint(&mut false));
+    let m = constraint.mask;
+    if m == TypeMask::ALL || m & TypeMask::STR == 0 {
+        return v;
     }
+    let string = Value::String(raw.into());
+    if !v.is_string() {
+        if constraint.permits(&v) {
+            return v;
+        }
+        if constraint.permits(&string) {
+            return string;
+        }
+        if m & TypeMask::from_value(&v) != 0 {
+            return v;
+        }
+    }
+    string
 }
 
 enum ParseError {
@@ -262,7 +448,7 @@ fn quoted<'a>(text: &mut &'a str) -> Option<std::result::Result<&'a str, ParseEr
 
 fn value(
     text: &mut &str,
-    cached_mask: Option<TypeMask>,
+    cached_mask: Option<Constraint>,
     budget: &mut SchemaBudget<'_>,
     depth: usize,
 ) -> std::result::Result<Value, ParseError> {
@@ -294,7 +480,7 @@ fn value(
     let uniform_mask = if close == ']' && !text.trim_start().starts_with(']') {
         budget.path.push(Step::Item(None));
         let mut is_tuple = false;
-        let mask = budget.mask(&mut is_tuple);
+        let mask = budget.constraint(&mut is_tuple);
         if is_tuple && budget.remaining > 0 {
             budget.path.pop();
             None
@@ -318,7 +504,7 @@ fn value(
         }
         if close == ']' {
             let parsed = if uniform_mask.is_some() {
-                value(text, uniform_mask, budget, depth + 1)?
+                value(text, uniform_mask.clone(), budget, depth + 1)?
             } else {
                 budget.path.push(Step::Item(Some(items.len())));
                 let parsed = value(text, None, budget, depth + 1)?;
@@ -780,6 +966,47 @@ mod tests {
         assert_eq!(
             parse("call:search{str_or_int:1e2}", &tools).unwrap().1,
             json!({"str_or_int": 1e2})
+        );
+    }
+
+    #[test]
+    fn mixed_type_enums_and_constant_combiners_preserve_literal_constraints() {
+        let tools = [json!({"function":{"name":"mixed","parameters":{
+            "type":"object","properties":{
+                "enum_mixed":{"enum":["123",456]},
+                "enum_mixed_num":{"enum":["123",456]},
+                "enum_reverse":{"enum":[456,"123"]},
+                "any_const":{"anyOf":[{"const":"123"},{"const":456}]},
+                "any_const_num":{"anyOf":[{"const":"123"},{"const":456}]},
+                "one_const":{"oneOf":[{"const":true},{"const":"false"}]},
+                "one_const_str":{"oneOf":[{"const":true},{"const":"false"}]},
+                "all_const":{"allOf":[{"type":["string","integer"]},{"const":"789"}]},
+                "type_enum_str":{"type":["string","integer"],"enum":["true",false]},
+                "type_enum_bool":{"type":["string","integer","boolean"],"enum":["true",false]},
+                "string_or_enum_num":{"anyOf":[{"type":"string"},{"enum":[456]}]},
+                "string_or_enum_num_hit":{"anyOf":[{"type":"string"},{"enum":[456]}]},
+                "nullable_enum":{"anyOf":[{"enum":[null,"123",456]}]},
+                "nullable_enum_num":{"anyOf":[{"enum":[null,"123",456]}]},
+                "mixed_list":{"type":"array","items":{"enum":["1",2]}}
+            }
+        }}})];
+
+        let body = "call:mixed{enum_mixed:123,enum_mixed_num:456,enum_reverse:123,\
+                     any_const:123,any_const_num:456,one_const:true,one_const_str:false,\
+                     all_const:789,type_enum_str:true,type_enum_bool:false,\
+                     string_or_enum_num:123,string_or_enum_num_hit:456,nullable_enum:null,\
+                     nullable_enum_num:123,mixed_list:[1,2,3]}";
+        assert_eq!(
+            parse(body, &tools).unwrap().1,
+            json!({
+                "enum_mixed": "123", "enum_mixed_num": 456, "enum_reverse": "123",
+                "any_const": "123", "any_const_num": 456,
+                "one_const": true, "one_const_str": "false",
+                "all_const": "789", "type_enum_str": "true", "type_enum_bool": false,
+                "string_or_enum_num": "123", "string_or_enum_num_hit": 456,
+                "nullable_enum": null, "nullable_enum_num": "123",
+                "mixed_list": ["1", 2, 3]
+            })
         );
     }
 
