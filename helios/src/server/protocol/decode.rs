@@ -295,10 +295,20 @@ fn anthropic_messages(body: &Value, hints: &mut Vec<(usize, usize)>) -> Result<V
     }
     Ok(messages)
 }
+enum ResponsesConfigurationUpdate {
+    Effort(Value),
+    TextFormat(Option<Constraint>, Value),
+}
 #[derive(Default)]
 struct ResponsesConfiguration {
-    effort: Option<Value>,
-    text_format: Option<(Option<Constraint>, Value)>,
+    updates: Vec<ResponsesConfigurationUpdate>,
+}
+impl ResponsesConfiguration {
+    fn has_text_format(&self) -> bool {
+        self.updates
+            .iter()
+            .any(|update| matches!(update, ResponsesConfigurationUpdate::TextFormat(..)))
+    }
 }
 
 fn responses_messages(
@@ -330,7 +340,9 @@ fn responses_messages(
                     return Err("configuration_update.reasoning must be a JSON object".into());
                 }
                 if let Some(effort) = reasoning.get("effort").filter(|v| !v.is_null()) {
-                    configuration.effort = Some(effort.clone());
+                    configuration
+                        .updates
+                        .push(ResponsesConfigurationUpdate::Effort(effort.clone()));
                 }
             }
             if let Some(text) = item.get("text").filter(|v| !v.is_null()) {
@@ -338,8 +350,10 @@ fn responses_messages(
                     return Err("configuration_update.text must be a JSON object".into());
                 }
                 if present(text, "format") {
-                    configuration.text_format =
-                        Some(responses_text_format_value(&text["format"])?);
+                    let format = responses_text_format_value(&text["format"])?;
+                    configuration
+                        .updates
+                        .push(ResponsesConfigurationUpdate::TextFormat(format.0, format.1));
                 }
             }
             continue;
@@ -585,6 +599,7 @@ fn apply_effort(
 ) -> Result<()> {
     let native = match effort.as_str() {
         Some("none") => {
+            options.effort = None;
             options
                 .template
                 .insert("enable_thinking".into(), false.into());
@@ -1109,15 +1124,19 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
         Protocol::Responses => {
             let (inst, mut messages, configuration) =
                 responses_messages(&body, previous_response_id.is_some())?;
-            if configuration.text_format.is_some() && present(&body, "grammar") {
+            if configuration.has_text_format() && present(&body, "grammar") {
                 return Err("grammar and output format are mutually exclusive".into());
             }
-            if let Some(effort) = configuration.effort {
-                apply_effort(&mut options, Protocol::Responses, false, &effort)?;
-            }
-            if let Some((constraint, echoed)) = configuration.text_format {
-                options.constraint = constraint;
-                text_format = Some(echoed);
+            for update in configuration.updates {
+                match update {
+                    ResponsesConfigurationUpdate::Effort(effort) => {
+                        apply_effort(&mut options, Protocol::Responses, false, &effort)?;
+                    }
+                    ResponsesConfigurationUpdate::TextFormat(constraint, echoed) => {
+                        options.constraint = constraint;
+                        text_format = Some(echoed);
+                    }
+                }
             }
             if previous_response_id.is_none()
                 && let Some(ref text) = inst

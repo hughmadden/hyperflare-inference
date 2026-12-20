@@ -545,6 +545,17 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
 requests, and automatic truncation are rejected. On HTTP `POST /v1/responses`,
 `previous_response_id` is also rejected (`unsupported_feature`).
 
+Responses input accepts `configuration_update` items carrying `reasoning`
+and/or `text` objects. Each update is validated in input order: a malformed
+section or unsupported `reasoning.effort` rejects the request even when a later
+update is valid. `reasoning.effort` overrides request-level effort in input
+order; `none` clears any previous effort and disables thinking. `text.format`
+overrides the request-level output format, and a later `{"type":"text"}` update
+resets a structured format. The connection-local `previous_response_id` entry
+stores conversation items and the rendered prefix without request options, so
+configuration updates apply to the request that carries them and do not inherit
+across chained WebSocket turns.
+
 `GET /v1/responses` accepts authenticated WebSocket upgrades (bounded by
 `max_body_bytes` per frame/message). Clients send `{"type": "response.create",
 ...}` JSON text frames sequentially and receive the standard `Protocol::Responses`

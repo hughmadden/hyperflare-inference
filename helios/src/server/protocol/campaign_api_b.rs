@@ -373,6 +373,40 @@ fn t039_responses_configuration_update_input() {
     let decoded = decode(Protocol::Responses, reset, false).unwrap();
     assert_eq!(decoded.request.options.constraint, None);
 
+    // Every configuration_update is validated: an invalid earlier effort does
+    // not escape rejection because a later update is valid.
+    let invalid_then_valid = json!({
+        "input":[
+            {"type":"configuration_update","reasoning":{"effort":"bogus"}},
+            {"type":"configuration_update","reasoning":{"effort":"high"}},
+            {"role":"user","content":"Hello"}
+        ]
+    });
+    assert!(
+        decode(Protocol::Responses, invalid_then_valid.clone(), false).is_err(),
+        "invalid earlier reasoning effort update escaped rejection: {invalid_then_valid}"
+    );
+
+    // An effort update of none clears any previous effort and disables thinking.
+    let none_after_effort = json!({
+        "reasoning":{"effort":"high"},
+        "input":[
+            {"type":"configuration_update","reasoning":{"effort":"high"}},
+            {"type":"configuration_update","reasoning":{"effort":"none"}},
+            {"role":"user","content":"Hello"}
+        ]
+    });
+    let decoded = decode(Protocol::Responses, none_after_effort, false).unwrap();
+    assert_eq!(
+        decoded.request.options.effort, None,
+        "reasoning effort none left a stale effort active"
+    );
+    assert_eq!(
+        decoded.request.options.template.get("enable_thinking"),
+        Some(&json!(false)),
+        "reasoning effort none did not disable thinking"
+    );
+
     // Malformed reasoning/text sections are rejected rather than ignored.
     for malformed in [
         json!({"input":[{"type":"configuration_update","reasoning":"high"}]}),
