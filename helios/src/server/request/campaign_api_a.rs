@@ -477,6 +477,7 @@ fn t034_deepseek_required_and_named_tool_choice_constrain_dsml_generation() {
         }
     ]);
     let call = "<｜DSML｜ calls><｜DSML｜ invoke name=\"calculator\"><｜DSML｜ parameter name=\"expression\" string=\"true\">7 * 8</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>";
+    let other_call = "<｜DSML｜ calls><｜DSML｜ invoke name=\"other\"><｜DSML｜ parameter name=\"expression\" string=\"true\">7 * 8</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>";
     let prose = "7 times 8 is 56.";
     let mut failures = Vec::new();
     for (label, choice) in [
@@ -525,6 +526,19 @@ fn t034_deepseek_required_and_named_tool_choice_constrain_dsml_generation() {
             failures.push(format!(
                 "{label}: grammar rejected a valid thinking + DSML call"
             ));
+        }
+        let accepts_other = fixture.request_accepts(
+            Protocol::Chat,
+            &body,
+            &format!("Thinking.</think>{other_call}"),
+        );
+        if label == "named" && accepts_other {
+            failures.push(
+                "named: grammar accepted the unselected declared tool \"other\"".into(),
+            );
+        }
+        if label == "required" && !accepts_other {
+            failures.push("required: grammar rejected the declared tool \"other\"".into());
         }
     }
 

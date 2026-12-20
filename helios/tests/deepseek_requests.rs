@@ -201,7 +201,19 @@ fn named_selection_filters_tools_and_none_keeps_tools_rendered() {
             "tool_choice":"auto"})).unwrap();
         assert_eq!(named.rendered_prompt, selected.rendered_prompt, "{encoder:?}");
         assert_eq!(named.prompt.tokens, selected.prompt.tokens);
-        assert!(named.prompt.grammar.is_none());
+        let expects_named_grammar = matches!(
+            encoder,
+            PromptEncoder::DeepseekV4 | PromptEncoder::DeepseekV41
+        );
+        assert_eq!(
+            named.prompt.grammar.is_some(),
+            expects_named_grammar,
+            "{encoder:?}: DeepSeek required/named selection must attach a DSML generation grammar"
+        );
+        assert!(
+            selected.prompt.grammar.is_none(),
+            "{encoder:?}: automatic non-strict selection must not attach a tool grammar"
+        );
         assert!(named.rendered_prompt.contains("Previous result"));
         assert_eq!(named.output.content.tools.len(), 1);
         assert_eq!(named.output.content.tools[0]["function"]["name"], "lookup");
