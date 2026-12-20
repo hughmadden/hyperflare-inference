@@ -1439,6 +1439,112 @@ fn t004_speculative_cold_start_spike_and_narrow_sibling_staleness() {
                 Ok(())
             }),
         ),
+        (
+            "cross-stratum-refresh-cannot-resurrect-contradicted-stratum",
+            Box::new(|| {
+                let ttl = PolicyConfig::default().estimate_ttl_ns;
+                let graphs = vec![t002_spec_graph(8), t002_spec_graph(4)];
+                let mut costs = ActionCosts::prepared(&graphs, 8).unwrap();
+                let with_kv = |step: ScheduledStep, tokens: usize, start_position: u64| {
+                    let mut step = step;
+                    step.lanes = vec![ScheduledLane {
+                        request: RequestHandle { slot: 0, generation: 1 },
+                        start_position,
+                        tokens,
+                    }];
+                    step
+                };
+                let w8_deep = with_kv(t002_spec_step(8), 8, 10_000);
+                let w4_deep = with_kv(t002_spec_step(4), 4, 10_000);
+                let w4_short = with_kv(t002_spec_step(4), 4, 1_000);
+                let key4 = cost::Key::from_step(&w4_deep);
+                let key8 = cost::Key::from_step(&w8_deep);
+                let kv_deep = 10_000u64;
+                let kv_short = 1_000u64;
+
+                // 1. Confirm width 4 at 12 ms and width 8 at 10 ms with 10,000 KV tokens.
+                costs.advance_to(10 * MS, ttl);
+                costs.observe(&w8_deep, gpu_time(10 * MS));
+                costs.advance_to(20 * MS, ttl);
+                costs.observe(&w8_deep, gpu_time(10 * MS));
+                costs.advance_to(30 * MS, ttl);
+                costs.observe(&w4_deep, gpu_time(12 * MS));
+                costs.advance_to(40 * MS, ttl);
+                costs.observe(&w4_deep, gpu_time(12 * MS));
+
+                // 2. Observe the wider graph and establish that width 4 is stale at 10,000 KV.
+                costs.advance_to(50 * MS, ttl);
+                costs.observe(&w8_deep, gpu_time(10 * MS));
+                if costs.is_fresh_for_kv(key4, kv_deep) {
+                    return Err("setup failed: contradicted w4 at 10,000 KV is not stale".into());
+                }
+
+                // 3. Refresh width 4 at 1,000 KV within the original TTL.
+                costs.advance_to(60 * MS, ttl);
+                costs.observe(&w4_short, gpu_time(9 * MS));
+                if !costs.is_fresh_for_kv(key4, kv_short) {
+                    return Err("w4 refresh at 1,000 KV did not confirm the refreshed stratum".into());
+                }
+                if costs.decode_duration_key(key4, kv_short) != Some(9 * MS) {
+                    return Err(format!(
+                        "w4 refreshed 1,000-KV stratum priced {:?}; expected 9 ms",
+                        costs.decode_duration_key(key4, kv_short)
+                    ));
+                }
+
+                // 4. Query width 4 again at 10,000 KV: the contradicted stratum must remain
+                // stale instead of becoming eligible again because another stratum refreshed.
+                if costs.is_fresh_for_kv(key4, kv_deep) {
+                    return Err(
+                        "cross-stratum refresh at 1,000 KV resurrected the contradicted width-4 measurement at 10,000 KV"
+                            .into(),
+                    );
+                }
+                if costs.observation_for_kv(key4, kv_deep).is_none_or(|(_, _, fresh)| fresh) {
+                    return Err(format!(
+                        "KV-aware observation for resurrected deep w4 reported fresh: {:?}",
+                        costs.observation_for_kv(key4, kv_deep)
+                    ));
+                }
+                if !costs.stale_keys_for_kv(kv_deep).any(|key| key == key4) {
+                    return Err(
+                        "contradicted deep w4 missing from stale_keys_for_kv after cross-stratum refresh"
+                            .into(),
+                    );
+                }
+                if costs.decode_duration_key(key4, kv_deep) != Some(12 * MS) {
+                    return Err(format!(
+                        "stale contradicted deep w4 lost retained 12 ms ranking cost: {:?}",
+                        costs.decode_duration_key(key4, kv_deep)
+                    ));
+                }
+                if !costs.is_fresh_for_kv(key8, kv_deep) {
+                    return Err("warm wider baseline w8 was marked KV-stale".into());
+                }
+
+                // A direct refresh of the contradicted deep stratum replaces the stale sample
+                // and restores freshness only for that stratum.
+                costs.advance_to(70 * MS, ttl);
+                costs.observe(&w4_deep, gpu_time(10 * MS));
+                if !costs.is_fresh_for_kv(key4, kv_deep) {
+                    return Err(
+                        "direct refresh of contradicted deep w4 did not restore freshness".into(),
+                    );
+                }
+                if costs.decode_duration_key(key4, kv_deep) != Some(10 * MS) {
+                    return Err(format!(
+                        "direct deep refresh priced {:?}; expected 10 ms",
+                        costs.decode_duration_key(key4, kv_deep)
+                    ));
+                }
+                if !costs.is_fresh_for_kv(key4, kv_short)
+                    || costs.decode_duration_key(key4, kv_short) != Some(9 * MS)
+                {
+                    return Err("direct deep refresh disturbed the separately refreshed 1,000-KV stratum".into());
+                }
+                Ok(())
+            }),
+        ),
     ];
     run_cases(cases);
 }

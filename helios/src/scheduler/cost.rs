@@ -117,6 +117,9 @@ struct DecodeCostModel {
     strata: [ReplayTimes; DECODE_CTX_STRATA],
     medians: [Option<u64>; DECODE_CTX_STRATA],
     observed_at_ns: [u64; DECODE_CTX_STRATA],
+    /// Per-stratum invalidation for contradicted/held-single-sample graphs so a refresh in one
+    /// KV stratum cannot resurrect another retained stratum as fresh.
+    stale: [bool; DECODE_CTX_STRATA],
 }
 
 impl DecodeCostModel {
@@ -129,6 +132,7 @@ impl DecodeCostModel {
         self.strata = Default::default();
         self.medians = [None; DECODE_CTX_STRATA];
         self.observed_at_ns = [0; DECODE_CTX_STRATA];
+        self.stale = [false; DECODE_CTX_STRATA];
         if nanos == 0 {
             return;
         }
@@ -148,6 +152,16 @@ impl DecodeCostModel {
 
     fn observe(&mut self, nanos: u64, total_kv: u64, now_ns: u64, ttl_ns: u64) {
         let s = Self::stratum(total_kv);
+        if self.stale[s] {
+            // Refreshing a contradicted stratum replaces its retained history instead of
+            // blending it with stale samples or damping against them.
+            self.strata[s] = ReplayTimes::default();
+            self.strata[s].observe(nanos, false);
+            self.medians[s] = Some(nanos);
+            self.observed_at_ns[s] = now_ns;
+            self.stale[s] = false;
+            return;
+        }
         let stratum_fresh =
             self.medians[s].is_some() && now_ns.saturating_sub(self.observed_at_ns[s]) < ttl_ns;
         let med = match (stratum_fresh, self.medians[s]) {
@@ -160,6 +174,16 @@ impl DecodeCostModel {
         self.observed_at_ns[s] = now_ns;
     }
 
+    /// Marks every populated KV stratum invalid so freshness cannot be resurrected by a
+    /// refresh in a different stratum; retained medians remain available for ranking.
+    fn invalidate_strata(&mut self) {
+        for s in 0..DECODE_CTX_STRATA {
+            if self.medians[s].is_some() {
+                self.stale[s] = true;
+            }
+        }
+    }
+
     /// Replaces one KV stratum's history with a retained replay sample, mirroring a scalar
     /// replay-window reset so discarded cold-start/spike samples cannot bias stratum pricing.
     fn reset_observation(&mut self, nanos: u64, total_kv: u64, now_ns: u64) {
@@ -168,19 +192,22 @@ impl DecodeCostModel {
         self.strata[s].observe(nanos, false);
         self.medians[s] = Some(nanos);
         self.observed_at_ns[s] = now_ns;
+        self.stale[s] = false;
     }
 
     fn is_stratum_fresh(&self, total_kv: u64, now_ns: u64, ttl_ns: u64) -> bool {
         let s = Self::stratum(total_kv);
         if self.medians[s].is_some() {
-            return now_ns.saturating_sub(self.observed_at_ns[s]) < ttl_ns;
+            return !self.stale[s] && now_ns.saturating_sub(self.observed_at_ns[s]) < ttl_ns;
         }
         // An unmeasured stratum interpolates from populated sibling strata; treat it as
-        // fresh whenever a sibling stratum is fresh so KV stratum crossings stay pipelined.
-        self.medians
-            .iter()
-            .zip(&self.observed_at_ns)
-            .any(|(med, &obs)| med.is_some() && now_ns.saturating_sub(obs) < ttl_ns)
+        // fresh whenever a non-invalidated sibling stratum is fresh so KV stratum crossings
+        // stay pipelined.
+        (0..DECODE_CTX_STRATA).any(|i| {
+            self.medians[i].is_some()
+                && !self.stale[i]
+                && now_ns.saturating_sub(self.observed_at_ns[i]) < ttl_ns
+        })
     }
 
     fn stratum_observed_at_ns(&self, total_kv: u64) -> Option<u64> {
@@ -2051,7 +2078,14 @@ impl ActionCosts {
             let (was_measured, is_measured) = {
                 let estimate = &mut self.entries[index].1;
                 let was = estimate.nanos > 0;
-                let fresh = estimate.fresh(self.now_ns, self.ttl_ns);
+                let total_kv: u64 = step.lanes.iter().map(|lane| lane.start_position).sum();
+                let fresh = if estimate.decode.is_some()
+                    && matches!(key.kind, GraphKind::Decode | GraphKind::Speculative)
+                {
+                    estimate.fresh_for_kv(self.now_ns, self.ttl_ns, total_kv)
+                } else {
+                    estimate.fresh(self.now_ns, self.ttl_ns)
+                };
                 if let Some(model) = estimate.prefill.as_mut() {
                     let (work, start_position) = if step.kind == GraphKind::Mixed {
                         if step.lanes.is_empty() {
@@ -2099,11 +2133,13 @@ impl ActionCosts {
                     estimate.nanos = estimate.replays.observe(sample, keep_window);
                     estimate.state = next_state;
                     if let Some(model) = estimate.decode.as_mut() {
-                        let total_kv: u64 = step.lanes.iter().map(|lane| lane.start_position).sum();
                         if keep_window {
                             model.observe(sample, total_kv, self.now_ns, self.ttl_ns);
                         } else {
                             model.reset_observation(sample, total_kv, self.now_ns);
+                        }
+                        if next_state == ObservationState::StaleSingleSample {
+                            model.invalidate_strata();
                         }
                     }
                 } else {
@@ -2118,7 +2154,6 @@ impl ActionCosts {
                         estimate.replays.observe(sample, fresh)
                     };
                     if let Some(model) = estimate.decode.as_mut() {
-                        let total_kv: u64 = step.lanes.iter().map(|lane| lane.start_position).sum();
                         model.observe(sample, total_kv, self.now_ns, self.ttl_ns);
                     }
                     estimate.state = ObservationState::Confirmed;
@@ -2262,6 +2297,9 @@ impl ActionCosts {
             };
             if anomalous {
                 other.state = ObservationState::StaleSingleSample;
+                if let Some(model) = other.decode.as_mut() {
+                    model.invalidate_strata();
+                }
             }
         }
     }
