@@ -909,6 +909,11 @@ fn normalize_json_schema_array(schema: &Value) -> Value {
 }
 
 pub(crate) fn normalize_json_schema(schema: &Value) -> Value {
+    // JSON Schema tuples use an array of subschemas in `items`; normalize array
+    // nodes as well as objects so every nested pattern reaches the rewriter.
+    if schema.is_array() {
+        return normalize_json_schema_array(schema);
+    }
     let Some(entries) = schema.as_object() else {
         return schema.clone();
     };

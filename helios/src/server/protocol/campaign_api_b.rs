@@ -1065,6 +1065,89 @@ fn t047b_strict_decimal_generation_paths_are_normalized() {
 }
 
 #[test]
+fn t047c_tuple_items_decimal_normalization_in_combined_answer() {
+    const DECIMAL: &str = "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$";
+    const EQUIVALENT: &str = "^[+-]?(?:0*\\d+\\.?\\d*|0*\\.\\d+)$";
+    let (frontend, compiler, config) = native(PromptEncoder::DeepseekV41);
+    let answer_schema = json!({
+        "type": "object",
+        "properties": {
+            "entries": {
+                "type": "array",
+                "items": [
+                    {
+                        "type": "object",
+                        "properties": {
+                            "amount": {"type": "string", "pattern": DECIMAL}
+                        },
+                        "required": ["amount"],
+                        "additionalProperties": false
+                    },
+                    {
+                        "anyOf": [
+                            {"type": "number"},
+                            {"type": "string", "pattern": DECIMAL}
+                        ]
+                    }
+                ],
+                "minItems": 2,
+                "maxItems": 2
+            }
+        },
+        "required": ["entries"],
+        "additionalProperties": false
+    });
+    let body = json!({
+        "model": config.model_id,
+        "messages": [{"role": "user", "content": "price"}],
+        "tools": [json!({
+            "type": "function",
+            "function": {
+                "name": "price",
+                "strict": true,
+                "parameters": {
+                    "type": "object",
+                    "properties": {"qty": {"type": "number"}},
+                    "required": ["qty"],
+                    "additionalProperties": false
+                }
+            }
+        })],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "answer", "schema": answer_schema}
+        }
+    });
+    let decoded = decode(Protocol::Chat, body, false).unwrap();
+    let prepared = crate::server::request::prepare_inference(
+        &frontend,
+        None,
+        &compiler,
+        &config,
+        &decoded.request,
+        0,
+        false,
+    )
+    .unwrap_or_else(|error| {
+        panic!("combined strict tool + tuple-items Decimal JSON answer failed: {error}")
+    });
+    assert!(
+        prepared.prompt.grammar.is_some(),
+        "combined strict tool + tuple-items Decimal JSON answer prepared without a generation grammar"
+    );
+
+    let normalized = crate::grammar::normalize_json_schema(&answer_schema);
+    assert_eq!(
+        normalized["properties"]["entries"]["items"][0]["properties"]["amount"]["pattern"],
+        json!(EQUIVALENT)
+    );
+    assert_eq!(
+        normalized["properties"]["entries"]["items"][1]["anyOf"][1]["pattern"],
+        json!(EQUIVALENT)
+    );
+}
+
+#[test]
 fn t048_messages_empty_mcp_servers_container() {
     for field in ["mcp_servers", "container"] {
         let mut body = json!({
