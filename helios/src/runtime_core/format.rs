@@ -217,6 +217,82 @@ impl Allocation {
     }
 }
 
+fn wire_allocation_extent(allocation: &super::wire::Allocation) -> Result<u64> {
+    match &allocation.sizing {
+        Some(sizing) => {
+            if allocation.nbytes != 0
+                || !allocation.relocations.is_empty()
+                || allocation.memory != super::wire::Memory::Device as i32
+                || !matches!(sizing.capacity, 0 | 1 | 2)
+                || (sizing.pin_in_device && sizing.capacity != 1)
+                || sizing.unit_bytes == 0
+                || sizing.maximum == 0
+                || sizing.minimum > sizing.maximum
+                || !allocation.alignment.is_power_of_two()
+            {
+                return Err(invalid("invalid runtime-sized allocation"));
+            }
+            sizing
+                .unit_bytes
+                .checked_mul(sizing.maximum)
+                .and_then(|bytes| bytes.checked_add(allocation.alignment - 1))
+                .map(|bytes| bytes / allocation.alignment * allocation.alignment)
+                .ok_or_else(|| invalid("invalid runtime-sized allocation"))
+        }
+        None => Ok(allocation.nbytes),
+    }
+}
+
+/// Validates fixed-address reservations and recorded device-allocation coverage
+/// for a wire runtime bundle, matching the loader contract enforced by
+/// [`Core::validate`].
+pub fn validate_device_reservations(
+    reservations: &[super::wire::Reservation],
+    allocations: &[super::wire::Allocation],
+) -> Result<()> {
+    let mut ranges = Vec::with_capacity(reservations.len());
+    for reservation in reservations {
+        if reservation.address == 0
+            || reservation.nbytes == 0
+            || reservation
+                .address
+                .checked_add(reservation.nbytes)
+                .is_none()
+        {
+            return Err(invalid("invalid device address reservation"));
+        }
+        ranges.push((reservation.address, reservation.address + reservation.nbytes));
+    }
+    ranges.sort_unstable();
+    if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        return Err(invalid("device address reservations overlap"));
+    }
+    for allocation in allocations {
+        if allocation.memory != super::wire::Memory::Device as i32 {
+            continue;
+        }
+        let Some(address) = allocation.address else {
+            continue;
+        };
+        let extent = wire_allocation_extent(allocation)?;
+        if extent == 0 || address == 0 {
+            return Err(invalid("invalid recorded allocation address"));
+        }
+        let end = address
+            .checked_add(extent)
+            .ok_or_else(|| invalid("allocation address overflow"))?;
+        if !ranges
+            .iter()
+            .any(|&(start, stop)| start <= address && end <= stop)
+        {
+            return Err(invalid(
+                "recorded device allocation lies outside its reservation",
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Module {
     pub name: String,
@@ -1190,6 +1266,91 @@ mod tests {
         assert!(value.validate().is_ok());
         value.allocations[0].nbytes = 8193;
         assert!(value.validate().is_err());
+    }
+
+    #[test]
+    fn wire_reservation_contract_rejects_missing_oversized_and_overlapping_ranges() {
+        use super::super::wire;
+        let allocation = |name: &str, address: Option<u64>, nbytes: u64| wire::Allocation {
+            name: name.into(),
+            nbytes,
+            alignment: 4096,
+            address,
+            memory: wire::Memory::Device as i32,
+            ..Default::default()
+        };
+        let reservation = |address: u64, nbytes: u64| wire::Reservation { address, nbytes };
+        let fixed = allocation("state", Some(0x2000_0000_0000), 4096);
+
+        assert!(
+            validate_device_reservations(
+                &[reservation(0x2000_0000_0000, 8192)],
+                std::slice::from_ref(&fixed),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_device_reservations(&[], std::slice::from_ref(&fixed))
+                .unwrap_err()
+                .to_string()
+                .contains("outside its reservation")
+        );
+        assert!(
+            validate_device_reservations(
+                &[reservation(0x2000_0000_0000, 4096)],
+                &[allocation("state", Some(0x2000_0000_0000), 8192)],
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("outside its reservation")
+        );
+        assert!(
+            validate_device_reservations(
+                &[
+                    reservation(0x2000_0000_0000, 8192),
+                    reservation(0x2000_0000_1000, 8192),
+                ],
+                std::slice::from_ref(&fixed),
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("overlap")
+        );
+        assert!(
+            validate_device_reservations(
+                &[reservation(0x2000_0000_0000, 0)],
+                std::slice::from_ref(&fixed),
+            )
+                .unwrap_err()
+                .to_string()
+                .contains("invalid device address reservation")
+        );
+        // Runtime-sized fixed device allocations are covered by their aligned maximum.
+        let sized = wire::Allocation {
+            name: "pool".into(),
+            nbytes: 0,
+            alignment: 4096,
+            address: Some(0x2000_0000_0000),
+            memory: wire::Memory::Device as i32,
+            sizing: Some(wire::Sizing {
+                capacity: 2,
+                unit_bytes: 4096,
+                maximum: 4,
+                minimum: 0,
+                pin_in_device: false,
+            }),
+            ..Default::default()
+        };
+        assert!(validate_device_reservations(
+            &[reservation(0x2000_0000_0000, 16384)],
+            &[sized.clone()],
+        )
+        .is_ok());
+        assert!(validate_device_reservations(
+            &[reservation(0x2000_0000_0000, 12288)],
+            &[sized],
+        )
+        .is_err());
     }
 
     #[test]

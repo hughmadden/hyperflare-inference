@@ -19,6 +19,7 @@ use helios_core::runtime_core::{
     CU_STREAM_MEM_OP_WRITE_VALUE_32, CU_STREAM_MEM_OP_WRITE_VALUE_64, ValidatedBatchMemOp,
     driver::{BatchMemOpNodeParams, BatchMemOpParam},
     validate_batch_mem_op_alignment, validate_batch_mem_op_entry, validate_batch_mem_op_header,
+    validate_device_reservations,
 };
 use libloading::Library;
 use prost::Message;
@@ -1887,20 +1888,99 @@ fn check_device_reservation_bounds(
     Ok(())
 }
 
+fn allocation_extent(allocation: &Allocation) -> ExportResult<u64> {
+    match &allocation.sizing {
+        Some(value) => {
+            let sizing: wire::Sizing = super::binding::message("Sizing", value)
+                .map_err(|error| invalid(error.to_string()))?;
+            if !allocation.alignment.is_power_of_two()
+                || !matches!(sizing.capacity, 0 | 1 | 2)
+                || (sizing.pin_in_device && sizing.capacity != 1)
+                || sizing.unit_bytes == 0
+                || sizing.maximum == 0
+                || sizing.minimum > sizing.maximum
+            {
+                return Err(invalid(format!(
+                    "fixed device allocation {:?} has invalid runtime sizing",
+                    allocation.name
+                )));
+            }
+            sizing
+                .unit_bytes
+                .checked_mul(sizing.maximum)
+                .and_then(|bytes| bytes.checked_add(allocation.alignment - 1))
+                .map(|bytes| bytes / allocation.alignment * allocation.alignment)
+                .ok_or_else(|| invalid("runtime-sized allocation extent overflow"))
+        }
+        None => Ok(allocation.nbytes),
+    }
+}
+
+struct FixedDeviceAllocation<'a> {
+    allocation: &'a Allocation,
+    end: u64,
+}
+
+fn fixed_device_allocations(
+    allocations: &[Allocation],
+) -> ExportResult<Vec<FixedDeviceAllocation<'_>>> {
+    let mut fixed = Vec::new();
+    for allocation in allocations
+        .iter()
+        .filter(|a| a.memory == "device" && a.preserve_address)
+    {
+        let extent = allocation_extent(allocation)?;
+        if allocation.address == 0 || extent == 0 {
+            return Err(invalid(format!(
+                "fixed device allocation {:?} requires a nonzero address and extent",
+                allocation.name
+            )));
+        }
+        let end = allocation
+            .address
+            .checked_add(extent)
+            .ok_or_else(|| invalid(format!(
+                "fixed device allocation {:?} address overflows",
+                allocation.name
+            )))?;
+        fixed.push(FixedDeviceAllocation { allocation, end });
+    }
+    Ok(fixed)
+}
+
+fn require_complete_reservation_coverage(
+    ranges: &[(u64, u64)],
+    fixed: &[FixedDeviceAllocation<'_>],
+) -> ExportResult<()> {
+    for allocation in fixed {
+        if !ranges
+            .iter()
+            .any(|&(start, end)| start <= allocation.allocation.address && allocation.end <= end)
+        {
+            return Err(invalid(format!(
+                "fixed device allocation {:?} at {:#x}+{:#x} is not completely covered by a device reservation",
+                allocation.allocation.name,
+                allocation.allocation.address,
+                allocation.end - allocation.allocation.address
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn capture_device_reservations(
     request: &CaptureRequest,
     allocations: &[Allocation],
     adapter_va_bits: Option<u32>,
 ) -> ExportResult<Vec<(u64, u64)>> {
+    let fixed = fixed_device_allocations(allocations)?;
     if request.reservations.is_empty() {
         let mut ranges = Vec::new();
-        for a in allocations
-            .iter()
-            .filter(|a| a.memory == "device" && a.preserve_address)
-        {
+        for allocation in &fixed {
+            let extent = allocation.end - allocation.allocation.address;
             ranges.push(device_reservation_range(
-                a.address,
-                a.nbytes,
+                allocation.allocation.address,
+                extent,
                 request.granularity,
             )?);
         }
@@ -1914,20 +1994,34 @@ fn capture_device_reservations(
                 adapter_va_bits,
             )?;
         }
+        require_complete_reservation_coverage(&ranges, &fixed)?;
         return Ok(ranges);
     }
     let mut ranges = Vec::new();
     for &(start, size) in &request.reservations {
+        if start == 0 || size == 0 {
+            return Err(invalid(
+                "device reservation requires a nonzero address and size",
+            ));
+        }
         let end = start
             .checked_add(size)
             .ok_or_else(|| invalid(format!("device reservation {start:#x}+{size:#x} overflows")))?;
-        let covers_fixed_allocation = allocations.iter().any(|a| {
-            a.memory == "device"
-                && a.preserve_address
-                && start <= a.address
-                && a.address < end
-        });
-        if !covers_fixed_allocation {
+        let mut covers_fixed = false;
+        for allocation in &fixed {
+            if start < allocation.end && allocation.allocation.address < end {
+                if start > allocation.allocation.address || end < allocation.end {
+                    return Err(invalid(format!(
+                        "explicit device reservation {start:#x}+{size:#x} partially covers fixed device allocation {:?} at {:#x}+{:#x}",
+                        allocation.allocation.name,
+                        allocation.allocation.address,
+                        allocation.end - allocation.allocation.address
+                    )));
+                }
+                covers_fixed = true;
+            }
+        }
+        if !covers_fixed {
             continue;
         }
         check_device_reservation_bounds(
@@ -1939,6 +2033,7 @@ fn capture_device_reservations(
         )?;
         ranges.push((start, end));
     }
+    require_complete_reservation_coverage(&ranges, &fixed)?;
     Ok(ranges)
 }
 
@@ -1956,6 +2051,8 @@ fn assign_device_reservations(
             nbytes: end - address,
         })
         .collect();
+    validate_device_reservations(&index.reservations, &index.allocations)
+        .map_err(|error| invalid(error.to_string()))?;
     Ok(())
 }
 
@@ -1989,8 +2086,9 @@ fn check_retained_allocation_bounds(
     }
     let limit = 1u64 << bits;
     if allocation.memory == "device" {
+        let extent = allocation_extent(allocation)?;
         let (res_start, res_end) =
-            device_reservation_range(allocation.address, allocation.nbytes, reservation_granule)?;
+            device_reservation_range(allocation.address, extent, reservation_granule)?;
         if res_end > limit {
             return Err(invalid(format!(
                 "retained device allocation {:?} at {:#x}+{:#x} (reservation {res_start:#x}+{:#x}) \
@@ -7999,11 +8097,34 @@ mod tests {
                        adapter_va_bits: Option<u32>|
          -> ExportResult<Vec<(u64, u64)>> {
             let mut index = wire::BundleIndex::default();
+            for allocation in allocations {
+                index.allocations.push(wire::Allocation {
+                    name: allocation.name.clone(),
+                    nbytes: if allocation.sizing.is_some() {
+                        0
+                    } else {
+                        allocation.nbytes
+                    },
+                    alignment: allocation.alignment,
+                    address: allocation.preserve_address.then_some(allocation.address),
+                    memory: match allocation.memory.as_str() {
+                        "mapped_host" => 1,
+                        "peer" => 2,
+                        _ => 0,
+                    },
+                    sizing: allocation
+                        .sizing
+                        .as_ref()
+                        .map(|value| crate::export::binding::message("Sizing", value))
+                        .transpose()?,
+                    ..Default::default()
+                });
+            }
             assign_device_reservations(request, allocations, adapter_va_bits, &mut index)?;
             Ok(index
                 .reservations
                 .into_iter()
-                .map(|r| (r.address, r.address + r.nbytes as u64))
+                .map(|r| (r.address, r.address + r.nbytes))
                 .collect())
         };
 
@@ -8022,14 +8143,136 @@ mod tests {
             "relocatable address must not contribute a fixed reservation: {emitted:?}"
         );
 
-        // Explicit reservations that only cover relocatable storage are dropped too.
-        let emitted = emit(
+        // Explicit reservations must cover every fixed device allocation completely.
+        let err = emit(
             &request(vec![(relocatable_high, 64 << 20)]),
             &allocations,
             None,
         )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("not completely covered"), "{err}");
+        assert!(err.contains("fixed-low"), "{err}");
+
+        // An explicit range that only covers relocatable storage is still dropped when
+        // a separate explicit range covers the fixed device allocation.
+        let emitted = emit(
+            &request(vec![
+                (fixed_low, 1 << 30),
+                (relocatable_high, 64 << 20),
+            ]),
+            &allocations,
+            None,
+        )
         .unwrap();
-        assert!(emitted.is_empty(), "relocatable-only explicit reservation: {emitted:?}");
+        assert_eq!(emitted, vec![(fixed_low, fixed_low + (1 << 30))]);
+
+        // Undersized or intersecting-but-not-containing explicit ranges are rejected.
+        let err = emit(
+            &request(vec![(fixed_low, 1 << 20)]),
+            &allocations,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("partially covers"), "{err}");
+        assert!(err.contains("fixed-low"), "{err}");
+        let err = emit(
+            &request(vec![(fixed_low + (1 << 20), 1 << 30)]),
+            &allocations,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("partially covers"), "{err}");
+        assert!(err.contains("fixed-low"), "{err}");
+        let err = emit(
+            &request(vec![(fixed_low - (1 << 20), 1 << 20)]),
+            &allocations,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("not completely covered"), "{err}");
+
+        // Zero-sized and zero-address explicit ranges are rejected before filtering.
+        let err = emit(
+            &request(vec![(fixed_low, 0)]),
+            &allocations,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("nonzero address and size"), "{err}");
+        let err = emit(
+            &request(vec![(0, 1 << 30)]),
+            &allocations,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("nonzero address and size"), "{err}");
+
+        // Overlapping explicit reservations are rejected by the loader-contract check.
+        let err = emit(
+            &request(vec![(fixed_low, 1 << 30), (fixed_low, 2 << 30)]),
+            &allocations,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("overlap"), "{err}");
+
+        // Runtime-sized fixed device allocations use their aligned maximum extent.
+        let mut sized = make("fixed-sized", fixed_low, 0, true);
+        sized.sizing = Some(serde_json::json!({
+            "capacity": "DEVICE_POOL",
+            "unit_bytes": 2 << 20,
+            "maximum": 3
+        }));
+        let sized_allocations = vec![sized];
+        let emitted = emit(&request(vec![]), &sized_allocations, None).unwrap();
+        assert_eq!(emitted, vec![(fixed_low, fixed_low + (1 << 30))]);
+        let err = emit(
+            &request(vec![(fixed_low, 4 << 20)]),
+            &sized_allocations,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("partially covers"), "{err}");
+        let emitted = emit(
+            &request(vec![(fixed_low, 8 << 20)]),
+            &sized_allocations,
+            None,
+        )
+        .unwrap();
+        assert_eq!(emitted, vec![(fixed_low, fixed_low + (8 << 20))]);
+
+        // The generated/index wire result is validated against the loader contract:
+        // an index allocation missing from capture coverage is rejected even when
+        // capture-side reservations are otherwise valid.
+        let uncovered = wire::Allocation {
+            name: "uncovered-index-allocation".into(),
+            nbytes: 2 << 20,
+            alignment: granule,
+            address: Some(fixed_low + (2 << 30)),
+            memory: 0,
+            ..Default::default()
+        };
+        let mut index = wire::BundleIndex {
+            allocations: vec![uncovered],
+            ..Default::default()
+        };
+        let err = assign_device_reservations(
+            &request(vec![]),
+            &allocations,
+            None,
+            &mut index,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("outside its reservation"), "{err}");
 
         // An explicit reservation covering a fixed allocation must obey the same
         // 44-bit ceiling as the generated per-allocation reservation, even when the

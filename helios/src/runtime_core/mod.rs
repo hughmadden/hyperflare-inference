@@ -38,7 +38,7 @@ pub use format::{
     CU_STREAM_MEM_OP_WAIT_VALUE_64, CU_STREAM_MEM_OP_WRITE_VALUE_32,
     CU_STREAM_MEM_OP_WRITE_VALUE_64, CU_STREAM_WAIT_VALUE_FLUSH, ValidatedBatchMemOp,
     kernel_cluster_size_from_bytes, validate_batch_mem_op_alignment, validate_batch_mem_op_entry,
-    validate_batch_mem_op_header,
+    validate_batch_mem_op_header, validate_device_reservations,
 };
 pub mod host;
 mod limits;
