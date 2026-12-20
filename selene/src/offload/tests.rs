@@ -1711,8 +1711,9 @@ fn hugetlb_planning_budget_uses_reservation_aware_availability() {
 
     // Raw free pages would budget 4 KiB PTE overhead for a 112 GiB non-split
     // slab; reservation-aware availability correctly reports that mapping will
-    // fall back to 4 KiB and require the larger PTE reserve.
-    assert!(hugetlb_fits_slab_counts(
+    // fall back to 4 KiB and require the larger PTE reserve. Missing per-node
+    // budgets also fail closed even when the global total appears sufficient.
+    assert!(!hugetlb_fits_slab_counts(
         112 * GIB,
         8,
         false,
@@ -1726,11 +1727,84 @@ fn hugetlb_planning_budget_uses_reservation_aware_availability() {
         Some(available),
         None,
     ));
-    assert!(hugetlb_fits_slab_counts(
+    assert!(!hugetlb_fits_slab_counts(
         112 * GIB,
         8,
         false,
         Some(112 * GIB),
         None,
+    ));
+    // Complete per-node budgets still fit the 112 GiB interleaved mapping when
+    // each node backs its 56 GiB share, but a node below that share fails.
+    assert!(hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        false,
+        Some(224 * GIB),
+        Some(&[available, available]),
+    ));
+    assert!(!hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        false,
+        Some(112 * GIB),
+        Some(&[50 * GIB, 50 * GIB]),
+    ));
+}
+
+#[test]
+fn hugetlb_planning_rejects_missing_per_node_budgets() {
+    const GIB: u64 = 1u64 << 30;
+    // Split mappings place each rank on a node. A total-only budget cannot
+    // prove the per-rank placement fits, so both split and non-split reject it.
+    assert!(!hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        true,
+        Some(224 * GIB),
+        None,
+    ));
+    assert!(!hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        false,
+        Some(224 * GIB),
+        None,
+    ));
+    assert!(!hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        true,
+        Some(224 * GIB),
+        Some(&[]),
+    ));
+    // Complete node budgets still grant the 2 MiB compound-page credit.
+    assert!(hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        true,
+        Some(224 * GIB),
+        Some(&[56 * GIB, 56 * GIB]),
+    ));
+    assert!(hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        false,
+        Some(112 * GIB),
+        Some(&[56 * GIB, 56 * GIB]),
+    ));
+    assert!(!hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        true,
+        Some(224 * GIB),
+        Some(&[56 * GIB, 20 * GIB]),
+    ));
+    assert!(!hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        false,
+        Some(112 * GIB),
+        Some(&[56 * GIB, 55 * GIB]),
     ));
 }

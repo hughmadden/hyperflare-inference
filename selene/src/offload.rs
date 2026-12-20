@@ -283,17 +283,20 @@ fn hugetlb_fits_slab_counts(
         if !total_available_bytes.is_some_and(|available| available >= all_ranks_rounded) {
             return false;
         }
-        if let Some(nodes) = per_node_available_bytes {
-            if nodes.is_empty() {
-                return false;
-            }
-            let ranks_per_node = (ranks as u64).div_ceil(nodes.len() as u64);
-            let Some(node_need) = per_rank_rounded.checked_mul(ranks_per_node) else {
-                return false;
-            };
-            return nodes.iter().all(|&free| free >= node_need);
+        // Per-rank mappings are placed on specific NUMA nodes. Without every
+        // allowed node's budget, a total-only fit cannot prove any rank will
+        // map hugepages, so fail closed and keep the 4 KiB PTE reserve.
+        let Some(nodes) = per_node_available_bytes else {
+            return false;
+        };
+        if nodes.is_empty() {
+            return false;
         }
-        true
+        let ranks_per_node = (ranks as u64).div_ceil(nodes.len() as u64);
+        let Some(node_need) = per_rank_rounded.checked_mul(ranks_per_node) else {
+            return false;
+        };
+        nodes.iter().all(|&free| free >= node_need)
     } else {
         let Some(rounded) = total_bytes.checked_next_multiple_of(HUGETLB_2MB_U64) else {
             return false;
@@ -305,20 +308,21 @@ fn hugetlb_fits_slab_counts(
         if !total_available_bytes.is_some_and(|available| available >= rounded) {
             return false;
         }
-        if let Some(nodes) = per_node_available_bytes {
-            if nodes.is_empty() {
-                return false;
-            }
-            // `MPOL_INTERLEAVE` distributes this single mapping's pages across
-            // every allowed node, so each node must back its rounded page share.
-            let pages = rounded / HUGETLB_2MB_U64;
-            let share_pages = pages.div_ceil(nodes.len() as u64);
-            let Some(node_need) = share_pages.checked_mul(HUGETLB_2MB_U64) else {
-                return false;
-            };
-            return nodes.iter().all(|&free| free >= node_need);
+        // `MPOL_INTERLEAVE` distributes this single mapping's pages across
+        // every allowed node, so each node must back its rounded page share.
+        // Missing or empty per-node budgets fail closed to the 4 KiB PTE reserve.
+        let Some(nodes) = per_node_available_bytes else {
+            return false;
+        };
+        if nodes.is_empty() {
+            return false;
         }
-        true
+        let pages = rounded / HUGETLB_2MB_U64;
+        let share_pages = pages.div_ceil(nodes.len() as u64);
+        let Some(node_need) = share_pages.checked_mul(HUGETLB_2MB_U64) else {
+            return false;
+        };
+        nodes.iter().all(|&free| free >= node_need)
     }
 }
 

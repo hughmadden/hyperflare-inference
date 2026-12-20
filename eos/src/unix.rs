@@ -588,22 +588,19 @@ pub fn allowed_node_free_hugetlb_2mb_bytes() -> Option<Vec<(u32, u64)>> {
     }
 }
 
-/// Total free pre-allocated 2 MiB `MAP_HUGETLB` bytes accessible to this process
-/// (summing cpuset-allowed online NUMA nodes when available, or falling back to
-/// the global 2 MiB hugepage pool counter).
+/// Free pre-allocated 2 MiB `MAP_HUGETLB` bytes on the cpuset-allowed online
+/// NUMA nodes. Returns `None` when any allowed node counter is unavailable so
+/// planning and mapping fail closed instead of trusting a global pool total
+/// that may include pages outside the process cpuset.
 pub fn free_hugetlb_2mb_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
-        if let Some(per_node) = allowed_node_free_hugetlb_2mb_bytes() {
-            let total = per_node
+        let per_node = allowed_node_free_hugetlb_2mb_bytes()?;
+        Some(
+            per_node
                 .into_iter()
-                .fold(0u64, |acc, (_, bytes)| acc.saturating_add(bytes));
-            return Some(total);
-        }
-        let contents =
-            std::fs::read_to_string("/sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages")
-                .ok()?;
-        parse_hugetlb_2mb_page_count_bytes(&contents)
+                .fold(0u64, |acc, (_, bytes)| acc.saturating_add(bytes)),
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
