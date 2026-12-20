@@ -11,6 +11,7 @@ use super::{
 use crate::{
     CacheGeometry, HostRegistrar, HostStore, Layout, Registration, Result, SplitMapping,
     plan::Identity,
+    shared::limits::DEFAULT_CLAIM_SLOTS,
 };
 use crate::{
     PageCopier,
@@ -56,6 +57,26 @@ impl PageCopier for Copier {
             .as_mut()
             .map_or(Ok(()), |copier| copier.close())
     }
+}
+
+/// Build the client startup configuration for a pool session.
+pub(crate) fn pool_config(
+    options: &PoolOptions,
+    scope: crate::shared::Scope,
+    gpu_uuids: Vec<[u8; 16]>,
+    registration_context: usize,
+    approve: Option<super::startup::Approve>,
+) -> Result<PoolConfig> {
+    Ok(PoolConfig {
+        address: pool_address(&options.address)?,
+        ca: options.ca.clone(),
+        scope,
+        gpu_uuids,
+        export_slots: 2,
+        claim_slots: DEFAULT_CLAIM_SLOTS,
+        registration_context,
+        approve,
+    })
 }
 
 pub struct PoolBuilder<'a> {
@@ -142,22 +163,21 @@ impl PoolBuilder<'_> {
             Some(kind) => crate::Error::caused_by(error.to_string(), std::io::Error::from(*kind)),
             None => error,
         };
-        let config = PoolConfig {
-            address: pool_address(&options.address)?,
-            ca: options.ca.clone(),
-            scope,
-            gpu_uuids: peers
-                .as_ref()
-                .map_or(gpu_uuids, |peers| peers.gpu_uuids.clone()),
-            export_slots: 2,
-            claim_slots: 8,
-
-            registration_context,
-            approve: Some(Arc::new(move |plan| budget.approve(plan).map_err(|error| {
+        let config_gpu_uuids = peers
+            .as_ref()
+            .map_or(gpu_uuids, |peers| peers.gpu_uuids.clone());
+        let approve: Option<super::startup::Approve> =
+            Some(Arc::new(move |plan| budget.approve(plan).map_err(|error| {
                 let _ = worker_error.set(error.kind());
                 error.to_string()
-            }))),
-        };
+            })));
+        let config = pool_config(
+            options,
+            scope,
+            config_gpu_uuids,
+            registration_context,
+            approve,
+        )?;
         let (client, agent, records) = match peers {
             Some(mut peers) if peers.rank != 0 => {
                 let records = disk.then(DeferredRecords::default);

@@ -77,3 +77,52 @@ fn remote_staging_and_shared_memory_use_the_same_budget() {
     assert_eq!(missing_observation.kind(), ErrorKind::Other);
     assert!(missing_observation.to_string().contains("no memory observation"));
 }
+
+#[test]
+fn default_network_staging_stays_within_the_pre_direct_put_budget() {
+    use crate::pool::net::Staging;
+    use crate::shared::limits::{self, DEFAULT_CLAIM_SLOTS, Limits};
+
+    // Default 4 MiB windows with default claims/exports/open puts register 16
+    // staging slots (64 MiB), not the 28 slots / 112 MiB of an 8-claim client.
+    let defaults = Limits::default();
+    assert_eq!(defaults.max_claims_in_flight, 2);
+    assert_eq!(DEFAULT_CLAIM_SLOTS, defaults.max_claims_in_flight);
+    let geometry = [crate::testing::geometry(64, &[("kv", 4096)], 8192)];
+    let scope = crate::shared::Scope::new([0; 32], [1; 16], &geometry).unwrap();
+    let config = crate::pool::builder::pool_config(
+        &crate::pool::PoolOptions {
+            address: "unix:/tmp/selene.sock".into(),
+            ca: None,
+        },
+        scope,
+        vec![[7; 16]],
+        0,
+        None,
+    )
+    .unwrap();
+    assert_eq!(config.claim_slots, 2);
+    assert_eq!(config.export_slots, 2);
+    let limits = defaults.to_wire();
+    let slots = limits::staging_slots(&limits, config.claim_slots, config.export_slots);
+    assert_eq!(slots, 16);
+    let bytes = Staging::planned_bytes(slots, limits.max_window_bytes);
+    assert_eq!(bytes, 64 << 20);
+
+    // A host budget exactly fitting the 64 MiB staging plan approves today and
+    // would have failed the 112 MiB 8-claim configuration.
+    let plan = vec![PlannedRegion {
+        name: "data-staging",
+        bytes,
+    }];
+    let budget = Budget {
+        host: Ok(bytes),
+        devices: vec![(bytes.div_ceil(512), false)],
+    };
+    assert!(budget.approve(&plan).is_ok());
+    let short = Budget {
+        host: Ok(bytes - 1),
+        devices: vec![(bytes.div_ceil(512), false)],
+    };
+    assert!(short.approve(&plan).is_err());
+}

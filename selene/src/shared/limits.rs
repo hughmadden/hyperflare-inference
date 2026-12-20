@@ -9,6 +9,8 @@ use super::wire;
 use std::time::Duration;
 
 pub const MAX_OPEN_PUTS: u32 = 4;
+/// Claims in flight the manager defaults to and the client requests at startup.
+pub const DEFAULT_CLAIM_SLOTS: u32 = 2;
 pub const PROGRESS_TIMEOUT: Duration = Duration::from_secs(3);
 /// Total transfer allowance at a conservative 8 MiB/s, plus setup time.
 pub fn transfer_timeout(setup: Duration, bytes: u64) -> Duration {
@@ -48,7 +50,7 @@ impl Default for Limits {
             max_notices_per_batch: 256,
             max_resync_chunk_entries: 1024,
             max_resync_entries: 4_000_000,
-            max_claims_in_flight: 2,
+            max_claims_in_flight: DEFAULT_CLAIM_SLOTS,
             max_export_slots: 2,
             window_credits: WINDOW_CREDITS,
             max_window_bytes: MAX_WINDOW_BYTES,
