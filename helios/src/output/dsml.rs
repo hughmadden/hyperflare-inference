@@ -101,14 +101,60 @@ pub struct DsmlOutput<const SPACED: bool> {
 }
 
 impl<const SPACED: bool> DsmlOutput<SPACED> {
-    fn apply(&mut self, actions: Vec<OutputActionSegment>, events: &mut Vec<Event>) -> Result<()> {
-        let mut consumed = 0;
-        for segment in actions {
-            let end = consumed + segment.byte_len;
-            let source = self
-                .pending
-                .get(consumed..end)
+    fn fresh_content_parser(&self) -> OutputParser {
+        OutputParser::new(ParsingOptions {
+            parse_tool_calls: true,
+            starts_in_tool_calls: false,
+            parse_json_output: false,
+            thinking_initial_stage: None,
+            ..ParsingOptions::default()
+        })
+    }
+
+    fn apply(
+        &mut self,
+        parser: &mut OutputParser,
+        pending: &str,
+        start: usize,
+        actions: Vec<OutputActionSegment>,
+        kind: ChunkKind,
+        events: &mut Vec<Event>,
+    ) -> Result<usize> {
+        let mut pos = start;
+        let mut index = 0usize;
+        while index < actions.len() {
+            let segment = &actions[index];
+            let end = pos
+                .checked_add(segment.byte_len)
                 .ok_or("DeepSeek parser returned an invalid source span")?;
+            let source = pending
+                .get(pos..end)
+                .ok_or("DeepSeek parser returned an invalid source span")?;
+            // The pinned parser enters Finished after the first tool-call block.
+            // Under strip_tool_markup, content after that block may contain prose
+            // and another DSML block, so resume content parsing with a fresh parser
+            // rather than publishing all ContentAfterFinished bytes verbatim.
+            if self.strip_tool_markup
+                && matches!(
+                    segment.action,
+                    OutputAction::SkipInvalid {
+                        kind: InvalidTokenKind::ContentAfterFinished,
+                    }
+                )
+            {
+                let rest_end = pos
+                    + actions[index..]
+                        .iter()
+                        .map(|segment| segment.byte_len)
+                        .sum::<usize>();
+                let rest = pending
+                    .get(pos..rest_end)
+                    .ok_or("DeepSeek parser returned an invalid source span")?;
+                *parser = self.fresh_content_parser();
+                self.last_action = OutputAction::Skip;
+                let nested = parser.feed(rest, kind);
+                return self.apply(parser, pending, pos, nested, kind, events);
+            }
             // The upstream parser skips leading newlines; other non-reasoning actions end reasoning.
             if self.reasoning_open
                 && segment.action != OutputAction::Reasoning
@@ -122,9 +168,11 @@ impl<const SPACED: bool> DsmlOutput<SPACED> {
                 OutputAction::Content => {
                     if !source.is_empty() {
                         self.spans
-                            .push(Some(self.consumed + consumed..self.consumed + end));
+                            .push(Some(self.consumed + pos..self.consumed + end));
                         events.push(Event::Content(source.to_owned()));
-                        self.verbatim = self.structured && !source.trim().is_empty();
+                        self.verbatim = self.structured
+                            && !self.strip_tool_markup
+                            && !source.trim().is_empty();
                     }
                 }
                 OutputAction::Reasoning => {
@@ -220,41 +268,26 @@ impl<const SPACED: bool> DsmlOutput<SPACED> {
                 }
                 OutputAction::ToSpace => {
                     self.spans
-                        .push(Some(self.consumed + consumed..self.consumed + end));
+                        .push(Some(self.consumed + pos..self.consumed + end));
                     events.push(Event::Content(" ".into()));
                 }
                 OutputAction::SkipInvalid {
                     kind: InvalidTokenKind::ContentAfterFinished,
                 } if self.strip_tool_markup => {
-                    if !source.is_empty() {
-                        self.spans
-                            .push(Some(self.consumed + consumed..self.consumed + end));
-                        events.push(Event::Content(source.to_owned()));
-                        self.verbatim = self.structured && !source.trim().is_empty();
-                    }
+                    // Handled above by resuming a fresh content parser.
                 }
                 _ => {}
             }
             if let Some(call) = &self.call {
                 call.check_size()?;
             }
-            consumed = end;
+            pos = end;
+            index += 1;
             if self.verbatim {
                 break;
             }
         }
-        self.pending.drain(..consumed);
-        self.consumed += consumed;
-        if self.verbatim && !self.pending.is_empty() {
-            self.spans
-                .push(Some(self.consumed..self.consumed + self.pending.len()));
-            self.consumed += self.pending.len();
-            events.push(Event::Content(std::mem::take(&mut self.pending)));
-        }
-        if self.pending.len() > BUFFER_LIMIT {
-            return Err("DeepSeek parser exceeds the 1 MiB buffer bound".into());
-        }
-        Ok(())
+        Ok(pos)
     }
 
     pub fn reasoning_open(&self) -> bool {
@@ -291,9 +324,31 @@ impl<const SPACED: bool> DsmlOutput<SPACED> {
     }
 
     fn feed(&mut self, text: &str, kind: ChunkKind, events: &mut Vec<Event>) -> Result<()> {
-        self.pending.push_str(text);
-        let actions = self.machine.as_mut().unwrap().feed(text, kind);
-        self.apply(actions, events)
+        let mut pending = std::mem::take(&mut self.pending);
+        pending.push_str(text);
+        let mut parser = self
+            .machine
+            .take()
+            .ok_or("output presentation is finished")?;
+        let actions = parser.feed(text, kind);
+        let consumed = self.apply(&mut parser, &pending, 0, actions, kind, events)?;
+        self.machine = Some(parser);
+        if self.verbatim && consumed < pending.len() {
+            let remainder = pending.split_off(consumed);
+            self.spans.push(Some(
+                self.consumed + consumed..self.consumed + consumed + remainder.len(),
+            ));
+            self.consumed += consumed + remainder.len();
+            events.push(Event::Content(remainder));
+            self.pending.clear();
+        } else {
+            self.pending = pending.split_off(consumed);
+            self.consumed += consumed;
+        }
+        if self.pending.len() > BUFFER_LIMIT {
+            return Err("DeepSeek parser exceeds the 1 MiB buffer bound".into());
+        }
+        Ok(())
     }
 }
 
@@ -407,7 +462,17 @@ impl<const SPACED: bool> ModelOutput for DsmlOutput<SPACED> {
         }
         let mut events = Vec::new();
         if !self.verbatim {
-            self.apply(machine.finish(), &mut events)?;
+            let mut pending = std::mem::take(&mut self.pending);
+            let kind = if self.special_tokens.is_empty() {
+                ChunkKind::Text
+            } else {
+                ChunkKind::PlainTokens
+            };
+            let actions = machine.finish();
+            let mut parser = self.fresh_content_parser();
+            let consumed = self.apply(&mut parser, &pending, 0, actions, kind, &mut events)?;
+            self.consumed += consumed;
+            self.pending = pending.split_off(consumed.min(pending.len()));
         }
         if self.call.take().is_some() && cause == Termination::Eos {
             return Err("incomplete DeepSeek tool call at end of response".into());

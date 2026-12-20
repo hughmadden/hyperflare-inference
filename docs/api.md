@@ -463,7 +463,8 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   on wrong-tool calls, and requires ≥1 completed call. `"none"` suppresses
   reply-time tool calls; when offered tools are still present, DSML tool-call
   markup in the response is recognized and stripped rather than leaked as
-  assistant content. Required mode adds a system prompt instruction on
+  assistant content, including repeated tool-call blocks separated by prose.
+  Required mode adds a system prompt instruction on
   Jinja/TMLv0, while DeepSeek V4/V4.1 required and named selection add none:
   thinking mode renders like `"auto"` and non-thinking `required` opens the DSML
   block. When the prompt does not pre-open the DSML block, DeepSeek V4/V4.1

@@ -450,6 +450,108 @@ fn t033_tool_choice_none_does_not_leak_raw_dsml_markup() {
 }
 
 #[test]
+fn t033_tool_choice_none_suppresses_repeated_dsml_blocks_separated_by_prose() {
+    let fixture = Fixture::new();
+    let tools = json!([{
+        "type": "function",
+        "function": {
+            "name": "lookup",
+            "description": "Find a value",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}}
+            }
+        }
+    }]);
+    let prepared = fixture.prepare(
+        Protocol::Chat,
+        json!({
+            "model": "campaign-model",
+            "messages": [{"role": "user", "content": "Remember the lookup tool."}],
+            "tools": tools,
+            "tool_choice": "none"
+        }),
+    );
+    let output = prepared.output.expect("chat output config");
+    let mut decoder = OutputDecoder::<OutputPipeline>::new(
+        &fixture.frontend,
+        &fixture.config.eos_token_ids,
+        Some(output),
+    );
+    let call = |value: &str| format!(
+        "<｜DSML｜ calls><｜DSML｜ invoke name=\"lookup\"><｜DSML｜ parameter name=\"query\" string=\"true\">{value}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+    );
+    let text = format!(
+        "thought</think>\nFirst visible.\n{}\nMiddle prose.\n{}\nLast visible.",
+        call("café"),
+        call("tea"),
+    );
+    let ids = fixture.frontend.encode(&text, false).unwrap();
+    let mut accumulator = Accumulator::new("campaign".into());
+    let mut tool_events = 0usize;
+    let outcome = (|| -> crate::Result<()> {
+        for id in ids {
+            let events = decoder.push(id)?;
+            tool_events += events
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event,
+                        crate::output::Event::ToolBegin { .. }
+                            | crate::output::Event::ToolArguments { .. }
+                            | crate::output::Event::ToolEnd { .. }
+                    )
+                })
+                .count();
+            accumulator.apply(events)?;
+        }
+        let events = decoder.finish(crate::output::Termination::Eos)?;
+        tool_events += events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    crate::output::Event::ToolBegin { .. }
+                        | crate::output::Event::ToolArguments { .. }
+                        | crate::output::Event::ToolEnd { .. }
+                )
+            })
+            .count();
+        accumulator.apply(events)?;
+        accumulator.finish()?;
+        Ok(())
+    })();
+    outcome.expect("tool_choice=none response with repeated tool blocks must decode");
+    assert_eq!(tool_events, 0, "tool_choice=none must emit no tool events");
+    assert!(!accumulator.has_tools());
+    let message = accumulator.message();
+    assert!(message.get("tool_calls").is_none());
+    let content = message["content"]
+        .as_str()
+        .expect("tool_choice=none response must retain assistant content");
+    assert!(
+        content.contains("First visible.")
+            && content.contains("Middle prose.")
+            && content.contains("Last visible."),
+        "prose between or around stripped tool blocks was dropped: {content:?}"
+    );
+    assert_eq!(
+        message["reasoning_content"].as_str(),
+        Some("thought"),
+        "reasoning content was not preserved: {message}"
+    );
+    assert!(
+        !content.contains("DSML")
+            && !content.contains("invoke name=")
+            && !content.contains("parameter name=")
+            && !content.contains("｜DSML｜")
+            && !content.contains("café")
+            && !content.contains("tea"),
+        "raw DSML tool markup leaked from a later tool block: {content:?}"
+    );
+}
+
+#[test]
 fn t034_deepseek_required_and_named_tool_choice_constrain_dsml_generation() {
     let fixture = Fixture::new();
     let tools = json!([
