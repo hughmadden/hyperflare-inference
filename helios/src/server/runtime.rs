@@ -468,13 +468,16 @@ enum AdmissionBlock {
     /// Waiting on a host-store inbound restore slot; wakes only on `StoreEvent::Fetched`,
     /// restore-wait deadline expiry, or pool-lookup completion.
     StoreInbound,
+    /// Waiting briefly for outbound host-cache transfers to release pinned GPU
+    /// checkpoints before admitting a VRAM-fitting request.
+    OutboundPins,
 }
 
 impl AdmissionBlock {
     fn is_blocked(self, resources: (crate::cache::Fence, usize, usize, usize)) -> bool {
         match self {
             Self::Capacity(saved) => saved == resources,
-            Self::StoreInbound => true,
+            Self::StoreInbound | Self::OutboundPins => true,
         }
     }
 }
@@ -490,6 +493,9 @@ enum HostAdmission {
 struct RestoreWait {
     started: Option<std::time::Instant>,
     retry_at: Option<std::time::Instant>,
+    /// Deadline for the brief outbound-pin admission deferral; independent of
+    /// host-restore cost deferral above.
+    outbound_pin_retry_at: Option<std::time::Instant>,
 }
 
 impl RestoreWait {
@@ -698,6 +704,16 @@ impl Incoming {
         if self.restore_wait.retry_at.is_some_and(|deadline| now >= deadline) {
             self.restore_wait.retry_at = None;
             self.blocked = None;
+        }
+        if self
+            .restore_wait
+            .outbound_pin_retry_at
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.restore_wait.outbound_pin_retry_at = None;
+            if matches!(self.blocked, Some(AdmissionBlock::OutboundPins)) {
+                self.blocked = None;
+            }
         }
     }
 
@@ -2459,6 +2475,14 @@ impl CopyoutResources {
 
 const COPY_GATE_DEFER_ACTIVE_PCT_ENV: &str = "FLARE_COPY_GATE_DEFER_ACTIVE_PCT";
 const DEFAULT_COPY_GATE_DEFER_ACTIVE_PCT: u8 = 25;
+/// Bound for draining idle outbound host-cache transfers before a cache reset.
+const DEFAULT_CACHE_RESET_DRAIN_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(30);
+/// Brief bounded deferral for a VRAM-fitting admission while outbound
+/// host-cache transfers still pin device checkpoints. After this budget the
+/// request is admitted normally (possibly using host VMM pages).
+const DEFAULT_OUTBOUND_PIN_ADMISSION_WAIT: std::time::Duration =
+    std::time::Duration::from_millis(250);
 
 fn parse_copy_gate_defer_active_pct(raw: Option<&std::ffi::OsStr>) -> Result<u8> {
     let Some(raw) = raw else {
@@ -2647,6 +2671,8 @@ struct Worker<'a> {
     has_copy_gate: bool,
     copy_gate_defer_active_pct: u8,
     drain_store_timeout: std::time::Duration,
+    cache_reset_drain_timeout: std::time::Duration,
+    outbound_pin_admission_wait: std::time::Duration,
     store_outbound_in_flight: usize,
     offload_background_urgent: bool,
 }
@@ -2729,6 +2755,8 @@ impl<'a> Worker<'a> {
             has_copy_gate: false,
             copy_gate_defer_active_pct: DEFAULT_COPY_GATE_DEFER_ACTIVE_PCT,
             drain_store_timeout: std::time::Duration::ZERO,
+            cache_reset_drain_timeout: DEFAULT_CACHE_RESET_DRAIN_TIMEOUT,
+            outbound_pin_admission_wait: DEFAULT_OUTBOUND_PIN_ADMISSION_WAIT,
             store_outbound_in_flight: 0,
             offload_background_urgent: false,
         }
@@ -3169,6 +3197,83 @@ impl<'a> Worker<'a> {
         Ok(true)
     }
 
+    /// Drain completed outbound host-store transfers for cache reset, polling
+    /// until `outbound_in_flight == 0` or the bounded wait expires. Runs with
+    /// `draining_for_sleep` set so no new publications/deferred stores start.
+    fn drain_outbound_for_cache_reset(&mut self) -> Result<bool> {
+        if self.store.is_none() {
+            return Ok(true);
+        }
+        let started = std::time::Instant::now();
+        loop {
+            self.service_store()?;
+            let Some(store) = self.store.as_ref() else {
+                return Ok(true);
+            };
+            let stats = store.stats();
+            if stats.outbound_in_flight == 0 {
+                return Ok(true);
+            }
+            if self.stop.load(Ordering::Acquire)
+                || started.elapsed() >= self.cache_reset_drain_timeout
+            {
+                return Ok(false);
+            }
+            let remaining = self
+                .cache_reset_drain_timeout
+                .saturating_sub(started.elapsed());
+            thread::sleep(remaining.min(std::time::Duration::from_millis(1)));
+        }
+    }
+
+    /// True when admitting `incoming` now would spill a VRAM-fitting request to
+    /// host VMM pages because outbound host-cache transfers still pin GPU
+    /// checkpoints. Defers once for a bounded wait so completed transfers can
+    /// unpin before the request is admitted.
+    fn defer_admission_for_outbound_pins(&mut self, incoming: &mut Incoming) -> Result<bool> {
+        let has_outbound_pins = self.store.is_some()
+            && self.store_outbound_in_flight > 0
+            && self.scheduler.has_pinned_checkpoints()
+            && self.scheduler.device_page_capacity() < self.config.limits.pages;
+        if !has_outbound_pins {
+            incoming.restore_wait.outbound_pin_retry_at = None;
+            return Ok(false);
+        }
+        if self.scheduler.active_request_count() != 0 {
+            incoming.restore_wait.outbound_pin_retry_at = None;
+            return Ok(false);
+        }
+        let spec = incoming.spec(false);
+        let Ok(plan) = self
+            .scheduler
+            .plan_admission_with_core_parameters(&spec, &incoming.prompt.core_parameters)
+        else {
+            return Ok(false);
+        };
+        let Some(demand) = self
+            .scheduler
+            .device_admission_demand_for_plan(&spec, &plan, None)
+        else {
+            return Ok(false);
+        };
+        if demand.tail_pages <= self.scheduler.free_device_page_count() {
+            incoming.restore_wait.outbound_pin_retry_at = None;
+            return Ok(false);
+        }
+        let now = std::time::Instant::now();
+        if let Some(deadline) = incoming.restore_wait.outbound_pin_retry_at {
+            if now >= deadline {
+                incoming.restore_wait.outbound_pin_retry_at = None;
+                return Ok(false);
+            }
+        } else {
+            incoming.restore_wait.outbound_pin_retry_at =
+                Some(now + self.outbound_pin_admission_wait);
+        }
+        incoming.blocked = Some(AdmissionBlock::OutboundPins);
+        Ok(true)
+    }
+
     fn handle_admin_command<E: RuntimeExecutor>(
         &mut self,
         executor: &mut E,
@@ -3180,18 +3285,43 @@ impl<'a> Worker<'a> {
                     let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
                     return Ok(());
                 }
-                // Drain completed host-store events (releasing outbound GPU pins) and
-                // drop queued publications instead of submitting new transfers during
-                // the reset, so idle outbound pins cannot survive cache reset.
+                // Poll host-store completions in bounded wait mode (releasing outbound
+                // GPU pins and suppressing new submissions) until transfers drain or
+                // the reset timeout expires. Then reset unpinned cache entries; if
+                // pins could not drain, report the failure honestly instead of
+                // returning a successful reset with pinned checkpoints left behind.
                 let was_draining = self.draining_for_sleep;
                 self.draining_for_sleep = true;
-                let drained = self.service_store();
+                let drained = self.drain_outbound_for_cache_reset();
                 self.draining_for_sleep = was_draining;
-                drained?;
+                let drained = drained?;
                 let result = self.scheduler.reset_prefix_cache();
                 self.flush_store_evictions();
                 self.update_metrics();
-                let _ = reply.send(result);
+                match (drained, result) {
+                    (true, result) => {
+                        let _ = reply.send(result);
+                    }
+                    (false, Ok(report)) => {
+                        let stats = self
+                            .store
+                            .as_ref()
+                            .map(|store| store.stats())
+                            .unwrap_or_default();
+                        let _ = reply.send(Err(Error::admission(
+                            AdmissionError::Conflict,
+                            format!(
+                                "cache reset could not drain host-cache outbound pins within {:?}: {} outbound transfer(s) in flight, {} checkpoint(s) still resident",
+                                self.cache_reset_drain_timeout,
+                                stats.outbound_in_flight,
+                                report.remaining_checkpoints,
+                            ),
+                        )));
+                    }
+                    (false, Err(error)) => {
+                        let _ = reply.send(Err(error));
+                    }
+                }
                 Ok(())
             }
             AdminCommand::Sleep {
@@ -3990,6 +4120,14 @@ impl<'a> Worker<'a> {
             let pending_pool_answer = incoming.pool_lookup.as_ref().is_some_and(|ticket| {
                 matches!(ticket.state(), flare_selene::pool::LookupState::Pending)
             });
+            if self.defer_admission_for_outbound_pins(&mut incoming)? {
+                match parked {
+                    Some(parked) => self.parked.insert(position, (incoming, parked)),
+                    None => self.pending.insert(position, incoming),
+                }
+                progress = true;
+                continue;
+            }
             let checkpoint_accounting = parked.as_ref().map(|parked| parked.checkpoint_accounting.clone());
             let speculative = !self.config.speculative_widths.is_empty();
             let spec = incoming.spec(speculative);
@@ -5993,9 +6131,11 @@ impl<'a> Worker<'a> {
                 .iter_mut()
                 .chain(self.parked.iter_mut().map(|(incoming, _)| incoming))
             {
-                let clear = match incoming.blocked {
+                let block = incoming.blocked;
+                let clear = match block {
                     Some(AdmissionBlock::Capacity(_)) => released,
                     Some(AdmissionBlock::StoreInbound) => fetched,
+                    Some(AdmissionBlock::OutboundPins) => released,
                     None => false,
                 };
                 if clear {
@@ -6053,7 +6193,9 @@ impl<'a> Worker<'a> {
         let retry = current_progress != self.store_progress;
         self.store_progress = current_progress;
         if self.draining_for_sleep {
-            let _ = self.scheduler.take_publications();
+            // Leave queued publications in the scheduler: sleep/reset eviction
+            // filters out checkpoints that are gone, while a reset timeout or
+            // failed reset keeps them available for a later pass.
             self.metrics.store(store.stats());
             for handle in requeued {
                 self.requeue(handle, false);

@@ -378,3 +378,299 @@ fn t020_shutdown_flush_retries_inflight_child_and_descendants_until_parent_lands
         );
     }
 }
+
+struct DelayedOutboundStore {
+    store_ids: Arc<Mutex<Vec<crate::cache::CheckpointId>>>,
+    pending: VecDeque<(Instant, flare_selene::StoreEvent)>,
+    delay: Duration,
+    never: bool,
+    in_flight: usize,
+}
+
+impl DelayedOutboundStore {
+    fn new(
+        store_ids: Arc<Mutex<Vec<crate::cache::CheckpointId>>>,
+        delay: Duration,
+        never: bool,
+    ) -> Self {
+        Self {
+            store_ids,
+            pending: VecDeque::new(),
+            delay,
+            never,
+            in_flight: 0,
+        }
+    }
+}
+
+impl flare_selene::HostStore for DelayedOutboundStore {
+    fn lookup(
+        &mut self,
+        _: &dyn flare_selene::History,
+        _: u64,
+        _: u64,
+    ) -> Option<flare_selene::HostHit> {
+        None
+    }
+    fn store(
+        &mut self,
+        checkpoint: &flare_selene::PublishedCheckpoint,
+    ) -> flare_selene::Result<flare_selene::StoreOutcome> {
+        self.store_ids.lock().unwrap().push(checkpoint.id);
+        self.in_flight += 1;
+        if !self.never {
+            self.pending.push_back((
+                Instant::now() + self.delay,
+                flare_selene::StoreEvent::Stored {
+                    checkpoint: checkpoint.id,
+                    key: checkpoint.key,
+                    result: Ok(4096),
+                },
+            ));
+        }
+        Ok(flare_selene::StoreOutcome::Queued)
+    }
+    fn fetch(
+        &mut self,
+        _: flare_selene::HostHit,
+        _: flare_selene::InboundTicket,
+    ) -> flare_selene::Result<()> {
+        Err("unused".into())
+    }
+    fn poll(
+        &mut self,
+        events: &mut Vec<flare_selene::StoreEvent>,
+    ) -> flare_selene::Result<()> {
+        let now = Instant::now();
+        while self.pending.front().is_some_and(|(ready, _)| now >= *ready) {
+            events.push(self.pending.pop_front().unwrap().1);
+            self.in_flight = self.in_flight.saturating_sub(1);
+        }
+        Ok(())
+    }
+    fn stats(&self) -> flare_selene::StoreStats {
+        flare_selene::StoreStats {
+            outbound_in_flight: self.in_flight,
+            ..Default::default()
+        }
+    }
+    fn close(&mut self) -> flare_selene::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn t022_cache_reset_bounded_drains_delayed_outbound_completion_before_reset() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = super::prompt_capture_worker(&fixture, receiver);
+    worker.scheduler.set_device_pages(2);
+    worker.cache_reset_drain_timeout = Duration::from_millis(500);
+    let store_ids = Arc::new(Mutex::new(Vec::new()));
+    worker.attach_store(Some(Box::new(DelayedOutboundStore::new(
+        store_ids.clone(),
+        Duration::from_millis(30),
+        false,
+    ))));
+
+    let _first = super::capture_store_prompt(&fixture, &mut worker, &sender, 3, 1, 1);
+    assert!(worker.service_store().unwrap());
+    let checkpoint = {
+        let ids = store_ids.lock().unwrap();
+        assert_eq!(ids.len(), 1, "publication was not submitted");
+        ids[0]
+    };
+    assert!(worker.publish().unwrap());
+    assert_eq!(
+        worker.scheduler.active_request_count(),
+        0,
+        "first request must retire to make its checkpoint idle"
+    );
+    assert_eq!(
+        super::pins(&worker, checkpoint),
+        1,
+        "delayed outbound publication must pin its checkpoint"
+    );
+
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    let mut executor = super::TimingStubExecutor::new(&fixture.config);
+    let started = Instant::now();
+    worker
+        .handle_admin_command(
+            &mut executor,
+            super::super::AdminCommand::CacheReset(reply_tx),
+        )
+        .unwrap();
+    let elapsed = started.elapsed();
+    let report = reply_rx.recv().unwrap().unwrap();
+    assert!(
+        elapsed >= Duration::from_millis(20),
+        "reset should wait for the delayed outbound completion (elapsed {elapsed:?})"
+    );
+    assert_eq!(
+        report.remaining_checkpoints, 0,
+        "reset left checkpoints resident after bounded drain"
+    );
+    assert!(
+        worker.scheduler.prefix_cache_empty(),
+        "prefix cache was not empty after draining the delayed outbound transfer"
+    );
+    let pins_after = worker
+        .scheduler
+        .cache()
+        .checkpoint(checkpoint)
+        .ok()
+        .map_or(0, |checkpoint| checkpoint.pin_count());
+    assert_eq!(pins_after, 0, "delayed outbound GPU pin survived reset drain");
+}
+
+#[test]
+fn t022_cache_reset_reports_timeout_honestly_when_outbound_pin_never_drains() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = super::prompt_capture_worker(&fixture, receiver);
+    worker.scheduler.set_device_pages(2);
+    worker.cache_reset_drain_timeout = Duration::from_millis(25);
+    let store_ids = Arc::new(Mutex::new(Vec::new()));
+    worker.attach_store(Some(Box::new(DelayedOutboundStore::new(
+        store_ids.clone(),
+        Duration::ZERO,
+        true,
+    ))));
+
+    let _first = super::capture_store_prompt(&fixture, &mut worker, &sender, 3, 1, 1);
+    assert!(worker.service_store().unwrap());
+    let checkpoint = store_ids.lock().unwrap()[0];
+    assert!(worker.publish().unwrap());
+    assert_eq!(super::pins(&worker, checkpoint), 1);
+
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    let mut executor = super::TimingStubExecutor::new(&fixture.config);
+    let started = Instant::now();
+    worker
+        .handle_admin_command(
+            &mut executor,
+            super::super::AdminCommand::CacheReset(reply_tx),
+        )
+        .unwrap();
+    let error = reply_rx
+        .recv()
+        .unwrap()
+        .expect_err("a reset that cannot drain pinned outbound work must not report success");
+    assert!(
+        error.to_string().contains("could not drain host-cache outbound pins"),
+        "unexpected timeout error: {error}"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(20),
+        "reset timeout did not wait for its configured drain bound"
+    );
+    assert_eq!(
+        super::pins(&worker, checkpoint),
+        1,
+        "timed-out reset must leave pinned checkpoint and its owner intact"
+    );
+}
+
+#[test]
+fn t022_admission_briefly_defers_while_outbound_pin_holds_device_pages() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = super::prompt_capture_worker(&fixture, receiver);
+    worker.scheduler.set_device_pages(2);
+    worker.outbound_pin_admission_wait = Duration::from_millis(500);
+    let store_ids = Arc::new(Mutex::new(Vec::new()));
+    worker.attach_store(Some(Box::new(DelayedOutboundStore::new(
+        store_ids.clone(),
+        Duration::from_millis(80),
+        false,
+    ))));
+
+    let _first = super::capture_store_prompt(&fixture, &mut worker, &sender, 3, 1, 1);
+    assert!(worker.service_store().unwrap());
+    let checkpoint = store_ids.lock().unwrap()[0];
+    assert!(worker.publish().unwrap());
+    assert_eq!(
+        super::pins(&worker, checkpoint),
+        1,
+        "outbound publication must pin its checkpoint"
+    );
+
+    let (incoming, _generation) = fixture.incoming(vec![4; 64], 1);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    let _ = worker.admit().unwrap();
+    assert_eq!(
+        worker.scheduler.active_request_count(),
+        0,
+        "VRAM-fitting admission must defer briefly while outbound pins hold device pages"
+    );
+
+    std::thread::sleep(Duration::from_millis(110));
+    assert!(worker.service_store().unwrap());
+    assert_eq!(super::pins(&worker, checkpoint), 0);
+
+    // Evict the now-unpinned resident checkpoint so its device pages are free
+    // for the deferred request (production admission can also demote it to host
+    // VMM through an executor migration, which this stub does not implement).
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    let mut executor = super::TimingStubExecutor::new(&fixture.config);
+    worker
+        .handle_admin_command(
+            &mut executor,
+            super::super::AdminCommand::CacheReset(reply_tx),
+        )
+        .unwrap();
+    reply_rx.recv().unwrap().unwrap();
+
+    let _ = worker.admit().unwrap();
+    assert_eq!(
+        worker.scheduler.active_request_count(),
+        1,
+        "deferred request must be admitted once the outbound pin drains"
+    );
+    let handle = worker
+        .active
+        .iter()
+        .flatten()
+        .next()
+        .expect("second request admitted")
+        .request;
+    let live = worker.scheduler.request(handle).unwrap();
+    let pages: Vec<_> = live
+        .pages()
+        .chain(live.campaign_reserved_pages().iter().copied())
+        .collect();
+    let spilled: Vec<_> = pages.iter().filter(|page| page.0 >= 2).collect();
+    worker.scheduler.cancel(handle).unwrap();
+    assert!(
+        spilled.is_empty(),
+        "deferred VRAM-fitting request spilled to host VMM pages {spilled:?}"
+    );
+}
+
+#[test]
+fn t022_sleep_drain_preserves_queued_publications() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = super::prompt_capture_worker(&fixture, receiver);
+    let store_ids = Arc::new(Mutex::new(Vec::new()));
+    worker.attach_store(Some(Box::new(DelayedOutboundStore::new(
+        store_ids.clone(),
+        Duration::from_millis(1),
+        false,
+    ))));
+    let _first = super::capture_store_prompt(&fixture, &mut worker, &sender, 5, 1, 1);
+    worker.draining_for_sleep = true;
+    worker.service_store().unwrap();
+    assert!(
+        store_ids.lock().unwrap().is_empty(),
+        "sleep drain must not submit queued publications"
+    );
+    worker.draining_for_sleep = false;
+    worker.service_store().unwrap();
+    assert_eq!(
+        store_ids.lock().unwrap().len(),
+        1,
+        "sleep drain must not discard queued publications; they should submit after drain"
+    );
+}
