@@ -4184,10 +4184,29 @@ impl<'a> Worker<'a> {
                                         .into_iter()
                                         .find(|(_, marker)| *marker == close)
                                         .map(|(id, _)| id);
+                                    let mut end_markers = Vec::new();
+                                    if let Some(tools) =
+                                        &self.config.contract.frontend.tools
+                                    {
+                                        if tools.kind
+                                            == crate::model::contract::ToolParserKind::Dsml
+                                        {
+                                            end_markers.push(if tools.tag_separator == " " {
+                                                "<｜DSML｜ calls>".to_owned()
+                                            } else {
+                                                "<｜DSML｜tool_calls>".to_owned()
+                                            });
+                                        } else {
+                                            end_markers.extend(
+                                                reasoning.terminal_markers.iter().cloned(),
+                                            );
+                                        }
+                                    }
                                     Some((
                                         close,
                                         incoming.prompt.reasoning_start.unwrap_or(true),
                                         close_token,
+                                        end_markers,
                                     ))
                                 }
                                 Err(error) => {
@@ -4204,8 +4223,15 @@ impl<'a> Worker<'a> {
                             incoming.prompt.stop_strings.clone(),
                         ) {
                             Ok(mut stops) => {
-                                if let Some((close, open, close_token)) = reasoning_scope {
-                                    stops = stops.with_reasoning(close, open, close_token);
+                                if let Some((close, open, close_token, end_markers)) =
+                                    reasoning_scope
+                                {
+                                    stops = stops.with_reasoning(
+                                        close,
+                                        open,
+                                        close_token,
+                                        end_markers,
+                                    );
                                 }
                                 if incoming.prompt.logprobs {
                                     stops.track(self.frontend);

@@ -316,3 +316,89 @@ fn t035_client_stop_strings_apply_when_generation_starts_visible() {
     );
     assert_eq!(stop_sequence.as_deref(), Some("bc"));
 }
+
+#[test]
+fn t035_implicit_reasoning_termination_resumes_client_stops() {
+    use crate::model::contract::{ReasoningParser, ReasoningParserKind, ToolParser, ToolParserKind};
+
+    let with_tools = |mut fixture: Fixture, tools: ToolParser, terminals: Vec<&str>| {
+        fixture.config.contract.frontend.tools = Some(tools);
+        fixture
+            .config
+            .contract
+            .frontend
+            .reasoning = Some(ReasoningParser {
+            kind: ReasoningParserKind::ThinkTags,
+            open: "<think>".into(),
+            close: "</think>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: terminals.into_iter().map(str::to_owned).collect(),
+        });
+        fixture
+    };
+
+    for (label, mut fixture, opener) in [
+        (
+            "terminal-marker",
+            with_tools(
+                Fixture::reasoning(),
+                ToolParser {
+                    kind: ToolParserKind::QwenCoder,
+                    wrapping_newlines: 0,
+                    tag_separator: String::new(),
+                    open: String::new(),
+                    close: String::new(),
+                },
+                vec!["<tool_call>"],
+            ),
+            "<tool_call>",
+        ),
+        (
+            "dsml-opener",
+            with_tools(
+                with_think_tags(Fixture::with_template(
+                    b"a{% mark %}assistant<think>",
+                    &["<eos>", "<think>", "</think>", "<｜DSML｜ calls>"],
+                    &[],
+                )),
+                ToolParser {
+                    kind: ToolParserKind::Dsml,
+                    wrapping_newlines: 0,
+                    tag_separator: " ".into(),
+                    open: String::new(),
+                    close: String::new(),
+                },
+                vec![],
+            ),
+            "<｜DSML｜ calls>",
+        ),
+    ] {
+        let _ = &mut fixture;
+        let token = |name: &str| fixture.frontend.tokenizer().token_to_id(name).unwrap();
+        let (b, c, eos) = (token("b"), token("c"), token("<eos>"));
+        let opener = token(opener);
+        let run = run_stop_stream(
+            &fixture,
+            &[b, c, opener, b, c, eos],
+            &["bc"],
+            Some(true),
+        );
+        let (generated, _, termination, stop_sequence) = run
+            .finished
+            .as_ref()
+            .expect("stream must emit a terminal event");
+        assert_eq!(
+            *termination,
+            crate::output::Termination::UserStop,
+            "{label}: stop string after implicit reasoning termination was ignored (generated={generated}, consumed={}, stop={stop_sequence:?})",
+            run.consumed
+        );
+        assert_eq!(stop_sequence.as_deref(), Some("bc"), "{label}");
+        assert!(
+            *generated >= 5,
+            "{label}: stop matched inside reasoning before the implicit boundary (generated={generated}, consumed={}, delivered={:?})",
+            run.consumed,
+            run.delivered
+        );
+    }
+}

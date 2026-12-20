@@ -128,10 +128,81 @@ impl StringStops {
     }
 }
 
+#[derive(Clone, Debug)]
+struct SpanToken {
+    token: u32,
+    start: usize,
+    end: usize,
+}
+
 struct Span {
-    tokens: Vec<u32>,
+    tokens: Vec<SpanToken>,
     text: String,
     entries: Vec<(usize, super::token_spans::ReturnedLogprob)>,
+}
+
+fn append_span(
+    text: &mut String,
+    tokens: &mut Vec<SpanToken>,
+    entries: &mut Vec<(usize, super::token_spans::ReturnedLogprob)>,
+    span: Span,
+) {
+    let base = text.len();
+    for mut token in span.tokens {
+        token.start += base;
+        token.end += base;
+        tokens.push(token);
+    }
+    for (start, entry) in span.entries {
+        entries.push((start + base, entry));
+    }
+    text.push_str(&span.text);
+}
+
+fn split_span(mut span: Span, cut: usize) -> (Span, Span) {
+    let cut = cut.min(span.text.len());
+    let tail_text = span.text.split_off(cut);
+    let mut prefix_tokens = Vec::new();
+    let mut tail_tokens = Vec::new();
+    let mut straddling = Vec::new();
+    for mut token in span.tokens.drain(..) {
+        if token.end <= cut {
+            prefix_tokens.push(token);
+        } else {
+            if token.start < cut {
+                straddling.push(token.start);
+                token.start = 0;
+                token.end = token.end.saturating_sub(cut);
+            } else {
+                token.start -= cut;
+                token.end -= cut;
+            }
+            tail_tokens.push(token);
+        }
+    }
+    let mut prefix_entries = Vec::new();
+    let mut tail_entries = Vec::new();
+    for (start, entry) in span.entries.drain(..) {
+        if start >= cut {
+            tail_entries.push((start - cut, entry));
+        } else if straddling.contains(&start) {
+            tail_entries.push((0, entry));
+        } else {
+            prefix_entries.push((start, entry));
+        }
+    }
+    (
+        Span {
+            tokens: prefix_tokens,
+            text: span.text,
+            entries: prefix_entries,
+        },
+        Span {
+            tokens: tail_tokens,
+            text: tail_text,
+            entries: tail_entries,
+        },
+    )
 }
 
 pub(super) struct TextStops<'a> {
@@ -139,11 +210,12 @@ pub(super) struct TextStops<'a> {
     tracked: Option<super::token_spans::TokenSpans<'a>>,
     pending_entries: Vec<(usize, super::token_spans::ReturnedLogprob)>,
     stops: StringStops,
-    pending_tokens: Vec<u32>,
+    pending_tokens: Vec<SpanToken>,
     spans: std::collections::VecDeque<Span>,
     visible_bytes: usize,
     reasoning_close: Option<String>,
     reasoning_close_token: Option<u32>,
+    reasoning_end_markers: Vec<String>,
     reasoning_open: bool,
     reasoning_hold: std::collections::VecDeque<Span>,
 }
@@ -162,13 +234,21 @@ impl<'a> TextStops<'a> {
             visible_bytes: 0,
             reasoning_close: None,
             reasoning_close_token: None,
+            reasoning_end_markers: Vec::new(),
             reasoning_open: false,
             reasoning_hold: std::collections::VecDeque::new(),
         })
     }
-    pub fn with_reasoning(mut self, close: String, open: bool, close_token: Option<u32>) -> Self {
+    pub fn with_reasoning(
+        mut self,
+        close: String,
+        open: bool,
+        close_token: Option<u32>,
+        end_markers: Vec<String>,
+    ) -> Self {
         self.reasoning_close = Some(close);
         self.reasoning_close_token = close_token;
+        self.reasoning_end_markers = end_markers;
         self.reasoning_open = open;
         self
     }
@@ -201,36 +281,101 @@ impl<'a> TextStops<'a> {
         Ok(span.map_or((vec![], false), |span| self.accept_span(span, false)))
     }
     fn accept_span(&mut self, span: super::token_spans::Span, finish: bool) -> (Vec<crate::output::Piece>, bool) {
+        let text_len = span.text.len();
         let silent = !span.tokens.is_empty()
             && span.tokens.iter().all(|token| token.logprob.as_ref().is_some_and(|e| e.silent));
-        let closes_reasoning_token = self.reasoning_open
-            && self
-                .reasoning_close_token
-                .is_some_and(|close| span.tokens.iter().any(|token| token.token == close));
-        for token in span.tokens {
-            self.pending_tokens.push(token.token);
-            if let Some(entry) = token.logprob {
-                self.pending_entries.push((token.start, entry));
+        let count = span.tokens.len();
+        let mut tokens = Vec::with_capacity(count);
+        let mut entries = Vec::new();
+        for index in 0..count {
+            let token = &span.tokens[index];
+            let start = token.start.min(text_len);
+            let end = span.tokens[index + 1..]
+                .iter()
+                .find(|next| next.start > start)
+                .map_or(text_len, |next| next.start)
+                .min(text_len);
+            if let Some(entry) = &token.logprob {
+                entries.push((start, entry.clone()));
             }
-        }
-        if silent && span.text.is_empty() {
-            self.spans.push_back(Span {
-                text: String::new(), tokens: std::mem::take(&mut self.pending_tokens),
-                entries: std::mem::take(&mut self.pending_entries),
+            tokens.push(SpanToken {
+                token: token.token,
+                start,
+                end,
             });
         }
-        if closes_reasoning_token {
+        let internal = Span {
+            tokens,
+            text: span.text,
+            entries,
+        };
+        if self.reasoning_open
+            && self
+                .reasoning_close_token
+                .is_some_and(|close| internal.tokens.iter().any(|token| token.token == close))
+        {
             self.reasoning_open = false;
-            return (self.accept_unscanned(span.text), false);
+            let cut = internal
+                .tokens
+                .iter()
+                .filter(|token| {
+                    self.reasoning_close_token
+                        .is_some_and(|close| token.token == close)
+                })
+                .map(|token| token.end)
+                .max()
+                .unwrap_or(internal.text.len())
+                .min(internal.text.len());
+            if cut < internal.text.len() {
+                let (prefix, tail) = split_span(internal, cut);
+                let mut pieces = Vec::new();
+                if !prefix.text.is_empty() || !prefix.tokens.is_empty() {
+                    self.push_unscanned_span(prefix, &mut pieces);
+                }
+                self.pending_tokens = tail.tokens;
+                self.pending_entries = tail.entries;
+                let (more, matched) = self.accept_text(tail.text, finish);
+                pieces.extend(more);
+                return (pieces, matched);
+            }
+            self.pending_tokens.extend(internal.tokens);
+            self.pending_entries.extend(internal.entries);
+            if silent && internal.text.is_empty() {
+                self.spans.push_back(Span {
+                    tokens: std::mem::take(&mut self.pending_tokens),
+                    entries: std::mem::take(&mut self.pending_entries),
+                    text: String::new(),
+                });
+            }
+            return (self.accept_unscanned(internal.text), false);
         }
-        self.accept_text(span.text, finish)
+        self.pending_tokens.extend(internal.tokens);
+        self.pending_entries.extend(internal.entries);
+        if silent && internal.text.is_empty() {
+            self.spans.push_back(Span {
+                tokens: std::mem::take(&mut self.pending_tokens),
+                entries: std::mem::take(&mut self.pending_entries),
+                text: String::new(),
+            });
+        }
+        self.accept_text(internal.text, finish)
     }
     pub fn push(&mut self, token: u32) -> Result<(Vec<crate::output::Piece>, bool)> {
         if self.tracked.is_some() {
             return self.push_tracked(token, None, false);
         }
-        self.pending_tokens.push(token);
+        self.pending_tokens.push(SpanToken {
+            token,
+            start: 0,
+            end: 0,
+        });
         let text = self.decoder.push(&[token])?.unwrap_or_default();
+        if !text.is_empty() {
+            for pending in &mut self.pending_tokens {
+                pending.start = 0;
+                pending.end = text.len();
+            }
+        }
         if self.reasoning_open && self.reasoning_close_token == Some(token) {
             self.reasoning_open = false;
             return Ok((self.accept_unscanned(text), false));
@@ -250,7 +395,7 @@ impl<'a> TextStops<'a> {
             pieces.extend(
                 self.pending_tokens
                     .drain(..)
-                    .map(crate::output::Piece::Token),
+                    .map(|token| crate::output::Piece::Token(token.token)),
             );
             pieces.extend(eos.map(crate::output::Piece::Token));
         }
@@ -266,7 +411,7 @@ impl<'a> TextStops<'a> {
             let span = self.spans.pop_front().unwrap();
             self.visible_bytes -= span.text.len();
             pieces.extend(span.entries.into_iter().map(|(_, entry)| Piece::Logprob(entry)));
-            pieces.extend(span.tokens.into_iter().map(Piece::Token));
+            pieces.extend(span.tokens.into_iter().map(|token| Piece::Token(token.token)));
             pieces.push(Piece::Text(span.text));
         }
     }
@@ -298,79 +443,122 @@ impl<'a> TextStops<'a> {
     fn accept_text(&mut self, text: String, finish: bool) -> (Vec<crate::output::Piece>, bool) {
         use crate::output::Piece;
         if self.reasoning_open {
-            if self.reasoning_close_token.is_some() {
+            if self.reasoning_close_token.is_some() && self.reasoning_end_markers.is_empty() {
                 // Single-token reasoning delimiters toggle only on that token ID;
                 // ordinary text that spells the marker never ends reasoning.
                 return (self.accept_unscanned(text), false);
             }
-            if let Some(close) = self.reasoning_close.clone() {
-                if !text.is_empty() {
-                    self.reasoning_hold.push_back(Span {
-                        tokens: std::mem::take(&mut self.pending_tokens),
-                        entries: std::mem::take(&mut self.pending_entries),
-                        text,
-                    });
+            if self.reasoning_close.is_none() && self.reasoning_end_markers.is_empty() {
+                return (self.accept_unscanned(text), false);
+            }
+            if !text.is_empty() {
+                self.reasoning_hold.push_back(Span {
+                    tokens: std::mem::take(&mut self.pending_tokens),
+                    entries: std::mem::take(&mut self.pending_entries),
+                    text,
+                });
+            }
+            let combined = self
+                .reasoning_hold
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect::<String>();
+            let mut boundary: Option<(usize, usize)> = None;
+            let mut consider = |at: usize, length: usize| {
+                if boundary.is_none_or(|(best, _)| at < best) {
+                    boundary = Some((at, length));
                 }
-                let combined = self
-                    .reasoning_hold
-                    .iter()
-                    .map(|span| span.text.as_str())
-                    .collect::<String>();
-                if let Some(at) = combined.find(close.as_str()) {
-                    let end = at + close.len();
-                    let mut pieces = Vec::new();
-                    let mut offset = 0usize;
-                    let mut tail = String::new();
-                    while let Some(mut span) = self.reasoning_hold.pop_front() {
-                        let span_end = offset + span.text.len();
-                        if span_end <= end {
-                            offset = span_end;
-                            self.push_unscanned_span(span, &mut pieces);
-                        } else {
-                            let cut = end.saturating_sub(offset).min(span.text.len());
-                            tail = span.text.split_off(cut);
-                            self.push_unscanned_span(span, &mut pieces);
-                            break;
-                        }
-                    }
-                    // Any remaining held pieces follow the close marker; preserve them as tail.
-                    while let Some(span) = self.reasoning_hold.pop_front() {
-                        tail.push_str(&span.text);
-                    }
-                    self.reasoning_open = false;
-                    let (more, matched) = self.accept_text(tail, finish);
-                    pieces.extend(more);
-                    return (pieces, matched);
+            };
+            if self.reasoning_close_token.is_none()
+                && let Some(close) = &self.reasoning_close
+                && let Some(at) = combined.find(close.as_str())
+            {
+                consider(at, close.len());
+            }
+            for marker in &self.reasoning_end_markers {
+                if !marker.is_empty()
+                    && let Some(at) = combined.find(marker.as_str())
+                {
+                    consider(at, marker.len());
                 }
-                if finish {
-                    let mut pieces = Vec::new();
-                    self.flush_reasoning_hold(&mut pieces);
-                    return (pieces, false);
-                }
-                let retain = close
-                    .char_indices()
-                    .map(|(at, _)| at)
-                    .skip(1)
-                    .chain(std::iter::once(close.len()))
-                    .filter(|&length| combined.ends_with(&close[..length]))
-                    .max()
-                    .unwrap_or(0);
-                let keep_from = combined.len() - retain;
+            }
+            if let Some((at, marker_len)) = boundary {
+                let end = at + marker_len;
                 let mut pieces = Vec::new();
+                let mut tail = String::new();
+                let mut tail_tokens = Vec::new();
+                let mut tail_entries = Vec::new();
                 let mut offset = 0usize;
-                while let Some(front) = self.reasoning_hold.front() {
-                    let front_end = offset + front.text.len();
-                    if front_end <= keep_from {
-                        let span = self.reasoning_hold.pop_front().unwrap();
-                        offset = front_end;
+                while let Some(span) = self.reasoning_hold.pop_front() {
+                    let span_end = offset + span.text.len();
+                    if span_end <= end {
+                        offset = span_end;
                         self.push_unscanned_span(span, &mut pieces);
                     } else {
+                        let cut = end.saturating_sub(offset).min(span.text.len());
+                        if cut > 0 {
+                            let (prefix, tail_span) = split_span(span, cut);
+                            if !prefix.text.is_empty() || !prefix.tokens.is_empty() {
+                                self.push_unscanned_span(prefix, &mut pieces);
+                            }
+                            append_span(&mut tail, &mut tail_tokens, &mut tail_entries, tail_span);
+                        } else {
+                            append_span(&mut tail, &mut tail_tokens, &mut tail_entries, span);
+                        }
                         break;
                     }
                 }
+                while let Some(span) = self.reasoning_hold.pop_front() {
+                    append_span(&mut tail, &mut tail_tokens, &mut tail_entries, span);
+                }
+                self.reasoning_open = false;
+                self.pending_tokens = tail_tokens;
+                self.pending_entries = tail_entries;
+                let (more, matched) = self.accept_text(tail, finish);
+                pieces.extend(more);
+                return (pieces, matched);
+            }
+            if finish {
+                let mut pieces = Vec::new();
+                self.flush_reasoning_hold(&mut pieces);
                 return (pieces, false);
             }
-            let pieces = self.accept_unscanned(text);
+            let mut retain = 0usize;
+            let mut markers: Vec<&str> = self
+                .reasoning_end_markers
+                .iter()
+                .map(String::as_str)
+                .filter(|marker| !marker.is_empty())
+                .collect();
+            if self.reasoning_close_token.is_none()
+                && let Some(close) = &self.reasoning_close
+            {
+                markers.push(close.as_str());
+            }
+            for marker in markers {
+                for length in marker
+                    .char_indices()
+                    .map(|(at, _)| at)
+                    .skip(1)
+                    .chain(std::iter::once(marker.len()))
+                    .filter(|&length| combined.ends_with(&marker[..length]))
+                {
+                    retain = retain.max(length);
+                }
+            }
+            let keep_from = combined.len() - retain;
+            let mut pieces = Vec::new();
+            let mut offset = 0usize;
+            while let Some(front) = self.reasoning_hold.front() {
+                let front_end = offset + front.text.len();
+                if front_end <= keep_from {
+                    let span = self.reasoning_hold.pop_front().unwrap();
+                    offset = front_end;
+                    self.push_unscanned_span(span, &mut pieces);
+                } else {
+                    break;
+                }
+            }
             return (pieces, false);
         }
         let (visible, matched) = self.stops.push(&text);
@@ -618,6 +806,57 @@ pub(super) mod string_tests {
         assert_eq!(stops.push(2).unwrap(), (vec![Text("visible".into())], true));
         assert_eq!(stops.finish(Some(99)).unwrap(), (vec![], true));
     }
+    #[test]
+    fn closing_marker_and_clipped_visible_suffix_sharing_token_emit_no_control() {
+        use crate::output::Piece::Token;
+        let frontend =
+            crate::server::output::tests::frontend(&["r</think>visENDhidden", "d"]);
+        for tracked in [false, true] {
+            let mut stops = TextStops::new(&frontend, vec!["END".into()])
+                .unwrap()
+                .with_reasoning("</think>".into(), true, None, Vec::new());
+            if tracked {
+                stops.track(&frontend);
+            }
+            let (pieces, matched) = if tracked {
+                stops
+                    .push_logprob(
+                        0,
+                        crate::execution::TokenLogprobs {
+                            token: 0,
+                            logprob: -1.0,
+                            top: vec![],
+                        },
+                        false,
+                    )
+                    .unwrap()
+            } else {
+                stops.push(0).unwrap()
+            };
+            assert!(matched, "tracked={tracked}: stop in visible suffix was not matched");
+            assert!(
+                !pieces.iter().any(|piece| matches!(piece, Token(_))),
+                "tracked={tracked}: clipped token identity leaked as a whole-token control: {pieces:?}"
+            );
+            let text: String = pieces
+                .iter()
+                .filter_map(|piece| match piece {
+                    crate::output::Piece::Text(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                text, "r</think>vis",
+                "tracked={tracked}: reasoning prefix or clipped visible suffix changed"
+            );
+            assert_eq!(
+                stops.finish(Some(99)).unwrap(),
+                (vec![], true),
+                "tracked={tracked}: finish must not emit the clipped token identity"
+            );
+        }
+    }
+
     #[test]
     fn first_completed_overlap_is_independent_of_every_chunk_partition() {
         let input = "abcdef";

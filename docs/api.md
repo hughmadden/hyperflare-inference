@@ -645,8 +645,10 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
   combined with output constraints.
   String stops (`stop`, `stop_sequences`): `<= 4` nonempty strings totaling
   `<= 4,096` UTF-8 bytes. When generation starts in reasoning, string stops
-  apply only after the reasoning close marker, so a stop string written inside
-  reasoning does not terminate the response or suppress visible content.
+  apply only after reasoning ends, whether at its close marker or at an
+  implicit tool-boundary opener the output parser recognizes, so a stop string
+  written inside reasoning does not terminate the response or suppress visible
+  content.
   Token stops (`stop_token_ids`, `stop_token_sequences`):
   explicit vocab IDs, `<= 16` nonempty sequences of `<= 64` tokens; matched
   tokens omit from presentation, pending prefixes buffer, and host stop cancels
