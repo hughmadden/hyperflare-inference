@@ -422,6 +422,7 @@ impl Constraint {
     }
 }
 
+#[derive(Clone)]
 enum Step {
     Prop(String),
     Item(Option<usize>),
@@ -431,6 +432,10 @@ struct SchemaBudget<'a> {
     root: Option<&'a Value>,
     path: Vec<Step>,
     remaining: usize,
+    /// Parsed fields of enclosing objects, keyed by schema path depth.
+    siblings: Vec<(usize, Map<String, Value>)>,
+    /// True while checking a branch against sibling values, to avoid recursing.
+    matching_siblings: bool,
 }
 impl<'a> SchemaBudget<'a> {
     fn eval(
@@ -439,6 +444,7 @@ impl<'a> SchemaBudget<'a> {
         at: usize,
         is_tuple: &mut bool,
         depth: usize,
+        siblings: &[(usize, Map<String, Value>)],
     ) -> Option<Constraint> {
         if self.remaining == 0 || depth >= MAX_SCHEMA_DEPTH {
             return Some(Constraint::any());
@@ -489,7 +495,7 @@ impl<'a> SchemaBudget<'a> {
                     }),
             };
             match child {
-                Some(c) => self.eval(c, at + 1, is_tuple, depth + 1)?,
+                Some(c) => self.eval(c, at + 1, is_tuple, depth + 1, siblings)?,
                 None => Constraint::any(),
             }
         } else {
@@ -503,13 +509,39 @@ impl<'a> SchemaBudget<'a> {
             else {
                 continue;
             };
+            let selected: Vec<&'a Value> = if !all && !siblings.is_empty() {
+                bs.iter()
+                    .filter(|b| self.branch_matches_siblings(b, at, siblings, depth + 1))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let candidates: &[&'a Value] =
+                if !all && !selected.is_empty() && selected.len() < bs.len() {
+                    &selected
+                } else {
+                    // Keep the original slice when sibling context is unavailable or rejects
+                    // every branch (malformed input fails open rather than dropping constraints).
+                    &[]
+                };
             if key == "oneOf" {
                 let mut branches = Vec::with_capacity(bs.len());
-                for b in bs {
+                let use_candidates = !candidates.is_empty();
+                let count = if use_candidates {
+                    candidates.len()
+                } else {
+                    bs.len()
+                };
+                for index in 0..count {
                     if self.remaining == 0 {
                         return Some(Constraint::any());
                     }
-                    if let Some(branch) = self.eval(b, at, is_tuple, depth + 1) {
+                    let b = if use_candidates {
+                        candidates[index]
+                    } else {
+                        &bs[index]
+                    };
+                    if let Some(branch) = self.eval(b, at, is_tuple, depth + 1, siblings) {
                         branches.push(branch);
                     }
                     if self.remaining == 0 {
@@ -523,8 +555,19 @@ impl<'a> SchemaBudget<'a> {
                 continue;
             }
             let mut sub: Option<Constraint> = all.then(Constraint::any);
-            for b in bs {
-                let bm = self.eval(b, at, is_tuple, depth + 1);
+            let use_candidates = !all && !candidates.is_empty();
+            let count = if use_candidates {
+                candidates.len()
+            } else {
+                bs.len()
+            };
+            for index in 0..count {
+                let b = if use_candidates {
+                    candidates[index]
+                } else {
+                    &bs[index]
+                };
+                let bm = self.eval(b, at, is_tuple, depth + 1, siblings);
                 if self.remaining == 0 {
                     return Some(Constraint::any());
                 }
@@ -552,12 +595,54 @@ impl<'a> SchemaBudget<'a> {
         }
         Some(constraint)
     }
+    fn branch_matches_siblings(
+        &mut self,
+        branch: &'a Value,
+        at: usize,
+        siblings: &[(usize, Map<String, Value>)],
+        branch_depth: usize,
+    ) -> bool {
+        if self.matching_siblings {
+            return true;
+        }
+        let Some((_, parsed)) = siblings.iter().rev().find(|(level, _)| *level == at) else {
+            return true;
+        };
+        if parsed.is_empty() {
+            return true;
+        }
+        let old_path = std::mem::take(&mut self.path);
+        let old_matching = self.matching_siblings;
+        self.matching_siblings = true;
+        let mut compatible = true;
+        for (key, value) in parsed {
+            let mut path = Vec::with_capacity(at + 1);
+            path.extend_from_slice(&old_path[..at.min(old_path.len())]);
+            path.push(Step::Prop(key.clone()));
+            self.path = path;
+            let mut is_tuple = false;
+            match self.eval(branch, at, &mut is_tuple, branch_depth, siblings) {
+                Some(constraint) if constraint.permits(value) => {}
+                _ => {
+                    compatible = false;
+                    break;
+                }
+            }
+        }
+        self.path = old_path;
+        self.matching_siblings = old_matching;
+        compatible
+    }
     fn constraint(&mut self, is_tuple: &mut bool) -> Constraint {
         let Some(root) = self.root else {
             return Constraint::any();
         };
-        self.eval(root, 0, is_tuple, 0)
-            .unwrap_or_else(|| Constraint::Leaf(Leaf::with_mask(0)))
+        let siblings = std::mem::take(&mut self.siblings);
+        let constraint = self
+            .eval(root, 0, is_tuple, 0, &siblings)
+            .unwrap_or_else(|| Constraint::Leaf(Leaf::with_mask(0)));
+        self.siblings = siblings;
+        constraint
     }
 }
 
@@ -651,8 +736,15 @@ fn value(
         }
         return Ok(parse_bare_literal(raw, cached_mask, budget));
     };
-    let mut fields = Map::new();
     let mut items = Vec::new();
+    let sibling_depth = if close == '}' {
+        let level = budget.path.len();
+        budget.siblings.push((level, Map::new()));
+        Some(level)
+    } else {
+        None
+    };
+    let mut deferred_bare: Vec<(String, String)> = Vec::new();
     let uniform_mask = if close == ']' && !text.trim_start().starts_with(']') {
         budget.path.push(Step::Item(None));
         let mut is_tuple = false;
@@ -672,7 +764,15 @@ fn value(
             *text = rest;
             break;
         }
-        if !(fields.is_empty() && items.is_empty()) {
+        let parsed_any = if close == ']' {
+            !items.is_empty()
+        } else {
+            budget
+                .siblings
+                .last()
+                .is_some_and(|(_, fields)| !fields.is_empty())
+        };
+        if parsed_any {
             *text = text
                 .strip_prefix(',')
                 .ok_or("tool call arguments require comma separators")?
@@ -711,20 +811,43 @@ fn value(
         if key.is_empty() {
             return Err("tool call argument key is empty".into());
         }
-        budget.path.push(Step::Prop(key));
+        budget.path.push(Step::Prop(key.clone()));
+        let before = *text;
         let parsed = value(text, None, budget, depth + 1)?;
-        if let Some(Step::Prop(key)) = budget.path.pop() {
+        budget.path.pop();
+        let consumed = before.len().saturating_sub(text.len());
+        let raw = before[..consumed].trim();
+        if !raw.is_empty()
+            && !raw.starts_with('{')
+            && !raw.starts_with('[')
+            && !raw.starts_with(QUOTE)
+        {
+            deferred_bare.push((key.clone(), raw.to_owned()));
+        }
+        if let Some((_, fields)) = budget.siblings.last_mut() {
             fields.insert(key, parsed);
         }
     }
     if uniform_mask.is_some() {
         budget.path.pop();
     }
-    Ok(if close == ']' {
-        Value::Array(items)
-    } else {
-        Value::Object(fields)
-    })
+    if let Some(level) = sibling_depth {
+        let (_, mut fields) = budget.siblings.pop().expect("object siblings");
+        // Re-resolve bare scalar fields once every sibling is known, so sibling branch
+        // context applies regardless of field order in the incoming call.
+        for (key, raw) in deferred_bare {
+            fields.remove(&key);
+            budget.siblings.push((level, fields));
+            budget.path.push(Step::Prop(key.clone()));
+            let reparsed = parse_bare_literal(&raw, None, budget);
+            budget.path.pop();
+            let (_, mut restored) = budget.siblings.pop().expect("object siblings");
+            restored.insert(key, reparsed);
+            fields = restored;
+        }
+        return Ok(Value::Object(fields));
+    }
+    Ok(Value::Array(items))
 }
 
 pub struct GemmaCall;
@@ -754,6 +877,8 @@ impl GemmaCall {
             root: function.and_then(|function| function.get("parameters")),
             path: Vec::new(),
             remaining: MAX_SCHEMA_WORK,
+            siblings: Vec::new(),
+            matching_siblings: false,
         };
         let arguments = match value(&mut rest, None, &mut budget, 0) {
             Ok(arguments) => arguments,
@@ -1228,6 +1353,74 @@ mod tests {
                 "nested_array": ["1.5", 2.5, 3]
             })
         );
+    }
+
+    #[test]
+    fn exclusive_and_union_object_alternatives_preserve_sibling_branch_context() {
+        let tools = [json!({"function":{"name":"choose","parameters":{
+            "type":"object","properties":{
+                "exclusive":{"oneOf":[
+                    {"type":"object","required":["kind","v"],"properties":{
+                        "kind":{"const":"a"},
+                        "v":{"anyOf":[{"const":1},{"const":"1"}]}
+                    }},
+                    {"type":"object","required":["kind","v"],"properties":{
+                        "kind":{"const":"b"},
+                        "v":{"const":1}
+                    }}
+                ]},
+                "union":{"anyOf":[
+                    {"type":"object","required":["kind","v"],"properties":{
+                        "kind":{"const":"a"},
+                        "v":{"type":"string"}
+                    }},
+                    {"type":"object","required":["kind","v"],"properties":{
+                        "kind":{"const":"b"},
+                        "v":{"type":"integer"}
+                    }}
+                ]},
+                "nested_exclusive":{"oneOf":[
+                    {"type":"object","required":["kind","v"],"properties":{
+                        "kind":{"const":"a"},
+                        "v":{"oneOf":[{"enum":["1",1]},{"const":1}]}
+                    }},
+                    {"type":"object","required":["kind","v"],"properties":{
+                        "kind":{"const":"b"},
+                        "v":{"const":1}
+                    }}
+                ]}
+            }
+        }}})];
+
+        for body in [
+            "call:choose{exclusive:{kind:b,v:1},union:{kind:a,v:1},\
+nested_exclusive:{kind:b,v:1}}",
+            "call:choose{exclusive:{v:1,kind:b},union:{v:1,kind:a},\
+nested_exclusive:{v:1,kind:b}}",
+        ] {
+            assert_eq!(
+                parse(body, &tools).unwrap().1,
+                json!({
+                    "exclusive": {"kind": "b", "v": 1},
+                    "union": {"kind": "a", "v": "1"},
+                    "nested_exclusive": {"kind": "b", "v": 1}
+                }),
+                "{body}"
+            );
+        }
+        for body in [
+            "call:choose{exclusive:{kind:a,v:1},nested_exclusive:{kind:a,v:1}}",
+            "call:choose{exclusive:{v:1,kind:a},nested_exclusive:{v:1,kind:a}}",
+        ] {
+            assert_eq!(
+                parse(body, &tools).unwrap().1,
+                json!({
+                    "exclusive": {"kind": "a", "v": 1},
+                    "nested_exclusive": {"kind": "a", "v": "1"}
+                }),
+                "{body}"
+            );
+        }
     }
 
     #[test]
