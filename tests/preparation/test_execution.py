@@ -513,3 +513,112 @@ def test_prepared_model_rejects_packed_prefill_exceeding_prefill_chunk_size():
             memory_report={},
             session=None,
         )
+
+
+def test_graph_signature_copy_proposals_validation_and_wire_serialization(monkeypatch):
+    ordinary = GraphSignature("decode", 1, 8)
+    hybrid = GraphSignature(
+        "speculative", 1, 16, copy_proposals_supported=True, stochastic_copy_exact=True
+    )
+    copy_only = GraphSignature(
+        "speculative", 1, 16, copy_proposals_supported=True, copy_only=True
+    )
+    mixed = GraphSignature(
+        "mixed",
+        2,
+        4,
+        ("prefill_row",),
+        speculation_enabled=True,
+        prefill_capacity=64,
+        copy_proposals_supported=True,
+        stochastic_copy_exact=True,
+    )
+    assert not ordinary.copy_proposals_supported
+    assert not hybrid.copy_only
+    assert hybrid.stochastic_copy_exact
+    assert copy_only.copy_proposals_supported and copy_only.copy_only
+    assert mixed.copy_proposals_supported and mixed.stochastic_copy_exact
+
+    for invalid, error in (
+        (
+            lambda: GraphSignature("decode", 1, 8, copy_proposals_supported=True),
+            ValueError,
+        ),
+        (
+            lambda: GraphSignature("speculative", 1, 1, copy_proposals_supported=True),
+            ValueError,
+        ),
+        (
+            lambda: GraphSignature("speculative", 1, 16, copy_only=True),
+            ValueError,
+        ),
+        (
+            lambda: GraphSignature(
+                "speculative", 1, 16, copy_proposals_supported=True, copy_only=True,
+                confidence_width=15,
+            ),
+            ValueError,
+        ),
+        (
+            lambda: GraphSignature(
+                "mixed", 2, 4, ("prefill_row",), speculation_enabled=True,
+                prefill_capacity=64, copy_proposals_supported=True, copy_only=True,
+            ),
+            ValueError,
+        ),
+        (
+            lambda: GraphSignature("speculative", 1, 16, stochastic_copy_exact=True),
+            ValueError,
+        ),
+        (
+            lambda: GraphSignature("speculative", 1, 16, copy_proposals_supported=1),
+            TypeError,
+        ),
+        (
+            lambda: GraphSignature(
+                "speculative", 1, 16, copy_proposals_supported=True, copy_only="yes"
+            ),
+            TypeError,
+        ),
+        (
+            lambda: GraphSignature(
+                "speculative", 1, 16, copy_proposals_supported=True,
+                stochastic_copy_exact=0,
+            ),
+            TypeError,
+        ),
+    ):
+        with pytest.raises(error):
+            invalid()
+
+    buffers = dict(_execution().buffers)
+    buffers["prefill_row"] = _tensor("int32", (1,))
+    signatures = {
+        "decode": GraphSignature("decode", 1, 1, ("tokens",)),
+        "verify": hybrid,
+        "copy-only": copy_only,
+        "mixed": mixed,
+    }
+    execution = _execution(
+        graphs=dict.fromkeys(signatures, object()),
+        signatures=signatures,
+        buffers=buffers,
+    )
+    spans = [(4096, 4), (8192, 8), (12288, 2048), (16384, 128), (20480, 1), (24576, 4)]
+    monkeypatch.setattr(
+        execution, "_validate_resources", lambda: (9, [11, 12, 13, 14], spans)
+    )
+    graphs = {graph["name"]: graph for graph in execution.manifest()["graphs"]}
+    assert "copy_proposals" not in graphs["decode"]
+    assert graphs["verify"]["copy_proposals"] == {
+        "copy_only": False,
+        "stochastic_exact": True,
+    }
+    assert graphs["copy-only"]["copy_proposals"] == {
+        "copy_only": True,
+        "stochastic_exact": False,
+    }
+    assert graphs["mixed"]["copy_proposals"] == {
+        "copy_only": False,
+        "stochastic_exact": True,
+    }

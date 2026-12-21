@@ -1423,6 +1423,7 @@ mod tests {
                     packed_token_capacity: 0,
                     output_bindings: vec![],
                     grammar_delivery: false,
+                    copy_proposals: None,
                 }],
             }),
             context: None,

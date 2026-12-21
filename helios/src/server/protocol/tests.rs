@@ -5075,3 +5075,89 @@ fn chat_multi_choice_decode_encoding_per_choice_tool_limit_and_streaming_headers
     assert_eq!(resp["usage"]["completion_tokens"], 10);
     assert_eq!(resp["usage"]["prompt_tokens_details"]["cached_tokens"], 5);
 }
+
+#[test]
+fn chat_prediction_parses_string_and_text_content_parts() {
+    let base = |prediction: Value| {
+        let mut body = json!({"messages":[{"role":"user","content":"hi"}]});
+        body.as_object_mut().unwrap().insert("prediction".into(), prediction);
+        decode(Protocol::Chat, body, false)
+    };
+    let decoded = base(json!({"type": "content", "content": "hello"})).unwrap();
+    assert_eq!(decoded.request.options.prediction.as_deref(), Some("hello"));
+    let decoded = base(json!({
+        "type": "content",
+        "content": [{"type": "text", "text": "hel"}, {"type": "text", "text": "lo"}]
+    }))
+    .unwrap();
+    assert_eq!(decoded.request.options.prediction.as_deref(), Some("hello"));
+}
+
+#[test]
+fn chat_prediction_malformed_or_oversized_payloads_are_silently_ignored() {
+    let chat = |prediction: Value| {
+        let mut body = json!({"messages":[{"role":"user","content":"hi"}]});
+        body.as_object_mut().unwrap().insert("prediction".into(), prediction);
+        decode(Protocol::Chat, body, false).unwrap().request.options.prediction
+    };
+    assert_eq!(chat(Value::Null), None);
+    assert_eq!(chat(json!({})), None);
+    assert_eq!(chat(json!("hello")), None);
+    assert_eq!(chat(json!({"type": "other", "content": "hello"})), None);
+    assert_eq!(chat(json!({"type": "content"})), None);
+    assert_eq!(chat(json!({"type": "content", "content": ""})), None);
+    assert_eq!(chat(json!({"type": "content", "content": 42})), None);
+    assert_eq!(chat(json!({"type": "content", "content": []})), None);
+    assert_eq!(
+        chat(json!({"type": "content", "content": [{"type": "image", "text": "x"}]})),
+        None
+    );
+    assert_eq!(
+        chat(json!({"type": "content", "content": [{"type": "text", "text": "x"}, {"type": "text"}]})),
+        None
+    );
+    assert_eq!(
+        chat(json!({"type": "content", "content": [{"type": "text", "text": "x"}, "y"]})),
+        None
+    );
+    assert_eq!(
+        chat(json!({"type": "content", "content": [{"type": "text", "text": 7}]})),
+        None
+    );
+    let oversized = "x".repeat(4 * 1024 * 1024 + 1);
+    assert_eq!(chat(json!({"type": "content", "content": oversized})), None);
+    let oversized_parts = json!({
+        "type": "content",
+        "content": [
+            {"type": "text", "text": "x".repeat(2 * 1024 * 1024)},
+            {"type": "text", "text": "y".repeat(2 * 1024 * 1024 + 1)}
+        ]
+    });
+    assert_eq!(chat(oversized_parts), None);
+}
+
+#[test]
+fn non_chat_protocols_still_reject_prediction() {
+    for (protocol, mut body) in [
+        (
+            Protocol::Responses,
+            json!({"input": "hi", "prediction": "hello"}),
+        ),
+        (
+            Protocol::Completions,
+            json!({"prompt": "hi", "prediction": "hello"}),
+        ),
+        (
+            Protocol::Messages,
+            json!({"max_tokens": 4, "messages": [{"role": "user", "content": "hi"}], "prediction": "hello"}),
+        ),
+    ] {
+        let error = decode(protocol, body.clone(), false)
+            .err()
+            .expect("prediction should be rejected")
+            .to_string();
+        assert!(error.contains("prediction is not supported"), "{protocol:?}: {error}");
+        body.as_object_mut().unwrap().remove("prediction");
+        assert!(decode(protocol, body, false).is_ok());
+    }
+}

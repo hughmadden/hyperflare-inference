@@ -34,6 +34,7 @@ struct BoundGraph {
     tokens: usize,
     packed_tokens: usize,
     prefill: usize,
+    copy_token_ids_width: Option<usize>,
 }
 
 pub struct BoundContract {
@@ -258,7 +259,14 @@ impl Inputs {
                             ValueSource::PromptHistogram => config.contract.vocabulary,
                             ValueSource::GrammarMask => config.contract.vocabulary.div_ceil(32),
                             ValueSource::CopyTokenIds => {
-                                if width < graph.draft_tokens.max(1) {
+                                let required = if graph.kind == GraphKind::Mixed
+                                    && semantics.copy_proposals.is_some()
+                                {
+                                    graph.token_capacity.saturating_sub(1).max(1)
+                                } else {
+                                    graph.draft_tokens.max(1)
+                                };
+                                if width < required {
                                     return Err("copied-token input does not cover the graph draft extent".into());
                                 }
                                 width
@@ -331,6 +339,27 @@ impl Inputs {
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
+                let copy_token_ids_width = if semantics.copy_proposals.is_some() {
+                    inputs
+                        .iter()
+                        .find(|input| input.binding.source == ValueSource::CopyTokenIds)
+                        .filter(|_| {
+                            [
+                                ValueSource::CopyTokenCount,
+                                ValueSource::CopyConsumedTokens,
+                                ValueSource::CopyGeneration,
+                            ]
+                            .iter()
+                            .all(|source| {
+                                inputs
+                                    .iter()
+                                    .any(|input| input.binding.source == *source)
+                            })
+                        })
+                        .map(|input| input.width)
+                } else {
+                    None
+                };
                 Ok(Some(BoundGraph {
                     semantics: semantics.clone(),
                     inputs,
@@ -340,6 +369,7 @@ impl Inputs {
                     tokens: graph.token_capacity,
                     packed_tokens: graph.packed_token_capacity,
                     prefill: graph.prefill_capacity,
+                    copy_token_ids_width,
                 }))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -658,6 +688,25 @@ impl Inputs {
         // and graphs without that input may replace its contents.
         self.unconstrained_masks.retain(|(name, _, _)|
             graph.inputs.iter().any(|input| input.cache_mask && input.binding.buffer == *name));
+        let mut copy_proposals: [Option<crate::scheduler::CopyProposal>; REQUEST_LANES] =
+            std::array::from_fn(|_| None);
+        if let Some(copy_ids_width) = graph.copy_token_ids_width {
+            for (row, lane) in frame.step.lanes.iter().enumerate() {
+                let admission = frame
+                    .admissions
+                    .get(lane.request.slot as usize)
+                    .and_then(Option::as_ref);
+                if frame.step.lane_kind(row) == GraphKind::Speculative
+                    && admission.is_some_and(|admission| !admission.grammar.is_enabled())
+                    && let Some(mut proposal) = frame.scheduler.copy_proposal(frame.step, lane)
+                {
+                    proposal.tokens.truncate(copy_ids_width);
+                    if !proposal.tokens.is_empty() {
+                        copy_proposals[row] = Some(proposal);
+                    }
+                }
+            }
+        }
         let mut lookahead = [(0usize, 0usize); REQUEST_LANES];
         if let Some(la_input) = graph
             .inputs
@@ -1078,10 +1127,44 @@ impl Inputs {
                         }
                     }
                     GrammarEnabled => values.push(i64::from(admission.grammar.is_enabled())),
-                    // Legacy copy-draft inputs in existing cores receive inactive sentinels.
-                    CopyTokenIds => values.resize(input.width, -1),
-                    CopyTokenCount | CopyGeneration | CopyGrammarCount => values.push(0),
-                    CopyConsumedTokens => values.push(-1),
+                    CopyTokenIds => {
+                        if let Some(proposal) = copy_proposals.get(row).and_then(Option::as_ref) {
+                            values.extend(
+                                proposal
+                                    .tokens
+                                    .iter()
+                                    .take(input.width)
+                                    .map(|&token| i64::from(token)),
+                            );
+                            if values.len() < input.width {
+                                values.resize(input.width, -1);
+                            }
+                        } else {
+                            values.resize(input.width, -1);
+                        }
+                    }
+                    CopyTokenCount => {
+                        if let Some(proposal) = copy_proposals.get(row).and_then(Option::as_ref) {
+                            values.push(proposal.tokens.len() as i64);
+                        } else {
+                            values.push(0);
+                        }
+                    }
+                    CopyConsumedTokens => {
+                        if let Some(proposal) = copy_proposals.get(row).and_then(Option::as_ref) {
+                            values.push(proposal.expected_consumed as i64);
+                        } else {
+                            values.push(-1);
+                        }
+                    }
+                    CopyGeneration => {
+                        if let Some(proposal) = copy_proposals.get(row).and_then(Option::as_ref) {
+                            values.push(proposal.generation as i64);
+                        } else {
+                            values.push(0);
+                        }
+                    }
+                    CopyGrammarCount => values.push(0),
                     CopyGrammarMask => {}
                     _ => return Err("input source has incompatible indexing".into()),
                 }
