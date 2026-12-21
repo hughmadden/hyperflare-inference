@@ -144,17 +144,14 @@ impl RecipientOutput {
                     let recipient = header.trim().strip_prefix("to=").unwrap_or("user").trim();
                     self.recipient = None;
                     if !matches!(recipient, "self" | "user" | "commentary") {
-                        if self.tools.is_empty()
-                            || (recipient != "tool"
-                                && !self
-                                    .tools
-                                    .iter()
-                                    .any(|tool| tool["function"]["name"] == recipient))
-                        {
+                        if self.tools.is_empty() {
                             return Err("recipient names an unavailable tool".into());
                         }
                         if recipient != "tool" {
-                            self.recipient = Some(recipient.to_owned());
+                            let Some(canonical) = resolve_tool_name(recipient, &self.tools) else {
+                                return Err("recipient names an unavailable tool".into());
+                            };
+                            self.recipient = Some(canonical.to_owned());
                         }
                     }
                     self.state = match recipient {
@@ -251,10 +248,7 @@ impl RecipientOutput {
             self.recipient
                 .as_ref()
                 .is_some_and(|recipient| recipient != name)
-                || !self
-                    .tools
-                    .iter()
-                    .any(|tool| tool["function"]["name"] == *name)
+                || registered_tool_name(&self.tools, name).is_none()
         }) {
             return Err("ATEM invocation does not match its registered tool recipient".into());
         }
@@ -296,6 +290,28 @@ impl RecipientOutput {
     }
 }
 
+fn registered_tool_name<'a>(tools: &'a [Value], candidate: &str) -> Option<&'a str> {
+    tools
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .find(|&name| name == candidate)
+}
+
+/// Resolves an ATEM recipient or invocation name to its registered tool name.
+///
+/// Exact registered matches always win. Otherwise, an unregistered doubled
+/// `name.name` spelling collapses to registered bare tool `name` (for example
+/// `bash.bash` -> `bash`).
+fn resolve_tool_name<'a>(emitted: &str, tools: &'a [Value]) -> Option<&'a str> {
+    if let Some(exact) = registered_tool_name(tools, emitted) {
+        return Some(exact);
+    }
+    let (head, tail) = emitted.split_once('.')?;
+    (tail == head)
+        .then(|| registered_tool_name(tools, head))
+        .flatten()
+}
+
 fn attribute(value: &str) -> String {
     value
         .replace("&quot;", "\"")
@@ -329,6 +345,9 @@ fn parse_atem(text: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
         if name.is_empty() {
             return Err("ATEM function name is empty".into());
         }
+        let name = resolve_tool_name(&name, tools)
+            .map(str::to_owned)
+            .unwrap_or(name);
         rest = tail;
         let function = tools
             .iter()
@@ -405,7 +424,7 @@ mod tests {
         )
     }
 
-    fn feed(parser: &mut RecipientOutput, text: &str, split: usize) -> Vec<Event> {
+    fn try_feed(parser: &mut RecipientOutput, text: &str, split: usize) -> Result<Vec<Event>> {
         let mut events = vec![];
         // Token observations precede their decoded bytes, including a decoder
         // delta that completes several previously observed tokens.
@@ -417,27 +436,31 @@ mod tests {
             if let Some((id, marker)) = id {
                 for cut in [split, offset] {
                     if cut > at && cut <= offset {
-                        events.extend(parser.push(Input::Text(&text[at..cut])).unwrap());
+                        events.extend(parser.push(Input::Text(&text[at..cut]))?);
                         at = cut;
                     }
                 }
-                events.extend(parser.push(Input::Token(id)).unwrap());
+                events.extend(parser.push(Input::Token(id))?);
                 let end = offset + marker.len();
                 if split > at && split < end {
-                    events.extend(parser.push(Input::Text(&text[at..split])).unwrap());
+                    events.extend(parser.push(Input::Text(&text[at..split]))?);
                     at = split;
                 }
-                events.extend(parser.push(Input::Text(&text[at..end])).unwrap());
+                events.extend(parser.push(Input::Text(&text[at..end]))?);
                 at = end;
             }
         }
         if split > at {
-            events.extend(parser.push(Input::Text(&text[at..split])).unwrap());
+            events.extend(parser.push(Input::Text(&text[at..split]))?);
             at = split;
         }
-        events.extend(parser.push(Input::Text(&text[at..])).unwrap());
-        events.extend(parser.finish(Termination::Eos).unwrap());
-        events
+        events.extend(parser.push(Input::Text(&text[at..]))?);
+        events.extend(parser.finish(Termination::Eos)?);
+        Ok(events)
+    }
+
+    fn feed(parser: &mut RecipientOutput, text: &str, split: usize) -> Vec<Event> {
+        try_feed(parser, text, split).unwrap()
     }
 
     #[test]
@@ -687,5 +710,149 @@ mod tests {
                 "extra": "plain text"
             })
         );
+    }
+
+    fn parser_with_tools(tools: Vec<Value>) -> RecipientOutput {
+        RecipientOutput::new(
+            OutputConfig {
+                structured: false,
+                start: OutputStart::RecipientHeader,
+                tools,
+            },
+            vec![
+                (1, START.into()),
+                (2, MESSAGE.into()),
+                (3, END.into()),
+                (4, TURN_END.into()),
+            ],
+        )
+    }
+
+    #[test]
+    fn doubled_bare_tool_names_normalize_and_preserve_parameter_schemas() {
+        for (recipient, invoke) in [
+            ("lookup", "lookup.lookup"),
+            ("lookup.lookup", "lookup.lookup"),
+            ("lookup.lookup", "lookup"),
+            ("tool", "lookup.lookup"),
+        ] {
+            let text = format!(
+                concat!(
+                    " to={recipient}<|message|><atem:function_calls>\n",
+                    "<atem:invoke name=\"{invoke}\">\n",
+                    "<atem:parameter name=\"text\">true</atem:parameter>\n",
+                    "<atem:parameter name=\"n\">0003</atem:parameter>\n",
+                    "<atem:parameter name=\"ok\">true</atem:parameter>\n",
+                    "<atem:parameter name=\"list\">[1,2]</atem:parameter>\n",
+                    "</atem:invoke>\n</atem:function_calls>"
+                ),
+                recipient = recipient,
+                invoke = invoke,
+            );
+            let mut parser = parser();
+            let events = feed(&mut parser, &text, text.len());
+            let name = events
+                .iter()
+                .find_map(|e| match e {
+                    Event::ToolBegin { name, .. } => Some(name.as_str()),
+                    _ => None,
+                })
+                .expect("expected ToolBegin");
+            assert_eq!(name, "lookup", "recipient={recipient} invoke={invoke}");
+            let args = events
+                .iter()
+                .find_map(|e| match e {
+                    Event::ToolArguments { text, .. } => {
+                        Some(serde_json::from_str::<Value>(text).unwrap())
+                    }
+                    _ => None,
+                })
+                .expect("expected ToolArguments");
+            // `"text": "true"` stays a string only when parameter schema lookup
+            // resolves the normalized `"lookup"` tool definition.
+            assert_eq!(
+                args,
+                json!({"text": "true", "n": 3, "ok": true, "list": [1, 2]}),
+                "recipient={recipient} invoke={invoke}"
+            );
+        }
+    }
+
+    #[test]
+    fn doubled_normalization_preserves_exact_names_and_rejects_other_dotted_spellings() {
+        let with_sibling = vec![
+            json!({"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}}),
+            json!({"type": "function", "function": {"name": "lookup.temperature", "parameters": {"type": "object", "properties": {}}}}),
+        ];
+        // Exact dotted registration wins over bare head.
+        let mut p = parser_with_tools(with_sibling.clone());
+        let events = feed(
+            &mut p,
+            r#" to=lookup.temperature<|message|><atem:function_calls><atem:invoke name="lookup.temperature"></atem:invoke></atem:function_calls>"#,
+            0,
+        );
+        assert!(events.iter().any(|e| matches!(e, Event::ToolBegin { name, .. } if name == "lookup.temperature")));
+
+        // Doubled bare tool name collapses even when dotted siblings exist.
+        let mut p = parser_with_tools(with_sibling.clone());
+        let events = feed(
+            &mut p,
+            r#" to=lookup<|message|><atem:function_calls><atem:invoke name="lookup.lookup"></atem:invoke></atem:function_calls>"#,
+            0,
+        );
+        assert!(events.iter().any(|e| matches!(e, Event::ToolBegin { name, .. } if name == "lookup")));
+
+        // Single-tool catalogs (as under ToolChoice::Named filtering) must still
+        // reject non-doubled dotted names, trailing dots, multi-dot/whitespace
+        // tails, and mismatched header/invoke pairs.
+        let single_tool = vec![
+            json!({"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}}),
+        ];
+        for (recipient, invoke) in [
+            ("lookup", "lookup.temperature"),
+            ("lookup", "lookup.fetch"),
+            ("lookup", "lookup."),
+            ("lookup", "lookup.lookup."),
+            ("lookup", "lookup.lookup.extra"),
+            ("lookup", "lookup. lookup"),
+            ("lookup.alpha", "lookup.beta"),
+            ("tool", "lookup.fetch"),
+            ("tool", "lookup."),
+            ("tool", "weather.lookup"),
+            ("lookup.fetch", "lookup"),
+        ] {
+            let mut p = parser_with_tools(single_tool.clone());
+            let text = format!(
+                r#" to={recipient}<|message|><atem:function_calls><atem:invoke name="{invoke}"></atem:invoke></atem:function_calls>"#
+            );
+            assert!(
+                try_feed(&mut p, &text, 0).is_err(),
+                "expected error for recipient={recipient} invoke={invoke}"
+            );
+        }
+
+        // Distinct registered tools in `tail` must not collapse either.
+        let two_bare = vec![
+            json!({"type": "function", "function": {"name": "bash", "parameters": {"type": "object", "properties": {}}}}),
+            json!({"type": "function", "function": {"name": "read", "parameters": {"type": "object", "properties": {}}}}),
+        ];
+        for (recipient, invoke) in [
+            ("bash", "bash.read"),
+            ("bash", "bash.read."),
+            ("bash", "bash.read.extra"),
+            ("bash", "bash. read"),
+            ("tool", "bash.read"),
+            ("tool", "weather.read"),
+            ("bash.read", "bash"),
+        ] {
+            let mut p = parser_with_tools(two_bare.clone());
+            let text = format!(
+                r#" to={recipient}<|message|><atem:function_calls><atem:invoke name="{invoke}"></atem:invoke></atem:function_calls>"#
+            );
+            assert!(
+                try_feed(&mut p, &text, 0).is_err(),
+                "expected error for recipient={recipient} invoke={invoke}"
+            );
+        }
     }
 }
