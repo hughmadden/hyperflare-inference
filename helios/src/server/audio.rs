@@ -1917,6 +1917,8 @@ mod tests {
         fail_on_decode_step: Option<usize>,
         /// Optional gate that stalls `poll()` while `true`.
         hold_poll: Option<Arc<std::sync::atomic::AtomicBool>>,
+        /// Optional gate that stalls `poll()` on a failing completion (`status == 3`) while `true`.
+        hold_before_fail: Option<Arc<std::sync::atomic::AtomicBool>>,
     }
 
     impl Default for MockAudioConfig {
@@ -1925,6 +1927,7 @@ mod tests {
                 decode_steps: 2,
                 fail_on_decode_step: None,
                 hold_poll: None,
+                hold_before_fail: None,
             }
         }
     }
@@ -2233,8 +2236,18 @@ mod tests {
         }
 
         fn poll(&mut self) -> Result<Option<crate::execution::FrameCompletion>> {
-            if let Some(gate) = &self.cfg.lock().unwrap().hold_poll
+            let cfg = self.cfg.lock().unwrap();
+            if let Some(gate) = &cfg.hold_poll
                 && gate.load(Ordering::Acquire)
+            {
+                return Ok(None);
+            }
+            if let Some(gate) = &cfg.hold_before_fail
+                && gate.load(Ordering::Acquire)
+                && self
+                    .pending
+                    .front()
+                    .is_some_and(|frame| frame.records.iter().any(|r| r.status == 3))
             {
                 return Ok(None);
             }
@@ -3560,8 +3573,13 @@ mod tests {
 
         // Raw chunked streaming must abort visibly (incomplete chunked framing) on device error
         // instead of terminating cleanly as truncated HTTP 200 audio.
-        minimal.mock_cfg.lock().unwrap().decode_steps = 4;
-        minimal.mock_cfg.lock().unwrap().fail_on_decode_step = Some(2);
+        let fail_gate = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        {
+            let mut cfg = minimal.mock_cfg.lock().unwrap();
+            cfg.decode_steps = 4;
+            cfg.fail_on_decode_step = Some(2);
+            cfg.hold_before_fail = Some(fail_gate.clone());
+        }
         let fail_stream_body = serde_json::to_vec(&json!({
             "input": "fail midstream",
             "ref_audio": wav_b64,
@@ -3570,17 +3588,68 @@ mod tests {
             "stream_format": "audio"
         }))
         .unwrap();
-        let (st, _, raw_aborted) = http_call(
-            minimal.addr,
-            "POST",
-            "/v1/audio/speech",
-            &[("Content-Type", "application/json")],
-            &fail_stream_body,
-        )
-        .await;
+        let (st, raw_aborted) = {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(minimal.addr).await.unwrap();
+            let req = format!(
+                "POST /v1/audio/speech HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                fail_stream_body.len()
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            stream.write_all(&fail_stream_body).await.unwrap();
+
+            // Wait until the HTTP 200 headers and initial streamed audio chunk reach the socket
+            // before releasing the failing decode step; otherwise hyper can observe the body
+            // error while buffering headers and abort the connection with zero bytes written.
+            let mut resp = Vec::new();
+            let mut buf = [0u8; 4096];
+            let split = match tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let n = stream.read(&mut buf).await.unwrap();
+                    assert!(
+                        n > 0,
+                        "connection closed before HTTP headers and initial audio chunk arrived: {:?}",
+                        String::from_utf8_lossy(&resp)
+                    );
+                    resp.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = resp.windows(4).position(|w| w == b"\r\n\r\n")
+                        && resp.len() > pos + 4
+                    {
+                        break pos;
+                    }
+                }
+            })
+            .await
+            {
+                Ok(pos) => pos,
+                Err(_) => {
+                    fail_gate.store(false, Ordering::Release);
+                    panic!("timed out waiting for HTTP headers and initial audio chunk");
+                }
+            };
+
+            fail_gate.store(false, Ordering::Release);
+            stream.read_to_end(&mut resp).await.unwrap();
+            let head = std::str::from_utf8(&resp[..split]).unwrap();
+            let status: u16 = head
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            (status, resp[split + 4..].to_vec())
+        };
+        {
+            let mut cfg = minimal.mock_cfg.lock().unwrap();
+            cfg.fail_on_decode_step = None;
+            cfg.hold_before_fail = None;
+        }
         assert_eq!(st, 200);
         assert!(
-            decode_chunked_body(&raw_aborted).is_err(),
+            !raw_aborted.is_empty() && decode_chunked_body(&raw_aborted).is_err(),
             "raw audio stream error must abort chunked transfer instead of ending cleanly"
         );
 

@@ -471,7 +471,7 @@ checkout = "  ~/src/hyperflare-inference  "
             format!(
                 r#"
 [server]
-api_key_file = "{}"
+api_key_file = {}
 scheduler_policy = "throughput"
 
 [defaults]
@@ -489,7 +489,7 @@ pool_ca = "~/ca.pem"
 served_model_name = "demo-alias"
 embedding_table_storage = "disk"
 "#,
-                key_file.display()
+                toml::Value::String(key_file.display().to_string())
             ),
         )
         .unwrap();
@@ -497,6 +497,17 @@ embedding_table_storage = "disk"
         assert_eq!(
             cfg.api_key_with_home(None, Some(dir.path())).unwrap(),
             "file-secret"
+        );
+        // Backslash-separated Windows paths (e.g., `C:\Users\...`) must serialize as valid TOML.
+        let windows_path = r"C:\Users\RUNNER~1\AppData\Local\Temp\.tmpTest\api.key";
+        let windows_cfg = Configuration::parse(&format!(
+            "[server]\napi_key_file = {}\n",
+            toml::Value::String(windows_path.to_owned())
+        ))
+        .unwrap();
+        assert_eq!(
+            windows_cfg.server.api_key_file.as_deref(),
+            Some(windows_path)
         );
         assert_eq!(cfg.scheduler_policy().unwrap(), Some("throughput"));
         assert_eq!(

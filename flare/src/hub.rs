@@ -1554,17 +1554,22 @@ fn pending_network_from_spec_identities(
         {
             saved = info.len().min(size);
         }
+        let cache_identity = identity
+            .sha256()
+            .map(CachedIdentity::Sha256)
+            .or_else(|| cached_identity(identity.etag()));
         if saved < size
-            && (identity.sha256().is_some() || cached_identity(identity.etag()).is_some())
+            && let Some(cache_identity) = cache_identity
             && transport.hub_cache.as_ref().is_some_and(|hub_cache| {
-                std::fs::metadata(
-                    hub_cache
-                        .join(&source_folder)
-                        .join("snapshots")
-                        .join(item.source_repo.revision())
-                        .join(&item.remote_relative),
+                hub_cache_source(
+                    hub_cache,
+                    &source_folder,
+                    item.source_repo.revision(),
+                    &item.remote_relative,
+                    size,
+                    cache_identity,
                 )
-                .is_ok_and(|info| info.is_file() && info.len() == size)
+                .is_some()
             })
         {
             settled = false;
@@ -4462,6 +4467,92 @@ enum CachedIdentity {
     GitBlob([u8; 20]),
 }
 
+impl CachedIdentity {
+    fn blob_name(&self) -> String {
+        let bytes: &[u8] = match self {
+            Self::Sha256(digest) => digest,
+            Self::GitBlob(digest) => digest,
+        };
+        let mut hex = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        hex
+    }
+}
+
+/// Locate a candidate file of exact length `size` in the user's Hugging Face cache.
+///
+/// Checks the pinned commit's snapshot entry first, then falls back to the
+/// repository's content-addressed `blobs/<identity>` entry so identical files
+/// are reused across commits, branches, tags, or truncated snapshot entries
+/// without a network transfer.
+fn hub_cache_source(
+    hub_cache: &Path,
+    folder: &str,
+    commit: &str,
+    filename: &str,
+    size: u64,
+    identity: CachedIdentity,
+) -> Option<PathBuf> {
+    let snapshot = hub_cache
+        .join(folder)
+        .join("snapshots")
+        .join(commit)
+        .join(filename);
+    if std::fs::metadata(&snapshot)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() == size)
+    {
+        return Some(snapshot);
+    }
+    let blob = hub_cache
+        .join(folder)
+        .join("blobs")
+        .join(identity.blob_name());
+    std::fs::metadata(&blob)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() == size)
+        .then_some(blob)
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn try_reflink(source: &std::fs::File, destination: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    // Linux `FICLONE` ioctl (`_IOW(0x94, 9, int)`): clones file extents into an
+    // independent copy-on-write inode without modifying the source file or its
+    // metadata.
+    const FICLONE: libc::Ioctl = 0x4004_9409 as libc::Ioctl;
+    loop {
+        // SAFETY: `destination` and `source` are open file descriptors owned by
+        // the caller for the duration of the syscall, and `FICLONE` takes a
+        // single `c_int` source file descriptor with no pointer arguments.
+        let rc = unsafe {
+            libc::ioctl(
+                destination.as_raw_fd(),
+                FICLONE,
+                source.as_raw_fd() as libc::c_int,
+            )
+        };
+        if rc == 0 {
+            return true;
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return false;
+        }
+    }
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+fn try_reflink(_source: &std::fs::File, _destination: &std::fs::File) -> bool {
+    false
+}
+
 /// Identity a Hub ETag states for one file, when it states one Flare can check.
 fn cached_identity(etag: &str) -> Option<CachedIdentity> {
     let etag = etag.trim().trim_matches('"');
@@ -4545,11 +4636,15 @@ impl ReuseHasher {
 /// Borrow one complete prepared-core file from the user's Hugging Face cache.
 ///
 /// The cache is a read-only source: this opens the pinned commit's snapshot entry
-/// for reading and never creates, renames, links, locks, or changes permissions
-/// under the cache directory. The file must have the size the Hub reports and
-/// hash to the identity its ETag states. Verified bytes are copied beside the
-/// transport blob and renamed into place, so snapshot linking and every
-/// signature check treat them exactly like a downloaded body.
+/// (or the repository's content-addressed `blobs/<identity>` entry when another
+/// commit is cached) for reading and never creates, renames, links, locks, or
+/// changes permissions under the cache directory. The file must have the size
+/// the Hub reports and hash to the identity its ETag states. On Linux
+/// copy-on-write filesystems, extents are cloned via `FICLONE` into an
+/// independent transport inode and verified from that clone; otherwise bytes are
+/// streamed and hashed into the transport copy. Verified files are renamed into
+/// place so snapshot linking and every signature check treat them like a
+/// downloaded body.
 fn adopt_hub_file(
     hub_cache: &Path,
     folder: &str,
@@ -4562,28 +4657,34 @@ fn adopt_hub_file(
     progress: Option<&flare_helios::core::progress::AcquisitionProgress>,
 ) -> Result<bool> {
     check_cancel(progress)?;
-    let source = hub_cache
-        .join(folder)
-        .join("snapshots")
-        .join(commit)
-        .join(filename);
-    match std::fs::metadata(&source) {
-        Ok(metadata) if metadata.is_file() && metadata.len() == size => {}
-        _ => return Ok(false),
-    }
-    let mut input = match std::fs::File::open(&source) {
+    let Some(source) = hub_cache_source(hub_cache, folder, commit, filename, size, identity) else {
+        return Ok(false);
+    };
+    let input = match std::fs::File::open(&source) {
         Ok(input) => input,
         Err(_) => return Ok(false),
     };
     // Never `<key>.part`: that partial preserves a failed transfer of this same
     // content and resumes from it in a later invocation.
     let mut copy = AdoptedCopy::create(blob, key)?;
+    let cloned = try_reflink(&input, &copy.file);
+    let mut reader_source = if cloned {
+        // Release the external cache handle and verify the cloned inode so
+        // concurrent external changes cannot invalidate the digest check.
+        drop(input);
+        None
+    } else {
+        // Clear any partial extents left by an interrupted clone before streaming.
+        let _ = copy.file.set_len(0);
+        Some(input)
+    };
     let mut hasher = ReuseHasher::new(identity, size);
     let mut buffer = vec![0u8; TRANSFER_BUFFER];
     let mut written = 0u64;
     loop {
         check_cancel(progress)?;
-        let count = match input.read(&mut buffer) {
+        let reader = reader_source.as_mut().unwrap_or(&mut copy.file);
+        let count = match reader.read(&mut buffer) {
             Ok(0) => break,
             Ok(count) => count,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -4593,9 +4694,12 @@ fn adopt_hub_file(
             return Ok(false);
         }
         hasher.update(&buffer[..count]);
-        copy.file.write_all(&buffer[..count])?;
+        if !cloned {
+            copy.file.write_all(&buffer[..count])?;
+        }
         written += count as u64;
         if let Some(progress) = progress {
+            progress.record_local_cache_reused_bytes(count as u64);
             progress.record_local_source_bytes(count as u64);
             progress.record_verification_bytes(count as u64);
         }
@@ -4637,6 +4741,7 @@ impl AdoptedCopy {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             match std::fs::OpenOptions::new()
+                .read(true)
                 .write(true)
                 .create_new(true)
                 .open(&path)
@@ -11742,6 +11847,443 @@ pub(crate) mod tests {
             cached,
             "the Hugging Face cache must stay unchanged"
         );
+    }
+
+    #[test]
+    fn hugging_face_cache_blobs_are_reused_across_commits_without_a_transfer() {
+        const OLDER_COMMIT: &str = "1111111111111111111111111111111111111111";
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _profile, publisher, _revision) =
+            signed_payload_fixture(&temp.path().join("core"));
+        let repository = "owner/offline";
+        let model_root = temp.path().join("models");
+        let options = HubOptions {
+            revision: Some("gb10".into()),
+            tensor_parallel: vec![1],
+            core_cache: Some(model_root.clone()),
+            ..Default::default()
+        };
+        let repo = Repo::with_revision(repository.into(), RepoType::Model, COMMIT.into());
+        let hub_cache = temp.path().join("hf");
+        // Seed the user HF cache under a different commit so `snapshots/<COMMIT>` is absent.
+        write_hub_cache(&hub_cache, &repo.folder_name(), OLDER_COMMIT, &core);
+        let cached = tree_contents(&hub_cache);
+        let routes = routes_with(&core, repository, COMMIT, lfs_etag);
+        let (endpoint, worker, log) = mock_hub_counted(routes);
+        let api = transport_api(endpoint);
+        let transport = Transport::open(temp.path(), None, "http://mock")
+            .unwrap()
+            .with_hub_cache(Some(hub_cache.clone()));
+        let (primary, _pinned) = fetch_primary(&api, &transport, &repo, None).unwrap();
+        let deps = dependency_files(&primary, &options, 1, std::slice::from_ref(&publisher)).unwrap();
+        let planned =
+            plan_dependency_download(&api, &transport, &repo, &primary, &deps, None, None).unwrap();
+        assert_eq!(
+            planned.pending.as_ref().and_then(|pending| pending.total),
+            None,
+            "planning must treat matching HF cache blobs as unsettled local reuse"
+        );
+        for name in &deps {
+            fetch_dependency(&api, &transport, &repo, &primary, name).unwrap();
+        }
+        worker.join().unwrap();
+        {
+            let log = log.lock().unwrap();
+            assert_eq!(log.bytes, 0, "reused blobs transferred {:?}", log.files);
+            assert!(log.files.is_empty(), "content requests: {:?}", log.files);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let primary_bytes = std::fs::read(core.join("model.safetensors")).unwrap();
+            let digest = format!("{:x}", sha2::Sha256::digest(&primary_bytes));
+            let source_blob = hub_cache
+                .join(repo.folder_name())
+                .join("blobs")
+                .join(&digest);
+            let source_meta = std::fs::metadata(&source_blob).unwrap();
+            let adopted_meta = std::fs::metadata(&primary).unwrap();
+            assert_ne!(
+                (source_meta.dev(), source_meta.ino()),
+                (adopted_meta.dev(), adopted_meta.ino()),
+                "adopted transport files must stay on an independent inode from hub_cache"
+            );
+        }
+        let entry = install_ready(
+            repository,
+            &primary,
+            &options,
+            &model_root,
+            1,
+            std::slice::from_ref(&publisher),
+        )
+        .unwrap();
+        assert!(entry.directory().join("model.safetensors").is_file());
+        assert_eq!(
+            tree_contents(&hub_cache),
+            cached,
+            "the Hugging Face cache must stay unchanged"
+        );
+    }
+
+    #[test]
+    fn hugging_face_cache_git_blob_is_reused_across_commits() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _profile, _publisher, _revision) =
+            signed_payload_fixture(&temp.path().join("core"));
+        let repository = "owner/offline";
+        let repo = Repo::with_revision(repository.into(), RepoType::Model, COMMIT.into());
+        let hub_cache = temp.path().join("hf");
+        let blobs = hub_cache.join(repo.folder_name()).join("blobs");
+        std::fs::create_dir_all(&blobs).unwrap();
+        let body = std::fs::read(core.join("model.safetensors")).unwrap();
+        let git_oid = git_blob_etag(&body);
+        std::fs::write(blobs.join(&git_oid), &body).unwrap();
+        let cached = tree_contents(&hub_cache);
+        let routes = routes_with(&core, repository, COMMIT, git_blob_etag);
+        let (primary, _transport, bytes) =
+            fetch_with_hub_cache(&core, repository, hub_cache.clone(), routes);
+        assert_eq!(bytes, Some(0), "a matching Git blob in blobs/ must be reused");
+        assert_eq!(std::fs::read(&primary).unwrap(), body);
+        assert_eq!(tree_contents(&hub_cache), cached);
+    }
+
+    #[test]
+    fn corrupt_hugging_face_cache_blob_is_ignored_when_snapshot_is_absent() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _profile, _publisher, _revision) =
+            signed_payload_fixture(&temp.path().join("core"));
+        let repository = "owner/offline";
+        let repo = Repo::with_revision(repository.into(), RepoType::Model, COMMIT.into());
+        let hub_cache = temp.path().join("hf");
+        let blobs = hub_cache.join(repo.folder_name()).join("blobs");
+        std::fs::create_dir_all(&blobs).unwrap();
+        let body = std::fs::read(core.join("model.safetensors")).unwrap();
+        let digest = format!("{:x}", sha2::Sha256::digest(&body));
+        let mut corrupt = body.clone();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0xff;
+        std::fs::write(blobs.join(&digest), &corrupt).unwrap();
+        let cached = tree_contents(&hub_cache);
+        let routes = routes_with(&core, repository, COMMIT, lfs_etag);
+        let (primary, _transport, transferred) =
+            fetch_with_hub_cache(&core, repository, hub_cache.clone(), routes);
+        assert!(
+            transferred.unwrap_or_default() > 0,
+            "a corrupt blob in blobs/ must be ignored and downloaded"
+        );
+        assert_eq!(std::fs::read(&primary).unwrap(), body);
+        assert_eq!(tree_contents(&hub_cache), cached);
+    }
+
+    #[test]
+    fn truncated_hugging_face_snapshot_falls_back_to_matching_blob() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _profile, publisher, _revision) =
+            signed_payload_fixture(&temp.path().join("core"));
+        let repository = "owner/offline";
+        let repo = Repo::with_revision(repository.into(), RepoType::Model, COMMIT.into());
+        let folder = repo.folder_name();
+        let hub_cache = temp.path().join("hf");
+        // Seed both snapshots/<COMMIT> and blobs/<digest>, then truncate the
+        // snapshot entry and replace a companion entry (when present) with a
+        // directory so snapshot lookup fails the size/file check and must fall
+        // back to blobs/<digest>.
+        write_hub_cache(&hub_cache, &folder, COMMIT, &core);
+        let snapshot_dir = hub_cache.join(&folder).join("snapshots").join(COMMIT);
+        let primary_snapshot = snapshot_dir.join("model.safetensors");
+        std::fs::write(&primary_snapshot, b"truncated").unwrap();
+        for file in core_files(&core) {
+            if file != "model.safetensors" {
+                let entry = snapshot_dir.join(&file);
+                std::fs::remove_file(&entry).unwrap();
+                std::fs::create_dir_all(&entry).unwrap();
+            }
+        }
+        let cached = tree_contents(&hub_cache);
+        let routes = routes_with(&core, repository, COMMIT, lfs_etag);
+        let (endpoint, worker, log) = mock_hub_counted(routes);
+        let api = transport_api(endpoint);
+        let model_root = temp.path().join("models");
+        let options = HubOptions {
+            revision: Some("gb10".into()),
+            tensor_parallel: vec![1],
+            core_cache: Some(model_root.clone()),
+            ..Default::default()
+        };
+        let transport = Transport::open(&model_root, None, "http://mock")
+            .unwrap()
+            .with_hub_cache(Some(hub_cache.clone()));
+        let (primary, _pinned) = fetch_primary(&api, &transport, &repo, None).unwrap();
+        let deps =
+            dependency_files(&primary, &options, 1, std::slice::from_ref(&publisher)).unwrap();
+        let planned =
+            plan_dependency_download(&api, &transport, &repo, &primary, &deps, None, None).unwrap();
+        assert_eq!(
+            planned.pending.as_ref().and_then(|pending| pending.total),
+            None,
+            "planning must fall back to blobs/ when snapshot entries are truncated or non-files"
+        );
+        for name in &deps {
+            fetch_dependency(&api, &transport, &repo, &primary, name).unwrap();
+        }
+        worker.join().unwrap();
+        {
+            let log = log.lock().unwrap();
+            assert_eq!(
+                log.bytes, 0,
+                "valid blobs/ entries must be reused without transfer: {:?}",
+                log.files
+            );
+            assert!(log.files.is_empty(), "content requests: {:?}", log.files);
+        }
+        assert_eq!(
+            std::fs::read(&primary).unwrap(),
+            std::fs::read(core.join("model.safetensors")).unwrap()
+        );
+        assert_eq!(tree_contents(&hub_cache), cached);
+
+        // When blobs/<identity> is also truncated, hub_cache_source rejects it
+        // rather than accepting any existing regular file regardless of length.
+        let body = std::fs::read(core.join("model.safetensors")).unwrap();
+        let digest: [u8; 32] = sha2::Sha256::digest(&body).into();
+        let identity = CachedIdentity::Sha256(digest);
+        let blob_path = hub_cache
+            .join(&folder)
+            .join("blobs")
+            .join(identity.blob_name());
+        std::fs::write(&blob_path, b"short").unwrap();
+        assert_eq!(
+            hub_cache_source(
+                &hub_cache,
+                &folder,
+                COMMIT,
+                "model.safetensors",
+                body.len() as u64,
+                identity,
+            ),
+            None,
+            "truncated snapshot and truncated blob must both be rejected by size"
+        );
+    }
+
+    #[test]
+    fn payload_hub_cache_reuse_progress_is_not_double_counted_during_install() {
+        const OLDER_COMMIT: &str = "1111111111111111111111111111111111111111";
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _profile, publisher, _revision) =
+            signed_payload_fixture(&temp.path().join("core"));
+        let repository = "owner/offline";
+        let repo = Repo::with_revision(repository.into(), RepoType::Model, COMMIT.into());
+        let folder = repo.folder_name();
+        let hub_cache = temp.path().join("hf");
+        write_hub_cache(&hub_cache, &folder, OLDER_COMMIT, &core);
+        let routes = routes_with(&core, repository, "gb10", lfs_etag);
+        let (endpoint, worker, log) = mock_hub_counted(routes);
+        let model_root = temp.path().join("models");
+        let cache_dir = temp.path().join("downloads");
+        let options = HubOptions {
+            revision: Some("gb10".into()),
+            tensor_parallel: vec![1],
+            core_cache: Some(model_root.clone()),
+            cache_dir: Some(cache_dir.clone()),
+            hub_cache: Some(hub_cache.clone()),
+            ..Default::default()
+        };
+        let (startup, observation) = flare_helios::startup::StartupProgress::observed();
+        let counters = flare_helios::core::progress::AcquisitionProgress::new();
+        let display = flare_helios::core::progress::AcquisitionDisplay::new(&startup, &counters);
+        display.stage(
+            "Acquire core",
+            flare_helios::core::progress::Counter::Network,
+            None,
+        );
+        let entry = download_with_token_at(
+            &endpoint,
+            "owner/offline@gb10",
+            &options,
+            1,
+            None,
+            &[],
+            None,
+            std::slice::from_ref(&publisher),
+            Some(counters.clone()),
+        )
+        .unwrap();
+        display.finish();
+        worker.join().unwrap();
+        assert!(entry.directory().join("model.safetensors").is_file());
+        assert_eq!(log.lock().unwrap().bytes, 0);
+
+        let expected_reused: u64 = core_files(&core)
+            .iter()
+            .map(|name| std::fs::metadata(core.join(name)).unwrap().len())
+            .sum();
+        let snapshot = counters.snapshot();
+        assert_eq!(snapshot.network_bytes, 0);
+        assert_eq!(
+            snapshot.local_cache_reused_bytes, expected_reused,
+            "reused bytes must equal the adopted core files once, without install double-counting"
+        );
+        assert!(
+            snapshot.local_source_bytes > snapshot.local_cache_reused_bytes,
+            "install must still record its own local_source_bytes ({} vs {})",
+            snapshot.local_source_bytes,
+            snapshot.local_cache_reused_bytes
+        );
+        let finished = observation.snapshot().expect("finished progress snapshot");
+        assert_eq!(
+            finished.detail,
+            format!(
+                "reused {} from local cache",
+                flare_helios::core::progress::format_bytes(expected_reused)
+            )
+        );
+    }
+
+    #[test]
+    fn adopt_hub_file_verifies_valid_and_rejects_corrupt_blobs_across_reflink_or_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        let hub_cache = temp.path().join("hf");
+        let folder = "models--owner--reflink-test";
+        let blobs = hub_cache.join(folder).join("blobs");
+        std::fs::create_dir_all(&blobs).unwrap();
+        let transport_blobs = temp.path().join("transport").join("blobs");
+        std::fs::create_dir_all(&transport_blobs).unwrap();
+
+        // Use a multi-block payload (128 KiB) so CoW filesystems such as XFS
+        // allocate real extents rather than inline inode data.
+        let body: Vec<u8> = (0usize..(128 * 1024))
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 5)) & 0xff) as u8)
+            .collect();
+        let digest: [u8; 32] = sha2::Sha256::digest(&body).into();
+        let identity = CachedIdentity::Sha256(digest);
+        let blob_path = blobs.join(identity.blob_name());
+        std::fs::write(&blob_path, &body).unwrap();
+
+        // Check whether the active test filesystem supports FICLONE.
+        let probe_dst_path = transport_blobs.join(".reflink-probe");
+        let probe_src = std::fs::File::open(&blob_path).unwrap();
+        let probe_dst = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&probe_dst_path)
+            .unwrap();
+        let reflink_supported = try_reflink(&probe_src, &probe_dst);
+        drop(probe_src);
+        drop(probe_dst);
+        let _ = std::fs::remove_file(&probe_dst_path);
+
+        // Valid blob adoption succeeds and publishes an independent verified inode.
+        let dest = transport_blobs.join("valid-key");
+        let progress = flare_helios::core::progress::AcquisitionProgress::new();
+        let adopted = adopt_hub_file(
+            &hub_cache,
+            folder,
+            COMMIT,
+            "weights.safetensors",
+            body.len() as u64,
+            identity,
+            "valid-key",
+            &dest,
+            Some(&progress),
+        )
+        .unwrap();
+        assert!(adopted, "valid blob must be adopted (reflink={reflink_supported})");
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        let snap = progress.snapshot();
+        assert_eq!(snap.local_cache_reused_bytes, body.len() as u64);
+        assert_eq!(snap.local_source_bytes, body.len() as u64);
+        assert_eq!(snap.verification_bytes, body.len() as u64);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let src_meta = std::fs::metadata(&blob_path).unwrap();
+            let dst_meta = std::fs::metadata(&dest).unwrap();
+            assert_ne!(
+                (src_meta.dev(), src_meta.ino()),
+                (dst_meta.dev(), dst_meta.ino()),
+                "adopted file must stay on an independent inode"
+            );
+        }
+        #[cfg(target_os = "linux")]
+        if reflink_supported
+            && let (Ok(src_frag), Ok(dst_frag)) = (
+                std::process::Command::new("filefrag")
+                    .args(["-v", &blob_path.to_string_lossy()])
+                    .output(),
+                std::process::Command::new("filefrag")
+                    .args(["-v", &dest.to_string_lossy()])
+                    .output(),
+            )
+            && src_frag.status.success()
+            && dst_frag.status.success()
+        {
+            let first_extent = |output: &[u8]| -> (String, bool) {
+                let text = String::from_utf8_lossy(output);
+                let line = text
+                    .lines()
+                    .find(|line| line.trim_start().starts_with("0:"))
+                    .unwrap_or_else(|| panic!("missing extent 0 in filefrag output:\n{text}"));
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                let physical = cols.get(2).copied().unwrap_or_default().to_owned();
+                let shared = line.contains("shared");
+                (physical, shared)
+            };
+            let (src_phys, src_shared) = first_extent(&src_frag.stdout);
+            let (dst_phys, dst_shared) = first_extent(&dst_frag.stdout);
+            assert!(
+                src_shared && dst_shared,
+                "FICLONE adoption must share physical extents:\nsrc={}\ndst={}",
+                String::from_utf8_lossy(&src_frag.stdout),
+                String::from_utf8_lossy(&dst_frag.stdout),
+            );
+            assert_eq!(
+                src_phys, dst_phys,
+                "FICLONE adoption must point to the same physical extent"
+            );
+        }
+
+        // Corrupt blob of matching length must be rejected (including through the
+        // cloned-inode verification loop when reflink_supported is true) and leave
+        // no published file or stray `.adopt-*` temporary file behind.
+        let mut corrupt = body.clone();
+        corrupt[body.len() - 1] ^= 0xff;
+        std::fs::write(&blob_path, &corrupt).unwrap();
+        let corrupt_dest = transport_blobs.join("corrupt-key");
+        let adopted_corrupt = adopt_hub_file(
+            &hub_cache,
+            folder,
+            COMMIT,
+            "weights.safetensors",
+            body.len() as u64,
+            identity,
+            "corrupt-key",
+            &corrupt_dest,
+            None,
+        )
+        .unwrap();
+        assert!(
+            !adopted_corrupt,
+            "corrupt blob must be rejected (reflink={reflink_supported})"
+        );
+        assert!(!corrupt_dest.exists());
+        let leftovers: Vec<_> = std::fs::read_dir(&transport_blobs)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".corrupt-key.adopt-")
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "rejected adoption left temporary files: {leftovers:?}"
+        );
+        assert_eq!(std::fs::read(&blob_path).unwrap(), corrupt);
     }
 
     /// Seed one transport blob with corrupt bytes of the expected length.

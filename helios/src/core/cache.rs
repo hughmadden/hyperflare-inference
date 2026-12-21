@@ -625,6 +625,7 @@ impl Root {
             if let Some(path) = self.cached_blob_path(identity, length)? {
                 if let Some(progress) = &progress {
                     progress.record_local_source_bytes(length);
+                    progress.record_local_cache_reused_bytes(length);
                 }
                 available_blobs.insert(identity, path);
             }

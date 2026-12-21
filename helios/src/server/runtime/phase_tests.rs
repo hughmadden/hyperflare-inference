@@ -6789,10 +6789,11 @@ async fn ollama_discovery_uses_bearer_auth_without_generation_admission() {
             ] {
                 let mut stream = std::net::TcpStream::connect(address).unwrap();
                 stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
-                write!(stream,
+                let request = format!(
                     "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len(),
-                ).unwrap();
+                );
+                stream.write_all(request.as_bytes()).unwrap();
                 let mut response = String::new();
                 stream.read_to_string(&mut response).unwrap();
                 let (head, body) = response.split_once("\r\n\r\n").unwrap();
@@ -6833,12 +6834,14 @@ async fn full_http_admission_counts_a_queue_limit_rejection() {
     let status = tokio::task::spawn_blocking(move || {
         let body = r#"{"prompt":"a","max_tokens":1}"#;
         let mut stream = std::net::TcpStream::connect(address).unwrap();
-        write!(
-            stream,
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let request = format!(
             "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
-        )
-        .unwrap();
+        );
+        stream.write_all(request.as_bytes()).unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
         response.split(' ').nth(1).unwrap().parse::<u16>().unwrap()
@@ -12707,7 +12710,11 @@ async fn tokenize_router_validates_requests_and_authentication() {
         for (auth, body, expected, code) in cases {
             let mut stream = std::net::TcpStream::connect(address).unwrap();
             stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
-            write!(stream, "POST /tokenize HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            let request = format!(
+                "POST /tokenize HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(request.as_bytes()).unwrap();
             let mut response = String::new();
             stream.read_to_string(&mut response).unwrap();
             let (head, body) = response.split_once("\r\n\r\n").unwrap();

@@ -42,6 +42,7 @@ struct Counters {
     network_bytes: u64,
     network_total: Option<u64>,
     local_source_bytes: u64,
+    local_cache_reused_bytes: u64,
     verification_bytes: u64,
     /// Most recent transition into `AcquisitionPhase::Downloading` and the
     /// cumulative `network_bytes` recorded at that boundary.
@@ -62,6 +63,9 @@ pub struct AcquisitionSnapshot {
     pub network_total: Option<u64>,
     /// Bytes successfully read from local source payloads.
     pub local_source_bytes: u64,
+    /// Bytes reused from local caches (user Hugging Face cache adoption or
+    /// existing core payload blobs) without network transfer.
+    pub local_cache_reused_bytes: u64,
     /// Bytes successfully read for byte comparison or fed to the final target hash.
     pub verification_bytes: u64,
     pub elapsed: Duration,
@@ -179,6 +183,13 @@ impl AcquisitionProgress {
         });
     }
 
+    pub fn record_local_cache_reused_bytes(&self, bytes: u64) {
+        self.update(|counters| {
+            counters.local_cache_reused_bytes =
+                counters.local_cache_reused_bytes.saturating_add(bytes)
+        });
+    }
+
     pub fn record_verification_bytes(&self, bytes: u64) {
         self.update(|counters| {
             counters.verification_bytes = counters.verification_bytes.saturating_add(bytes)
@@ -199,6 +210,7 @@ impl AcquisitionProgress {
             network_bytes: counters.network_bytes,
             network_total: counters.network_total,
             local_source_bytes: counters.local_source_bytes,
+            local_cache_reused_bytes: counters.local_cache_reused_bytes,
             verification_bytes: counters.verification_bytes,
             elapsed: self.start.elapsed(),
         }
@@ -425,6 +437,9 @@ struct Stage {
     counter: Counter,
     total: Option<u64>,
     baseline: u64,
+    local_source_baseline: u64,
+    local_cache_reused_baseline: u64,
+    verification_baseline: u64,
     rate: RollingRate,
     advanced: u64,
     detail: String,
@@ -482,7 +497,8 @@ impl<'a> AcquisitionDisplay<'a> {
     /// becomes known and otherwise shows an indeterminate bar, transferred
     /// bytes, and rate.
     pub fn stage(&self, label: &str, counter: Counter, total: Option<u64>) {
-        let baseline = self.counters.snapshot().counter(counter);
+        let snapshot = self.counters.snapshot();
+        let baseline = snapshot.counter(counter);
         let mut slot = self.stage.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(previous) = slot.take() {
             previous.complete(&self.counters);
@@ -492,6 +508,9 @@ impl<'a> AcquisitionDisplay<'a> {
             counter,
             total,
             baseline,
+            local_source_baseline: snapshot.local_source_bytes,
+            local_cache_reused_baseline: snapshot.local_cache_reused_bytes,
+            verification_baseline: snapshot.verification_bytes,
             rate: RollingRate::start(baseline),
             advanced: 0,
             detail: String::new(),
@@ -562,6 +581,9 @@ impl Stage {
         let rate_download_started = (self.counter == Counter::Network)
             .then(|| counters.download_started())
             .flatten();
+        let reused_in_stage = snapshot
+            .local_cache_reused_bytes
+            .saturating_sub(self.local_cache_reused_baseline);
         self.detail = if self.total.is_none()
             && self.counter == Counter::Network
             && snapshot.phase == AcquisitionPhase::PreparingDownload
@@ -587,6 +609,17 @@ impl Stage {
         } else if self.total.is_none()
             && self.counter == Counter::Network
             && done_in_stage == 0
+            && bar_total.is_none()
+            && reused_in_stage > 0
+            && snapshot.phase == AcquisitionPhase::Downloading
+        {
+            format!(
+                "reusing {} from local cache",
+                format_bytes(reused_in_stage)
+            )
+        } else if self.total.is_none()
+            && self.counter == Counter::Network
+            && done_in_stage == 0
             && matches!(
                 snapshot.phase,
                 AcquisitionPhase::Resolving | AcquisitionPhase::Checking
@@ -609,13 +642,27 @@ impl Stage {
         // own elapsed time; the detail carries only the counters.
         self.refresh(counters);
         let snapshot = counters.snapshot();
+        let reused_in_stage = snapshot
+            .local_cache_reused_bytes
+            .saturating_sub(self.local_cache_reused_baseline);
+        let local_source_in_stage = snapshot
+            .local_source_bytes
+            .saturating_sub(self.local_source_baseline);
+        let verification_in_stage = snapshot
+            .verification_bytes
+            .saturating_sub(self.verification_baseline);
         if self.total.is_none()
             && self.counter == Counter::Network
             && snapshot.network_bytes == self.baseline
-            && snapshot.local_source_bytes == 0
-            && snapshot.verification_bytes == 0
         {
-            self.detail = "already up-to-date".to_owned();
+            if reused_in_stage > 0 {
+                self.detail = format!(
+                    "reused {} from local cache",
+                    format_bytes(reused_in_stage)
+                );
+            } else if local_source_in_stage == 0 && verification_in_stage == 0 {
+                self.detail = "already up-to-date".to_owned();
+            }
         }
         self.phase.finish(self.detail);
     }
@@ -893,6 +940,104 @@ mod tests {
         display.finish();
         let finished = observation.snapshot().expect("finished snapshot");
         assert_eq!(finished.detail, "already up-to-date");
+    }
+
+    #[test]
+    fn local_cache_reuse_displays_reused_bytes_during_download_and_completion() {
+        let (startup, observation) = StartupProgress::observed();
+        let counters = AcquisitionProgress::new();
+        let display = AcquisitionDisplay::new(&startup, &counters);
+        display.stage("Acquire core", Counter::Network, None);
+        counters.set_phase(AcquisitionPhase::Downloading);
+        counters.record_local_cache_reused_bytes(4 << 20);
+        counters.record_local_source_bytes(4 << 20);
+        {
+            let mut slot = display.stage.lock().unwrap();
+            slot.as_mut().unwrap().refresh(&counters);
+        }
+        let reusing = observation.snapshot().expect("reusing snapshot");
+        assert_eq!(reusing.detail, "reusing 4.0 MiB from local cache");
+        // Subsequent installation reads into the core store must not inflate
+        // the reported local-cache reuse total.
+        counters.set_phase(AcquisitionPhase::Installing);
+        counters.record_local_source_bytes(4 << 20);
+        counters.set_phase(AcquisitionPhase::Complete);
+        display.finish();
+        let finished = observation.snapshot().expect("finished snapshot");
+        assert_eq!(finished.detail, "reused 4.0 MiB from local cache");
+    }
+
+    #[test]
+    fn local_cache_reuse_is_stage_baselined_and_suppressed_with_known_network_total() {
+        let counters = AcquisitionProgress::new();
+
+        // Stage 1: adopts from local cache (e.g., primary before PublisherKeyRequired).
+        let (startup1, observation1) = StartupProgress::observed();
+        let display1 = AcquisitionDisplay::new(&startup1, &counters);
+        display1.stage("Acquire core", Counter::Network, None);
+        counters.set_phase(AcquisitionPhase::Downloading);
+        counters.record_local_cache_reused_bytes(4 << 20);
+        counters.record_local_source_bytes(4 << 20);
+        counters.record_verification_bytes(4 << 20);
+        counters.set_phase(AcquisitionPhase::Complete);
+        display1.finish();
+        let stage1 = observation1.snapshot().expect("stage1 snapshot");
+        assert_eq!(stage1.detail, "reused 4.0 MiB from local cache");
+
+        // Stage 2: zero work on the same progress handle must finish as up-to-date
+        // rather than inheriting Stage 1's local-cache reuse counts.
+        let (startup2, observation2) = StartupProgress::observed();
+        let display2 = AcquisitionDisplay::new(&startup2, &counters);
+        counters.set_phase(AcquisitionPhase::Resolving);
+        display2.stage("Acquire core", Counter::Network, None);
+        counters.set_phase(AcquisitionPhase::Complete);
+        display2.finish();
+        let stage2 = observation2.snapshot().expect("stage2 snapshot");
+        assert_eq!(stage2.detail, "already up-to-date");
+
+        // Stage 3: cached core payloads counted during Checking must not mislabel
+        // a definite pending network download before the first packet arrives.
+        let (startup3, observation3) = StartupProgress::observed();
+        let display3 = AcquisitionDisplay::new(&startup3, &counters);
+        display3.stage("Acquire core", Counter::Network, None);
+        counters.set_phase(AcquisitionPhase::Checking);
+        counters.record_local_cache_reused_bytes(2 << 20);
+        counters.record_local_source_bytes(2 << 20);
+        counters.record_network_total(Some(8 << 20));
+        counters.set_phase(AcquisitionPhase::Downloading);
+        {
+            let mut slot = display3.stage.lock().unwrap();
+            slot.as_mut().unwrap().refresh(&counters);
+        }
+        let pending = observation3.snapshot().expect("pending network snapshot");
+        assert_eq!(pending.total, Some(8 << 20));
+        assert!(
+            pending.detail.starts_with("0.0 / 8.0 MiB"),
+            "expected definite network progress, got {:?}",
+            pending.detail
+        );
+        display3.finish();
+
+        // Stage 4: subsequent local-cache reuse reports only this stage's delta.
+        let (startup4, observation4) = StartupProgress::observed();
+        let display4 = AcquisitionDisplay::new(&startup4, &counters);
+        counters.record_network_total(None);
+        display4.stage("Acquire core", Counter::Network, None);
+        counters.set_phase(AcquisitionPhase::Downloading);
+        counters.record_local_cache_reused_bytes(6 << 20);
+        counters.record_local_source_bytes(6 << 20);
+        {
+            let mut slot = display4.stage.lock().unwrap();
+            slot.as_mut().unwrap().refresh(&counters);
+        }
+        let reusing = observation4.snapshot().expect("stage4 reusing snapshot");
+        assert_eq!(reusing.detail, "reusing 6.0 MiB from local cache");
+        counters.set_phase(AcquisitionPhase::Installing);
+        counters.record_local_source_bytes(6 << 20);
+        counters.set_phase(AcquisitionPhase::Complete);
+        display4.finish();
+        let finished = observation4.snapshot().expect("stage4 finished snapshot");
+        assert_eq!(finished.detail, "reused 6.0 MiB from local cache");
     }
 
     #[test]

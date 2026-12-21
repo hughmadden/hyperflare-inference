@@ -475,8 +475,10 @@ download flags.
   redirects); tokens never go off-origin; SHA-256 ETags quarantine/retry bad
   bytes once, while opaque ETags leave signed core verification authoritative.
   Matching complete files in `[paths] hub_cache` (default
-  `~/.cache/huggingface/hub`) at the pinned commit (verified by size + LFS
-  SHA-256 or Git blob hash) copy read-only into transport without mutating or
+  `~/.cache/huggingface/hub`) at the pinned commit snapshot or the repository's
+  content-addressed `blobs/` store (verified by size + LFS SHA-256 or Git blob
+  hash) are adopted read-only into transport (via Linux `FICLONE` copy-on-write
+  reflink when supported, falling back to a streaming copy) without mutating or
   locking the user cache (`--offline` skips it).
 - **Updates and offline bound records.** Local exports have no Hub origin.
   Unqualified Hub-origin `MODEL` checks its recorded repo/revision on

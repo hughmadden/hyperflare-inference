@@ -90,24 +90,11 @@ impl Manager {
         }
     }
     pub fn run(&mut self) {
-        let same_data_port =
-            self.config.listen.is_some() && self.config.listen_data == self.config.listen;
         for attempt in 0..4 {
             if attempt > 0 {
-                // A failed attempt may have lost a probed TCP port to a parallel test.
-                if self.config.listen.is_some() {
-                    let listen = free_address();
-                    self.config.listen = Some(listen);
-                    if same_data_port {
-                        self.config.listen_data = Some(listen);
-                    }
-                }
-                if !same_data_port && self.config.listen_data.is_some() {
-                    self.config.listen_data = Some(free_address());
-                }
-                if self.config.metrics.is_some() {
-                    self.config.metrics = Some(free_address());
-                }
+                // A failed attempt may have lost a probed TCP port to a parallel test or
+                // received colliding ports from sequential probes.
+                reprobe_addresses(&mut self.config);
             }
             match self.try_start() {
                 Ok(()) => {
@@ -323,15 +310,73 @@ pub fn wait(what: &str, mut condition: impl FnMut() -> bool) {
     }
 }
 
+fn reprobe_addresses(config: &mut crate::store::Config) {
+    if let Some(listen) = config.listen {
+        loop {
+            let candidate = free_address_on(listen.ip());
+            if config.listen_data.is_some() || candidate.port() != u16::MAX {
+                config.listen = Some(candidate);
+                break;
+            }
+        }
+    }
+    if let Some(listen_data) = config.listen_data {
+        let listen_port = config.listen.map(|address| address.port());
+        loop {
+            let candidate = free_address_on(listen_data.ip());
+            if Some(candidate.port()) != listen_port {
+                config.listen_data = Some(candidate);
+                break;
+            }
+        }
+    }
+    if let Some(metrics) = config.metrics {
+        let listen_port = config.listen.map(|address| address.port());
+        let data_port = config
+            .data_address()
+            .ok()
+            .flatten()
+            .map(|address| address.port());
+        loop {
+            let candidate = free_address_on(metrics.ip());
+            if Some(candidate.port()) != listen_port && Some(candidate.port()) != data_port {
+                config.metrics = Some(candidate);
+                break;
+            }
+        }
+    }
+}
+
 pub fn free_address() -> std::net::SocketAddr {
     free_address_on([127, 0, 0, 1].into())
 }
 
 pub fn free_address_on(ip: std::net::IpAddr) -> std::net::SocketAddr {
-    std::net::TcpListener::bind((ip, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
+    const RECENT_LIMIT: usize = 64;
+    static RECENT: std::sync::OnceLock<std::sync::Mutex<std::collections::VecDeque<u16>>> =
+        std::sync::OnceLock::new();
+
+    let recent = RECENT.get_or_init(|| {
+        std::sync::Mutex::new(std::collections::VecDeque::with_capacity(RECENT_LIMIT))
+    });
+    let mut guard = recent
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut held = Vec::new();
+    for _ in 0..=RECENT_LIMIT {
+        let listener = std::net::TcpListener::bind((ip, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        if !guard.contains(&address.port()) {
+            if guard.len() == RECENT_LIMIT {
+                guard.pop_front();
+            }
+            guard.push_back(address.port());
+            return address;
+        }
+        // Hold colliding listeners open until the kernel assigns a distinct port.
+        held.push(listener);
+    }
+    held.pop().unwrap().local_addr().unwrap()
 }
 
 /// A local address whose interface has an active RoCE v2 GID, for RDMA tests: the
@@ -419,5 +464,31 @@ mod tests {
         assert_eq!(std::fs::metadata(&arena).unwrap().ino(), inode);
         drop(first);
         assert!(!directory.exists());
+    }
+
+    #[test]
+    fn free_address_avoids_immediate_port_collisions() {
+        let mut ports = std::collections::HashSet::new();
+        for _ in 0..32 {
+            assert!(ports.insert(free_address().port()));
+        }
+    }
+
+    #[test]
+    fn manager_run_reprobes_distinct_ports_when_configured_ports_collide() {
+        let colliding = free_address();
+        let mut manager = Manager::new();
+        manager.config.listen = Some(colliding);
+        manager.config.listen_data = Some(colliding);
+        manager.config.metrics = Some(colliding);
+        manager.run();
+
+        let listen = manager.config.listen.unwrap();
+        let listen_data = manager.config.listen_data.unwrap();
+        let metrics = manager.config.metrics.unwrap();
+        assert_ne!(listen.port(), listen_data.port());
+        assert_ne!(listen.port(), metrics.port());
+        assert_ne!(listen_data.port(), metrics.port());
+        assert!(!manager.metrics().is_empty());
     }
 }

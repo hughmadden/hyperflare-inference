@@ -5364,13 +5364,17 @@ mod tests {
             "must not fall back to unyielding wait_or_poll after HANDOFF_POLL"
         );
 
+        // Allow enough margin past HANDOFF_POLL that OS scheduler preemption under parallel test
+        // load does not jump directly past the yielding phase to timeout.
+        let unsatisfied_timeout = Duration::from_millis(50);
+
         // 3. When hardware wait is unavailable (e.g. hypervisor guest / Pause fallback),
         //    wait_or_poll is never invoked and waits spin then yield past HANDOFF_POLL.
         let never = AtomicU64::new(0);
         let mut fallback_waits = 0usize;
         let mut fallback_yields = 0usize;
         let expired: Option<()> = spin_wait_until_with_yield(
-            HANDOFF_POLL * 3,
+            unsatisfied_timeout,
             false,
             || None,
             || {
@@ -5389,7 +5393,7 @@ mod tests {
         // 4. Unsatisfied wait with hardware wait enabled expires cleanly at timeout after yielding.
         let mut timeout_yields = 0usize;
         let expired: Option<()> = spin_wait_until_with_yield(
-            HANDOFF_POLL * 3,
+            unsatisfied_timeout,
             true,
             || None,
             || ControlFlow::Continue(Some((&never, 0))),
