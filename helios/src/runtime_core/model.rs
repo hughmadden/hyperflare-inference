@@ -1931,6 +1931,7 @@ impl NativeModel {
                 }
             }
             let engram_loaded_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let embedding_disk_config = options.embedding_disk_config(any_integrated);
             let mut engram_group_plans = engram_group_plans;
             let spawn_engram_loader = |engram_groups: &mut Vec<(crate::engram::Index, Vec<usize>)>,
                                        group_plans: &mut Vec<Vec<crate::engram::TableStoragePlan>>,
@@ -1938,6 +1939,7 @@ impl NativeModel {
              -> Result<EngramBgGuard> {
                 let workers = options.embedding_workers();
                 let gather_threads = crate::engram::default_gather_threads();
+                let disk_config = embedding_disk_config;
                 let mut mapped_files = std::collections::BTreeMap::new();
                 let mut direct_files = Vec::new();
                 for (index, _) in engram_groups.iter_mut() {
@@ -2016,6 +2018,7 @@ impl NativeModel {
                                                         Some(cancel_ref),
                                                         #[cfg(target_os = "linux")]
                                                         sharing,
+                                                        disk_config,
                                                     )
                                                     .map(|prepared| (ranks, tokens, prepared))
                                                 }),

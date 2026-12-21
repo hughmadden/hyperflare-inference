@@ -45,6 +45,12 @@ pub struct LoadOptions {
     pub no_embedding_table_prefetch: bool,
     /// Disk workers per table: four on Windows, one elsewhere. Share 128 slots and 8 MiB staging.
     pub embedding_table_workers: Option<usize>,
+    /// NVMe APST keepalive interval in milliseconds for disk-backed embedding tables (`0` disables).
+    pub embedding_table_keepalive_ms: Option<u64>,
+    /// Interrupt-coalescing direct-I/O batch padding multiple (`1` disables).
+    pub embedding_table_read_batch: Option<usize>,
+    /// Best-effort `mlock` of the Engram row cache.
+    pub embedding_table_cache_mlock: Option<bool>,
     pub max_concurrency: Option<usize>,
     pub mtp_draft_tokens: Option<usize>,
     /// Select one exact packed verification capacity per batch before proposal sampling.
@@ -103,6 +109,15 @@ impl LoadOptions {
             && !self.no_embedding_table_prefetch
     }
 
+    pub(crate) fn embedding_disk_config(&self, integrated: bool) -> crate::engram::DiskConfig {
+        crate::engram::resolve_disk_config(
+            self.embedding_table_keepalive_ms,
+            self.embedding_table_read_batch,
+            self.embedding_table_cache_mlock,
+            integrated,
+        )
+    }
+
     pub(super) fn embedding_cache_bytes(&self, has_tables: bool, integrated: bool) -> u64 {
         self.embedding_table_cache_bytes.unwrap_or_else(|| {
             if has_tables
@@ -151,6 +166,9 @@ impl LoadOptions {
             if self.embedding_table_storage == Some(crate::engram::Storage::Ram) {
                 return Err(invalid("embedding table workers require disk storage"));
             }
+        }
+        if self.embedding_table_read_batch == Some(0) {
+            return Err(invalid("embedding table read batch must be at least 1"));
         }
         if self
             .embedding_table_cache_bytes

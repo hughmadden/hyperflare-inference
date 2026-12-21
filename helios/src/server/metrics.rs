@@ -2267,7 +2267,19 @@ impl Metrics {
             "Fraction of total KV pool pages held or reserved by active requests ((flare_request_kv_pages + flare_reserved_kv_pages) / flare_total_kv_pages).",
             kv_usage_ratio,
         );
+        render_process_vm_swap_bytes(&mut text, flare_eos::process_vm_swap_bytes());
         text
+    }
+}
+
+fn render_process_vm_swap_bytes(text: &mut String, vm_swap_bytes: Option<u64>) {
+    if let Some(bytes) = vm_swap_bytes {
+        let _ = writeln!(
+            text,
+            "# HELP flare_process_vm_swap_bytes Swapped-out anonymous process memory reported by Linux /proc/self/status VmSwap in bytes.\n\
+             # TYPE flare_process_vm_swap_bytes gauge\n\
+             flare_process_vm_swap_bytes {bytes}"
+        );
     }
 }
 
@@ -3667,4 +3679,51 @@ fn grammar_readiness_wait_renders_separately_from_embedding_readiness_wait() {
     let rendered = metrics.render();
     assert!(rendered.contains("flare_replay_readiness_wait_nanoseconds_total 15\n"));
     assert!(rendered.contains("flare_grammar_readiness_wait_nanoseconds_total 42\n"));
+
+}
+
+#[cfg(test)]
+#[test]
+fn engram_and_process_vm_swap_bytes_gauge_renders_live_and_sampled() {
+    let mut zero = String::new();
+    render_process_vm_swap_bytes(&mut zero, Some(0));
+    assert!(zero.contains(
+        "# HELP flare_process_vm_swap_bytes Swapped-out anonymous process memory reported by Linux /proc/self/status VmSwap in bytes.\n"
+    ));
+    assert!(zero.contains("# TYPE flare_process_vm_swap_bytes gauge\n"));
+    assert!(zero.contains("flare_process_vm_swap_bytes 0\n"));
+
+    let mut swapped = String::new();
+    render_process_vm_swap_bytes(&mut swapped, Some(262_144));
+    assert!(swapped.contains("flare_process_vm_swap_bytes 262144\n"));
+
+    let mut absent = String::new();
+    render_process_vm_swap_bytes(&mut absent, None);
+    assert!(absent.is_empty());
+
+    let metrics = Metrics::new(0, 0, 0, 16);
+    let rendered = metrics.render();
+    assert_eq!(
+        rendered
+            .lines()
+            .filter(|line| line.starts_with("flare_process_vm_swap_bytes "))
+            .count()
+            <= 1,
+        true
+    );
+    #[cfg(target_os = "linux")]
+    if flare_eos::process_vm_swap_bytes().is_some() {
+        assert!(rendered.contains("# TYPE flare_process_vm_swap_bytes gauge\n"));
+        assert_eq!(
+            rendered
+                .lines()
+                .filter(|line| line.starts_with("flare_process_vm_swap_bytes "))
+                .count(),
+            1
+        );
+    } else {
+        assert!(!rendered.contains("flare_process_vm_swap_bytes"));
+    }
+    #[cfg(not(target_os = "linux"))]
+    assert!(!rendered.contains("flare_process_vm_swap_bytes"));
 }
