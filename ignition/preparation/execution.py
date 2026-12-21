@@ -105,6 +105,7 @@ class GraphSignature:
     copy_proposals_supported: bool = False
     copy_only: bool = False
     stochastic_copy_exact: bool = False
+    maintains_draft_cursor: bool | None = None
 
     def __post_init__(self):
         if self.kind not in ("init", "restore", "snapshot", "prefill", "terminal_prefill", "scored_prefill",
@@ -232,6 +233,14 @@ class GraphSignature:
             raise ValueError("copy-only graphs require supported speculative verification without confidence output")
         if self.stochastic_copy_exact and not self.copy_proposals_supported:
             raise ValueError("stochastic exact copy verification requires copy proposals")
+        if self.maintains_draft_cursor is not None and type(self.maintains_draft_cursor) is not bool:
+            raise TypeError("graph maintains_draft_cursor must be a bool or None")
+        if self.maintains_draft_cursor is True and (
+            self.kind not in ("speculative", "mixed") or self.speculation_enabled is not True
+        ):
+            raise ValueError(
+                "maintains_draft_cursor requires a speculation-enabled speculative or mixed graph"
+            )
         if len(set(self.inputs)) != len(self.inputs):
             raise ValueError("graph input names must be unique")
         object.__setattr__(self, "inputs", tuple(field for field in self.inputs

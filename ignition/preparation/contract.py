@@ -328,6 +328,19 @@ def graph_contracts(signatures, inputs, *, continuation, pending=None, cursor=No
             graph_outputs = []
         copy_supported = getattr(signature, "copy_proposals_supported", False)
         copy_only = getattr(signature, "copy_only", False) is True
+        maintains_draft_cursor = getattr(signature, "maintains_draft_cursor", None)
+        if maintains_draft_cursor is True:
+            if not (signature.speculation_enabled is True and kind in ("speculative", "mixed")):
+                raise ValueError(
+                    "maintains_draft_cursor requires a speculation-enabled speculative or mixed graph"
+                )
+            if cursor is None:
+                raise ValueError("maintains_draft_cursor requires a draft cursor")
+        emit_draft_cursor = (
+            not copy_only
+            if maintains_draft_cursor is None
+            else bool(maintains_draft_cursor)
+        )
         copy_fields = (
             {
                 "copy_proposals": {
@@ -342,9 +355,11 @@ def graph_contracts(signatures, inputs, *, continuation, pending=None, cursor=No
             state=states, tuned_bindings=[],
             state_rows_per_request=signature.token_capacity if rows is None and kind == "speculative" else (rows or 1),
             draft_cursor=(
-                None
-                if copy_only
-                else (cursor if signature.speculation_enabled and kind in ("speculative", "mixed") else None)
+                cursor
+                if signature.speculation_enabled
+                and kind in ("speculative", "mixed")
+                and emit_draft_cursor
+                else None
             ),
             embedding_tables=list(embedding_tables) if kind in (
                 "prefill", "terminal_prefill", "scored_prefill", "decode", "speculative", "mixed") else [],

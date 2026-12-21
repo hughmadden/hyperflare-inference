@@ -390,6 +390,43 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
     }
     if !config.speculative_widths.is_empty() {
         let has_wider_width = config.speculative_widths.iter().any(|&width| width > 1);
+        let is_copy_only = |graph: &crate::execution::GraphDescriptor| {
+            config
+                .contract
+                .graph(&graph.name)
+                .ok()
+                .and_then(|contract| contract.copy_proposals)
+                .is_some_and(|capability| capability.copy_only)
+        };
+        let has_copy_only = manifest
+            .graphs
+            .iter()
+            .any(|graph| graph.kind == GraphKind::Speculative && is_copy_only(graph));
+        let batch_spec_token_capacity = if has_copy_only {
+            let non_copy_spec = manifest
+                .graphs
+                .iter()
+                .filter(|graph| {
+                    graph.kind == GraphKind::Speculative
+                        && graph.token_capacity > 1
+                        && !is_copy_only(graph)
+                })
+                .map(|graph| graph.packed_token_capacity)
+                .max()
+                .unwrap_or(0);
+            let mixed_cap = manifest
+                .graphs
+                .iter()
+                .filter(|graph| graph.kind == GraphKind::Mixed && graph.token_capacity > 1)
+                .map(|graph| graph.batch_capacity.saturating_mul(graph.token_capacity))
+                .max()
+                .unwrap_or(0);
+            non_copy_spec
+                .max(mixed_cap)
+                .min(config.speculative_token_capacity)
+        } else {
+            config.speculative_token_capacity
+        };
         for &batch in &required_batches {
             if !manifest.graphs.iter().any(|graph| {
                 graph.kind == GraphKind::Speculative
@@ -402,7 +439,7 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
                 .into());
             }
             if has_wider_width
-                && batch * 2 <= config.speculative_token_capacity
+                && batch * 2 <= batch_spec_token_capacity
                 && !manifest.graphs.iter().any(|graph| {
                     graph.kind == GraphKind::Speculative
                         && graph.batch_capacity == batch
