@@ -7264,6 +7264,15 @@ fn two_frame_copy_scheduler_with_copy_nanos(
     active: usize,
     copy_nanos: u64,
 ) -> RequestScheduler {
+    two_frame_copy_scheduler_with_copy_options(copy_only, active, copy_nanos, 15)
+}
+
+fn two_frame_copy_scheduler_with_copy_options(
+    copy_only: bool,
+    active: usize,
+    copy_nanos: u64,
+    copy_only_max_drafts: usize,
+) -> RequestScheduler {
     let mut specs: Vec<(usize, usize, usize, usize, u64)> = if copy_only {
         vec![(1, 7, 8, 8, 10_000_000), (1, 15, 16, 16, copy_nanos)]
     } else {
@@ -7288,7 +7297,7 @@ fn two_frame_copy_scheduler_with_copy_nanos(
             geometry: (GraphKind::Speculative, 1, 15, 16, 16, 0),
             copy_only: true,
             stochastic_copy_exact: false,
-            max_copy_drafts: 15,
+            max_copy_drafts: copy_only_max_drafts,
         }]
     } else {
         vec![CopyGraphSpec {
@@ -9111,27 +9120,30 @@ fn underfilled_ordinary_packed_batch_sets_drain_baseline_and_blocks_slower_copy(
 }
 
 #[test]
-fn unmeasured_copy_graphs_never_trigger_cost_free_pipeline_drain() {
-    // (a) Unmeasured copy-only Speculative graph (estimated_duration_ns == 0).
-    let mut spec_scheduler = two_frame_copy_scheduler_with_copy_nanos(true, 1, 0);
+fn unmeasured_copy_only_graph_drains_two_frame_pipeline_once_for_discovery() {
+    let mut scheduler = two_frame_copy_scheduler_with_copy_options(true, 1, 0, 7);
     let mut fence = 1;
     let (handle, prediction, match_prefix, frame1) =
-        two_frame_match_setup(&mut spec_scheduler, true, &mut fence);
+        two_frame_match_setup(&mut scheduler, true, &mut fence);
     let frame1_fence = fence;
-    spec_scheduler.commit(&frame1, Fence(frame1_fence)).unwrap();
+    scheduler.commit(&frame1, Fence(frame1_fence)).unwrap();
     fence += 1;
-    let frame2 = spec_scheduler.plan().unwrap();
+    let frame2 = scheduler.plan().unwrap();
     assert_eq!((frame2.kind, frame2.token_capacity), (GraphKind::Speculative, 8));
+    assert_eq!(frame2.lanes[0].request, handle);
     let frame2_fence = fence;
-    spec_scheduler.commit(&frame2, Fence(frame2_fence)).unwrap();
+    scheduler.commit(&frame2, Fence(frame2_fence)).unwrap();
+    fence += 1;
+    assert_eq!(scheduler.request(handle).unwrap().pending, 2);
+
     let frame1_tokens: Vec<i64> = prediction[match_prefix + 1..match_prefix + 9]
         .iter()
-        .map(|&t| i64::from(t))
+        .map(|&token| i64::from(token))
         .collect();
-    let live = spec_scheduler.request(handle).unwrap();
+    let live = scheduler.request(handle).unwrap();
     let frame1_consumed = frame1.lanes[0].start_position as i64 + frame1_tokens.len() as i64;
     let frame1_generated = live.generated_tokens as i64 + frame1_tokens.len() as i64;
-    spec_scheduler
+    scheduler
         .complete(
             Fence(frame1_fence),
             &copy_vector_records(
@@ -9147,19 +9159,174 @@ fn unmeasured_copy_graphs_never_trigger_cost_free_pipeline_drain() {
             Default::default(),
         )
         .unwrap();
-    let live = spec_scheduler.request(handle).unwrap();
+    assert_eq!(scheduler.request(handle).unwrap().pending, 1);
+    {
+        let generated = scheduler.request(handle).unwrap().generated_tokens;
+        let request = scheduler.request_mut(handle).unwrap();
+        for _ in 0..64 {
+            request.acceptance.observe(generated, 7, 7, true, None);
+        }
+    }
+    let live = scheduler.request(handle).unwrap();
+    assert!(live.copy_state.as_ref().unwrap().ready_for_wide());
+    let neural_expected = scheduler.expected_speculative_tokens(live, 1, 8);
+    let copy_expected = live.copy_state.as_ref().unwrap().expected_tokens(7);
+    assert!(
+        neural_expected >= 6.5 && neural_expected > copy_expected,
+        "neural_expected={neural_expected}, copy_expected={copy_expected}"
+    );
+    assert!(
+        scheduler.request_wants_copy_drain(live),
+        "unmeasured copy-only speculative graph must drain once for discovery"
+    );
+    assert!(
+        scheduler.plan().is_none(),
+        "pending frame 2 must drain before the unmeasured copy-only graph is measured"
+    );
+
+    let frame2_tokens: Vec<i64> = prediction[match_prefix + 9..match_prefix + 17]
+        .iter()
+        .map(|&token| i64::from(token))
+        .collect();
+    let live = scheduler.request(handle).unwrap();
+    let frame2_consumed = live.consumed_tokens as i64 + frame2_tokens.len() as i64;
+    let frame2_generated = live.generated_tokens as i64 + frame2_tokens.len() as i64;
+    scheduler
+        .complete(
+            Fence(frame2_fence),
+            &copy_vector_records(
+                handle,
+                frame2_fence,
+                frame2_consumed,
+                frame2_generated,
+                &frame2_tokens,
+                7,
+                7,
+                8,
+            ),
+            Default::default(),
+        )
+        .unwrap();
+    assert_eq!(scheduler.request(handle).unwrap().pending, 0);
+
+    let discovery = scheduler.plan().unwrap();
+    assert_eq!(discovery.kind, GraphKind::Speculative);
+    assert_eq!(discovery.batch_capacity, 1);
+    assert_eq!(discovery.token_capacity, 16);
+    assert!(scheduler.is_copy_only_graph(discovery.geometry()));
+    assert_eq!(discovery.origin, refresh::PlanOrigin::Discovery);
+    let next_index = match_prefix + 17;
+    let expected: Vec<i32> = prediction[next_index..next_index + 7]
+        .iter()
+        .map(|&token| token as i32)
+        .collect();
+    assert_eq!(
+        scheduler
+            .copy_proposal(&discovery, &discovery.lanes[0])
+            .expect("unmeasured copy-only graph must expose its copy proposal")
+            .tokens,
+        expected
+    );
+    let discovery_fence = fence;
+    scheduler.commit(&discovery, Fence(discovery_fence)).unwrap();
+    fence += 1;
+    let copy_tokens: Vec<i64> = prediction[next_index..next_index + 8]
+        .iter()
+        .map(|&token| i64::from(token))
+        .collect();
+    let live = scheduler.request(handle).unwrap();
+    let copy_consumed = live.consumed_tokens as i64 + copy_tokens.len() as i64;
+    let copy_generated = live.generated_tokens as i64 + copy_tokens.len() as i64;
+    scheduler
+        .complete(
+            Fence(discovery_fence),
+            &copied_vector_records(
+                handle,
+                discovery_fence,
+                copy_consumed,
+                copy_generated,
+                &copy_tokens,
+                7,
+                7,
+                16,
+            ),
+            completion_timing(200_000_000),
+        )
+        .unwrap();
+    assert_eq!(scheduler.request(handle).unwrap().pending, 0);
+    assert!(
+        scheduler
+            .request(handle)
+            .unwrap()
+            .copy_state
+            .as_ref()
+            .unwrap()
+            .ready_for_wide()
+    );
+
+    let first = scheduler.plan().unwrap();
+    assert_eq!(
+        (first.kind, first.batch_capacity, first.token_capacity),
+        (GraphKind::Speculative, 1, 8)
+    );
+    assert!(!scheduler.is_copy_only_graph(first.geometry()));
+    let first_fence = fence;
+    scheduler.commit(&first, Fence(first_fence)).unwrap();
+    fence += 1;
+    let second = scheduler
+        .plan()
+        .expect("measured slow copy-only graph must not drain the two-frame pipeline");
+    assert_eq!(
+        (second.kind, second.batch_capacity, second.token_capacity),
+        (GraphKind::Speculative, 1, 8)
+    );
+    assert!(!scheduler.is_copy_only_graph(second.geometry()));
+    let second_fence = fence;
+    scheduler.commit(&second, Fence(second_fence)).unwrap();
+    let first_tokens: Vec<i64> = prediction[next_index + 8..next_index + 16]
+        .iter()
+        .map(|&token| i64::from(token))
+        .collect();
+    let live = scheduler.request(handle).unwrap();
+    let first_consumed = live.consumed_tokens as i64 + first_tokens.len() as i64;
+    let first_generated = live.generated_tokens as i64 + first_tokens.len() as i64;
+    scheduler
+        .complete(
+            Fence(first_fence),
+            &copy_vector_records(
+                handle,
+                first_fence,
+                first_consumed,
+                first_generated,
+                &first_tokens,
+                7,
+                7,
+                8,
+            ),
+            Default::default(),
+        )
+        .unwrap();
+    let live = scheduler.request(handle).unwrap();
     assert_eq!(live.pending, 1);
     assert!(live.copy_state.as_ref().unwrap().ready_for_wide());
     assert!(
-        !spec_scheduler.request_wants_copy_drain(live),
-        "unmeasured copy-only speculative graph must never trigger cost-free drain"
+        !scheduler.request_wants_copy_drain(live),
+        "measured slow copy-only graph must not trigger another pipeline drain"
     );
-    let next = spec_scheduler
+    let next = scheduler
         .plan()
-        .expect("unmeasured copy-only graph must not stall neural pipelining");
-    assert_eq!((next.kind, next.token_capacity), (GraphKind::Speculative, 8));
+        .expect("slow copy-only graph must leave two-frame neural pipelining active");
+    assert_eq!(
+        (next.kind, next.batch_capacity, next.token_capacity),
+        (GraphKind::Speculative, 1, 8)
+    );
+    assert!(!scheduler.is_copy_only_graph(next.geometry()));
+    assert_eq!(scheduler.request(handle).unwrap().pending, 1);
+}
 
-    // (b) Unmeasured Mixed copy graph (estimated_duration_ns == 0).
+#[test]
+fn unmeasured_mixed_copy_graphs_never_trigger_cost_free_pipeline_drain() {
+    // Unmeasured Mixed copy graph (estimated_duration_ns == 0).
     let mut graphs = duration_graphs(2);
     graphs.retain(|graph| graph.kind != GraphKind::Speculative && graph.kind != GraphKind::Mixed);
     for graph in &mut graphs {

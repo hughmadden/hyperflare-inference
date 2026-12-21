@@ -1976,21 +1976,32 @@ impl RequestScheduler {
                     {
                         continue;
                     }
-                    let copy_ns = self
+                    if spec.copy_only && (1 + drafts > width || 1 + drafts > packed) {
+                        continue;
+                    }
+                    let copy_key = cost::Key::new(
+                        GraphKind::Speculative,
+                        batch,
+                        drafts_geo,
+                        width,
+                        packed,
+                        0,
+                    );
+                    let Some(copy_ns) = self
                         .costs
-                        .duration_for_spec_bin(
-                            cost::Key::new(
-                                GraphKind::Speculative,
-                                batch,
-                                drafts_geo,
-                                width,
-                                packed,
-                                0,
-                            ),
-                            spec_bin,
-                        )
-                        .unwrap_or(0);
+                        .duration_for_spec_bin(copy_key, spec_bin)
+                    else {
+                        continue;
+                    };
                     if copy_ns == 0 {
+                        if spec.copy_only {
+                            // Two-frame neural pipelining keeps `request.pending > 0`, so an
+                            // unmeasured copy-only graph cannot become selectable for
+                            // `PlanOrigin::Discovery` measurement. Draining once exposes it to
+                            // discovery; after `copy_ns > 0`, the rate check below keeps later
+                            // drains strictly cost-grounded against `best_neural_rate`.
+                            return true;
+                        }
                         continue;
                     }
                     let neural_expected = self.expected_speculative_tokens(
