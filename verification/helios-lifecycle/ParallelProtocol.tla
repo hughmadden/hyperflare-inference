@@ -1,15 +1,18 @@
 ------------------------ MODULE ParallelProtocol ------------------------
 EXTENDS Naturals, Sequences, FiniteSets
 
-CONSTANTS PeerCount, MaxEpochs, MaxMigrations
+CONSTANTS PeerCount, MaxEpochs, MaxMigrations, MaxSleepCycles, MaxTuningGraphs
 VARIABLE state
 
 Peers == 0..(PeerCount - 1)
 Epochs == 1..MaxEpochs
+TuningGraphs == 1..MaxTuningGraphs
 CoordPhases == {"Idle", "Draining", "Closed", "Abandoned"}
 PeerPhases == {"Serving", "DrainingFrames", "DrainingMigration", "Closed", "Abandoned"}
 MigStates == {"None", "InFlight", "RepliedOk", "RepliedDrainedErr", "RepliedUndrainedErr"}
 MigReplies == {"None", "Ok", "DrainedErr", "UndrainedErr"}
+SleepStates == {"Awake", "Sleeping", "WakeTuning"}
+WakeTuneStates == {"Closed", "Ready", "Active"}
 
 Initial == [
     coordPhase |-> "Idle",
@@ -31,10 +34,18 @@ Initial == [
     peerMigState |-> [p \in Peers |-> "None"],
     peerMigReplyPending |-> [p \in Peers |-> "None"],
     peerLatchedUndrained |-> [p \in Peers |-> FALSE],
+    sleepCycle |-> 0,
+    sleepState |-> "Awake",
+    tuneNext |-> 0,
+    peerWakeTuneState |-> [p \in Peers |-> "Closed"],
+    peerUndrainedTuning |-> [p \in Peers |-> FALSE],
     strandedCollective |-> FALSE,
     committedAfterUndrained |-> FALSE,
     submittedAfterPoison |-> FALSE,
-    abandonedInFlight |-> FALSE
+    abandonedInFlight |-> FALSE,
+    tunedWithoutWake |-> FALSE,
+    servedWhileUntuned |-> FALSE,
+    partialSleepWithoutPoison |-> FALSE
 ]
 
 Init == state = Initial
@@ -44,13 +55,15 @@ Init == state = Initial
 CoordPrepare(before, after) ==
     /\ before.coordPhase = "Idle"
     /\ ~before.poisoned
+    /\ before.sleepState = "Awake"
     /\ before.coordEpoch <= MaxEpochs
     /\ Cardinality(before.pending) < 2
     /\ (before.pending = {} \/ before.pending \subseteq before.committed)
     /\ after = [before EXCEPT
         !.pending = @ \cup {before.coordEpoch},
         !.coordEpoch = @ + 1,
-        !.submittedAfterPoison = @ \/ before.poisoned]
+        !.submittedAfterPoison = @ \/ before.poisoned,
+        !.servedWhileUntuned = @ \/ (before.sleepState # "Awake")]
 
 \* Peer validates PREPARE(e) and sends READY(e) immediately when offload leases do not defer it.
 PeerPrepareReady(before, after, p, e) ==
@@ -63,7 +76,8 @@ PeerPrepareReady(before, after, p, e) ==
     /\ \A other \in (before.pending \ before.peerLaunched[p]) : e <= other
     /\ after = [before EXCEPT
         !.peerPrepared[p] = e,
-        !.peerReadySent[p] = TRUE]
+        !.peerReadySent[p] = TRUE,
+        !.peerWakeTuneState[p] = "Closed"]
 
 \* Peer validates PREPARE(e) while offload leases require draining before READY (ready_pending).
 PeerPrepareDeferred(before, after, p, e) ==
@@ -76,7 +90,8 @@ PeerPrepareDeferred(before, after, p, e) ==
     /\ \A other \in (before.pending \ before.peerLaunched[p]) : e <= other
     /\ after = [before EXCEPT
         !.peerPrepared[p] = e,
-        !.peerReadySent[p] = FALSE]
+        !.peerReadySent[p] = FALSE,
+        !.peerWakeTuneState[p] = "Closed"]
 
 \* Peer sends READY once offload leases clear (ready_pending -> false).
 PeerSendDelayedReady(before, after, p) ==
@@ -145,6 +160,7 @@ CoordRetireFront(before, after, e) ==
 CoordStartMigration(before, after) ==
     /\ before.coordPhase = "Idle"
     /\ ~before.poisoned
+    /\ before.sleepState = "Awake"
     /\ ~before.coordMigActive
     /\ before.migEpoch < MaxMigrations
     /\ \A p \in Peers : before.peerMigState[p] # "InFlight" /\ before.peerMigReplyPending[p] = "None"
@@ -152,7 +168,8 @@ CoordStartMigration(before, after) ==
         !.migEpoch = @ + 1,
         !.coordMigActive = TRUE,
         !.coordMigPeerDone = [p \in Peers |-> FALSE],
-        !.peerMigState = [p \in Peers |-> "None"]]
+        !.peerMigState = [p \in Peers |-> "None"],
+        !.servedWhileUntuned = @ \/ (before.sleepState # "Awake")]
 
 \* Peer accepts MIGRATE_KV and starts asynchronous copy without blocking frames.
 PeerStartMigration(before, after, p) ==
@@ -161,7 +178,9 @@ PeerStartMigration(before, after, p) ==
     /\ ~before.drainSent[p]
     /\ before.migEpoch > 0
     /\ before.peerMigState[p] = "None"
-    /\ after = [before EXCEPT !.peerMigState[p] = "InFlight"]
+    /\ after = [before EXCEPT
+        !.peerMigState[p] = "InFlight",
+        !.peerWakeTuneState[p] = "Closed"]
 
 \* Peer finishes migration cleanly or with a recoverable drained error and sends MIGRATED_KV.
 PeerFinishMigrationDrained(before, after, p, isErr) ==
@@ -232,7 +251,7 @@ CoordMigrationTimeout(before, after) ==
 \* abandons and closes sockets so peers observe EOF.
 CoordBeginClose(before, after) ==
     /\ before.coordPhase = "Idle"
-    /\ (before.pending = {} /\ ~before.coordMigActive) \/ before.poisoned
+    /\ ((before.pending = {} /\ ~before.coordMigActive /\ before.sleepState # "WakeTuning") \/ before.poisoned)
     /\ IF before.pending = {} /\ ~before.coordMigActive
        THEN after = [before EXCEPT
            !.coordPhase = "Draining",
@@ -254,6 +273,7 @@ PeerObserveDrain(before, after, p) ==
        ELSE /\ before.peerPrepared[p] = 0
             /\ before.peerInFlight[p] = {}
             /\ after = [before EXCEPT
+                !.peerWakeTuneState[p] = "Closed",
                 !.peerPhase[p] = IF before.peerMigState[p] = "InFlight"
                                  THEN "DrainingMigration"
                                  ELSE "Closed"]
@@ -311,6 +331,96 @@ CoordFinishClose(before, after) ==
     /\ after = [before EXCEPT
         !.coordPhase = IF before.poisoned THEN "Abandoned" ELSE "Closed"]
 
+ClusterIdle(st) ==
+    /\ st.coordPhase = "Idle"
+    /\ ~st.poisoned
+    /\ st.pending = {}
+    /\ ~st.coordMigActive
+    /\ \A p \in Peers :
+        /\ st.peerPhase[p] = "Serving"
+        /\ st.peerPrepared[p] = 0
+        /\ st.peerInFlight[p] = {}
+        /\ st.peerMigState[p] # "InFlight"
+        /\ st.peerMigReplyPending[p] = "None"
+
+\* All peers accept SLEEP while the cluster is idle.
+CoordSleepPeersOk(before, after) ==
+    /\ ClusterIdle(before)
+    /\ before.sleepState = "Awake"
+    /\ before.sleepCycle < MaxSleepCycles
+    /\ after = [before EXCEPT
+        !.sleepCycle = @ + 1,
+        !.sleepState = "Sleeping",
+        !.tuneNext = 0,
+        !.peerWakeTuneState = [p \in Peers |-> "Closed"]]
+
+\* Partial peer sleep on an Execution.async_transfers core fails closed: poisons coordinator
+\* without rolling back the sleeping subset via WAKE.
+CoordSleepPeersPartialFail(before, after) ==
+    /\ ClusterIdle(before)
+    /\ before.sleepState = "Awake"
+    /\ before.sleepCycle < MaxSleepCycles
+    /\ after = [before EXCEPT
+        !.sleepCycle = @ + 1,
+        !.poisoned = TRUE,
+        !.peerWakeTuneState = [p \in Peers |-> "Closed"],
+        !.partialSleepWithoutPoison = @ \/ FALSE]
+
+\* All peers complete WAKE (VMM remap + async_transfers channel restart) and enter WakeTuning
+\* Ready state without starting their tuning deadline clock until the first TUNE packet.
+CoordWakePeersOk(before, after) ==
+    /\ ClusterIdle(before)
+    /\ before.sleepState = "Sleeping"
+    /\ after = [before EXCEPT
+        !.sleepState = "WakeTuning",
+        !.tuneNext = 1,
+        !.peerWakeTuneState = [p \in Peers |-> "Ready"]]
+
+\* Coordinator dispatches TUNE(g) to all peers before launching locally; every peer must have
+\* completed WAKE (Ready -> Active on first TUNE, Active -> Active on intermediate graphs, and
+\* auto-closing back to Closed once the final tuning graph completes).
+CoordTuneGraphOk(before, after, g) ==
+    /\ ClusterIdle(before)
+    /\ before.sleepState = "WakeTuning"
+    /\ g \in TuningGraphs
+    /\ before.tuneNext = g
+    /\ \A p \in Peers : before.peerWakeTuneState[p] \in {"Ready", "Active"}
+    /\ after = [before EXCEPT
+        !.peerWakeTuneState = [p \in Peers |-> IF g = MaxTuningGraphs THEN "Closed" ELSE "Active"],
+        !.sleepState = IF g = MaxTuningGraphs THEN "Awake" ELSE "WakeTuning",
+        !.tuneNext = IF g = MaxTuningGraphs THEN 0 ELSE g + 1,
+        !.tunedWithoutWake = @ \/ (\E p \in Peers : before.peerWakeTuneState[p] = "Closed")]
+
+\* Peer p fails TUNE(g) after confirming CUDA stream drain: replies TUNED(err), coordinator
+\* poisons without marking awake, and peer remains Serving so DRAIN can close cleanly.
+CoordTuneGraphFailDrained(before, after, g, p) ==
+    /\ ClusterIdle(before)
+    /\ before.sleepState = "WakeTuning"
+    /\ g \in TuningGraphs
+    /\ before.tuneNext = g
+    /\ p \in Peers
+    /\ \A q \in Peers : before.peerWakeTuneState[q] \in {"Ready", "Active"}
+    /\ after = [before EXCEPT
+        !.poisoned = TRUE,
+        !.peerWakeTuneState = [q \in Peers |-> "Closed"],
+        !.tunedWithoutWake = @ \/ (\E q \in Peers : before.peerWakeTuneState[q] = "Closed")]
+
+\* Peer p fails TUNE(g) with an undrained CUDA stream: replies TUNED(err), exits immediately
+\* to Abandoned without waiting for DRAIN, and coordinator poisons without marking awake.
+CoordTuneGraphFailUndrained(before, after, g, p) ==
+    /\ ClusterIdle(before)
+    /\ before.sleepState = "WakeTuning"
+    /\ g \in TuningGraphs
+    /\ before.tuneNext = g
+    /\ p \in Peers
+    /\ \A q \in Peers : before.peerWakeTuneState[q] \in {"Ready", "Active"}
+    /\ after = [before EXCEPT
+        !.poisoned = TRUE,
+        !.peerWakeTuneState = [q \in Peers |-> "Closed"],
+        !.peerUndrainedTuning[p] = TRUE,
+        !.peerPhase[p] = "Abandoned",
+        !.tunedWithoutWake = @ \/ (\E q \in Peers : before.peerWakeTuneState[q] = "Closed")]
+
 Next ==
     \/ CoordPrepare(state, state')
     \/ (\E p \in Peers, e \in Epochs : PeerPrepareReady(state, state', p, e))
@@ -335,6 +445,12 @@ Next ==
     \/ (\E p \in Peers : CoordDrainConsumeTrailingMig(state, state', p))
     \/ (\E p \in Peers : CoordDrainAckPeer(state, state', p))
     \/ CoordFinishClose(state, state')
+    \/ CoordSleepPeersOk(state, state')
+    \/ CoordSleepPeersPartialFail(state, state')
+    \/ CoordWakePeersOk(state, state')
+    \/ (\E g \in TuningGraphs : CoordTuneGraphOk(state, state', g))
+    \/ (\E g \in TuningGraphs, p \in Peers : CoordTuneGraphFailDrained(state, state', g, p))
+    \/ (\E g \in TuningGraphs, p \in Peers : CoordTuneGraphFailUndrained(state, state', g, p))
     \/ UNCHANGED state
 
 WellTyped(st) ==
@@ -357,10 +473,18 @@ WellTyped(st) ==
     /\ st.peerMigState \in [Peers -> MigStates]
     /\ st.peerMigReplyPending \in [Peers -> MigReplies]
     /\ st.peerLatchedUndrained \in [Peers -> BOOLEAN]
+    /\ st.sleepCycle \in 0..MaxSleepCycles
+    /\ st.sleepState \in SleepStates
+    /\ st.tuneNext \in 0..MaxTuningGraphs
+    /\ st.peerWakeTuneState \in [Peers -> WakeTuneStates]
+    /\ st.peerUndrainedTuning \in [Peers -> BOOLEAN]
     /\ st.strandedCollective \in BOOLEAN
     /\ st.committedAfterUndrained \in BOOLEAN
     /\ st.submittedAfterPoison \in BOOLEAN
     /\ st.abandonedInFlight \in BOOLEAN
+    /\ st.tunedWithoutWake \in BOOLEAN
+    /\ st.servedWhileUntuned \in BOOLEAN
+    /\ st.partialSleepWithoutPoison \in BOOLEAN
 
 CommitRequiresEveryPeerAt(st) ==
     \A e \in st.committed :
@@ -385,10 +509,25 @@ NoAbandonedInFlightWorkAt(st) ==
 
 DrainCompletesCleanlyAt(st) ==
     st.coordPhase = "Closed" =>
-        \A p \in Peers :
+        /\ st.sleepState # "WakeTuning"
+        /\ \A p \in Peers :
             st.drainAcked[p]
             /\ st.peerPhase[p] = "Closed"
             /\ st.peerMigReplyPending[p] = "None"
+            /\ ~st.peerUndrainedTuning[p]
+
+WakeTuningRequiresPriorWakeAt(st) ==
+    /\ ~st.tunedWithoutWake
+    /\ ~st.servedWhileUntuned
+    /\ (st.sleepState = "WakeTuning" /\ ~st.poisoned) =>
+        (\A p \in Peers : st.peerWakeTuneState[p] \in {"Ready", "Active"})
+    /\ (st.sleepState = "Awake" /\ ~st.poisoned) =>
+        (\A p \in Peers : st.peerWakeTuneState[p] = "Closed")
+
+UndrainedTuningAbandonsPeerAt(st) ==
+    /\ ~st.partialSleepWithoutPoison
+    /\ \A p \in Peers :
+        st.peerUndrainedTuning[p] => (st.peerPhase[p] = "Abandoned" /\ st.poisoned)
 
 WindowAndOrderAt(st) ==
     /\ Cardinality(st.pending) <= 2
@@ -404,6 +543,8 @@ ObservedSafe(st) ==
     /\ UndrainedMigrationStopsServingAt(st)
     /\ NoAbandonedInFlightWorkAt(st)
     /\ DrainCompletesCleanlyAt(st)
+    /\ WakeTuningRequiresPriorWakeAt(st)
+    /\ UndrainedTuningAbandonsPeerAt(st)
     /\ WindowAndOrderAt(st)
 
 TypeOK == WellTyped(state)
@@ -412,6 +553,8 @@ NoStrandedCollective == NoStrandedCollectiveAt(state)
 UndrainedMigrationStopsServing == UndrainedMigrationStopsServingAt(state)
 NoAbandonedInFlightWork == NoAbandonedInFlightWorkAt(state)
 DrainCompletesCleanly == DrainCompletesCleanlyAt(state)
+WakeTuningRequiresPriorWake == WakeTuningRequiresPriorWakeAt(state)
+UndrainedTuningAbandonsPeer == UndrainedTuningAbandonsPeerAt(state)
 WindowAndOrder == WindowAndOrderAt(state)
 
 Spec == Init /\ [][Next]_state
@@ -469,6 +612,26 @@ MigReplyOf(code) ==
       [] code = 2 -> "DrainedErr"
       [] OTHER -> "UndrainedErr"
 
+SleepStateCode(s) ==
+    CASE s = "Awake" -> 0
+      [] s = "Sleeping" -> 1
+      [] OTHER -> 2
+
+SleepStateOf(code) ==
+    CASE code = 0 -> "Awake"
+      [] code = 1 -> "Sleeping"
+      [] OTHER -> "WakeTuning"
+
+WakeTuneCode(w) ==
+    CASE w = "Closed" -> 0
+      [] w = "Ready" -> 1
+      [] OTHER -> 2
+
+WakeTuneOf(code) ==
+    CASE code = 0 -> "Closed"
+      [] code = 1 -> "Ready"
+      [] OTHER -> "Active"
+
 BoolCode(b) == IF b THEN 1 ELSE 0
 EpochMask(es) == (IF 1 \in es THEN 1 ELSE 0) + (IF 2 \in es THEN 2 ELSE 0)
 EpochsOf(mask) == {e \in Epochs : (mask \div (2 ^ (e - 1))) % 2 = 1}
@@ -500,7 +663,13 @@ Projection(st) == <<
     MigStateCode(st.peerMigState[1]),
     MigReplyCode(st.peerMigReplyPending[0]),
     MigReplyCode(st.peerMigReplyPending[1]),
-    PeerBoolMask(st.peerLatchedUndrained)
+    PeerBoolMask(st.peerLatchedUndrained),
+    st.sleepCycle,
+    SleepStateCode(st.sleepState),
+    st.tuneNext,
+    WakeTuneCode(st.peerWakeTuneState[0]),
+    WakeTuneCode(st.peerWakeTuneState[1]),
+    PeerBoolMask(st.peerUndrainedTuning)
 >>
 
 Decode(v) == [
@@ -523,10 +692,18 @@ Decode(v) == [
     peerMigState |-> [p \in Peers |-> MigStateOf(v[21 + p])],
     peerMigReplyPending |-> [p \in Peers |-> MigReplyOf(v[23 + p])],
     peerLatchedUndrained |-> PeerBoolsOf(v[25]),
+    sleepCycle |-> v[26],
+    sleepState |-> SleepStateOf(v[27]),
+    tuneNext |-> v[28],
+    peerWakeTuneState |-> [p \in Peers |-> WakeTuneOf(v[29 + p])],
+    peerUndrainedTuning |-> PeerBoolsOf(v[31]),
     strandedCollective |-> FALSE,
     committedAfterUndrained |-> FALSE,
     submittedAfterPoison |-> FALSE,
-    abandonedInFlight |-> FALSE
+    abandonedInFlight |-> FALSE,
+    tunedWithoutWake |-> FALSE,
+    servedWhileUntuned |-> FALSE,
+    partialSleepWithoutPoison |-> FALSE
 ]
 
 ObservedState(v) == Decode(v)
@@ -562,5 +739,11 @@ AllowedEdge(edge) ==
          [] action[1] = 21 -> CoordDrainConsumeTrailingMig(before, after, action[2])
          [] action[1] = 22 -> CoordDrainAckPeer(before, after, action[2])
          [] action[1] = 23 -> CoordFinishClose(before, after)
+         [] action[1] = 24 -> CoordSleepPeersOk(before, after)
+         [] action[1] = 25 -> CoordSleepPeersPartialFail(before, after)
+         [] action[1] = 26 -> CoordWakePeersOk(before, after)
+         [] action[1] = 27 -> CoordTuneGraphOk(before, after, action[2])
+         [] action[1] = 28 -> CoordTuneGraphFailDrained(before, after, action[2], action[3])
+         [] action[1] = 29 -> CoordTuneGraphFailUndrained(before, after, action[2], action[3])
          [] OTHER -> FALSE
 =========================================================================

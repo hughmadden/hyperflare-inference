@@ -218,6 +218,15 @@ trait ParallelRankEngine {
     fn run_tuning_graph(&mut self, _index: usize) -> Result<()> {
         Ok(())
     }
+    fn replay_wake_tuning_graph(&mut self, _index: usize, _deadline: Instant) -> Result<()> {
+        Ok(())
+    }
+    fn poison_error(&self) -> Option<Error> {
+        None
+    }
+    fn has_undrained_tuning(&self) -> bool {
+        false
+    }
     fn finish_startup(&mut self) -> Result<()> {
         Ok(())
     }
@@ -316,6 +325,15 @@ impl ParallelRankEngine for GraphExecutor {
     }
     fn run_tuning_graph(&mut self, index: usize) -> Result<()> {
         GraphExecutor::run_tuning_graph(self, index)
+    }
+    fn replay_wake_tuning_graph(&mut self, index: usize, deadline: Instant) -> Result<()> {
+        GraphExecutor::replay_wake_tuning_graph(self, index, deadline)
+    }
+    fn poison_error(&self) -> Option<Error> {
+        GraphExecutor::poison_error(self)
+    }
+    fn has_undrained_tuning(&self) -> bool {
+        GraphExecutor::has_undrained_tuning(self)
     }
     fn finish_startup(&mut self) -> Result<()> {
         GraphExecutor::finish_startup(self)
@@ -626,6 +644,10 @@ impl TensorParallelExecutor {
         self.0.wake_peers(current_level, timeout)
     }
 
+    pub(crate) fn replay_wake_tuning(&mut self, timeout: Duration) -> Result<()> {
+        self.0.replay_wake_tuning(timeout)
+    }
+
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
     pub(crate) fn start_kv_migration(
         &mut self,
@@ -876,13 +898,20 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             }
             self.rollover_collectives()?;
         }
-        let Some(fence) = self.local.validate_submission_step(
+        let Some(fence) = (match self.local.validate_submission_step(
             graph,
             uploads,
             requires_empty_queue,
             blocks_following,
-        )?
-        else {
+        ) {
+            Ok(fence) => fence,
+            Err(error) => {
+                if let Some(poison) = self.local.poison_error() {
+                    self.poison = Some(poison);
+                }
+                return Err(error);
+            }
+        }) else {
             return Ok(None);
         };
         let queued = !self.pending.is_empty();
@@ -1553,6 +1582,17 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                 return Err(err);
             }
             if any_slept && allow_rollback {
+                if self.local.manifest().async_transfers.is_some() {
+                    // Sleeping peers unmapped their reloadable DEVICE_POOL slabs while other ranks
+                    // stayed awake with live pools; waking only the subset of sleeping peers
+                    // cannot safely replay cross-host wake tuning graphs without deadlocking or
+                    // leaving uninitialized pools, so fail closed.
+                    let split = invalid(format!(
+                        "partial sleep split peer ranks on an Execution.async_transfers core: {err}"
+                    ));
+                    self.poison = Some(split.clone());
+                    return Err(split);
+                }
                 // Roll back peers that already slept so the cluster remains awake and consistent.
                 if let Err(wake_err) = self.wake_peers_inner(None, WAKE_TIMEOUT) {
                     let fatal = invalid(format!(
@@ -1635,6 +1675,142 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             return Err(err);
         }
         Ok(WakeOutcome { restored_bytes })
+    }
+
+    /// Coordinate concurrent post-wake `TUNE`/`TUNED` replay across rank zero and every peer for
+    /// `Execution.async_transfers` cores after every rank has completed VMM remap, restoration,
+    /// and async-transfer channel startup.
+    fn replay_wake_tuning(&mut self, timeout: Duration) -> Result<()> {
+        if self.shutdown.is_some() {
+            return Err(Error::execution(
+                crate::ExecutionError::Closed,
+                "executor is closed",
+            ));
+        }
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if let Some(error) = self.local.poison_error() {
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
+        if !self.pending.is_empty() || self.local.outstanding() != 0 || self.migration.is_some() {
+            let error = invalid("cannot replay wake tuning while frames or KV migrations are outstanding");
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
+        if self.local.manifest().async_transfers.is_none() {
+            return Ok(());
+        }
+        let order = self.local.manifest().referenced_tuning_graphs();
+        if order.is_empty() {
+            let error = invalid(
+                "multi-host wake for Execution.async_transfers core requires referenced Execution.tuning_graphs",
+            );
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
+        // Keep the step watchdog idle across wake tuning replay (for example, large NVMe pool
+        // pre-warm can take up to 540 s, exceeding the 150 s step stall budget).
+        self.watchdog_state.mark_idle();
+        self.watchdog_state.record_progress();
+        let started = Instant::now();
+        let tuning_deadline = started + timeout.min(super::transport::WAKE_TUNING_TIMEOUT);
+        let drain_cushion = super::transport::WAKE_TUNING_DRAIN_TIMEOUT + Duration::from_secs(5);
+        let socket_deadline = tuning_deadline + drain_cushion;
+        let operation = (|| -> Result<()> {
+            let mut bytes = Vec::with_capacity(16);
+            for index in order {
+                // Validate rank zero's local preconditions and remaining deadline BEFORE
+                // broadcasting `TUNE` so a local fault or expired budget never strands healthy
+                // peers inside a cross-host collective.
+                let Some(remaining) = tuning_deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|d| !d.is_zero())
+                else {
+                    return Err(Error::execution(
+                        crate::ExecutionError::Drain,
+                        format!(
+                            "wake tuning graph {:?} exceeded {} s aggregate completion deadline",
+                            self.local.manifest().tuning_graphs[index].name,
+                            super::transport::WAKE_TUNING_TIMEOUT.as_secs()
+                        ),
+                    ));
+                };
+                if let Some(collectives) = &self.local.manifest().collectives {
+                    collectives.check_running()?;
+                }
+                self.local.manifest().check_async_transfers()?;
+                let remaining_ms = remaining
+                    .as_millis()
+                    .saturating_add(u128::from(remaining.subsec_nanos() % 1_000_000 != 0))
+                    .min(super::transport::WAKE_TUNING_TIMEOUT.as_millis())
+                    .max(1) as usize;
+                bytes.clear();
+                number(&mut bytes, index);
+                number(&mut bytes, remaining_ms);
+                // Broadcast `TUNE(index, remaining_ms)` to every peer BEFORE launching locally so
+                // all ranks enter any cross-host collective inside tuning graph `index`
+                // concurrently under one bounded budget.
+                for (peer_idx, peer) in self.peers.iter_mut().enumerate() {
+                    #[cfg(not(unix))]
+                    peer.channel.nonblocking(false)?;
+                    if let Err(error) = peer.channel.send(TUNE, &bytes) {
+                        return Err(invalid(format!(
+                            "wake tuning dispatch to rank {} failed for graph {index}: {error}",
+                            peer_idx + 1,
+                        )));
+                    }
+                }
+                // Once peers have received `TUNE`, keep rank zero's pre-enqueue deadline at least
+                // 1 ms in the future so a socket-send microsecond slip cannot prevent rank zero
+                // from entering a collective that peers are launching.
+                let local_deadline = tuning_deadline.max(Instant::now() + Duration::from_millis(1));
+                let mut failure = self
+                    .local
+                    .replay_wake_tuning_graph(index, local_deadline)
+                    .err();
+                for (peer_idx, peer) in self.peers.iter_mut().enumerate() {
+                    match peer.channel.receive_until(TUNED, socket_deadline) {
+                        Ok(reply) if reply.starts_with(&bytes) => {
+                            if reply.len() != bytes.len() {
+                                let msg = String::from_utf8_lossy(&reply[bytes.len()..]);
+                                failure.get_or_insert_with(|| {
+                                    invalid(format!(
+                                        "rank {} wake tuning graph {index} failed: {msg}",
+                                        peer_idx + 1,
+                                    ))
+                                });
+                            }
+                        }
+                        Ok(_) => {
+                            return Err(invalid(format!(
+                                "rank {} wake tuning completion identity differs for graph {index}",
+                                peer_idx + 1,
+                            )));
+                        }
+                        Err(error) => {
+                            return Err(invalid(format!(
+                                "rank {} wake tuning completion failed for graph {index}: {error}",
+                                peer_idx + 1,
+                            )));
+                        }
+                    }
+                }
+                self.watchdog_state.record_progress();
+                if let Some(error) = failure {
+                    return Err(error);
+                }
+            }
+            Ok(())
+        })();
+        match operation {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.poison = Some(error.clone());
+                Err(error)
+            }
+        }
     }
 
     fn close(&mut self) -> Shutdown {
@@ -1877,8 +2053,15 @@ fn serve_rank_loop<E: ParallelRankEngine>(
     let mut latched_undrained_error: Option<Error> = None;
     let mut started = VecDeque::new();
     let mut completion_buf = Vec::new();
+    enum WakeTuningState {
+        Closed,
+        Ready,
+        Active { deadline: Instant, next_pos: usize },
+    }
+
     let mut idle_since: Option<Instant> = None;
     let mut roce_paused = false;
+    let mut wake_tuning_state = WakeTuningState::Closed;
     loop {
         let migrating =
             latched_undrained_error.is_none() && peer_migration_active(migration_started, executor);
@@ -1920,10 +2103,11 @@ fn serve_rank_loop<E: ParallelRankEngine>(
         if let Some((tag, bytes)) = message {
             if tag == DRAIN {
                 watchdog_state.begin_close();
-            } else if tag == SLEEP || tag == WAKE {
-                // Sleep backup and level-2 disk reload can legitimately exceed the 150 s step
-                // watchdog stall timeout; keep the watchdog idle across idle VMM transitions
-                // while retaining peer-exit and active-step stall detection.
+            } else if tag == SLEEP || tag == WAKE || tag == TUNE {
+                // Sleep backup, level-2 disk reload, and wake-time tuning replay can legitimately
+                // exceed the 150 s step watchdog stall timeout; keep the watchdog idle across
+                // idle VMM and tuning transitions while retaining peer-exit and active-step stall
+                // detection.
                 watchdog_state.mark_idle();
                 watchdog_state.record_progress();
             } else {
@@ -1946,6 +2130,9 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     timeout,
                 );
                 return Err(finish_undrained_migration_exit(error, drain));
+            }
+            if tag != TUNE {
+                wake_tuning_state = WakeTuningState::Closed;
             }
             match tag {
                 DRAIN if bytes.is_empty() => {
@@ -2087,6 +2274,17 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                         watchdog_state.record_progress();
                         continue;
                     };
+                    if executor.manifest().async_transfers.is_some()
+                        && !controller.defers_wake_tuning()
+                    {
+                        let reply = encode_recoverable_error(&Error::admission(
+                            crate::AdmissionError::Invalid,
+                            "peer VMM sleep controller does not defer wake tuning for multi-host Execution.async_transfers core",
+                        ));
+                        channel.send(SLEPT, &reply)?;
+                        watchdog_state.record_progress();
+                        continue;
+                    }
                     match op {
                         SLEEP_OP_VALIDATE => {
                             let reply = match controller.validate(level) {
@@ -2136,8 +2334,16 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                         watchdog_state.record_progress();
                         continue;
                     };
+                    if executor.manifest().async_transfers.is_some()
+                        && !controller.defers_wake_tuning()
+                    {
+                        return Err(invalid(
+                            "peer VMM sleep controller does not defer wake tuning for multi-host Execution.async_transfers core",
+                        ));
+                    }
                     let reply = match controller.wake() {
                         Ok(outcome) => {
+                            wake_tuning_state = WakeTuningState::Ready;
                             let mut out = Vec::with_capacity(9);
                             out.push(REPLY_OK);
                             number(&mut out, outcome.restored_bytes as usize);
@@ -2150,6 +2356,77 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     };
                     channel.send(WOKEN, &reply)?;
                     watchdog_state.record_progress();
+                }
+                TUNE => {
+                    if roce_paused {
+                        return Err(invalid(
+                            "rank wake tuning arrived while RoCE collectives are paused",
+                        ));
+                    }
+                    if active {
+                        return Err(invalid(
+                            "rank wake tuning arrived with outstanding frames",
+                        ));
+                    }
+                    if executor.manifest().async_transfers.is_none() {
+                        return Err(invalid(
+                            "rank wake tuning arrived for a core without Execution.async_transfers",
+                        ));
+                    }
+                    let mut reader = Reader(&bytes);
+                    let index = reader.number()?;
+                    let remaining_ms = reader.number()?;
+                    reader.end()?;
+                    if remaining_ms == 0 {
+                        return Err(invalid(
+                            "rank wake tuning arrived with zero remaining budget",
+                        ));
+                    }
+                    let order = executor.manifest().referenced_tuning_graphs();
+                    if order.is_empty() {
+                        return Err(invalid(
+                            "rank wake tuning arrived for a core without referenced Execution.tuning_graphs",
+                        ));
+                    }
+                    let peer_budget = Duration::from_millis(remaining_ms as u64)
+                        .min(super::transport::WAKE_TUNING_TIMEOUT);
+                    let (deadline, next_pos) = match wake_tuning_state {
+                        WakeTuningState::Closed => {
+                            return Err(invalid(
+                                "rank wake tuning arrived without a preceding successful WAKE",
+                            ));
+                        }
+                        WakeTuningState::Ready => (Instant::now() + peer_budget, 0),
+                        WakeTuningState::Active { deadline, next_pos } => {
+                            (deadline.min(Instant::now() + peer_budget), next_pos)
+                        }
+                    };
+                    if order.get(next_pos) != Some(&index) {
+                        return Err(invalid(format!(
+                            "rank wake tuning graph order differs from the manifest (expected {:?}, got {index})",
+                            order.get(next_pos),
+                        )));
+                    }
+                    let mut reply = bytes;
+                    let tuning_result = executor.replay_wake_tuning_graph(index, deadline);
+                    wake_tuning_state = if tuning_result.is_ok() && next_pos + 1 < order.len() {
+                        WakeTuningState::Active {
+                            deadline,
+                            next_pos: next_pos + 1,
+                        }
+                    } else {
+                        WakeTuningState::Closed
+                    };
+                    if let Err(error) = &tuning_result {
+                        reply.extend(error.to_string().as_bytes());
+                    }
+                    channel.send(TUNED, &reply)?;
+                    watchdog_state.record_progress();
+                    if let Err(error) = tuning_result
+                        && executor.has_undrained_tuning()
+                    {
+                        return Err(error);
+                    }
                 }
                 MIGRATE_KV => {
                     if roce_paused {

@@ -254,6 +254,9 @@ jobs:
             --ignored --exact --test-threads=1 \
             offload::transfer::tests::split_pools_cost_each_device_its_part_and_round_trip_units \
             execution::threaded::cuda_tests::two_gpu_reclaimed_kv_masking_cuda_tests::two_gpu_local_threaded_and_parallel_mask_0xff_reclaimed_kv_pages_in_place
+          FLARE_RUN_TP_CUDA_TESTS=1 cargo test --locked --release --manifest-path helios/Cargo.toml --features runtime-core,server --lib -- \
+            --exact --test-threads=1 \
+            runtime_core::sleep::tests::live_cuda_vmm_sleep_wake_multihost_async_transfers_roundtrip
       - name: Run Python 2-GPU TP CUDA tests
         env:
           CUDA_VISIBLE_DEVICES: "0,1"

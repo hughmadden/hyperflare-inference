@@ -50,7 +50,7 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
            "GRAMMAR_DELIVERY_EDGE ", 20),
           ("ParallelProtocol",
            "execution::parallel::tests::coordinator_tests::parallel_protocol_matches_model_edges",
-           "PARALLEL_PROTOCOL_EDGE ", 25)]
+           "PARALLEL_PROTOCOL_EDGE ", 31)]
 SHARED_RESIDENT_CHECK = (
     "SharedResident",
     "engram::reader::tests::shared_process::independent_replicas_share_after_publisher_exit",
@@ -815,6 +815,21 @@ def main():
                  "    /\\ \\A p \\in Peers : before.peerMigReplyPending[p] # \"UndrainedErr\"",
                  "    /\\ TRUE",
                  "UndrainedMigrationStopsServing"),
+                ("ParallelProtocol",
+                 "CoordPrepare(before, after) ==\n"
+                 "    /\\ before.coordPhase = \"Idle\"\n"
+                 "    /\\ ~before.poisoned\n"
+                 "    /\\ before.sleepState = \"Awake\"",
+                 "CoordPrepare(before, after) ==\n"
+                 "    /\\ before.coordPhase = \"Idle\"\n"
+                 "    /\\ ~before.poisoned",
+                 "WakeTuningRequiresPriorWake"),
+                ("ParallelProtocol",
+                 "        !.peerUndrainedTuning[p] = TRUE,\n"
+                 "        !.peerPhase[p] = \"Abandoned\",",
+                 "        !.peerUndrainedTuning[p] = TRUE,\n"
+                 "        !.peerPhase[p] = \"Serving\",",
+                 "UndrainedTuningAbandonsPeer"),
             ]
             with ThreadPoolExecutor(max_workers=min(args.jobs, len(model_mutations))) as pool:
                 futures = [
@@ -1825,6 +1840,80 @@ def main():
                      "        );\n"
                      "        let Some(descriptor) = self.local.manifest().graphs.get(graph) else {",
                      "submit_step early return must not clear watchdog busy while KV migration is active"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/execution/parallel.rs",
+                "execution::parallel::socket_tests::multi_host_async_transfers_partial_sleep_fails_closed_without_waking_subset",
+                [
+                    ("partial sleep on async_transfers rolls back instead of failing closed",
+                     "            if any_slept && allow_rollback {\n"
+                     "                if self.local.manifest().async_transfers.is_some() {",
+                     "            if any_slept && allow_rollback {\n"
+                     "                if false {",
+                     "partial sleep on Execution.async_transfers core must poison without waking subset"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/execution/parallel.rs",
+                "execution::parallel::socket_tests::peer_wake_tuning_deadline_starts_at_first_tune_and_rejects_unsolicited_tune",
+                [
+                    ("peer accepts unsolicited TUNE without preceding WAKE",
+                     "                    let (deadline, next_pos) = match wake_tuning_state {\n"
+                     "                        WakeTuningState::Closed => {\n"
+                     "                            return Err(invalid(\n"
+                     "                                \"rank wake tuning arrived without a preceding successful WAKE\",\n"
+                     "                            ));\n"
+                     "                        }",
+                     "                    let (deadline, next_pos) = match wake_tuning_state {\n"
+                     "                        WakeTuningState::Closed => (Instant::now() + peer_budget, 0),",
+                     "peer must reject TUNE when WakeTuningState is Closed"),
+                    ("peer ignores manifest order during post-wake TUNE",
+                     "                    if order.get(next_pos) != Some(&index) {",
+                     "                    if false && order.get(next_pos) != Some(&index) {",
+                     "peer must reject out-of-order post-wake TUNE graphs"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/execution/parallel.rs",
+                "execution::parallel::socket_tests::replay_wake_tuning_pre_broadcast_checks_prevent_stranding_peers_in_collective",
+                [
+                    ("replay_wake_tuning skips pre-broadcast local health checks",
+                     "                if let Some(collectives) = &self.local.manifest().collectives {\n"
+                     "                    collectives.check_running()?;\n"
+                     "                }\n"
+                     "                self.local.manifest().check_async_transfers()?;",
+                     "                let _ = &self.local.manifest().collectives;",
+                     "rank zero must check local collectives and async_transfers before broadcasting TUNE"),
+                    ("replay_wake_tuning skips local poison check before broadcast",
+                     "        if let Some(error) = self.local.poison_error() {\n"
+                     "            self.poison = Some(error.clone());\n"
+                     "            return Err(error);\n"
+                     "        }",
+                     "        let _ = self.local.poison_error();",
+                     "rank zero must reject local poison before broadcasting TUNE"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/execution/parallel.rs",
+                "execution::parallel::socket_tests::multi_host_async_transfers_wake_tuning_failure_propagates_and_handles_drained_vs_undrained",
+                [
+                    ("peer stays in loop after undrained wake tuning failure",
+                     "                    if let Err(error) = tuning_result\n"
+                     "                        && executor.has_undrained_tuning()\n"
+                     "                    {\n"
+                     "                        return Err(error);\n"
+                     "                    }",
+                     "                    if let Err(error) = tuning_result\n"
+                     "                        && false\n"
+                     "                    {\n"
+                     "                        return Err(error);\n"
+                     "                    }",
+                     "peer must exit to abandon immediately when wake tuning fails undrained"),
                 ],
             )
             restored_bin = build_test_binary(cargo)

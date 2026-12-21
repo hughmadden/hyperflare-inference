@@ -1394,9 +1394,6 @@ pub(crate) trait RuntimeExecutor: 'static {
     fn park(&self) -> bool;
     fn outstanding(&self) -> usize;
     fn has_copy_gate(&self) -> bool;
-    fn is_multi_host(&self) -> bool {
-        false
-    }
     fn set_offload_background_urgent(&self, urgent: bool);
     fn supports_kv_page_migration(&self) -> bool {
         false
@@ -1444,6 +1441,12 @@ pub(crate) trait RuntimeExecutor: 'static {
     ) -> Result<Option<crate::execution::WakeOutcome>> {
         Ok(None)
     }
+    fn coordinates_wake_tuning(&self) -> bool {
+        false
+    }
+    fn replay_wake_tuning(&mut self, _timeout: std::time::Duration) -> Result<()> {
+        Ok(())
+    }
     fn close(&mut self) -> Shutdown;
 }
 
@@ -1482,9 +1485,6 @@ impl RuntimeExecutor for RankExecutor {
     }
     fn has_copy_gate(&self) -> bool {
         RankExecutor::has_copy_gate(self)
-    }
-    fn is_multi_host(&self) -> bool {
-        RankExecutor::is_multi_host(self)
     }
     fn set_offload_background_urgent(&self, urgent: bool) {
         RankExecutor::set_offload_background_urgent(self, urgent)
@@ -1530,6 +1530,12 @@ impl RuntimeExecutor for RankExecutor {
         timeout: std::time::Duration,
     ) -> Result<Option<crate::execution::WakeOutcome>> {
         RankExecutor::wake_peers(self, current_level, timeout)
+    }
+    fn coordinates_wake_tuning(&self) -> bool {
+        RankExecutor::coordinates_wake_tuning(self)
+    }
+    fn replay_wake_tuning(&mut self, timeout: std::time::Duration) -> Result<()> {
+        RankExecutor::replay_wake_tuning(self, timeout)
     }
     fn close(&mut self) -> Shutdown {
         RankExecutor::close(self)
@@ -3443,12 +3449,6 @@ impl<'a> Worker<'a> {
                     "VMM GPU sleep is not configured for this runtime",
                 )
             })?;
-        if executor.is_multi_host() && executor.manifest().async_transfers.is_some() {
-            return Err(Error::admission(
-                AdmissionError::Feature,
-                "GPU sleep for cores declaring Execution.async_transfers is unsupported on multi-host distributed clusters because wake-time startup tuning replay is not yet coordinated across hosts",
-            ));
-        }
         if let Some(current) = self.sleeping_level() {
             if current == level {
                 let status = *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -3470,6 +3470,12 @@ impl<'a> Worker<'a> {
                 ));
             }
             // Level 1 -> Level 2 downgrade while already sleeping.
+            if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "VMM sleep controller wake-tuning mode disagrees with executor multi-host coordination",
+                ));
+            }
             controller.validate(level)?;
             executor.validate_peers_sleep(level)?;
             let _transition = SleepTransitionGuard::new(self.sleep_transitioning);
@@ -3513,6 +3519,12 @@ impl<'a> Worker<'a> {
                 evicted_checkpoints: 0,
                 evicted_pages: 0,
             });
+        }
+        if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "VMM sleep controller wake-tuning mode disagrees with executor multi-host coordination",
+            ));
         }
         controller.validate(level)?;
         let started = std::time::Instant::now();
@@ -3678,18 +3690,29 @@ impl<'a> Worker<'a> {
             Ok(local) => local,
             Err(err) => {
                 // If peers slept and rank 0 rejected with a recoverable admission/OOM rollback,
-                // wake peers back up so the cluster returns cleanly to awake.
-                if peer.is_some()
-                    && matches!(err, Error::Admission(_))
-                    && let Err(wake_err) =
+                // wake peers back up so the cluster returns cleanly to awake. On multi-host
+                // `Execution.async_transfers` cores, peers already unmapped their reloadable
+                // `DEVICE_POOL` slabs while rank 0 stayed awake, so fail closed rather than waking
+                // peers without a full-cluster tuning replay.
+                if peer.is_some() && matches!(err, Error::Admission(_)) {
+                    if executor.manifest().async_transfers.is_some() {
+                        return Err(Error::execution(
+                            ExecutionError::Worker,
+                            format!(
+                                "sleep failed on rank 0 after peers slept on an Execution.async_transfers core: {err}"
+                            ),
+                        ));
+                    }
+                    if let Err(wake_err) =
                         executor.wake_peers(level, std::time::Duration::from_secs(600))
-                {
-                    return Err(Error::execution(
-                        ExecutionError::Worker,
-                        format!(
-                            "sleep rollback failed to wake already-sleeping peers after rank 0 rejected ({err}): {wake_err}"
-                        ),
-                    ));
+                    {
+                        return Err(Error::execution(
+                            ExecutionError::Worker,
+                            format!(
+                                "sleep rollback failed to wake already-sleeping peers after rank 0 rejected ({err}): {wake_err}"
+                            ),
+                        ));
+                    }
                 }
                 return Err(err);
             }
@@ -3736,7 +3759,14 @@ impl<'a> Worker<'a> {
                     "VMM GPU sleep controller missing during wake",
                 )
             })?;
+        if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "VMM sleep controller wake-tuning mode disagrees with executor multi-host coordination",
+            ));
+        }
         let wake_timeout = std::time::Duration::from_secs(600);
+        let wake_started = std::time::Instant::now();
         let _transition = SleepTransitionGuard::new(self.sleep_transitioning);
         let peer = executor.wake_peers(current_level, wake_timeout)?;
         let local = match controller.wake() {
@@ -3758,6 +3788,12 @@ impl<'a> Worker<'a> {
                 return Err(err);
             }
         };
+        // Every rank's VMM backing, restored weights, zeroed DEVICE_POOL/device_completions, and
+        // restarted async-transfer channels are live. Coordinate concurrent per-graph `TUNE`/`TUNED`
+        // replay across multi-host `Execution.async_transfers` ranks within the remaining wake
+        // budget before marking the server awake.
+        let remaining_wake = wake_timeout.saturating_sub(wake_started.elapsed());
+        executor.replay_wake_tuning(remaining_wake)?;
         let restored_bytes = local
             .restored_bytes
             .saturating_add(peer.map_or(0, |p| p.restored_bytes));

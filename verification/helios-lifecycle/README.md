@@ -250,29 +250,39 @@ from `ThreadedCoordinator::close` is caught immediately.
 `ParallelProtocol.tla` checks `TensorParallelExecutor`'s socket-coordinated
 multi-host protocol (`ParallelCoordinator` and `serve_rank_loop` in
 `helios/src/execution/parallel.rs`) across three ranks (rank zero plus two
-peers), two epochs, and one overlapping asynchronous KV page migration. It
-models `PREPARE`/`READY` (including offload-lease deferral via `ready_pending`),
-`COMMIT`, `COMPLETE`, overlapping `MIGRATE_KV`/`MIGRATED_KV` (`Ok`,
-recoverable drained error, and fatal undrained error or timeout), coordinator
-migration timeout, and `DRAIN`/`DRAINED` teardown. Invariants verify
-every-peer readiness before commit (`CommitRequiresEveryPeer`), resolution of
-already-`READY` frames before exiting after an undrained peer migration error or
-timeout so collectives never strand (`NoStrandedCollective`), immediate
-coordinator poisoning before committing or submitting new steps upon observing
-`MIGRATED_KV(ERR_UNDRAINED)` (`UndrainedMigrationStopsServing`), draining
-submitted frames and in-flight migrations before peer exit
-(`NoAbandonedInFlightWork`), consuming trailing `MIGRATED_KV` packets during
-`drain_peers_on_close` before `DRAINED` (`DrainCompletesCleanly`), and bounded
-ordered execution windows (`WindowAndOrder`).
+peers), two epochs, one overlapping asynchronous KV page migration, and one
+two-graph VMM sleep/wake tuning cycle. It models `PREPARE`/`READY` (including
+offload-lease deferral via `ready_pending`), `COMMIT`, `COMPLETE`, overlapping
+`MIGRATE_KV`/`MIGRATED_KV` (`Ok`, recoverable drained error, and fatal undrained
+error or timeout), coordinator migration timeout, idle `SLEEP`/`SLEPT`
+(`CoordSleepPeersOk`, `CoordSleepPeersPartialFail`), `WAKE`/`WOKEN`
+(`CoordWakePeersOk`), post-wake `TUNE`/`TUNED` replay (`CoordTuneGraphOk`,
+`CoordTuneGraphFailDrained`, `CoordTuneGraphFailUndrained`), and
+`DRAIN`/`DRAINED` teardown. Invariants verify every-peer readiness before commit
+(`CommitRequiresEveryPeer`), resolution of already-`READY` frames before exiting
+after an undrained peer migration error or timeout so collectives never strand
+(`NoStrandedCollective`), immediate coordinator poisoning before committing or
+submitting new steps upon observing `MIGRATED_KV(ERR_UNDRAINED)`
+(`UndrainedMigrationStopsServing`), draining submitted frames and in-flight
+migrations before peer exit (`NoAbandonedInFlightWork`), consuming trailing
+`MIGRATED_KV` packets during `drain_peers_on_close` before `DRAINED`
+(`DrainCompletesCleanly`), requiring prior `WAKE` before `TUNE` and completed
+post-wake tuning with auto-closed peer tuning windows before resuming forward
+steps (`WakeTuningRequiresPriorWake`), fail-closed partial sleep and immediate
+peer abandonment on undrained wake tuning failure
+(`UndrainedTuningAbandonsPeer`), and bounded ordered execution windows
+(`WindowAndOrder`).
 `execution::parallel::tests::coordinator_tests::parallel_protocol_matches_model_edges`
 drives production `ParallelCoordinator` and `serve_rank_loop` instances over
 loopback `RankStream` channels across overlapping 2-frame pipelines, drained
 migration success and error, peer undrained failure after `READY` resolved by
-`COMMIT`, coordinator poisoning before committing an already-`READY` frame, and
-poisoned close draining surviving peers with trailing `MIGRATED_KV`, emitting a
-25-integer projection checked against `ParallelProtocol.AllowedEdge`. Model and
-Rust source mutations in `check.py --mutations` verify each guard fails when
-bypassed.
+`COMMIT`, coordinator poisoning before committing an already-`READY` frame,
+poisoned close draining surviving peers with trailing `MIGRATED_KV`, full
+sleep/wake/two-graph tuning/step round-trip (Trace 5), drained versus undrained
+peer wake tuning failure (Trace 6), and fail-closed partial peer sleep on an
+`Execution.async_transfers` core (Trace 7), emitting a 31-integer projection
+checked against `ParallelProtocol.AllowedEdge`. Model and Rust source mutations
+in `check.py --mutations` verify each guard fails when bypassed.
 
 The commitment transition represents the marker set after successful peer
 dispatch and local submission. CPU exploration checks its eligibility predicate;

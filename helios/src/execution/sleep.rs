@@ -179,6 +179,12 @@ pub trait SleepController: Send + Sync {
     /// Recreate VMM physical backing, restore multi-VA aliases, P2P access, and weights, and restart workers.
     fn wake(&self) -> Result<WakeOutcome>;
 
+    /// Returns true when `wake()` defers `Execution.tuning_graphs` replay to a coordinated
+    /// multi-host `TUNE`/`TUNED` step after every rank finishes VMM remap and channel startup.
+    fn defers_wake_tuning(&self) -> bool {
+        false
+    }
+
     /// Returns true when a failed wake left an unconfirmed CUDA stream running on any managed rank.
     /// Callers must treat teardown as undrained and retain GPU and host resources until process exit.
     fn has_undrained_work(&self) -> bool {

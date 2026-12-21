@@ -1449,7 +1449,6 @@ pub(crate) trait DiffusionExecutor: 'static {
     fn poll(&mut self) -> Result<Option<FrameCompletion>>;
     fn park(&self) -> bool;
     fn outstanding(&self) -> usize;
-    fn is_multi_host(&self) -> bool;
     fn has_async_transfers(&self) -> bool;
     fn synchronize_idle(&self) -> Result<()>;
     fn validate_peers_sleep(&mut self, level: SleepLevel) -> Result<()>;
@@ -1460,6 +1459,12 @@ pub(crate) trait DiffusionExecutor: 'static {
         current_level: SleepLevel,
         timeout: Duration,
     ) -> Result<Option<WakeOutcome>>;
+    fn coordinates_wake_tuning(&self) -> bool {
+        false
+    }
+    fn replay_wake_tuning(&mut self, _timeout: Duration) -> Result<()> {
+        Ok(())
+    }
     fn close(&mut self) -> Shutdown;
 }
 
@@ -1499,10 +1504,6 @@ impl DiffusionExecutor for RankExecutor {
         RankExecutor::outstanding(self)
     }
 
-    fn is_multi_host(&self) -> bool {
-        RankExecutor::is_multi_host(self)
-    }
-
     fn has_async_transfers(&self) -> bool {
         RankExecutor::manifest(self).async_transfers.is_some()
     }
@@ -1529,6 +1530,14 @@ impl DiffusionExecutor for RankExecutor {
         timeout: Duration,
     ) -> Result<Option<WakeOutcome>> {
         RankExecutor::wake_peers(self, current_level, timeout)
+    }
+
+    fn coordinates_wake_tuning(&self) -> bool {
+        RankExecutor::coordinates_wake_tuning(self)
+    }
+
+    fn replay_wake_tuning(&mut self, timeout: Duration) -> Result<()> {
+        RankExecutor::replay_wake_tuning(self, timeout)
     }
 
     fn close(&mut self) -> Shutdown {
@@ -2051,12 +2060,6 @@ impl DiffusionWorker {
         timeout: Duration,
     ) -> Result<super::runtime::SleepReport> {
         let controller = require_sleep_controller(&self.sleep_controller)?;
-        if executor.is_multi_host() && executor.has_async_transfers() {
-            return Err(Error::admission(
-                AdmissionError::Feature,
-                "GPU sleep for cores declaring Execution.async_transfers is unsupported on multi-host distributed clusters because wake-time startup tuning replay is not yet coordinated across hosts",
-            ));
-        }
         if let Some(current) = self.sleeping_level() {
             if current == level {
                 let status = *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2076,6 +2079,12 @@ impl DiffusionWorker {
                 ));
             }
             // Level 1 -> Level 2 downgrade while already sleeping.
+            if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "VMM sleep controller wake-tuning mode disagrees with executor multi-host coordination",
+                ));
+            }
             controller.validate(level)?;
             executor.validate_peers_sleep(level)?;
             let transition =
@@ -2101,6 +2110,12 @@ impl DiffusionWorker {
                 }
             };
             return Ok(self.commit_sleep_outcome(level, local, peer, transition));
+        }
+        if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "VMM sleep controller wake-tuning mode disagrees with executor multi-host coordination",
+            ));
         }
         controller.validate(level)?;
         let started = Instant::now();
@@ -2193,15 +2208,23 @@ impl DiffusionWorker {
             Ok(local) => local,
             Err(err) => {
                 if matches!(err, Error::Admission(_)) {
-                    if peer.is_some()
-                        && let Err(wake_err) = executor.wake_peers(level, Duration::from_secs(600))
-                    {
-                        return Err(Error::execution(
-                            ExecutionError::Worker,
-                            format!(
-                                "sleep rollback failed to wake already-sleeping peers after rank 0 rejected ({err}): {wake_err}"
-                            ),
-                        ));
+                    if peer.is_some() {
+                        if executor.has_async_transfers() {
+                            return Err(Error::execution(
+                                ExecutionError::Worker,
+                                format!(
+                                    "sleep failed on rank 0 after peers slept on an Execution.async_transfers core: {err}"
+                                ),
+                            ));
+                        }
+                        if let Err(wake_err) = executor.wake_peers(level, Duration::from_secs(600)) {
+                            return Err(Error::execution(
+                                ExecutionError::Worker,
+                                format!(
+                                    "sleep rollback failed to wake already-sleeping peers after rank 0 rejected ({err}): {wake_err}"
+                                ),
+                            ));
+                        }
                     }
                     transition.rollback();
                     admission_pause.reopen();
@@ -2221,7 +2244,14 @@ impl DiffusionWorker {
             return Ok(super::runtime::WakeReport { restored_bytes: 0 });
         };
         super::runtime::check_async_transfers_fatal_only(&self.metrics)?;
+        if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "VMM sleep controller wake-tuning mode disagrees with executor multi-host coordination",
+            ));
+        }
         let wake_timeout = Duration::from_secs(600);
+        let wake_started = Instant::now();
         let transition =
             PhaseTransitionGuard::enter(self.sleep_phase.as_ref(), SLEEP_PHASE_SLEEPING);
         let peer = match executor.wake_peers(current_level, wake_timeout) {
@@ -2252,6 +2282,8 @@ impl DiffusionWorker {
                 return Err(err);
             }
         };
+        let remaining_wake = wake_timeout.saturating_sub(wake_started.elapsed());
+        executor.replay_wake_tuning(remaining_wake)?;
         let restored_bytes = local
             .restored_bytes
             .saturating_add(peer.map_or(0, |p| p.restored_bytes));
@@ -2976,18 +3008,20 @@ pub(crate) mod tests {
         pub(crate) hold_gates: HashMap<GraphKind, Arc<AtomicBool>>,
         pub(crate) panic_on_submit: bool,
         pub(crate) closed: Arc<AtomicBool>,
-        pub(crate) multi_host: bool,
         pub(crate) async_transfers: bool,
         pub(crate) sync_idle_calls: Arc<std::sync::atomic::AtomicUsize>,
         pub(crate) validate_peers_calls: Arc<std::sync::atomic::AtomicUsize>,
         pub(crate) peer_sleep_calls: Arc<std::sync::atomic::AtomicUsize>,
         pub(crate) peer_downgrade_calls: Arc<std::sync::atomic::AtomicUsize>,
         pub(crate) peer_wake_calls: Arc<std::sync::atomic::AtomicUsize>,
+        pub(crate) replay_wake_tuning_calls: Arc<std::sync::atomic::AtomicUsize>,
+        pub(crate) sleep_wake_log: Option<Arc<Mutex<Vec<&'static str>>>>,
         pub(crate) peer_sleep_outcome: Option<SleepOutcome>,
         pub(crate) peer_sleep_result: Option<Result<Option<SleepOutcome>>>,
         pub(crate) peer_downgrade_result: Option<Result<Option<SleepOutcome>>>,
         pub(crate) peer_wake_outcome: Option<WakeOutcome>,
         pub(crate) peer_wake_result: Option<Result<Option<WakeOutcome>>>,
+        pub(crate) replay_wake_tuning_result: Option<Result<()>>,
         slot_seeds: HashMap<usize, u64>,
     }
 
@@ -3006,18 +3040,20 @@ pub(crate) mod tests {
                 hold_gates: HashMap::new(),
                 panic_on_submit: false,
                 closed: Arc::new(AtomicBool::new(false)),
-                multi_host: false,
                 async_transfers: false,
                 sync_idle_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 validate_peers_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 peer_sleep_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 peer_downgrade_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 peer_wake_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                replay_wake_tuning_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                sleep_wake_log: None,
                 peer_sleep_outcome: None,
                 peer_sleep_result: None,
                 peer_downgrade_result: None,
                 peer_wake_outcome: None,
                 peer_wake_result: None,
+                replay_wake_tuning_result: None,
                 slot_seeds: HashMap::new(),
             }
         }
@@ -3233,10 +3269,6 @@ pub(crate) mod tests {
             self.in_flight.len()
         }
 
-        fn is_multi_host(&self) -> bool {
-            self.multi_host
-        }
-
         fn has_async_transfers(&self) -> bool {
             self.async_transfers
         }
@@ -3279,10 +3311,29 @@ pub(crate) mod tests {
             _timeout: Duration,
         ) -> Result<Option<WakeOutcome>> {
             self.peer_wake_calls.fetch_add(1, Ordering::AcqRel);
+            if let Some(log) = &self.sleep_wake_log {
+                log.lock().unwrap().push("wake_peers");
+            }
             if let Some(result) = self.peer_wake_result.clone() {
                 result
             } else {
                 Ok(self.peer_wake_outcome)
+            }
+        }
+
+        fn coordinates_wake_tuning(&self) -> bool {
+            self.async_transfers && self.peer_sleep_outcome.is_some()
+        }
+
+        fn replay_wake_tuning(&mut self, _timeout: Duration) -> Result<()> {
+            self.replay_wake_tuning_calls.fetch_add(1, Ordering::AcqRel);
+            if let Some(log) = &self.sleep_wake_log {
+                log.lock().unwrap().push("replay_wake_tuning");
+            }
+            if let Some(result) = self.replay_wake_tuning_result.clone() {
+                result
+            } else {
+                Ok(())
             }
         }
 
@@ -4950,6 +5001,7 @@ pub(crate) mod tests {
         sleep_calls: std::sync::atomic::AtomicUsize,
         wake_calls: std::sync::atomic::AtomicUsize,
         undrained: AtomicBool,
+        defers_wake_tuning: AtomicBool,
         next_sleep_err: Mutex<Option<Error>>,
         next_wake_err: Mutex<Option<Error>>,
     }
@@ -4961,9 +5013,16 @@ pub(crate) mod tests {
                 sleep_calls: std::sync::atomic::AtomicUsize::new(0),
                 wake_calls: std::sync::atomic::AtomicUsize::new(0),
                 undrained: AtomicBool::new(false),
+                defers_wake_tuning: AtomicBool::new(false),
                 next_sleep_err: Mutex::new(None),
                 next_wake_err: Mutex::new(None),
             })
+        }
+
+        fn new_deferred() -> Arc<Self> {
+            let sleep = Self::new();
+            sleep.defers_wake_tuning.store(true, Ordering::Release);
+            sleep
         }
     }
 
@@ -5007,6 +5066,10 @@ pub(crate) mod tests {
 
         fn status(&self) -> SleepStatus {
             *self.status.lock().unwrap()
+        }
+
+        fn defers_wake_tuning(&self) -> bool {
+            self.defers_wake_tuning.load(Ordering::Acquire)
         }
 
         fn has_undrained_work(&self) -> bool {
@@ -5286,7 +5349,84 @@ pub(crate) mod tests {
     fn diffusion_sleep_multi_rank_aggregation_rollbacks_and_undrained_shutdown() {
         let (manifest, config) = test_diffusion_manifest_and_config(Vec::new());
 
-        // 1. Multi-host + async_transfers is rejected with Feature error.
+        // 1. Multi-host + async_transfers runs cross-host VMM wake barrier followed by
+        //    replay_wake_tuning, fails closed on replay_wake_tuning failure, and fails closed
+        //    without waking peers on partial rank-0 sleep rejection.
+        {
+            let log = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+            let replay_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let log_exec = log.clone();
+            let replay_exec = replay_calls.clone();
+            let exec_manifest = manifest.clone();
+            let runtime = DiffusionRuntime::start_with_executor(
+                &manifest,
+                config.clone(),
+                8,
+                32,
+                DiffusionPolicyConfig::default(),
+                move || {
+                    let mut exec = MockDiffusionExecutor::new(
+                        exec_manifest,
+                        Arc::new(|w, h, _| vec![0u8; (w * h * 3) as usize]),
+                    );
+                    exec.async_transfers = true;
+                    exec.sleep_wake_log = Some(log_exec);
+                    exec.replay_wake_tuning_calls = replay_exec;
+                    exec.peer_sleep_outcome = Some(SleepOutcome {
+                        level: 1,
+                        reclaimed_bytes: 3 << 20,
+                        kept_mapped_bytes: 0,
+                        host_backup_bytes: 2 << 20,
+                    });
+                    exec.peer_wake_outcome = Some(WakeOutcome {
+                        restored_bytes: 3 << 20,
+                    });
+                    Ok(exec)
+                },
+            )
+            .unwrap();
+            struct LoggedSleep {
+                inner: Arc<TestDiffusionSleep>,
+                log: Arc<Mutex<Vec<&'static str>>>,
+            }
+            impl SleepController for LoggedSleep {
+                fn validate(&self, level: SleepLevel) -> Result<()> {
+                    self.inner.validate(level)
+                }
+                fn status(&self) -> SleepStatus {
+                    self.inner.status()
+                }
+                fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+                    self.inner.sleep(level)
+                }
+                fn wake(&self) -> Result<WakeOutcome> {
+                    let out = self.inner.wake()?;
+                    self.log.lock().unwrap().push("local_wake");
+                    Ok(out)
+                }
+                fn defers_wake_tuning(&self) -> bool {
+                    self.inner.defers_wake_tuning()
+                }
+            }
+            let inner = TestDiffusionSleep::new_deferred();
+            runtime.attach_sleep_controller(Arc::new(LoggedSleep {
+                inner: inner.clone(),
+                log: log.clone(),
+            }));
+            let slept = runtime.sleep(SleepLevel::Level1, Duration::from_secs(1)).unwrap();
+            assert_eq!(slept.reclaimed_bytes, (2 << 20) + (3 << 20));
+            let woken = runtime.wake_up().unwrap();
+            assert_eq!(woken.restored_bytes, (2 << 20) + (3 << 20));
+            assert_eq!(
+                *log.lock().unwrap(),
+                vec!["wake_peers", "local_wake", "replay_wake_tuning"]
+            );
+            assert_eq!(replay_calls.load(Ordering::Acquire), 1);
+            assert!(runtime.healthy());
+            assert!(runtime.close().drained);
+        }
+
+        // 1b. Multi-host + async_transfers wake tuning failure fails closed without marking awake.
         {
             let exec_manifest = manifest.clone();
             let runtime = DiffusionRuntime::start_with_executor(
@@ -5300,18 +5440,119 @@ pub(crate) mod tests {
                         exec_manifest,
                         Arc::new(|w, h, _| vec![0u8; (w * h * 3) as usize]),
                     );
-                    exec.multi_host = true;
                     exec.async_transfers = true;
+                    exec.peer_sleep_outcome = Some(SleepOutcome {
+                        level: 1,
+                        reclaimed_bytes: 3 << 20,
+                        kept_mapped_bytes: 0,
+                        host_backup_bytes: 0,
+                    });
+                    exec.peer_wake_outcome = Some(WakeOutcome {
+                        restored_bytes: 3 << 20,
+                    });
+                    exec.replay_wake_tuning_result = Some(Err(Error::execution(
+                        ExecutionError::Worker,
+                        "rank 1 wake tuning graph 0 failed",
+                    )));
                     Ok(exec)
                 },
             )
             .unwrap();
-            runtime.attach_sleep_controller(TestDiffusionSleep::new());
+            runtime.attach_sleep_controller(TestDiffusionSleep::new_deferred());
+            runtime.sleep(SleepLevel::Level1, Duration::from_secs(1)).unwrap();
+            let err = runtime.wake_up().unwrap_err();
+            assert!(matches!(err, Error::Execution(_)), "{err:?}");
+            assert!(runtime.sleep_status().is_sleeping);
+            assert!(!runtime.healthy());
+            assert!(runtime.close().drained);
+        }
+
+        // 1c. Multi-host + async_transfers rank-0 sleep rejection after peers slept fails closed
+        //     without invoking wake_peers on the half-slept peers.
+        {
+            let peer_wake_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let pw = peer_wake_calls.clone();
+            let exec_manifest = manifest.clone();
+            let runtime = DiffusionRuntime::start_with_executor(
+                &manifest,
+                config.clone(),
+                8,
+                32,
+                DiffusionPolicyConfig::default(),
+                move || {
+                    let mut exec = MockDiffusionExecutor::new(
+                        exec_manifest,
+                        Arc::new(|w, h, _| vec![0u8; (w * h * 3) as usize]),
+                    );
+                    exec.async_transfers = true;
+                    exec.peer_wake_calls = pw;
+                    exec.peer_sleep_outcome = Some(SleepOutcome {
+                        level: 1,
+                        reclaimed_bytes: 3 << 20,
+                        kept_mapped_bytes: 0,
+                        host_backup_bytes: 0,
+                    });
+                    Ok(exec)
+                },
+            )
+            .unwrap();
+            let controller = TestDiffusionSleep::new_deferred();
+            *controller.next_sleep_err.lock().unwrap() = Some(Error::admission(
+                AdmissionError::Capacity,
+                "simulated rank-0 backup OOM",
+            ));
+            runtime.attach_sleep_controller(controller);
             let err = runtime
                 .sleep(SleepLevel::Level1, Duration::from_secs(1))
                 .unwrap_err();
-            assert!(matches!(err, Error::Admission(AdmissionError::Feature(_))));
-            assert!(err.to_string().contains("async_transfers"));
+            assert!(matches!(err, Error::Execution(_)), "{err:?}");
+            assert_eq!(peer_wake_calls.load(Ordering::Acquire), 0);
+            assert!(!runtime.healthy());
+            assert!(runtime.close().drained);
+        }
+
+        // 1d. Mismatched wake-tuning deferral between SleepController and DiffusionExecutor
+        //     rejects sleep without mutating state.
+        for (exec_multi_async, ctrl_defers) in [(true, false), (false, true)] {
+            let exec_manifest = manifest.clone();
+            let runtime = DiffusionRuntime::start_with_executor(
+                &manifest,
+                config.clone(),
+                8,
+                32,
+                DiffusionPolicyConfig::default(),
+                move || {
+                    let mut exec = MockDiffusionExecutor::new(
+                        exec_manifest,
+                        Arc::new(|w, h, _| vec![0u8; (w * h * 3) as usize]),
+                    );
+                    exec.async_transfers = exec_multi_async;
+                    if exec_multi_async {
+                        exec.peer_sleep_outcome = Some(SleepOutcome {
+                            level: 1,
+                            reclaimed_bytes: 3 << 20,
+                            kept_mapped_bytes: 0,
+                            host_backup_bytes: 0,
+                        });
+                    }
+                    Ok(exec)
+                },
+            )
+            .unwrap();
+            let controller = if ctrl_defers {
+                TestDiffusionSleep::new_deferred()
+            } else {
+                TestDiffusionSleep::new()
+            };
+            runtime.attach_sleep_controller(controller.clone());
+            let err = runtime
+                .sleep(SleepLevel::Level1, Duration::from_secs(1))
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Admission(AdmissionError::Invalid(_))),
+                "expected invalid admission error for ({exec_multi_async}, {ctrl_defers}), got {err:?}"
+            );
+            assert_eq!(controller.sleep_calls.load(Ordering::Acquire), 0);
             assert!(runtime.healthy());
             assert!(runtime.close().drained);
         }

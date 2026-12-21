@@ -562,7 +562,7 @@ pub(super) fn validate_completion_packet(manifest: &ExecutionManifest) -> Result
 pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
     let mut bytes = Vec::new();
     for value in [
-        13,
+        14,
         manifest.completion_token_capacity,
         manifest.max_active,
         manifest.input_frame_bytes,
@@ -629,6 +629,8 @@ pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
         string(&mut bytes, &worker.graph);
         number(&mut bytes, worker.metrics_count);
     }
+    number(&mut bytes, usize::from(manifest.async_transfers.is_some()));
+    number(&mut bytes, manifest.async_transfer_channels);
     number(&mut bytes, usize::from(manifest.cache.is_some()));
     if let Some(cache) = &manifest.cache {
         for value in [cache.page_tokens, cache.page_capacity, cache.row_capacity] {
