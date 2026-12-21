@@ -191,8 +191,10 @@ and keepalive comments appear on waits >15 s. Batched completions reserve one
 admission slot per choice and validate all children before submission. Client
 disconnect cancels all unfinished children and drains native work before
 reclamation. Slow readers pause without dropping output up to allowed output
-length; finished unread responses hold admission slots but no model slots or
-live KV pages.
+length; finished unread responses hold admission slots (but no model slots or
+live KV pages) until drained or until a stalled socket write makes no progress
+for 60 s (`helios/src/server/listener.rs`), which closes the connection and
+releases its HTTP admission slot and connection permit.
 
 ## Health and metrics
 
