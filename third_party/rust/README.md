@@ -118,6 +118,12 @@ Embedded native code may have additional terms in the linked license files.
 | rayon-cond 0.4.0 | Runtime | [source](https://crates.io/api/v1/crates/rayon-cond/0.4.0/download) | [LICENSE-APACHE](rayon-cond-0.4.0/LICENSE-APACHE), [LICENSE-MIT](rayon-cond-0.4.0/LICENSE-MIT) |
 | signal-hook 0.3.18 | Runtime | [source](https://crates.io/api/v1/crates/signal-hook/0.3.18/download) | [LICENSE-APACHE](signal-hook-0.3.18/LICENSE-APACHE), [LICENSE-MIT](signal-hook-0.3.18/LICENSE-MIT) |
 
+## BSD-2-Clause OR Apache-2.0
+
+| Package | Role | Source | License texts |
+| --- | --- | --- | --- |
+| serial2 0.2.41 | Runtime | [source](https://crates.io/api/v1/crates/serial2/0.2.41/download) | [LICENSE-APACHE](serial2-0.2.41/LICENSE-APACHE), [LICENSE-BSD](serial2-0.2.41/LICENSE-BSD) |
+
 ## BSD-2-Clause OR Apache-2.0 OR MIT
 
 | Package | Role | Source | License texts |
@@ -176,6 +182,7 @@ Embedded native code may have additional terms in the linked license files.
 | axum-core 0.5.6 | Runtime | [source](https://crates.io/api/v1/crates/axum-core/0.5.6/download) | [LICENSE](axum-core-0.5.6/LICENSE) |
 | bytes 1.12.1 | Runtime | [source](https://crates.io/api/v1/crates/bytes/1.12.1/download) | [LICENSE](bytes-1.12.1/LICENSE) |
 | castaway 0.2.4 | Runtime | [source](https://crates.io/api/v1/crates/castaway/0.2.4/download) | [LICENSE](castaway-0.2.4/LICENSE) |
+| cfg_aliases 0.1.1 | Build/proc-macro only | [source](https://crates.io/api/v1/crates/cfg_aliases/0.1.1/download) | [LICENSE](cfg_aliases-0.1.1/LICENSE), [NOTICES.md](cfg_aliases-0.1.1/NOTICES.md) |
 | compact_str 0.8.2 | Runtime | [source](https://crates.io/api/v1/crates/compact_str/0.8.2/download) | [LICENSE](compact_str-0.8.2/LICENSE) |
 | compact_str 0.9.1 | Runtime | [source](https://crates.io/api/v1/crates/compact_str/0.9.1/download) | [LICENSE](compact_str-0.9.1/LICENSE) |
 | console 0.16.6 | Runtime | [source](https://crates.io/api/v1/crates/console/0.16.6/download) | [LICENSE](console-0.16.6/LICENSE) |
@@ -193,6 +200,7 @@ Embedded native code may have additional terms in the linked license files.
 | email_address 0.2.9 | Runtime | [source](https://crates.io/api/v1/crates/email_address/0.2.9/download) | [LICENSE](email_address-0.2.9/LICENSE) |
 | fancy-regex 0.14.0 | Runtime | [source](https://crates.io/api/v1/crates/fancy-regex/0.14.0/download) | [LICENSE](fancy-regex-0.14.0/LICENSE) |
 | fancy-regex 0.19.2 | Runtime | [source](https://crates.io/api/v1/crates/fancy-regex/0.19.2/download) | [LICENSE](fancy-regex-0.19.2/LICENSE) |
+| filedescriptor 0.8.3 | Runtime | [source](https://crates.io/api/v1/crates/filedescriptor/0.8.3/download) | [LICENSE.md](filedescriptor-0.8.3/LICENSE.md) |
 | fluent-uri 0.3.2 | Runtime | [source](https://crates.io/api/v1/crates/fluent-uri/0.3.2/download) | [LICENSE](fluent-uri-0.3.2/LICENSE) |
 | fluent-uri 0.4.1 | Runtime | [source](https://crates.io/api/v1/crates/fluent-uri/0.4.1/download) | [LICENSE](fluent-uri-0.4.1/LICENSE) |
 | generic-array 0.14.7 | Runtime | [source](https://crates.io/api/v1/crates/generic-array/0.14.7/download) | [LICENSE](generic-array-0.14.7/LICENSE) |
@@ -212,10 +220,12 @@ Embedded native code may have additional terms in the linked license files.
 | micromap 0.3.0 | Runtime | [source](https://crates.io/api/v1/crates/micromap/0.3.0/download) | [copyrights.yml](micromap-0.3.0/.github/workflows/copyrights.yml), [LICENSE.txt](micromap-0.3.0/LICENSE.txt) |
 | mio 1.2.3 | Runtime | [source](https://crates.io/api/v1/crates/mio/1.2.3/download) | [LICENSE](mio-1.2.3/LICENSE) |
 | multer 3.1.0 | Runtime | [source](https://crates.io/api/v1/crates/multer/3.1.0/download) | [LICENSE](multer-3.1.0/LICENSE) |
+| nix 0.28.0 | Runtime | [source](https://crates.io/api/v1/crates/nix/0.28.0/download) | [LICENSE](nix-0.28.0/LICENSE) |
 | nom 7.1.3 | Runtime | [source](https://crates.io/api/v1/crates/nom/7.1.3/download) | [LICENSE](nom-7.1.3/LICENSE) |
 | onig 6.5.3 | Runtime | [source](https://crates.io/api/v1/crates/onig/6.5.3/download) | [LICENSE.md](onig-6.5.3/LICENSE.md) |
 | onig_sys 69.9.3 | Runtime | [source](https://crates.io/api/v1/crates/onig_sys/69.9.3/download) | [LICENSE.md](onig_sys-69.9.3/LICENSE.md), [COPYING](onig_sys-69.9.3/oniguruma/COPYING) |
 | outref 0.5.2 | Runtime | [source](https://crates.io/api/v1/crates/outref/0.5.2/download) | [LICENSE](outref-0.5.2/LICENSE) |
+| portable-pty 0.9.0 | Runtime | [source](https://crates.io/api/v1/crates/portable-pty/0.9.0/download) | [LICENSE.md](portable-pty-0.9.0/LICENSE.md) |
 | pulldown-cmark 0.13.5 | Build/proc-macro only | [source](https://crates.io/api/v1/crates/pulldown-cmark/0.13.5/download) | [LICENSE](pulldown-cmark-0.13.5/LICENSE) |
 | ratatui 0.29.0 | Runtime | [source](https://crates.io/api/v1/crates/ratatui/0.29.0/download) | [LICENSE](ratatui-0.29.0/LICENSE) |
 | referencing 0.29.1 | Runtime | [source](https://crates.io/api/v1/crates/referencing/0.29.1/download) | [LICENSE](referencing-0.29.1/LICENSE) |
@@ -287,6 +297,7 @@ Embedded native code may have additional terms in the linked license files.
 | bitflags 2.13.2 | Runtime | [source](https://crates.io/api/v1/crates/bitflags/2.13.2/download) | [LICENSE-APACHE](bitflags-2.13.2/LICENSE-APACHE), [LICENSE-MIT](bitflags-2.13.2/LICENSE-MIT) |
 | blake2 0.10.6 | Runtime | [source](https://crates.io/api/v1/crates/blake2/0.10.6/download) | [LICENSE-APACHE](blake2-0.10.6/LICENSE-APACHE), [LICENSE-MIT](blake2-0.10.6/LICENSE-MIT) |
 | block-buffer 0.10.4 | Runtime | [source](https://crates.io/api/v1/crates/block-buffer/0.10.4/download) | [LICENSE-APACHE](block-buffer-0.10.4/LICENSE-APACHE), [LICENSE-MIT](block-buffer-0.10.4/LICENSE-MIT) |
+| bstr 1.14.0 | Runtime | [source](https://crates.io/api/v1/crates/bstr/1.14.0/download) | [COPYING](bstr-1.14.0/COPYING), [LICENSE-APACHE](bstr-1.14.0/LICENSE-APACHE), [LICENSE-MIT](bstr-1.14.0/LICENSE-MIT) |
 | cc 1.6.0 | Build/proc-macro only | [source](https://crates.io/api/v1/crates/cc/1.6.0/download) | [LICENSE-APACHE](cc-1.6.0/LICENSE-APACHE), [LICENSE-MIT](cc-1.6.0/LICENSE-MIT) |
 | cfg-if 1.0.5 | Runtime | [source](https://crates.io/api/v1/crates/cfg-if/1.0.5/download) | [LICENSE-APACHE](cfg-if-1.0.5/LICENSE-APACHE), [LICENSE-MIT](cfg-if-1.0.5/LICENSE-MIT) |
 | clap 4.6.7 | Runtime | [source](https://crates.io/api/v1/crates/clap/4.6.7/download) | [LICENSE-APACHE](clap-4.6.7/LICENSE-APACHE), [LICENSE-MIT](clap-4.6.7/LICENSE-MIT) |
@@ -470,11 +481,13 @@ Embedded native code may have additional terms in the linked license files.
 | --- | --- | --- | --- |
 | base64 0.13.1 | Runtime | [source](https://crates.io/api/v1/crates/base64/0.13.1/download) | [LICENSE-APACHE](base64-0.13.1/LICENSE-APACHE), [LICENSE-MIT](base64-0.13.1/LICENSE-MIT) |
 | core_detect 1.0.0 | Runtime | [source](https://crates.io/api/v1/crates/core_detect/1.0.0/download) | [LICENSE-APACHE](core_detect-1.0.0/LICENSE-APACHE), [LICENSE-MIT](core_detect-1.0.0/LICENSE-MIT) |
+| downcast-rs 1.2.1 | Runtime | [source](https://crates.io/api/v1/crates/downcast-rs/1.2.1/download) | [LICENSE-APACHE](downcast-rs-1.2.1/LICENSE-APACHE), [LICENSE-MIT](downcast-rs-1.2.1/LICENSE-MIT) |
 | gcd 2.3.0 | Runtime | [source](https://crates.io/api/v1/crates/gcd/2.3.0/download) | [LICENSE-APACHE](gcd-2.3.0/LICENSE-APACHE), [LICENSE-MIT](gcd-2.3.0/LICENSE-MIT) |
 | ident_case 1.0.1 | Build/proc-macro only | [source](https://crates.io/api/v1/crates/ident_case/1.0.1/download) | [LICENSE](ident_case-1.0.1/LICENSE) |
 | minimal-lexical 0.2.1 | Runtime | [source](https://crates.io/api/v1/crates/minimal-lexical/0.2.1/download) | [LICENSE-APACHE](minimal-lexical-0.2.1/LICENSE-APACHE), [LICENSE-MIT](minimal-lexical-0.2.1/LICENSE-MIT), [LICENSE.md](minimal-lexical-0.2.1/LICENSE.md) |
 | num-cmp 0.1.0 | Runtime | [source](https://crates.io/api/v1/crates/num-cmp/0.1.0/download) | [LICENSE.txt](num-cmp-0.1.0/LICENSE.txt) |
 | quick-error 2.0.1 | Runtime | [source](https://crates.io/api/v1/crates/quick-error/2.0.1/download) | [LICENSE-APACHE](quick-error-2.0.1/LICENSE-APACHE), [LICENSE-MIT](quick-error-2.0.1/LICENSE-MIT) |
+| shell-words 1.1.1 | Runtime | [source](https://crates.io/api/v1/crates/shell-words/1.1.1/download) | [LICENSE-APACHE](shell-words-1.1.1/LICENSE-APACHE), [LICENSE-MIT](shell-words-1.1.1/LICENSE-MIT) |
 | socks 0.3.4 | Runtime | [source](https://crates.io/api/v1/crates/socks/0.3.4/download) | [LICENSE-APACHE](socks-0.3.4/LICENSE-APACHE), [LICENSE-MIT](socks-0.3.4/LICENSE-MIT) |
 | unicode-normalization-alignments 0.1.12 | Runtime | [source](https://crates.io/api/v1/crates/unicode-normalization-alignments/0.1.12/download) | [COPYRIGHT](unicode-normalization-alignments-0.1.12/COPYRIGHT), [LICENSE-APACHE](unicode-normalization-alignments-0.1.12/LICENSE-APACHE), [LICENSE-MIT](unicode-normalization-alignments-0.1.12/LICENSE-MIT) |
 | version_check 0.9.5 | Build/proc-macro only | [source](https://crates.io/api/v1/crates/version_check/0.9.5/download) | [LICENSE-APACHE](version_check-0.9.5/LICENSE-APACHE), [LICENSE-MIT](version_check-0.9.5/LICENSE-MIT) |
@@ -516,9 +529,18 @@ Embedded native code may have additional terms in the linked license files.
 | aho-corasick 1.1.5 | Runtime | [source](https://crates.io/api/v1/crates/aho-corasick/1.1.5/download) | [COPYING](aho-corasick-1.1.5/COPYING), [LICENSE-MIT](aho-corasick-1.1.5/LICENSE-MIT) |
 | byteorder 1.5.0 | Runtime | [source](https://crates.io/api/v1/crates/byteorder/1.5.0/download) | [COPYING](byteorder-1.5.0/COPYING), [LICENSE-MIT](byteorder-1.5.0/LICENSE-MIT) |
 | byteorder-lite 0.1.0 | Runtime | [source](https://crates.io/api/v1/crates/byteorder-lite/0.1.0/download) | [LICENSE-MIT](byteorder-lite-0.1.0/LICENSE-MIT) |
+| globset 0.4.22 | Runtime | [source](https://crates.io/api/v1/crates/globset/0.4.22/download) | [COPYING](globset-0.4.22/COPYING), [LICENSE-MIT](globset-0.4.22/LICENSE-MIT) |
+| ignore 0.4.35 | Runtime | [source](https://crates.io/api/v1/crates/ignore/0.4.35/download) | [COPYING](ignore-0.4.35/COPYING), [LICENSE-MIT](ignore-0.4.35/LICENSE-MIT) |
 | memchr 2.8.3 | Runtime | [source](https://crates.io/api/v1/crates/memchr/2.8.3/download) | [COPYING](memchr-2.8.3/COPYING), [LICENSE-MIT](memchr-2.8.3/LICENSE-MIT) |
 | turbojpeg 1.5.1 | Runtime | [source](https://crates.io/api/v1/crates/turbojpeg/1.5.1/download) | [LICENSE](turbojpeg-1.5.1/LICENSE) |
 | turbojpeg-sys 1.2.0 | Runtime | [source](https://crates.io/api/v1/crates/turbojpeg-sys/1.2.0/download) | [LICENSE.md](turbojpeg-sys-1.2.0/libjpeg-turbo/LICENSE.md), [README.ijg](turbojpeg-sys-1.2.0/libjpeg-turbo/README.ijg), [License.rtf](turbojpeg-sys-1.2.0/libjpeg-turbo/release/License.rtf), [LICENSE](turbojpeg-sys-1.2.0/upstream/LICENSE) |
+
+## Unlicense/MIT
+
+| Package | Role | Source | License texts |
+| --- | --- | --- | --- |
+| same-file 1.0.6 | Runtime | [source](https://crates.io/api/v1/crates/same-file/1.0.6/download) | [COPYING](same-file-1.0.6/COPYING), [LICENSE-MIT](same-file-1.0.6/LICENSE-MIT) |
+| walkdir 2.5.1 | Runtime | [source](https://crates.io/api/v1/crates/walkdir/2.5.1/download) | [COPYING](walkdir-2.5.1/COPYING), [LICENSE-MIT](walkdir-2.5.1/LICENSE-MIT) |
 
 ## Zlib
 

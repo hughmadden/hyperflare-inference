@@ -62,6 +62,16 @@ See `flare-cli/src/cli.rs` for the full `flare` subcommand and flag grammar:
 
 - Serving & diagnostics: `run`, `download`, `inspect`, `doctor`, `parallax`
   (alias `worker`).
+- Coding agent (Linux only; non-Linux platforms reject it): `code` (interactive
+  TUI) and `code exec` (single non-interactive turn). Requires unprivileged
+  user namespaces and `overlayfs`. Accepts `--url`, `--api-key`,
+  `--allow-unsafe`, `--no-agents-md`, `--repo`, `--resume`, and on `exec`
+  `--json`, `--output-schema`, `--output-lark`. Inherits `[server]` connection
+  defaults (`host`, `port`, `api_key`, `api_key_file`) from
+  `~/.config/flare/config.toml` or `--config` through the shared Flare
+  configuration loader, stores interactive TUI preferences in
+  `~/.config/flare-code/config.toml`, and persists per-repository session
+  transcripts in `~/.local/share/flare-code/sessions/`.
 - Trust & model cache: `trust revoke`, `models` (`list`, `inspect`, `download`
   aliasing `flare download`, `downloads`, `select`, `remove`, `gc`);
   `--core-cache` accepts aliases `--model-cache` and `--package-cache`.

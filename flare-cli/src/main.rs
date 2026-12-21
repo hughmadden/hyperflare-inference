@@ -85,6 +85,14 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         println!("{}", serde_json::to_string(&plan)?);
         return Ok(std::process::ExitCode::SUCCESS);
     }
+    if let cli::Command::Code { args } = &mut parsed.command
+        && let Some(override_path) = extract_code_config_override(args)?
+    {
+        if parsed.config.is_some() {
+            return Err("`--config` was passed both before and after `code`".into());
+        }
+        parsed.config = Some(override_path);
+    }
     let home = environment::home_directory()?;
     let config_path = parsed
         .config
@@ -132,6 +140,28 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         }
         cli::Command::DeviceCapabilities { .. } => {
             return Err("device-capabilities must be dispatched before config load".into());
+        }
+        cli::Command::Code { args } => {
+            #[cfg(target_os = "linux")]
+            {
+                let (server_url, api_key) = resolve_code_server_defaults(&configuration, &home)?;
+                return Ok(flare_code::cli::run_for_flare_cli(
+                    flare_code::cli::CliServerDefaults {
+                        server_url,
+                        api_key,
+                        home_dir: Some(home),
+                    },
+                    &args,
+                ));
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = args;
+                return Err(
+                    "`flare code` requires Linux with unprivileged user namespaces (overlayfs)"
+                        .into(),
+                );
+            }
         }
         #[cfg(unix)]
         cli::Command::CheckpointTransport { socket } => {
@@ -1250,6 +1280,68 @@ unsafe extern "system" fn stop_console(event: u32) -> i32 {
     }
 }
 
+fn extract_code_config_override(
+    args: &mut Vec<std::ffi::OsString>,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let mut found: Option<std::path::PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "--config" {
+            if i + 1 >= args.len() {
+                return Err("`--config` requires a path argument".into());
+            }
+            let path = std::path::PathBuf::from(args.remove(i + 1));
+            args.remove(i);
+            if found.is_some() {
+                return Err("`--config` may only be specified once".into());
+            }
+            found = Some(path);
+            continue;
+        }
+        if let Some(value) = args[i]
+            .to_str()
+            .and_then(|raw| raw.strip_prefix("--config="))
+            .map(std::path::PathBuf::from)
+        {
+            if value.as_os_str().is_empty() {
+                return Err("`--config` requires a non-empty path argument".into());
+            }
+            args.remove(i);
+            if found.is_some() {
+                return Err("`--config` may only be specified once".into());
+            }
+            found = Some(value);
+            continue;
+        }
+        i += 1;
+    }
+    Ok(found)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn resolve_code_server_defaults(
+    configuration: &config::Configuration,
+    home: &std::path::Path,
+) -> Result<(Option<String>, Option<String>), Box<dyn std::error::Error>> {
+    let server_url = configuration.server.port.map(|port| {
+        let host = match configuration.server.host {
+            Some(std::net::IpAddr::V4(v4)) if !v4.is_unspecified() => v4.to_string(),
+            Some(std::net::IpAddr::V6(v6)) if !v6.is_unspecified() => format!("[{v6}]"),
+            _ => "127.0.0.1".to_owned(),
+        };
+        format!("http://{host}:{port}")
+    });
+    let raw_key = configuration
+        .api_key_with_home(None, Some(home))
+        .map_err(|error| error.to_string())?;
+    let api_key = (!raw_key.trim().is_empty()).then_some(raw_key);
+    Ok((server_url, api_key))
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -1753,5 +1845,51 @@ mod tests {
             nvlink_pairs: Vec::new(),
         };
         assert!(super::resolve_core_gpus(Some(&too_few), Some(cand), None, 2).is_err());
+    }
+
+    #[test]
+    fn code_config_defaults_use_shared_configuration_loader_and_fail_fast() {
+        let home = tempfile::tempdir().unwrap();
+        let key_path = home.path().join("api.key");
+        std::fs::write(&key_path, "secret-from-file\n").unwrap();
+
+        let cfg = crate::config::Configuration::parse(&format!(
+            "[server]\nhost = \"0.0.0.0\"\nport = 8123\napi_key_file = \"{}\"\n",
+            key_path.display()
+        ))
+        .unwrap();
+        let (url, key) = super::resolve_code_server_defaults(&cfg, home.path()).unwrap();
+        assert_eq!(url.as_deref(), Some("http://127.0.0.1:8123"));
+        assert_eq!(key.as_deref(), Some("secret-from-file"));
+
+        // Unreadable api_key_file must fail fast instead of silently returning None.
+        let bad_cfg = crate::config::Configuration::parse(
+            "[server]\nport = 8123\napi_key_file = \"/nonexistent/flare-code-missing.key\"\n",
+        )
+        .unwrap();
+        assert!(super::resolve_code_server_defaults(&bad_cfg, home.path()).is_err());
+
+        // Trailing `--config` after `code` is extracted cleanly without touching args after `--`.
+        let mut args = vec![
+            std::ffi::OsString::from("exec"),
+            std::ffi::OsString::from("--config"),
+            std::ffi::OsString::from("/tmp/custom.toml"),
+            std::ffi::OsString::from("--"),
+            std::ffi::OsString::from("--config"),
+            std::ffi::OsString::from("literal"),
+        ];
+        assert_eq!(
+            super::extract_code_config_override(&mut args).unwrap(),
+            Some(std::path::PathBuf::from("/tmp/custom.toml"))
+        );
+        assert_eq!(
+            args,
+            vec![
+                std::ffi::OsString::from("exec"),
+                std::ffi::OsString::from("--"),
+                std::ffi::OsString::from("--config"),
+                std::ffi::OsString::from("literal"),
+            ]
+        );
     }
 }

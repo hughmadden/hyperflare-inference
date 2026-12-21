@@ -41,6 +41,14 @@ List, inspect, and manage locally prepared models.
 Monitor live expert-movement and persistent-worker telemetry from a serving
 instance. Alias:
 .BR worker .
+.TP
+.B code
+Launch the built-in Linux coding agent interactive TUI (or run a single
+non-interactive turn via
+.BR "flare code exec" )
+against a local or mDNS-discovered Flare server supporting
+\fIflare.continuations.v1\fR. Requires Linux with unprivileged user namespaces
+and overlayfs.
 .SH OPTIONS
 .TP
 .B \-\-help

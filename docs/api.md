@@ -25,6 +25,7 @@ Clients execute tools and return results in subsequent turns.
 | `DELETE /v1/videos/{id}` | Active or completed video ID | Cancels in-flight job and removes stored record/MP4 (`video.deleted`) |
 | `POST /v1/audio/speech` | Text `input`, registered `voice` (ID or name) or inline `ref_audio`, optional `language`, `instructions`, `ref_text`, `response_format` (`wav`, `pcm`, `flac`), `stream`, `stream_format` (`audio`, `sse`), sampling parameters, `core_parameters` | Buffered or streamed WAV/PCM/FLAC audio or SSE `speech.audio.delta` / `speech.audio.done` events |
 | `GET /v1/audio/voices` / `POST /v1/audio/voices` / `DELETE /v1/audio/voices/{id}` | Registered reference voice listing, multipart reference WAV upload (`name`, `audio` or `audio_sample`, optional `ref_text`), or voice deletion by ID or name | Speech capability metadata plus stored `audio.voice` records (`audio.voice.deleted` on delete) |
+| `flare.continuations.v1.ContinuationService` (HTTP/2 gRPC on the same port) | Turn-boundary continuation CRUD, streaming zero-decode `Append`, bidirectional single-branch `Session` (`StartTurn`, `CancelTurn`) | Capability negotiation, in-memory turn continuations, and streamed turn events (see [transactional-continuations.md](transactional-continuations.md)) |
 
 ## Tokenization
 
@@ -446,7 +447,7 @@ default, desktop client only when `[server] advertise = true`; peer ranks and
 
 | Bind address | Advertised addresses |
 | --- | --- |
-| Loopback (`127.0.0.1`, `::1`) | None |
+| Loopback (`127.0.0.1`, `::1`) | That loopback address strictly on the loopback interface (same-machine discovery only; never announced on LAN interfaces) |
 | `0.0.0.0` | IPv4 addresses of up, non-loopback, non-point-to-point interfaces |
 | `::` | Non-link-local (`fe80::/10` excluded) IPv6, plus IPv4 when dual-stack (Linux unless `bindv6only=1`; never Windows) |
 | Specific address | That address on its owning interface |
@@ -1129,3 +1130,14 @@ generated read tokens (`input_tokens_details.cached_tokens`,
 text spelling control tokens tokenizes as ordinary text, and every label is
 verified against the rendered prompt suffix to encode as one additional
 non-special token.
+
+## Transactional continuations (HTTP/2 gRPC)
+
+Helios multiplexes `flare.continuations.v1.ContinuationService`
+([helios/proto/continuations.proto](../helios/proto/continuations.proto)) onto
+the serving listener port alongside HTTP/1.1 routes, using the same Bearer
+authentication middleware (returning gRPC `UNAUTHENTICATED` on invalid or
+missing credentials) and advertising `"continuations-grpc"` in mDNS discovery.
+See [transactional-continuations.md](transactional-continuations.md) for the
+service contract, zero-decode `Append` anchoring, and `flare-code` client
+behavior.

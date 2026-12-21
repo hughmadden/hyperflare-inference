@@ -494,9 +494,15 @@ dependencies without rerunning selection. Cancellation stops selection
 immediately while pinning pages and slots through the last submitted fence.
 
 The transport has two frame slots. Ordinary decode and complete speculative
-rounds can fill both. While any decoder, resuming request, or terminal cleanup
-has a positive age price, every `PREFILL` chunk requires an empty queue and
-blocks following work until completion. A queued decode projects delivery at
+rounds can fill both. While any decoder, resuming request, or non-`prefill_only`
+terminal cleanup has a positive age price, every `PREFILL` chunk requires an
+empty queue and blocks following work until completion. `prefill_only` requests
+(`max_new_tokens == 0`, `!prompt_logprobs`) suppress sampling, transition
+directly from prompt completion or full-prompt `RESTORE` into `Finishing` (after
+any prompt-end `SNAPSHOT`), carry zero age and delivery-log prices, are excluded
+from `awaiting_first_token` / TTFT forcing and terminal-cleanup age pricing, and
+promote a fully cached prompt checkpoint to `Anchor` on admission. A queued
+decode projects delivery at
 its expected finish, so its projected age can be zero before it publishes
 output. If prefill wins at that projected time, the scheduler drains and
 replans using observed service rather than committing the chunk behind the
