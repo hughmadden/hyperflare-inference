@@ -376,3 +376,9 @@
     programmatic edge annotations, compare token ids against the same model
     exported without the option, and record the nsys same-stream overlap. Close
     when the overlap is above the run-to-run noise and the token ids match.
+
+[ ] Diagnose why batched `AsyncTransfer` H2D copies (`cuMemcpyBatchAsync_v2` in
+    `helios/src/async_transfer/worker.rs`) hang on Windows, fix the underlying
+    WDDM or registration hazard, and re-enable Windows batching once qualified
+    on live Windows serving workloads without hangs. Close when Windows
+    `AsyncTransfer` H2D batching is re-enabled and verified on Windows hardware.

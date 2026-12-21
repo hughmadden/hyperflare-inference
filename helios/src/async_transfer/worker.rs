@@ -721,14 +721,17 @@ impl AsyncTransferRuntime {
                     // `copy_stream` at `CUDA_ERROR_NOT_READY`, while `TransferScheduler` already
                     // yields background H2D whenever `dem_dma_inflight() > 0`.
                     make_stream(&mut copy_stream, true)?;
-                    // R580 can fault on batched copies into VMM on a Green Context stream.
-                    // Require a confirmed non-green stream while its owning context is current.
-                    cuda.memcpy_batch = cuda.memcpy_batch.filter(|_| {
-                        let mut green = null_mut();
-                        driver.stream_get_green_ctx.is_some_and(|query| {
-                            query(copy_stream, &mut green) == 0 && green.is_null()
-                        })
-                    });
+                    // Batched H2D copies via `cuMemcpyBatchAsync_v2` are disabled on Windows,
+                    // where the `AsyncTransfer` copy stream can hang. Elsewhere, R580 can fault
+                    // on batched copies into VMM on a Green Context stream, so require a
+                    // confirmed non-green stream while its owning context is current.
+                    cuda.memcpy_batch =
+                        select_h2d_memcpy_batch(cuda.memcpy_batch, cfg!(windows), || {
+                            let mut green = null_mut();
+                            driver.stream_get_green_ctx.is_some_and(|query| {
+                                query(copy_stream, &mut green) == 0 && green.is_null()
+                            })
+                        });
                     make_stream(&mut d2h_stream, false)
                 });
             if res.is_err() {
@@ -1269,6 +1272,19 @@ impl WorkerCudaOps {
             memcpy_batch: driver.memcpy_batch,
         }
     }
+}
+
+/// Disable batched `AsyncTransfer` H2D copies on Windows and require a confirmed non-green stream
+/// elsewhere.
+fn select_h2d_memcpy_batch(
+    driver_memcpy_batch: Option<MemcpyBatch>,
+    windows: bool,
+    is_non_green_stream: impl FnOnce() -> bool,
+) -> Option<MemcpyBatch> {
+    if windows {
+        return None;
+    }
+    driver_memcpy_batch.filter(|_| is_non_green_stream())
 }
 
 struct WorkerThreadArgs {
@@ -5367,6 +5383,123 @@ mod unit_tests {
                 rig.dev_comp(2) & crate::async_transfer::ring::COMPLETION_ERROR_BIT,
                 0
             );
+        }
+
+        #[test]
+        fn select_h2d_memcpy_batch_disables_batching_on_windows() {
+            let mut queried = false;
+            assert!(
+                select_h2d_memcpy_batch(Some(fake_memcpy_batch), true, || {
+                    queried = true;
+                    true
+                })
+                .is_none()
+            );
+            assert!(
+                !queried,
+                "Windows must disable H2D batching without probing the stream"
+            );
+
+            assert!(
+                select_h2d_memcpy_batch(Some(fake_memcpy_batch), false, || true).is_some()
+            );
+            assert!(
+                select_h2d_memcpy_batch(Some(fake_memcpy_batch), false, || false).is_none()
+            );
+            assert!(
+                select_h2d_memcpy_batch(None, false, || {
+                    queried = true;
+                    true
+                })
+                .is_none()
+            );
+            assert!(!queried);
+
+            // Confirm worker_main executes staged H2D transfers via individual copies when
+            // select_h2d_memcpy_batch disables batching on Windows.
+            let mut rig = TestRig::new(64, 16);
+            for i in 0..6usize {
+                let base = i * 4096;
+                rig.host_pool[base..base + 4096].fill((0x30 + i) as u8);
+                rig.push_cmd(TransferCommand {
+                    opcode: Opcode::HostToDev as u32,
+                    priority: Priority::Demand as u32,
+                    extent_id: 0,
+                    completion_slot: i as u32,
+                    host_offset: (i * 4096) as u64,
+                    device_offset: (i * 4096) as u64,
+                    nbytes: 4096,
+                    epoch: 0,
+                    signal_value: 500 + i as u64,
+                    _reserved: 0,
+                });
+            }
+            let mut ops = fake_cuda_ops();
+            ops.memcpy_batch = select_h2d_memcpy_batch(Some(fake_memcpy_batch), true, || true);
+            let stream_ptr = (&*rig.cuda_state as *const FakeCudaState) as usize;
+            let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+            let cfg = ChannelConfig {
+                name: "windows-no-batch".into(),
+                rank: 0,
+                device_pool_base: rig.dev_pool.as_ptr() as u64,
+                device_pool_bytes: rig.dev_pool.len() as u64,
+                host_pool_bytes: rig.host_pool.len() as u64,
+                control_address: rig.control_addr(),
+                control_bytes: required_control_bytes(rig.ring_capacity, rig.completion_slots)
+                    .unwrap() as usize,
+                device_completions_base: rig.dev_comp.as_ptr() as u64,
+                completion_slots: rig.completion_slots,
+                ring_capacity: rig.ring_capacity,
+                alignment: 4096,
+                extents: vec![ExtentEntry {
+                    file_index: 0,
+                    offset: 0,
+                    nbytes: 4096,
+                }],
+            };
+            let args = WorkerThreadArgs {
+                config: cfg,
+                cuda: ops,
+                driver: None,
+                context: 1,
+                copy_stream: stream_ptr,
+                d2h_stream: stream_ptr,
+                host_pool_ptr: rig.host_pool.as_ptr() as usize,
+                host_pool_len: rig.host_pool.len(),
+                bounce_pool_ptr: rig.bounce_pool.as_ptr() as usize,
+                bounce_pool_len: rig.bounce_pool.len(),
+                bounce_slot_bytes: 4096,
+                bounce_slots: 4,
+                use_write_value64: true,
+                drain_mode: rig.drain_mode.clone(),
+                atomic_state: rig.atomic_state.clone(),
+                fatal_error: rig.fatal_error.clone(),
+                io_backend: Box::new(ScriptedIoBackend::new()),
+                ready_tx,
+            };
+            let handle = thread::spawn(move || worker_main(args));
+            ready_rx.recv().unwrap().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while (0..6u32).any(|s| rig.dev_comp(s) < 500 + u64::from(s))
+                && Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_micros(50));
+            }
+            rig.drain_mode.store(DRAIN_STOP, Ordering::Release);
+            let exit = handle.join().unwrap();
+            assert!(matches!(exit, WorkerExit::Drained(true, _)));
+            for i in 0..6usize {
+                assert_eq!(rig.dev_comp(i as u32), 500 + i as u64);
+                assert_eq!(rig.host_comp(i as u32), 500 + i as u64);
+                let base = i * 4096;
+                assert!(rig.dev_pool[base..base + 4096].iter().all(|&b| b == (0x30 + i) as u8));
+            }
+            assert_eq!(rig.cuda_state.batch_calls.load(Ordering::Acquire), 0);
+            assert_eq!(
+                rig.cuda_state.single_upload_calls.load(Ordering::Acquire),
+                6
+            );
+            assert_eq!(rig.cuda_state.event_record_calls.load(Ordering::Acquire), 6);
         }
     }
 }

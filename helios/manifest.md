@@ -206,10 +206,12 @@ D2H transfers. Linux uses a 128-entry `io_uring` submission ring per channel.
 The worker reserves 18 CUDA events so that every in-flight transfer can use
 its own event even when a batch falls back to individual copies.
 
-While the channel's CUDA context is current, the worker queries
+On Windows, `AsyncTransfer` H2D batching is disabled and the worker always
+submits individual `cuMemcpyHtoDAsync_v2` copies. On non-Windows hosts, while
+the channel's CUDA context is current, the worker queries
 `cuStreamGetGreenCtx` on the H2D stream immediately after creation. Only a
 successful query returning a null Green Context handle permits batching.
-Green Context streams, missing entry points and query failures use individual
+Green Context streams, missing entry points, and query failures use individual
 copies. R580 drivers can fault inside `cuMemcpyBatchAsync_v2` when copying
 from a mapped host alias into a `cuMemMap` VMM range on a Green Context stream.
 
