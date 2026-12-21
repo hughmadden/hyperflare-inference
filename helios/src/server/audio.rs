@@ -212,10 +212,10 @@ impl VoiceStore {
 
     fn read_metadata_by_id(&self, id: &str) -> Result<Option<VoiceRecord>> {
         let meta_path = self.meta_path(id);
-        let meta_bytes = match fs::read(&meta_path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(Error::from(format!("failed to read voice metadata: {e}"))),
+        let Some(meta_bytes) = read_optional_file(&meta_path)
+            .map_err(|e| Error::from(format!("failed to read voice metadata: {e}")))?
+        else {
+            return Ok(None);
         };
         let record: VoiceRecord = serde_json::from_slice(&meta_bytes)
             .map_err(|e| Error::from(format!("corrupt voice metadata: {e}")))?;
@@ -227,10 +227,10 @@ impl VoiceStore {
 
     fn load_audio_by_id(&self, id: &str) -> Result<Option<PreparedAudioInput>> {
         let wav_path = self.wav_path(id);
-        let wav_bytes = match fs::read(&wav_path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(Error::from(format!("failed to read voice audio: {e}"))),
+        let Some(wav_bytes) = read_optional_file(&wav_path)
+            .map_err(|e| Error::from(format!("failed to read voice audio: {e}")))?
+        else {
+            return Ok(None);
         };
         let decoded = tinymp4::decode_wav(&wav_bytes)
             .map_err(|e| Error::from(format!("corrupt stored voice WAV: {e}")))?;
@@ -372,7 +372,7 @@ impl VoiceStore {
             .map_err(|e| Error::from(format!("failed to serialize voice metadata: {e}")))?;
         atomic_write(&wav_path, &wav_bytes)?;
         if let Err(error) = atomic_write(&meta_path, &meta_bytes) {
-            let _ = fs::remove_file(&wav_path);
+            remove_voice_file(&wav_path);
             return Err(error);
         }
         {
@@ -436,8 +436,13 @@ impl VoiceStore {
         if !meta_path.is_file() && !wav_path.is_file() {
             return Ok(None);
         }
-        let _ = fs::remove_file(&meta_path);
-        let _ = fs::remove_file(&wav_path);
+        {
+            let mut index = self.name_index.lock().unwrap_or_else(|e| e.into_inner());
+            index.generation = index.generation.wrapping_add(1);
+            index.name_to_id.retain(|_, id| id != &target_id);
+        }
+        remove_voice_file(&meta_path);
+        remove_voice_file(&wav_path);
         {
             let mut index = self.name_index.lock().unwrap_or_else(|e| e.into_inner());
             index.generation = index.generation.wrapping_add(1);
@@ -458,6 +463,60 @@ impl VoiceStore {
         }
         out
     }
+}
+
+fn read_optional_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        #[cfg(windows)]
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            // Windows reports `STATUS_DELETE_PENDING` as `ERROR_ACCESS_DENIED`
+            // (os error 5) when an unlink handle is still closing. Retry
+            // briefly so a concurrent external delete settles to `NotFound`
+            // while persistent ACL denials still surface as errors.
+            for attempt in 0..7 {
+                if attempt == 0 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(1 << (attempt - 1)));
+                }
+                match fs::read(path) {
+                    Ok(bytes) => return Ok(Some(bytes)),
+                    Err(retry) if retry.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    Err(retry) if retry.kind() == io::ErrorKind::PermissionDenied => continue,
+                    Err(retry) => return Err(retry),
+                }
+            }
+            Err(e)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn remove_voice_file(path: &Path) {
+    #[cfg(windows)]
+    {
+        // Rename the live path to an unindexed `.del` tombstone before
+        // unlinking so concurrent readers never observe Windows
+        // `STATUS_DELETE_PENDING` (`os error 5`) on `<id>.json` or `<id>.wav`.
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("voice");
+        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tombstone = parent.join(format!(".{file_name}.{}.{seq}.del", std::process::id()));
+        match fs::rename(path, &tombstone) {
+            Ok(()) => {
+                let _ = fs::remove_file(&tombstone);
+                return;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+            Err(_) => {}
+        }
+    }
+    let _ = fs::remove_file(path);
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {

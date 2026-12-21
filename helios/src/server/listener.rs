@@ -22,7 +22,101 @@ use tokio::{
 
 #[cfg(test)]
 const DEFAULT_MAX_CONNECTIONS: usize = 256;
+
+/// Bounds how long a socket write or shutdown may remain `Poll::Pending`
+/// without making forward progress before aborting the connection.
 pub(super) const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[cfg(target_os = "linux")]
+const TCP_KEEPALIVE_IDLE_SECS: libc::c_int = 30;
+#[cfg(target_os = "linux")]
+const TCP_KEEPALIVE_INTERVAL_SECS: libc::c_int = 10;
+#[cfg(target_os = "linux")]
+const TCP_KEEPALIVE_PROBES: libc::c_int = 3;
+
+#[cfg(unix)]
+fn set_sockopt<T>(
+    fd: libc::c_int,
+    level: libc::c_int,
+    name: libc::c_int,
+    value: T,
+) -> io::Result<()> {
+    // SAFETY: `fd` is an open socket descriptor and `value` has the exact C
+    // option type and size expected by `setsockopt` for `(level, name)`.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            name,
+            std::ptr::from_ref(&value).cast(),
+            size_of::<T>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn configure_tcp_timeouts(stream: &TcpStream, write_timeout: Duration) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = stream.as_raw_fd();
+        let mut first_error = None;
+        let mut apply = |result: io::Result<()>| {
+            if let Err(error) = result {
+                first_error.get_or_insert(error);
+            }
+        };
+        apply(set_sockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_KEEPALIVE,
+            1 as libc::c_int,
+        ));
+        #[cfg(target_os = "linux")]
+        {
+            apply(set_sockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPIDLE,
+                TCP_KEEPALIVE_IDLE_SECS,
+            ));
+            apply(set_sockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPINTVL,
+                TCP_KEEPALIVE_INTERVAL_SECS,
+            ));
+            apply(set_sockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPCNT,
+                TCP_KEEPALIVE_PROBES,
+            ));
+            // Zero disables `TCP_USER_TIMEOUT`; clamp sub-millisecond durations to 1 ms.
+            let timeout_ms = write_timeout.as_millis().clamp(1, u32::MAX as u128) as libc::c_uint;
+            apply(set_sockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT,
+                timeout_ms,
+            ));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = write_timeout;
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (stream, write_timeout);
+    }
+    Ok(())
+}
 
 pub(super) struct TrackedStream {
     inner: TcpStream,
@@ -38,6 +132,12 @@ impl TrackedStream {
     #[cfg(test)]
     pub(super) fn nodelay(&self) -> io::Result<bool> {
         self.inner.nodelay()
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn raw_fd(&self) -> libc::c_int {
+        use std::os::fd::AsRawFd;
+        self.inner.as_raw_fd()
     }
 
     fn write_timeout_error() -> io::Error {
@@ -191,6 +291,13 @@ impl Listener for HttpListener {
             let (stream, peer) = Listener::accept(&mut self.listener).await;
             match stream.set_nodelay(true) {
                 Ok(()) => {
+                    if let Err(error) = configure_tcp_timeouts(&stream, self.write_timeout)
+                        && self.log_to_stderr
+                    {
+                        eprintln!(
+                            "warning: HTTP connection from {peer}: cannot configure TCP timeouts: {error}"
+                        );
+                    }
                     return (
                         TrackedStream {
                             inner: stream,
@@ -234,6 +341,29 @@ mod tests {
     use std::convert::Infallible;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[cfg(unix)]
+    fn get_sockopt<T: Default>(fd: libc::c_int, level: libc::c_int, name: libc::c_int) -> T {
+        let mut value = T::default();
+        let mut len = size_of::<T>() as libc::socklen_t;
+        // SAFETY: `fd` is an open socket descriptor and `value` matches `(level, name)`.
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                level,
+                name,
+                std::ptr::from_mut(&mut value).cast(),
+                &mut len,
+            )
+        };
+        assert_eq!(
+            rc,
+            0,
+            "getsockopt({level}, {name}) failed: {}",
+            io::Error::last_os_error()
+        );
+        value
+    }
+
     #[tokio::test]
     async fn every_accepted_socket_disables_nagle() {
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -252,6 +382,32 @@ mod tests {
         })
         .await
         .expect("loopback socket acceptance timed out");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn accepted_socket_configures_keepalive_and_linux_user_timeout() {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let mut listener =
+            HttpListener::with_limits(tcp, false, 4).with_write_timeout(Duration::from_secs(45));
+        let _client = TcpStream::connect(address).await.unwrap();
+        let (accepted, _) = listener.accept().await;
+        let fd = accepted.raw_fd();
+        let keepalive: libc::c_int = get_sockopt(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE);
+        assert_ne!(keepalive, 0, "SO_KEEPALIVE must be enabled");
+        #[cfg(target_os = "linux")]
+        {
+            let idle: libc::c_int = get_sockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE);
+            let interval: libc::c_int = get_sockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL);
+            let probes: libc::c_int = get_sockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT);
+            let user_timeout: libc::c_uint =
+                get_sockopt(fd, libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT);
+            assert_eq!(idle, TCP_KEEPALIVE_IDLE_SECS);
+            assert_eq!(interval, TCP_KEEPALIVE_INTERVAL_SECS);
+            assert_eq!(probes, TCP_KEEPALIVE_PROBES);
+            assert_eq!(user_timeout, 45_000);
+        }
     }
 
     #[tokio::test]

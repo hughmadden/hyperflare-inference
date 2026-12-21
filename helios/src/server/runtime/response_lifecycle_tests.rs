@@ -408,3 +408,291 @@ async fn terminal_stream_frames_retain_http_admission_after_native_retirement() 
         }
     }
 }
+
+fn large_token_fixture() -> (Fixture, u32) {
+    let chunk = "x".repeat(1024);
+    let mut fixture = Fixture::with_template(
+        b"{% mark %}{{ messages[0].content }}",
+        &["<eos>"],
+        &[chunk.as_str()],
+    );
+    fixture.config.prepared_sequence_tokens = 16_384;
+    fixture.config.limits.max_sequence_tokens = 16_384;
+    fixture.config.max_new_tokens = 8_192;
+    let token = fixture.frontend.tokenizer().token_to_id(&chunk).unwrap();
+    (fixture, token)
+}
+
+#[tokio::test]
+async fn stalled_unread_streaming_responses_time_out_and_release_admission_slots() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (fixture, big_token) = large_token_fixture();
+    let (sender, receiver) = mpsc::sync_channel(8);
+    let state = http_state_for(fixture, sender, None, &[]);
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = tcp.local_addr().unwrap();
+    let listener = super::super::super::listener::HttpListener::with_limits(tcp, false, 16)
+        .with_write_timeout(std::time::Duration::from_millis(300));
+    let router = super::super::super::router(state.clone(), &[], 65_536);
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+
+    let body = serde_json::json!({
+        "model": "qwen-worker-phases",
+        "stream": true,
+        "messages": [{"role": "user", "content": "a"}],
+        "max_tokens": 8_192
+    })
+    .to_string();
+    let http_req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+
+    // Exhaust all 4 HTTP ingress slots with streaming clients that never read responses.
+    let mut stalled_clients = Vec::new();
+    for _ in 0..4 {
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        client.write_all(http_req.as_bytes()).await.unwrap();
+        stalled_clients.push(client);
+    }
+
+    // Complete generation on the worker and drop every `Incoming` so the engine is idle
+    // while unread output saturates socket send buffers.
+    let incomings = tokio::task::spawn_blocking(move || {
+        (0..4)
+            .map(|_| {
+                receiver
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap()
+                    .into_text()
+                    .remove(0)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap();
+    for incoming in incomings {
+        incoming.notify_admission(Ok(()));
+        incoming.observe_token(big_token, 0);
+        for _ in 0..8_192 {
+            incoming.emit_token(big_token);
+        }
+        incoming.emit_finished(GenerationEvent::Finished {
+            prompt_tokens: incoming.prompt.tokens.len(),
+            generated_tokens: 8_192,
+            reused_prompt_tokens: 0,
+            reason: "length",
+            stop_sequence: None,
+            termination: crate::output::Termination::OutputLimit,
+        });
+        drop(incoming);
+    }
+
+    // Confirm admission is temporarily full and rejects new requests with HTTP 429
+    // before the write-stall timeout fires.
+    assert_eq!(state.ingress_slots.available_permits(), 0);
+    assert_eq!(state.runtime.as_text().unwrap().capacity.available_permits(), 0);
+    let count_body = serde_json::json!({
+        "model": "qwen-worker-phases",
+        "messages": [{"role": "user", "content": "a"}]
+    })
+    .to_string();
+    let count_req = format!(
+        "POST /v1/messages/count_tokens HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nanthropic-version: 2023-06-01\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{count_body}",
+        count_body.len()
+    );
+    {
+        let mut rejected_probe = tokio::net::TcpStream::connect(address).await.unwrap();
+        rejected_probe.write_all(count_req.as_bytes()).await.unwrap();
+        let mut rejected_reply = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            rejected_probe.read_to_string(&mut rejected_reply),
+        )
+        .await
+        .expect("429 probe timed out")
+        .unwrap();
+        assert!(
+            rejected_reply.starts_with("HTTP/1.1 429 Too Many Requests\r\n"),
+            "expected HTTP 429 while stalled: {rejected_reply}"
+        );
+    }
+
+    // Keep all 4 stalled sockets open; the server must still abort them and reclaim
+    // all HTTP ingress permits, model capacity permits, and terminal outcomes.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if state.ingress_slots.available_permits() == 4
+            && state.runtime.as_text().unwrap().capacity.available_permits() == 4
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "stalled streams did not release admission slots: ingress={} model_capacity={} cancelled={} completed={}",
+            state.ingress_slots.available_permits(),
+            state.runtime.as_text().unwrap().capacity.available_permits(),
+            state.runtime.metrics().cancelled.load(Ordering::Relaxed),
+            state.runtime.metrics().completed.load(Ordering::Relaxed),
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    assert_eq!(state.runtime.metrics().cancelled.load(Ordering::Relaxed), 4);
+    assert_eq!(state.runtime.metrics().completed.load(Ordering::Relaxed), 0);
+
+    // Keep stalled client handles alive past verification so release did not rely on client drop.
+    assert_eq!(stalled_clients.len(), 4);
+
+    // Verify a subsequent request is admitted and served cleanly (not HTTP 429).
+    let mut probe = tokio::net::TcpStream::connect(address).await.unwrap();
+    probe.write_all(count_req.as_bytes()).await.unwrap();
+    let mut reply = String::new();
+    tokio::time::timeout(std::time::Duration::from_secs(5), probe.read_to_string(&mut reply))
+        .await
+        .expect("post-recovery request timed out")
+        .unwrap();
+    assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"), "unexpected reply: {reply}");
+    assert_eq!(state.ingress_slots.available_permits(), 4);
+
+    drop(stalled_clients);
+    server.abort();
+}
+
+#[tokio::test]
+async fn stalled_unread_stream_during_active_generation_cancels_producer() {
+    use tokio::io::AsyncWriteExt;
+
+    let (fixture, big_token) = large_token_fixture();
+    let (sender, receiver) = mpsc::sync_channel(4);
+    let state = http_state_for(fixture, sender, None, &[]);
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = tcp.local_addr().unwrap();
+    let listener = super::super::super::listener::HttpListener::with_limits(tcp, false, 8)
+        .with_write_timeout(std::time::Duration::from_millis(150));
+    let router = super::super::super::router(state.clone(), &[], 65_536);
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+
+    let body = serde_json::json!({
+        "model": "qwen-worker-phases",
+        "stream": true,
+        "messages": [{"role": "user", "content": "a"}],
+        "max_tokens": 8_192
+    })
+    .to_string();
+    let http_req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stalled_client = tokio::net::TcpStream::connect(address).await.unwrap();
+    stalled_client.write_all(http_req.as_bytes()).await.unwrap();
+
+    let incoming = tokio::task::spawn_blocking(move || {
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .into_text()
+            .remove(0)
+    })
+    .await
+    .unwrap();
+    incoming.notify_admission(Ok(()));
+    incoming.observe_token(big_token, 0);
+    for _ in 0..8_191 {
+        incoming.emit_token(big_token);
+    }
+
+    // Producer is still active; write-stall timeout must signal cancellation to the worker.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !incoming.cancelled.load(Ordering::Acquire) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "stalled client did not cancel active producer"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    incoming.finish_cancelled(Carried::default());
+    drop(incoming);
+
+    let release_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while state.ingress_slots.available_permits() < 4
+        || state.runtime.as_text().unwrap().capacity.available_permits() < 4
+    {
+        assert!(tokio::time::Instant::now() < release_deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(state.runtime.metrics().cancelled.load(Ordering::Relaxed), 1);
+    drop(stalled_client);
+    server.abort();
+}
+
+#[tokio::test]
+async fn long_prefill_wait_exceeding_write_timeout_completes_healthy_stream() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (sender, receiver) = mpsc::sync_channel(4);
+    let state = http_state(sender, None);
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = tcp.local_addr().unwrap();
+    let write_timeout = std::time::Duration::from_millis(120);
+    let listener = super::super::super::listener::HttpListener::with_limits(tcp, false, 8)
+        .with_write_timeout(write_timeout);
+    let router = super::super::super::router(state.clone(), &[], 65_536);
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+
+    let body = serde_json::json!({
+        "model": "qwen-worker-phases",
+        "stream": true,
+        "messages": [{"role": "user", "content": "a"}],
+        "max_tokens": 2
+    })
+    .to_string();
+    let http_req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+    client.write_all(http_req.as_bytes()).await.unwrap();
+
+    let incoming = tokio::task::spawn_blocking(move || {
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .into_text()
+            .remove(0)
+    })
+    .await
+    .unwrap();
+
+    // Wait longer than `write_timeout` before emitting any token (simulating long prefill/queueing).
+    tokio::time::sleep(write_timeout * 3).await;
+    assert!(!incoming.cancelled.load(Ordering::Acquire));
+
+    incoming.notify_admission(Ok(()));
+    incoming.observe_token(1, 0);
+    incoming.emit_token(1);
+    incoming.emit_finished(GenerationEvent::Finished {
+        prompt_tokens: incoming.prompt.tokens.len(),
+        generated_tokens: 1,
+        reused_prompt_tokens: 0,
+        reason: "length",
+        stop_sequence: None,
+        termination: crate::output::Termination::OutputLimit,
+    });
+    drop(incoming);
+
+    let mut response = String::new();
+    tokio::time::timeout(std::time::Duration::from_secs(5), client.read_to_string(&mut response))
+        .await
+        .expect("healthy stream timed out")
+        .unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+    assert!(response.contains("data: [DONE]"), "{response}");
+    assert_eq!(state.runtime.metrics().completed.load(Ordering::Relaxed), 1);
+    assert_eq!(state.runtime.metrics().cancelled.load(Ordering::Relaxed), 0);
+    assert_eq!(state.ingress_slots.available_permits(), 4);
+    assert_eq!(state.runtime.as_text().unwrap().capacity.available_permits(), 4);
+
+    server.abort();
+}
