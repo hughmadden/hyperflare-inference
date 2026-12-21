@@ -31,6 +31,23 @@ def test_forward_metadata_replaces_cute_runtime_tensors_with_placeholders():
         placeholder.shape
 
 
+def test_forward_metadata_replaces_cuda_driver_handles_with_placeholders():
+    import cuda.bindings.driver as cu
+
+    payload = {
+        "fn": cu.CUfunction(0),
+        "mod": cu.CUmodule(0),
+        "stream": cu.CUstream(0),
+        "ptr": cu.CUdeviceptr(0),
+        "status": cu.CUresult.CUDA_SUCCESS,
+    }
+    restored = forward_metadata.loads(forward_metadata.dumps(payload))
+    for key in ("fn", "mod", "stream", "ptr"):
+        assert isinstance(restored[key], _Unavailable)
+        assert "cuda.bindings.driver" in restored[key].description
+    assert restored["status"] == cu.CUresult.CUDA_SUCCESS
+
+
 @pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
                     reason="requires an explicitly assigned CUDA device")
 def test_collective_transport_metadata_leaves_cuda_resources_on_the_owning_rank():
