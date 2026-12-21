@@ -81,12 +81,13 @@ fn invalid(message: impl Into<String>) -> Error {
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const HW_WAIT_SPIN_ROUNDS: u32 = 64;
 
-fn spin_wait_until_with_yield<'a, T>(
+fn spin_wait_until_with_clock<'a, T, E: FnMut() -> Duration>(
     timeout: Duration,
     use_hw_wait: bool,
     mut poll: impl FnMut() -> Option<T>,
     mut wait_or_poll: impl FnMut() -> std::ops::ControlFlow<T, Option<(&'a AtomicU64, u64)>>,
     mut on_yield: impl FnMut(),
+    start_clock: impl FnOnce() -> E,
 ) -> Option<T> {
     // Fast spin before reading the monotonic clock so back-to-back handoffs incur zero vDSO reads.
     for _ in 0..32 {
@@ -95,11 +96,11 @@ fn spin_wait_until_with_yield<'a, T>(
         }
         std::hint::spin_loop();
     }
-    let started = Instant::now();
+    let mut elapsed_fn = start_clock();
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     let mut hw_wait_spins: u32 = 0;
     loop {
-        let elapsed = started.elapsed();
+        let elapsed = elapsed_fn();
         if elapsed >= timeout {
             return poll();
         }
@@ -169,7 +170,17 @@ fn spin_wait_until<'a, T>(
     let use_hw_wait = super::transport::host_wait::has_hw_wait();
     #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
     let use_hw_wait = false;
-    spin_wait_until_with_yield(timeout, use_hw_wait, poll, wait_or_poll, thread::yield_now)
+    spin_wait_until_with_clock(
+        timeout,
+        use_hw_wait,
+        poll,
+        wait_or_poll,
+        thread::yield_now,
+        || {
+            let started = Instant::now();
+            move || started.elapsed()
+        },
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -5300,11 +5311,24 @@ mod tests {
     fn spin_wait_until_uses_hot_wait_before_handoff_poll_and_yields_after() {
         use std::ops::ControlFlow;
 
-        // 1. Immediate completion incurs zero yields and zero host waits.
+        // Advance a synthetic monotonic clock by 7 us per check so the 64 pre-wait spin rounds
+        // complete before HANDOFF_POLL (500 us) and transitions across hot waits, yields, and
+        // timeout do not depend on host scheduler preemption or hypervisor yield_now latency.
+        let step_clock = || {
+            let mut ticks = 0u64;
+            move || {
+                let elapsed = Duration::from_micros(ticks * 7);
+                ticks += 1;
+                elapsed
+            }
+        };
+
+        // 1. Immediate completion incurs zero yields, zero host waits, and zero clock reads.
         let word = AtomicU64::new(1);
         let mut yields = 0usize;
         let mut host_waits = 0usize;
-        let got = spin_wait_until_with_yield(
+        let mut clock_starts = 0usize;
+        let got = spin_wait_until_with_clock(
             Duration::from_secs(1),
             true,
             || Some(7usize),
@@ -5313,22 +5337,22 @@ mod tests {
                 ControlFlow::Continue(Some((&word, 0)))
             },
             || yields += 1,
+            || {
+                clock_starts += 1;
+                || Duration::ZERO
+            },
         );
         assert_eq!(got, Some(7));
         assert_eq!(yields, 0);
         assert_eq!(host_waits, 0);
+        assert_eq!(clock_starts, 0);
 
         // 2. Waiting past HANDOFF_POLL yields and stops invoking hot wait_or_poll.
-        let signal = Arc::new(AtomicU64::new(0));
-        let writer_signal = Arc::clone(&signal);
-        let writer = thread::spawn(move || {
-            thread::sleep(HANDOFF_POLL * 4);
-            writer_signal.store(1, Ordering::Release);
-        });
+        let signal = AtomicU64::new(0);
         let yields = std::cell::Cell::new(0usize);
         let mut host_waits_before_yield = 0usize;
         let mut host_waits_after_yield = 0usize;
-        let got = spin_wait_until_with_yield(
+        let got = spin_wait_until_with_clock(
             Duration::from_secs(2),
             true,
             || (signal.load(Ordering::Acquire) != 0).then_some(()),
@@ -5341,15 +5365,18 @@ mod tests {
                 if signal.load(Ordering::Acquire) != 0 {
                     ControlFlow::Break(())
                 } else {
-                    ControlFlow::Continue(Some((&*signal, 0)))
+                    ControlFlow::Continue(Some((&signal, 0)))
                 }
             },
             || {
-                yields.set(yields.get() + 1);
-                thread::yield_now();
+                let next = yields.get() + 1;
+                yields.set(next);
+                if next >= 2 {
+                    signal.store(1, Ordering::Release);
+                }
             },
+            step_clock,
         );
-        writer.join().unwrap();
         assert_eq!(got, Some(()));
         assert!(yields.get() > 0, "expected yields after HANDOFF_POLL");
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -5364,17 +5391,13 @@ mod tests {
             "must not fall back to unyielding wait_or_poll after HANDOFF_POLL"
         );
 
-        // Allow enough margin past HANDOFF_POLL that OS scheduler preemption under parallel test
-        // load does not jump directly past the yielding phase to timeout.
-        let unsatisfied_timeout = Duration::from_millis(50);
-
         // 3. When hardware wait is unavailable (e.g. hypervisor guest / Pause fallback),
         //    wait_or_poll is never invoked and waits spin then yield past HANDOFF_POLL.
         let never = AtomicU64::new(0);
         let mut fallback_waits = 0usize;
         let mut fallback_yields = 0usize;
-        let expired: Option<()> = spin_wait_until_with_yield(
-            unsatisfied_timeout,
+        let expired: Option<()> = spin_wait_until_with_clock(
+            HANDOFF_POLL * 3,
             false,
             || None,
             || {
@@ -5383,27 +5406,61 @@ mod tests {
             },
             || {
                 fallback_yields += 1;
-                thread::yield_now();
             },
+            step_clock,
         );
         assert!(expired.is_none());
         assert_eq!(fallback_waits, 0);
         assert!(fallback_yields > 0, "expected yields before timeout");
 
         // 4. Unsatisfied wait with hardware wait enabled expires cleanly at timeout after yielding.
-        let mut timeout_yields = 0usize;
-        let expired: Option<()> = spin_wait_until_with_yield(
-            unsatisfied_timeout,
+        let timeout_yields = std::cell::Cell::new(0usize);
+        let mut timeout_waits_before_yield = 0usize;
+        let mut timeout_waits_after_yield = 0usize;
+        let expired: Option<()> = spin_wait_until_with_clock(
+            HANDOFF_POLL * 3,
             true,
             || None,
-            || ControlFlow::Continue(Some((&never, 0))),
             || {
-                timeout_yields += 1;
-                thread::yield_now();
+                if timeout_yields.get() > 0 {
+                    timeout_waits_after_yield += 1;
+                } else {
+                    timeout_waits_before_yield += 1;
+                }
+                ControlFlow::Continue(Some((&never, 0)))
             },
+            || {
+                timeout_yields.set(timeout_yields.get() + 1);
+            },
+            step_clock,
         );
         assert!(expired.is_none());
-        assert!(timeout_yields > 0, "expected yields before timeout");
+        assert!(timeout_yields.get() > 0, "expected yields before timeout");
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        assert!(
+            timeout_waits_before_yield > 0,
+            "expected hot wait_or_poll before HANDOFF_POLL on timeout path"
+        );
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        let _ = timeout_waits_before_yield;
+        assert_eq!(
+            timeout_waits_after_yield, 0,
+            "must not invoke wait_or_poll after HANDOFF_POLL on timeout path"
+        );
+
+        // 5. Real-clock wrapper returns immediately on readiness and expires at zero timeout.
+        assert_eq!(
+            spin_wait_until(
+                Duration::from_secs(1),
+                || Some(9usize),
+                || ControlFlow::Continue(None),
+            ),
+            Some(9)
+        );
+        assert_eq!(
+            spin_wait_until::<()>(Duration::ZERO, || None, || ControlFlow::Continue(None)),
+            None
+        );
     }
 
     #[test]

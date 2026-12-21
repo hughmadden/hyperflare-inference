@@ -239,7 +239,7 @@ pub(super) fn align_auto_stack_limit(max_verified: u64) -> Option<usize> {
 /// Analyzed per-thread stack bytes and reachable driver printf calls for one kernel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct KernelStackNeed {
-    bytes: u64,
+    pub(super) bytes: u64,
     uses_vprintf: bool,
 }
 
@@ -247,10 +247,26 @@ pub(super) struct KernelStackNeed {
 pub(super) type StackNeeds = HashMap<String, Option<KernelStackNeed>>;
 
 const SHT_SYMTAB: u32 = 2;
-const SHT_NOBITS: u32 = 8;
+pub const SHT_NOBITS: u32 = 8;
 const SHT_CUDA_INFO: u32 = 0x7000_0000;
 const SHT_CUDA_CALLGRAPH: u32 = 0x7000_0001;
 const SHT_CUDA_PROTOTYPE: u32 = 0x7000_0002;
+pub const SHT_CUDA_GLOBAL: u32 = 0x7000_0007;
+pub const SHT_CUDA_LOCAL: u32 = 0x7000_0009;
+pub const SHT_CUDA_SHARED: u32 = 0x7000_000a;
+pub const SHT_CUDA_RESERVED_SHARED: u32 = 0x7000_0015;
+
+/// Returns true for ELF and CUDA/Mercury section types that occupy zero file bytes.
+pub const fn is_cubin_nobits_kind(kind: u32) -> bool {
+    matches!(
+        kind,
+        SHT_NOBITS
+            | SHT_CUDA_GLOBAL
+            | SHT_CUDA_LOCAL
+            | SHT_CUDA_SHARED
+            | SHT_CUDA_RESERVED_SHARED
+    )
+}
 const EIFMT_SVAL: u8 = 4;
 // CUDA ELF ABI attribute codes verified against CUDA 13.2 `cuobjdump --dump-elf` on sm_120:
 // 0x0f = EIATTR_EXTERNS, 0x11 = EIATTR_FRAME_SIZE, 0x12 = EIATTR_MIN_STACK_SIZE,
@@ -393,8 +409,9 @@ fn sections(image: &[u8]) -> Result<Vec<Section<'_>>, String> {
         let (name, kind) = (u32_at(image, header)?, u32_at(image, header + 4)?);
         let (offset, size) = (u64_at(image, header + 24)?, u64_at(image, header + 32)?);
         let link = u32_at(image, header + 40)?;
-        // NOBITS sections occupy no file bytes; only their size matters.
-        let data = if kind == SHT_NOBITS {
+        // NOBITS sections (standard SHT_NOBITS and CUDA/Mercury zero-file-byte section kinds)
+        // occupy no file bytes; only their size matters.
+        let data = if is_cubin_nobits_kind(kind) {
             &image[0..0]
         } else {
             let start = usize::try_from(offset).map_err(|_| "cubin section offset overflows")?;
@@ -3237,5 +3254,291 @@ extern "C" __global__ void calls_printf_then_trap(int *out, int x) {
             assert!(bad_err.contains(bad_sym), "{bad_err}");
             assert_no_flag_hint(&bad_err);
         }
+    }
+
+    #[test]
+    fn cuda_nobits_sections_larger_than_tail_succeed_without_double_counting_mercury_local() {
+        let mut image = cubin(
+            &["kern"],
+            &[(EIATTR_MIN_STACK_SIZE, 1, 64), (EIATTR_FRAME_SIZE, 1, 64)],
+            &[],
+            &[("kern", 256)],
+        );
+        // Append all four CUDA/Mercury zero-file-byte section kinds positioned at the old section
+        // table offset with sizes larger than the entire image tail, mirroring pruned Blackwell
+        // Mercury cubins where trailing headers are only ~1-2 KiB.
+        let old_shoff = u64_at(&image, 0x28).unwrap() as usize;
+        let shnum = u16_at(&image, 0x3c).unwrap() as usize;
+        let shstr_idx = u16_at(&image, 0x3e).unwrap() as usize;
+        let old_shstr_hdr = old_shoff + shstr_idx * 64;
+        let shstr_off = u64_at(&image, old_shstr_hdr + 24).unwrap() as usize;
+        let shstr_size = u64_at(&image, old_shstr_hdr + 32).unwrap() as usize;
+        let mut shstr = image[shstr_off..shstr_off + shstr_size].to_vec();
+        let old_headers = image[old_shoff..old_shoff + shnum * 64].to_vec();
+
+        let extra_specs = [
+            (".nv.merc.nv.global", SHT_CUDA_GLOBAL, 8192u64),
+            (".nv.merc.nv.local.kern", SHT_CUDA_LOCAL, 8192u64),
+            (".nv.merc.nv.shared.kern", SHT_CUDA_SHARED, 8192u64),
+            (
+                ".nv.merc.nv.shared.reserved.0",
+                SHT_CUDA_RESERVED_SHARED,
+                8192u64,
+            ),
+        ];
+        let mut extra_name_offs = Vec::with_capacity(extra_specs.len());
+        for (name, _, _) in &extra_specs {
+            let off = shstr.len() as u32;
+            shstr.extend_from_slice(name.as_bytes());
+            shstr.push(0);
+            extra_name_offs.push(off);
+        }
+
+        // Truncate before old section table, append updated .shstrtab, place CUDA-NOBITS offsets
+        // right before the new section table, and write the expanded section header table.
+        image.truncate(old_shoff);
+        let new_shstr_off = image.len() as u64;
+        image.extend_from_slice(&shstr);
+        let nobits_off = image.len() as u64;
+        let new_shoff = image.len() as u64;
+
+        let mut headers = old_headers;
+        headers[shstr_idx * 64 + 24..shstr_idx * 64 + 32]
+            .copy_from_slice(&new_shstr_off.to_le_bytes());
+        headers[shstr_idx * 64 + 32..shstr_idx * 64 + 40]
+            .copy_from_slice(&(shstr.len() as u64).to_le_bytes());
+        for ((_, kind, size), name_off) in extra_specs.iter().zip(extra_name_offs) {
+            let mut hdr = [0u8; 64];
+            hdr[0..4].copy_from_slice(&name_off.to_le_bytes());
+            hdr[4..8].copy_from_slice(&kind.to_le_bytes());
+            hdr[24..32].copy_from_slice(&nobits_off.to_le_bytes());
+            hdr[32..40].copy_from_slice(&size.to_le_bytes());
+            headers.extend_from_slice(&hdr);
+        }
+        image.extend_from_slice(&headers);
+        image[0x28..0x30].copy_from_slice(&new_shoff.to_le_bytes());
+        image[0x3c..0x3e].copy_from_slice(&((shnum + extra_specs.len()) as u16).to_le_bytes());
+        assert!(
+            nobits_off as usize + 8192 > image.len(),
+            "test precondition: CUDA-NOBITS offset + size must exceed image length"
+        );
+
+        let needs = kernel_stack_needs(&image).unwrap();
+        // 64 B frame/min stack + 256 B standard .nv.local.kern; .nv.merc.nv.local.kern must not
+        // double-count local memory.
+        assert_eq!(needs["kern"].map(|need| need.bytes), Some(320));
+    }
+
+    #[test]
+    #[ignore = "requires FLARE_BLACKWELL_CUBIN_TEST_CORE exported on an assigned Blackwell GPU"]
+    fn exported_pruned_blackwell_core_loads_and_replays_in_helios() {
+        use super::super::{
+            NativeResources, payload::Files, protection::AuthorizedKind, test_support,
+        };
+        use crate::ReplayWorker;
+        use std::io::Read;
+        use std::path::PathBuf;
+        use std::time::Duration;
+
+        #[derive(serde::Deserialize)]
+        struct Spec {
+            core: PathBuf,
+            output_allocation: Option<String>,
+            output_buffer: Option<String>,
+            expected_output: PathBuf,
+            require_bounded_stack: bool,
+            require_mercury: bool,
+            #[serde(default)]
+            require_pruned_mercury: bool,
+            max_single_module_bytes: Option<usize>,
+            forbidden_substring: Option<String>,
+            dump_first_module: Option<PathBuf>,
+        }
+
+        let spec_path = PathBuf::from(
+            std::env::var_os("FLARE_BLACKWELL_CUBIN_TEST_CORE")
+                .expect("FLARE_BLACKWELL_CUBIN_TEST_CORE must point to test spec JSON"),
+        );
+        let spec: Spec =
+            serde_json::from_slice(&std::fs::read(&spec_path).unwrap()).unwrap();
+
+        // Inspect exported module cubins through Helios's authenticated payload reader before
+        // loading the core onto the GPU.
+        let authorized = test_support::authorize(&spec.core);
+        let mut saw_mercury = false;
+        let mut saw_pruned_mercury = false;
+        let mut module_summaries = Vec::new();
+        let mut first_dumped = false;
+        if let AuthorizedKind::Payload(payload) = &authorized.kind {
+            let source = payload.source();
+            for rank in payload.rank_cores() {
+                for module in &rank.modules {
+                    let mut reader = Files::resource_reader(source, rank, &module.file).unwrap();
+                    let mut cubin = Vec::new();
+                    reader.read_to_end(&mut cubin).unwrap();
+                    let secs = sections(&cubin).unwrap();
+                    let is_mercury = secs.iter().any(|s| s.name == b".nv.merc.symtab");
+                    let text_sections = secs
+                        .iter()
+                        .filter(|s| s.name.starts_with(b".text."))
+                        .count();
+                    let merc_text_sections = secs
+                        .iter()
+                        .filter(|s| {
+                            s.name.starts_with(b".nv.capmerc.text.")
+                                || s.name.starts_with(b".nv.merc.text.")
+                        })
+                        .count();
+                    // `rebuild_symtab` preserves the binding nibble (`STB_LOCAL`/`STB_GLOBAL`/
+                    // `STB_WEAK`) in `st_info` so `sh_info` stays valid while clearing name,
+                    // symbol type, visibility, section index, value, and size.
+                    let count_zeroed_syms = |data: &[u8]| {
+                        data.chunks_exact(24)
+                            .skip(1)
+                            .filter(|entry| {
+                                entry[..4] == [0; 4]
+                                    && (entry[4] & 0x0f) == 0
+                                    && entry[5..] == [0; 19]
+                            })
+                            .count()
+                    };
+                    let zeroed_std_syms: usize = secs
+                        .iter()
+                        .filter(|s| s.kind == SHT_SYMTAB)
+                        .map(|s| count_zeroed_syms(s.data))
+                        .sum();
+                    let zeroed_merc_syms: usize = secs
+                        .iter()
+                        .filter(|s| s.name == b".nv.merc.symtab")
+                        .map(|s| count_zeroed_syms(s.data))
+                        .sum();
+                    module_summaries.push((
+                        module.name.clone(),
+                        cubin.len(),
+                        is_mercury,
+                        text_sections,
+                        merc_text_sections,
+                        zeroed_std_syms,
+                        zeroed_merc_syms,
+                    ));
+                    if is_mercury {
+                        saw_mercury = true;
+                        if text_sections > 0
+                            && text_sections == merc_text_sections
+                            && zeroed_std_syms > 0
+                            && zeroed_merc_syms > 0
+                        {
+                            saw_pruned_mercury = true;
+                        }
+                    }
+                    if let Some(ref forbidden) = spec.forbidden_substring {
+                        assert!(
+                            !cubin
+                                .windows(forbidden.len())
+                                .any(|w| w == forbidden.as_bytes()),
+                            "exported module {} unexpectedly retained {:?}",
+                            module.name,
+                            forbidden
+                        );
+                    }
+                    if let Some(max_bytes) = spec.max_single_module_bytes {
+                        assert!(
+                            cubin.len() < max_bytes,
+                            "exported module {} ({} B) was not pruned below {max_bytes} B",
+                            module.name,
+                            cubin.len()
+                        );
+                    }
+                    if !first_dumped
+                        && let Some(ref dump_path) = spec.dump_first_module
+                    {
+                        std::fs::write(dump_path, &cubin).unwrap();
+                        first_dumped = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            !module_summaries.is_empty(),
+            "expected at least one exported module cubin"
+        );
+        if spec.require_mercury {
+            assert!(
+                saw_mercury,
+                "expected at least one exported Blackwell Mercury cubin (.nv.merc.symtab); modules={module_summaries:?}"
+            );
+        }
+        if spec.require_pruned_mercury {
+            assert!(
+                saw_pruned_mercury,
+                "expected at least one pruned Blackwell Mercury cubin (matching .text.* / Mercury text sections and zeroed dead symbols in both .symtab and .nv.merc.symtab); modules={module_summaries:?}"
+            );
+        }
+
+        // Load through Helios NativeResources::load (runs stack_limit::analyze_core_stack_need_from_images
+        // and cuModuleLoadData) and replay the captured CUDA graph through ReplayWorker.
+        let owner = unsafe { NativeResources::load(authorized, 0) }
+            .expect("NativeResources::load failed on pruned Blackwell Mercury core");
+        if spec.require_bounded_stack {
+            assert!(
+                matches!(owner.kernel_stack, StackNeed::Bounded { .. }),
+                "expected bounded kernel stack analysis, got {:?}",
+                owner.kernel_stack
+            );
+        }
+        let worker = unsafe { ReplayWorker::new(owner.graph_bundle(), 1) }.unwrap();
+        let ticket = worker.submit(0, 1).unwrap();
+        let completion = worker
+            .poll(Duration::from_secs(30))
+            .unwrap()
+            .expect("CUDA graph replay timed out");
+        assert_eq!(completion.ticket, ticket);
+        assert!(completion.error.is_none(), "{:?}", completion.error);
+        let shutdown = worker.close();
+        assert!(shutdown.drained, "ReplayWorker did not drain cleanly");
+        assert!(shutdown.error.is_none(), "{:?}", shutdown.error);
+
+        let actual = if let Some(ref alloc) = spec.output_allocation {
+            owner.download(alloc).unwrap()
+        } else if let Some(ref buf_name) = spec.output_buffer {
+            let manifest = owner.execution_manifest().unwrap();
+            let buf = manifest.buffer(buf_name).unwrap();
+            let mut bytes = vec![0u8; buf.nbytes];
+            unsafe {
+                owner
+                    .driver
+                    .check("cuCtxSetCurrent", (owner.driver.context_set)(owner.context))
+                    .unwrap();
+                owner
+                    .driver
+                    .check("cuCtxSynchronize", (owner.driver.context_sync)())
+                    .unwrap();
+                owner
+                    .driver
+                    .check(
+                        "cuMemcpyDtoH_v2",
+                        (owner.driver.download)(
+                            bytes.as_mut_ptr().cast(),
+                            buf.address as u64,
+                            buf.nbytes,
+                        ),
+                    )
+                    .unwrap();
+            }
+            bytes
+        } else {
+            panic!("spec must set either output_allocation or output_buffer");
+        };
+        let expected = std::fs::read(&spec.expected_output).unwrap();
+        assert_eq!(
+            actual.len(),
+            expected.len(),
+            "output allocation byte length mismatch"
+        );
+        assert_eq!(actual, expected, "replayed GPU output did not match expected");
+        eprintln!(
+            "helios blackwell load+replay OK: modules={module_summaries:?} stack={:?}",
+            owner.kernel_stack
+        );
     }
 }
