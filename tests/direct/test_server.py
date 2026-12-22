@@ -35,6 +35,8 @@ def test_request_sampling_clamps_to_inclusive_model_ranges():
             assert getattr(sampling, name) == endpoints[side]
     assert _sampling({"temperature": .75, "top_k": 5}, defaults).temperature == .75
     assert _sampling({"temperature": .75, "top_k": 5}, defaults).top_k == 5
+    greedy = {**DEFAULTS, "ranges": {"temperature": {"min": 0., "max": 1.5}}}
+    assert _sampling({"temperature": 0}, greedy).temperature == 0.
 
 
 class Tokenizer:

@@ -4,6 +4,8 @@
 
 """Direct execution's scheduling, prefix bookkeeping and Helios-equivalent input packing, on the CPU."""
 
+import math
+
 import numpy as np
 import pytest
 
@@ -260,8 +262,10 @@ def test_admission_rejects_what_the_prepared_capacities_cannot_hold():
         scheduler.submit(request(2, [1] * 3000, limit=8))
     with pytest.raises(AdmissionError, match="vocabulary"):
         scheduler.submit(request(3, [VOCABULARY]))
-    with pytest.raises(AdmissionError, match="greedy"):
-        SamplingParameters(temperature=0.)
+    assert SamplingParameters(temperature=0.).temperature == 0.
+    for temperature in (-0.1, -0.0, math.nan, math.inf, -math.inf, 1e-40):
+        with pytest.raises(AdmissionError):
+            SamplingParameters(temperature=temperature)
 
 
 def test_requests_wait_for_slots_and_pages_and_rounds_alternate_with_prefill():

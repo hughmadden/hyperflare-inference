@@ -766,7 +766,8 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
 
 - **Sampling & `core_parameters`.** Core defaults fill omitted fields; numeric
   sampling fields clamp to core-declared inclusive ranges (range-free fields
-  stay fixed; `temperature > 0`; integer `top_k` with `-1`/`0` disabled; `seed`
+  stay fixed; `temperature` is zero or a positive normal FP32 value; integer
+  `top_k` with `-1`/`0` disabled; `seed`
   request-controlled; per-recipe defaults in
   [`local-inference-lab/hyperflare-recipes`](https://github.com/local-inference-lab/hyperflare-recipes)).
   `GET /v1/models` lists the loaded core's `flare.sampling_defaults` and

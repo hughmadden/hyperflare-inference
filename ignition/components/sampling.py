@@ -66,9 +66,11 @@ class RequestAdmission:
             if not math.isfinite(value) or abs(value) > torch.finfo(torch.float32).max:
                 raise ValueError(f"{name} must be finite FP32")
             if name in ("temperature", "top_p", "repetition_penalty") and 0 < value < torch.finfo(torch.float32).tiny:
-                raise ValueError(f"{name} must be a positive normal FP32 value")
-        if self.temperature <= 0 or not 0 < self.top_p <= 1 or not 0 <= self.min_p <= 1 or self.repetition_penalty <= 0:
-            raise ValueError("require temperature > 0, 0 < top_p <= 1, 0 <= min_p <= 1 and repetition_penalty > 0")
+                requirement = "zero or a positive normal" if name == "temperature" else "a positive normal"
+                raise ValueError(f"{name} must be {requirement} FP32 value")
+        if (math.copysign(1.0, self.temperature) < 0 or not 0 < self.top_p <= 1
+                or not 0 <= self.min_p <= 1 or self.repetition_penalty <= 0):
+            raise ValueError("require temperature >= 0, 0 < top_p <= 1, 0 <= min_p <= 1 and repetition_penalty > 0")
         if len(self.eos_token_ids) > EOS_CAPACITY or any(type(x) is not int or not 0 <= x < vocab_size for x in self.eos_token_ids):
             raise ValueError(f"EOS requires at most {EOS_CAPACITY} vocabulary token IDs")
 
@@ -328,7 +330,7 @@ def _scores(Logits, Scores, Slots, Epochs, Live, Generation, Status, Counts, Par
     if enabled != 0:
         bits = tl.load(Grammar + slot * WORDS + token // 32, valid & (token < V), other=0).to(tl.uint32)
         allowed = (bits >> (token % 32)) & 1 != 0
-    x = x / tl.where(valid, temperature, 1.)
+    x = x / tl.where(valid & (temperature > 0.), temperature, 1.)
     tl.store(Scores + row * V + token, tl.where(valid & allowed, x, -float("inf")), token < V)
 
 
@@ -365,8 +367,36 @@ def _scores_row_masks(
     elif tl.load(GrammarEnabled + slot, valid, other=0) != 0:
         bits = tl.load(GrammarMask + slot * GRAMMAR_WORDS + (token // 32), valid & (token < V), other=0).to(tl.uint32)
         allowed = ((bits >> (token % 32)) & 1) != 0
-    x = x / tl.where(valid, temperature, 1.)
+    x = x / tl.where(valid & (temperature > 0.), temperature, 1.)
     tl.store(Scores + row * V + token, tl.where(valid & allowed, x, -float("inf")), token < V)
+
+
+@triton.jit
+def _select_greedy(Scores, Maximum, Sampled, SampleValid, Slots, Epochs, Live,
+                   Generation, Status, Params, V: tl.constexpr, BLOCK: tl.constexpr,
+                   SLOTS: tl.constexpr = 4):
+    row = tl.program_id(0)
+    slot = tl.load(Slots + row)
+    valid = (row < tl.load(Live)) & (slot >= 0) & (slot < SLOTS)
+    valid &= tl.load(Generation + slot, valid, other=-1) == tl.load(Epochs + row)
+    valid &= tl.load(Status + slot, valid, other=0) == 1
+    if valid & (tl.load(Params + slot * 6, valid, other=1.) == 0.):
+        maximum = tl.load(Maximum + row)
+        finite = ((maximum == maximum) & (maximum != float("inf"))
+            & (maximum != -float("inf")))  # noqa: PLR0124
+        best = -float("inf")
+        best_token = V
+        for start in range(0, V, BLOCK):
+            tokens = start + tl.arange(0, BLOCK)
+            x = tl.load(Scores + row * V + tokens, tokens < V, other=-float("inf"))
+            block_max = tl.max(x, 0)
+            block_token = tl.min(tl.where(x == block_max, tokens, V), 0)
+            take = block_max > best
+            best = tl.where(take, block_max, best)
+            best_token = tl.where(take, block_token, best_token)
+        ok = finite & (best_token < V)
+        tl.store(Sampled + row, tl.where(ok, best_token, -1).to(tl.int32))
+        tl.store(SampleValid + row, ok)
 
 
 @triton.jit
@@ -572,7 +602,8 @@ class PreparedSampling:
     Penalties and grammar precede temperature and FlashInfer top-k, softmax,
     and top-p. Both cutoff filters retain boundary ties. Min-p keeps equality
     against the largest remaining probability, then renormalizes. Temperature
-    must be positive.
+    zero skips division and selects the lowest-ID argmax of the allowed
+    post-penalty scores, overriding the stochastic sample for that row.
 
     Each row uses a separate FlashInfer call with device seed and
     offset=4*counter. CUDA's Philox subsequence is therefore zero regardless
@@ -656,6 +687,9 @@ class PreparedSampling:
             state.parameters, state.top_k, state.seed, state.rng_counter, self.packed_top_k,
             self.packed_top_p, self.packed_min_p, self.packed_seed, self.packed_offset, vocab, state.capacity)
         self._sanitize_args = (self.scores, self.maximum, vocab, 1024)
+        self._greedy_args = (self.scores, self.maximum, self.sampled_tokens, self.sample_valid,
+            row_slot_ids, row_generations, live_rows, state.generation, state.status, state.parameters,
+            vocab, 1024, state.capacity)
         self._normalize_args = (self.probabilities, self.probability_mass, vocab, 1024)
         # The top-p output address is graph-private and supplied during capture.
         self._min_p_kernel = None
@@ -692,6 +726,7 @@ class PreparedSampling:
         self._record = _compile(_complete, (*self._complete_args[:-2], False, self.state.capacity), (self.state.capacity, 1, 1))
         self._metadata = _compile(_sampling_metadata, self._metadata_args, (self._rows, 1, 1))
         self._sanitize = _compile(_sanitize_scores, self._sanitize_args, self._grid)
+        self._select_greedy = _compile(_select_greedy, self._greedy_args, (self._rows, 1, 1))
         self._normalize = _compile(_normalize_probs, self._normalize_args, self._grid)
         from ignition.preparation.triton import warmup_triton
 
@@ -740,6 +775,7 @@ class PreparedSampling:
         launch(self._normalize)
         sample_probabilities_out(probabilities, scratch["sampled_tokens"], scratch["sample_valid"],
             seed=scratch["packed_seed"], offset=scratch["packed_offset"], row_independent_rng=True)
+        launch(self._select_greedy)
 
     def __call__(self) -> None:
         if not self._prepared:
@@ -761,14 +797,15 @@ class PreparedSampling:
             workspace = self.scratch_tensors[name]
             self.local_layout[name] = (tuple(workspace.shape), workspace.dtype)
         names = {id(self.scratch_tensors[name]): name for name in self.local_layout}
-        for operation in (self._scores, self._metadata, self._sanitize, self._normalize,
-                          self._complete, self._record):
+        for operation in (self._scores, self._metadata, self._sanitize, self._select_greedy,
+                          self._normalize, self._complete, self._record):
             operation.scratch_slots = tuple((index, names[id(value)]) for index, value in enumerate(operation.args)
                                             if id(value) in names)
             slots = {index for index, _ in operation.scratch_slots}
             operation.args = tuple(None if index in slots else value for index, value in enumerate(operation.args))
         self._scores.args = (None, *self._scores.args[1:])
         row_ops = [(self._scores, (2, 3, 4)), (self._metadata, (0, 1, 2)),
+                   (self._select_greedy, (4, 5, 6)),
                    (self._complete, (4, 5, 6, 7)), (self._record, (4, 5, 6, 7))]
         if self._grammar_commit is not None:
             row_ops.append((self._grammar_commit, (0, 1, 2)))
@@ -781,7 +818,8 @@ class PreparedSampling:
                 operation.args = tuple(args)
         if self._grammar_commit is not None:
             self._grammar_commit.scratch_slots = ()
-        self._score_args = self._metadata_args = self._sanitize_args = self._normalize_args = self._complete_args = ()
+        self._score_args = self._metadata_args = self._sanitize_args = self._greedy_args = ()
+        self._normalize_args = self._complete_args = ()
         self._grammar_commit_args = None
         if self.broadcast is not None:
             self.broadcast.functional(session=session)
@@ -882,8 +920,9 @@ def _admission_validate(Count, Slots, Epochs, Params, TopK, Budget, Eos, EosCoun
         top_p = tl.load(Params + row * 6 + 1)
         min_p = tl.load(Params + row * 6 + 2)
         repetition = tl.load(Params + row * 6 + 3)
-        scalar_valid &= (temperature > 0.) & (top_p > 0.) & (top_p <= 1.) & (min_p >= 0.) & (min_p <= 1.) & (repetition > 0.)
-        scalar_valid &= (temperature >= 1.1754943508222875e-38)
+        scalar_valid &= (top_p > 0.) & (top_p <= 1.) & (min_p >= 0.) & (min_p <= 1.) & (repetition > 0.)
+        temperature_bits = temperature.to(tl.int32, bitcast=True)
+        scalar_valid &= ((temperature == 0.) & (temperature_bits >= 0)) | (temperature >= 1.1754943508222875e-38)
         scalar_valid &= (top_p >= 1.1754943508222875e-38) & (repetition >= 1.1754943508222875e-38)
         k, budget = tl.load(TopK + row), tl.load(Budget + row)
         scalar_valid &= (k >= -1) & (k <= V) & (budget >= 0) & (budget <= 2147483647)
