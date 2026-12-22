@@ -4048,6 +4048,7 @@ impl<'a> Worker<'a> {
                 let has_pending = self.scheduler.has_pending_publications()
                     || !self.deferred_stores.is_empty()
                     || !self.deferred_copyouts.is_empty()
+                    || !self.deferred_active_copyouts.is_empty()
                     || stats.outbound_in_flight > 0;
                 if !has_pending {
                     break;
@@ -10213,6 +10214,9 @@ mod tests {
 #[cfg(test)]
 #[path = "runtime/phase_tests.rs"]
 mod phase_tests;
+
+#[cfg(test)]
+pub(in crate::server) use phase_tests::grpc_alias_test_state;
 
 #[cfg(all(test, feature = "runtime-core"))]
 mod prompt_tests;
