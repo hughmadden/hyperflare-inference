@@ -5697,7 +5697,10 @@ impl<'a> Worker<'a> {
                     continue;
                 };
                 let record = &completion.records[lane.request.slot as usize];
-                if !matches!(record.status, 1 | 2) {
+                if live.error_code.is_some()
+                    || record.error_code != 0
+                    || !matches!(record.status, 1 | 2)
+                {
                     continue;
                 }
                 if kind.is_prefill() {
