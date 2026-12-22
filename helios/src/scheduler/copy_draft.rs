@@ -40,6 +40,8 @@ pub struct CopyStats {
     pub offered_drafts: u64,
     pub accepted_drafts: u64,
     pub full_accepts: u64,
+    pub copy_only_rounds: u64,
+    pub hybrid_rounds: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -281,6 +283,9 @@ pub struct CopyState {
     width: usize,
     fails: u32,
     stats: CopyStats,
+    /// Bayesian acceptance counts accumulated over causally tested prefix positions.
+    bayes_accepted: u64,
+    bayes_tested: u64,
 }
 
 impl CopyState {
@@ -311,6 +316,8 @@ impl CopyState {
             width: config.initial_width.max(1),
             fails: 0,
             stats: CopyStats::default(),
+            bayes_accepted: 0,
+            bayes_tested: 0,
         }
     }
 
@@ -483,10 +490,16 @@ impl CopyState {
         if offered == 0 {
             return;
         }
+        let accepted = accepted.min(offered);
         let max_w = max_width.max(1);
         self.stats.steps += 1;
         self.stats.offered_drafts += offered as u64;
         self.stats.accepted_drafts += accepted as u64;
+        // Sequential verification stops at the first mismatch, so positions beyond
+        // `accepted + 1` were never causally tested. Count only the tested prefix in the
+        // Bayesian denominator so a wide offer rejected mid-block is not over-penalized.
+        self.bayes_accepted += accepted as u64;
+        self.bayes_tested += (accepted + 1).min(offered) as u64;
         if accepted >= offered {
             self.stats.full_accepts += 1;
             self.fails = 0;
@@ -498,10 +511,14 @@ impl CopyState {
         self.width = self.width.clamp(1, max_w);
     }
 
+    fn acceptance_probability(&self) -> f64 {
+        let p = ((self.bayes_accepted as f64) + 15.0)
+            / ((self.bayes_tested as f64) + 16.0);
+        p.clamp(0.5, 0.99)
+    }
+
     pub fn expected_tokens(&self, drafts: usize) -> f64 {
-        let p = ((self.stats.accepted_drafts as f64) + 15.0)
-            / ((self.stats.offered_drafts as f64) + 16.0);
-        let p = p.clamp(0.5, 0.99);
+        let p = self.acceptance_probability();
         if drafts == 0 {
             1.0
         } else {
@@ -761,6 +778,51 @@ mod tests {
         copy.feed(last + 1);
         assert_eq!(copy.tail.len(), COPY_TAIL_CAPACITY + 1);
         assert_eq!(*copy.tail.last().unwrap(), last + 1);
+    }
+
+    #[test]
+    fn causal_acceptance_denominator_counts_only_tested_prefix_positions() {
+        let config = CopyConfig::default();
+        // Full accept: all offered positions were causally verified.
+        let mut full = state(&[1, 2, 3, 4], &[], config);
+        full.copied(15, 15, 64);
+        assert_eq!(full.bayes_accepted, 15);
+        assert_eq!(full.bayes_tested, 15);
+        assert_eq!(full.acceptance_probability(), 30.0 / 31.0);
+        assert_eq!(full.expected_tokens(1), 1.0 + 30.0 / 31.0);
+        assert_eq!(full.stats().offered_drafts, 15);
+        assert_eq!(full.stats().accepted_drafts, 15);
+
+        // Partial accept: accepted drafts plus the first rejected position were tested.
+        let mut partial = state(&[1, 2, 3, 4], &[], config);
+        partial.copied(63, 10, 64);
+        assert_eq!(partial.bayes_accepted, 10);
+        assert_eq!(partial.bayes_tested, 11);
+        assert_eq!(partial.acceptance_probability(), 25.0 / 27.0);
+        assert_eq!(partial.expected_tokens(1), 1.0 + 25.0 / 27.0);
+        assert_eq!(partial.stats().offered_drafts, 63);
+        assert_eq!(partial.stats().accepted_drafts, 10);
+
+        // Zero accept: only the first offered position was causally tested.
+        let mut zero = state(&[1, 2, 3, 4], &[], config);
+        zero.copied(63, 0, 64);
+        assert_eq!(zero.bayes_accepted, 0);
+        assert_eq!(zero.bayes_tested, 1);
+        assert_eq!(zero.acceptance_probability(), 15.0 / 17.0);
+        assert_eq!(zero.expected_tokens(1), 1.0 + 15.0 / 17.0);
+
+        // A single-offer rejection also tests exactly that one position.
+        let mut single = state(&[1, 2, 3, 4], &[], config);
+        single.copied(1, 0, 64);
+        assert_eq!(single.bayes_accepted, 0);
+        assert_eq!(single.bayes_tested, 1);
+        assert_eq!(single.expected_tokens(1), 1.0 + 15.0 / 17.0);
+
+        // Offsets accumulate across rounds without charging rejected suffix positions.
+        partial.copied(15, 15, 64);
+        assert_eq!(partial.bayes_accepted, 25);
+        assert_eq!(partial.bayes_tested, 26);
+        assert_eq!(partial.acceptance_probability(), 40.0 / 42.0);
     }
 
     #[test]

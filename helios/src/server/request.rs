@@ -1493,6 +1493,32 @@ mod tests {
     }
 
     #[test]
+    fn explicit_zero_temperature_requires_declared_range_and_otherwise_clamps_to_default() {
+        let defaults = SamplingParameters {
+            temperature: 1.0,
+            ..SamplingParameters::default()
+        };
+        let without_range = SamplingRanges::default();
+        let clamped =
+            sampling_parameters(serde_json::json!({"temperature": 0.0}).as_object().unwrap(),
+                &defaults, &without_range)
+                .unwrap();
+        assert_eq!(clamped.temperature, defaults.temperature);
+
+        let with_range = SamplingRanges {
+            temperature: Some(SamplingRange { min: 0.0, max: 2.0 }),
+            ..SamplingRanges::default()
+        };
+        let greedy =
+            sampling_parameters(serde_json::json!({"temperature": 0.0}).as_object().unwrap(),
+                &defaults, &with_range)
+                .unwrap();
+        assert_eq!(greedy.temperature, 0.0);
+        greedy.validate().unwrap();
+        assert!(!greedy.is_stochastic());
+    }
+
+    #[test]
     fn sampling_rejects_nonnumeric_values_and_fractional_top_k() {
         for body in [
             serde_json::json!({"temperature":"0.5"}),

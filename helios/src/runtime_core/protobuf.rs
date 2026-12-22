@@ -1044,10 +1044,15 @@ mod tests {
             json["ranges"]["top_k"],
             serde_json::json!({"min":-1,"max":100})
         );
+        // Temperature zero is a valid greedy value, including as a declared range lower bound.
+        value.ranges.as_mut().unwrap().temperature = Some(wire::SamplingFloatRange {
+            min: Some(0.),
+            max: Some(1.5),
+        });
+        assert!(sampling_defaults(value.clone()).is_ok());
         for (min, max) in [
             (None, Some(1.5)),
             (Some(0.5), None),
-            (Some(0.), Some(1.5)),
             (Some(1.5), Some(2.)),
             (Some(2.), Some(0.5)),
             (Some(f32::NAN), Some(1.5)),

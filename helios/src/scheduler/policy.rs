@@ -3524,6 +3524,13 @@ impl RequestScheduler {
         }) else {
             return;
         };
+        let drafts = if kind == GraphKind::Speculative { capacity.saturating_sub(1) } else { 0 };
+        let packed = if kind == GraphKind::Speculative { batch * capacity } else { 0 };
+        let copy_only = kind == GraphKind::Speculative
+            && self.is_copy_only_speculative(batch, drafts, capacity, packed);
+        let copy_spec = copy_only.then(|| {
+            self.copy_graph_spec((GraphKind::Speculative, batch, drafts, capacity, packed, 0))
+        }).flatten();
         let mut offers = [(0usize, 0.0); REQUEST_LANES];
         let mut count = 0;
         for slot in bits(mask) {
@@ -3531,10 +3538,20 @@ impl RequestScheduler {
             if kind == GraphKind::Vision && capacity < r.vision_patches[0] {
                 continue;
             }
-            offers[count] = (
-                slot,
-                self.cached_lane_value(r, kind, batch, capacity, duration_ns, values[slot], curves),
-            );
+            let value = if let Some(spec) = copy_spec {
+                let drafts = self.ready_copy_draft_count_for_spec(r, spec);
+                if drafts == 0 {
+                    continue;
+                }
+                let expected = r
+                    .copy_state
+                    .as_ref()
+                    .map_or(1.0, |copy| copy.expected_tokens(drafts));
+                values[slot].decode(expected, duration_ns as f64 / 1e6)
+            } else {
+                self.cached_lane_value(r, kind, batch, capacity, duration_ns, values[slot], curves)
+            };
+            offers[count] = (slot, value);
             count += 1;
         }
         if count == 0 {
@@ -3578,8 +3595,6 @@ impl RequestScheduler {
             .filter(|(s, _)| selected & (1 << s) != 0)
             .map(|(_, v)| v)
             .sum();
-        let drafts = if kind == GraphKind::Speculative { capacity - 1 } else { 0 };
-        let packed = if kind == GraphKind::Speculative { batch * capacity } else { 0 };
         let key = cost::Key {
             drafts,
             kind,
@@ -4324,8 +4339,17 @@ impl RequestScheduler {
                 .map(|s| self.slots[s].request.as_ref().unwrap().last_use.0 as u128)
                 .sum::<u128>()
         };
+        let a_copy = a.kind == GraphKind::Speculative
+            && self.is_copy_only_speculative(a.batch, a.draft_tokens, a.capacity, a.packed_token_capacity);
+        let b_copy = b.kind == GraphKind::Speculative
+            && self.is_copy_only_speculative(b.batch, b.draft_tokens, b.capacity, b.packed_token_capacity);
         a.rate
             .compare(b.rate)
+            .then_with(|| if a_copy && b_copy {
+                a.capacity.cmp(&b.capacity)
+            } else {
+                std::cmp::Ordering::Equal
+            })
             .then(a.mask.count_ones().cmp(&b.mask.count_ones()))
             .then(last(b).cmp(&last(a)))
             .then(b.batch.cmp(&a.batch))

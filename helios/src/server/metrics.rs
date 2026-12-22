@@ -563,6 +563,11 @@ pub(super) struct Metrics {
     checkpoint_extra_work_ns: AtomicU64,
     checkpoint_anchor_guards: AtomicU64,
     pub(super) copyout_headroom_deferrals: AtomicU64,
+    copy_offers: AtomicU64,
+    copy_offered_tokens: AtomicU64,
+    copy_accepted_tokens: AtomicU64,
+    copy_copy_only_rounds: AtomicU64,
+    copy_hybrid_rounds: AtomicU64,
     active_requests: AtomicU64,
     free_slots: AtomicU64,
     retiring_slots: AtomicU64,
@@ -995,6 +1000,14 @@ impl Metrics {
         self.active_requests.store(active as u64, Ordering::Relaxed);
         self.free_slots.store(free as u64, Ordering::Relaxed);
         self.retiring_slots.store(retiring as u64, Ordering::Relaxed);
+    }
+
+    pub fn copy(&self, stats: crate::scheduler::CopyStats) {
+        self.copy_offers.store(stats.steps, Ordering::Relaxed);
+        self.copy_offered_tokens.store(stats.offered_drafts, Ordering::Relaxed);
+        self.copy_accepted_tokens.store(stats.accepted_drafts, Ordering::Relaxed);
+        self.copy_copy_only_rounds.store(stats.copy_only_rounds, Ordering::Relaxed);
+        self.copy_hybrid_rounds.store(stats.hybrid_rounds, Ordering::Relaxed);
     }
 
     pub fn scheduler(&self, stats: SchedulerStats) {
@@ -1531,6 +1544,38 @@ impl Metrics {
         ] {
             let _ = writeln!(text, "# HELP flare_{name} {help}\n# TYPE flare_{name} counter\nflare_{name} {}",
                              count.load(Ordering::Relaxed));
+        }
+        for (name, help, value) in [
+            (
+                "flare_copy_offers_total",
+                "Host copy-drafting offers recorded by the scheduler.",
+                self.copy_offers.load(Ordering::Relaxed),
+            ),
+            (
+                "flare_copy_offered_tokens_total",
+                "Draft tokens offered to copy-drafting graphs.",
+                self.copy_offered_tokens.load(Ordering::Relaxed),
+            ),
+            (
+                "flare_copy_accepted_tokens_total",
+                "Draft tokens accepted by copy-drafting verification.",
+                self.copy_accepted_tokens.load(Ordering::Relaxed),
+            ),
+            (
+                "flare_copy_copy_only_rounds_total",
+                "Completed copy-only graph rounds.",
+                self.copy_copy_only_rounds.load(Ordering::Relaxed),
+            ),
+            (
+                "flare_copy_hybrid_rounds_total",
+                "Completed hybrid copy/neural graph rounds.",
+                self.copy_hybrid_rounds.load(Ordering::Relaxed),
+            ),
+        ] {
+            let _ = writeln!(
+                text,
+                "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}"
+            );
         }
         text.push_str("# HELP flare_http_requests_total HTTP generation or token-count requests by API, before request validation.\n# TYPE flare_http_requests_total counter\n");
         for (api, count) in [
@@ -3549,6 +3594,33 @@ fn core_capacity_sizes_metrics_to_declared_draft_depth() {
         assert_eq!(metrics.speculative[0].len(), capacity);
         assert_eq!(metrics.draft_sources.len(), drafts);
         assert_eq!(metrics.draft_sources[drafts - 1][1].load(Ordering::Relaxed), 1);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn copy_stats_render_prometheus_counters() {
+    let metrics = Metrics::new(0, 0, 0, 16);
+    metrics.copy(crate::scheduler::CopyStats {
+        steps: 5,
+        offered_drafts: 120,
+        accepted_drafts: 90,
+        full_accepts: 3,
+        copy_only_rounds: 2,
+        hybrid_rounds: 3,
+    });
+    let text = metrics.render();
+    for line in [
+        "flare_copy_offers_total 5",
+        "flare_copy_offered_tokens_total 120",
+        "flare_copy_accepted_tokens_total 90",
+        "flare_copy_copy_only_rounds_total 2",
+        "flare_copy_hybrid_rounds_total 3",
+    ] {
+        assert!(
+            text.lines().any(|value| value == line),
+            "missing {line} in metrics output"
+        );
     }
 }
 

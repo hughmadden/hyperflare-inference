@@ -6825,6 +6825,153 @@ fn copy_only_graphs_adapt_width_without_polluting_neural_acceptance() {
 }
 
 #[test]
+fn copy_only_width_selection_prefers_narrowest_covering_ready_drafts_across_edit_hunk() {
+    let specs: Vec<(usize, usize, usize, usize, u64)> = vec![
+        (1, 0, 1, 1, 10_000_000),
+        (1, 7, 8, 8, 10_000_000),
+        (1, 15, 16, 16, 10_000_000),
+        (1, 31, 32, 32, 12_000_000),
+        // Even a wider graph with a faster measured time must not lock out the narrowest
+        // copy-only width that covers the request's currently ready drafts.
+        (1, 63, 64, 64, 1_000_000),
+    ];
+    let mut scheduler = copy_test_scheduler(1, &specs, &[1, 8, 16, 32, 64]);
+    scheduler
+        .speculative_graphs(&[(1, 1), (1, 8), (1, 16), (1, 32), (1, 64)])
+        .unwrap();
+    scheduler
+        .configure_copy_graphs(vec![
+            CopyGraphSpec {
+                geometry: (GraphKind::Speculative, 1, 15, 16, 16, 0),
+                copy_only: true,
+                stochastic_copy_exact: false,
+                max_copy_drafts: 15,
+            },
+            CopyGraphSpec {
+                geometry: (GraphKind::Speculative, 1, 31, 32, 32, 0),
+                copy_only: true,
+                stochastic_copy_exact: false,
+                max_copy_drafts: 31,
+            },
+            CopyGraphSpec {
+                geometry: (GraphKind::Speculative, 1, 63, 64, 64, 0),
+                copy_only: true,
+                stochastic_copy_exact: false,
+                max_copy_drafts: 63,
+            },
+        ])
+        .unwrap();
+    let mut prompt: Vec<u32> = (10..=25).collect();
+    prompt.extend(std::iter::repeat_n(1u32, 400));
+    prompt.extend(10..=24);
+    let mut request = spec(0, 400);
+    request.prompt = prompt.clone();
+    let handle = scheduler.admit(request).unwrap();
+    scheduler
+        .configure_request_copy(handle, &[], &[], false, false)
+        .unwrap();
+    drive_copy_decode(&mut scheduler, handle, prompt.len(), 1, 25);
+
+    let mut fence = 4u64;
+    let mut consumed = prompt.len() as i64;
+    let mut generated = 1i64;
+    for (width, offered) in [(16usize, 15usize), (32, 31), (64, 63)] {
+        let step = scheduler.plan().unwrap();
+        assert_eq!(step.kind, GraphKind::Speculative);
+        assert_eq!(step.token_capacity, width);
+        assert!(scheduler.is_copy_only_graph(step.geometry()));
+        scheduler.commit(&step, Fence(fence)).unwrap();
+        consumed += width as i64;
+        generated += width as i64;
+        scheduler
+            .complete(
+                Fence(fence),
+                &copied_vector_records(
+                    handle,
+                    fence,
+                    consumed,
+                    generated,
+                    &vec![1i64; width],
+                    offered as i64,
+                    offered as i64,
+                    width as i64,
+                ),
+                Default::default(),
+            )
+            .unwrap();
+        fence += 1;
+    }
+
+    // Short edit hunk: a W=64 round rejects after 10 accepted tokens, resetting the adaptive
+    // copy width and required wide match threshold while failing backoff doubles it.
+    let step = scheduler.plan().unwrap();
+    assert_eq!((step.kind, step.token_capacity), (GraphKind::Speculative, 64));
+    scheduler.commit(&step, Fence(fence)).unwrap();
+    let mut hunk_tokens = vec![1i64; 10];
+    hunk_tokens.push(900);
+    consumed += hunk_tokens.len() as i64;
+    generated += hunk_tokens.len() as i64;
+    scheduler
+        .complete(
+            Fence(fence),
+            &copied_vector_records(
+                handle,
+                fence,
+                consumed,
+                generated,
+                &hunk_tokens,
+                63,
+                10,
+                64,
+            ),
+            Default::default(),
+        )
+        .unwrap();
+    fence += 1;
+
+    // Re-match from the prompt prefix after the edit hunk; ready drafts are 15 again and the
+    // narrowest copy-only graph (W=16), not W=64, must be selected.
+    {
+        let request = scheduler.request_mut(handle).unwrap();
+        let copy = request.copy_state.as_mut().unwrap();
+        for token in (10..=25u32).chain(std::iter::repeat_n(1u32, 40)) {
+            copy.feed(token as i32);
+        }
+    }
+    for (width, offered) in [(16usize, 15usize), (32, 31), (64, 63)] {
+        let step = scheduler.plan().unwrap();
+        assert_eq!(step.kind, GraphKind::Speculative);
+        assert_eq!(
+            step.token_capacity, width,
+            "re-matched copy-only round must select the narrowest covering width"
+        );
+        assert!(scheduler.is_copy_only_graph(step.geometry()));
+        let proposal = scheduler.copy_proposal(&step, &step.lanes[0]).unwrap();
+        assert_eq!(proposal.tokens.len(), offered);
+        scheduler.commit(&step, Fence(fence)).unwrap();
+        consumed += width as i64;
+        generated += width as i64;
+        scheduler
+            .complete(
+                Fence(fence),
+                &copied_vector_records(
+                    handle,
+                    fence,
+                    consumed,
+                    generated,
+                    &vec![1i64; width],
+                    offered as i64,
+                    offered as i64,
+                    width as i64,
+                ),
+                Default::default(),
+            )
+            .unwrap();
+        fence += 1;
+    }
+}
+
+#[test]
 fn grammar_constrained_and_copy_disabled_requests_never_select_copy_only_graphs() {
     let prompt = copy_match_prompt();
     let mut scheduler = copy_lifecycle_scheduler();
@@ -9105,6 +9252,8 @@ fn device_bypassed_copy_proposal_preserves_neural_observations_and_skips_copy_cr
             offered_drafts: 7,
             accepted_drafts: 7,
             full_accepts: 1,
+            copy_only_rounds: 0,
+            hybrid_rounds: 1,
         }
     );
     {
@@ -9147,6 +9296,8 @@ fn device_bypassed_copy_proposal_preserves_neural_observations_and_skips_copy_cr
             offered_drafts: 10,
             accepted_drafts: 10,
             full_accepts: 2,
+            copy_only_rounds: 0,
+            hybrid_rounds: 2,
         }
     );
 
@@ -9862,6 +10013,8 @@ fn gpu_forecast_learning_updates_on_device_bypassed_copy_and_skips_executed_copy
             offered_drafts: 7,
             accepted_drafts: 7,
             full_accepts: 1,
+            copy_only_rounds: 0,
+            hybrid_rounds: 1,
         }
     );
     let after_exec = scheduler.forecasts.gpu_learning_snapshot(handle);
