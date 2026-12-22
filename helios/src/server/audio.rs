@@ -1095,7 +1095,45 @@ pub(super) async fn create_speech(
             );
         }
     };
-    match handle_speech(state, &model_catalog, ingress, req, cache_write_policy).await {
+    let mut client_core_parameters = req.core_parameters.clone().unwrap_or_default();
+    let speed_is_core_parameter = state
+        .runtime
+        .config()
+        .contract
+        .core_parameter("speed")
+        .is_some();
+    if let Some(speed) = req.speed
+        && speed_is_core_parameter
+    {
+        client_core_parameters.insert(
+            "speed".to_owned(),
+            crate::model::contract::canonical_core_parameter(speed),
+        );
+    }
+    let client_supplied_core_params =
+        req.core_parameters.is_some() || (req.speed.is_some() && speed_is_core_parameter);
+    let locked_core_parameters = match state.aliases.resolve_request(
+        req.model.as_deref(),
+        client_supplied_core_params,
+        &client_core_parameters,
+        &state.response_model,
+    ) {
+        Ok((_, locked)) => locked,
+        Err(rejection) => {
+            let (status, err_body) = rejection.into_http_parts(super::protocol::Protocol::Chat);
+            return (status, Json(err_body)).into_response();
+        }
+    };
+    match handle_speech(
+        state,
+        &model_catalog,
+        ingress,
+        req,
+        cache_write_policy,
+        locked_core_parameters,
+    )
+    .await
+    {
         Ok(response) => response,
         Err(error) => error_response(&error),
     }
@@ -1124,9 +1162,11 @@ async fn handle_speech(
     ingress: Arc<tokio::sync::OwnedSemaphorePermit>,
     req: SpeechRequest,
     cache_write_policy: crate::cache::PrefixCacheWritePolicy,
+    locked_core_parameters: Option<CoreParameters>,
 ) -> Result<Response> {
     let runtime = require_audio_speech(&state)?.clone();
-    if let Some(model) = req.model.as_deref()
+    if !state.aliases.is_configured()
+        && let Some(model) = req.model.as_deref()
         && !model_catalog.accepts(model)
     {
         return Err(Error::admission(
@@ -1253,27 +1293,47 @@ async fn handle_speech(
         ));
     }
 
-    let mut requested_core_params = req.core_parameters.unwrap_or_default();
-    if let Some(speed) = req.speed {
-        if !speed.is_finite() || speed <= 0.0 {
-            return Err(Error::admission(
-                AdmissionError::Invalid,
-                "speed must be a positive finite number",
-            ));
+    let core_parameters = if let Some(locked) = locked_core_parameters {
+        if let Some(speed) = req.speed {
+            if !speed.is_finite() || speed <= 0.0 {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "speed must be a positive finite number",
+                ));
+            }
+            if runtime.config().contract.core_parameter("speed").is_none()
+                && (speed - 1.0).abs() > 1e-4
+            {
+                return Err(Error::admission(
+                    AdmissionError::Feature,
+                    "speed adjustment is not supported by this model core",
+                ));
+            }
         }
-        if runtime.config().contract.core_parameter("speed").is_some() {
-            requested_core_params.insert("speed".to_owned(), speed);
-        } else if (speed - 1.0).abs() > 1e-4 {
-            return Err(Error::admission(
-                AdmissionError::Feature,
-                "speed adjustment is not supported by this model core",
-            ));
+        locked
+    } else {
+        let mut requested_core_params = req.core_parameters.unwrap_or_default();
+        if let Some(speed) = req.speed {
+            if !speed.is_finite() || speed <= 0.0 {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "speed must be a positive finite number",
+                ));
+            }
+            if runtime.config().contract.core_parameter("speed").is_some() {
+                requested_core_params.insert("speed".to_owned(), speed);
+            } else if (speed - 1.0).abs() > 1e-4 {
+                return Err(Error::admission(
+                    AdmissionError::Feature,
+                    "speed adjustment is not supported by this model core",
+                ));
+            }
         }
-    }
-    let core_parameters = runtime
-        .config()
-        .contract
-        .resolve_core_parameters(&requested_core_params)?;
+        runtime
+            .config()
+            .contract
+            .resolve_core_parameters(&requested_core_params)?
+    };
 
     let defaults = &runtime.config().sampling_defaults;
     let ranges = &runtime.config().sampling_ranges;
@@ -2879,6 +2939,7 @@ mod tests {
                 admin_lock: Arc::new(tokio::sync::Mutex::new(())),
                 in_flight_wake: Mutex::new(None),
                 chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+                aliases: Arc::new(crate::server::models::AliasBindings::default()),
             });
             let app = super::super::router(state.clone(), &served_names, max_body_bytes);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

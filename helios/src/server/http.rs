@@ -176,6 +176,7 @@ pub(super) enum PreparationError {
     Http(StatusCode, String),
     Failure(Error),
     PreviousResponseNotFound(String),
+    Alias(super::models::AliasRejection),
 }
 
 impl PreparationError {
@@ -186,6 +187,7 @@ impl PreparationError {
             Self::PreviousResponseNotFound(id) => {
                 (StatusCode::BAD_REQUEST, previous_response_not_found_body(&id))
             }
+            Self::Alias(rejection) => rejection.into_http_parts(protocol),
         }
     }
 }
@@ -276,6 +278,7 @@ fn splice_responses_conversation(
 
 fn finalize_cached_response(
     id: &str,
+    model: &str,
     capture_state: bool,
     store_response: bool,
     encoder: &Encoder,
@@ -291,6 +294,7 @@ fn finalize_cached_response(
     let response = store_response.then(|| encoder.response());
     Some(Arc::new(CachedResponse::new(
         id.to_owned(),
+        model.to_owned(),
         std::mem::take(canonical_conversation),
         prefix,
         response,
@@ -425,6 +429,18 @@ pub(super) async fn start_generation(
         let _ingress = preparation_ingress;
         let mut decoded =
             decode_request(protocol, &bytes, &encoding, prepare_state.max_body_bytes, count)?;
+        let (response_model, locked_core_parameters) = prepare_state
+            .aliases
+            .resolve_request(
+                decoded.model.as_deref(),
+                decoded.core_parameters_supplied,
+                &decoded.request.options.core_parameters,
+                &prepare_state.response_model,
+            )
+            .map_err(PreparationError::Alias)?;
+        if let Some(locked) = locked_core_parameters {
+            decoded.request.options.core_parameters = locked;
+        }
         decoded.request.options.cache_write_policy = cache_write_policy;
         if is_websocket {
             decoded.stream = true;
@@ -454,7 +470,9 @@ pub(super) async fn start_generation(
                 );
                 canonical_conversation = canonical;
                 decoded.request.input = inference::Input::Conversation(full);
-                previous_prefix = found.prefix.clone();
+                if found.model == response_model {
+                    previous_prefix = found.prefix.clone();
+                }
             } else if capture_state {
                 if let inference::Input::Conversation(messages) = &decoded.request.input {
                     let skip = usize::from(decoded.instructions.is_some());
@@ -522,7 +540,7 @@ pub(super) async fn start_generation(
         .map_err(preparation_error)?;
         let capture_prefix = capture_state;
         let chat_prefix_keys = (protocol == Protocol::Chat && !count)
-            .then(|| chat_prefix_cache_keys(&decoded.request))
+            .then(|| chat_prefix_cache_keys(&decoded.request, &response_model))
             .flatten();
         if previous_prefix.is_none()
             && let Some((full_key, head_key)) = chat_prefix_keys
@@ -578,6 +596,7 @@ pub(super) async fn start_generation(
             prepared.extend(clones);
         }
         Ok((
+            response_model,
             decoded,
             prepared,
             extra,
@@ -589,6 +608,7 @@ pub(super) async fn start_generation(
     })
     .await;
     let (
+        response_model,
         decoded,
         mut prepared,
         extra,
@@ -746,7 +766,7 @@ pub(super) async fn start_generation(
     let mut encoder = Encoder::new(
         protocol,
         id.clone(),
-        state.response_model.clone(),
+        response_model.clone(),
         created,
         decoded.request.choices,
         prompt_usage,
@@ -874,6 +894,7 @@ pub(super) async fn start_generation(
                     if protocol == Protocol::Responses
                         && let Some(cached) = finalize_cached_response(
                             &id,
+                            &response_model,
                             capture_state,
                             store_response,
                             &encoder,
@@ -983,7 +1004,7 @@ pub(super) async fn start_generation(
                             yield Delivery::Frame(encoder.start_choice(index));
                         }
                         let mut data = super::observed_chunk(
-                            &id, created, &state.response_model,
+                            &id, created, &response_model,
                             index, token, timestamp_ns, observation.include_usage);
                         if continuous_usage {
                             data["usage"] = encoder.usage_value();
@@ -1054,6 +1075,7 @@ pub(super) async fn start_generation(
                     if result.is_ok() && protocol == Protocol::Responses {
                         cached_ready = finalize_cached_response(
                             &id,
+                            &response_model,
                             capture_state,
                             store_response,
                             &encoder,
@@ -1467,6 +1489,9 @@ mod tests {
                 PreparationError::PreviousResponseNotFound(id) => {
                     panic!("unexpected previous_response_not_found: {id}");
                 }
+                PreparationError::Alias(rejection) => {
+                    panic!("unexpected alias rejection: {rejection:?}");
+                }
             }
         }
         for (input, expected_message) in [
@@ -1491,6 +1516,9 @@ mod tests {
                 }
                 PreparationError::PreviousResponseNotFound(id) => {
                     panic!("unexpected previous_response_not_found: {id}");
+                }
+                PreparationError::Alias(rejection) => {
+                    panic!("unexpected alias rejection: {rejection:?}");
                 }
             }
         }
@@ -1587,6 +1615,9 @@ mod tests {
                 Err(PreparationError::PreviousResponseNotFound(id)) => {
                     panic!("unexpected previous_response_not_found: {id}");
                 }
+                Err(PreparationError::Alias(rejection)) => {
+                    panic!("unexpected alias rejection: {rejection:?}");
+                }
                 Ok(_) => panic!("unrepresentable raw decimal bound must be rejected"),
             }
         }
@@ -1646,6 +1677,9 @@ mod tests {
             }
             PreparationError::PreviousResponseNotFound(id) => {
                 panic!("unexpected previous_response_not_found: {id}");
+            }
+            PreparationError::Alias(rejection) => {
+                panic!("unexpected alias rejection: {rejection:?}");
             }
         }
     }
@@ -1860,13 +1894,24 @@ fn hash_json_for_prefix(hasher: &mut impl std::hash::Hasher, value: &serde_json:
     }
 }
 
-fn chat_prefix_cache_keys(request: &inference::Request) -> Option<(u64, u64)> {
+fn chat_prefix_cache_keys(
+    request: &inference::Request,
+    response_model: &str,
+) -> Option<(u64, u64)> {
     use std::hash::{Hash, Hasher};
     let inference::Input::Conversation(messages) = &request.input else {
         return None;
     };
     let first = messages.first()?;
     let mut head = std::collections::hash_map::DefaultHasher::new();
+    response_model.hash(&mut head);
+    request.options.core_parameters.len().hash(&mut head);
+    for (k, &v) in &request.options.core_parameters {
+        k.hash(&mut head);
+        crate::model::contract::canonical_core_parameter(v)
+            .to_bits()
+            .hash(&mut head);
+    }
     request.options.cache_salt.hash(&mut head);
     request.options.template.len().hash(&mut head);
     if !request.options.template.is_empty() {
@@ -1939,9 +1984,11 @@ mod chat_prefix_cache_tests {
             parts: vec![inference::Part::Text("hello".into())],
             phase: None,
         };
-        let k_none = chat_prefix_cache_keys(&sample_request(None, user_msg.clone())).unwrap();
-        let k_a = chat_prefix_cache_keys(&sample_request(Some("a"), user_msg.clone())).unwrap();
-        let k_b = chat_prefix_cache_keys(&sample_request(Some("b"), user_msg)).unwrap();
+        let k_none =
+            chat_prefix_cache_keys(&sample_request(None, user_msg.clone()), "model").unwrap();
+        let k_a =
+            chat_prefix_cache_keys(&sample_request(Some("a"), user_msg.clone()), "model").unwrap();
+        let k_b = chat_prefix_cache_keys(&sample_request(Some("b"), user_msg), "model").unwrap();
         assert_ne!(k_none.1, k_a.1);
         assert_ne!(k_a.1, k_b.1);
         assert_ne!(k_a.0, k_b.0);
@@ -1967,8 +2014,8 @@ mod chat_prefix_cache_tests {
             phase: None,
         };
         assert_ne!(
-            chat_prefix_cache_keys(&sample_request(None, tr1)).unwrap(),
-            chat_prefix_cache_keys(&sample_request(None, tr2)).unwrap()
+            chat_prefix_cache_keys(&sample_request(None, tr1), "model").unwrap(),
+            chat_prefix_cache_keys(&sample_request(None, tr2), "model").unwrap()
         );
 
         let tc1 = inference::Message {
@@ -1992,8 +2039,8 @@ mod chat_prefix_cache_tests {
             phase: None,
         };
         assert_ne!(
-            chat_prefix_cache_keys(&sample_request(None, tc1)).unwrap(),
-            chat_prefix_cache_keys(&sample_request(None, tc2)).unwrap()
+            chat_prefix_cache_keys(&sample_request(None, tc1), "model").unwrap(),
+            chat_prefix_cache_keys(&sample_request(None, tc2), "model").unwrap()
         );
 
         let base_msg = inference::Message {
@@ -2018,20 +2065,20 @@ mod chat_prefix_cache_tests {
         tool_b.tools[0].parameters =
             serde_json::json!({"type": "object", "properties": {"b": {"type": "integer"}}});
         assert_ne!(
-            chat_prefix_cache_keys(&tool_a).unwrap(),
-            chat_prefix_cache_keys(&tool_b).unwrap()
+            chat_prefix_cache_keys(&tool_a, "model").unwrap(),
+            chat_prefix_cache_keys(&tool_b, "model").unwrap()
         );
         let mut tool_strict = tool_a.clone();
         tool_strict.tools[0].strict = true;
         assert_ne!(
-            chat_prefix_cache_keys(&tool_a).unwrap(),
-            chat_prefix_cache_keys(&tool_strict).unwrap()
+            chat_prefix_cache_keys(&tool_a, "model").unwrap(),
+            chat_prefix_cache_keys(&tool_strict, "model").unwrap()
         );
         let mut choice_req = tool_a.clone();
         choice_req.tool_choice = inference::ToolChoice::Required;
         assert_ne!(
-            chat_prefix_cache_keys(&tool_a).unwrap(),
-            chat_prefix_cache_keys(&choice_req).unwrap()
+            chat_prefix_cache_keys(&tool_a, "model").unwrap(),
+            chat_prefix_cache_keys(&choice_req, "model").unwrap()
         );
         let mut tmpl_a = sample_request(None, base_msg.clone());
         tmpl_a
@@ -2052,18 +2099,54 @@ mod chat_prefix_cache_tests {
             .template
             .insert("reasoning_effort".into(), serde_json::json!("high"));
         assert_eq!(
-            chat_prefix_cache_keys(&tmpl_a).unwrap(),
-            chat_prefix_cache_keys(&tmpl_reordered).unwrap()
+            chat_prefix_cache_keys(&tmpl_a, "model").unwrap(),
+            chat_prefix_cache_keys(&tmpl_reordered, "model").unwrap()
         );
-        let mut tmpl_diff = sample_request(None, base_msg);
+        let mut tmpl_diff = sample_request(None, base_msg.clone());
         tmpl_diff
             .options
             .template
             .insert("reasoning_effort".into(), serde_json::json!("low"));
         assert_ne!(
-            chat_prefix_cache_keys(&tmpl_a).unwrap(),
-            chat_prefix_cache_keys(&tmpl_diff).unwrap()
+            chat_prefix_cache_keys(&tmpl_a, "model").unwrap(),
+            chat_prefix_cache_keys(&tmpl_diff, "model").unwrap()
         );
+
+        // Model alias and core_parameters (e.g., steering_scale=0.0 vs 1.0) MUST NOT share a key.
+        let mut steered_off = sample_request(None, base_msg.clone());
+        steered_off
+            .options
+            .core_parameters
+            .insert("steering_scale".into(), 0.0);
+        let mut steered_on = sample_request(None, base_msg.clone());
+        steered_on
+            .options
+            .core_parameters
+            .insert("steering_scale".into(), 1.0);
+        let k_off = chat_prefix_cache_keys(&steered_off, "alias-stock").unwrap();
+        let k_on = chat_prefix_cache_keys(&steered_on, "alias-uncensored").unwrap();
+        let k_same_model_diff_param = chat_prefix_cache_keys(&steered_on, "alias-stock").unwrap();
+        let k_diff_model_same_param =
+            chat_prefix_cache_keys(&steered_off, "alias-uncensored").unwrap();
+        assert_ne!(k_off, k_on);
+        assert_ne!(k_off.1, k_on.1);
+        assert_ne!(k_off, k_same_model_diff_param);
+        assert_ne!(k_off, k_diff_model_same_param);
+
+        // Allowlisted per-alias core parameters must also isolate chat prefix keys.
+        let mut tool_0 = sample_request(None, base_msg.clone());
+        tool_0.options.core_parameters.insert("atlas_stir_tool".into(), 0.0);
+        tool_0.options.core_parameters.insert("atlas_stir_scale".into(), 0.0);
+        let mut tool_1 = tool_0.clone();
+        tool_1.options.core_parameters.insert("atlas_stir_tool".into(), 1.0);
+        let mut scale_1 = tool_0.clone();
+        scale_1.options.core_parameters.insert("atlas_stir_scale".into(), 1.0);
+        let k_tool0 = chat_prefix_cache_keys(&tool_0, "alias-dsh").unwrap();
+        let k_tool1 = chat_prefix_cache_keys(&tool_1, "alias-dsh").unwrap();
+        let k_scale1 = chat_prefix_cache_keys(&scale_1, "alias-dsh").unwrap();
+        assert_ne!(k_tool0, k_tool1);
+        assert_ne!(k_tool0, k_scale1);
+        assert_ne!(k_tool1, k_scale1);
     }
 
     #[test]
@@ -2081,20 +2164,20 @@ mod chat_prefix_cache_tests {
         let mut parts = base.clone();
         parts.options.prediction = Some("ignored".into());
         assert_eq!(
-            chat_prefix_cache_keys(&base).unwrap(),
-            chat_prefix_cache_keys(&with_a).unwrap()
+            chat_prefix_cache_keys(&base, "model").unwrap(),
+            chat_prefix_cache_keys(&with_a, "model").unwrap()
         );
         assert_eq!(
-            chat_prefix_cache_keys(&base).unwrap(),
-            chat_prefix_cache_keys(&with_b).unwrap()
+            chat_prefix_cache_keys(&base, "model").unwrap(),
+            chat_prefix_cache_keys(&with_b, "model").unwrap()
         );
         assert_eq!(
-            chat_prefix_cache_keys(&with_a).unwrap(),
-            chat_prefix_cache_keys(&with_b).unwrap()
+            chat_prefix_cache_keys(&with_a, "model").unwrap(),
+            chat_prefix_cache_keys(&with_b, "model").unwrap()
         );
         assert_eq!(
-            chat_prefix_cache_keys(&base).unwrap(),
-            chat_prefix_cache_keys(&parts).unwrap()
+            chat_prefix_cache_keys(&base, "model").unwrap(),
+            chat_prefix_cache_keys(&parts, "model").unwrap()
         );
     }
 }

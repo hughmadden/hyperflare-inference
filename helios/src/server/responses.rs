@@ -37,6 +37,8 @@ pub(super) const DEFAULT_TTL: Duration = Duration::from_secs(3600);
 #[derive(Clone, Debug)]
 pub(super) struct CachedResponse {
     pub id: String,
+    /// Resolved response model / alias that produced this response.
+    pub model: String,
     /// Canonical conversation items through this response's output, excluding
     /// top-level `instructions` (which remain per-request).
     pub conversation: Vec<inference::Message>,
@@ -51,17 +53,20 @@ pub(super) struct CachedResponse {
 impl CachedResponse {
     pub fn new(
         id: String,
+        model: String,
         conversation: Vec<inference::Message>,
         prefix: Option<Arc<RenderedPrefix>>,
         response: Option<Value>,
     ) -> Self {
         let estimated_bytes = std::mem::size_of::<Self>()
             + id.len()
+            + model.len()
             + estimate_messages_bytes(&conversation)
             + prefix.as_ref().map_or(0, |p| p.estimated_bytes())
             + response.as_ref().map_or(0, estimate_json_bytes);
         Self {
             id,
+            model,
             conversation,
             prefix,
             response,
@@ -343,6 +348,7 @@ mod tests {
     fn sample_entry(id: &str, text: &str) -> Arc<CachedResponse> {
         Arc::new(CachedResponse::new(
             id.to_owned(),
+            "test-model".to_owned(),
             vec![inference::Message {
                 role: inference::Role::User,
                 parts: vec![inference::Part::Text(text.to_owned())],
@@ -358,6 +364,7 @@ mod tests {
         let with_resp = sample_entry("r1", "hello");
         let without_resp = Arc::new(CachedResponse::new(
             "r1".to_owned(),
+            "test-model".to_owned(),
             with_resp.conversation.clone(),
             None,
             None,
