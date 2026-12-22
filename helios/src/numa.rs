@@ -211,6 +211,7 @@ pub(crate) fn domain_cpu_count(node: Option<u32>) -> usize {
 /// process's initial allowed CPU set (i.e. a multi-socket NUMA topology where
 /// isolating per-socket thread pools or per-socket CPU slots avoids cross-socket
 /// interconnects). Single-socket hosts return `false`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn is_strict_numa_subset(node: u32) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -266,6 +267,7 @@ pub(crate) fn pin_current_thread(node: Option<u32>, label: &str) -> bool {
 /// (single CPU when the node has `>= 8` CPUs and `slot` is in bounds, else the
 /// node's full allowed CPU mask); returns `false` on single-socket or non-Linux
 /// hosts so callers fall back to `eos::pin_current_thread`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn pin_current_thread_slot_on_node(
     node: Option<u32>,
     slot: usize,
@@ -400,6 +402,7 @@ pub(crate) fn pin_scope(node: Option<u32>, label: &str) -> PinGuard {
 /// region before first touch. Strictly fail-soft: logs at most one warning if
 /// `mbind` is unavailable or disallowed by container seccomp policy.
 #[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn bind_memory_preferred(address: usize, nbytes: usize, node: Option<u32>) {
     #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
     {

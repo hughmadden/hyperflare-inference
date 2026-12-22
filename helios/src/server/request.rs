@@ -1061,6 +1061,7 @@ fn sampling_number(
                 .filter(|v| v.is_finite())
                 .map(|v| {
                     let effective = v.clamp(min, max) as f32;
+                    let effective = if effective == 0.0 { 0.0 } else { effective };
                     // JSON decimals can differ from their FP32 bound on widening.
                     // Count policy changes, not ordinary FP32 representation loss.
                     if effective != v as f32 {
@@ -1514,6 +1515,30 @@ mod tests {
                 &defaults, &with_range)
                 .unwrap();
         assert_eq!(greedy.temperature, 0.0);
+        greedy.validate().unwrap();
+        assert!(!greedy.is_stochastic());
+    }
+
+    #[test]
+    fn negative_zero_temperature_normalizes_to_positive_zero_in_range() {
+        let defaults = SamplingParameters {
+            temperature: 1.0,
+            ..SamplingParameters::default()
+        };
+        let ranges = SamplingRanges {
+            temperature: Some(SamplingRange { min: 0.0, max: 2.0 }),
+            ..SamplingRanges::default()
+        };
+        let greedy = sampling_parameters(
+            serde_json::json!({"temperature": -0.0})
+                .as_object()
+                .unwrap(),
+            &defaults,
+            &ranges,
+        )
+        .unwrap();
+        assert_eq!(greedy.temperature, 0.0);
+        assert!(!greedy.temperature.is_sign_negative());
         greedy.validate().unwrap();
         assert!(!greedy.is_stochastic());
     }

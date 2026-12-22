@@ -23150,6 +23150,16 @@ fn http_state_with_aliases(
     Arc::new(state)
 }
 
+pub(in crate::server) fn grpc_alias_test_state(
+    aliases: &[super::super::models::ModelAlias],
+) -> Arc<super::super::HttpState> {
+    let mut fixture = Fixture::new();
+    fixture.config.contract = crate::model::testing::metadata();
+    enable_steering_core_parameter(&mut fixture.config);
+    let (sender, _receiver) = mpsc::sync_channel(4);
+    http_state_with_aliases(fixture, sender, aliases)
+}
+
 fn http_json_request(
     address: std::net::SocketAddr,
     method: &str,
