@@ -697,7 +697,11 @@ impl RequestScheduler {
                     .into(),
             );
         }
-        self.snapshot_pages = ranges.to_vec();
+        if ranges.iter().all(|r| r.is_empty()) {
+            self.snapshot_pages.clear();
+        } else {
+            self.snapshot_pages = ranges.to_vec();
+        }
         Ok(())
     }
 
@@ -4451,5 +4455,69 @@ mod tests {
             assert_eq!(s.cache.checkpoint(same_epoch_leaf).is_ok(), !preserve);
             s.free_pages.extend(held);
         }
+    }
+
+    #[test]
+    fn all_empty_snapshot_aliases_use_unaliased_fast_path_during_preemption() {
+        let mut s = super::super::tests::scheduler(4, 16, 16);
+        s.enable_evictions();
+        s.share_snapshot_pages(&vec![0..0; 16]).unwrap();
+        assert!(
+            s.snapshot_pages.is_empty(),
+            "all-empty 0..0 aliases must clear snapshot_pages to stay on the unaliased fast path"
+        );
+        assert_eq!(s.free_snapshot_count(), 16);
+
+        // Publish and pin a cached checkpoint occupying PageId(0) and SnapshotId(0).
+        s.reserve_snapshot_id(SnapshotId(0));
+        s.free_pages.remove(&PageId(0));
+        let hist = history_fill(11, 64);
+        let pinned = publish_at(
+            &mut s,
+            &hist,
+            None,
+            64,
+            vec![PageId(0)],
+            SnapshotId(0),
+            crate::cache::RetentionRole::Anchor,
+            1,
+        );
+        s.cache.pin(pinned).unwrap();
+        assert_eq!(s.free_snapshot_count(), 15);
+        assert_eq!(s.free_page_count(), 15);
+
+        // Admit two growable decoders that consume all 15 remaining KV pages (8 + 7).
+        let mut spec1 = super::super::tests::spec(64 * 7, 256);
+        spec1.prompt.fill(21);
+        spec1.growable_output = true;
+        let h1 = s.admit(spec1).unwrap();
+
+        let mut spec2 = super::super::tests::spec(64 * 6, 256);
+        spec2.prompt.fill(22);
+        spec2.growable_output = true;
+        let h2 = s.admit(spec2).unwrap();
+
+        assert_eq!(s.free_page_count(), 0);
+
+        // Both decoders have consumed all reserved pages right up to a page boundary so `h1`
+        // still demands `decode_growth_pages() >= 1` while `h2` is preempted with 0 free pages.
+        for (handle, consumed) in [(h1, 64 * 8), (h2, 64 * 7)] {
+            let req = s.request_mut(handle).unwrap();
+            req.private_pages.extend(req.reserved_pages.drain(..));
+            req.phase = RequestPhase::Decode;
+            req.consumed_tokens = consumed;
+            req.scheduled_consumed = consumed;
+        }
+        assert_eq!(s.free_page_count(), 0);
+        assert!(s.free_page_count() < s.decode_growth_pages());
+
+        s.preempt_newest().unwrap();
+        assert_eq!(s.stats().preemptions, 1);
+        assert!(
+            s.request(h2).unwrap().terminal_snapshot.is_some(),
+            "unaliased preemption must retain a terminal snapshot even with 0 free KV pages"
+        );
+        assert_eq!(s.stats().checkpoint_skip_storage, 0);
+        assert!(s.cache.checkpoint(pinned).is_ok());
     }
 }

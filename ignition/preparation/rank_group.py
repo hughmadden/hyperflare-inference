@@ -12,17 +12,61 @@ import traceback
 from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Timer
 
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from ignition.progress import phase
 from .collectives import local_progress_pair
+from .cuda_backing import check_cuda_backing
 from .tuning_replicas import TuningComplete
 
 
 # Peers wait here while rank zero compiles the complete serving catalog.
 _PREPARATION_TIMEOUT = timedelta(hours=2)
+
+
+def _arm_fatal_exit():
+    # The native supervisor writes to stderr before signalling peers. Its abort
+    # binding releases the GIL, so a full pipe need not prevent process exit.
+    deadline = Timer(1, os._exit, (1,))
+    deadline.daemon = True
+    deadline.start()
+
+
+def abort_export(group, reason="rank export failed; staging retained"):
+    """Bypass Python diagnostics and workspace destruction while peers may write."""
+    _abort_group(group, reason)
+
+
+def _abort_group(group, reason):
+    try:
+        _arm_fatal_exit()
+        group.supervisor.abort(reason)
+    finally:
+        # Peers bind their lifetime to this process before reporting ready.
+        # Even a failed timer start or interrupted abort must bypass destructors.
+        os._exit(1)
+
+
+@contextlib.contextmanager
+def export_exchange(group):
+    """Bound live but stalled peers without starting coordinated shutdown early."""
+    # A readable control pipe can contain only part of a reply. Cover the entire
+    # exchange, including blocked sends, while the supervisor watches peer exits.
+    watchdog = Timer(_PREPARATION_TIMEOUT.total_seconds(), abort_export,
+                     (group, "rank export control exchange timed out"))
+    watchdog.daemon = True
+    watchdog.start()
+    try:
+        yield
+    finally:
+        watchdog.cancel()
+        # Cancellation alone can race a timeout already entering abort.
+        watchdog.join(timeout=1)
+        if watchdog.is_alive():
+            os._exit(1)
 
 
 def _use_loopback():
@@ -102,6 +146,7 @@ def _peer(parent, snapshot, config, rank, rendezvous, connection, control, prepa
         command = control.recv()
         if isinstance(command, tuple) and command[0] == "embedding_tables":
             _, catalog, count = command
+            check_cuda_backing(storage)
             _receive_embedding_tables(control, model, catalog, count)
             command = control.recv()
         release_export = False
@@ -128,10 +173,12 @@ def _peer(parent, snapshot, config, rank, rendezvous, connection, control, prepa
         elif isinstance(command, tuple) and command[0] == "direct":
             from ignition.direct.executor import serve_peer
 
+            check_cuda_backing(storage)
             serve_peer(model, connection, **command[1])
         elif command == "benchmark":
             from ignition.bench.executor import serve_peer
 
+            check_cuda_backing(storage)
             serve_peer(model, connection)
         elif command != "close" and not release_export:
             raise RuntimeError("invalid prepared rank handoff")
@@ -141,6 +188,8 @@ def _peer(parent, snapshot, config, rank, rendezvous, connection, control, prepa
             for region in storage.host_regions:
                 region.close()
         if release_export:
+            # A native free can fail during teardown without raising in close().
+            check_cuda_backing(storage)
             control.send("export_released")
             if control.recv() != "close":
                 raise RuntimeError("expected coordinated shutdown after export resource release")
@@ -154,8 +203,12 @@ def _peer(parent, snapshot, config, rank, rendezvous, connection, control, prepa
         connection.close()
         dist.destroy_process_group()
     except BaseException:  # noqa: BLE001 - Never unwind CUDA resources around a stranded collective.
-        traceback.print_exc()
-        os._exit(1)
+        try:
+            # Peer exit, not the traceback, notifies the supervisor of failure.
+            _arm_fatal_exit()
+            traceback.print_exc()
+        finally:
+            os._exit(1)
     # Explicit cleanup has drained rank work and released shared resources.
     # Process exit reclaims residual CUDA owners without interpreter finalization.
     os._exit(0)
@@ -184,9 +237,13 @@ class PreparedRankGroup:
 
         return self._start_native(start)
 
-    def _start_native(self, start):
+    def _check_start(self):
         if self._started or self._closed:
             raise RuntimeError("prepared rank group has already been consumed or closed")
+        check_cuda_backing(getattr(self.model, "_core_storage", None))
+
+    def _start_native(self, start):
+        self._check_start()
         try:
             if self.model.embedding_catalog is not None:
                 from multiprocessing.reduction import send_handle
@@ -195,6 +252,7 @@ class PreparedRankGroup:
                     tables = self.model.prepare_embedding_tables()
                     stage.update(f"{tables.nbytes / (1 << 30):.1f} GiB on rank zero; binding {len(self.processes)} peers")
                 descriptors = tables.descriptors
+                check_cuda_backing(getattr(self.model, "_core_storage", None))
                 for control, process in zip(self.controls, self.processes, strict=True):
                     control.send(("embedding_tables", self.model.embedding_catalog, len(descriptors)))
                     for descriptor in descriptors:
@@ -202,6 +260,7 @@ class PreparedRankGroup:
                 for control in self.controls:
                     if control.recv() != "embedding_tables_ready":
                         raise RuntimeError("rank did not confirm its resident embedding binding")
+                check_cuda_backing(getattr(self.model, "_core_storage", None))
             for control in self.controls:
                 control.send("serve")
                 control.close()
@@ -211,8 +270,7 @@ class PreparedRankGroup:
                 connection.close()
             return server
         except BaseException:  # noqa: BLE001 - Startup failure can strand peer collectives.
-            traceback.print_exc()
-            self.supervisor.abort("native rank-group startup failed")
+            _abort_group(self, "native rank-group startup failed")
 
     def start_direct(self, *, eager):
         """Hand every peer to Ignition's diagnostic step loop; returns the sockets that carry its steps.
@@ -221,23 +279,22 @@ class PreparedRankGroup:
         rank executes the same steps in order. Rank zero sends the loop's stop
         message before closing the group.
         """
-        if self._started or self._closed:
-            raise RuntimeError("prepared rank group has already been consumed or closed")
-        for control in self.controls:
-            control.send(("direct", {"eager": eager}))
-            control.close()
-        self._started = True
-        return list(self.connections)
+        return self._start_diagnostic(("direct", {"eager": eager}))
 
     def start_benchmark(self):
         """Hand every peer to restored CUDA graph measurements without native serving."""
-        if self._started or self._closed:
-            raise RuntimeError("prepared rank group has already been consumed or closed")
-        for control in self.controls:
-            control.send("benchmark")
-            control.close()
-        self._started = True
-        return list(self.connections)
+        return self._start_diagnostic("benchmark")
+
+    def _start_diagnostic(self, command):
+        self._check_start()
+        try:
+            for control in self.controls:
+                control.send(command)
+                control.close()
+            self._started = True
+            return list(self.connections)
+        except BaseException:
+            _abort_group(self, "diagnostic rank-group startup failed")
 
     def close(self, *, after_export=False):
         if self._closed:
@@ -267,8 +324,9 @@ class PreparedRankGroup:
             self.rendezvous.cleanup()
             self._closed = True
         except BaseException:  # noqa: BLE001 - Failed drain requires process-level reclamation.
-            traceback.print_exc()
-            self.supervisor.abort("rank-group cleanup could not confirm drain")
+            if after_export:
+                abort_export(self, "rank-group cleanup could not confirm export drain")
+            _abort_group(self, "rank-group cleanup could not confirm drain")
 
     def __enter__(self):
         return self

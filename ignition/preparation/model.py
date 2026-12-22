@@ -12,7 +12,9 @@ from threading import get_ident
 from types import MappingProxyType
 
 import torch
+from b12x.preparation import types as lifecycle
 
+from .cuda_backing import guard_cuda_backing
 from .execution import PreparedExecution
 
 
@@ -105,6 +107,7 @@ class PreparedModel(PreparedExecution):
         from .persistent import active_core_storage
 
         storage = active_core_storage()
+        self._core_storage = storage
         self._close_resources = tuple(close_resources)
         if (
             self._grammar_delivery_state is not None
@@ -145,8 +148,9 @@ class PreparedModel(PreparedExecution):
 
         if not hasattr(flare_heliopause, "EmbeddingTables"):
             raise RuntimeError("resident embedding tables require rebuilding the installed Heliopause extension")
+        manifest = self.manifest()
         tables = flare_heliopause.EmbeddingTables(self.embedding_catalog, descriptors=descriptors)
-        binding = tables.bind(self.manifest(), self.export_events)
+        binding = tables.bind(manifest, self.export_events)
         self.embedding_tables, self._embedding_binding = tables, binding
         return tables
 
@@ -177,12 +181,13 @@ class PreparedModel(PreparedExecution):
             with TemporaryDirectory(prefix="flare-debug-assets-") as asset_dir:
                 if isinstance(config.get("assets"), Mapping):
                     config["assets"] = _materialize_server_assets(config["assets"], Path(asset_dir))
-                torch.cuda.synchronize(self.device)
+                self._synchronize_handoff()
                 try:
                     arguments = {} if peers is None else {"peer_fds": [peer.fileno() for peer in peers]}
                     server = flare_heliopause.Server(self, manifest, json.dumps(config), **arguments)
                 except BaseException as error:
                     if getattr(error, "resources_retained", False):
+                        lifecycle.quarantine_cuda_work(self)
                         self._startup_undrained = True
                         self._consumed = True
                     raise
@@ -209,7 +214,13 @@ class PreparedModel(PreparedExecution):
 
     def close(self):
         with self._handoff_lock:
-            self._close_locked()
+            try:
+                self._close_locked()
+            finally:
+                # A session or resource can fail its own fence. Retain the
+                # entire bundle, not just the resource whose close raised.
+                if not self.closed and lifecycle.cuda_work_quarantined():
+                    lifecycle.quarantine_cuda_work(self)
 
     def _close_locked(self):
         if self.closed:
@@ -220,24 +231,28 @@ class PreparedModel(PreparedExecution):
             raise RuntimeError("native startup could not confirm stream drain; prepared resources remain retained")
         shutdown_error = None
         if self.runtime is not None:
-            try:
-                self.runtime.close()
-            except BaseException as error:
+            with guard_cuda_backing(self):
+                try:
+                    self.runtime.close()
+                except BaseException as error:
+                    if not self.runtime.drained:
+                        raise
+                    shutdown_error = error
                 if not self.runtime.drained:
-                    raise
-                shutdown_error = error
-            if not self.runtime.drained:
-                raise RuntimeError("native streams did not drain; prepared resources remain retained")
+                    raise RuntimeError("native streams did not drain; prepared resources remain retained")
         elif self._consumed and not self._rank_drained:
             raise RuntimeError("externally started executor must retain this model until its own shutdown")
         from .capture import reset_captured_graphs
 
-        reset_captured_graphs(self.graphs, drain_device=self.device)
+        reset_captured_graphs(self.graphs, drain_device=self.device, drain_owners=(self,), storage=self._core_storage)
         for resource in self._graph_resources:
             resource.close()
+            lifecycle.check_cuda_work()
         self.session.close()
+        lifecycle.check_cuda_work()
         for resource in self._close_resources:
             resource.close()
+            lifecycle.check_cuda_work()
         self.rebuild_weights = None
         self._resources = ()
         self._buffers = MappingProxyType({})
@@ -253,6 +268,7 @@ class PreparedModel(PreparedExecution):
         self.benchmark_observers = None
         self.session = None
         self._close_resources = ()
+        self._core_storage = None
         self._graph_resources = ()
         self.runtime = None
         self._embedding_binding = self.embedding_tables = None

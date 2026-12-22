@@ -40,13 +40,35 @@ struct CpuCodec {
     encode_buf: Vec<u8>,
 }
 
+impl CpuCodec {
+    // A restore may overwrite pinned staging but never the capture encoder's
+    // output buffer. Its max packet covers the entire staging allocation.
+    fn capture_spans<S: AsRef<[DeviceSpan]>>(
+        &mut self,
+        stream: &Stream,
+        event: &Event,
+        gate: Option<&TimedGate<'_, '_>>,
+        spans: &[(usize, S)],
+        bytes: usize,
+    ) -> Result<()> {
+        let cursor = gate.and_then(TimedGate::cursor);
+        if cursor.is_some_and(|c| c.batch.get() != 0) {
+            self.staging.bytes_mut()[..bytes].copy_from_slice(&self.encode_buf[..bytes]);
+        }
+        let result = copy_spans_batch(stream, event, gate, Direction::Out, spans, self.staging_alias);
+        if gate.is_some_and(|g| g.paused.get()) && cursor.is_some_and(|c| c.batch.get() != 0) {
+            self.encode_buf[..bytes].copy_from_slice(&self.staging.bytes()[..bytes]);
+        }
+        result
+    }
+}
+
 struct GpuCodec {
     codec: Arc<Mutex<GpuRankCodec>>,
     page_batch_cap: usize,
 }
 
 pub(super) struct RankCodec {
-    counters: DecodeCounters,
     write_mode: KvCompression,
     cpu_profile: [u8; 32],
     gpu_profile: [u8; 32],
@@ -63,14 +85,12 @@ impl RankCodec {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         rank: usize,
         context: usize,
         stream: &Stream,
         event: &Event,
         geometry: &CacheGeometry,
-        counters: DecodeCounters,
         gpu_cubin: Option<&[u8]>,
         shared_gpu: Option<&SharedGpuCodecs>,
     ) -> Result<Self> {
@@ -101,8 +121,8 @@ impl RankCodec {
         let gpu_page = GpuPlan::from_plan(&page).map_err(|e| invalid(e.to_string()))?;
         let gpu_row = GpuPlan::from_plan(&row).map_err(|e| invalid(e.to_string()))?;
 
-        // Only GPU mode loads the embedded GPU codec cubin and allocates the shared
-        // per-rank GPU workspace; CPU mode allocates no GPU VRAM.
+        // Only GPU mode loads the embedded GPU codec cubin and allocates the
+        // worker-owned per-rank GPU workspace; CPU mode allocates no GPU VRAM.
         let gpu = match geometry.placement {
             KvCompression::Gpu => {
                 let cubin = gpu_cubin
@@ -140,7 +160,6 @@ impl RankCodec {
         let _ = cpu_pool().map_err(|e| invalid(e.to_string()))?;
 
         Ok(Self {
-            counters,
             write_mode: geometry.placement,
             cpu_profile,
             gpu_profile,
@@ -165,11 +184,16 @@ impl RankCodec {
         layout: &RankLayout,
         stream: &Stream,
         event: &Event,
-        copy_gate: Option<&TimedGate<'_>>,
+        copy_gate: Option<&TimedGate<'_, '_>>,
+        counters: Option<&DecodeCounters>,
         job: &Job,
         window: &Window,
     ) -> Result<u64> {
         let mut stats = DecodeStats::default();
+        let cursor = copy_gate.and_then(TimedGate::cursor);
+        if let Some(c) = cursor {
+            stats.transform_ns = c.transform_ns.get();
+        }
         let result = match job.direction {
             Direction::In => self.restore_window(
                 rank,
@@ -194,8 +218,12 @@ impl RankCodec {
                 &mut stats,
             ),
         };
-        {
-            let mut totals = self.counters.lock().unwrap();
+        if let Some(c) = cursor && copy_gate.is_some_and(|g| g.paused.get()) {
+            c.transform_ns.set(stats.transform_ns);
+            return result;
+        }
+        if let Some(counters) = counters {
+            let mut totals = counters.lock().unwrap();
             totals.transform_ns += stats.transform_ns;
             totals.stored_bytes += stats.stored_bytes;
             match &result {
@@ -232,7 +260,7 @@ impl RankCodec {
         layout: &RankLayout,
         stream: &Stream,
         event: &Event,
-        copy_gate: Option<&TimedGate<'_>>,
+        copy_gate: Option<&TimedGate<'_, '_>>,
         job: &Job,
         window: &Window,
         stats: &mut DecodeStats,
@@ -243,8 +271,16 @@ impl RankCodec {
             .ok_or_else(|| invalid("capture job missing capture target"))?;
         reject_duplicate_pages(job)?;
         let first = window.first;
-        let mut transferred = 0u64;
-        let mut stored = 0u64;
+        let cursor = copy_gate.and_then(TimedGate::cursor);
+        let first_page = cursor.map_or(0, |c| c.pages.get());
+        let mut transferred = (first_page * self.original_bytes(false)) as u64;
+        let mut stored = cursor.map_or(0, |c| c.stored.get());
+        let checkpoint_pages = |count, stored| {
+            if let Some(c) = cursor {
+                c.pages.set(count);
+                c.stored.set(stored);
+            }
+        };
         match self.write_mode {
             KvCompression::Gpu => {
                 let page_bytes = self.original_bytes(false);
@@ -259,7 +295,7 @@ impl RankCodec {
                     1
                 };
                 if batch_cap > 1 && job.pages.len() > 1 {
-                    let mut page_offset = 0usize;
+                    let mut page_offset = first_page;
                     if let Some(gate) = copy_gate {
                         // With CopyEngineGate attached, pace background D2H captures in
                         // configured quanta (default 4 MiB, or one whole page when a single
@@ -275,7 +311,7 @@ impl RankCodec {
                         run_gated_gpu_codec_wave(
                             gate,
                             &gpu.codec,
-                            job.pages.chunks(gated_batch_cap),
+                            job.pages[first_page..].chunks(gated_batch_cap),
                             |chunk| {
                                 let mut units = Vec::with_capacity(chunk.len());
                                 let mut spans_per_page = Vec::with_capacity(chunk.len());
@@ -293,10 +329,11 @@ impl RankCodec {
                                         ..Default::default()
                                     });
                                 }
-                                page_offset += chunk.len();
-                                Ok((units, spans_per_page))
+                                let next_page_offset = page_offset + chunk.len();
+                                page_offset = next_page_offset;
+                                Ok((units, spans_per_page, next_page_offset))
                             },
-                            |(units, spans_per_page), guard, ce, has_more| {
+                            |(units, spans_per_page, next_page_offset), guard, ce, has_more| {
                                 let start = Instant::now();
                                 let res = guard.encode_pages_batch_with_release(
                                     page_plan,
@@ -305,24 +342,27 @@ impl RankCodec {
                                     &spans_per_page,
                                     stream,
                                     event,
-                                    || {
+                                    |bytes| {
+                                        if let Some(lease) = ce.as_mut() {
+                                            lease.record_capture_payload(bytes);
+                                        }
                                         crate::offload::copy_gate::OffloadBatchGuard::release_unless_continuing(
                                             ce,
-                                            has_more,
+                                            has_more && !gate.should_yield_capture(),
                                         );
                                     },
                                     |unit, bytes| capture.push_slice(unit, bytes),
                                 );
-                                let stored_len = sync_on_err(stream, res).map_err(decode_error)?;
+                                let stored_len = drain_on_err(stream, event, copy_gate, res)?;
                                 stats.transform_ns += start.elapsed().as_nanos() as u64;
                                 stored += stored_len;
+                                checkpoint_pages(next_page_offset, stored);
                                 Ok(())
                             },
                         )?;
                     } else {
-                        // Without CopyEngineGate, pipeline up to 4 batches per lock acquisition
-                        // so host slab copies overlap with GPU encoding while bounding mutex
-                        // hold time and span-list allocation for concurrent restores.
+                        // Without CopyEngineGate, pipeline up to 4 batches per wave so host slab
+                        // copies overlap with GPU encoding while bounding span-list allocation.
                         const MAX_PIPELINE_BATCHES: usize = 4;
                         let wave_pages = batch_cap * MAX_PIPELINE_BATCHES;
                         for wave in job.pages.chunks(wave_pages) {
@@ -354,9 +394,9 @@ impl RankCodec {
                                     .map(|(u, s)| (u.as_slice(), s.as_slice()))
                                     .collect();
                             let (stored_len, elapsed) =
-                                with_gpu_codec_locked(None, &gpu.codec, |guard| {
+                                with_gpu_codec_gate(None, &gpu.codec, |codec| {
                                     let start = Instant::now();
-                                    let res = guard.encode_pages_batches_with(
+                                    let res = codec.encode_pages_batches_with(
                                         page_plan,
                                         &batch_refs,
                                         &self.gpu_profile,
@@ -365,7 +405,7 @@ impl RankCodec {
                                         |unit, bytes| capture.push_slice(unit, bytes),
                                     );
                                     Ok((
-                                        sync_on_err(stream, res).map_err(decode_error)?,
+                                        drain_on_err(stream, event, None, res)?,
                                         start.elapsed(),
                                     ))
                                 })?;
@@ -373,9 +413,9 @@ impl RankCodec {
                             stored += stored_len;
                         }
                     }
-                    transferred += (page_bytes * job.pages.len()) as u64;
+                    transferred += (page_bytes * (job.pages.len() - first_page)) as u64;
                 } else {
-                    for (i, (page, _)) in job.pages.iter().enumerate() {
+                    for (i, (page, _)) in job.pages.iter().enumerate().skip(first_page) {
                         let spans = device_spans(geometry, layout, false, u64::from(page.0))?;
                         let base_unit = PackedUnit {
                             kind: Kind::Page as i32,
@@ -385,19 +425,18 @@ impl RankCodec {
                         };
                         let (stored_len, elapsed) = with_gpu_codec_releasing_gate(
                             copy_gate,
-                            OffloadPriority::Background,
                             &gpu.codec,
-                            |guard, ce| {
+                            |codec, ce| {
                                 let start = Instant::now();
-                                let res = guard.encode_from_device_with_release(
+                                let res = codec.encode_from_device_with_release(
                                     page_plan,
                                     base_unit,
                                     &self.gpu_profile,
                                     &spans,
                                     stream,
                                     event,
-                                    || {
-                                        ce.take();
+                                    |bytes| {
+                                        if let Some(lease) = ce.take() { lease.complete_capture(bytes); }
                                     },
                                     |unit, bytes| {
                                         let slen = unit.stored_length;
@@ -406,7 +445,7 @@ impl RankCodec {
                                     },
                                 );
                                 Ok((
-                                    sync_on_err(stream, res).map_err(decode_error)?,
+                                    drain_on_err(stream, event, copy_gate, res)?,
                                     start.elapsed(),
                                 ))
                             },
@@ -414,6 +453,7 @@ impl RankCodec {
                         stats.transform_ns += elapsed.as_nanos() as u64;
                         stored += stored_len;
                         transferred += page_bytes as u64;
+                        checkpoint_pages(i + 1, stored);
                     }
                 }
                 if let Some((slot, _)) = &job.row {
@@ -425,21 +465,18 @@ impl RankCodec {
                         stored_rank: rank as u32,
                         ..Default::default()
                     };
-                    let (stored_len, elapsed) = with_gpu_codec_releasing_gate(
-                        copy_gate,
-                        OffloadPriority::Background,
-                        &gpu.codec,
-                        |guard, ce| {
+                    let (stored_len, elapsed) =
+                        with_gpu_codec_releasing_gate(copy_gate, &gpu.codec, |codec, ce| {
                             let start = Instant::now();
-                            let res = guard.encode_from_device_with_release(
+                            let res = codec.encode_from_device_with_release(
                                 &self.cpu.gpu_row,
                                 base_unit,
                                 &self.gpu_profile,
                                 &spans,
                                 stream,
                                 event,
-                                || {
-                                    ce.take();
+                                |bytes| {
+                                    if let Some(lease) = ce.take() { lease.complete_capture(bytes); }
                                 },
                                 |unit, bytes| {
                                     let slen = unit.stored_length;
@@ -448,7 +485,7 @@ impl RankCodec {
                                 },
                             );
                             Ok((
-                                sync_on_err(stream, res).map_err(decode_error)?,
+                                drain_on_err(stream, event, copy_gate, res)?,
                                 start.elapsed(),
                             ))
                         })?;
@@ -463,8 +500,8 @@ impl RankCodec {
                 // max(page, row)): one D2H burst + one sync, then parallel Rayon encode.
                 let page_bytes = self.cpu.page.original_bytes();
                 let batch_cap = (self.cpu.staging.bytes().len() / page_bytes.max(1)).max(1);
-                let mut page_offset = 0usize;
-                for chunk in job.pages.chunks(batch_cap) {
+                let mut page_offset = first_page;
+                for chunk in job.pages[first_page..].chunks(batch_cap) {
                     let mut batch_spans = Vec::with_capacity(chunk.len());
                     for (slot_idx, (page, _)) in chunk.iter().enumerate() {
                         let spans = device_spans(geometry, layout, false, u64::from(page.0))?;
@@ -475,14 +512,7 @@ impl RankCodec {
                         );
                         batch_spans.push((slot_start, spans));
                     }
-                    copy_spans_batch(
-                        stream,
-                        event,
-                        copy_gate,
-                        Direction::Out,
-                        &batch_spans,
-                        self.cpu.staging_alias,
-                    )?;
+                    self.cpu.capture_spans(stream, event, copy_gate, &batch_spans, chunk.len() * page_bytes)?;
                     let start = Instant::now();
                     let staging = self.cpu.staging.bytes();
                     let page_plan = &self.cpu.page;
@@ -541,19 +571,13 @@ impl RankCodec {
                         transferred += page_bytes as u64;
                     }
                     page_offset += chunk.len();
+                    checkpoint_pages(page_offset, stored);
                 }
                 if let Some((slot, _)) = &job.row {
                     let n = self.cpu.row.original_bytes();
                     let spans = device_spans(geometry, layout, true, u64::from(slot.0))?;
                     zero_span_gaps(&mut self.cpu.staging.bytes_mut()[..n], &spans);
-                    copy_spans_batch(
-                        stream,
-                        event,
-                        copy_gate,
-                        Direction::Out,
-                        &[(0, spans)],
-                        self.cpu.staging_alias,
-                    )?;
+                    self.cpu.capture_spans(stream, event, copy_gate, &[(0, spans)], n)?;
                     let base_unit = PackedUnit {
                         kind: Kind::Row as i32,
                         logical_index: 0,
@@ -584,32 +608,8 @@ impl RankCodec {
     }
 
     fn decode_route(&self, u: &PackedUnit, representation: Representation) -> Result<DecodeRoute> {
-        /// Minimum non-matrix unit size decoded on GPU during critical-path restores.
-        /// Smaller non-matrix pages (< 256 KiB) amortize poorly across GPU stream syncs under
-        /// foreground saturation and decode in milliseconds on CPU over async HtoD DMA without
-        /// contending for SMs or the shared GPU codec mutex.
-        const GPU_DECODE_MIN_BYTES: usize = 256 << 10;
-
-        if representation == Representation::Literal {
-            Ok(DecodeRoute::Literal)
-        } else if u.profile.as_slice() == self.cpu_profile.as_slice() {
-            Ok(DecodeRoute::Cpu)
-        } else if u.profile.as_slice() == self.gpu_profile.as_slice() {
-            let plan = if u.kind == Kind::Row as i32 {
-                &self.cpu.gpu_row
-            } else {
-                &self.cpu.gpu_page
-            };
-            if self.gpu.is_some()
-                && (plan.num_mats() > 0 || plan.original_bytes() >= GPU_DECODE_MIN_BYTES)
-            {
-                Ok(DecodeRoute::GpuOnDevice)
-            } else {
-                Ok(DecodeRoute::GpuOnCpu)
-            }
-        } else {
-            Err(invalid("incompatible codec share"))
-        }
+        let plan = if u.kind == Kind::Row as i32 { &self.cpu.gpu_row } else { &self.cpu.gpu_page };
+        DecodeRoute::for_unit(u, representation, &self.cpu_profile, &self.gpu_profile, plan, self.gpu.is_some())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -619,7 +619,7 @@ impl RankCodec {
         batch_spans: &[(usize, &[DeviceSpan])],
         stream: &Stream,
         event: &Event,
-        copy_gate: Option<&TimedGate<'_>>,
+        copy_gate: Option<&TimedGate<'_, '_>>,
         stats: &mut DecodeStats,
     ) -> Result<()> {
         let pool = cpu_pool()?;
@@ -670,22 +670,20 @@ impl RankCodec {
         &mut self,
         row: bool,
         u: &PackedUnit,
-        mut route: DecodeRoute,
+        route: DecodeRoute,
         chunks: &[&[u8]],
         spans: &[DeviceSpan],
         stream: &Stream,
         event: &Event,
-        copy_gate: Option<&TimedGate<'_>>,
+        copy_gate: Option<&TimedGate<'_, '_>>,
         stats: &mut DecodeStats,
     ) -> Result<usize> {
         let n = self.original_bytes(row);
-        if route == DecodeRoute::GpuOnDevice {
-            let plan = if row {
-                &self.cpu.gpu_row
-            } else {
-                &self.cpu.gpu_page
-            };
-            let gpu_elapsed = try_with_gpu_codec_staged(
+        let cpu_plan = if row { &self.cpu.row } else { &self.cpu.page };
+        let plan = if row { &self.cpu.gpu_row } else { &self.cpu.gpu_page };
+        let raw = &mut self.cpu.staging.bytes_mut()[..n];
+        let host_copy = decode_restore_unit(route, u, chunks, raw, cpu_plan, plan, stats, || {
+            try_with_gpu_codec_staged(
                 copy_gate,
                 OffloadPriority::Urgent,
                 &self.gpu.as_ref().unwrap().codec,
@@ -708,32 +706,12 @@ impl RankCodec {
                         stream,
                         event,
                     );
-                    sync_on_err(stream, res).map_err(decode_error)?;
+                    drain_on_err(stream, event, copy_gate, res)?;
                     Ok(start.elapsed())
                 },
-            )?;
-            if let Some(elapsed) = gpu_elapsed {
-                stats.transform_ns += elapsed.as_nanos() as u64;
-            } else {
-                route = DecodeRoute::GpuOnCpu;
-            }
-        }
-        if route != DecodeRoute::GpuOnDevice {
-            let cpu_plan = if row { &self.cpu.row } else { &self.cpu.page };
-            let gpu_plan = if row {
-                &self.cpu.gpu_row
-            } else {
-                &self.cpu.gpu_page
-            };
-            let raw = &mut self.cpu.staging.bytes_mut()[..n];
-            let pool = (route != DecodeRoute::Literal)
-                .then(cpu_pool)
-                .transpose()?;
-            let start = Instant::now();
-            decode_unit_cpu(u, route, chunks, raw, cpu_plan, gpu_plan, pool)?;
-            if route != DecodeRoute::Literal {
-                stats.transform_ns += start.elapsed().as_nanos() as u64;
-            }
+            )
+        })?;
+        if host_copy {
             copy_spans_batch(
                 stream,
                 event,
@@ -754,7 +732,7 @@ impl RankCodec {
         layout: &RankLayout,
         stream: &Stream,
         event: &Event,
-        copy_gate: Option<&TimedGate<'_>>,
+        copy_gate: Option<&TimedGate<'_, '_>>,
         job: &Job,
         window: &Window,
         stats: &mut DecodeStats,
@@ -826,15 +804,15 @@ impl RankCodec {
                                 stream,
                                 event,
                             );
-                            sync_on_err(stream, res).map_err(decode_error)?;
+                            drain_on_err(stream, event, copy_gate, res)?;
                             Ok(start.elapsed())
                         },
                     )?;
                     if let Some(elapsed) = gpu_elapsed {
                         stats.transform_ns += elapsed.as_nanos() as u64;
                     } else {
-                        // Background GPU capture holds the codec mutex or a peer-copy graph
-                        // blocks CopyEngineGate: decode this run on CPU instead of blocking.
+                        // A peer-copy graph holds CopyEngineGate: decode this run on CPU
+                        // instead of blocking foreground restore.
                         let mut off = 0usize;
                         while off < slice.len() {
                             let take = (slice.len() - off).min(cpu_batch_cap);
@@ -979,41 +957,38 @@ fn partition_restore_pages_by(
     runs
 }
 
-/// Acquires `CopyEngineGate::enter_offload_batch` at `priority` before locking the GPU
-/// codec mutex (preserving lock order) and exposes the gate lease to `f` so capture paths
-/// can release `CopyEngineGate` immediately after D2H sync while still holding the codec
-/// mutex for CPU slab emission out of pinned staging memory.
+/// Acquires `CopyEngineGate::enter_offload_batch` before locking the GPU codec mutex
+/// (preserving lock order) and exposes the gate lease to `f` so capture paths can release
+/// `CopyEngineGate` immediately after D2H sync while still holding the codec mutex for
+/// CPU slab emission out of pinned staging memory.
 fn with_gpu_codec_releasing_gate<T, R>(
-    copy_gate: Option<&TimedGate<'_>>,
-    priority: OffloadPriority,
+    copy_gate: Option<&TimedGate<'_, '_>>,
     codec: &Mutex<T>,
     f: impl FnOnce(&mut T, &mut Option<crate::offload::copy_gate::OffloadBatchGuard<'_>>) -> Result<R>,
 ) -> Result<R> {
     let mut ce = copy_gate
-        .map(|gate| gate.enter_offload_batch(priority))
+        .map(|gate| gate.enter_offload_batch(OffloadPriority::Background))
         .transpose()?;
     let mut guard = codec.lock().unwrap();
     f(&mut guard, &mut ce)
 }
 
 /// Acquires `CopyEngineGate::enter_offload_batch` before locking the GPU codec mutex so
-/// background capture threads waiting on active peer-copy graphs never hold the codec mutex.
-fn with_gpu_codec_locked<T, R>(
-    copy_gate: Option<&TimedGate<'_>>,
+/// background captures waiting on active peer-copy graphs never hold the codec mutex.
+fn with_gpu_codec_gate<T, R>(
+    copy_gate: Option<&TimedGate<'_, '_>>,
     codec: &Mutex<T>,
     f: impl FnOnce(&mut T) -> Result<R>,
 ) -> Result<R> {
-    with_gpu_codec_releasing_gate(copy_gate, OffloadPriority::Background, codec, |guard, _ce| {
-        f(guard)
-    })
+    with_gpu_codec_releasing_gate(copy_gate, codec, |codec, _ce| f(codec))
 }
 
 /// Runs `chunks` of gated GPU-codec background D2H captures, acquiring `CopyEngineGate`
 /// before `codec.lock()` (preserving lock order) while building per-chunk descriptors and
-/// releasing `codec` between every chunk so concurrent foreground restores can claim GPU
-/// decode without waiting out an urgent multi-chunk wave.
+/// releasing `codec` between every chunk so concurrent foreground restores or sleep/wake
+/// can claim the codec without waiting out an urgent multi-chunk wave.
 fn run_gated_gpu_codec_wave<T, C, P>(
-    gate: &TimedGate<'_>,
+    gate: &TimedGate<'_, '_>,
     codec: &Mutex<T>,
     mut chunks: impl ExactSizeIterator<Item = C>,
     mut prepare: impl FnMut(C) -> Result<P>,
@@ -1027,14 +1002,15 @@ fn run_gated_gpu_codec_wave<T, C, P>(
     while chunks.len() > 0 {
         let mut ce = Some(gate.enter_offload_batch(OffloadPriority::Background)?);
         while let Some(chunk) = chunks.next() {
-            let has_more = chunks.len() > 0;
+            let has_more = chunks.len() > 0 && !gate.should_yield_capture();
             let prepared = prepare(chunk)?;
             {
                 let mut guard = codec.lock().unwrap();
                 run_chunk(prepared, &mut guard, &mut ce, has_more)?;
             }
             if let Some(lease) = &ce
-                && has_more
+                && chunks.len() > 0
+                && !gate.should_yield_capture()
                 && lease.should_continue_wave()
             {
                 lease.record_continued_quantum();
@@ -1054,7 +1030,7 @@ fn run_gated_gpu_codec_wave<T, C, P>(
 /// peer-copy graph blocks entry, allowing foreground restores to fall back immediately
 /// to CPU decoding without duplicate CRC32 work or deadlock.
 fn try_with_gpu_codec_staged<T, P, R>(
-    copy_gate: Option<&TimedGate<'_>>,
+    copy_gate: Option<&TimedGate<'_, '_>>,
     priority: OffloadPriority,
     codec: &Mutex<T>,
     prepare: impl FnOnce() -> Result<P>,
@@ -1072,8 +1048,8 @@ fn try_with_gpu_codec_staged<T, P, R>(
         return Ok(None);
     }
     let prepared = prepare()?;
-    // A concurrent capture thread can claim `codec.lock()` in `with_gpu_codec_releasing_gate`
-    // while `prepare` ran unlocked; bail to CPU fallback rather than blocking.
+    // A concurrent capture or sleep thread can claim `codec.lock()` while `prepare`
+    // ran unlocked; bail to CPU fallback rather than blocking.
     let Ok(mut guard) = codec.try_lock() else {
         return Ok(None);
     };
@@ -1099,11 +1075,88 @@ enum DecodeRoute {
     GpuOnDevice,
 }
 
-fn sync_on_err<T, E>(stream: &Stream, res: std::result::Result<T, E>) -> std::result::Result<T, E> {
-    if res.is_err() {
-        let _ = stream.synchronize();
+impl DecodeRoute {
+    fn for_unit(
+        unit: &PackedUnit,
+        representation: Representation,
+        cpu_profile: &[u8; 32],
+        gpu_profile: &[u8; 32],
+        plan: &GpuPlan,
+        gpu_available: bool,
+    ) -> Result<Self> {
+        const GPU_DECODE_MIN_BYTES: usize = 256 << 10;
+        if representation == Representation::Literal {
+            Ok(Self::Literal)
+        } else if unit.profile.as_slice() == cpu_profile {
+            Ok(Self::Cpu)
+        } else if unit.profile.as_slice() == gpu_profile {
+            if gpu_available && (plan.num_mats() != 0 || plan.original_bytes() >= GPU_DECODE_MIN_BYTES) {
+                Ok(Self::GpuOnDevice)
+            } else {
+                Ok(Self::GpuOnCpu)
+            }
+        } else {
+            Err(invalid("incompatible codec share"))
+        }
     }
-    res
+}
+
+/// Return true when the validated bytes in host staging still require H2D.
+#[allow(clippy::too_many_arguments)]
+fn decode_restore_unit(
+    mut route: DecodeRoute,
+    unit: &PackedUnit,
+    chunks: &[&[u8]],
+    raw: &mut [u8],
+    cpu: &Plan,
+    gpu: &GpuPlan,
+    stats: &mut DecodeStats,
+    try_device: impl FnOnce() -> Result<Option<Duration>>,
+) -> Result<bool> {
+    if route == DecodeRoute::GpuOnDevice {
+        if let Some(elapsed) = try_device()? {
+            stats.transform_ns += elapsed.as_nanos() as u64;
+            return Ok(false);
+        }
+        route = DecodeRoute::GpuOnCpu;
+    }
+    let pool = (route != DecodeRoute::Literal).then(cpu_pool).transpose()?;
+    let start = Instant::now();
+    decode_unit_cpu(unit, route, chunks, raw, cpu, gpu, pool)?;
+    if route != DecodeRoute::Literal {
+        stats.transform_ns += start.elapsed().as_nanos() as u64;
+    }
+    Ok(true)
+}
+
+fn drain_on_err_with<T, E>(
+    copy_gate: Option<&TimedGate<'_, '_>>,
+    res: std::result::Result<T, E>,
+    drain: impl FnOnce() -> Result<()>,
+    map_err: impl FnOnce(E) -> Error,
+) -> Result<T> {
+    match res {
+        Ok(value) => Ok(value),
+        Err(err) => {
+            if let Err(drain_err) = drain() {
+                if let Some(gate) = copy_gate {
+                    gate.gate
+                        .poison(format!("offload gpu codec batch did not drain: {drain_err}"));
+                }
+                return Err(drain_err);
+            }
+            Err(map_err(err))
+        }
+    }
+}
+
+fn drain_on_err<T>(
+    stream: &Stream,
+    event: &Event,
+    copy_gate: Option<&TimedGate<'_, '_>>,
+    res: std::io::Result<T>,
+) -> Result<T> {
+    drain_on_err_with(copy_gate, res, || super::drain_stream(stream, event), decode_error)
 }
 
 fn select_packet<'a>(
@@ -1257,7 +1310,7 @@ fn gated_gpu_page_batch_cap(
 fn copy_spans_batch<S: AsRef<[DeviceSpan]>>(
     stream: &Stream,
     event: &Event,
-    copy_gate: Option<&TimedGate<'_>>,
+    copy_gate: Option<&TimedGate<'_, '_>>,
     direction: Direction,
     batch: &[(usize, S)],
     host: u64,
@@ -1268,16 +1321,23 @@ fn copy_spans_batch<S: AsRef<[DeviceSpan]>>(
     let mut srcs = Vec::new();
     let mut lens = Vec::new();
     let mut queued = 0usize;
+    let cursor = copy_gate.and_then(TimedGate::cursor);
+    let resume = cursor.map_or(0, |c| c.batch.get());
+    let mut batch_index = 0;
     let mut flush = |dsts: &mut Vec<u64>,
                      srcs: &mut Vec<u64>,
                      lens: &mut Vec<usize>,
                      queued: &mut usize|
      -> Result<()> {
         if !lens.is_empty() {
-            // SAFETY: Each span is inside this rank's cache and the pinned staging buffer stays mapped.
-            unsafe {
-                copies.batch(dsts, srcs, lens)?;
+            if batch_index >= resume {
+                // Each span lies inside the rank cache; staging stays pinned through sync.
+                unsafe { copies.batch(dsts, srcs, lens)?; }
+                if let Some(c) = cursor {
+                    c.batch.set(batch_index + 1);
+                }
             }
+            batch_index += 1;
             dsts.clear();
             srcs.clear();
             lens.clear();
@@ -1307,12 +1367,16 @@ fn copy_spans_batch<S: AsRef<[DeviceSpan]>>(
         }
     }
     flush(&mut dsts, &mut srcs, &mut lens, &mut queued)?;
+    if let Some(c) = cursor {
+        c.batch.set(0);
+    }
     copies.finish()
 }
 
 #[cfg(all(test, target_os = "linux", feature = "runtime-core"))]
 mod tests {
     use super::*;
+    use super::super::test_backing::DrainProof;
     use std::time::Duration;
     use crate::runtime_core::driver::Driver;
     use flare_selene::{
@@ -1322,6 +1386,92 @@ mod tests {
         offload::KvCompression,
         shared::wire::packed_unit::Kind,
     };
+
+    #[test]
+    fn rank_hub_blocked_capture_allows_sibling_cpu_decode_before_peer_release() {
+        use super::super::tests::{job_with, poll_replies, spawn_hub_client};
+        use flare_selene::shared::{codec_layout, gpu_codec::{MAGIC, VERSION}};
+
+        let n = 256 << 10;
+        let mut geom = [flare_selene::testing::geometry(64, &[("kv", n as u64)], 4096)];
+        geom[0].placement = KvCompression::Gpu;
+        geom[0].codec_fields = vec![
+            CodecField { buffer: "kv".into(), offset: 0, length: n as u64, encoding: 0 },
+            CodecField { buffer: "state".into(), offset: 0, length: 4096, encoding: 0 },
+        ];
+        let ([plan, _], cpu_profile) = codec_layout::plans_and_profile(&geom[0], codec_layout::REVISION_CPU).unwrap();
+        let gpu_profile = codec_layout::profile(&geom[0], codec_layout::REVISION_GPU).unwrap();
+        let gpu = GpuPlan::from_plan(&plan).unwrap();
+        let proof = DrainProof::default();
+        let mut packet = proof.hold(Vec::new());
+        for word in [MAGIC, VERSION, n as u32, gpu.num_chunks() as u32, 0, 0] {
+            packet.extend_from_slice(&word.to_le_bytes());
+        }
+        for _ in 0..gpu.num_chunks() { packet.extend_from_slice(&2u32.to_le_bytes()); }
+        for _ in 0..gpu.num_chunks() { packet.extend_from_slice(&[1, 0x35]); }
+        let expected = vec![0x35; n];
+        let unit = PackedUnit {
+            kind: Kind::Page as i32, representation: Representation::Packet as i32,
+            original_length: n as u64, stored_length: packet.len() as u64, profile: gpu_profile.to_vec(),
+            original_crc: packed::crc32(&expected), stored_crc: packed::crc32(&packet),
+            ..Default::default()
+        };
+
+        // The packet allocation outlives both clients and their worker, including on unwind.
+        let window = Window::restore_pinned(0, vec![unsafe {
+            PinnedPacket::from_registered(unit, vec![(packet.as_ptr() as usize, packet.len())])
+        }]);
+        let hub = RankHub::default();
+        let contexts = [(1, 0)];
+        let gate = Arc::new(crate::offload::CopyEngineGate::new());
+        let (decoded, observed) = mpsc::channel();
+        let mut capture = spawn_hub_client(&hub, &contexts, &geom, vec![None], Some(gate.clone()),
+            move |_, job, _, _, timed, _, _| {
+                let run = || -> Result<u64> {
+                    if job.direction == Direction::Out {
+                        return with_gpu_codec_gate(timed, &Mutex::new(()), |_| Ok(17));
+                    }
+                    let (unit, repr, chunks) = select_packet(job.codec.as_ref().unwrap(), false, 0, 0, n)?;
+                    let route = DecodeRoute::for_unit(unit, repr, &cpu_profile, &gpu_profile, &gpu, true)?;
+                    assert_eq!(route, DecodeRoute::GpuOnDevice);
+                    let mut raw = vec![0; n];
+                    let host = decode_restore_unit(route, unit, &chunks,
+                        &mut raw, &plan, &gpu, &mut DecodeStats::default(), || {
+                            try_with_gpu_codec_staged(timed, OffloadPriority::Urgent, &Mutex::new(()),
+                                || -> Result<()> { panic!("peer lease must prevent staging") },
+                                |_, _| unreachable!(), |_, _| unreachable!())
+                        })?;
+                    assert!(host);
+                    decoded.send(raw == expected).unwrap();
+                    let _lease = timed.unwrap().enter_offload_batch(OffloadPriority::Urgent)?;
+                    Ok(n as u64)
+                };
+                match run() { Ok(bytes) => (Ok(()), bytes), Err(e) => (Err(e), 0) }
+            }).unwrap();
+        let mut restore = spawn_hub_client(&hub, &contexts, &geom, vec![None], Some(gate.clone()),
+            |_, _, _, _, _, _, _| unreachable!("sibling must share the rank")).unwrap();
+        let timeout = Duration::from_secs(5);
+        // Declared last: timeout unwinds the peer lease before either client joins.
+        let peer = gate.enter_peer_graph().unwrap();
+        capture.submit(job_with(1, 0, Direction::Out)).unwrap();
+        gate.wait_offload_waiting(1, timeout);
+        let mut inbound = job_with(1, 0, Direction::In);
+        inbound.codec = Some(window);
+        restore.submit(inbound).unwrap();
+        assert!(observed.recv_timeout(timeout).expect("CPU decode blocked behind capture"));
+        gate.wait_offload_waiting(1, timeout);
+        assert_eq!(capture.ranks[0].outstanding, 1);
+        assert_eq!(restore.ranks[0].outstanding, 1);
+        drop(peer);
+        let deadline = Instant::now() + timeout;
+        for (client, expected) in [(&mut restore, n as u64), (&mut capture, 17)] {
+            let reply = poll_replies(client, 1, deadline).pop().unwrap();
+            reply.result.unwrap();
+            assert_eq!(reply.bytes, expected);
+            assert_eq!(client.ranks[0].outstanding, 0);
+        }
+        proof.finish(&mut [&mut capture, &mut restore]).unwrap();
+    }
 
     fn run_roundtrip_mode(
         placement: KvCompression,
@@ -1346,13 +1496,14 @@ mod tests {
                 }
             }
         }
-        let _guard = PrimaryCtx(&driver);
+        let proof = DrainProof::default();
+        let _guard = proof.hold(PrimaryCtx(&driver));
         let context = ctx as usize;
         let stream = Stream::open_lowest_priority(context, 0).unwrap();
         let (page_bytes, row_bytes) = (4096usize, 65536usize);
         let n_pages = 4usize;
-        let mut page_mem = stream.mapped_host_buffer(page_bytes * n_pages * 2).unwrap();
-        let mut row_mem = stream.mapped_host_buffer(row_bytes * 3).unwrap();
+        let mut page_mem = proof.hold(stream.mapped_host_buffer(page_bytes * n_pages * 2).unwrap());
+        let mut row_mem = proof.hold(stream.mapped_host_buffer(row_bytes * 3).unwrap());
         let page_addr = stream.mapped_address(&page_mem).unwrap() as u64;
         let row_addr = stream.mapped_address(&row_mem).unwrap() as u64;
         let mut geometry = CacheGeometry {
@@ -1421,6 +1572,7 @@ mod tests {
         };
 
         // 1. Capture VRAM -> packed host (Direction::Out) across multiple pages + row.
+        let before = copy_gate.as_ref().map(|g| g.stats());
         let cap_win = Window::capture(0);
         let peer_guard = copy_gate.as_ref().map(|g| g.enter_peer_graph().unwrap());
         transfers
@@ -1453,7 +1605,7 @@ mod tests {
             std::thread::yield_now();
         };
         cap_reply.result.unwrap();
-        let slots = cap_win.capture.as_ref().unwrap().take_sorted();
+        let slots = proof.hold(cap_win.capture.as_ref().unwrap().take_sorted());
         assert_eq!(slots.len(), n_pages + 1);
         for p in 0..n_pages {
             assert_eq!(slots[p].unit.kind, Kind::Page as i32);
@@ -1465,6 +1617,17 @@ mod tests {
         assert!(slots[n_pages].bytes.len() < row_bytes);
 
         // 2. Restore packed host -> VRAM pages n_pages..2*n_pages and row 2 (Direction::In)
+        let captured = copy_gate.as_ref().zip(before).map(|(gate, before)| {
+            let counters = gate.stats();
+            assert!(counters.background_quanta > before.background_quanta);
+            let payload = counters.background_payload_bytes - before.background_payload_bytes;
+            if placement == KvCompression::Cpu {
+                assert_eq!(payload, (page_bytes * n_pages + row_bytes) as u64);
+            } else {
+                assert!(payload >= slots.iter().map(|s| s.bytes.len() as u64).sum::<u64>());
+            }
+            counters
+        });
         let restore_win = Window::restore_pinned(
             0,
             slots
@@ -1499,6 +1662,10 @@ mod tests {
             std::thread::yield_now();
         };
         res_reply.result.unwrap();
+        if let Some((gate, captured)) = copy_gate.as_ref().zip(captured) {
+            let restored = gate.stats();
+            assert_eq!((restored.background_quanta, restored.background_payload_bytes), (captured.background_quanta, captured.background_payload_bytes));
+        }
         for (p, data) in src_pages.iter().enumerate() {
             let dst_off = (n_pages + p) * page_bytes;
             assert_eq!(&page_mem.bytes()[dst_off..dst_off + page_bytes], data.as_slice());
@@ -1546,8 +1713,7 @@ mod tests {
             .start(&[(context, 0)], vec![geometry], None)
             .unwrap();
         assert!(off.codec_profile().is_none());
-        transfers.close().unwrap();
-        off.close().unwrap();
+        proof.finish(&mut [&mut transfers, &mut off]).unwrap();
     }
 
     #[test]
@@ -1592,12 +1758,13 @@ mod tests {
                 }
             }
         }
-        let _guard = PrimaryCtx(&driver);
+        let proof = DrainProof::default();
+        let _guard = proof.hold(PrimaryCtx(&driver));
         let context = ctx as usize;
         let stream = Stream::open_lowest_priority(context, 0).unwrap();
         let (page_bytes, row_bytes) = (4096usize, 65536usize);
-        let mut page_mem = stream.mapped_host_buffer(page_bytes * 2).unwrap();
-        let mut row_mem = stream.mapped_host_buffer(row_bytes * 3).unwrap();
+        let mut page_mem = proof.hold(stream.mapped_host_buffer(page_bytes * 2).unwrap());
+        let mut row_mem = proof.hold(stream.mapped_host_buffer(row_bytes * 3).unwrap());
         let page_addr = stream.mapped_address(&page_mem).unwrap() as u64;
         let row_addr = stream.mapped_address(&row_mem).unwrap() as u64;
         let mut base_geo = CacheGeometry {
@@ -1699,7 +1866,7 @@ mod tests {
                 codec: Some(cpu_cap.clone()),
             },
         );
-        let cpu_slots = cpu_cap.capture.as_ref().unwrap().take_sorted();
+        let cpu_slots = proof.hold(cpu_cap.capture.as_ref().unwrap().take_sorted());
         assert!(cpu_slots.iter().all(|s| s.unit.profile.as_slice() == cpu_profile.as_slice()));
 
         // 2. Restore CPU ZKV1 packets using GPU-mode Transfers (decodes on CPU -> VRAM)
@@ -1746,7 +1913,7 @@ mod tests {
                 codec: Some(gpu_cap.clone()),
             },
         );
-        let gpu_slots = gpu_cap.capture.as_ref().unwrap().take_sorted();
+        let gpu_slots = proof.hold(gpu_cap.capture.as_ref().unwrap().take_sorted());
         assert!(gpu_slots.iter().all(|s| s.unit.profile.as_slice() == gpu_profile.as_slice()));
 
         // 4. CPU-mode Transfers natively restores GKV1/v2 packets on CPU with zero GPU VRAM!
@@ -1779,8 +1946,7 @@ mod tests {
         assert_eq!(&page_mem.bytes()[page_bytes..], &page0);
         assert_eq!(&row_mem.bytes()[row_bytes * 2..], &row1);
 
-        cpu_xfer.close().unwrap();
-        gpu_xfer.close().unwrap();
+        proof.finish(&mut [&mut cpu_xfer, &mut gpu_xfer]).unwrap();
     }
 
     #[test]
@@ -1907,28 +2073,27 @@ mod tests {
     }
 
     #[test]
-    fn copy_engine_gate_before_codec_mutex_leaves_mutex_unheld_while_waiting_on_peer_graph() {
+    fn copy_engine_gate_blocks_capture_and_lets_restore_fall_back_immediately() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         let gate = Arc::new(crate::offload::CopyEngineGate::new());
-        let codec_mutex = Arc::new(Mutex::new(0usize));
         let peer_guard = gate.enter_peer_graph().unwrap();
 
         let finished = Arc::new(AtomicBool::new(false));
         let gate_c = Arc::clone(&gate);
-        let mutex_c = Arc::clone(&codec_mutex);
         let finished_c = Arc::clone(&finished);
 
-        // Exercises the production capture lock helper while a peer-copy graph holds CopyEngineGate.
+        // Exercises the production capture gate helper while a peer-copy graph holds CopyEngineGate.
         let capture = std::thread::spawn(move || {
             let timed_gate = TimedGate::new(&gate_c);
-            with_gpu_codec_locked(Some(&timed_gate), &mutex_c, |count| {
-                *count += 1;
+            let count = Mutex::new(0usize);
+            with_gpu_codec_gate(Some(&timed_gate), &count, |c| {
+                *c += 1;
                 Ok(())
             })
             .unwrap();
             finished_c.store(true, Ordering::Release);
-            timed_gate.wait()
+            (*count.lock().unwrap(), timed_gate.wait())
         });
 
         gate.wait_offload_waiting(1, Duration::from_secs(10));
@@ -1936,22 +2101,18 @@ mod tests {
         std::thread::sleep(Duration::from_millis(30));
         let hold_elapsed = hold_started.elapsed();
         assert!(!finished.load(Ordering::Acquire));
-        // Waiting background capture must not hold the codec mutex while blocked on CopyEngineGate.
-        assert!(
-            codec_mutex.try_lock().is_ok(),
-            "background capture blocked on CopyEngineGate must not hold gpu.codec mutex"
-        );
 
         // While PeerGraphGuard is held, foreground try_with_gpu_codec_staged must return Ok(None)
         // immediately (without blocking on CopyEngineGate or running prepare/stage) so CPU decode runs in parallel.
         let foreground_gate = TimedGate::new(&gate);
+        let fg_count = Mutex::new(0usize);
         let try_start = Instant::now();
         let prepare_ran = std::cell::Cell::new(false);
         assert!(
             try_with_gpu_codec_staged(
                 Some(&foreground_gate),
                 crate::offload::OffloadPriority::Urgent,
-                &codec_mutex,
+                &fg_count,
                 || {
                     prepare_ran.set(true);
                     Ok(())
@@ -1974,52 +2135,23 @@ mod tests {
             try_start.elapsed() < Duration::from_millis(50),
             "try_with_gpu_codec_staged blocked behind PeerGraphGuard"
         );
+        assert_eq!(*fg_count.lock().unwrap(), 0);
 
         drop(peer_guard);
-        let gate_wait = capture.join().unwrap();
+        let (capture_count, gate_wait) = capture.join().unwrap();
+        assert_eq!(capture_count, 1);
         assert!(
             gate_wait >= hold_elapsed / 2,
             "expected gate_wait to capture CopyEngineGate block ({hold_elapsed:?}), got {gate_wait:?}"
         );
         assert!(finished.load(Ordering::Acquire));
-        assert_eq!(*codec_mutex.lock().unwrap(), 1);
-
-        // Contended codec.try_lock() returns Ok(None) immediately without running prepare,
-        // blocking, or touching CopyEngineGate.
-        let held = codec_mutex.lock().unwrap();
-        let prepare_ran_contended = std::cell::Cell::new(false);
-        assert!(
-            try_with_gpu_codec_staged(
-                Some(&foreground_gate),
-                crate::offload::OffloadPriority::Urgent,
-                &codec_mutex,
-                || {
-                    prepare_ran_contended.set(true);
-                    Ok(())
-                },
-                |_count, ()| Ok(()),
-                |count, ()| {
-                    *count += 1;
-                    Ok(())
-                },
-            )
-            .unwrap()
-            .is_none()
-        );
-        assert!(
-            !prepare_ran_contended.get(),
-            "contended codec mutex must bail before running CPU CRC32/header prepare"
-        );
-        let peer_after_contention = gate.enter_peer_graph().unwrap();
-        drop(peer_after_contention);
-        drop(held);
 
         // Uncontended foreground staged path succeeds through the same helper.
         assert_eq!(
             try_with_gpu_codec_staged(
                 Some(&foreground_gate),
                 crate::offload::OffloadPriority::Urgent,
-                &codec_mutex,
+                &fg_count,
                 || Ok(10usize),
                 |count, _| {
                     *count += 1;
@@ -2028,29 +2160,27 @@ mod tests {
                 |count, &v| Ok(*count + v),
             )
             .unwrap(),
-            Some(12)
+            Some(11)
         );
     }
 
     #[test]
     fn try_with_gpu_codec_staged_keeps_prepare_and_stage_outside_copy_gate() {
         let gate = Arc::new(crate::offload::CopyEngineGate::new());
-        let codec_mutex = Arc::new(Mutex::new(0usize));
+        let codec_count = Mutex::new(0usize);
         let timed_gate = TimedGate::new(&gate);
 
         let res = try_with_gpu_codec_staged(
             Some(&timed_gate),
             crate::offload::OffloadPriority::Urgent,
-            &codec_mutex,
+            &codec_count,
             || {
-                // Neither codec mutex nor CopyEngineGate is held during CPU CRC32/header prep.
-                assert!(codec_mutex.try_lock().is_ok());
                 let peer = gate.enter_peer_graph().unwrap();
                 drop(peer);
                 Ok(42usize)
             },
             |count, &prepared| {
-                // Codec mutex is held during h_pinned staging, but CopyEngineGate is NOT held.
+                // Peer graphs can enter during pinned host staging.
                 assert_eq!(prepared, 42);
                 *count += 1;
                 let peer = gate.enter_peer_graph().unwrap();
@@ -2079,7 +2209,7 @@ mod tests {
         let fallback = try_with_gpu_codec_staged(
             Some(&timed_gate),
             crate::offload::OffloadPriority::Urgent,
-            &codec_mutex,
+            &codec_count,
             || Ok(()),
             |_count, ()| {
                 peer_during_stage = Some(gate.enter_peer_graph().unwrap());
@@ -2104,46 +2234,36 @@ mod tests {
         };
 
         let gate = Arc::new(crate::offload::CopyEngineGate::new());
-        let codec_mutex = Arc::new(Mutex::new(0usize));
         let emit_entered = Arc::new(Barrier::new(2));
         let emit_release = Arc::new(Barrier::new(2));
         let batches_started = Arc::new(AtomicUsize::new(0));
 
         let g = Arc::clone(&gate);
-        let m = Arc::clone(&codec_mutex);
         let ee = Arc::clone(&emit_entered);
         let er = Arc::clone(&emit_release);
         let bs = Arc::clone(&batches_started);
         let capture = std::thread::spawn(move || {
             let timed_gate = TimedGate::new(&g);
+            let codec_count = Mutex::new(0usize);
             for batch in 0..2 {
-                with_gpu_codec_releasing_gate(
-                    Some(&timed_gate),
-                    crate::offload::OffloadPriority::Background,
-                    &m,
-                    |count, ce| {
-                        bs.fetch_add(1, Ordering::Release);
-                        *count += 1;
-                        // Simulated D2H sync completed: release CopyEngineGate before CPU slab memcpy.
-                        ce.take();
-                        if batch == 0 {
-                            ee.wait();
-                            er.wait();
-                        }
-                        Ok(())
-                    },
-                )
+                with_gpu_codec_releasing_gate(Some(&timed_gate), &codec_count, |count, ce| {
+                    bs.fetch_add(1, Ordering::Release);
+                    *count += 1;
+                    // Simulated D2H sync completed: release CopyEngineGate before CPU slab memcpy.
+                    ce.take();
+                    if batch == 0 {
+                        ee.wait();
+                        er.wait();
+                    }
+                    Ok(())
+                })
                 .unwrap();
             }
+            *codec_count.lock().unwrap()
         });
 
         // Wait until batch 0 has dropped CopyEngineGate and entered simulated CPU slab emission.
         emit_entered.wait();
-        // Codec mutex remains held to protect pinned staging memory during CPU emission.
-        assert!(
-            codec_mutex.try_lock().is_err(),
-            "codec mutex must stay held during CPU slab emission from pinned staging"
-        );
         // Peer-copy graph must enter immediately while batch 0 is still performing CPU slab emission.
         let peer_guard = gate.enter_peer_graph().unwrap();
         emit_release.wait();
@@ -2156,27 +2276,19 @@ mod tests {
             1,
             "batch 1 must not start while a waiting peer-copy graph holds CopyEngineGate"
         );
-        assert!(
-            codec_mutex.try_lock().is_ok(),
-            "batch 1 waiting at CopyEngineGate must not hold the codec mutex"
-        );
 
         drop(peer_guard);
-        capture.join().unwrap();
+        let final_count = capture.join().unwrap();
         assert_eq!(batches_started.load(Ordering::Acquire), 2);
-        assert_eq!(*codec_mutex.lock().unwrap(), 2);
+        assert_eq!(final_count, 2);
 
         // Error before ce.take() still releases CopyEngineGate cleanly on return.
         let timed_gate = TimedGate::new(&gate);
-        let err = with_gpu_codec_releasing_gate(
-            Some(&timed_gate),
-            crate::offload::OffloadPriority::Background,
-            &codec_mutex,
-            |_count, ce| {
-                assert!(ce.is_some());
-                Err::<(), _>(invalid("simulated D2H failure"))
-            },
-        );
+        let err_count = Mutex::new(0usize);
+        let err = with_gpu_codec_releasing_gate(Some(&timed_gate), &err_count, |_count, ce| {
+            assert!(ce.is_some());
+            Err::<(), _>(invalid("simulated D2H failure"))
+        });
         assert!(err.is_err());
         let _peer_after_err = gate.enter_peer_graph().unwrap();
     }
@@ -2319,5 +2431,704 @@ mod tests {
         assert_eq!(chunks_seen, 2);
         assert!(codec_mutex.try_lock().is_ok());
         let _peer_after_err = gate.enter_peer_graph().unwrap();
+    }
+
+    #[test]
+    #[ignore = "exercises multi-tier RankHub sharing on a real CUDA GPU"]
+    fn shared_rank_hub_multiplexes_raw_tiers_on_one_cuda_stream_and_reopens_cleanly() {
+        use crate::offload::registrar::CudaRegistrar;
+        use flare_selene::slab::{SlabPool, Slot};
+
+        let driver = Driver::load().unwrap();
+        let mut ctx = std::ptr::null_mut();
+        unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            driver
+                .check(
+                    "cuDevicePrimaryCtxRetain",
+                    (driver.primary_ctx_retain)(&mut ctx, 0),
+                )
+                .unwrap();
+        }
+        struct PrimaryCtx<'a>(&'a Driver);
+        impl Drop for PrimaryCtx<'_> {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = (self.0.primary_ctx_release)(0);
+                }
+            }
+        }
+        let proof = DrainProof::default();
+        let _guard = proof.hold(PrimaryCtx(&driver));
+        let context = ctx as usize;
+        let stream = Stream::open_lowest_priority(context, 0).unwrap();
+        let (page_bytes, row_bytes) = (4096usize, 4096usize);
+        let n_pages = 4usize;
+        let mut page_mem = proof.hold(stream.mapped_host_buffer(page_bytes * n_pages * 3).unwrap());
+        let mut row_mem = proof.hold(stream.mapped_host_buffer(row_bytes * 4).unwrap());
+        let page_addr = stream.mapped_address(&page_mem).unwrap() as u64;
+        let row_addr = stream.mapped_address(&row_mem).unwrap() as u64;
+        let geometry = CacheGeometry {
+            placement: KvCompression::Off,
+            codec_fields: Vec::new(),
+            snapshot_pages: Vec::new(),
+            page_tokens: 64,
+            page_capacity: (n_pages * 3) as u64,
+            row_capacity: 4,
+            planes: vec![Plane {
+                name: "kv".into(),
+                address: page_addr,
+                unit_bytes: page_bytes as u64,
+            }],
+            row: Plane {
+                name: "state".into(),
+                address: row_addr,
+                unit_bytes: row_bytes as u64,
+            },
+        };
+        let layout = Layout::new(std::slice::from_ref(&geometry)).unwrap();
+        let mut pool_a = proof.hold(SlabPool::new(layout.page_record_bytes, 16, 0).unwrap());
+        let mut pool_b = proof.hold(SlabPool::new(layout.page_record_bytes, 16, 0).unwrap());
+        pool_a.register(&CudaRegistrar, context).unwrap();
+        pool_b.register(&CudaRegistrar, context).unwrap();
+
+        let src_a: Vec<Vec<u8>> = (0..n_pages)
+            .map(|p| (0..page_bytes).map(|i| ((i * 7 + p * 19 + 1) & 0xff) as u8).collect())
+            .collect();
+        let src_b: Vec<Vec<u8>> = (0..n_pages)
+            .map(|p| (0..page_bytes).map(|i| ((i * 11 + p * 23 + 5) & 0xff) as u8).collect())
+            .collect();
+        let row_a: Vec<u8> = (0..row_bytes).map(|i| ((i * 3 + 9) & 0xff) as u8).collect();
+        let row_b: Vec<u8> = (0..row_bytes).map(|i| ((i * 5 + 17) & 0xff) as u8).collect();
+        for p in 0..n_pages {
+            page_mem.bytes_mut()[p * page_bytes..(p + 1) * page_bytes].copy_from_slice(&src_a[p]);
+            page_mem.bytes_mut()[(n_pages + p) * page_bytes..(n_pages + p + 1) * page_bytes]
+                .copy_from_slice(&src_b[p]);
+        }
+        row_mem.bytes_mut()[row_bytes..row_bytes * 2].copy_from_slice(&row_a);
+        row_mem.bytes_mut()[row_bytes * 2..row_bytes * 3].copy_from_slice(&row_b);
+
+        let hub = Arc::new(RankHub::default());
+        let mut tier_a = Copiers::with_gate_and_hub(Vec::new(), None, Arc::clone(&hub))
+            .start(&[(context, 0)], vec![geometry.clone()], Some(&pool_a))
+            .unwrap();
+        let mut tier_b = Copiers::with_gate_and_hub(Vec::new(), None, Arc::clone(&hub))
+            .start(&[(context, 0)], vec![geometry.clone()], Some(&pool_b))
+            .unwrap();
+        let worker_a = Arc::clone(tier_a.ranks[0].worker.as_ref().unwrap());
+        let worker_b = Arc::clone(tier_b.ranks[0].worker.as_ref().unwrap());
+        assert!(
+            Arc::ptr_eq(&worker_a, &worker_b),
+            "tiers attached to one RankHub must share a single per-rank worker and CUDA stream"
+        );
+
+        let wait_reply = |t: &mut Transfers| -> Reply {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let mut out = Vec::new();
+                t.poll(&mut out);
+                if let Some(reply) = out.pop() {
+                    return reply;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for rank hub reply");
+                std::thread::yield_now();
+            }
+        };
+
+        let slots_a: Vec<usize> = (0..=n_pages as u32)
+            .map(|s| pool_a.slot_address(Slot(s)))
+            .collect();
+        let slots_b: Vec<usize> = (0..=n_pages as u32)
+            .map(|s| pool_b.slot_address(Slot(s)))
+            .collect();
+
+        // Interleave captures from both tiers on the shared stream, then restore tier_a
+        // while tier_b is live.
+        tier_a
+            .submit(Job {
+                id: flare_selene::JobId(1),
+                window: 0,
+                direction: Direction::Out,
+                pages: (0..n_pages)
+                    .map(|p| (PageId(p as u32), slots_a[p]))
+                    .collect(),
+                row: Some((StateSlotId(1), vec![slots_a[n_pages]])),
+                replication: Default::default(),
+                codec: None,
+            })
+            .unwrap();
+        tier_b
+            .submit(Job {
+                id: flare_selene::JobId(1),
+                window: 0,
+                direction: Direction::Out,
+                pages: (0..n_pages)
+                    .map(|p| (PageId((n_pages + p) as u32), slots_b[p]))
+                    .collect(),
+                row: Some((StateSlotId(2), vec![slots_b[n_pages]])),
+                replication: Default::default(),
+                codec: None,
+            })
+            .unwrap();
+        let cap_a = wait_reply(&mut tier_a);
+        let cap_b = wait_reply(&mut tier_b);
+        cap_a.result.unwrap();
+        cap_b.result.unwrap();
+
+        page_mem.bytes_mut()[n_pages * 2 * page_bytes..].fill(0xaa);
+        row_mem.bytes_mut()[row_bytes * 3..].fill(0xaa);
+        tier_a
+            .submit(Job {
+                id: flare_selene::JobId(2),
+                window: 0,
+                direction: Direction::In,
+                pages: (0..n_pages)
+                    .map(|p| (PageId((n_pages * 2 + p) as u32), slots_a[p]))
+                    .collect(),
+                row: Some((StateSlotId(3), vec![slots_a[n_pages]])),
+                replication: Default::default(),
+                codec: None,
+            })
+            .unwrap();
+        let res_a = wait_reply(&mut tier_a);
+        res_a.result.unwrap();
+        for p in 0..n_pages {
+            let off = (n_pages * 2 + p) * page_bytes;
+            assert_eq!(&page_mem.bytes()[off..off + page_bytes], src_a[p].as_slice());
+        }
+        assert_eq!(&row_mem.bytes()[row_bytes * 3..row_bytes * 4], row_a.as_slice());
+
+        // Staggered close: closing tier_a must leave the shared stream live for tier_b.
+        tier_a.close().unwrap();
+        page_mem.bytes_mut()[n_pages * 2 * page_bytes..].fill(0x55);
+        row_mem.bytes_mut()[row_bytes * 3..].fill(0x55);
+        tier_b
+            .submit(Job {
+                id: flare_selene::JobId(3),
+                window: 0,
+                direction: Direction::In,
+                pages: (0..n_pages)
+                    .map(|p| (PageId((n_pages * 2 + p) as u32), slots_b[p]))
+                    .collect(),
+                row: Some((StateSlotId(3), vec![slots_b[n_pages]])),
+                replication: Default::default(),
+                codec: None,
+            })
+            .unwrap();
+        let res_b = wait_reply(&mut tier_b);
+        res_b.result.unwrap();
+        for p in 0..n_pages {
+            let off = (n_pages * 2 + p) * page_bytes;
+            assert_eq!(&page_mem.bytes()[off..off + page_bytes], src_b[p].as_slice());
+        }
+        assert_eq!(&row_mem.bytes()[row_bytes * 3..row_bytes * 4], row_b.as_slice());
+
+        // Close last tier, then reopen a fresh tier_c on the same RankHub.
+        tier_b.close().unwrap();
+        let mut tier_c = Copiers::with_gate_and_hub(Vec::new(), None, Arc::clone(&hub))
+            .start(&[(context, 0)], vec![geometry.clone()], Some(&pool_a))
+            .unwrap();
+        let worker_c = Arc::clone(tier_c.ranks[0].worker.as_ref().unwrap());
+        assert!(
+            !Arc::ptr_eq(&worker_a, &worker_c),
+            "reopen after final close must spawn a fresh per-rank worker"
+        );
+        page_mem.bytes_mut()[n_pages * 2 * page_bytes..].fill(0x33);
+        tier_c
+            .submit(Job {
+                id: flare_selene::JobId(4),
+                window: 0,
+                direction: Direction::In,
+                pages: (0..n_pages)
+                    .map(|p| (PageId((n_pages * 2 + p) as u32), slots_a[p]))
+                    .collect(),
+                row: None,
+                replication: Default::default(),
+                codec: None,
+            })
+            .unwrap();
+        wait_reply(&mut tier_c).result.unwrap();
+        for p in 0..n_pages {
+            let off = (n_pages * 2 + p) * page_bytes;
+            assert_eq!(&page_mem.bytes()[off..off + page_bytes], src_a[p].as_slice());
+        }
+        tier_c.close().unwrap();
+
+        // Measure 2-stream dedicated baseline vs 1-stream shared RankHub on 16 x 256 KiB pages
+        // (4 MiB per window) for concurrent tier_a restore + tier_b capture.
+        let bench_page = 256 * 1024usize;
+        let bench_pages = 16usize;
+        let bench_mem = proof.hold(stream.mapped_host_buffer(bench_page * bench_pages * 2).unwrap());
+        let bench_row = proof.hold(stream.mapped_host_buffer(4096 * 2).unwrap());
+        let bench_geom = CacheGeometry {
+            placement: KvCompression::Off,
+            codec_fields: Vec::new(),
+            snapshot_pages: Vec::new(),
+            page_tokens: 64,
+            page_capacity: (bench_pages * 2) as u64,
+            row_capacity: 2,
+            planes: vec![Plane {
+                name: "kv".into(),
+                address: stream.mapped_address(&bench_mem).unwrap() as u64,
+                unit_bytes: bench_page as u64,
+            }],
+            row: Plane {
+                name: "state".into(),
+                address: stream.mapped_address(&bench_row).unwrap() as u64,
+                unit_bytes: 4096,
+            },
+        };
+        let bench_layout = Layout::new(std::slice::from_ref(&bench_geom)).unwrap();
+        let mut bp_a = proof.hold(SlabPool::new(bench_layout.page_record_bytes, bench_pages, 0).unwrap());
+        let mut bp_b = proof.hold(SlabPool::new(bench_layout.page_record_bytes, bench_pages, 0).unwrap());
+        bp_a.register(&CudaRegistrar, context).unwrap();
+        bp_b.register(&CudaRegistrar, context).unwrap();
+        let bs_a: Vec<usize> = (0..bench_pages as u32)
+            .map(|s| bp_a.slot_address(Slot(s)))
+            .collect();
+        let bs_b: Vec<usize> = (0..bench_pages as u32)
+            .map(|s| bp_b.slot_address(Slot(s)))
+            .collect();
+        let measure = |shared_hub: bool| -> (usize, Duration, Duration, Duration) {
+            let (hub_a, hub_b) = if shared_hub {
+                let h = Arc::new(RankHub::default());
+                (Arc::clone(&h), h)
+            } else {
+                (Arc::new(RankHub::default()), Arc::new(RankHub::default()))
+            };
+            let mut ta = Copiers::with_gate_and_hub(Vec::new(), None, hub_a)
+                .start(&[(context, 0)], vec![bench_geom.clone()], Some(&bp_a))
+                .unwrap();
+            let mut tb = Copiers::with_gate_and_hub(Vec::new(), None, hub_b)
+                .start(&[(context, 0)], vec![bench_geom.clone()], Some(&bp_b))
+                .unwrap();
+            let workers = if Arc::ptr_eq(
+                ta.ranks[0].worker.as_ref().unwrap(),
+                tb.ranks[0].worker.as_ref().unwrap(),
+            ) {
+                1
+            } else {
+                2
+            };
+            let iters = 10u64;
+            let mut total_restore_wall = Duration::ZERO;
+            let mut total_restore_active = Duration::ZERO;
+            let mut total_pair_wall = Duration::ZERO;
+            for i in 1..=iters {
+                let t0 = Instant::now();
+                tb.submit(Job {
+                    id: flare_selene::JobId(i),
+                    window: 0,
+                    direction: Direction::Out,
+                    pages: (0..bench_pages)
+                        .map(|p| (PageId(p as u32), bs_b[p]))
+                        .collect(),
+                    row: None,
+                    replication: Default::default(),
+                    codec: None,
+                })
+                .unwrap();
+                let tr0 = Instant::now();
+                ta.submit(Job {
+                    id: flare_selene::JobId(i),
+                    window: 0,
+                    direction: Direction::In,
+                    pages: (0..bench_pages)
+                        .map(|p| (PageId((bench_pages + p) as u32), bs_a[p]))
+                        .collect(),
+                    row: None,
+                    replication: Default::default(),
+                    codec: None,
+                })
+                .unwrap();
+                let ra = wait_reply(&mut ta);
+                let restore_wall = tr0.elapsed();
+                let rb = wait_reply(&mut tb);
+                let pair_wall = t0.elapsed();
+                ra.result.unwrap();
+                rb.result.unwrap();
+                total_restore_wall += restore_wall;
+                total_restore_active += ra.active_elapsed.unwrap_or_default();
+                total_pair_wall += pair_wall;
+            }
+            ta.close().unwrap();
+            tb.close().unwrap();
+            (
+                workers,
+                total_restore_wall / iters as u32,
+                total_restore_active / iters as u32,
+                total_pair_wall / iters as u32,
+            )
+        };
+        let (w_ded, rw_ded, ra_ded, pw_ded) = measure(false);
+        let (w_shr, rw_shr, ra_shr, pw_shr) = measure(true);
+        proof.finish(&mut [&mut tier_a, &mut tier_b, &mut tier_c]).unwrap();
+        assert_eq!(w_ded, 2);
+        assert_eq!(w_shr, 1);
+        eprintln!(
+            "RANK_HUB_SM120_BENCH_4MIB dedicated(workers={w_ded}) restore_wall={rw_ded:?} restore_active={ra_ded:?} pair_wall={pw_ded:?} | shared(workers={w_shr}) restore_wall={rw_shr:?} restore_active={ra_shr:?} pair_wall={pw_shr:?}"
+        );
+        drop(worker_a);
+        drop(worker_b);
+        drop(worker_c);
+    }
+
+    #[test]
+    #[ignore = "exercises multi-tier RankHub sharing with worker-owned KvCompression::Gpu codec on a real CUDA GPU"]
+    fn shared_rank_hub_multiplexes_gpu_codec_tiers_teardown_and_reopen() {
+        let path = std::env::var("FLARE_TEST_KV_CODEC_CUBIN")
+            .expect("set FLARE_TEST_KV_CODEC_CUBIN to a compiled kv_codec_gpu.cubin");
+        let cubin = Arc::new(std::fs::read(path).unwrap());
+
+        let driver = Driver::load().unwrap();
+        let mut ctx = std::ptr::null_mut();
+        unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            driver
+                .check(
+                    "cuDevicePrimaryCtxRetain",
+                    (driver.primary_ctx_retain)(&mut ctx, 0),
+                )
+                .unwrap();
+        }
+        struct PrimaryCtx<'a>(&'a Driver);
+        impl Drop for PrimaryCtx<'_> {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = (self.0.primary_ctx_release)(0);
+                }
+            }
+        }
+        let proof = DrainProof::default();
+        let _guard = proof.hold(PrimaryCtx(&driver));
+        let context = ctx as usize;
+        let stream = Stream::open_lowest_priority(context, 0).unwrap();
+        let (page_bytes, row_bytes) = (4096usize, 65536usize);
+        let n_pages = 4usize;
+        let mut page_mem = proof.hold(stream.mapped_host_buffer(page_bytes * n_pages * 3).unwrap());
+        let mut row_mem = proof.hold(stream.mapped_host_buffer(row_bytes * 4).unwrap());
+        let page_addr = stream.mapped_address(&page_mem).unwrap() as u64;
+        let row_addr = stream.mapped_address(&row_mem).unwrap() as u64;
+        let geometry = CacheGeometry {
+            placement: KvCompression::Gpu,
+            codec_fields: vec![
+                CodecField {
+                    buffer: "kv".into(),
+                    offset: 0,
+                    length: page_bytes as u64,
+                    encoding: 2,
+                },
+                CodecField {
+                    buffer: "state".into(),
+                    offset: 0,
+                    length: row_bytes as u64,
+                    encoding: 1,
+                },
+            ],
+            snapshot_pages: Vec::new(),
+            page_tokens: 64,
+            page_capacity: (n_pages * 3) as u64,
+            row_capacity: 4,
+            planes: vec![Plane {
+                name: "kv".into(),
+                address: page_addr,
+                unit_bytes: page_bytes as u64,
+            }],
+            row: Plane {
+                name: "state".into(),
+                address: row_addr,
+                unit_bytes: row_bytes as u64,
+            },
+        };
+
+        let src_a: Vec<Vec<u8>> = (0..n_pages)
+            .map(|p| (0..page_bytes).map(|i| (((i + p * 17) / 7) % 13) as u8).collect())
+            .collect();
+        let src_b: Vec<Vec<u8>> = (0..n_pages)
+            .map(|p| (0..page_bytes).map(|i| (((i + p * 29 + 3) / 5) % 17) as u8).collect())
+            .collect();
+        let mut row_a = vec![0u8; row_bytes];
+        let mut row_b = vec![0u8; row_bytes];
+        for c in 0..128 {
+            for r in 0..128 {
+                let va = ((r as f32 * 0.01).sin() * (c as f32 * 0.02).cos()).to_bits();
+                let vb = ((r as f32 * 0.03).cos() * (c as f32 * 0.01).sin()).to_bits();
+                let idx = (c * 128 + r) * 4;
+                row_a[idx..idx + 4].copy_from_slice(&va.to_le_bytes());
+                row_b[idx..idx + 4].copy_from_slice(&vb.to_le_bytes());
+            }
+        }
+        for p in 0..n_pages {
+            page_mem.bytes_mut()[p * page_bytes..(p + 1) * page_bytes].copy_from_slice(&src_a[p]);
+            page_mem.bytes_mut()[(n_pages + p) * page_bytes..(n_pages + p + 1) * page_bytes]
+                .copy_from_slice(&src_b[p]);
+        }
+        row_mem.bytes_mut()[row_bytes..row_bytes * 2].copy_from_slice(&row_a);
+        row_mem.bytes_mut()[row_bytes * 2..row_bytes * 3].copy_from_slice(&row_b);
+
+        let hub = Arc::new(RankHub::default());
+        let mut tier_a = Copiers::with_gate_and_hub(vec![Arc::clone(&cubin)], None, Arc::clone(&hub))
+            .start(&[(context, 0)], vec![geometry.clone()], None)
+            .unwrap();
+        let mut tier_b = Copiers::with_gate_and_hub(vec![Arc::clone(&cubin)], None, Arc::clone(&hub))
+            .start(&[(context, 0)], vec![geometry.clone()], None)
+            .unwrap();
+        let worker_a = Arc::clone(tier_a.ranks[0].worker.as_ref().unwrap());
+        let worker_b = Arc::clone(tier_b.ranks[0].worker.as_ref().unwrap());
+        assert!(
+            Arc::ptr_eq(&worker_a, &worker_b),
+            "GPU codec tiers attached to one RankHub must share one worker-owned GpuRankCodec"
+        );
+
+        let wait_reply = |t: &mut Transfers| -> Reply {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let mut out = Vec::new();
+                t.poll(&mut out);
+                if let Some(reply) = out.pop() {
+                    return reply;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for GPU codec rank hub reply");
+                std::thread::yield_now();
+            }
+        };
+
+        // Capture through both tiers on the shared worker-owned GpuRankCodec.
+        let win_a = Window::capture(0);
+        let win_b = Window::capture(0);
+        tier_a
+            .submit(Job {
+                id: flare_selene::JobId(1),
+                window: 0,
+                direction: Direction::Out,
+                pages: (0..n_pages as u32).map(|p| (PageId(p), p as usize)).collect(),
+                row: Some((StateSlotId(1), vec![0])),
+                replication: Default::default(),
+                codec: Some(win_a.clone()),
+            })
+            .unwrap();
+        tier_b
+            .submit(Job {
+                id: flare_selene::JobId(1),
+                window: 0,
+                direction: Direction::Out,
+                pages: (0..n_pages as u32)
+                    .map(|p| (PageId(n_pages as u32 + p), p as usize))
+                    .collect(),
+                row: Some((StateSlotId(2), vec![0])),
+                replication: Default::default(),
+                codec: Some(win_b.clone()),
+            })
+            .unwrap();
+        wait_reply(&mut tier_a).result.unwrap();
+        wait_reply(&mut tier_b).result.unwrap();
+        let slots_a = proof.hold(win_a.capture.as_ref().unwrap().take_sorted());
+        let slots_b = proof.hold(win_b.capture.as_ref().unwrap().take_sorted());
+        assert_eq!(slots_a.len(), n_pages + 1);
+        assert_eq!(slots_b.len(), n_pages + 1);
+
+        // Restore tier_a and verify isolated per-tier DecodeCounters (each tier counted
+        // only its own capture so far, and restoring tier_a must not mutate tier_b).
+        let window_bytes = (n_pages * page_bytes + row_bytes) as u64;
+        assert_eq!(
+            tier_a.decode_counters().unwrap().lock().unwrap().original_bytes,
+            window_bytes
+        );
+        assert_eq!(
+            tier_b.decode_counters().unwrap().lock().unwrap().original_bytes,
+            window_bytes
+        );
+        let restore_a = Window::restore_pinned(
+            0,
+            slots_a
+                .iter()
+                .map(|s| unsafe {
+                    PinnedPacket::from_registered(
+                        s.unit.clone(),
+                        vec![(s.bytes.as_ptr() as usize, s.bytes.len())],
+                    )
+                })
+                .collect(),
+        );
+        page_mem.bytes_mut()[n_pages * 2 * page_bytes..].fill(0xa5);
+        row_mem.bytes_mut()[row_bytes * 3..].fill(0xa5);
+        tier_a
+            .submit(Job {
+                id: flare_selene::JobId(2),
+                window: 0,
+                direction: Direction::In,
+                pages: (0..n_pages as u32)
+                    .map(|p| (PageId((n_pages * 2) as u32 + p), p as usize))
+                    .collect(),
+                row: Some((StateSlotId(3), vec![0])),
+                replication: Default::default(),
+                codec: Some(restore_a),
+            })
+            .unwrap();
+        wait_reply(&mut tier_a).result.unwrap();
+        for p in 0..n_pages {
+            let off = (n_pages * 2 + p) * page_bytes;
+            assert_eq!(&page_mem.bytes()[off..off + page_bytes], src_a[p].as_slice());
+        }
+        assert_eq!(&row_mem.bytes()[row_bytes * 3..row_bytes * 4], row_a.as_slice());
+        assert_eq!(
+            tier_a.decode_counters().unwrap().lock().unwrap().original_bytes,
+            2 * window_bytes
+        );
+        assert_eq!(
+            tier_b.decode_counters().unwrap().lock().unwrap().original_bytes,
+            window_bytes
+        );
+
+        // Staggered close: close tier_a while tier_b continues GPU decode on the shared worker.
+        tier_a.close().unwrap();
+        let restore_b = Window::restore_pinned(
+            0,
+            slots_b
+                .iter()
+                .map(|s| unsafe {
+                    PinnedPacket::from_registered(
+                        s.unit.clone(),
+                        vec![(s.bytes.as_ptr() as usize, s.bytes.len())],
+                    )
+                })
+                .collect(),
+        );
+        page_mem.bytes_mut()[n_pages * 2 * page_bytes..].fill(0x5a);
+        row_mem.bytes_mut()[row_bytes * 3..].fill(0x5a);
+        tier_b
+            .submit(Job {
+                id: flare_selene::JobId(3),
+                window: 0,
+                direction: Direction::In,
+                pages: (0..n_pages as u32)
+                    .map(|p| (PageId((n_pages * 2) as u32 + p), p as usize))
+                    .collect(),
+                row: Some((StateSlotId(3), vec![0])),
+                replication: Default::default(),
+                codec: Some(restore_b),
+            })
+            .unwrap();
+        wait_reply(&mut tier_b).result.unwrap();
+        for p in 0..n_pages {
+            let off = (n_pages * 2 + p) * page_bytes;
+            assert_eq!(&page_mem.bytes()[off..off + page_bytes], src_b[p].as_slice());
+        }
+        assert_eq!(&row_mem.bytes()[row_bytes * 3..row_bytes * 4], row_b.as_slice());
+        assert_eq!(
+            tier_b.decode_counters().unwrap().lock().unwrap().original_bytes,
+            2 * window_bytes
+        );
+
+        // Close last tier (drops worker-owned GpuRankCodec), then reopen tier_c cleanly.
+        tier_b.close().unwrap();
+        let mut tier_c = Copiers::with_gate_and_hub(vec![cubin], None, Arc::clone(&hub))
+            .start(&[(context, 0)], vec![geometry], None)
+            .unwrap();
+        let worker_c = Arc::clone(tier_c.ranks[0].worker.as_ref().unwrap());
+        assert!(!Arc::ptr_eq(&worker_a, &worker_c));
+        let restore_c = Window::restore_pinned(
+            0,
+            slots_a
+                .iter()
+                .map(|s| unsafe {
+                    PinnedPacket::from_registered(
+                        s.unit.clone(),
+                        vec![(s.bytes.as_ptr() as usize, s.bytes.len())],
+                    )
+                })
+                .collect(),
+        );
+        page_mem.bytes_mut()[n_pages * 2 * page_bytes..].fill(0x11);
+        row_mem.bytes_mut()[row_bytes * 3..].fill(0x11);
+        tier_c
+            .submit(Job {
+                id: flare_selene::JobId(4),
+                window: 0,
+                direction: Direction::In,
+                pages: (0..n_pages as u32)
+                    .map(|p| (PageId((n_pages * 2) as u32 + p), p as usize))
+                    .collect(),
+                row: Some((StateSlotId(3), vec![0])),
+                replication: Default::default(),
+                codec: Some(restore_c),
+            })
+            .unwrap();
+        wait_reply(&mut tier_c).result.unwrap();
+        for p in 0..n_pages {
+            let off = (n_pages * 2 + p) * page_bytes;
+            assert_eq!(&page_mem.bytes()[off..off + page_bytes], src_a[p].as_slice());
+        }
+        assert_eq!(&row_mem.bytes()[row_bytes * 3..row_bytes * 4], row_a.as_slice());
+        proof.finish(&mut [&mut tier_a, &mut tier_b, &mut tier_c]).unwrap();
+        drop(worker_a);
+        drop(worker_b);
+        drop(worker_c);
+    }
+
+    #[test]
+    fn gpu_codec_gate_wrappers_poison_before_releasing_lease_on_drain_error() {
+        use std::sync::{Arc, Barrier};
+        use crate::offload::CopyEngineGate;
+
+        for staged in [false, true] {
+            let gate = Arc::new(CopyEngineGate::new());
+            let entered = Arc::new(Barrier::new(2));
+            let peer_ready = Arc::new(Barrier::new(2));
+            let peer_gate = Arc::clone(&gate);
+            let peer_entered = Arc::clone(&entered);
+            let peer_ready_bg = Arc::clone(&peer_ready);
+            let peer_thread = std::thread::spawn(move || {
+                peer_entered.wait();
+                peer_ready_bg.wait();
+                peer_gate.enter_peer_graph()
+            });
+
+            let dummy_codec = Mutex::new(());
+            let timed = TimedGate::new(&gate);
+            let err = if !staged {
+                with_gpu_codec_releasing_gate(Some(&timed), &dummy_codec, |_, ce| {
+                    assert!(ce.is_some());
+                    entered.wait();
+                    peer_ready.wait();
+                    // Give peer_thread a moment to park on the gate condvar while `ce` is held.
+                    std::thread::sleep(Duration::from_millis(20));
+                    drain_on_err_with(
+                        Some(&timed),
+                        Err::<(), std::io::Error>(std::io::Error::other("simulated cuda launch failure")),
+                        || Err(decode_error(std::io::Error::other("simulated stream drain failure"))),
+                        decode_error,
+                    )
+                })
+                .unwrap_err()
+            } else {
+                try_with_gpu_codec_staged(
+                    Some(&timed),
+                    OffloadPriority::Urgent,
+                    &dummy_codec,
+                    || Ok(()),
+                    |_, _| Ok(()),
+                    |_, _| {
+                        entered.wait();
+                        peer_ready.wait();
+                        std::thread::sleep(Duration::from_millis(20));
+                        drain_on_err_with(
+                            Some(&timed),
+                            Err::<(), std::io::Error>(std::io::Error::other("simulated cuda decode failure")),
+                            || Err(decode_error(std::io::Error::other("simulated stream drain failure"))),
+                            decode_error,
+                        )
+                    },
+                )
+                .unwrap_err()
+            };
+            assert!(err.to_string().contains("simulated stream drain failure"));
+            // Peer waiting on `ce` must wake with Poisoned, never acquire a peer graph lease!
+            let peer_res = peer_thread.join().unwrap();
+            assert!(
+                matches!(peer_res, Err(crate::Error::Execution(crate::ExecutionError::Poisoned(_)))),
+                "waiting peer graph must observe Poisoned instead of acquiring gate after drain failure: {peer_res:?}"
+            );
+        }
     }
 }

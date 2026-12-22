@@ -140,6 +140,34 @@ struct Split {
     _memory: Box<dyn SplitMapping>,
 }
 
+/// Physical page backing breakdown of a [`SlabPool`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SlabBacking {
+    /// Bytes backed by explicit 2 MiB `MAP_HUGETLB` huge pages (2 MiB-rounded).
+    pub hugetlb_bytes: usize,
+    /// Bytes backed by standard anonymous `mmap` or CUDA `HOST_NUMA` VMM.
+    pub regular_bytes: usize,
+}
+
+impl SlabBacking {
+    /// Whether any portion of the slab is backed by explicit 2 MiB `MAP_HUGETLB` pages.
+    pub fn uses_hugetlb(self) -> bool {
+        self.hugetlb_bytes > 0
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const GIB: f64 = (1u64 << 30) as f64;
+    const MIB: f64 = (1u64 << 20) as f64;
+    if bytes >= (1u64 << 30) {
+        format!("{:.2} GiB", bytes as f64 / GIB)
+    } else if bytes >= (1u64 << 20) {
+        format!("{:.1} MiB", bytes as f64 / MIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 /// Shared slots with immutable mapping geometry and resource ownership.
 #[derive(Clone)]
 pub struct SlabPool {
@@ -151,6 +179,8 @@ pub(crate) struct Memory {
     intake_slots: usize,
     mapping: usize,
     mapping_bytes: usize,
+    mapped_bytes: usize,
+    backing: SlabBacking,
     page_bytes: usize,
     slot_count: usize,
     registration: Option<Box<dyn Registration>>,
@@ -168,16 +198,85 @@ fn check_intake(intake_slots: usize, slot_count: usize) -> Result<()> {
 
 impl SlabPool {
     /// Map equal, page-record-sized slots.
+    ///
+    /// When `FLARE_HOST_HUGETLB=1` is active and supported by the host driver
+    /// (`flare_eos::host_hugetlb_enabled()`), attempts explicit 2 MiB `MAP_HUGETLB`
+    /// backing (aligned up to 2 MiB, NUMA-interleaved) and falls back cleanly to
+    /// standard anonymous `mmap` on `ENOMEM`/`EINVAL`, logging exact hugepage vs
+    /// regular bytes allocated.
     pub fn new(page_bytes: u64, count: usize, intake_slots: usize) -> Result<Self> {
+        let use_hugetlb = flare_eos::host_hugetlb_enabled();
+        Self::new_with_backing(
+            page_bytes,
+            count,
+            intake_slots,
+            use_hugetlb,
+            |bytes| flare_eos::try_map_hugetlb_2mb_result(bytes, None),
+            flare_eos::map_host_standard,
+        )
+    }
+
+    fn new_with_backing(
+        page_bytes: u64,
+        count: usize,
+        intake_slots: usize,
+        use_hugetlb: bool,
+        try_hugetlb: impl FnOnce(usize) -> std::io::Result<(usize, usize)>,
+        map_standard: impl FnOnce(usize) -> std::io::Result<usize>,
+    ) -> Result<Self> {
         check_intake(intake_slots, count)?;
         let mapping_bytes = region_bytes(page_bytes, count)?;
-        let base = flare_eos::map_host(mapping_bytes)
-            .map_err(|error| invalid(format!("allocate host slots: {error}")))?;
+        let (base, mapped_bytes, backing) = if use_hugetlb {
+            match try_hugetlb(mapping_bytes) {
+                Ok((address, rounded)) => {
+                    debug_assert!(rounded >= mapping_bytes);
+                    let backing = SlabBacking {
+                        hugetlb_bytes: rounded,
+                        regular_bytes: 0,
+                    };
+                    eprintln!(
+                        "selene host slab: allocated {} in 2 MiB MAP_HUGETLB ({} requested, {rounded} B rounded hugepage, 0 B regular)",
+                        format_bytes(rounded as u64),
+                        format_bytes(mapping_bytes as u64),
+                    );
+                    (address, rounded, backing)
+                }
+                Err(error) => {
+                    let free = flare_eos::free_hugetlb_2mb_bytes()
+                        .map(format_bytes)
+                        .unwrap_or_else(|| "unknown".to_owned());
+                    let rounded_label = flare_eos::align_up_hugetlb_2mb(mapping_bytes)
+                        .map(|rounded| format!("{rounded} B ({})", format_bytes(rounded as u64)))
+                        .unwrap_or_else(|| "overflow".to_owned());
+                    eprintln!(
+                        "warning: selene host slab: 2 MiB MAP_HUGETLB mmap({rounded_label} for requested {mapping_bytes} B) failed ({error}; free 2 MiB hugepages: {free}); falling back to standard anonymous mapping (0 B hugepage, {} regular)",
+                        format_bytes(mapping_bytes as u64),
+                    );
+                    let address = map_standard(mapping_bytes)
+                        .map_err(|err| invalid(format!("allocate host slots: {err}")))?;
+                    let backing = SlabBacking {
+                        hugetlb_bytes: 0,
+                        regular_bytes: mapping_bytes,
+                    };
+                    (address, mapping_bytes, backing)
+                }
+            }
+        } else {
+            let address = map_standard(mapping_bytes)
+                .map_err(|error| invalid(format!("allocate host slots: {error}")))?;
+            let backing = SlabBacking {
+                hugetlb_bytes: 0,
+                regular_bytes: mapping_bytes,
+            };
+            (address, mapping_bytes, backing)
+        };
         Ok(Self {
             memory: Arc::new(Memory {
                 intake_slots,
                 mapping: base,
                 mapping_bytes,
+                mapped_bytes,
+                backing,
                 page_bytes: page_bytes as usize,
                 slot_count: count,
                 registration: None,
@@ -227,12 +326,14 @@ impl SlabPool {
             return Ok(None);
         };
         let base = memory.address();
-        if memory.nbytes() < page_region {
+        let nbytes = memory.nbytes();
+        let (hugetlb_bytes, regular_bytes) = memory.backing_bytes();
+        if nbytes < page_region {
             return Err(invalid(
                 "the reserved range of a pool split by rank is smaller than its records",
             ));
         }
-        let range = base..base + memory.nbytes();
+        let range = base..base + nbytes;
         let parts = shares
             .iter()
             .enumerate()
@@ -249,7 +350,12 @@ impl SlabPool {
             memory: Arc::new(Memory {
                 intake_slots,
                 mapping: base,
-                mapping_bytes: memory.nbytes(),
+                mapping_bytes: nbytes,
+                mapped_bytes: nbytes,
+                backing: SlabBacking {
+                    hugetlb_bytes,
+                    regular_bytes,
+                },
                 page_bytes: layout.page_record_bytes as usize,
                 slot_count,
                 registration: None,
@@ -331,12 +437,13 @@ impl SlabPool {
                 "slot pool is already registered with the CUDA driver",
             ));
         }
-        // The mapping is page aligned and stays mapped at this size for the
-        // pool's lifetime; `Drop` releases the registration before unmapping.
+        // The mapping is page aligned (2 MiB aligned for MAP_HUGETLB) and stays
+        // mapped at `mapped_bytes` for the pool's lifetime; `Drop` releases the
+        // registration before unmapping.
         let memory = Arc::get_mut(&mut self.memory)
             .ok_or_else(|| invalid("cannot register a shared slot pool"))?;
         memory.registration =
-            Some(registrar.register(context, memory.mapping, memory.mapping_bytes)?);
+            Some(registrar.register(context, memory.mapping, memory.mapped_bytes)?);
         Ok(())
     }
 
@@ -360,6 +467,18 @@ impl SlabPool {
     }
     pub fn bytes(&self) -> u64 {
         self.memory.mapping_bytes as u64
+    }
+    pub fn mapped_bytes(&self) -> usize {
+        self.memory.mapped_bytes
+    }
+    pub fn backing(&self) -> SlabBacking {
+        self.memory.backing
+    }
+    pub fn hugetlb_bytes(&self) -> usize {
+        self.memory.backing.hugetlb_bytes
+    }
+    pub fn regular_bytes(&self) -> usize {
+        self.memory.backing.regular_bytes
     }
 
     pub fn allocate(&self, count: usize) -> Option<Vec<Slot>> {
@@ -453,8 +572,9 @@ impl Drop for Memory {
     fn drop(&mut self) {
         self.registration.take();
         if self.split.take().is_none() {
-            // SAFETY: The last owner dropped after both copiers drained.
-            unsafe { flare_eos::unmap_host(self.mapping, self.mapping_bytes) };
+            // SAFETY: The last owner dropped after both copiers drained, and
+            // `mapped_bytes` is the exact length returned by the mapping call.
+            unsafe { flare_eos::unmap_host(self.mapping, self.mapped_bytes) };
         }
     }
 }
@@ -817,5 +937,166 @@ mod tests {
         }
         assert!(part.page(start + 4096).is_err());
         assert_eq!(part.page(start - 4096).unwrap(), None);
+    }
+
+    #[test]
+    fn hugetlb_alignment_registers_rounded_length_and_drops_cleanly() {
+        assert_eq!(flare_eos::align_up_hugetlb_2mb(0), None);
+        assert_eq!(
+            flare_eos::align_up_hugetlb_2mb(12_288),
+            Some(flare_eos::HUGETLB_2MB)
+        );
+        assert_eq!(
+            flare_eos::align_up_hugetlb_2mb(flare_eos::HUGETLB_2MB),
+            Some(flare_eos::HUGETLB_2MB)
+        );
+        assert_eq!(
+            flare_eos::align_up_hugetlb_2mb(flare_eos::HUGETLB_2MB + 4096),
+            Some(2 * flare_eos::HUGETLB_2MB)
+        );
+        assert_eq!(flare_eos::align_up_hugetlb_2mb(usize::MAX), None);
+
+        let layout = Layout::new(&[geometry(64, &[("kv", 4096)], 4096)]).unwrap();
+        let registrar = crate::testing::TrackingRegistrar::default();
+        let mut standard_called = false;
+        let mut pool = SlabPool::new_with_backing(
+            4096,
+            3,
+            1,
+            true,
+            |requested| {
+                let rounded = flare_eos::align_up_hugetlb_2mb(requested).unwrap();
+                let addr = flare_eos::map_host_standard(rounded)?;
+                Ok((addr, rounded))
+            },
+            |_| {
+                standard_called = true;
+                unreachable!("fallback allocator should not run when HugeTLB succeeds");
+            },
+        )
+        .unwrap();
+        assert!(!standard_called);
+        assert_eq!(pool.bytes(), 3 * 4096);
+        assert_eq!(pool.mapped_bytes(), flare_eos::HUGETLB_2MB);
+        assert_eq!(pool.hugetlb_bytes(), flare_eos::HUGETLB_2MB);
+        assert_eq!(pool.regular_bytes(), 0);
+        assert!(pool.backing().uses_hugetlb());
+
+        pool.register(&registrar, 7).unwrap();
+        let calls = registrar.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_ne!(calls[0].0, 0);
+        assert_eq!(calls[0].1, flare_eos::HUGETLB_2MB);
+
+        // Trailing 2 MiB alignment padding must remain outside valid slot identities.
+        let slot0 = pool.allocate_page().unwrap();
+        let base = pool.slot_address(slot0);
+        pool.page_mut(slot0).fill(0x5a);
+        assert!(pool.page(slot0).iter().all(|&b| b == 0x5a));
+        let parts = pool.registered_parts(&layout, base as u64);
+        assert_eq!(parts[0].page(base).unwrap(), Some(base as u64));
+        assert_eq!(parts[0].page(base + 3 * 4096).unwrap(), None);
+
+        drop(pool);
+        assert_eq!(*registrar.drops.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn hugetlb_enomem_and_einval_fall_back_cleanly_to_standard_mapping() {
+        for errno in [libc::ENOMEM, libc::EINVAL] {
+            let registrar = crate::testing::TrackingRegistrar::default();
+            let mut pool = SlabPool::new_with_backing(
+                8192,
+                4,
+                1,
+                true,
+                |_| Err(std::io::Error::from_raw_os_error(errno)),
+                flare_eos::map_host_standard,
+            )
+            .unwrap();
+            assert_eq!(pool.bytes(), 4 * 8192);
+            assert_eq!(pool.mapped_bytes(), 4 * 8192);
+            assert_eq!(pool.hugetlb_bytes(), 0);
+            assert_eq!(pool.regular_bytes(), 4 * 8192);
+            assert!(!pool.backing().uses_hugetlb());
+            assert_eq!(pool.slot_count(), 4);
+            assert_eq!(pool.intake_slots(), 1);
+
+            pool.register(&registrar, 3).unwrap();
+            assert_eq!(registrar.calls.lock().unwrap()[0].1, 4 * 8192);
+
+            let slot = pool.allocate_page().unwrap();
+            pool.page_mut(slot).fill(0xa5);
+            assert!(pool.page(slot).iter().all(|&b| b == 0xa5));
+            pool.release_page(slot);
+            assert_eq!(pool.free_slots(), 4);
+
+            drop(pool);
+            assert_eq!(*registrar.drops.lock().unwrap(), 1);
+        }
+    }
+
+    #[test]
+    fn split_by_rank_propagates_mixed_hugetlb_and_regular_backing() {
+        struct MixedSplitBuf {
+            buf: Vec<u8>,
+            hugetlb_bytes: usize,
+            regular_bytes: usize,
+        }
+        impl crate::SplitMapping for MixedSplitBuf {
+            fn address(&self) -> usize {
+                self.buf.as_ptr() as usize
+            }
+            fn nbytes(&self) -> usize {
+                self.buf.len()
+            }
+            fn part_address(&self, index: usize) -> usize {
+                self.buf.as_ptr() as usize + index * (self.buf.len() / 2)
+            }
+            fn backing_bytes(&self) -> (usize, usize) {
+                (self.hugetlb_bytes, self.regular_bytes)
+            }
+        }
+        struct MixedSplitRegistrar;
+        impl crate::HostRegistrar for MixedSplitRegistrar {
+            fn register(
+                &self,
+                _context: usize,
+                _address: usize,
+                _bytes: usize,
+            ) -> Result<Box<dyn crate::Registration>> {
+                unreachable!()
+            }
+            fn map_split(
+                &self,
+                requests: &[(usize, i32, usize)],
+            ) -> Result<Box<dyn crate::SplitMapping>> {
+                let total: usize = requests.iter().map(|(_, _, bytes)| *bytes).sum();
+                Ok(Box::new(MixedSplitBuf {
+                    buf: vec![0u8; total],
+                    hugetlb_bytes: flare_eos::HUGETLB_2MB,
+                    regular_bytes: total / 2,
+                }))
+            }
+        }
+
+        let ranks = [
+            geometry(64, &[("kv", 4096)], 4096),
+            geometry(64, &[("kv", 4096)], 4096),
+        ];
+        let layout = Layout::new(&ranks).unwrap();
+        let pool = SlabPool::try_sized_by_rank(
+            &layout,
+            4 * layout.page_record_bytes,
+            0,
+            &[(1, 0), (2, 1)],
+            &MixedSplitRegistrar,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(pool.rank_parts().is_some());
+        assert_eq!(pool.hugetlb_bytes(), flare_eos::HUGETLB_2MB);
+        assert_eq!(pool.regular_bytes(), (4 * layout.page_record_bytes as usize) / 2);
+        assert!(pool.backing().uses_hugetlb());
     }
 }

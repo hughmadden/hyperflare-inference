@@ -53,4 +53,8 @@ pub trait SplitMapping: Send + Sync {
     fn nbytes(&self) -> usize;
     /// Address of the part made for request `index`.
     fn part_address(&self, index: usize) -> usize;
+    /// Backing breakdown of the split parts as `(hugetlb_2mb_bytes, regular_bytes)`.
+    fn backing_bytes(&self) -> (usize, usize) {
+        (0, self.nbytes())
+    }
 }

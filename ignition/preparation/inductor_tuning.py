@@ -14,7 +14,10 @@ from dataclasses import replace
 from pathlib import Path
 
 import torch
+from b12x.preparation import types as lifecycle
 
+from .compilation import _preserve_forward_error
+from .core_storage import guard_cuda_backing
 from .device_binding import (_device_source, _filter_static_autotuners, _freeze_tuning_winners,
                              _iter_triton_assignments)
 
@@ -348,8 +351,6 @@ class InductorSelections:
                     delattr(tuner, name)
 
     def _warm_bounds(self, bounds, run_fn, warmup, *, variant_tag, before_run=None):
-        from .aot import BindingMismatch
-
         bounds = tuple(bounds)
         combined_bindings = {}
         per_bound_was_frozen = []
@@ -369,18 +370,32 @@ class InductorSelections:
             if variant in variants and variants[variant] != identities:
                 raise RuntimeError(f"equivalent compiled forward variant {variant!r} has different Inductor kernels")
             variants[variant] = identities
-        failure = None
-        try:
-            with warmup(), self._tuning(combined_bindings, frozen=was_all_frozen):
-                if before_run is not None:
-                    before_run()
-                run_fn()
-            torch.cuda.current_stream(self.device).synchronize()
-        except Exception as error:
-            if self.coordinator is None and isinstance(error, BindingMismatch):
+
+        def run_once(frozen):
+            try:
+                with (_preserve_forward_error() as invoke, warmup(), guard_cuda_backing(self, bounds, run_fn),
+                      self._tuning(combined_bindings, frozen=frozen)):
+                    if before_run is not None:
+                        before_run()
+                    invoke(run_fn)
+                with guard_cuda_backing(self, bounds, run_fn):
+                    torch.cuda.current_stream(self.device).synchronize()
+            except BaseException as error:
+                # The transient pool can fail its own fence after dispatch has
+                # returned, before the compiled catalog owns these executables.
+                if lifecycle.cuda_work_quarantined():
+                    lifecycle.quarantine_cuda_work(self, bounds, run_fn)
+                # Report the same failure epoch to peers without replacing the
+                # local error and its auxiliary-stream cleanup diagnostics.
+                if isinstance(error, Exception) and self.coordinator is not None:
+                    try:
+                        self._check(f"{type(error).__name__}: {error}")
+                    except Exception as status:
+                        error.add_note(str(status))
                 raise
-            failure = f"{type(error).__name__}: {error}"
-        self._check(failure)
+            self._check(None)
+
+        run_once(was_all_frozen)
         reconciled_identities = self._reconcile_identities(combined_bindings)
         local_bound_modified = tuple(
             (not was_frozen) or installed or bool(identities & reconciled_identities)
@@ -394,18 +409,7 @@ class InductorSelections:
             for index in range(len(bounds))
         )
         if any(any_bound_modified):
-            failure = None
-            try:
-                with warmup(), self._tuning(combined_bindings, frozen=True):
-                    if before_run is not None:
-                        before_run()
-                    run_fn()
-                torch.cuda.current_stream(self.device).synchronize()
-            except Exception as error:
-                if self.coordinator is None and isinstance(error, BindingMismatch):
-                    raise
-                failure = f"{type(error).__name__}: {error}"
-            self._check(failure)
+            run_once(True)
         actual, failure = {}, None
         try:
             for identity, _, tuner in combined_bindings.values():

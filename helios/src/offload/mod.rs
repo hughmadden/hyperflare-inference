@@ -47,20 +47,34 @@ pub struct Binding {
     gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
     copy_gate: Option<std::sync::Arc<CopyEngineGate>>,
     gpu_codecs: GpuCodecSleepHandle,
+    offload_hub: std::sync::Arc<transfer::RankHub>,
 }
 
 impl Binding {
+    #[cfg(test)]
     pub(crate) fn new(
         inner: flare_selene::offload::Binding,
         gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
         copy_gate: Option<std::sync::Arc<CopyEngineGate>>,
         gpu_codecs: GpuCodecSleepHandle,
     ) -> Self {
+        Self::with_hub(inner, gpu_cubins, copy_gate, gpu_codecs, Default::default())
+    }
+
+    #[cfg(any(test, feature = "runtime-core"))]
+    pub(crate) fn with_hub(
+        inner: flare_selene::offload::Binding,
+        gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
+        copy_gate: Option<std::sync::Arc<CopyEngineGate>>,
+        gpu_codecs: GpuCodecSleepHandle,
+        offload_hub: std::sync::Arc<transfer::RankHub>,
+    ) -> Self {
         Self {
             inner,
             gpu_cubins,
             copy_gate,
             gpu_codecs,
+            offload_hub,
         }
     }
 
@@ -68,8 +82,14 @@ impl Binding {
         self.copy_gate.clone()
     }
 
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
     pub(crate) fn gpu_codecs(&self) -> GpuCodecSleepHandle {
         self.gpu_codecs.clone()
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn offload_hub(&self) -> std::sync::Arc<transfer::RankHub> {
+        self.offload_hub.clone()
     }
 
     pub fn inputs(&self) -> Option<flare_selene::input::InputStore> {
@@ -283,23 +303,31 @@ pub fn open(
     prepared: Prepared,
     gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
     copy_gate: Option<std::sync::Arc<CopyEngineGate>>,
+    hub: std::sync::Arc<transfer::RankHub>,
 ) -> Result<Box<dyn HostStore>> {
     open_with_shared_gpu_codecs(
         prepared,
         gpu_cubins,
         copy_gate,
         GpuCodecSleepHandle::default(),
+        hub,
     )
 }
 
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
 pub(crate) fn open_with_shared_gpu_codecs(
     prepared: Prepared,
     gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
     copy_gate: Option<std::sync::Arc<CopyEngineGate>>,
     gpu_codecs: GpuCodecSleepHandle,
+    hub: std::sync::Arc<transfer::RankHub>,
 ) -> Result<Box<dyn HostStore>> {
-    let copiers =
-        transfer::Copiers::with_shared_gpu_codecs(gpu_cubins, gpu_codecs.shared(), copy_gate);
+    let copiers = transfer::Copiers::with_shared_gpu_codecs_and_hub(
+        gpu_cubins,
+        gpu_codecs.shared(),
+        copy_gate,
+        hub,
+    );
     Ok(flare_selene::offload::open(prepared, &copiers)?)
 }
 

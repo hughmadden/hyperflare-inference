@@ -1779,14 +1779,40 @@ impl RequestScheduler {
                 prefix[full]
             }
         };
+        let decoder_kv: u64 = decoder_slots[..decoder_count]
+            .iter()
+            .map(|&slot| self.slots[slot].request.as_ref().unwrap().scheduled_consumed)
+            .fold(0u64, u64::saturating_add);
+        let mean_prefiller_kv: u64 = prefillers[..prefiller_count]
+            .iter()
+            .map(|&(slot, _, _)| self.slots[slot].request.as_ref().unwrap().prompt_tokens as u64)
+            .fold(0u64, u64::saturating_add)
+            / prefiller_count as u64;
+        let active_kv_for = |_n_streams: usize, served: usize| -> u64 {
+            if served <= decoder_count {
+                decoder_kv.saturating_mul(served as u64) / decoder_count.max(1) as u64
+            } else {
+                let added = (served - decoder_count) as u64;
+                decoder_kv.saturating_add(mean_prefiller_kv.saturating_mul(added))
+            }
+        };
         let best_decode_rate = |n_streams: usize| -> f64 {
             let mut best = 0.0f64;
             if self.speculative_widths.is_empty() {
                 for &batch in self.costs.batches(GraphKind::Decode) {
-                    if let Some(ns) = self.costs.duration(GraphKind::Decode, batch, 1).filter(|&n| n > 0) {
-                        let served = n_streams.min(batch) as f64;
+                    let served = n_streams.min(batch);
+                    let active_kv = active_kv_for(n_streams, served);
+                    let key = cost::Key {
+                        drafts: 0,
+                        kind: GraphKind::Decode,
+                        batch,
+                        tokens: 1,
+                        prefill: 0,
+                        packed: 0,
+                    };
+                    if let Some(ns) = self.costs.decode_duration_key(key, active_kv).filter(|&n| n > 0) {
                         let ms = ns as f64 / 1e6;
-                        best = best.max(served / ms);
+                        best = best.max(served as f64 / ms);
                     }
                 }
             } else {
@@ -1795,13 +1821,17 @@ impl RequestScheduler {
                 self.costs.with_ordinary_packed_shapes_for_bin(spec_bin, |shapes| {
                     for shape in shapes {
                         saw_packed = true;
-                        if shape.nanos == 0
-                            || shape.batch > self.limits.request_slots
+                        if shape.batch > self.limits.request_slots
                             || !self.speculative_widths_for(shape.batch).contains(&shape.width)
                         {
                             continue;
                         }
                         let served = n_streams.min(shape.batch);
+                        let active_kv = active_kv_for(n_streams, served);
+                        let ns = shape.duration_for(active_kv);
+                        if ns == 0 {
+                            continue;
+                        }
                         let max_per_lane = (shape.drafts + 1).min(shape.width) as f64;
                         let packed_per_lane = if shape.tokens > 0 {
                             shape.tokens as f64 / served as f64
@@ -1815,19 +1845,33 @@ impl RequestScheduler {
                             .map(|&rem| per_lane.min(rem as f64).max(1.0))
                             .sum::<f64>()
                             / decoder_count as f64;
-                        let ms = shape.nanos as f64 / 1e6;
+                        let ms = ns as f64 / 1e6;
                         best = best.max(served as f64 * mean_out / ms);
                     }
                 });
                 if !saw_packed && self.copy_graphs.is_empty() {
                     for &(batch, ref widths) in &self.speculative_catalog {
+                        let served = n_streams.min(batch);
+                        let active_kv = active_kv_for(n_streams, served);
                         for &width in widths {
-                            if let Some(ns) = self
+                            if let Some(bin_ns) = self
                                 .costs
                                 .speculative_duration_for_bin(spec_bin, batch, width)
                                 .filter(|&n| n > 0)
                             {
-                                let served = n_streams.min(batch);
+                                let key = cost::Key {
+                                    drafts: width - 1,
+                                    kind: GraphKind::Speculative,
+                                    batch,
+                                    tokens: width,
+                                    prefill: 0,
+                                    packed: batch * width,
+                                };
+                                let ns = self
+                                    .costs
+                                    .decode_duration_key_for_bin(key, spec_bin, active_kv)
+                                    .filter(|&n| n > 0)
+                                    .unwrap_or(bin_ns);
                                 let per_lane = expected_at(batch, width as f64);
                                 let mean_out = decoder_rems[..decoder_count]
                                     .iter()
@@ -3502,6 +3546,41 @@ impl RequestScheduler {
         );
     }
 
+    pub(super) fn cohort_kv(&self, mask: u64) -> u64 {
+        bits(mask)
+            .map(|slot| self.slots[slot].request.as_ref().unwrap().scheduled_consumed)
+            .fold(0u64, u64::saturating_add)
+    }
+
+    pub(super) fn estimated_cohort_kv(&self, mask: u64, batch: usize) -> u64 {
+        let count = mask.count_ones() as u64;
+        if count == 0 {
+            return 0;
+        }
+        self.cohort_kv(mask)
+            .saturating_mul((batch as u64).min(count))
+            / count
+    }
+
+    pub(super) fn adjust_decode_duration_value(
+        &self,
+        mask: u64,
+        values: &[LaneValue; REQUEST_LANES],
+        value: f64,
+        old_ns: u64,
+        new_ns: u64,
+    ) -> f64 {
+        if old_ns == new_ns {
+            return value;
+        }
+        let old_ms = old_ns as f64 / 1e6;
+        let new_ms = new_ns as f64 / 1e6;
+        value
+            + bits(mask)
+                .map(|slot| values[slot].decode(0.0, new_ms) - values[slot].decode(0.0, old_ms))
+                .sum::<f64>()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn add_candidate_for_spec_bin(
         &self,
@@ -3517,20 +3596,38 @@ impl RequestScheduler {
         discovery: cost::PrefillDiscoveryAvailability,
         curves: &mut CurveCache,
     ) {
-        let Some(duration_ns) = (if kind == GraphKind::Speculative {
+        let drafts = if kind == GraphKind::Speculative { capacity - 1 } else { 0 };
+        let packed = if kind == GraphKind::Speculative { batch * capacity } else { 0 };
+        let key = cost::Key {
+            drafts,
+            kind,
+            batch,
+            tokens: capacity,
+            prefill: 0,
+            packed,
+        };
+        let is_decode_family = matches!(kind, GraphKind::Decode | GraphKind::Speculative);
+        let Some(base_duration_ns) = (if kind == GraphKind::Speculative {
             self.costs.speculative_duration_for_bin(spec_bin, batch, capacity)
         } else {
             self.costs.duration(kind, batch, capacity)
         }) else {
             return;
         };
-        let drafts = if kind == GraphKind::Speculative { capacity.saturating_sub(1) } else { 0 };
-        let packed = if kind == GraphKind::Speculative { batch * capacity } else { 0 };
         let copy_only = kind == GraphKind::Speculative
             && self.is_copy_only_speculative(batch, drafts, capacity, packed);
         let copy_spec = copy_only.then(|| {
             self.copy_graph_spec((GraphKind::Speculative, batch, drafts, capacity, packed, 0))
         }).flatten();
+        let mut duration_ns = if is_decode_family && base_duration_ns > 0 {
+            let est_kv = self.estimated_cohort_kv(mask, batch);
+            self.costs
+                .decode_duration_key_for_bin(key, spec_bin, est_kv)
+                .filter(|&ns| ns > 0)
+                .unwrap_or(base_duration_ns)
+        } else {
+            base_duration_ns
+        };
         let mut offers = [(0usize, 0.0); REQUEST_LANES];
         let mut count = 0;
         for slot in bits(mask) {
@@ -3590,19 +3687,25 @@ impl RequestScheduler {
         debug_assert!(
             kind != GraphKind::Speculative || self.active_spec_bin_for_mask(selected) == spec_bin
         );
-        let expected = offers[..count]
+        let mut expected: f64 = offers[..count]
             .iter()
             .filter(|(s, _)| selected & (1 << s) != 0)
             .map(|(_, v)| v)
             .sum();
-        let key = cost::Key {
-            drafts,
-            kind,
-            batch,
-            tokens: capacity,
-            prefill: 0,
-            packed,
-        };
+        if is_decode_family && base_duration_ns > 0 {
+            let cohort_kv = self.cohort_kv(selected);
+            if let Some(exact_ns) = self
+                .costs
+                .decode_duration_key_for_bin(key, spec_bin, cohort_kv)
+                .filter(|&ns| ns > 0)
+                && exact_ns != duration_ns
+            {
+                expected = self.adjust_decode_duration_value(
+                    selected, values, expected, duration_ns, exact_ns,
+                );
+                duration_ns = exact_ns;
+            }
+        }
         let feedback = if kind == GraphKind::Speculative {
             self.costs
                 .duration_for_spec_bin(key, spec_bin)
@@ -4207,16 +4310,56 @@ impl RequestScheduler {
             });
             let ordinary_spec_bin = (ordinary.kind == GraphKind::Speculative)
                 .then(|| self.active_spec_bin_for_mask(ordinary.mask));
-            let mut targets: Vec<_> = self
+            let mut target_keys: Vec<cost::Key> = self
                 .costs
                 .stale_keys_for_refresh(has_deep_spec_candidate)
                 .filter(|key| key.kind == GraphKind::Speculative || *key != ordinary.cost_key())
+                .collect();
+            for candidate in candidates.iter() {
+                if matches!(candidate.kind, GraphKind::Decode | GraphKind::Speculative) {
+                    let key = candidate.cost_key();
+                    let bin = if candidate.kind == GraphKind::Speculative {
+                        self.active_spec_bin_for_mask(candidate.mask)
+                    } else {
+                        0
+                    };
+                    if (key.kind == GraphKind::Speculative || key != ordinary.cost_key())
+                        && !self.costs.is_fresh_for_spec_bin_and_kv(
+                            key,
+                            bin,
+                            self.cohort_kv(candidate.mask),
+                        )
+                        && !target_keys.contains(&key)
+                    {
+                        target_keys.push(key);
+                    }
+                }
+            }
+            let mut targets: Vec<_> = target_keys
+                .into_iter()
                 .map(|key| {
-                    (
-                        self.costs
-                            .refresh_order_for_refresh(key, has_deep_spec_candidate),
-                        key,
-                    )
+                    let mut order = self
+                        .costs
+                        .refresh_order_for_refresh(key, has_deep_spec_candidate);
+                    if matches!(key.kind, GraphKind::Decode | GraphKind::Speculative) {
+                        for candidate in candidates.iter() {
+                            if candidate.cost_key() == key {
+                                let bin = if candidate.kind == GraphKind::Speculative {
+                                    self.active_spec_bin_for_mask(candidate.mask)
+                                } else {
+                                    0
+                                };
+                                let kv = self.cohort_kv(candidate.mask);
+                                if !self.costs.is_fresh_for_spec_bin_and_kv(key, bin, kv) {
+                                    order = order.min(
+                                        self.costs
+                                            .refresh_order_for_spec_bin_and_kv(key, bin, kv),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    (order, key)
                 })
                 .collect();
             targets.sort_by_key(|(order, _)| *order);
@@ -4231,10 +4374,23 @@ impl RequestScheduler {
                     }
                     if candidate.kind == GraphKind::Speculative {
                         let bin = self.active_spec_bin_for_mask(candidate.mask);
+                        let cohort_kv = self.cohort_kv(candidate.mask);
+                        let bin_and_stratum_fresh =
+                            self.costs
+                                .is_fresh_for_spec_bin_and_kv(target, bin, cohort_kv);
                         if (candidate.cost_key() == ordinary.cost_key()
                             && Some(bin) == ordinary_spec_bin)
                             || self.costs.duration_for_spec_bin(target, bin).unwrap_or(0) == 0
-                            || self.costs.is_fresh_for_spec_bin(target, bin)
+                            || bin_and_stratum_fresh
+                        {
+                            return false;
+                        }
+                    } else if candidate.kind == GraphKind::Decode {
+                        let cohort_kv = self.cohort_kv(candidate.mask);
+                        if self.costs.duration_key(target).unwrap_or(0) == 0
+                            || self
+                                .costs
+                                .is_fresh_for_spec_bin_and_kv(target, 0, cohort_kv)
                         {
                             return false;
                         }
@@ -4864,15 +5020,7 @@ impl RequestScheduler {
             });
         }
         let selected_spec_bin = if candidate.kind == GraphKind::Speculative {
-            let bin = self.active_spec_bin_for_mask(candidate.mask);
-            debug_assert_eq!(
-                candidate.duration_ns,
-                self.costs
-                    .duration_for_spec_bin(candidate.cost_key(), bin)
-                    .unwrap_or(0),
-                "speculative candidate duration must match its cohort's context bin"
-            );
-            bin
+            self.active_spec_bin_for_mask(candidate.mask)
         } else {
             0
         };
