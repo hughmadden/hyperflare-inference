@@ -1880,16 +1880,14 @@ impl RequestScheduler {
         self.costs.has_ordinary_speculative(batch, width)
     }
 
-    pub(super) fn ready_copy_draft_count_for_spec(
+    /// Ready draft tokens for one copy graph shape, ignoring pending pipeline frames.
+    fn copy_draft_window_for_spec(
         &self,
         request: &LiveRequest,
         spec: CopyGraphSpec,
     ) -> usize {
         let max_drafts = spec.effective_max_drafts();
-        if request.pending > 0
-            || max_drafts == 0
-            || !self.request_allows_copy_spec(request, spec)
-        {
+        if max_drafts == 0 || !self.request_allows_copy_spec(request, spec) {
             return 0;
         }
         let Some(copy) = request.copy_state.as_ref() else {
@@ -1901,7 +1899,78 @@ impl RequestScheduler {
         let limit = self
             .speculative_tokens(request, max_drafts.saturating_add(1))
             .saturating_sub(1);
-        copy.window_len_for(limit, spec.copy_only)
+        let drafts = copy.window_len_for(limit, spec.copy_only);
+        if drafts == 0 || !spec.copy_only {
+            return drafts;
+        }
+        let total = self.copy_only_ready_drafts(request);
+        if total == 0 || !self.copy_only_spec_is_narrowest(request, spec, total) {
+            return 0;
+        }
+        drafts
+    }
+
+    /// Total drafts a request could propose to its widest registered copy-only graph.
+    fn copy_only_ready_drafts(&self, request: &LiveRequest) -> usize {
+        let Some(max_drafts) = self
+            .copy_graphs
+            .iter()
+            .filter(|spec| spec.copy_only)
+            .map(|spec| spec.effective_max_drafts())
+            .max()
+        else {
+            return 0;
+        };
+        if max_drafts == 0 {
+            return 0;
+        }
+        let Some(copy) = request.copy_state.as_ref() else {
+            return 0;
+        };
+        if !copy.ready_for(true) {
+            return 0;
+        }
+        let limit = self
+            .speculative_tokens(request, max_drafts.saturating_add(1))
+            .saturating_sub(1);
+        copy.window_len_for(limit, true)
+    }
+
+    /// Copy-only graphs use the narrowest eligible width covering the ready drafts so wider
+    /// verification padding cannot lock out a cheaper narrower shape after an edit hunk.
+    fn copy_only_spec_is_narrowest(
+        &self,
+        request: &LiveRequest,
+        spec: CopyGraphSpec,
+        drafts: usize,
+    ) -> bool {
+        if spec.effective_max_drafts() < drafts {
+            return false;
+        }
+        let narrowest = self
+            .copy_graphs
+            .iter()
+            .filter(|candidate| {
+                candidate.copy_only
+                    && candidate.geometry.0 == spec.geometry.0
+                    && candidate.geometry.1 == spec.geometry.1
+                    && candidate.effective_max_drafts() >= drafts
+                    && self.request_allows_copy_spec(request, **candidate)
+            })
+            .map(|candidate| candidate.geometry.3)
+            .min();
+        narrowest == Some(spec.geometry.3)
+    }
+
+    pub(super) fn ready_copy_draft_count_for_spec(
+        &self,
+        request: &LiveRequest,
+        spec: CopyGraphSpec,
+    ) -> usize {
+        if request.pending > 0 {
+            return 0;
+        }
+        self.copy_draft_window_for_spec(request, spec)
     }
 
     pub(super) fn request_wants_copy_drain(&self, request: &LiveRequest) -> bool {
@@ -1970,11 +2039,7 @@ impl RequestScheduler {
                 continue;
             }
             let (kind, batch, drafts_geo, width, packed, prefill) = spec.geometry;
-            let max_drafts = spec.effective_max_drafts();
-            let limit = self
-                .speculative_tokens(request, max_drafts.saturating_add(1))
-                .saturating_sub(1);
-            let drafts = copy.window_len_for(limit, spec.copy_only);
+            let drafts = self.copy_draft_window_for_spec(request, *spec);
             if drafts == 0 {
                 continue;
             }
@@ -5496,6 +5561,11 @@ impl RequestScheduler {
                     copy_stats.accepted_drafts += accepted as u64;
                     if accepted >= effective_offered {
                         copy_stats.full_accepts += 1;
+                    }
+                    if copy_only_step {
+                        copy_stats.copy_only_rounds += 1;
+                    } else {
+                        copy_stats.hybrid_rounds += 1;
                     }
                 } else if !copy_only_step {
                     let offered = vector.offered_drafts as usize;

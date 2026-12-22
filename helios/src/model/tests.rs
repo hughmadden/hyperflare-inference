@@ -827,6 +827,55 @@ fn large_prefill_uploads_preserve_token_position_and_image_indices_without_tail_
 }
 
 #[test]
+fn sampling_validation_accepts_greedy_zero_and_rejects_negative_subnormal_and_nonfinite_temperatures() {
+    let greedy = SamplingParameters {
+        temperature: 0.0,
+        ..Default::default()
+    };
+    greedy.validate().unwrap();
+    assert!(!greedy.is_stochastic());
+    for bad in [
+        -0.1f32,
+        -0.0f32,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::from_bits(1),
+        1e-40f32,
+    ] {
+        assert!(
+            SamplingParameters {
+                temperature: bad,
+                ..Default::default()
+            }
+            .validate()
+            .is_err(),
+            "temperature {bad:?} must be rejected"
+        );
+    }
+    let ranges = SamplingRanges {
+        temperature: Some(SamplingRange { min: 0.0, max: 2.0 }),
+        ..SamplingRanges::default()
+    };
+    ranges.validate(&SamplingParameters::default()).unwrap();
+    let range_greedy = SamplingParameters {
+        temperature: 0.0,
+        ..Default::default()
+    };
+    ranges.validate(&range_greedy).unwrap();
+    let bad_range = SamplingRanges {
+        temperature: Some(SamplingRange { min: -0.1, max: 2.0 }),
+        ..SamplingRanges::default()
+    };
+    assert!(bad_range.validate(&SamplingParameters::default()).is_err());
+    let subnormal_range = SamplingRanges {
+        temperature: Some(SamplingRange { min: f32::from_bits(1), max: 2.0 }),
+        ..SamplingRanges::default()
+    };
+    assert!(subnormal_range.validate(&SamplingParameters::default()).is_err());
+}
+
+#[test]
 fn admission_rejects_nonfinite_parameters_and_inconsistent_positions() {
     assert!(
         SamplingParameters {
