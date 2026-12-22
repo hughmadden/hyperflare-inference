@@ -1454,7 +1454,9 @@ fn validate_sampling(value: &serde_json::Value) -> super::Result<()> {
         };
         v.is_finite()
             && v.abs() <= f32::MAX as f64
-            && (!matches!(name, "temperature" | "top_p" | "repetition_penalty")
+            && (name != "temperature"
+                || (!v.is_sign_negative() && (v == 0. || v >= f32::MIN_POSITIVE as f64)))
+            && (!matches!(name, "top_p" | "repetition_penalty")
                 || v >= f32::MIN_POSITIVE as f64)
             && (name != "top_p" || v <= 1.)
             && (name != "min_p" || (0. ..=1.).contains(&v))
@@ -2120,7 +2122,8 @@ mod tests {
     fn sampling_metadata_rejects_double_precision_out_of_range_before_float_rounding() {
         for (name, value) in [
             ("top_p", serde_json::json!(1.0000000001)),
-            ("temperature", serde_json::json!(0.)),
+            ("temperature", serde_json::json!(-0.01)),
+            ("temperature", serde_json::json!(1e-45)),
             ("top_k", serde_json::json!(1.5)),
             ("seed", serde_json::json!(-1)),
         ] {
@@ -2128,7 +2131,12 @@ mod tests {
             input[name] = value;
             assert!(validate_sampling(&input).is_err());
         }
+        let mut greedy = sampling();
+        greedy["temperature"] = serde_json::json!(0.);
+        assert!(validate_sampling(&greedy).is_ok());
         let mut input = sampling();
+        input["ranges"] = serde_json::json!({"temperature":{"min":0.0,"max":2.}});
+        assert!(validate_sampling(&input).is_ok());
         input["ranges"] = serde_json::json!({"temperature":{"min":0.5,"max":2.}});
         assert!(validate_sampling(&input).is_ok());
         input["ranges"]["temperature"]["min"] = serde_json::json!(1.1);
