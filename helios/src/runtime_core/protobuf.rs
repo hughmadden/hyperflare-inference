@@ -1677,6 +1677,102 @@ mod tests {
         assert!(validate_grammar_delivery(&c_missing, &e_missing).is_err());
     }
 
+    #[test]
+    fn copy_proposals_protobuf_roundtrips_and_defaults_none_on_legacy() {
+        // Legacy wire bytes without copy_proposals decode to None and deserialize into the
+        // prepared model contract as neutral (no declared copy capability).
+        let legacy_graph = wire::GraphContract {
+            graph: "legacy".into(),
+            kind: wire::GraphOperation::Speculative as i32,
+            ..Default::default()
+        };
+        let legacy_bytes = legacy_graph.encode_to_vec();
+        let decoded = wire::GraphContract::decode(legacy_bytes.as_slice()).unwrap();
+        assert_eq!(decoded.copy_proposals, None);
+        let mut legacy_json = serde_json::to_value(&decoded).unwrap();
+        legacy_json.as_object_mut().unwrap().remove("copy_proposals");
+        let parsed_wire: wire::GraphContract =
+            serde_json::from_value(legacy_json.clone()).unwrap();
+        assert_eq!(parsed_wire.copy_proposals, None);
+        let parsed_contract: crate::model::contract::GraphContract =
+            serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(parsed_contract.copy_proposals, None);
+
+        let legacy_execution = wire::ExecutionGraph {
+            name: "legacy".into(),
+            kind: "speculative".into(),
+            ..Default::default()
+        };
+        let legacy_execution = wire::ExecutionGraph::decode(
+            legacy_execution.encode_to_vec().as_slice(),
+        )
+        .unwrap();
+        assert_eq!(legacy_execution.copy_proposals, None);
+        let mut legacy_execution_json = serde_json::to_value(&legacy_execution).unwrap();
+        legacy_execution_json
+            .as_object_mut()
+            .unwrap()
+            .remove("copy_proposals");
+        let parsed_execution: wire::ExecutionGraph =
+            serde_json::from_value(legacy_execution_json).unwrap();
+        assert_eq!(parsed_execution.copy_proposals, None);
+
+        for capability in [
+            None,
+            Some((false, false)),
+            Some((true, false)),
+            Some((false, true)),
+            Some((true, true)),
+        ] {
+            let wire_capability = capability.map(|(copy_only, stochastic_exact)| {
+                wire::CopyProposalCapability {
+                    copy_only,
+                    stochastic_exact,
+                }
+            });
+            let semantic = wire::GraphContract {
+                graph: "spec".into(),
+                kind: wire::GraphOperation::Speculative as i32,
+                copy_proposals: wire_capability.clone(),
+                ..Default::default()
+            };
+            let restored = wire::GraphContract::decode(semantic.encode_to_vec().as_slice()).unwrap();
+            assert_eq!(restored.copy_proposals, wire_capability);
+            let wire_again: wire::GraphContract =
+                serde_json::from_value(serde_json::to_value(&restored).unwrap()).unwrap();
+            assert_eq!(wire_again.copy_proposals, wire_capability);
+            let contract: crate::model::contract::GraphContract =
+                serde_json::from_value(serde_json::to_value(&restored).unwrap()).unwrap();
+            assert_eq!(
+                contract.copy_proposals,
+                capability.map(|(copy_only, stochastic_exact)| {
+                    crate::model::contract::CopyProposalCapability {
+                        copy_only,
+                        stochastic_exact,
+                    }
+                })
+            );
+
+            let execution = wire::ExecutionGraph {
+                name: "spec".into(),
+                kind: "speculative".into(),
+                copy_proposals: wire_capability.clone(),
+                ..Default::default()
+            };
+            let restored_execution =
+                wire::ExecutionGraph::decode(execution.encode_to_vec().as_slice()).unwrap();
+            assert_eq!(restored_execution.copy_proposals, wire_capability);
+            let execution_json = serde_json::to_value(&restored_execution).unwrap();
+            let parsed: wire::ExecutionGraph =
+                serde_json::from_value(execution_json.clone()).unwrap();
+            assert_eq!(parsed.copy_proposals, wire_capability);
+            let mut omitted = execution_json;
+            omitted.as_object_mut().unwrap().remove("copy_proposals");
+            let parsed: wire::ExecutionGraph = serde_json::from_value(omitted).unwrap();
+            assert_eq!(parsed.copy_proposals, None);
+        }
+    }
+
     #[cfg(feature = "server")]
     #[test]
     fn serialized_tag_parsers_keep_existing_ids_defaults_and_serving_behavior() {

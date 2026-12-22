@@ -2065,4 +2065,36 @@ mod chat_prefix_cache_tests {
             chat_prefix_cache_keys(&tmpl_diff).unwrap()
         );
     }
+
+    #[test]
+    fn chat_prefix_cache_keys_ignore_prediction() {
+        let message = inference::Message {
+            role: inference::Role::User,
+            parts: vec![inference::Part::Text("hello".into())],
+            phase: None,
+        };
+        let base = sample_request(None, message);
+        let mut with_a = base.clone();
+        with_a.options.prediction = Some("alpha".into());
+        let mut with_b = base.clone();
+        with_b.options.prediction = Some("beta".into());
+        let mut parts = base.clone();
+        parts.options.prediction = Some("ignored".into());
+        assert_eq!(
+            chat_prefix_cache_keys(&base).unwrap(),
+            chat_prefix_cache_keys(&with_a).unwrap()
+        );
+        assert_eq!(
+            chat_prefix_cache_keys(&base).unwrap(),
+            chat_prefix_cache_keys(&with_b).unwrap()
+        );
+        assert_eq!(
+            chat_prefix_cache_keys(&with_a).unwrap(),
+            chat_prefix_cache_keys(&with_b).unwrap()
+        );
+        assert_eq!(
+            chat_prefix_cache_keys(&base).unwrap(),
+            chat_prefix_cache_keys(&parts).unwrap()
+        );
+    }
 }

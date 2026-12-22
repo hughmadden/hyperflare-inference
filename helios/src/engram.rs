@@ -39,6 +39,112 @@ use std::{
     time::Duration,
 };
 
+/// Runtime settings for disk-backed embedding table readers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DiskConfig {
+    pub keepalive_ms: u64,
+    pub read_batch: Option<usize>,
+    pub mlock_row_cache: bool,
+    #[cfg(test)]
+    pub read_block_override: Option<usize>,
+}
+
+impl DiskConfig {
+    pub(crate) fn disabled() -> Self {
+        Self {
+            keepalive_ms: 0,
+            read_batch: None,
+            mlock_row_cache: false,
+            #[cfg(test)]
+            read_block_override: None,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_disk_config_with_env(
+    explicit_keepalive_ms: Option<u64>,
+    explicit_read_batch: Option<usize>,
+    explicit_mlock: Option<bool>,
+    integrated: bool,
+    env_keepalive: Option<&str>,
+    env_read_batch: Option<&str>,
+    env_mlock: Option<&str>,
+    is_linux: bool,
+) -> DiskConfig {
+    let default_keepalive = if is_linux { 5 } else { 0 };
+    let keepalive_ms = explicit_keepalive_ms.unwrap_or_else(|| {
+        match env_keepalive {
+            Some(raw) => match raw.trim().parse::<u64>() {
+                Ok(value) => value,
+                Err(_) => {
+                    eprintln!(
+                        "warning: ignoring invalid FLARE_ENGRAM_KEEPALIVE_MS={raw:?}; using default {default_keepalive}"
+                    );
+                    default_keepalive
+                }
+            },
+            None => default_keepalive,
+        }
+    });
+    let read_batch = explicit_read_batch.or_else(|| {
+        env_read_batch.and_then(|raw| match raw.trim().parse::<usize>() {
+            Ok(value) if value >= 1 => Some(value),
+            _ => {
+                eprintln!(
+                    "warning: ignoring invalid FLARE_ENGRAM_READ_BATCH={raw:?}; using default"
+                );
+                None
+            }
+        })
+    });
+    let default_mlock = is_linux && integrated;
+    let mlock_row_cache = explicit_mlock.unwrap_or_else(|| {
+        let Some(raw) = env_mlock else {
+            return default_mlock;
+        };
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "" => default_mlock,
+            "1" | "true" | "yes" | "on" => is_linux,
+            "0" | "false" | "no" | "off" => false,
+            _ => {
+                eprintln!(
+                    "warning: ignoring invalid FLARE_ENGRAM_CACHE_MLOCK={raw:?}; using default {default_mlock}"
+                );
+                default_mlock
+            }
+        }
+    });
+    DiskConfig {
+        keepalive_ms,
+        read_batch,
+        mlock_row_cache,
+        #[cfg(test)]
+        read_block_override: None,
+    }
+}
+
+pub(crate) fn resolve_disk_config(
+    explicit_keepalive_ms: Option<u64>,
+    explicit_read_batch: Option<usize>,
+    explicit_mlock: Option<bool>,
+    integrated: bool,
+) -> DiskConfig {
+    let env_keepalive = std::env::var("FLARE_ENGRAM_KEEPALIVE_MS").ok();
+    let env_read_batch = std::env::var("FLARE_ENGRAM_READ_BATCH").ok();
+    let env_mlock = std::env::var("FLARE_ENGRAM_CACHE_MLOCK").ok();
+    resolve_disk_config_with_env(
+        explicit_keepalive_ms,
+        explicit_read_batch,
+        explicit_mlock,
+        integrated,
+        env_keepalive.as_deref(),
+        env_read_batch.as_deref(),
+        env_mlock.as_deref(),
+        cfg!(target_os = "linux"),
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GatherOutcome {
     Ram,
@@ -65,6 +171,8 @@ pub(crate) struct Stats {
     resident_scale_bytes: AtomicU64,
     disk_reads: AtomicU64,
     disk_bytes: AtomicU64,
+    pub(super) pad_reads: AtomicU64,
+    pub(super) keepalive_reads: AtomicU64,
     disk_plan_ns: AtomicU64,
     disk_submit_ns: AtomicU64,
     disk_wait_ns: AtomicU64,
@@ -246,6 +354,18 @@ flare_engram_gather_nanoseconds_total {total_gather_ns}"
                 "counter",
                 "Bytes requested by direct-I/O embedding reads.",
                 (|s: &Self| &s.disk_bytes) as Field,
+            ),
+            (
+                "disk_pad_reads_total",
+                "counter",
+                "Direct-I/O discard padding reads queued to meet interrupt-coalescing batch thresholds.",
+                (|s: &Self| &s.pad_reads) as Field,
+            ),
+            (
+                "disk_keepalive_reads_total",
+                "counter",
+                "Direct-I/O discard keepalive reads queued to prevent idle NVMe APST sleep.",
+                (|s: &Self| &s.keepalive_reads) as Field,
             ),
             (
                 "disk_plan_nanoseconds_total",
@@ -955,6 +1075,15 @@ impl Requests {
     }
 
     fn read_into(self, cancelled: &AtomicBool, out: &mut Vec<i64>) -> Result<()> {
+        self.read_into_with_idle(cancelled, out, || {})
+    }
+
+    fn read_into_with_idle(
+        self,
+        cancelled: &AtomicBool,
+        out: &mut Vec<i64>,
+        mut on_wait_tick: impl FnMut(),
+    ) -> Result<()> {
         match self {
             Self::Host(ids) => {
                 out.clear();
@@ -983,7 +1112,9 @@ impl Requests {
                     if cancelled.load(Ordering::Acquire) {
                         return Err("n-gram request cancelled".into());
                     }
-                    wait_published_u64(ready, seen, &mut spins);
+                    if wait_published_u64(ready, seen, &mut spins) {
+                        on_wait_tick();
+                    }
                 }
                 out.clear();
                 out.extend_from_slice(unsafe {
@@ -1006,6 +1137,9 @@ const ENGRAM_HW_WAIT_SPIN_ROUNDS: u32 = 64;
 /// lanes and cancellation are observed promptly even if the earliest lane arrives slightly later.
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const MULTI_LANE_MWAITX_LIMIT_US: u64 = 5;
+/// Bounded `WFET` park slice (microseconds) for coalesced multi-lane mailbox waits.
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+const MULTI_LANE_PARK_US: u64 = 5;
 
 /// Coalesce spin window (microseconds) for multi-lane disk Engram batching.
 /// Sibling TP GPUs publish their mailbox flags within ~0.5 us of each other; 5 us captures
@@ -1046,6 +1180,18 @@ fn published_park_ticks() -> u64 {
     host_wait::frequency() * PUBLISHED_WAIT_LIMIT_US / 1_000_000
 }
 
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+fn multi_lane_park_ticks() -> u64 {
+    let full = published_park_ticks();
+    if full == 0 {
+        return 0;
+    }
+    let exact = crate::execution::host_wait::frequency()
+        .saturating_mul(MULTI_LANE_PARK_US)
+        / 1_000_000;
+    exact.max(1).min(full)
+}
+
 /// Test-only count of the `wait_published_*` steps a thread takes after the spin phase.
 #[cfg(test)]
 #[derive(Default)]
@@ -1075,11 +1221,11 @@ fn probe_published(count: impl Fn(&PublishedProbe) -> u64) {
 /// After that, on Linux aarch64 with FEAT_WFxT and a generic timer of at least 10 kHz, it calls
 /// `park` with the absolute deadline of one `WFET` park on the caller's word; elsewhere it yields.
 #[inline]
-fn published_wait_step(spins: &mut u32, park: impl FnOnce(u64)) {
+fn published_wait_step(spins: &mut u32, park: impl FnOnce(u64)) -> bool {
     if *spins < SPIN_ROUNDS {
         std::hint::spin_loop();
         *spins += 1;
-        return;
+        return false;
     }
     #[cfg(test)]
     probe_published(|probe| probe.steps.fetch_add(1, Ordering::Relaxed));
@@ -1090,12 +1236,13 @@ fn published_wait_step(spins: &mut u32, park: impl FnOnce(u64)) {
             #[cfg(test)]
             probe_published(|probe| probe.parks.fetch_add(1, Ordering::Relaxed));
             park(crate::execution::host_wait::ticks().saturating_add(ticks));
-            return;
+            return true;
         }
     }
     #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
     let _ = park;
     thread::yield_now();
+    true
 }
 
 /// Shared Linux x86_64 hardware-wait fast path for `wait_published_u64` and `wait_published_u32`.
@@ -1104,14 +1251,14 @@ fn published_wait_step(spins: &mut u32, park: impl FnOnce(u64)) {
 /// wait is unavailable so callers fall back to `published_wait_step`.
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 #[inline]
-fn try_wait_published_x86(spins: &mut u32, park: impl FnOnce()) -> bool {
+fn try_wait_published_x86(spins: &mut u32, park: impl FnOnce()) -> Option<bool> {
     if !crate::execution::host_wait::has_hw_wait() {
-        return false;
+        return None;
     }
     if *spins < ENGRAM_HW_WAIT_SPIN_ROUNDS {
         std::hint::spin_loop();
         *spins += 1;
-        return true;
+        return Some(false);
     }
     #[cfg(test)]
     probe_published(|probe| {
@@ -1119,7 +1266,7 @@ fn try_wait_published_x86(spins: &mut u32, park: impl FnOnce()) -> bool {
         probe.parks.fetch_add(1, Ordering::Relaxed)
     });
     park();
-    true
+    Some(true)
 }
 
 /// One wait step for a 64-bit word the graph publishes from the GPU, after the caller saw `seen`.
@@ -1129,12 +1276,12 @@ fn try_wait_published_x86(spins: &mut u32, park: impl FnOnce()) -> bool {
 /// changed it or the bounded timeout passes. Elsewhere it yields. It never decides readiness: the
 /// caller reloads the word with Acquire and rechecks cancellation after every step.
 #[inline]
-fn wait_published_u64(word: &AtomicU64, seen: u64, spins: &mut u32) {
+fn wait_published_u64(word: &AtomicU64, seen: u64, spins: &mut u32) -> bool {
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-    if try_wait_published_x86(spins, || {
+    if let Some(parked) = try_wait_published_x86(spins, || {
         let _ = crate::execution::host_wait::wait_u64_change(word, seen, ENGRAM_MWAITX_LIMIT_US);
     }) {
-        return;
+        return parked;
     }
     published_wait_step(spins, |deadline| {
         // SAFETY: `word` borrows a live AtomicU64, so it stays allocated for the call and is
@@ -1147,7 +1294,7 @@ fn wait_published_u64(word: &AtomicU64, seen: u64, spins: &mut u32) {
         };
         #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
         let _ = (word, seen, deadline);
-    });
+    })
 }
 
 /// `wait_published_u64` for a 32-bit word.
@@ -1156,10 +1303,12 @@ fn wait_published_u32(word: &AtomicU32, seen: u32, spins: &mut u32) {
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     if try_wait_published_x86(spins, || {
         let _ = crate::execution::host_wait::wait_u32_change(word, seen, ENGRAM_MWAITX_LIMIT_US);
-    }) {
+    })
+    .is_some()
+    {
         return;
     }
-    published_wait_step(spins, |deadline| {
+    let _ = published_wait_step(spins, |deadline| {
         // SAFETY: as in `wait_published_u64`, for a live, naturally aligned AtomicU32.
         #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
         unsafe {
@@ -2407,6 +2556,9 @@ fn run_multi_lane_worker<S: StagingSlot>(
                         stop.store(true, Ordering::Release);
                     }
                 }
+                if !stop.load(Ordering::Acquire) {
+                    reader.maybe_keepalive();
+                }
                 continue;
             }
             // Fall back to single-job path (e.g. 1 ready lane or giant prefill
@@ -2428,6 +2580,38 @@ fn run_multi_lane_worker<S: StagingSlot>(
         } else if held.is_empty() {
             if channel_closed {
                 break;
+            }
+            if !stop.load(Ordering::Acquire)
+                && let Some(mut wait) = reader.time_until_keepalive()
+            {
+                if wait.is_zero() {
+                    if reader.maybe_keepalive() {
+                        continue;
+                    }
+                    let Some(next) = reader.time_until_keepalive() else {
+                        match receiver.recv() {
+                            Ok(job) => {
+                                held.push(job);
+                                continue;
+                            }
+                            Err(_) => break,
+                        }
+                    };
+                    wait = next;
+                }
+                match receiver.recv_timeout(wait) {
+                    Ok(job) => {
+                        held.push(job);
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if !stop.load(Ordering::Acquire) {
+                            reader.maybe_keepalive();
+                        }
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             }
             match receiver.recv() {
                 Ok(job) => {
@@ -2465,7 +2649,11 @@ fn run_multi_lane_worker<S: StagingSlot>(
                     if stop.load(Ordering::Acquire) {
                         return Err("n-gram request cancelled".into());
                     }
-                    job.requests.read_into(stop, &mut ids_buf)?;
+                    job.requests.read_into_with_idle(stop, &mut ids_buf, || {
+                        if !stop.load(Ordering::Acquire) {
+                            reader.maybe_keepalive();
+                        }
+                    })?;
                     gather_and_deliver(
                         reader,
                         planes,
@@ -2502,6 +2690,9 @@ fn run_multi_lane_worker<S: StagingSlot>(
                 if has_pending_misses {
                     commit_gathered_misses_to_error(reader, buffers.error(), stop, || warm.clear());
                 }
+                if !stop.load(Ordering::Acquire) {
+                    reader.maybe_keepalive();
+                }
             }
             None => {
                 multi_lane_spins = 0;
@@ -2511,9 +2702,17 @@ fn run_multi_lane_worker<S: StagingSlot>(
                         reader.warm(planes, batch)
                     }));
                 match warm_result {
-                    Ok(Ok(_)) => warm.advance(end),
+                    Ok(Ok(_)) => {
+                        warm.advance(end);
+                        if !stop.load(Ordering::Acquire) {
+                            reader.maybe_keepalive();
+                        }
+                    }
                     Ok(Err(_)) if !reader.is_poisoned() => {
                         warm.advance(end);
+                        if !stop.load(Ordering::Acquire) {
+                            reader.maybe_keepalive();
+                        }
                     }
                     Ok(Err(error)) => {
                         eprintln!(
@@ -2553,10 +2752,47 @@ fn run_multi_lane_worker<S: StagingSlot>(
                                 MULTI_LANE_MWAITX_LIMIT_US,
                             );
                         }
+                        if !stop.load(Ordering::Acquire) {
+                            reader.maybe_keepalive();
+                        }
+                        continue;
+                    }
+                }
+                #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+                if multi_lane_spins >= SPIN_ROUNDS {
+                    let ticks = multi_lane_park_ticks();
+                    if ticks != 0
+                        && let Some((flag, _)) = held
+                            .iter()
+                            .min_by_key(|job| (job.sequence, job.lane))
+                            .and_then(|job| job.requests.device_flag())
+                    {
+                        let seen = flag.load(Ordering::Acquire);
+                        if !stop.load(Ordering::Acquire)
+                            && !held.iter().any(|job| job.requests.is_ready(stop))
+                        {
+                            let deadline =
+                                crate::execution::host_wait::ticks().saturating_add(ticks);
+                            // SAFETY: `flag` is a live, naturally aligned mapped host mailbox
+                            // word retained by `Transfers`, exactly as in `wait_published_u64`.
+                            unsafe {
+                                crate::execution::host_wait::wait_change_wfet_u64(
+                                    flag.as_ptr(),
+                                    seen,
+                                    deadline,
+                                );
+                            }
+                        }
+                        if !stop.load(Ordering::Acquire) {
+                            reader.maybe_keepalive();
+                        }
                         continue;
                     }
                 }
                 wait_backoff(&mut multi_lane_spins);
+                if multi_lane_spins >= SPIN_ROUNDS && !stop.load(Ordering::Acquire) {
+                    reader.maybe_keepalive();
+                }
             }
         }
     }
@@ -2575,6 +2811,7 @@ pub(crate) struct Shared {
 struct DeferredRowCache {
     budget_bytes: usize,
     max_rows: usize,
+    mlock_row_cache: bool,
 }
 
 /// CPU/NVMe-loaded Engram table readers prior to binding CUDA staging memory and worker threads.
@@ -2665,7 +2902,12 @@ impl PreparedReaders {
                     tasks.push((
                         table_idx,
                         Box::new(move || {
-                            reader.into_cached(&table.planes, cache.budget_bytes, cache.max_rows)
+                            reader.into_cached(
+                                &table.planes,
+                                cache.budget_bytes,
+                                cache.max_rows,
+                                cache.mlock_row_cache,
+                            )
                         }),
                     ));
                 } else {
@@ -2691,9 +2933,12 @@ impl PreparedReaders {
                 .zip(readers)
                 .zip(deferred)
                 .map(|((table, reader), cache)| match cache {
-                    Some(cache) => {
-                        reader.into_cached(&table.planes, cache.budget_bytes, cache.max_rows)
-                    }
+                    Some(cache) => reader.into_cached(
+                        &table.planes,
+                        cache.budget_bytes,
+                        cache.max_rows,
+                        cache.mlock_row_cache,
+                    ),
                     None => Ok(reader),
                 })
                 .collect::<Result<Vec<_>>>()?
@@ -2755,6 +3000,7 @@ impl Shared {
             cancel,
             #[cfg(target_os = "linux")]
             sharing,
+            DiskConfig::disabled(),
         )
     }
 
@@ -2775,6 +3021,7 @@ impl Shared {
         progress_bytes: Option<&AtomicU64>,
         cancel: Option<&AtomicBool>,
         #[cfg(target_os = "linux")] sharing: Option<&SharedResident>,
+        disk_config: DiskConfig,
     ) -> Result<PreparedReaders> {
         if table_storage.len() != index.tables.len() {
             return Err("embedding table plan count mismatch".into());
@@ -2801,6 +3048,7 @@ impl Shared {
                     Some(DeferredRowCache {
                         budget_bytes,
                         max_rows: rows,
+                        mlock_row_cache: disk_config.mlock_row_cache,
                     }),
                 )
             } else {
@@ -2809,6 +3057,21 @@ impl Shared {
             table_plans.push((storage_plan.resident, row_cache, rows));
             deferred_caches.push(deferred);
         }
+        let disk_table_specs: Vec<_> = index
+            .tables
+            .iter()
+            .zip(&table_plans)
+            .map(|(table, &(table_ram, _, _))| {
+                (&table.planes, table_ram, resident_scales && !table_ram)
+            })
+            .collect();
+        let prebuilt_disks = reader::Reader::build_disk_readers_for_tables(
+            files,
+            &disk_table_specs,
+            stats.clone(),
+            workers,
+            disk_config,
+        )?;
         let readers = if index.tables.len() > 1 {
             // Not `run_scoped_indexed`: this scope signals the sibling tables
             // the moment one fails or panics, from inside the worker rather
@@ -2816,8 +3079,12 @@ impl Shared {
             // keeps the originating error over a propagated cancellation.
             std::thread::scope(|scope| -> Result<Vec<_>> {
                 let mut handles = Vec::with_capacity(index.tables.len());
-                for (table_idx, (table, &(table_ram, row_cache, rows))) in
-                    index.tables.iter().zip(&table_plans).enumerate()
+                for (table_idx, ((table, &(table_ram, row_cache, rows)), prebuilt_disk)) in index
+                    .tables
+                    .iter()
+                    .zip(&table_plans)
+                    .zip(prebuilt_disks)
+                    .enumerate()
                 {
                     let stats = stats.clone();
                     handles.push(
@@ -2826,7 +3093,7 @@ impl Shared {
                             .spawn_scoped(scope, move || {
                                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                                     || {
-                                        reader::Reader::from_files_with_progress_cancel(
+                                        reader::Reader::from_files_with_prebuilt_disk(
                                             files,
                                             &table.planes,
                                             table_ram,
@@ -2843,6 +3110,8 @@ impl Shared {
                                             cancel,
                                             #[cfg(target_os = "linux")]
                                             sharing,
+                                            disk_config,
+                                            prebuilt_disk,
                                         )
                                         .map(|reader| reader.with_gather_threads(gather_threads))
                                     },
@@ -2898,8 +3167,9 @@ impl Shared {
                 .tables
                 .iter()
                 .zip(&table_plans)
-                .map(|(table, &(table_ram, row_cache, rows))| {
-                    reader::Reader::from_files_with_progress_cancel(
+                .zip(prebuilt_disks)
+                .map(|((table, &(table_ram, row_cache, rows)), prebuilt_disk)| {
+                    reader::Reader::from_files_with_prebuilt_disk(
                         files,
                         &table.planes,
                         table_ram,
@@ -2916,6 +3186,8 @@ impl Shared {
                         cancel,
                         #[cfg(target_os = "linux")]
                         sharing,
+                        disk_config,
+                        prebuilt_disk,
                     )
                     .map(|reader| reader.with_gather_threads(gather_threads))
                 })
@@ -4457,6 +4729,8 @@ mod tests {
                 s.resident_scale_bytes.store(rank * 256, Ordering::Relaxed);
                 s.disk_reads.store(rank * 17, Ordering::Relaxed);
                 s.disk_bytes.store(rank * 4096, Ordering::Relaxed);
+                s.pad_reads.store(rank * 41, Ordering::Relaxed);
+                s.keepalive_reads.store(rank * 43, Ordering::Relaxed);
                 s.disk_plan_ns.store(rank * 19, Ordering::Relaxed);
                 s.disk_submit_ns.store(rank * 23, Ordering::Relaxed);
                 s.disk_wait_ns.store(rank * 29, Ordering::Relaxed);
@@ -4487,6 +4761,8 @@ mod tests {
             ("flare_engram_resident_scale_bytes", "gauge", 2560),
             ("flare_engram_disk_reads_total", "counter", 170),
             ("flare_engram_disk_bytes_total", "counter", 40960),
+            ("flare_engram_disk_pad_reads_total", "counter", 410),
+            ("flare_engram_disk_keepalive_reads_total", "counter", 430),
             ("flare_engram_disk_plan_nanoseconds_total", "counter", 190),
             ("flare_engram_disk_submit_nanoseconds_total", "counter", 230),
             ("flare_engram_disk_wait_nanoseconds_total", "counter", 290),
@@ -6419,7 +6695,7 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(ram_reader.into_cached(&planes, 64 * 1024, 8).is_err());
+        assert!(ram_reader.into_cached(&planes, 64 * 1024, 8, false).is_err());
 
         let cached_reader = reader::Reader::from_files(
             std::slice::from_ref(&file),
@@ -6432,7 +6708,7 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(cached_reader.into_cached(&planes, 64 * 1024, 8).is_err());
+        assert!(cached_reader.into_cached(&planes, 64 * 1024, 8, false).is_err());
 
         let disk_reader = reader::Reader::from_files(
             std::slice::from_ref(&file),
@@ -6445,7 +6721,7 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(disk_reader.into_cached(&planes, 0, 8).is_err());
+        assert!(disk_reader.into_cached(&planes, 0, 8, false).is_err());
     }
 
     #[test]
@@ -6985,6 +7261,7 @@ mod tests {
             None,
             #[cfg(target_os = "linux")]
             None,
+            DiskConfig::disabled(),
         )
         .unwrap();
         let expected_ram = "resident=1/1,cache=0,scales=0,prefetch=0,workers=0";
@@ -7086,6 +7363,7 @@ mod tests {
             None,
             #[cfg(target_os = "linux")]
             None,
+            DiskConfig::disabled(),
         )
         .unwrap()
         .materialize_deferred_caches()
@@ -7116,5 +7394,411 @@ mod tests {
             ),
             "resident=0/1,cache=67108864,scales=0,prefetch=0,workers=2",
         );
+    }
+
+    #[test]
+    fn disk_config_resolution_precedence_and_env_fallbacks() {
+        let linux_uma = resolve_disk_config_with_env(
+            None, None, None, true, None, None, None, true,
+        );
+        assert_eq!(linux_uma.keepalive_ms, 5);
+        assert_eq!(linux_uma.read_batch, None);
+        assert!(linux_uma.mlock_row_cache);
+        assert_eq!(linux_uma.read_block_override, None);
+
+        let linux_discrete = resolve_disk_config_with_env(
+            None, None, None, false, None, None, None, true,
+        );
+        assert_eq!(linux_discrete.keepalive_ms, 5);
+        assert!(!linux_discrete.mlock_row_cache);
+
+        let non_linux = resolve_disk_config_with_env(
+            None, None, None, true, None, None, None, false,
+        );
+        assert_eq!(non_linux.keepalive_ms, 0);
+        assert!(!non_linux.mlock_row_cache);
+
+        let from_env = resolve_disk_config_with_env(
+            None,
+            None,
+            None,
+            true,
+            Some("23"),
+            Some("4"),
+            Some("on"),
+            true,
+        );
+        assert_eq!(from_env.keepalive_ms, 23);
+        assert_eq!(from_env.read_batch, Some(4));
+        assert!(from_env.mlock_row_cache);
+
+        for (value, expected) in [
+            (Some("auto"), true),
+            (Some(""), true),
+            (Some("AUTO"), true),
+            (None, true),
+        ] {
+            let resolved = resolve_disk_config_with_env(
+                None, None, None, true, None, None, value, true,
+            );
+            assert_eq!(resolved.mlock_row_cache, expected, "env {value:?}");
+        }
+        for value in ["auto", "", " AUTO "] {
+            let resolved = resolve_disk_config_with_env(
+                None, None, None, false, None, None, Some(value), true,
+            );
+            assert!(!resolved.mlock_row_cache, "discrete auto env {value:?}");
+        }
+        for value in ["on", "true", "yes", "1", "ON", " true "] {
+            let resolved = resolve_disk_config_with_env(
+                None, None, None, true, None, None, Some(value), true,
+            );
+            assert!(resolved.mlock_row_cache, "linux env {value:?}");
+        }
+        for value in ["0", "false", "no", "off", " OFF "] {
+            let resolved = resolve_disk_config_with_env(
+                None, None, None, true, None, None, Some(value), true,
+            );
+            assert!(!resolved.mlock_row_cache, "disabled env {value:?}");
+        }
+        for value in ["on", "true", "1"] {
+            let resolved = resolve_disk_config_with_env(
+                None, None, None, true, None, None, Some(value), false,
+            );
+            assert!(!resolved.mlock_row_cache, "non-linux env {value:?}");
+        }
+
+        let explicit = resolve_disk_config_with_env(
+            Some(0),
+            Some(3),
+            Some(false),
+            true,
+            Some("99"),
+            Some("9"),
+            Some("on"),
+            true,
+        );
+        assert_eq!(explicit.keepalive_ms, 0);
+        assert_eq!(explicit.read_batch, Some(3));
+        assert!(!explicit.mlock_row_cache);
+
+        let explicit_wins_on_nonlinux = resolve_disk_config_with_env(
+            Some(7),
+            Some(1),
+            Some(true),
+            false,
+            Some("bad"),
+            Some("bad"),
+            Some("off"),
+            false,
+        );
+        assert_eq!(explicit_wins_on_nonlinux.keepalive_ms, 7);
+        assert_eq!(explicit_wins_on_nonlinux.read_batch, Some(1));
+        assert!(explicit_wins_on_nonlinux.mlock_row_cache);
+
+        let invalid_env = resolve_disk_config_with_env(
+            None,
+            None,
+            None,
+            true,
+            Some("nope"),
+            Some("0"),
+            Some("maybe"),
+            true,
+        );
+        assert_eq!(invalid_env.keepalive_ms, 5);
+        assert_eq!(invalid_env.read_batch, None);
+        assert!(invalid_env.mlock_row_cache);
+
+        let invalid_env_nonlinux = resolve_disk_config_with_env(
+            None,
+            None,
+            None,
+            true,
+            Some("-1"),
+            Some("nope"),
+            Some("maybe"),
+            false,
+        );
+        assert_eq!(invalid_env_nonlinux.keepalive_ms, 0);
+        assert_eq!(invalid_env_nonlinux.read_batch, None);
+        assert!(!invalid_env_nonlinux.mlock_row_cache);
+    }
+
+    #[test]
+    fn multi_lane_worker_idle_keepalive_fires_and_real_gathers_stay_exact() {
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-keepalive-worker-{}-{:?}.bin",
+            std::process::id(),
+            thread::current().id()
+        ));
+        let _cleanup = TempFile(path.clone());
+        let rows = 64usize;
+        let w_row = 80usize;
+        let s_row = 10usize;
+        let row_bytes = w_row + s_row;
+        let w_total = rows * w_row;
+        let s_total = rows * s_row;
+        let mut data = vec![0u8; w_total + s_total];
+        for row in 0..rows {
+            for byte in 0..w_row {
+                data[row * w_row + byte] = ((row * 29 + byte + 7) & 0xff) as u8;
+            }
+            for byte in 0..s_row {
+                data[w_total + row * s_row + byte] = ((row * 13 + byte + 3) & 0xff) as u8;
+            }
+        }
+        std::fs::write(&path, &data).unwrap();
+        let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
+        let planes = Planes::two(
+            Plane::single(0, 0, w_total, w_row),
+            Plane::single(0, w_total as u64, s_total, s_row),
+        );
+        let stats = Arc::new(Stats::default());
+        let disk_config = DiskConfig {
+            keepalive_ms: 5,
+            read_batch: Some(1),
+            mlock_row_cache: false,
+            read_block_override: Some(4096),
+        };
+        let mut reader = reader::Reader::from_files_with_disk_config(
+            std::slice::from_ref(&file),
+            &planes,
+            false,
+            1 << 20,
+            8,
+            stats.clone(),
+            1,
+            false,
+            disk_config,
+        )
+        .unwrap();
+
+        let ids = [3i64, 17];
+        let expected_len = ids.len() * row_bytes;
+        let mut expected = vec![0u8; expected_len];
+        for (slot, &id) in ids.iter().enumerate() {
+            let row = id as usize;
+            expected[slot * w_row..(slot + 1) * w_row]
+                .copy_from_slice(&data[row * w_row..(row + 1) * w_row]);
+            let scale_base = ids.len() * w_row;
+            expected[scale_base + slot * s_row..scale_base + (slot + 1) * s_row]
+                .copy_from_slice(&data[w_total + row * s_row..w_total + (row + 1) * s_row]);
+        }
+
+        let mut frame0 = vec![0xa5u8; expected_len];
+        let mut frame1 = vec![0x5au8; expected_len];
+        let all_buffers = vec![Arc::new([
+            TestStaging::new(&mut frame0),
+            TestStaging::new(&mut frame1),
+        ])];
+        let targets = HostTargets::new(1, false);
+        let stop = AtomicBool::new(false);
+        let (sender, receiver) = mpsc::sync_channel::<Job>(STAGING_FRAMES);
+        let wait_until = |condition: &dyn Fn() -> bool, label: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !condition() {
+                assert!(std::time::Instant::now() < deadline, "timed out waiting for {label}");
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        thread::scope(|scope| {
+            let buffers_ref = &all_buffers;
+            let targets_ref = &targets;
+            let stop_ref = &stop;
+            let worker_planes = planes.clone();
+            let handle = scope.spawn(move || {
+                run_multi_lane_worker(
+                    &mut reader,
+                    &worker_planes,
+                    buffers_ref,
+                    targets_ref,
+                    1,
+                    0,
+                    8,
+                    4,
+                    row_bytes,
+                    stop_ref,
+                    &receiver,
+                );
+            });
+
+            // Idle worker must issue keepalive reads at the 5 ms cadence, not spin.
+            wait_until(
+                &|| stats.keepalive_reads.load(Ordering::Relaxed) >= 1,
+                "initial idle keepalive read",
+            );
+            thread::sleep(Duration::from_millis(25));
+            let keepalives = stats.keepalive_reads.load(Ordering::Relaxed);
+            assert!(keepalives >= 2, "idle keepalive stopped: {keepalives}");
+            assert!(
+                keepalives <= 12,
+                "keepalive ran too fast, indicating a busy wait: {keepalives}"
+            );
+            assert_eq!(stats.disk_reads.load(Ordering::Relaxed), 0);
+
+            sender
+                .send(Job {
+                    lane: 0,
+                    frame: 0,
+                    generation: 1,
+                    sequence: 1,
+                    requests: Requests::Host(ids.to_vec()),
+                })
+                .unwrap();
+            wait_until(
+                &|| {
+                    all_buffers[0][0].ready.load(Ordering::Acquire) == 1
+                        && stats.resident_rows.load(Ordering::Relaxed) == 2
+                },
+                "first real gather commit",
+            );
+
+            // A second gather hits the RowCache populated by the first and must
+            // return the same bytes with no pollution from discard reads.
+            sender
+                .send(Job {
+                    lane: 0,
+                    frame: 1,
+                    generation: 2,
+                    sequence: 2,
+                    requests: Requests::Host(ids.to_vec()),
+                })
+                .unwrap();
+            wait_until(
+                &|| all_buffers[0][1].ready.load(Ordering::Acquire) == 2,
+                "second real gather",
+            );
+            stop.store(true, Ordering::Release);
+            drop(sender);
+            handle.join().unwrap();
+        });
+
+        assert_eq!(frame0, expected);
+        assert_eq!(frame1, expected);
+        assert!(stats.keepalive_reads.load(Ordering::Relaxed) >= 1);
+        assert!(stats.disk_reads.load(Ordering::Relaxed) > 0);
+        assert_eq!(stats.pad_reads.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.misses.load(Ordering::Relaxed), 2);
+        assert_eq!(stats.hits.load(Ordering::Relaxed), 2);
+        assert_eq!(stats.resident_rows.load(Ordering::Relaxed), 2);
+        assert_eq!(stats.evictions.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn load_readers_with_plans_prebuilds_multiple_disk_tables() {
+        let rows = 64usize;
+        let row_bytes = 64usize;
+        let table_bytes = rows * row_bytes;
+        let bytes0: Vec<u8> = (0..table_bytes)
+            .map(|index| ((index * 7 + 1) & 0xff) as u8)
+            .collect();
+        let bytes1: Vec<u8> = (0..table_bytes)
+            .map(|index| ((index * 13 + 5) & 0xff) as u8)
+            .collect();
+        let path0 = std::env::temp_dir().join(format!(
+            "helios-engram-cross-table-disk-{}-a.bin",
+            std::process::id()
+        ));
+        let path1 = std::env::temp_dir().join(format!(
+            "helios-engram-cross-table-disk-{}-b.bin",
+            std::process::id()
+        ));
+        let _cleanup0 = TempFile(path0.clone());
+        let _cleanup1 = TempFile(path1.clone());
+        std::fs::write(&path0, &bytes0).unwrap();
+        std::fs::write(&path1, &bytes1).unwrap();
+        let files = [
+            Arc::new(crate::os::direct_file(&path0, false).unwrap()),
+            Arc::new(crate::os::direct_file(&path1, false).unwrap()),
+        ];
+        let planes0 = Planes::single(Plane::single(0, 0, table_bytes, row_bytes));
+        let planes1 = Planes::single(Plane::single(1, 0, table_bytes, row_bytes));
+        let make_table = |layer: u32, planes: &Planes, label: &str| Table {
+            layer,
+            planes: planes.clone(),
+            partition: None,
+            heads: 1,
+            per_rank: false,
+            weights: format!("w-{label}"),
+            scales: None,
+            hashes: format!("h-{label}"),
+            event: format!("e-{label}"),
+            request: None,
+            prefetch: None,
+        };
+        let index = Index {
+            tables: vec![
+                make_table(0, &planes0, "0"),
+                make_table(1, &planes1, "1"),
+            ],
+        };
+        let table_storage = [
+            TableStoragePlan {
+                resident: false,
+                cache_bytes: 0,
+            },
+            TableStoragePlan {
+                resident: false,
+                cache_bytes: 0,
+            },
+        ];
+        let disk_config = DiskConfig {
+            keepalive_ms: 5,
+            read_batch: Some(8),
+            mlock_row_cache: false,
+            read_block_override: Some(4096),
+        };
+        let mut prepared = Shared::load_readers_with_plans(
+            index,
+            &files,
+            8,
+            &table_storage,
+            false,
+            1,
+            2,
+            false,
+            ThpAdvice::Default,
+            2,
+            None,
+            None,
+            None,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+            disk_config,
+        )
+        .unwrap();
+        assert_eq!(prepared.readers.len(), 2);
+        for reader in &prepared.readers {
+            assert!(reader.ram_planes().is_none());
+            assert_eq!(reader.disk_workers(), 1);
+            assert!(!reader.has_resident_disk_scales());
+            assert!(!reader.has_row_cache());
+        }
+        let ids = [0i64, 7, 41];
+        let expected0: Vec<u8> = ids
+            .iter()
+            .flat_map(|&id| {
+                bytes0[id as usize * row_bytes..(id as usize + 1) * row_bytes].to_vec()
+            })
+            .collect();
+        let expected1: Vec<u8> = ids
+            .iter()
+            .flat_map(|&id| {
+                bytes1[id as usize * row_bytes..(id as usize + 1) * row_bytes].to_vec()
+            })
+            .collect();
+        let mut out0 = vec![0u8; ids.len() * row_bytes];
+        prepared.readers[0]
+            .gather(&planes0, &ids, &mut out0)
+            .unwrap();
+        assert_eq!(out0, expected0);
+        let mut out1 = vec![0u8; ids.len() * row_bytes];
+        prepared.readers[1]
+            .gather(&planes1, &ids, &mut out1)
+            .unwrap();
+        assert_eq!(out1, expected1);
     }
 }

@@ -168,6 +168,7 @@ pub struct Options {
     pub ignore_eos: bool,
     pub cache_salt: Option<String>,
     pub cache_write_policy: crate::cache::PrefixCacheWritePolicy,
+    pub prediction: Option<String>,
     pub template: Map<String, Value>,
 }
 #[derive(Clone, Debug, PartialEq)]

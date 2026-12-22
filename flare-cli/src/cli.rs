@@ -1471,6 +1471,36 @@ pub struct ServingOptions {
         value_parser = PossibleValuesParser::new(["1", "2", "4", "8"]).map(|value| value.parse::<usize>().unwrap()))]
     pub embedding_table_workers: Option<usize>,
 
+    /// NVMe APST keepalive interval in milliseconds for disk-backed embedding tables; 0 disables
+    /// [default: FLARE_ENGRAM_KEEPALIVE_MS or 5 on Linux].
+    #[arg(long, hide = true, value_name = "MS", help_heading = "Advanced serving options")]
+    pub embedding_table_keepalive_ms: Option<u64>,
+
+    /// Interrupt-coalescing direct-I/O batch padding multiple for 512 B embedding reads; 1 disables
+    /// [default: FLARE_ENGRAM_READ_BATCH or 8 on 512 B Linux NVMe].
+    #[arg(long, hide = true, value_name = "N", help_heading = "Advanced serving options",
+        value_parser = parse_positive_usize)]
+    pub embedding_table_read_batch: Option<usize>,
+
+    /// Best-effort mlock for the Engram row cache
+    /// [default: FLARE_ENGRAM_CACHE_MLOCK or auto on Linux unified memory].
+    #[arg(
+        long,
+        hide = true,
+        overrides_with = "no_mlock_embedding_cache",
+        help_heading = "Advanced serving options"
+    )]
+    pub mlock_embedding_cache: bool,
+
+    /// Disable best-effort mlock for the Engram row cache.
+    #[arg(
+        long,
+        hide = true,
+        overrides_with = "mlock_embedding_cache",
+        help_heading = "Advanced serving options"
+    )]
+    pub no_mlock_embedding_cache: bool,
+
     /// Maximum drafts per round; 0 disables speculation [default: core setting].
     #[arg(long, value_name = "N", help_heading = "Speculation options")]
     pub mtp_draft_tokens: Option<usize>,
@@ -1667,6 +1697,10 @@ impl Run {
                 no_embedding_table_resident_scales: false,
                 no_embedding_table_prefetch: false,
                 embedding_table_workers: None,
+                embedding_table_keepalive_ms: None,
+                embedding_table_read_batch: None,
+                mlock_embedding_cache: false,
+                no_mlock_embedding_cache: false,
                 mtp_draft_tokens: None,
                 mtp_adaptive_verification: false,
                 no_mtp_adaptive_verification: false,
@@ -1793,6 +1827,18 @@ impl ServingOptions {
         if let Some(workers) = self.embedding_table_workers {
             options.extend(["--embedding-table-workers".into(), workers.to_string()]);
         }
+        if let Some(ms) = self.embedding_table_keepalive_ms {
+            options.extend(["--embedding-table-keepalive-ms".into(), ms.to_string()]);
+        }
+        if let Some(batch) = self.embedding_table_read_batch {
+            options.extend(["--embedding-table-read-batch".into(), batch.to_string()]);
+        }
+        if self.mlock_embedding_cache {
+            options.push("--mlock-embedding-cache".into());
+        }
+        if self.no_mlock_embedding_cache {
+            options.push("--no-mlock-embedding-cache".into());
+        }
         if let Some(bytes) = self.embedding_table_cache_size {
             options.extend(["--embedding-table-cache-size".into(), bytes.to_string()]);
         }
@@ -1871,6 +1917,15 @@ impl ServingOptions {
             },
             no_embedding_table_prefetch: self.no_embedding_table_prefetch,
             embedding_table_workers: self.embedding_table_workers,
+            embedding_table_keepalive_ms: self.embedding_table_keepalive_ms,
+            embedding_table_read_batch: self.embedding_table_read_batch,
+            embedding_table_cache_mlock: if self.mlock_embedding_cache {
+                Some(true)
+            } else if self.no_mlock_embedding_cache {
+                Some(false)
+            } else {
+                None
+            },
             max_concurrency: self.max_concurrency.map(NonZeroUsize::get),
             mtp_draft_tokens: self.mtp_draft_tokens,
             mtp_verification_token_budget: None,
@@ -1898,6 +1953,15 @@ impl ServingOptions {
             prefix_cache_background_batch_bytes: self.prefix_cache_background_batch_bytes,
             cluster_rank,
         }
+    }
+}
+
+pub(crate) fn parse_positive_usize(value: &str) -> Result<usize, String> {
+    let parsed = value.parse::<usize>().map_err(|e| e.to_string())?;
+    if parsed == 0 {
+        Err("value must be at least 1".to_owned())
+    } else {
+        Ok(parsed)
     }
 }
 
@@ -4128,4 +4192,120 @@ mod cache_cli_tests {
         let strings: Vec<&str> = args.iter().map(|arg| arg.to_str().unwrap()).collect();
         assert_eq!(strings, vec!["--url", "http://127.0.0.1:8000"]);
     }
+
+    #[test]
+    fn embedding_disk_runtime_flags_parse_map_validate_and_forward() {
+        let parse_run = |arguments: &[&str]| -> Run {
+            let Command::Run(args) = Cli::try_parse_from(arguments).unwrap().command else {
+                panic!("expected run");
+            };
+            *args
+        };
+        let args = parse_run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--embedding-table-keepalive-ms",
+            "17",
+            "--embedding-table-read-batch",
+            "8",
+            "--mlock-embedding-cache",
+        ]);
+        assert_eq!(args.embedding_table_keepalive_ms, Some(17));
+        assert_eq!(args.embedding_table_read_batch, Some(8));
+        assert!(args.mlock_embedding_cache);
+        assert!(!args.no_mlock_embedding_cache);
+        let options = args.load_options();
+        assert_eq!(options.embedding_table_keepalive_ms, Some(17));
+        assert_eq!(options.embedding_table_read_batch, Some(8));
+        assert_eq!(options.embedding_table_cache_mlock, Some(true));
+        let forwarded = args.rank_options();
+        assert!(
+            forwarded
+                .windows(2)
+                .any(|pair| pair == ["--embedding-table-keepalive-ms", "17"])
+        );
+        assert!(
+            forwarded
+                .windows(2)
+                .any(|pair| pair == ["--embedding-table-read-batch", "8"])
+        );
+        assert!(forwarded.iter().any(|arg| arg == "--mlock-embedding-cache"));
+        assert!(
+            !forwarded
+                .iter()
+                .any(|arg| arg == "--no-mlock-embedding-cache")
+        );
+
+        let disabled = parse_run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--embedding-table-keepalive-ms",
+            "0",
+            "--embedding-table-read-batch",
+            "1",
+            "--no-mlock-embedding-cache",
+        ]);
+        let options = disabled.load_options();
+        assert_eq!(options.embedding_table_keepalive_ms, Some(0));
+        assert_eq!(options.embedding_table_read_batch, Some(1));
+        assert_eq!(options.embedding_table_cache_mlock, Some(false));
+        let forwarded = disabled.rank_options();
+        assert!(
+            forwarded
+                .windows(2)
+                .any(|pair| pair == ["--embedding-table-keepalive-ms", "0"])
+        );
+        assert!(
+            forwarded
+                .windows(2)
+                .any(|pair| pair == ["--embedding-table-read-batch", "1"])
+        );
+        assert!(
+            forwarded
+                .iter()
+                .any(|arg| arg == "--no-mlock-embedding-cache")
+        );
+        assert!(!forwarded.iter().any(|arg| arg == "--mlock-embedding-cache"));
+
+        let last_no_mlock = parse_run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--mlock-embedding-cache",
+            "--no-mlock-embedding-cache",
+        ]);
+        assert!(!last_no_mlock.mlock_embedding_cache);
+        assert!(last_no_mlock.no_mlock_embedding_cache);
+        assert_eq!(
+            last_no_mlock.load_options().embedding_table_cache_mlock,
+            Some(false)
+        );
+        let last_mlock = parse_run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--no-mlock-embedding-cache",
+            "--mlock-embedding-cache",
+        ]);
+        assert!(last_mlock.mlock_embedding_cache);
+        assert!(!last_mlock.no_mlock_embedding_cache);
+        assert_eq!(
+            last_mlock.load_options().embedding_table_cache_mlock,
+            Some(true)
+        );
+
+        assert!(
+            Cli::try_parse_from([
+                "flare",
+                "run",
+                "model.safetensors",
+                "--embedding-table-read-batch",
+                "0",
+            ])
+            .is_err()
+        );
+    }
+
 }
