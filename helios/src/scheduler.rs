@@ -5385,6 +5385,7 @@ impl RequestScheduler {
                                     > lane.tokens as i64))))
                 || record.generated_tokens > request.max_new_tokens as i64
                 || (record.status == 1
+                    && request.error_code.is_none()
                     && !matches!(kind, GraphKind::Speculative)
                     && record.consumed_tokens as u64 != lane.start_position + lane.tokens as u64)
                 || (record.status == 1
@@ -5402,7 +5403,8 @@ impl RequestScheduler {
                         request.phase,
                         RequestPhase::Finishing | RequestPhase::Snapshot
                     ))
-                || (record.generated_tokens > request.generated_tokens as i64
+                || (request.error_code.is_none()
+                    && record.generated_tokens > request.generated_tokens as i64
                     && u32::try_from(record.token_id).is_err())
             {
                 return Err(
@@ -6266,6 +6268,9 @@ mod boundary_tests;
 mod checkpoint_lifecycle_tests;
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod campaign_t001;
 
 #[cfg(test)]
 mod policy_tests;
