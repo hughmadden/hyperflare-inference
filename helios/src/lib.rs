@@ -18,6 +18,7 @@ pub mod execution;
 pub mod grammar;
 pub mod grammar_delivery;
 pub mod model;
+pub(crate) mod numa;
 pub mod nvml;
 pub mod offload;
 mod os;

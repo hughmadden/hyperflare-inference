@@ -346,6 +346,43 @@ def record_export_graph(
     owned = {pool.id for pool in pools}
     if not set(graph.pools()) <= owned:
         raise ValueError("export graph uses a CUDA pool without an external owner")
+    if os.environ.get("FLARE_EXPORT_RECORD_TEMPLATE", "").strip().lower() in ("1", "true", "on", "yes"):
+        from .module_images import ModuleImages
+        images = ModuleImages.current()
+        if images is not None:
+            import flare_heliopause
+
+            template = validate_retained_template(graph)
+            raw_exec = getattr(graph, "raw_cuda_graph_exec", None)
+            has_executable = False
+            if callable(raw_exec):
+                try:
+                    has_executable = bool(int(raw_exec()))
+                except RuntimeError:
+                    has_executable = False
+            prior_flags = (
+                _validated_executable_instantiation_flags(graph)
+                if has_executable
+                else CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH
+            )
+            flags = prior_flags if instantiation_flags is None else (prior_flags | instantiation_flags)
+            validate_instantiation_flags(flags)
+            context, _ = flare_heliopause.current_context()
+            recorded = images.native.record_template(template, flags)
+            result = None
+            try:
+                result = RecordedExportGraph(images.native, recorded, context, pools, owners)
+                graph.reset()
+            except BaseException as error:
+                try:
+                    if result is not None:
+                        result.reset()
+                    else:
+                        images.native.release_template(recorded)
+                except BaseException as cleanup:
+                    error.add_note(f"recorded graph template cleanup failed: {cleanup!r}")
+                raise
+            return result
     # Device pointers in captured nodes do not retain their Python resource owners.
     # Release these references only when the graph is reset or collected.
     if not hasattr(graph, "retain_object"):

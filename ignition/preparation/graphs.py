@@ -82,6 +82,7 @@ class PreparedGraphBundle:
         self._graph_indices = MappingProxyType({name: index for index, name in enumerate(self._graphs)})
         self._handoff_lock = Lock()
         self._consumed = False
+        self._core_storage = None
 
     @property
     def device(self) -> int:
@@ -113,6 +114,7 @@ class PreparedGraphBundle:
 
         Requires a native extension built with the ``qualification`` feature.
         Validation or native initialization failure leaves the bundle retryable.
+        A failed preparation fence requires process exit instead.
         Successful registration consumes it permanently, including after close.
         The caller must close the worker before interpreter finalization.
         """
@@ -130,13 +132,19 @@ class PreparedGraphBundle:
 
         if not hasattr(flare_heliopause, "GraphReplayWorker"):
             raise RuntimeError("raw replay requires the native qualification Cargo feature")
-        import torch
 
         context, handles, spans = self._validate_resources()
-        torch.cuda.synchronize(self._device)
+        self._synchronize_handoff()
         return flare_heliopause.GraphReplayWorker(
             self, context, self._device, handles, spans, queue_capacity=queue_capacity,
         )
+
+    def _synchronize_handoff(self):
+        import torch
+        from .cuda_backing import guard_cuda_backing
+
+        with guard_cuda_backing(self, storage=self._core_storage):
+            torch.cuda.synchronize(self._device)
 
     def _validate_device(self, capability):
         if capability not in self._capabilities or capability not in ENGINE_CAPABILITIES:
@@ -147,8 +155,12 @@ class PreparedGraphBundle:
     def _validate_resources(self, *, export_graphs=False) -> tuple[int, list[int], list[tuple[int, int]]]:
         import torch
         import flare_heliopause
+        from .cuda_backing import check_cuda_backing
         from .runtime_core import RecordedExportGraph
 
+        # A failed close can retain an unconsumed bundle. No handoff may
+        # inspect its executable handles or buffers after an unconfirmed drain.
+        check_cuda_backing(self._core_storage)
         with torch.cuda.device(self._device):
             self._validate_device(torch.cuda.get_device_capability(self._device))
             handles = []

@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 
 import torch
 
+from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan, PreparedCall
@@ -152,6 +153,18 @@ class _PreparedRoce:
     ring_sg_launchers: dict[tuple[str, torch.dtype], object] = field(
         default_factory=dict
     )
+
+    @property
+    def __b12x_dependencies__(self):
+        return (
+            self.reduce_launchers,
+            self.gather_launcher,
+            self.twoshot_launchers,
+            self.varlen_launcher,
+            self.scatter_gather_launchers,
+            self.ring2_launchers,
+            self.ring_sg_launchers,
+        )
 
     @property
     def supports_gated_all_gather(self) -> bool:
@@ -308,6 +321,7 @@ def plan(
         from ignition.preparation.persistent import active_core_storage
 
         programs = compile_roce(payload, device.ordinal)
+        load_programs(programs)
         gather = programs["gather"]
         storage = active_core_storage()
         # _prepare_resources allocates persistent RoCE alignment and padded-gather

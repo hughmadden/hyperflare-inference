@@ -17,7 +17,7 @@ use super::*;
             join_rank_zero(None, &mut peers)
         });
         assert!(
-            join_peer(None, Vec::new(), None, &mut peer_stream, 1, 2)
+            join_peer(None, Vec::new(), None, Default::default(), &mut peer_stream, 1, 2)
                 .unwrap()
                 .is_none()
         );

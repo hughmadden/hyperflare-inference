@@ -20,6 +20,7 @@ from b12x.preparation import (
     autotune_effort as b12x_autotune_effort,
     declaration_key, iter_plans,
 )
+from b12x.preparation.types import check_cuda_work, cuda_work_quarantined, quarantine_cuda_work
 
 from .scratch import ScratchArena
 from .tuning_shards import component_key, local_components, materialization_key, portable_declaration
@@ -30,6 +31,23 @@ from .host_memory import candidate_scratch_limit, cpu_workers, release_unused, t
 # otherwise all requests. Each job's compiler processes then stay within about a gigabyte.
 _COLLECTIVES_PER_JOB = 96
 _REQUESTS_PER_JOB = 192
+
+
+def _cleanup_failures(message, failures, *, primary=None):
+    """Report independent errors together, but never replace the initiating failure."""
+    if not failures:
+        return
+    if primary is None and len(failures) > 1 and not cuda_work_quarantined():
+        raise BaseExceptionGroup(message, failures)
+    first = primary if primary is not None else failures.pop(0)
+    for error in failures:
+        if error is first:
+            continue
+        first.add_note(f"{message}: {error!r}")
+        for note in getattr(error, "__notes__", ()):
+            first.add_note(note)
+    if primary is None:
+        raise first
 
 
 def _local_tuning_catalog(requests):
@@ -135,6 +153,7 @@ class RecordedPreparationSession(PreparationSession):
         self._preparation_thread = get_ident()
         self._tune_status = "collecting"
         self._terminal_collected = False
+        self._deferred_results = []
         self._sharded = False
         self._workload_schema = workload_schema
         self._search_limits = dict(search_limits or {})
@@ -150,10 +169,9 @@ class RecordedPreparationSession(PreparationSession):
 
     def add_auxiliary_streams(self, streams) -> None:
         """Register auxiliary CUDA streams whose cuBLAS workspaces stay outside transient pools."""
-        extra = getattr(self, "_extra_auxiliary_streams", None)
-        if extra is None:
-            extra = []
-            self._extra_auxiliary_streams = extra
+        check_cuda_work()
+        # Publish only a completely validated set of workspace owners.
+        extra = list(getattr(self, "_extra_auxiliary_streams", None) or ())
         if isinstance(streams, (list, tuple, set)):
             items = streams
         elif hasattr(streams, "__iter__") and not isinstance(streams, (str, bytes)):
@@ -170,6 +188,7 @@ class RecordedPreparationSession(PreparationSession):
                 raise ValueError(f"auxiliary stream requires a non-default positive CUDA stream handle, got {handle}")
             if stream not in extra:
                 extra.append(stream)
+        self._extra_auxiliary_streams = extra
 
     def _require_collecting(self):
         self.check_thread()
@@ -301,7 +320,8 @@ class RecordedPreparationSession(PreparationSession):
             try:
                 return control.prepare(self, requests, progress=progress, autotune=self.autotune)
             finally:
-                self.configure_tuning_shard(0, (0,))
+                if not cuda_work_quarantined():
+                    self.configure_tuning_shard(0, (0,))
         if coordination == "collective":
             # An empty rank still relays its peers' collective readiness.
             return control.prepare(self, requests, progress=progress, autotune=self.autotune)
@@ -314,9 +334,12 @@ class RecordedPreparationSession(PreparationSession):
                     result = self._prepare_job(requests, progress=progress, autotune=self.autotune)
             try:
                 control.gather_tuning_metadata(prepare_local)
-            except BaseException:
-                if result is not None:
-                    result.close()
+            except BaseException as failure:
+                if result is not None and not cuda_work_quarantined():
+                    try:
+                        result.close()
+                    except BaseException as cleanup:
+                        failure.add_note(f"preparation result cleanup failed: {cleanup!r}")
                 raise
             return result
         return self._prepare_job(requests, progress=progress, autotune=self.autotune)
@@ -366,27 +389,31 @@ class RecordedPreparationSession(PreparationSession):
         if not callable(restore):
             raise TypeError("borrowed benchmark resources require a restore callback")
         self._benchmark_resources[key] = resource
-        self._benchmark_restorers[key] = restore
+        # A callback need not own its target. Keep both until restoration drains,
+        # even after detaching the fixture cache or a retryable restore failure.
+        self._benchmark_restorers[key] = (resource, restore)
 
     def _restore_benchmark_resources(self):
         if not self._benchmark_restorers:
             return
+        check_cuda_work()
         self.synchronize()
         failures = []
-        for restore in self._benchmark_restorers.values():
+        for _, restore in self._benchmark_restorers.values():
             try:
                 restore()
+                check_cuda_work()
             except BaseException as error:
                 failures.append(error)
-        try:
-            self.synchronize()
-        except BaseException as error:
-            failures.append(error)
-        if failures:
-            # Keep callbacks and their state owners for a subsequent close attempt.
-            if len(failures) == 1:
-                raise failures[0]
-            raise BaseExceptionGroup("benchmark state restoration failed", failures)
+                if cuda_work_quarantined():
+                    break
+        if not cuda_work_quarantined():
+            try:
+                self.synchronize()
+            except BaseException as error:
+                failures.append(error)
+        # A failed fence pins the callbacks until exit. Only ordinary failures can retry.
+        _cleanup_failures("benchmark state restoration failed", failures)
         self._benchmark_restorers.clear()
 
     def _reserve_scratch(self, requests):
@@ -449,15 +476,26 @@ class RecordedPreparationSession(PreparationSession):
                 "candidate_reserved_bytes": arena.nbytes,
                 "pending_persistent_bytes": envelope.pending_persistent_nbytes}
 
+    def _check_tuning_cancelled(self, *, entry=False, reconciling=False):
+        """Sample once per shared boundary. Only serving ranks replay selections."""
+        cancelled = self.is_cancelled()
+        if self._replica_coordinator is not None and not reconciling:
+            cancelled = any(self._replica_coordinator.gather(cancelled))
+        elif self._coordinator is not None and len(self._coordinator.ranks) > 1:
+            cancelled = self._coordinator.tuning_cancelled(cancelled)
+        if cancelled:
+            if entry:
+                raise RuntimeError("full serving preparation requires enabled, uncancelled b12x tuning")
+            raise RuntimeError("b12x tuning was cancelled before serving preparation completed")
+
     def tune(self, *, progress=None, show_progress=False, console=None):
         self._require_collecting()
         if not self._recorded_requests:
             raise RuntimeError("tuning requires recorded preparation requests")
         self._tune_status = "tuning"
         results = []
+        primary = None
         try:
-            if self.is_cancelled():
-                raise RuntimeError("full serving preparation requires enabled, uncancelled b12x tuning")
             requests = tuple(self._recorded_requests.values())
             partial_shards = False
             shard_rank = None
@@ -471,6 +509,8 @@ class RecordedPreparationSession(PreparationSession):
                 ranks = (0,) if self._coordinator is None else self._coordinator.ranks
                 rank = 0 if self._coordinator is None else ranks.index(dist.get_rank())
                 self._replica_coordinator = ReplicaPreparation(self.tuning_replica, rank, ranks=ranks)
+            self._check_tuning_cancelled(entry=True)
+            if self._replica_coordinator is not None:
                 reports = self._replica_coordinator.gather(
                     (self.device.identity, _local_tuning_catalog(requests))
                 )
@@ -559,8 +599,9 @@ class RecordedPreparationSession(PreparationSession):
                             result = self._prepare_mixed_batch(batch, coordination, update)
                             if result is not None:
                                 results.append(result)
-            if self.is_cancelled():
-                raise RuntimeError("b12x tuning was cancelled before serving preparation completed")
+                        # A final progress callback can cancel even after job.done.
+                        # Empty remainder ranks must take the same vote as workers.
+                        self._check_tuning_cancelled()
             if (self._coordinator is not None and len(self._coordinator.ranks) > 1
                     and (self.tuning_replica is None or self.tuning_replica.index == 0)):
                 configs, changed = self._coordinator.reconcile_selections(requests)
@@ -573,9 +614,16 @@ class RecordedPreparationSession(PreparationSession):
                             results.append(self._coordinator.prepare(self, job, progress=progress,
                                 autotune=self.autotune,
                                 selected_configs={plan: config for plan, config in configs.items() if plan in plans}))
+                            self._check_tuning_cancelled(reconciling=True)
+                    except BaseException as error:
+                        primary = error
+                        raise
                     finally:
-                        if shard_ranks is not None:
-                            self.configure_tuning_shard(shard_rank, shard_ranks)
+                        if shard_ranks is not None and not cuda_work_quarantined():
+                            try:
+                                self.configure_tuning_shard(shard_rank, shard_ranks)
+                            except BaseException as error:
+                                _cleanup_failures("tuning shard reset failed", [error], primary=primary)
             selections = []
             coverage = {name: value for result in results for name, value in result.coverage.items()}
             for request in requests:
@@ -614,6 +662,7 @@ class RecordedPreparationSession(PreparationSession):
                                          reserved_bytes=self._scratch_arena.nbytes)
                 for callback in self._finalizers:
                     callback()
+                    check_cuda_work()
             self.synchronize()
             self.tuning_report = {
                 "workload_schema": self._workload_schema, "namespace": self.namespace.to_dict(),
@@ -641,54 +690,81 @@ class RecordedPreparationSession(PreparationSession):
             }
             self._tune_status = "releasing"
             return self.tuning_report
-        except BaseException:
+        except BaseException as error:
+            primary = error
+            # A binding callback may have submitted work before raising and
+            # bypassed the normal finalization fence. Keep its owners until drain.
+            if self._tune_status == "finalizing" and not cuda_work_quarantined():
+                try:
+                    self.synchronize()
+                except BaseException as drain:
+                    primary.add_note(f"binding drain failed: {drain!r}")
             self._tune_status = "failed"
             raise
         finally:
+            # The session and results own these objects. A saved traceback must
+            # not keep extra references across collection on a later close().
+            result = request = callback = plans = configs = None
+            requests = batch = batches = job = jobs = ()
+            self._finish_tuning(results, primary)
+
+    def _close_tuning_results(self, results, failures):
+        for result in reversed(results):
+            if cuda_work_quarantined():
+                break
             try:
-                failures = []
-                for result in reversed(results):
-                    try:
-                        result.close()
-                    except BaseException as error:
-                        failures.append(error)
-                if len(failures) == 1:
-                    raise failures[0]
-                if failures:
-                    raise BaseExceptionGroup("preparation result cleanup failed", failures)
+                result.close()
+            except BaseException as error:
+                failures.append(error)
+        if cuda_work_quarantined():
+            quarantine_cuda_work(self, results)
+        else:
+            results.clear()
+
+    def _finish_tuning(self, results, primary):
+        # Failure can bypass the finalization fence. A done callback may have
+        # suspended a peer whose gate even a module finalizer would wait on.
+        if primary is not None and not cuda_work_quarantined():
+            try:
+                self._check_queued_gate()
+            except RuntimeError as gate:
+                self._deferred_results = results
+                primary.add_note(f"preparation cleanup deferred until close: {gate}")
+                return
+        failures = []
+        self._close_tuning_results(results, failures)
+        if failures or cuda_work_quarantined():
+            self._tune_status = "failed"
+        if cuda_work_quarantined():
+            if primary is None and not failures:
+                check_cuda_work()
+        else:
+            self._clear_tuning_owners()
+            try:
+                gc.collect()
+                self._restore_benchmark_resources()
+            except BaseException as error:
+                self._tune_status = "failed"
+                failures.append(error)
+        _cleanup_failures("preparation cleanup failed", failures, primary=primary)
+        if self._tune_status == "releasing":
+            try:
+                with torch.cuda.device(self.device.ordinal):
+                    torch.cuda.empty_cache()
+                    torch.accelerator.memory.empty_host_cache()
+                self._tune_status = "ready"
             except BaseException:
                 self._tune_status = "failed"
                 raise
-            finally:
-                result = None
-                results.clear()
-                requests = batch = batches = job = jobs = ()
-                request = None
-                callback = None
-                self._clear_tuning_owners()
-                try:
-                    gc.collect()
-                    self._restore_benchmark_resources()
-                except BaseException:
-                    self._tune_status = "failed"
-                    raise
-            if self._tune_status == "releasing":
-                try:
-                    with torch.cuda.device(self.device.ordinal):
-                        torch.cuda.empty_cache()
-                        torch.accelerator.memory.empty_host_cache()
-                    self._tune_status = "ready"
-                except BaseException:
-                    self._tune_status = "failed"
-                    raise
+        if not cuda_work_quarantined():
             self._replica_coordinator = None
-            if self._tune_status == "ready" and self.tuning_replica is not None and self.tuning_replica.index:
-                from .tuning_replicas import TuningComplete
+        if self._tune_status == "ready" and self.tuning_replica is not None and self.tuning_replica.index:
+            from .tuning_replicas import TuningComplete
 
-                if self._coordinator is not None:
-                    self._coordinator.barrier("tuning_complete", self._coordinator.ranks)
-                self.close()
-                raise TuningComplete()
+            if self._coordinator is not None:
+                self._coordinator.barrier("tuning_complete", self._coordinator.ranks)
+            self.close()
+            raise TuningComplete()
 
     @contextmanager
     def capture(self):
@@ -708,6 +784,8 @@ class RecordedPreparationSession(PreparationSession):
         self._recorded_requests.clear()
 
     def reclaim_programs(self):
+        check_cuda_work()
+        self._check_queued_gate()
         terminal = self.state == "CLOSED"
         if terminal:
             # Include Ignition's tuning owners in b12x's terminal heap collection.
@@ -721,10 +799,20 @@ class RecordedPreparationSession(PreparationSession):
             raise RuntimeError("preparation cleanup requires the owning thread")
         if self._tune_status == "closed":
             return
+        # Reject reentry before even best-effort cleanup. The base may already
+        # be closed when retrying a restorer, so it cannot enforce this alone.
+        if not cuda_work_quarantined():
+            self._check_queued_gate(allow_owner=True)
+        failures = []
+        if self._deferred_results and not cuda_work_quarantined():
+            self._close_tuning_results(self._deferred_results, failures)
         try:
+            # Even in quarantine b12x may need to release a queued measurement gate.
+            super().close()
+        except BaseException as error:
+            failures.append(error)
+        if not cuda_work_quarantined():
             try:
-                super().close()
-            finally:
                 self._clear_tuning_owners()
                 if not self._terminal_collected:
                     gc.collect()
@@ -734,11 +822,11 @@ class RecordedPreparationSession(PreparationSession):
                 if self._scratch_arena is not None:
                     self._scratch_arena._finalizers.clear()
                 self._scratch_arena = None
-        except BaseException:
-            self._tune_status = "failed"
-            raise
-        else:
-            self._tune_status = "closed"
+                self._replica_coordinator = None
+            except BaseException as error:
+                failures.append(error)
+        self._tune_status = "failed" if failures or cuda_work_quarantined() else "closed"
+        _cleanup_failures("session cleanup failed", failures)
 
 
 def declare(session, requests, *, coordinator=None):

@@ -148,6 +148,7 @@ fn peer_registration_budget_fails_startup() {
                 Some(&shared),
                 Vec::new(),
                 None,
+                Default::default(),
                 &mut RankStream::Tcp(stream),
                 1,
                 2,

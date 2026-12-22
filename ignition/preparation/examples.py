@@ -11,6 +11,8 @@ from typing import Any
 
 import torch
 
+from .cuda_backing import check_cuda_backing
+
 
 _POOL_STATE = ("declaration_tensor.pool_state",)
 
@@ -94,6 +96,7 @@ def flush_declaration_pool(
             set_declaration_pool(examples, next_pool)
         return None
     old_pool = state.pool
+    check_cuda_backing()
     for stale_key in tuple(state.pool_keys):
         examples.pop(stale_key, None)
     state.pool_keys.clear()
@@ -122,6 +125,7 @@ def retire_declaration_pools(examples) -> None:
     state = examples.get(_POOL_STATE)
     if not isinstance(state, _DeclarationPoolState):
         return
+    check_cuda_backing()
     for stale_key in tuple(state.pool_keys):
         examples.pop(stale_key, None)
     state.pool_keys.clear()

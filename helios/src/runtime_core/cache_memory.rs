@@ -19,11 +19,81 @@ use super::{
 use crate::Result;
 use flare_selene::CacheGeometry;
 
+/// Default maximum number of unaliased host-VMM snapshot rows per rank so host RAM usage
+/// stays bounded (~30-50 GiB across 8 ranks) while remaining well above serving snapshot demand.
+pub(super) const DEFAULT_HOST_VMM_SNAPSHOT_ROW_CAP: u64 = 2048;
+
+/// Maximum byte length of a single dedicated host-VMM snapshot handle so multi-GiB snapshot
+/// pools split into moderate granule-aligned allocations without stressing `RM_HANDLE_RANGE`.
+const MAX_HOST_SNAPSHOT_CHUNK_BYTES: u64 = 256 << 20;
+
+/// Policy for backing continuation snapshot rows (`state_pool[execution..row_capacity]`) with
+/// dedicated unaliased host-backed CUDA VMM allocations instead of aliasing KV cache planes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HostVmmSnapshotConfig {
+    pub(super) enabled: bool,
+    pub(super) max_rows: u64,
+    pub(super) explicit_rows: bool,
+}
+
+impl Default for HostVmmSnapshotConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_rows: DEFAULT_HOST_VMM_SNAPSHOT_ROW_CAP,
+            explicit_rows: false,
+        }
+    }
+}
+
+impl HostVmmSnapshotConfig {
+    pub(super) fn from_env() -> Self {
+        Self::from_env_values(
+            std::env::var("FLARE_HOST_VMM_SNAPSHOTS").ok().as_deref(),
+            std::env::var("FLARE_HOST_VMM_SNAPSHOT_ROWS").ok().as_deref(),
+        )
+    }
+
+    pub(super) fn from_env_values(enabled_var: Option<&str>, rows_var: Option<&str>) -> Self {
+        let enabled = match enabled_var.map(str::trim) {
+            Some(v)
+                if v == "0"
+                    || v.eq_ignore_ascii_case("false")
+                    || v.eq_ignore_ascii_case("off") =>
+            {
+                false
+            }
+            _ => true,
+        };
+        let parsed_rows = rows_var
+            .map(str::trim)
+            .and_then(|v| v.parse::<u64>().ok());
+        let (max_rows, explicit_rows) = match parsed_rows {
+            Some(rows) => (rows, true),
+            None => (DEFAULT_HOST_VMM_SNAPSHOT_ROW_CAP, false),
+        };
+        Self {
+            enabled: enabled && max_rows > 0,
+            max_rows,
+            explicit_rows,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum ChunkTier {
     #[default]
     Device,
     Host,
+}
+
+/// Dedicated unaliased physical chunk backing a granule-aligned span of `state_pool`
+/// (`geometry.row`) without aliasing any KV cache plane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RowChunk {
+    row_offset: u64,
+    bytes: u64,
+    tier: ChunkTier,
 }
 
 #[derive(Clone, Debug)]
@@ -70,6 +140,8 @@ pub(super) struct Layout {
     fixed_bytes: u64,
     sentinel_granules: u64,
     chunks: Vec<Chunk>,
+    row_chunks: Vec<RowChunk>,
+    unaliased_host_snapshots: bool,
     pub aliases: Vec<Range<u32>>,
 }
 
@@ -167,15 +239,19 @@ impl Layout {
                 .and_then(|n| n.checked_add(row_readers))
                 .ok_or_else(|| invalid("mapping handle count overflow"))?;
         }
-        self.chunks
-            .iter()
-            .try_fold(fixed_charge, |total, chunk| {
-                total
-                    .checked_add(1)
-                    .and_then(|n| n.checked_add(plane_readers[chunk.plane]))
-                    .and_then(|n| n.checked_add(if chunk.row_bytes == 0 { 0 } else { row_readers }))
-                    .ok_or_else(|| invalid("mapping handle count overflow"))
-            })
+        let chunks_charge = self.chunks.iter().try_fold(fixed_charge, |total, chunk| {
+            total
+                .checked_add(1)
+                .and_then(|n| n.checked_add(plane_readers[chunk.plane]))
+                .and_then(|n| n.checked_add(if chunk.row_bytes == 0 { 0 } else { row_readers }))
+                .ok_or_else(|| invalid("mapping handle count overflow"))
+        })?;
+        self.row_chunks.iter().try_fold(chunks_charge, |total, _| {
+            total
+                .checked_add(1)
+                .and_then(|n| n.checked_add(row_readers))
+                .ok_or_else(|| invalid("mapping handle count overflow"))
+        })
     }
 
     #[cfg(test)]
@@ -230,12 +306,23 @@ impl Layout {
                 "plane {plane} total coverage"
             );
         }
-        let mut mapped: Vec<_> = self.chunks.iter().filter(|c| c.row_bytes != 0).collect();
-        mapped.sort_by_key(|c| c.row_offset);
+        let mut mapped: Vec<(u64, u64)> = self
+            .chunks
+            .iter()
+            .filter(|c| c.row_bytes != 0)
+            .map(|c| (c.row_offset, c.row_bytes))
+            .chain(self.row_chunks.iter().map(|rc| {
+                assert_eq!(rc.row_offset % self.alignment, 0);
+                assert_eq!(rc.bytes % self.alignment, 0);
+                assert!(rc.bytes > 0);
+                (rc.row_offset, rc.bytes)
+            }))
+            .collect();
+        mapped.sort_by_key(|&(offset, _)| offset);
         let mut cursor = self.fixed_bytes;
-        for chunk in mapped {
-            assert_eq!(chunk.row_offset, cursor);
-            cursor += chunk.row_bytes;
+        for (row_offset, row_bytes) in mapped {
+            assert_eq!(row_offset, cursor);
+            cursor += row_bytes;
         }
         assert_eq!(
             cursor.max(self.fixed_bytes),
@@ -262,6 +349,93 @@ impl Layout {
         let mut layout = Self::unmerged(geometry, execution, alignments, row_alignment)?;
         layout.pack_rows(geometry)?;
         Ok(layout)
+    }
+
+    /// Build a cache layout where execution continuation rows `0..execution` stay in device
+    /// VRAM (`fixed_bytes`, aligned up to `row_alignment` so execution and host snapshot
+    /// granules never mix), every KV plane owns its own unaliased backing, and snapshot rows
+    /// `execution..geometry.row_capacity` past `fixed_bytes` are backed by dedicated unaliased
+    /// `ChunkTier::Host` physical handles with empty KV conflict ranges (`0..0`).
+    pub fn new_host_snapshots(
+        geometry: &CacheGeometry,
+        execution: u64,
+        alignments: &[u64],
+        row_alignment: u64,
+    ) -> Result<Self> {
+        if alignments.len() != geometry.planes.len()
+            || alignments
+                .iter()
+                .any(|&alignment| alignment != row_alignment)
+        {
+            return Err(invalid(
+                "cache layout requires matching CUDA allocation granularity",
+            ));
+        }
+        if row_alignment == 0 {
+            return Err(invalid("cache layout requires positive allocation granularity"));
+        }
+        if execution > geometry.row_capacity {
+            return Err(invalid(
+                "execution row count exceeds continuation row capacity",
+            ));
+        }
+        let row_bytes = geometry.row.unit_bytes;
+        let fixed_bytes = execution
+            .checked_mul(row_bytes)
+            .and_then(|bytes| bytes.div_ceil(row_alignment).checked_mul(row_alignment))
+            .ok_or_else(|| invalid("execution row extent overflows address space"))?;
+        let row_end = geometry
+            .row_capacity
+            .checked_mul(row_bytes)
+            .and_then(|bytes| bytes.div_ceil(row_alignment).checked_mul(row_alignment))
+            .ok_or_else(|| invalid("continuation row extent overflows address space"))?;
+        let snapshots = geometry.row_capacity - execution;
+        let mut chunks = Vec::with_capacity(geometry.planes.len());
+        for (plane, p) in geometry.planes.iter().enumerate() {
+            let plane_aligned = geometry
+                .page_capacity
+                .checked_mul(p.unit_bytes)
+                .and_then(|bytes| bytes.div_ceil(row_alignment).checked_mul(row_alignment))
+                .ok_or_else(|| invalid("KV plane extent overflows address space"))?;
+            if plane_aligned > 0 {
+                chunks.push(Chunk {
+                    plane,
+                    offset: 0,
+                    bytes: plane_aligned,
+                    row_offset: row_end,
+                    row_bytes: 0,
+                    tier: ChunkTier::Device,
+                });
+            }
+        }
+        let mut row_chunks = Vec::new();
+        let chunk_cap = (MAX_HOST_SNAPSHOT_CHUNK_BYTES.max(row_alignment) / row_alignment)
+            .checked_mul(row_alignment)
+            .ok_or_else(|| invalid("host snapshot chunk cap overflows address space"))?;
+        let mut cursor = fixed_bytes;
+        while cursor < row_end {
+            let len = (row_end - cursor).min(chunk_cap);
+            row_chunks.push(RowChunk {
+                row_offset: cursor,
+                bytes: len,
+                tier: ChunkTier::Host,
+            });
+            cursor += len;
+        }
+        let sentinel_granules = if execution > 0 && row_bytes / row_alignment > 1 {
+            row_bytes / row_alignment
+        } else {
+            0
+        };
+        Ok(Self {
+            alignment: row_alignment,
+            fixed_bytes,
+            sentinel_granules,
+            chunks,
+            row_chunks,
+            unaliased_host_snapshots: true,
+            aliases: vec![0..0; snapshots as usize],
+        })
     }
 
     fn unmerged(
@@ -428,6 +602,8 @@ impl Layout {
             fixed_bytes,
             sentinel_granules,
             chunks,
+            row_chunks: Vec::new(),
+            unaliased_host_snapshots: false,
             aliases,
         })
     }
@@ -568,6 +744,9 @@ impl Layout {
     /// Use only pages already eligible for a live snapshot prefix. Group the
     /// longest contiguous run available in one plane into one physical handle.
     fn pack_prefixes(&self, geometry: &CacheGeometry, execution: u64) -> Option<Self> {
+        if self.unaliased_host_snapshots {
+            return None;
+        }
         let row_bytes = geometry.row.unit_bytes;
         let mut cursor = self.fixed_bytes;
         let mut row_end = cursor;
@@ -651,6 +830,8 @@ impl Layout {
             fixed_bytes: self.fixed_bytes,
             sentinel_granules: self.sentinel_granules,
             chunks,
+            row_chunks: Vec::new(),
+            unaliased_host_snapshots: false,
             aliases,
         })
     }
@@ -744,12 +925,32 @@ impl Layout {
         Ok(())
     }
 
-    /// Physical bytes backed by `(device_vram, host_vmm)` across fixed execution rows and KV chunks.
+    pub(super) fn has_host_chunks(&self) -> bool {
+        self.chunks.iter().any(|c| c.tier == ChunkTier::Host)
+            || self.row_chunks.iter().any(|c| c.tier == ChunkTier::Host)
+    }
+
+    pub(super) fn host_snapshot_bytes(&self) -> u64 {
+        self.row_chunks
+            .iter()
+            .filter(|c| c.tier == ChunkTier::Host)
+            .map(|c| c.bytes)
+            .sum()
+    }
+
+    /// Physical bytes backed by `(device_vram, host_vmm)` across fixed execution rows, dedicated
+    /// snapshot row chunks, and KV chunks.
     pub(super) fn tier_bytes(&self) -> (u64, u64) {
         let (_, granule, tail) = self.fixed_segments();
         let mut device = granule + tail;
         let mut host = 0u64;
         for chunk in &self.chunks {
+            match chunk.tier {
+                ChunkTier::Device => device += chunk.bytes,
+                ChunkTier::Host => host += chunk.bytes,
+            }
+        }
+        for chunk in &self.row_chunks {
             match chunk.tier {
                 ChunkTier::Device => device += chunk.bytes,
                 ChunkTier::Host => host += chunk.bytes,
@@ -974,6 +1175,13 @@ pub(super) fn plan_mapping_handles(
         for (rank, ((orig, g), (row, planes, charge))) in
             layouts.iter().zip(geometry).zip(&counts).enumerate()
         {
+            if orig.unaliased_host_snapshots {
+                candidate_total = candidate_total
+                    .checked_add(*charge)
+                    .ok_or_else(|| invalid("mapping handle count overflow"))?;
+                candidate_layouts.push(orig.clone());
+                continue;
+            }
             let densest = g.planes.iter().map(|p| p.unit_bytes).max().unwrap();
             let group = granules
                 .saturating_mul(orig.alignment)
@@ -4191,6 +4399,122 @@ mod tests {
                     "rank {rank} private plane1 promoted bytes were corrupted"
                 );
             }
+    }
+    }
+
+    #[test]
+    fn host_vmm_snapshot_config_parses_disable_and_row_cap_env() {
+        let default_cfg = HostVmmSnapshotConfig::from_env_values(None, None);
+        assert!(default_cfg.enabled);
+        assert_eq!(default_cfg.max_rows, DEFAULT_HOST_VMM_SNAPSHOT_ROW_CAP);
+        assert!(!default_cfg.explicit_rows);
+
+        for off in ["0", "false", "FALSE", "off", " off "] {
+            let disabled = HostVmmSnapshotConfig::from_env_values(Some(off), Some("1024"));
+            assert!(!disabled.enabled, "expected {off:?} to disable host VMM snapshots");
+        }
+
+        let zero_rows = HostVmmSnapshotConfig::from_env_values(Some("1"), Some("0"));
+        assert!(!zero_rows.enabled);
+        assert_eq!(zero_rows.max_rows, 0);
+        assert!(zero_rows.explicit_rows);
+
+        let custom = HostVmmSnapshotConfig::from_env_values(Some("1"), Some("512"));
+        assert!(custom.enabled);
+        assert_eq!(custom.max_rows, 512);
+        assert!(custom.explicit_rows);
+    }
+
+    #[test]
+    fn host_vmm_snapshots_layout_emits_empty_aliases_zero_vram_theft_and_granule_alignment() {
+        let align = 2u64 << 20;
+        for (row_bytes, units, pages, rows, execution, expect_host_chunks) in [
+            (4u64 << 20, vec![align / 8; 8], 256u64, 100u64, 9u64, true),
+            (
+                35_450_112u64,
+                [vec![73_728; 24], vec![16_896; 24]].concat(),
+                2234u64,
+                117u64,
+                5u64,
+                true,
+            ),
+            (512u64 << 10, vec![align / 4; 2], 64u64, 2u64, 1u64, false),
+        ] {
+            let g = geometry(row_bytes, &units, pages, rows);
+            let alignments = vec![align; units.len()];
+            let aliased = Layout::new(&g, execution, &alignments, align).unwrap();
+            let host_snap = Layout::new_host_snapshots(&g, execution, &alignments, align).unwrap();
+            host_snap.verify_physical_invariants(&g, execution);
+
+            let snapshots = (rows - execution) as usize;
+            assert_eq!(host_snap.aliases, vec![0..0; snapshots]);
+            for snap in 0..snapshots {
+                assert!(
+                    host_snap.row_conflicts(&g, execution + snap as u64).is_empty(),
+                    "unaliased host snapshot {snap} must not conflict with any KV page"
+                );
+            }
+
+            assert_eq!(host_snap.fixed_bytes, aliased.fixed_bytes);
+            assert!(execution * row_bytes <= host_snap.fixed_bytes);
+            assert_eq!(host_snap.fixed_bytes % align, 0);
+            let (aliased_dev, aliased_host) = aliased.tier_bytes();
+            let (snap_dev, snap_host) = host_snap.tier_bytes();
+            assert_eq!(aliased_host, 0);
+            assert_eq!(snap_dev, aliased_dev, "unaliased host snapshots must add 0 VRAM");
+
+            let expected_row_end = (rows * row_bytes).div_ceil(align) * align;
+            assert_eq!(snap_host, expected_row_end - host_snap.fixed_bytes);
+            assert_eq!(host_snap.host_snapshot_bytes(), snap_host);
+            assert_eq!(host_snap.has_host_chunks(), expect_host_chunks);
+
+            let plane_nbytes: Vec<(String, usize)> = g
+                .planes
+                .iter()
+                .map(|p| (p.name.clone(), (pages * p.unit_bytes) as usize))
+                .collect();
+            let host_loc = expect_host_chunks.then_some(Location { kind: 3, device: 0 });
+            let plan = host_snap.physical_plan(&g, &plane_nbytes, host_loc);
+            let plan_host_chunks: Vec<_> = plan
+                .chunks
+                .iter()
+                .filter(|c| c.tier == ChunkTier::Host)
+                .collect();
+            if expect_host_chunks {
+                assert!(!plan_host_chunks.is_empty());
+                for chunk in &plan_host_chunks {
+                    assert_eq!(chunk.mappings.len(), 1);
+                    let (name, addr, len) = &chunk.mappings[0];
+                    assert_eq!(name, &g.row.name);
+                    assert_eq!(*addr % align, 0);
+                    assert_eq!(*len % align, 0);
+                    assert!(*addr >= g.row.address + host_snap.fixed_bytes);
+                    assert!(
+                        plan.zero_ranges.contains(&(*addr, *len as usize)),
+                        "every unaliased host snapshot chunk must be zeroed on init/wake"
+                    );
+                }
+            } else {
+                assert!(plan_host_chunks.is_empty());
+            }
+
+            let peer_readers: HashMap<u64, Vec<(usize, i32)>> = HashMap::new();
+            let rank = (&peer_readers, Vec::new());
+            let mut layouts = vec![host_snap.clone()];
+            let unpinned = vec![vec![false; g.planes.len()]];
+            compact_cache_layouts_with_readers(
+                &[rank],
+                std::slice::from_ref(&g),
+                &mut layouts,
+                execution,
+                Some(RM_HANDLE_RANGE),
+                Some(pages / 2),
+                &unpinned,
+            )
+            .unwrap();
+            layouts[0].verify_physical_invariants(&g, execution);
+            assert_eq!(layouts[0].aliases, vec![0..0; snapshots]);
+            assert!(layouts[0].unaliased_host_snapshots);
         }
     }
 }
@@ -4343,6 +4667,9 @@ pub(super) fn planned_physical_host_bytes(
     let mut total = shared_once;
     if geometries.len() as u64 == ranks {
         for (g, layout) in geometries.iter().zip(layouts.iter()) {
+            total = total
+                .checked_add(layout.host_snapshot_bytes())
+                .ok_or_else(|| invalid("host-tiered KV cache size overflow"))?;
             for chunk in &layout.chunks {
                 if chunk.tier != ChunkTier::Host {
                     continue;
@@ -4359,7 +4686,7 @@ pub(super) fn planned_physical_host_bytes(
     } else {
         let mut peak_private = 0u64;
         for (g, layout) in geometries.iter().zip(layouts.iter()) {
-            let mut private = 0u64;
+            let mut private = layout.host_snapshot_bytes();
             for chunk in &layout.chunks {
                 if chunk.tier != ChunkTier::Host {
                     continue;
@@ -4571,6 +4898,20 @@ impl Layout {
             });
             zero_ranges.push((geometry.row.address + tail_offset, tail as usize));
         }
+        for rc in &self.row_chunks {
+            chunks.push(PhysicalChunkPlan {
+                bytes: rc.bytes,
+                tier: rc.tier,
+                mappings: vec![(
+                    geometry.row.name.clone(),
+                    geometry.row.address + rc.row_offset,
+                    rc.bytes,
+                )],
+                shared_host_group: None,
+                read_only: false,
+            });
+            zero_ranges.push((geometry.row.address + rc.row_offset, rc.bytes as usize));
+        }
         for chunk in &self.chunks {
             let plane = &geometry.planes[chunk.plane];
             let mut mappings = vec![(
@@ -4781,10 +5122,10 @@ impl NativeResources {
                 windows: std::ptr::null_mut(),
                 flags: [0; 8],
             };
-            let host_properties = if layout.chunks.iter().any(|c| c.tier == ChunkTier::Host) {
+            let host_properties = if layout.has_host_chunks() {
                 let (properties, host_granularity) =
                     super::host::host_vmm_properties(&self.driver, self.device)?.ok_or_else(
-                        || invalid("host-tiered KV cache requires host-backed CUDA VMM"),
+                        || invalid("host-backed cache storage requires host-backed CUDA VMM"),
                     )?;
                 let host_granularity = host_granularity as u64;
                 if layout.alignment == 0 || layout.alignment % host_granularity != 0 {
@@ -4888,10 +5229,10 @@ impl NativeResources {
                         },
                     );
                 }
-                let host_properties = if layout.chunks.iter().any(|c| c.tier == ChunkTier::Host) {
+                let host_properties = if layout.has_host_chunks() {
                     let (properties, host_granularity) =
                         super::host::host_vmm_properties(&rank.driver, rank.device)?.ok_or_else(
-                            || invalid("host-tiered KV cache requires host-backed CUDA VMM"),
+                            || invalid("host-backed cache storage requires host-backed CUDA VMM"),
                         )?;
                     let host_granularity = host_granularity as u64;
                     if layout.alignment == 0 || layout.alignment % host_granularity != 0 {

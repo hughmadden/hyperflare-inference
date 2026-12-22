@@ -18,6 +18,7 @@ from ignition.declaration import Checkpoint, Recipe
 from ignition.errors import CapacityError, UsageError
 from ignition.parameters import ParameterContext, RecipeParameters, SpeculationParameters
 from ignition.preparation.host_memory import is_small_integrated_memory
+from ignition.preparation.pcie_topology import normalize_pci_bus_id
 from ignition.preparation.selection import BenchmarkSelection
 from ignition.preparation.tuning_replicas import TuningReplica
 
@@ -61,6 +62,17 @@ class Gpu:
     free_bytes: int
     capability: tuple[int, int]
     integrated: bool = False
+    pci_bus_id: str | None = None
+
+    def __post_init__(self):
+        if isinstance(self.pci_bus_id, str):
+            try:
+                canonical = normalize_pci_bus_id(self.pci_bus_id)
+            except ValueError:
+                # Preserve unrecognized optional PCI strings for ordinary non-topology planning.
+                return
+            if canonical != self.pci_bus_id:
+                object.__setattr__(self, "pci_bus_id", canonical)
 
     @property
     def supported(self) -> bool:
@@ -75,6 +87,148 @@ def base_headroom_bytes(gpus: tuple[Gpu, ...]) -> int:
     return HEADROOM_BYTES
 
 
+def _nvml_pci_bus_id(nvml, handle) -> tuple[str | None, str | None]:
+    """Query optional PCI bus ID metadata from NVML.
+
+    Returns ``(raw_bus_id, canonical_bus_id)`` when NVML supplies a valid
+    canonical 4-hex or zero-extended NVML 8-hex PCI bus ID, and ``(None, None)``
+    when PCI queries are unsupported, absent, empty, or unparseable.
+    """
+    getter = getattr(nvml, "device_get_pci_info_v3", None)
+    if getter is None:
+        return None, None
+    unsupported = tuple(
+        err
+        for err in (
+            getattr(nvml, "NotSupportedError", None),
+            getattr(nvml, "FunctionNotFoundError", None),
+            getattr(nvml, "NVMLError", None),
+            AttributeError,
+            NotImplementedError,
+        )
+        if isinstance(err, type) and issubclass(err, BaseException)
+    )
+    try:
+        pci_info = getter(handle)
+    except unsupported:
+        return None, None
+    raw = getattr(pci_info, "bus_id", None)
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            raw = bytes(raw).split(b"\x00", 1)[0].decode("ascii")
+        except UnicodeDecodeError:
+            return None, None
+    elif isinstance(raw, str):
+        raw = raw.split("\x00", 1)[0]
+    else:
+        return None, None
+    raw = raw.strip()
+    if not raw:
+        return None, None
+    try:
+        canonical = normalize_pci_bus_id(raw)
+    except ValueError:
+        return None, None
+    return raw, canonical
+
+
+def _uuid_bytes(value) -> bytes | None:
+    """Extract 16 raw UUID bytes from an NVML UUID string or CUDA ``CUuuid`` value."""
+    if value is None:
+        return None
+    if hasattr(value, "bytes"):
+        value = value.bytes
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        raw = bytes(value)
+        if len(raw) == 16:
+            return raw
+        try:
+            value = raw.decode("ascii")
+        except UnicodeDecodeError:
+            return None
+    elif isinstance(value, (tuple, list)) and len(value) == 16 and all(type(item) is int for item in value):
+        if not all(-128 <= item <= 255 for item in value):
+            return None
+        return bytes(item & 0xFF for item in value)
+    if isinstance(value, str):
+        text = value.strip()
+        if text.lower().startswith("gpu-"):
+            text = text[4:]
+        compact = text.replace("-", "")
+        if len(compact) == 32:
+            try:
+                return bytes.fromhex(compact)
+            except ValueError:
+                return None
+    return None
+
+
+def _cuda_uuid_matches(nvml_uuid: str | None, cuda_uuid) -> bool:
+    if not isinstance(nvml_uuid, str) or not nvml_uuid.strip():
+        return False
+    nvml_raw = _uuid_bytes(nvml_uuid)
+    cuda_raw = _uuid_bytes(cuda_uuid)
+    if nvml_raw is not None and cuda_raw is not None:
+        return nvml_raw == cuda_raw
+    if isinstance(cuda_uuid, str):
+        return nvml_uuid.strip().lower() == cuda_uuid.strip().lower()
+    return False
+
+
+def _resolve_cuda_device(
+    driver,
+    checked,
+    bus_id: str | None,
+    *,
+    index: int | None,
+    uuid: str | None,
+    single_cuda_device: bool | None,
+):
+    """Map one NVML device to its CUDA driver device handle without ordinal guessing."""
+    if bus_id is not None:
+        try:
+            normalize_pci_bus_id(bus_id)
+        except ValueError as error:
+            raise CapacityError(f"cannot identify integrated GPU with invalid PCI bus ID {bus_id!r}") from error
+        return checked(driver.cuDeviceGetByPCIBusId, bus_id.encode())
+
+    uuid_getter = getattr(driver, "cuDeviceGetUuid_v2", None) or getattr(driver, "cuDeviceGetUuid", None)
+    count_getter = getattr(driver, "cuDeviceGetCount", None)
+    device_getter = getattr(driver, "cuDeviceGet", None)
+
+    if uuid is not None and uuid_getter is not None and count_getter is not None and device_getter is not None:
+        count = checked(count_getter)
+        matches = []
+        for ordinal in range(count):
+            candidate = checked(device_getter, ordinal)
+            candidate_uuid = checked(uuid_getter, candidate)
+            if _cuda_uuid_matches(uuid, candidate_uuid):
+                matches.append(candidate)
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            raise CapacityError(f"ambiguous CUDA device UUID match for GPU {uuid!r}")
+        raise CapacityError(f"cannot identify GPU {uuid!r} in CUDA without a matching PCI bus ID or UUID")
+
+    if device_getter is None:
+        raise CapacityError("cannot identify integrated GPU without PCI bus ID or CUDA device lookup")
+    if count_getter is not None:
+        count = checked(count_getter)
+        if count != 1:
+            raise CapacityError(
+                f"cannot safely map NVML index {index} across {count} CUDA devices without a PCI bus ID or CUDA UUID"
+            )
+    if single_cuda_device is False:
+        raise CapacityError(
+            f"cannot safely map NVML index {index} across multiple GPUs without a PCI bus ID or CUDA UUID"
+        )
+    if single_cuda_device is True:
+        return checked(device_getter, 0)
+    if index is not None:
+        return checked(device_getter, index)
+    raise CapacityError("cannot identify integrated GPU without PCI bus ID or device index")
+
+
 def discover_gpus() -> tuple[Gpu, ...]:
     """Enumerate NVML devices and include the shared CUDA budget on Windows iGPUs."""
     try:
@@ -84,7 +238,7 @@ def discover_gpus() -> tuple[Gpu, ...]:
     except Exception as error:  # noqa: BLE001 - Import and driver failures share one report.
         raise CapacityError(f"cannot enumerate GPUs through NVML: {error}") from error
     try:
-        gpus = []
+        cuda_entries = []
         for index in range(nvml.device_get_count_v2()):
             handle = nvml.device_get_handle_by_index_v2(index)
             try:
@@ -92,31 +246,52 @@ def discover_gpus() -> tuple[Gpu, ...]:
             except nvml.NotSupportedError:
                 # NVML also enumerates non-CUDA devices, including Windows NPUs.
                 continue
+            cuda_entries.append((index, handle, capability))
+
+        single_cuda_device = len(cuda_entries) == 1
+        gpus = []
+        for index, handle, capability in cuda_entries:
+            name = nvml.device_get_name(handle)
+            uuid = nvml.device_get_uuid(handle)
+            raw_bus_id, pci_bus_id = _nvml_pci_bus_id(nvml, handle)
             integrated = False
             try:
                 memory = nvml.device_get_memory_info_v2(handle)
                 total, free = memory.total, memory.free
                 if os.name == "nt":
-                    shared = _integrated_memory(nvml.device_get_pci_info_v3(handle).bus_id, required=False)
+                    shared = _integrated_memory(
+                        raw_bus_id,
+                        required=False,
+                        index=index,
+                        uuid=uuid,
+                        single_cuda_device=single_cuda_device,
+                    )
                     if shared is not None:
                         total, free = shared
                         integrated = True
             except nvml.NotSupportedError:
                 # Integrated GPUs (GB10, Jetson Orin) allocate from system memory and may not expose PCI info.
-                try:
-                    bus_id = nvml.device_get_pci_info_v3(handle).bus_id
-                except nvml.NotSupportedError:
-                    bus_id = None
-                total, free = _integrated_memory(bus_id, index=index)
+                total, free = _integrated_memory(
+                    raw_bus_id,
+                    index=index,
+                    uuid=uuid,
+                    single_cuda_device=single_cuda_device,
+                )
                 integrated = True
-            gpus.append(Gpu(index, nvml.device_get_name(handle), nvml.device_get_uuid(handle), total,
-                            free, capability, integrated=integrated))
+            gpus.append(Gpu(index, name, uuid, total, free, capability, integrated=integrated, pci_bus_id=pci_bus_id))
         return tuple(gpus)
     finally:
         nvml.shutdown()
 
 
-def _integrated_memory(bus_id: str | None, *, required=True, index: int | None = None) -> tuple[int, int] | None:
+def _integrated_memory(
+    bus_id: str | None,
+    *,
+    required: bool = True,
+    index: int | None = None,
+    uuid: str | None = None,
+    single_cuda_device: bool | None = None,
+) -> tuple[int, int] | None:
     """Query shared DRAM on Linux or the dedicated-plus-shared CUDA budget on Windows."""
     from cuda.bindings import driver
 
@@ -127,16 +302,18 @@ def _integrated_memory(bus_id: str | None, *, required=True, index: int | None =
         return values[0] if len(values) == 1 else tuple(values) if values else None
 
     checked(driver.cuInit, 0)
-    if bus_id is not None:
-        device = checked(driver.cuDeviceGetByPCIBusId, bus_id.encode())
-    elif index is not None:
-        device = checked(driver.cuDeviceGet, index)
-    else:
-        raise CapacityError("cannot identify integrated GPU without PCI bus ID or device index")
+    device = _resolve_cuda_device(
+        driver,
+        checked,
+        bus_id,
+        index=index,
+        uuid=uuid,
+        single_cuda_device=single_cuda_device,
+    )
     if not checked(driver.cuDeviceGetAttribute, driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_INTEGRATED, device):
         if not required:
             return None
-        label = bus_id if bus_id is not None else f"index {index}"
+        label = bus_id if bus_id is not None else (uuid if uuid is not None else f"index {index}")
         raise CapacityError(f"GPU {label} does not report device memory and is not an integrated GPU")
     if os.name == "nt":
         context = checked(driver.cuDevicePrimaryCtxRetain, device)

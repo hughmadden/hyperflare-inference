@@ -209,12 +209,13 @@ fn without_a_pool_nothing_for_it_is_budgeted_or_built() {
     let (device, host) = tiers
         .headroom_with_inputs(1, &layout, inputs(1), None)
         .unwrap();
-    // Static headroom covers the copier; Hello's regions are budgeted at startup.
+    // Local and pool tiers share one RankHub stream/event margin per device;
+    // Hello's regions are budgeted separately at startup.
     assert_eq!(
         pooled
             .headroom_with_inputs(1, &layout, inputs(1), None)
             .unwrap(),
-        (device + STORE_DEVICE_MARGIN_BYTES, host)
+        (device, host)
     );
     // A pool shares what the CPU reads, so its memory is mapped whole by the device
     // instead of split across ranks.
@@ -226,7 +227,7 @@ fn without_a_pool_nothing_for_it_is_budgeted_or_built() {
         .headroom_with_inputs(2, &layout, inputs(1), None)
         .unwrap()
         .0;
-    assert!(whole > split + STORE_DEVICE_MARGIN_BYTES, "{whole} {split}");
+    assert!(whole > split, "{whole} {split}");
     let alone = PrefixCacheOffload {
         pool: Some(pool("host:7000")),
         ..Default::default()
@@ -606,7 +607,7 @@ fn pool_only_sizes_registered_capture_and_headroom_for_local_ranks() {
             options
                 .headroom_with_inputs(2, layout, test_inputs, Some(pages))
                 .unwrap(),
-            (2 * STORE_DEVICE_MARGIN_BYTES + bytes.div_ceil(512), bytes)
+            (STORE_DEVICE_MARGIN_BYTES + bytes.div_ceil(512), bytes)
         );
     }
 }
@@ -1603,17 +1604,17 @@ fn host_memory_bytes_reports_positive_bounded_snapshot() {
 }
 
 #[test]
-fn device_margin_bytes_follow_compression_mode_and_owner_count() {
+fn device_margin_follows_compression_mode_and_is_shared_across_tiers() {
     let layout = Layout::new(&[crate::testing::geometry(64, &[("kv", 4096)], 4096)]).unwrap();
     let warm_memory: u64 = 64 << 20;
     let mapped_page_tables = warm_memory.div_ceil(512);
     let cases = [
-        (KvCompression::Off, 6u64 << 20, 12u64 << 20),
-        (KvCompression::Cpu, 6u64 << 20, 12u64 << 20),
-        (KvCompression::Gpu, 16u64 << 20, 32u64 << 20),
+        (KvCompression::Off, 6u64 << 20),
+        (KvCompression::Cpu, 6u64 << 20),
+        (KvCompression::Gpu, 16u64 << 20),
     ];
 
-    for (compression, single_owner_margin, two_owner_margin) in cases {
+    for (compression, worker_margin) in cases {
         let pool_only = PrefixCacheOffload {
             compression,
             pool: Some(pool("host:7000")),
@@ -1623,7 +1624,7 @@ fn device_margin_bytes_follow_compression_mode_and_owner_count() {
             pool_only
                 .headroom_with_inputs(1, &layout, inputs(1), None)
                 .unwrap(),
-            (single_owner_margin, 0),
+            (worker_margin, 0),
             "pool-only margin mismatch for {compression:?}"
         );
 
@@ -1636,7 +1637,7 @@ fn device_margin_bytes_follow_compression_mode_and_owner_count() {
             local_only
                 .headroom_with_inputs(1, &layout, inputs(1), None)
                 .unwrap(),
-            (mapped_page_tables + single_owner_margin, warm_memory),
+            (mapped_page_tables + worker_margin, warm_memory),
             "local-only margin mismatch for {compression:?}"
         );
 
@@ -1648,11 +1649,71 @@ fn device_margin_bytes_follow_compression_mode_and_owner_count() {
             local_and_pool
                 .headroom_with_inputs(1, &layout, inputs(1), None)
                 .unwrap(),
-            (mapped_page_tables + two_owner_margin, warm_memory),
+            (mapped_page_tables + worker_margin, warm_memory),
             "local+pool margin mismatch for {compression:?}"
         );
     }
 
     assert_eq!(STORE_DEVICE_MARGIN_BYTES, 6 << 20);
     assert_eq!(GPU_CODEC_STORE_DEVICE_MARGIN_BYTES, 16 << 20);
+}
+
+#[test]
+fn hugetlb_slab_fit_and_page_table_budget_match_dual_socket_hugepage_limits() {
+    const GIB: u64 = 1u64 << 30;
+    let free_total = 67_136u64 * flare_eos::HUGETLB_2MB as u64; // 131.125 GiB (dual-socket host post-Engram)
+    let free_per_node = [free_total / 2, free_total / 2]; // 65.5625 GiB/node
+
+    // 112 GiB checkpoint slab (from --prefix-cache-memory 128GiB with vision input share):
+    // 14 GiB/rank = 56 GiB/node <= 65.56 GiB/node -> fits 100% in both split and contiguous modes.
+    assert!(hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        true,
+        Some(free_total),
+        Some(&free_per_node),
+    ));
+    assert!(hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        false,
+        Some(free_total),
+        Some(&free_per_node),
+    ));
+
+    // 224 GiB checkpoint slab (from --prefix-cache-memory 256GiB):
+    // 28 GiB/rank = 112 GiB/node > 65.56 GiB/node -> must keep conservative 4K PTE reserve.
+    assert!(!hugetlb_fits_slab_counts(
+        224 * GIB,
+        8,
+        true,
+        Some(free_total),
+        Some(&free_per_node),
+    ));
+    assert!(!hugetlb_fits_slab_counts(
+        224 * GIB,
+        8,
+        false,
+        Some(free_total),
+        Some(&free_per_node),
+    ));
+
+    // Skewed NUMA nodes (100 GiB on node 0, 20 GiB on node 1): 112 GiB split needs 56 GiB/node
+    // so node 1 would fall back to 4K VMM -> must not reduce VRAM PTE reserve.
+    assert!(!hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        true,
+        Some(120 * GIB),
+        Some(&[100 * GIB, 20 * GIB]),
+    ));
+    assert!(!hugetlb_fits_slab_counts(112 * GIB, 8, true, None, None));
+    assert!(!hugetlb_fits_slab_counts(0, 8, true, Some(free_total), Some(&free_per_node)));
+
+    // 2 MiB compound PDEs shrink per-device GMMU page tables by 512x vs 4 KiB PTEs.
+    assert_eq!(slab_page_table_bytes(0, true), 0);
+    assert_eq!(slab_page_table_bytes(112 * GIB, false), 224 << 20);
+    assert_eq!(slab_page_table_bytes(112 * GIB, true), 448 << 10);
+    assert_eq!(slab_page_table_bytes(14 * GIB, false), 28 << 20);
+    assert_eq!(slab_page_table_bytes(14 * GIB, true), 56 << 10);
 }

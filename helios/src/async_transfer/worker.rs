@@ -272,7 +272,9 @@ impl PinnedHostRegion {
                     out_of_memory: false,
                 });
             }
-            let status = (driver.host_register)(ptr.cast(), nbytes, CU_MEMHOSTREGISTER_PORTABLE);
+            let register_bytes = crate::os::host_mapping_len(address, nbytes);
+            let status =
+                (driver.host_register)(ptr.cast(), register_bytes, CU_MEMHOSTREGISTER_PORTABLE);
             if had_prev && prev != context {
                 let _ = (driver.context_set)(prev);
             }

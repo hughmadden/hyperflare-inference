@@ -611,6 +611,11 @@ pub(crate) fn check_nvidia_params(params_text: std::result::Result<&str, String>
     };
 
     let params = parse_nvidia_params(text);
+    let dwords_raw = params.get("RegistryDwords").map(String::as_str).unwrap_or("");
+    let dwords = parse_registry_dwords(dwords_raw);
+    let rm_pcie_ro = dwords
+        .get("RmSetPCIERelaxedOrdering")
+        .and_then(|v| parse_u64_param(v));
     let mut checks = Vec::with_capacity(2 + EXPECTED_REGISTRY_DWORDS.len());
 
     for (id, key, expected_val, expected_display) in [
@@ -628,10 +633,13 @@ pub(crate) fn check_nvidia_params(params_text: std::result::Result<&str, String>
         ),
     ] {
         let actual = params.get(key).cloned();
-        let matches = actual
+        let direct_match = actual
             .as_deref()
             .and_then(parse_u64_param)
             .is_some_and(|v| v == expected_val);
+        let ro_dword_override = key == "EnablePCIERelaxedOrderingMode"
+            && rm_pcie_ro.is_some_and(|v| v == 1 || v == 2);
+        let matches = direct_match || ro_dword_override;
         checks.push(Check {
             id: id.into(),
             name: format!("NVIDIA {key}"),
@@ -642,8 +650,14 @@ pub(crate) fn check_nvidia_params(params_text: std::result::Result<&str, String>
             },
             expected: Some(expected_display.into()),
             actual: actual.clone(),
-            detail: if matches {
+            detail: if direct_match {
                 format!("{key}: {}", actual.as_deref().unwrap_or(expected_display))
+            } else if ro_dword_override {
+                format!(
+                    "{key}: {} (satisfied via RegistryDwords RmSetPCIERelaxedOrdering={})",
+                    actual.as_deref().unwrap_or("0"),
+                    rm_pcie_ro.unwrap_or(0)
+                )
             } else {
                 format!(
                     "{key} is {}; expected {expected_display}",
@@ -654,8 +668,6 @@ pub(crate) fn check_nvidia_params(params_text: std::result::Result<&str, String>
         });
     }
 
-    let dwords_raw = params.get("RegistryDwords").map(String::as_str).unwrap_or("");
-    let dwords = parse_registry_dwords(dwords_raw);
     for (id, key, expected_vals, expected_display) in EXPECTED_REGISTRY_DWORDS {
         let actual = dwords.get(key).cloned();
         let matches = actual
@@ -1532,6 +1544,29 @@ RegistryDwords: "ForceP2P=0x01;RMForceP2PType=1;RMPcieP2PType=0"
         assert!(
             !by_id.contains_key("nvidia.registry_dwords.enable_resizable_bar"),
             "EnableResizableBar is verified via the top-level driver param, not duplicated in RegistryDwords"
+        );
+
+        // RegistryDwords RmSetPCIERelaxedOrdering={1,2} satisfies relaxed ordering when EnablePCIERelaxedOrderingMode is 0.
+        for ro_val in [1u64, 2u64] {
+            let ro_text = format!(
+                "EnablePCIERelaxedOrderingMode: 0\nEnableResizableBar: 1\nRegistryDwords: \"RmSetPCIERelaxedOrdering={ro_val};ForceP2P=0x11;RMForceP2PType=1;RMPcieP2PType=2;GrdmaPciTopoCheckOverride=1\"\n"
+            );
+            let ro_checks = check_nvidia_params(Ok(&ro_text));
+            let ro_by_id: BTreeMap<&str, &Check> =
+                ro_checks.iter().map(|c| (c.id.as_str(), c)).collect();
+            assert_eq!(
+                ro_by_id["nvidia.enable_pcie_relaxed_ordering_mode"].status,
+                CheckStatus::Pass,
+                "RmSetPCIERelaxedOrdering={ro_val} should satisfy relaxed ordering check"
+            );
+        }
+        let ro_zero = "EnablePCIERelaxedOrderingMode: 0\nEnableResizableBar: 1\nRegistryDwords: \"RmSetPCIERelaxedOrdering=0\"\n";
+        let ro_zero_checks = check_nvidia_params(Ok(ro_zero));
+        let ro_zero_by_id: BTreeMap<&str, &Check> =
+            ro_zero_checks.iter().map(|c| (c.id.as_str(), c)).collect();
+        assert_eq!(
+            ro_zero_by_id["nvidia.enable_pcie_relaxed_ordering_mode"].status,
+            CheckStatus::Fail
         );
         assert!(
             by_id["nvidia.registry_dwords.force_p2p"]

@@ -37,7 +37,7 @@ from torch.utils._pytree import tree_flatten, tree_unflatten, treespec_dumps, tr
 
 from ignition import runtime_patches
 
-from .compilation import (DEFAULT_CACHE_ROOT, _INVOCATIONS, _OPTIONS, _Invocation, _artifact_kernel_table,
+from .compilation import (DEFAULT_CACHE_ROOT, _run_artifact, _OPTIONS, _Invocation, _artifact_kernel_table,
                           _byte_storage, _compile_options, _storage_region, _lower_storage, _compiler_recursion)
 from .device_binding import (_filter_static_autotuners, _needs_relocate_or_freeze,
                              bind_device, relocate_inductor, restore_device, restore_prepared_device)
@@ -577,11 +577,7 @@ class StorageBackend(SerializableCallable):
             self._bound = identity, [item.bind(args) for item in self.inputs]
         if _CHECK_BINDINGS.get():
             raise _BindingsChecked
-        token = _INVOCATIONS.set(self.invocations)
-        try:
-            return self.artifact(*self._bound[1])
-        finally:
-            _INVOCATIONS.reset(token)
+        return _run_artifact(self.artifact, self._bound[1], self.invocations, self)
 
     def retire_after_capture(self):
         """Release graph-binding metadata after capture while keeping loaded CUDA kernel owners alive."""
@@ -1996,7 +1992,7 @@ class ForwardCache:
                                 release_unused(generation=0)
                 except Exception as error:
                     if materialize is None:
-                        raise RuntimeError(f"failed to prepare compiled forward {name}") from error
+                        error.add_note(f"failed to prepare compiled forward {name}")
                     raise
                 stage.update(advance=1)
         release_unused()
@@ -2399,7 +2395,13 @@ class ForwardCache:
         if coordinator.spans_hosts:
             _share_artifacts([sorted({path for path, _ in compiled.values()}) for compiled, _ in outcomes],
                              group, ranks, root=share_root)
-        error, sizes = None, None
+
+        def check_materialization(status):
+            errors = [None] * len(ranks)
+            dist.all_gather_object(errors, status, group=group)
+            if any(errors):
+                raise RuntimeError(f"compiled forward materialization failed: {errors}")
+
         try:
             release_unused()
             if materialize is not None:
@@ -2420,11 +2422,13 @@ class ForwardCache:
                                    else self._allocation_sizes(
                                        _resolve_shared_path(share_root, paths[name, getattr(forward, "compilation_variant", "shared")][0])))
         except Exception as failure:
-            error = f"{type(failure).__name__}: {failure}"
-        errors = [None] * len(ranks)
-        dist.all_gather_object(errors, error, group=group)
-        if any(errors):
-            raise RuntimeError(f"compiled forward materialization failed: {errors}")
+            # Join the same status exchange without losing local cleanup notes.
+            try:
+                check_materialization(f"{type(failure).__name__}: {failure}")
+            except Exception as status:
+                failure.add_note(f"materialization status: {status!r}")
+            raise
+        check_materialization(None)
         ordered_names = allocation_order(functions, sizes, coordinator)
         selections = InductorSelections(self.device, coordinator=coordinator,
                                         lock_gpu_clocks=self.lock_gpu_clocks, source_identity=self.root.name)

@@ -1461,6 +1461,7 @@ impl Metrics {
         for (name, kind, value) in [
             ("host_cache_background_gate_wait_nanoseconds_total", "counter", gate_stats.background_wait_ns),
             ("host_cache_background_gate_quanta_total", "counter", gate_stats.background_quanta),
+            ("host_cache_capture_payload_bytes_total", "counter", gate_stats.background_payload_bytes),
             ("host_cache_background_batch_bytes", "gauge", gate_stats.background_batch_bytes),
         ] {
             let _ = writeln!(text, "# TYPE flare_{name} {kind}\nflare_{name} {value}");
