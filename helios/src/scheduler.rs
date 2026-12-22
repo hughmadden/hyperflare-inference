@@ -8,6 +8,8 @@
 
 mod cost;
 mod checkpoints;
+pub mod copy_draft;
+pub use copy_draft::{CopyConfig, CopyGraphSpec, CopyProposal, CopyStats};
 pub use checkpoints::CheckpointAccounting;
 pub mod diffusion;
 pub use diffusion::{
@@ -164,7 +166,7 @@ pub fn prefill_capacities(chunk_size: usize) -> impl Iterator<Item = usize> {
         .chain(std::iter::once(chunk_size))
 }
 
-type GraphGeometry = (GraphKind, usize, usize, usize, usize, usize);
+pub type GraphGeometry = (GraphKind, usize, usize, usize, usize, usize);
 
 #[derive(Clone, Debug)]
 pub struct SchedulerCapabilities {
@@ -354,6 +356,10 @@ pub struct LiveRequest {
     pub error_code: Option<i64>,
     prompt_logprobs: bool,
     pub(super) prefill_only: bool,
+    copy_state: Option<copy_draft::CopyState>,
+    copy_disabled: bool,
+    copy_configured: bool,
+    copy_stochastic: bool,
     execution_limit: u64,
     history: PrefixHistory,
     tokens: Vec<u32>,
@@ -746,6 +752,7 @@ pub enum UnifiedPlan {
 struct TextSubmission {
     step: ScheduledStep,
     expected_tokens: [f64; REQUEST_LANES],
+    copy_offered: [u16; REQUEST_LANES],
     origin: PlanOrigin,
     timing: SubmittedTiming,
     cold_seed_prefill: bool,
@@ -948,7 +955,12 @@ pub struct RequestScheduler {
     stats: SchedulerStats,
     speculative_widths: Vec<usize>,
     speculative_fixed_width: Option<usize>,
+    raw_speculative_shapes: Vec<(usize, usize)>,
     speculative_catalog: Vec<(usize, Vec<usize>)>,
+    copy_graphs: Vec<CopyGraphSpec>,
+    copy_stats: CopyStats,
+    #[cfg(test)]
+    copy_index_builds: u64,
     prefill_catalog: Vec<usize>,
     terminal_prefill_catalog: Vec<usize>,
     terminal_prefill_window: usize,
@@ -996,6 +1008,57 @@ fn validate_state_slot_extent(limits: &SchedulerLimits, rows: usize) -> Result<(
         return Err("execution and snapshot state rows exceed state-slot identifiers".into());
     }
     Ok(())
+}
+
+fn device_copy_counts(
+    vector: &crate::execution::TokenVector,
+    host_offered: usize,
+) -> (usize, usize) {
+    if host_offered == 0 || vector.copy_offered_mask <= 0 || vector.offered_drafts <= 0 {
+        return (0, 0);
+    }
+    let mask = vector.copy_offered_mask as u64;
+    let offered = vector.offered_drafts as usize;
+    let all_low63 = (1u64 << 63) - 1;
+    let low_cap = offered.min(63);
+    let low_mask = if low_cap == 63 {
+        all_low63
+    } else {
+        (1u64 << low_cap) - 1
+    };
+    let device_offered = if offered > 63 && (mask & all_low63) == all_low63 {
+        offered
+    } else {
+        (mask & low_mask).count_ones() as usize
+    };
+    let effective_offered = device_offered.min(host_offered);
+    let accepted_total = (vector.accepted_drafts.max(0) as usize).min(offered);
+    let device_accepted = if accepted_total > 63 && (mask & all_low63) == all_low63 {
+        accepted_total
+    } else {
+        let acc_cap = accepted_total.min(63);
+        let acc_mask = if acc_cap == 63 {
+            all_low63
+        } else {
+            (1u64 << acc_cap) - 1
+        };
+        (mask & acc_mask).count_ones() as usize
+    };
+    (effective_offered, device_accepted.min(effective_offered))
+}
+
+impl CopyGraphSpec {
+    pub(crate) fn effective_max_drafts(self) -> usize {
+        let (kind, _batch, drafts, width, packed, _prefill) = self.geometry;
+        let mut cap = self.max_copy_drafts.min(width.saturating_sub(1));
+        if kind == GraphKind::Speculative {
+            cap = cap.min(drafts);
+        }
+        if packed > 0 {
+            cap = cap.min(packed.saturating_sub(1));
+        }
+        cap
+    }
 }
 
 impl RequestScheduler {
@@ -1071,7 +1134,12 @@ impl RequestScheduler {
             stats: SchedulerStats::default(),
             speculative_widths: Vec::new(),
             speculative_fixed_width: None,
+            raw_speculative_shapes: Vec::new(),
             speculative_catalog: Default::default(),
+            copy_graphs: Vec::new(),
+            copy_stats: CopyStats::default(),
+            #[cfg(test)]
+            copy_index_builds: 0,
             prefill_catalog: prefill_capacities(limits.prefill_chunk_size).collect(),
             terminal_prefill_catalog: Vec::new(),
             terminal_prefill_window: 0,
@@ -1460,8 +1528,11 @@ impl RequestScheduler {
         }
         validate_state_slot_extent(&self.limits, self.capabilities.state_rows_per_request
             .unwrap_or_else(|| widths.last().copied().unwrap_or(1)))?;
-        self.speculative_widths = widths.to_vec();
-        self.refresh_speculative_catalog();
+        let previous = std::mem::replace(&mut self.speculative_widths, widths.to_vec());
+        if let Err(error) = self.refresh_speculative_catalog() {
+            self.speculative_widths = previous;
+            return Err(error);
+        }
         Ok(())
     }
     pub fn fixed_speculative_width(&mut self, width: Option<usize>) -> Result<()> {
@@ -1474,8 +1545,11 @@ impl RequestScheduler {
                 "fixed speculative width must be prepared and configured before admission".into(),
             );
         }
-        self.speculative_fixed_width = width;
-        self.refresh_speculative_catalog();
+        let previous = std::mem::replace(&mut self.speculative_fixed_width, width);
+        if let Err(error) = self.refresh_speculative_catalog() {
+            self.speculative_fixed_width = previous;
+            return Err(error);
+        }
         Ok(())
     }
     pub(super) fn speculative_widths_for(&self, batch: usize) -> &[usize] {
@@ -1483,13 +1557,51 @@ impl RequestScheduler {
             .binary_search_by_key(&batch, |&(b, _)| b)
             .map_or(&[], |index| self.speculative_catalog[index].1.as_slice())
     }
-    fn refresh_speculative_catalog(&mut self) {
-        self.speculative_catalog = speculation::graph_catalog(
-            self.costs.batches(GraphKind::Speculative),
-            &self.speculative_widths,
-            self.speculative_fixed_width,
-            self.limits.request_slots,
-        );
+    fn refresh_speculative_catalog(&mut self) -> Result<()> {
+        let mut catalog: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
+        if !self.speculative_widths.is_empty() {
+            if self.raw_speculative_shapes.is_empty() {
+                for (batch, widths) in speculation::graph_catalog(
+                    self.costs.batches(GraphKind::Speculative),
+                    &self.speculative_widths,
+                    None,
+                    self.limits.request_slots,
+                ) {
+                    catalog.insert(batch, widths);
+                }
+            } else {
+                for &(batch, width) in &self.raw_speculative_shapes {
+                    if batch >= 1
+                        && batch <= self.limits.request_slots
+                        && self.speculative_widths.contains(&width)
+                    {
+                        catalog.entry(batch).or_default().push(width);
+                    }
+                }
+                for widths in catalog.values_mut() {
+                    widths.sort_unstable();
+                    widths.dedup();
+                }
+            }
+        }
+        for (batch, widths) in &mut catalog {
+            if let Some(fixed) = self
+                .speculative_fixed_width
+                .filter(|fixed| widths.contains(fixed))
+            {
+                let fixed_is_unconditional = self.has_non_copy_only_speculative(*batch, fixed);
+                if fixed_is_unconditional {
+                    widths.retain(|w| *w == fixed);
+                } else {
+                    if !(widths.contains(&1) && self.has_non_copy_only_speculative(*batch, 1)) {
+                        return Err("fixed copy-only speculative width requires an unconditional width-1 fallback graph".into());
+                    }
+                    widths.retain(|w| *w == fixed || *w == 1);
+                }
+            }
+        }
+        self.speculative_catalog = catalog.into_iter().collect();
+        Ok(())
     }
     /// Restricts scheduling to graph shapes present in the loaded execution manifest.
     pub fn speculative_graphs(&mut self, shapes: &[(usize, usize)]) -> Result<()> {
@@ -1512,17 +1624,442 @@ impl RequestScheduler {
             }
             widths.push(width);
         }
-        for widths in catalog.values_mut() {
-            widths.sort_unstable();
-            if let Some(fixed) = self.speculative_fixed_width.filter(|fixed| widths.contains(fixed)) {
-                widths.retain(|w| *w == fixed);
-            }
-        }
         if !self.speculative_widths.is_empty() && catalog.is_empty() {
             return Err("missing speculative graph for a runtime batch capacity".into());
         }
-        self.speculative_catalog = catalog.into_iter().collect();
+        let previous = std::mem::replace(&mut self.raw_speculative_shapes, shapes.to_vec());
+        if let Err(error) = self.refresh_speculative_catalog() {
+            self.raw_speculative_shapes = previous;
+            return Err(error);
+        }
         Ok(())
+    }
+
+    fn copy_only_cost_keys(&self) -> Vec<cost::Key> {
+        self.copy_graphs
+            .iter()
+            .filter(|spec| spec.copy_only)
+            .map(|spec| {
+                let (kind, batch, drafts, tokens, packed, prefill) = spec.geometry;
+                cost::Key {
+                    drafts,
+                    kind,
+                    batch,
+                    tokens,
+                    prefill,
+                    packed,
+                }
+            })
+            .collect()
+    }
+
+    pub(super) fn apply_copy_only_cost_keys(&mut self) {
+        let keys = self.copy_only_cost_keys();
+        self.costs.set_copy_only_keys(keys);
+    }
+
+    /// Registers prepared copy-drafting graph metadata; duplicates by geometry collapse.
+    pub fn configure_copy_graphs(&mut self, graphs: Vec<CopyGraphSpec>) -> Result<()> {
+        if self.submitted != Fence(0) || self.slots.iter().any(Slot::has_live_request) {
+            return Err("copy graphs must be configured before admission".into());
+        }
+        let mut catalog = Vec::with_capacity(graphs.len());
+        for spec in graphs {
+            if spec.max_copy_drafts == 0 {
+                return Err("copy graphs require a positive draft extent".into());
+            }
+            if catalog.iter().all(|existing: &CopyGraphSpec| existing.geometry != spec.geometry) {
+                catalog.push(spec);
+            }
+        }
+        let previous = std::mem::replace(&mut self.copy_graphs, catalog);
+        self.apply_copy_only_cost_keys();
+        if let Err(error) = self.refresh_speculative_catalog() {
+            self.copy_graphs = previous;
+            self.apply_copy_only_cost_keys();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn configure_request_copy(
+        &mut self,
+        handle: RequestHandle,
+        prediction_tokens: &[u32],
+        vision_token_indices: &[i32],
+        disabled: bool,
+        is_stochastic: bool,
+    ) -> Result<()> {
+        let has_copy_graphs = self.has_copy_graphs();
+        let has_stochastic_exact = self
+            .copy_graphs
+            .iter()
+            .any(|spec| spec.stochastic_copy_exact);
+        let vocabulary = self.capabilities.vocabulary;
+        let eligible_for_core = {
+            let request = self.request_mut(handle)?;
+            let eff_disabled =
+                disabled || request.grammar_constrained || request.prompt_logprobs;
+            request.copy_configured = true;
+            request.copy_disabled = eff_disabled;
+            request.copy_stochastic = is_stochastic;
+            let eligible_for_core = has_copy_graphs
+                && !eff_disabled
+                && (!is_stochastic || has_stochastic_exact);
+            if eligible_for_core {
+                let copy_state = copy_draft::CopyState::new(
+                    &request.tokens,
+                    vision_token_indices,
+                    prediction_tokens,
+                    vocabulary,
+                    copy_draft::CopyConfig::default(),
+                );
+                request.copy_state = Some(copy_state);
+            } else {
+                request.copy_state = None;
+            }
+            eligible_for_core
+        };
+        #[cfg(test)]
+        {
+            if eligible_for_core {
+                self.copy_index_builds += 1;
+            }
+        }
+        let _ = eligible_for_core;
+        Ok(())
+    }
+
+    pub(super) fn request_allows_copy_spec(
+        &self,
+        request: &LiveRequest,
+        spec: CopyGraphSpec,
+    ) -> bool {
+        !request.copy_disabled
+            && !request.grammar_constrained
+            && !request.prompt_logprobs
+            && (!request.copy_stochastic || spec.stochastic_copy_exact)
+    }
+
+    pub(super) fn copy_proposal_len(
+        &self,
+        step: &ScheduledStep,
+        lane: &ScheduledLane,
+    ) -> usize {
+        let Some(spec) = self.copy_graph_spec(step.geometry()) else {
+            return 0;
+        };
+        let Ok(live) = self.request(lane.request) else {
+            return 0;
+        };
+        if lane.start_position != live.consumed_tokens
+            || !self.request_allows_copy_spec(live, spec)
+        {
+            return 0;
+        }
+        let Some(copy) = live.copy_state.as_ref() else {
+            return 0;
+        };
+        let cap = lane.tokens.saturating_sub(1).min(spec.effective_max_drafts());
+        if cap == 0 {
+            return 0;
+        }
+        copy.window_len_for(cap, spec.copy_only)
+    }
+
+    pub fn copy_proposal(
+        &self,
+        step: &ScheduledStep,
+        lane: &ScheduledLane,
+    ) -> Option<CopyProposal> {
+        let spec = self.copy_graph_spec(step.geometry())?;
+        let live = self.request(lane.request).ok()?;
+        let frozen = self.submissions.values().find_map(|submission| {
+            let text = submission.as_text()?;
+            if text.step.geometry() != step.geometry() {
+                return None;
+            }
+            text.step
+                .lanes
+                .iter()
+                .any(|committed| {
+                    committed.request == lane.request
+                        && committed.start_position == lane.start_position
+                })
+                .then(|| text.copy_offered[lane.request.slot as usize])
+        });
+        if let Some(frozen) = frozen {
+            let frozen = usize::from(frozen);
+            if frozen == 0 {
+                return None;
+            }
+            if lane.start_position != live.consumed_tokens
+                || !self.request_allows_copy_spec(live, spec)
+            {
+                return None;
+            }
+            let copy = live.copy_state.as_ref()?;
+            let tokens = copy.window_for(frozen, spec.copy_only);
+            if tokens.len() != frozen {
+                return None;
+            }
+            return Some(CopyProposal {
+                tokens,
+                expected_consumed: live.consumed_tokens,
+                generation: live.handle.generation,
+            });
+        }
+        if lane.start_position != live.consumed_tokens
+            || !self.request_allows_copy_spec(live, spec)
+        {
+            return None;
+        }
+        let copy = live.copy_state.as_ref()?;
+        let cap = lane.tokens.saturating_sub(1).min(spec.effective_max_drafts());
+        if cap == 0 {
+            return None;
+        }
+        let tokens = copy.window_for(cap, spec.copy_only);
+        if tokens.is_empty() {
+            return None;
+        }
+        Some(CopyProposal {
+            tokens,
+            expected_consumed: live.consumed_tokens,
+            generation: live.handle.generation,
+        })
+    }
+
+    pub fn copy_stats(&self) -> CopyStats {
+        self.copy_stats
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn copy_index_builds(&self) -> u64 {
+        self.copy_index_builds
+    }
+
+    pub(super) fn has_copy_graphs(&self) -> bool {
+        !self.copy_graphs.is_empty()
+    }
+
+    pub(super) fn max_copy_draft_tokens(&self) -> usize {
+        self.copy_graphs
+            .iter()
+            .map(|graph| graph.max_copy_drafts)
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub(super) fn copy_graph_spec(&self, geometry: GraphGeometry) -> Option<CopyGraphSpec> {
+        self.copy_graphs
+            .iter()
+            .copied()
+            .find(|spec| spec.geometry == geometry)
+    }
+
+    pub(super) fn is_copy_only_graph(&self, geometry: GraphGeometry) -> bool {
+        self.copy_graph_spec(geometry).is_some_and(|spec| spec.copy_only)
+    }
+
+    pub(super) fn is_copy_only_speculative(
+        &self,
+        batch: usize,
+        drafts: usize,
+        width: usize,
+        packed: usize,
+    ) -> bool {
+        self.is_copy_only_graph((GraphKind::Speculative, batch, drafts, width, packed, 0))
+    }
+
+    pub(super) fn has_non_copy_only_speculative(&self, batch: usize, width: usize) -> bool {
+        if self.copy_graphs.is_empty() {
+            return true;
+        }
+        self.costs.has_ordinary_speculative(batch, width)
+    }
+
+    pub(super) fn ready_copy_draft_count_for_spec(
+        &self,
+        request: &LiveRequest,
+        spec: CopyGraphSpec,
+    ) -> usize {
+        let max_drafts = spec.effective_max_drafts();
+        if request.pending > 0
+            || max_drafts == 0
+            || !self.request_allows_copy_spec(request, spec)
+        {
+            return 0;
+        }
+        let Some(copy) = request.copy_state.as_ref() else {
+            return 0;
+        };
+        if !copy.ready_for(spec.copy_only) {
+            return 0;
+        }
+        let limit = self
+            .speculative_tokens(request, max_drafts.saturating_add(1))
+            .saturating_sub(1);
+        copy.window_len_for(limit, spec.copy_only)
+    }
+
+    pub(super) fn request_wants_copy_drain(&self, request: &LiveRequest) -> bool {
+        if request.phase != RequestPhase::Decode
+            || request.pending == 0
+            || self.copy_graphs.is_empty()
+            || request.copy_disabled
+            || request.grammar_constrained
+            || request.prompt_logprobs
+        {
+            return false;
+        }
+        let Some(copy) = request.copy_state.as_ref() else {
+            return false;
+        };
+        if request.max_new_tokens.saturating_sub(request.generated_tokens) as usize <= 1
+            || self
+                .limits
+                .max_sequence_tokens
+                .saturating_sub(request.consumed_tokens as usize)
+                <= 1
+        {
+            return false;
+        }
+        let spec_bin = cost::spec_context_bin_for_pos(request.scheduled_consumed);
+        let mut best_neural_rate = 0.0f64;
+        if !self.speculative_widths.is_empty() {
+            self.costs.with_ordinary_packed_shapes_for_bin(spec_bin, |shapes| {
+                for shape in shapes {
+                    if shape.batch <= self.limits.request_slots
+                        && self.speculative_widths_for(shape.batch).contains(&shape.width)
+                        && self.speculative_allows_request(request, shape.batch, shape.width)
+                    {
+                        let nanos = shape.nanos;
+                        if nanos == 0 {
+                            continue;
+                        }
+                        let max_tokens = self.speculative_tokens(
+                            request,
+                            shape
+                                .width
+                                .min(shape.drafts.saturating_add(1))
+                                .min(shape.tokens),
+                        );
+                        let expected =
+                            self.expected_speculative_tokens(request, shape.batch, max_tokens);
+                        best_neural_rate = best_neural_rate.max(expected / (nanos as f64));
+                    }
+                }
+            });
+        }
+        if best_neural_rate == 0.0 {
+            for b in 1..=self.limits.request_slots {
+                if let Some(nanos) = self.costs.duration(GraphKind::Decode, b, 1)
+                    && nanos > 0
+                {
+                    best_neural_rate = best_neural_rate.max(1.0 / (nanos as f64));
+                }
+            }
+        }
+        if best_neural_rate <= 0.0 {
+            return false;
+        }
+        for spec in &self.copy_graphs {
+            if !self.request_allows_copy_spec(request, *spec) {
+                continue;
+            }
+            let (kind, batch, drafts_geo, width, packed, prefill) = spec.geometry;
+            let max_drafts = spec.effective_max_drafts();
+            let limit = self
+                .speculative_tokens(request, max_drafts.saturating_add(1))
+                .saturating_sub(1);
+            let drafts = copy.window_len_for(limit, spec.copy_only);
+            if drafts == 0 {
+                continue;
+            }
+            let copy_expected = copy.expected_tokens(drafts);
+            match kind {
+                GraphKind::Speculative => {
+                    if batch > self.limits.request_slots
+                        || !self.speculative_widths_for(batch).contains(&width)
+                        || !self.speculative_allows_request(request, batch, width)
+                    {
+                        continue;
+                    }
+                    if spec.copy_only && (1 + drafts > width || 1 + drafts > packed) {
+                        continue;
+                    }
+                    let copy_key = cost::Key::new(
+                        GraphKind::Speculative,
+                        batch,
+                        drafts_geo,
+                        width,
+                        packed,
+                        0,
+                    );
+                    let Some(copy_ns) = self
+                        .costs
+                        .duration_for_spec_bin(copy_key, spec_bin)
+                    else {
+                        continue;
+                    };
+                    if copy_ns == 0 {
+                        if spec.copy_only {
+                            // Two-frame neural pipelining keeps `request.pending > 0`, so an
+                            // unmeasured copy-only graph cannot become selectable for
+                            // `PlanOrigin::Discovery` measurement. Draining once exposes it to
+                            // discovery; after `copy_ns > 0`, the rate check below keeps later
+                            // drains strictly cost-grounded against `best_neural_rate`.
+                            return true;
+                        }
+                        continue;
+                    }
+                    let neural_expected = self.expected_speculative_tokens(
+                        request,
+                        batch,
+                        self.speculative_tokens(
+                            request,
+                            width.min(drafts_geo.saturating_add(1)),
+                        ),
+                    );
+                    if (copy_expected / (copy_ns as f64)) > best_neural_rate
+                        && (spec.copy_only || copy_expected > neural_expected)
+                    {
+                        return true;
+                    }
+                }
+                GraphKind::Mixed => {
+                    if batch > self.limits.request_slots
+                        || self.speculative_widths.is_empty()
+                        || !self.mixed_catalog.contains(&(batch, width, prefill))
+                        || !self.mixed_allows_request(request, batch, width, prefill)
+                    {
+                        continue;
+                    }
+                    let Some(Some(predictor)) = self.costs.mixed_entry(batch, width, prefill)
+                    else {
+                        continue;
+                    };
+                    let copy_ns = predictor.predict(0, request.scheduled_consumed);
+                    if copy_ns == 0 {
+                        continue;
+                    }
+                    let neural_expected = self.expected_speculative_tokens(
+                        request,
+                        batch,
+                        self.speculative_tokens(request, width),
+                    );
+                    if (copy_expected / (copy_ns as f64)) > best_neural_rate
+                        && (spec.copy_only || copy_expected > neural_expected)
+                    {
+                        return true;
+                    }
+                }
+                _ => continue,
+            }
+        }
+        false
     }
 
     pub fn graph_durations(&mut self, graphs: &[crate::execution::GraphDescriptor]) -> Result<()> {
@@ -1532,10 +2069,11 @@ impl RequestScheduler {
         self.costs = cost::ActionCosts::prepared(graphs, self.capabilities.completion_token_capacity)?;
         self.costs
             .advance_to(self.now_ns, self.policy.estimate_ttl_ns);
+        self.apply_copy_only_cost_keys();
         // Each graph contributes at most one candidate per request slot.
         self.candidates = std::cell::RefCell::new(Vec::with_capacity(self.costs.len() * REQUEST_LANES));
         if !self.speculative_widths.is_empty() && self.speculative_catalog.is_empty() {
-            self.refresh_speculative_catalog();
+            self.refresh_speculative_catalog()?;
         }
         Ok(())
     }
@@ -1699,6 +2237,7 @@ impl RequestScheduler {
         plan.requires_feedback
             || kind_requires_feedback
             || self.has_completion_inputs(geometry)
+            || self.is_copy_only_graph(geometry)
             || plan.lanes.iter().any(|lane| {
                 self.request(lane.request)
                     .is_ok_and(|request| self.requires_sync_grammar(request, geometry))
@@ -1754,6 +2293,25 @@ impl RequestScheduler {
                     .iter()
                     .any(|&(kind, b, _, w, _, p)| {
                         kind == GraphKind::Mixed && b == batch && w == width && p == prefill
+                    }))
+    }
+
+    pub(super) fn speculative_allows_request(
+        &self,
+        request: &LiveRequest,
+        batch: usize,
+        width: usize,
+    ) -> bool {
+        !request.async_grammar
+            || (request.grammar_constrained
+                && self
+                    .capabilities
+                    .async_grammar_graphs
+                    .iter()
+                    .any(|&(kind, b, _, w, _, _)| {
+                        matches!(kind, GraphKind::Speculative | GraphKind::Mixed)
+                            && b == batch
+                            && w >= width
                     }))
     }
 
@@ -3301,6 +3859,7 @@ impl RequestScheduler {
             }
         }
         let message_boundaries = spec.message_boundaries;
+        let copy_disabled = spec.grammar_constrained || spec.prompt_logprobs;
         self.slots[slot].generation = generation;
         self.slots[slot].request = Some(LiveRequest {
             image_slot: None,
@@ -3335,6 +3894,10 @@ impl RequestScheduler {
             cache_write_policy: spec.cache_write_policy,
             prompt_logprobs: spec.prompt_logprobs,
             prefill_only: spec.prefill_only,
+            copy_state: None,
+            copy_disabled,
+            copy_configured: false,
+            copy_stochastic: false,
             execution_limit: execution_limit as u64,
             error_code: None,
             history,
@@ -4430,6 +4993,16 @@ impl RequestScheduler {
                 .ok_or("consumed token overflow")?;
             needed.push((lane.request, pages, next_consumed_ceiling));
         }
+        let copy_only_step = self.is_copy_only_graph(step.geometry());
+        let mut copy_offered = [0u16; REQUEST_LANES];
+        if !plan.origin.is_acceptance() {
+            for (row, lane) in step.lanes.iter().enumerate() {
+                if step.lane_kind(row) == GraphKind::Speculative {
+                    copy_offered[lane.request.slot as usize] =
+                        self.copy_proposal_len(step, lane).min(u16::MAX as usize) as u16;
+                }
+            }
+        }
         let expected_lengths = (step.kind == GraphKind::Speculative && self.gpu_prefix_allocation(step.batch_capacity,
             step.draft_tokens, step.token_capacity, step.packed_token_capacity)).then(|| {
             let mask = step.lanes.iter().fold(0, |mask, lane| mask | 1 << lane.request.slot);
@@ -4438,11 +5011,19 @@ impl RequestScheduler {
         let expected_tokens = std::array::from_fn(|slot| step.lanes.iter().enumerate()
             .find(|(_, lane)| lane.request.slot as usize == slot).map_or(0.0, |(row, lane)| {
                 if step.lane_kind(row) == GraphKind::Speculative {
-                    self.expected_speculative_tokens(
-                        self.request(lane.request).unwrap(),
-                        step.batch_capacity,
-                        expected_lengths.as_ref().map_or(lane.tokens, |lengths| lengths[slot]),
-                    )
+                    if copy_only_step {
+                        self.request(lane.request).ok()
+                            .and_then(|request| request.copy_state.as_ref())
+                            .map_or(1.0, |copy| {
+                                copy.expected_tokens(usize::from(copy_offered[slot]))
+                            })
+                    } else {
+                        self.expected_speculative_tokens(
+                            self.request(lane.request).unwrap(),
+                            step.batch_capacity,
+                            expected_lengths.as_ref().map_or(lane.tokens, |lengths| lengths[slot]),
+                        )
+                    }
                 } else if matches!(step.lane_kind(row), GraphKind::Decode | GraphKind::Resume) { 1.0 }
                 else if step.lane_kind(row).is_prefill() { lane.tokens as f64 } else { 0.0 }
             }));
@@ -4507,6 +5088,7 @@ impl RequestScheduler {
                 payload: SubmissionPayload::Text(TextSubmission {
                     step: ScheduledStep { requires_feedback: feedback, ..step.clone() },
                     expected_tokens,
+                    copy_offered,
                     origin,
                     timing: submitted_timing,
                     cold_seed_prefill,
@@ -4771,6 +5353,13 @@ impl RequestScheduler {
         let SubmissionPayload::Text(submission) = removed.payload else {
             unreachable!("validated text submission");
         };
+        let copy_only_step = self.is_copy_only_graph(submission.step.geometry());
+        let has_stochastic_exact = self
+            .copy_graphs
+            .iter()
+            .any(|spec| spec.stochastic_copy_exact);
+        let copy_offered = submission.copy_offered;
+        let mut effective_copy_offered = [0u16; REQUEST_LANES];
         self.refresh.complete(submission.origin, timing);
         self.observe_execution(&submission.step, timing);
         if submission.cold_seed_prefill
@@ -4782,6 +5371,11 @@ impl RequestScheduler {
         let now_ns = self.now_ns;
         // One population update per round: this path for host estimates, `observe_packed_forecasts` for GPU confidence.
         let gpu_confidence = self.gpu_confidence();
+        let max_copy_width = self.max_copy_draft_tokens().max(1);
+        let vocabulary = self.capabilities.vocabulary;
+        let mut copy_stats = self.copy_stats;
+        #[cfg(test)]
+        let mut lazy_copy_builds = 0u64;
         let host_population = !gpu_confidence;
         let collect_calibration = confidence.is_some() && gpu_confidence;
         let mut population = Vec::new();
@@ -4874,6 +5468,14 @@ impl RequestScheduler {
                     }
                     Err(_) => continue,
                 };
+            let lazy_copy_init = self.has_copy_graphs()
+                && self.request(lane.request).is_ok_and(|request| {
+                    !request.copy_configured
+                        && !request.copy_disabled
+                        && !request.grammar_constrained
+                        && !request.prompt_logprobs
+                        && (!request.copy_stochastic || has_stochastic_exact)
+                });
             let request = self.request_mut(lane.request).unwrap();
             request.pending -= 1;
             if record.status == 3 {
@@ -4881,34 +5483,50 @@ impl RequestScheduler {
             }
             if matches!(kind, GraphKind::Speculative) && request.error_code.is_none() {
                 let vector = record.vector.as_ref().unwrap();
-                let offered = vector.offered_drafts as usize;
-                let survival = survival.map(|rows| rows[lane.request.slot as usize].as_slice());
-                request.acceptance.observe(
-                    record.generated_tokens as u32,
-                    offered,
-                    vector.accepted_drafts as usize,
-                    vector.emitted_count > vector.accepted_drafts,
-                    survival,
-                );
-                // The population and GPU confidence calibration learn from the exact
-                // offered, determined prefix outcomes that update the request's profile.
-                if host_population || collect_calibration {
-                    let mut row_population = Vec::new();
-                    for (depth, realized) in speculation::observed_prefixes(
+                let lane_copy_offered = usize::from(copy_offered[lane.request.slot as usize]);
+                let (effective_offered, accepted) = device_copy_counts(vector, lane_copy_offered);
+                if effective_offered > 0 {
+                    effective_copy_offered[lane.request.slot as usize] =
+                        u16::try_from(effective_offered).unwrap_or(u16::MAX);
+                    if let Some(copy) = request.copy_state.as_mut() {
+                        copy.copied(effective_offered, accepted, max_copy_width);
+                    }
+                    copy_stats.steps += 1;
+                    copy_stats.offered_drafts += effective_offered as u64;
+                    copy_stats.accepted_drafts += accepted as u64;
+                    if accepted >= effective_offered {
+                        copy_stats.full_accepts += 1;
+                    }
+                } else if !copy_only_step {
+                    let offered = vector.offered_drafts as usize;
+                    let survival = survival.map(|rows| rows[lane.request.slot as usize].as_slice());
+                    request.acceptance.observe(
+                        record.generated_tokens as u32,
                         offered,
                         vector.accepted_drafts as usize,
                         vector.emitted_count > vector.accepted_drafts,
                         survival,
-                    ) {
-                        if host_population {
-                            row_population.push((depth, realized));
+                    );
+                    // The population and GPU confidence calibration learn from the exact
+                    // offered, determined prefix outcomes that update the request's profile.
+                    if host_population || collect_calibration {
+                        let mut row_population = Vec::new();
+                        for (depth, realized) in speculation::observed_prefixes(
+                            offered,
+                            vector.accepted_drafts as usize,
+                            vector.emitted_count > vector.accepted_drafts,
+                            survival,
+                        ) {
+                            if host_population {
+                                row_population.push((depth, realized));
+                            }
+                            if collect_calibration {
+                                calibration.push((row, depth, realized));
+                            }
                         }
-                        if collect_calibration {
-                            calibration.push((row, depth, realized));
+                        if !row_population.is_empty() {
+                            population.push(row_population);
                         }
-                    }
-                    if !row_population.is_empty() {
-                        population.push(row_population);
                     }
                 }
             }
@@ -4924,12 +5542,30 @@ impl RequestScheduler {
                 if record.generated_tokens > request.generated_tokens as i64 {
                     request.accounting.pending_publication_fence = Some(fence);
                     let count = (record.generated_tokens - request.generated_tokens as i64) as usize;
+                    if lazy_copy_init {
+                        let copy_state = copy_draft::CopyState::new(
+                            &request.tokens,
+                            &[],
+                            &[],
+                            vocabulary,
+                            copy_draft::CopyConfig::default(),
+                        );
+                        request.copy_state = Some(copy_state);
+                        request.copy_configured = true;
+                        #[cfg(test)]
+                        {
+                            lazy_copy_builds += 1;
+                        }
+                    }
                     for index in 0..count {
                         let token = record
                             .vector
                             .as_ref()
                             .map_or(record.token_id, |v| v.tokens[index])
                             as u32;
+                        if let Some(copy) = request.copy_state.as_mut() {
+                            copy.feed(token as i32);
+                        }
                         request.history.append(&[token], &[])?;
                         request.tokens.push(token);
                         request.generated_tokens += 1;
@@ -4998,11 +5634,24 @@ impl RequestScheduler {
                 request.scheduled_consumed = request.consumed_tokens;
             }
         }
+        #[cfg(test)]
+        {
+            self.copy_index_builds += lazy_copy_builds;
+        }
+        self.copy_stats = copy_stats;
         for row_population in population {
             self.forecasts.observe_population_row(&row_population);
         }
         if let Some(confidence) = confidence {
-            self.observe_packed_forecasts(&step, records, confidence, &calibration);
+            if !copy_only_step {
+                self.observe_packed_forecasts(
+                    &step,
+                    records,
+                    confidence,
+                    &calibration,
+                    &effective_copy_offered,
+                );
+            }
         }
         for lane in &step.lanes {
             let pending = self.pending_token_ceiling(lane.request) as u64;

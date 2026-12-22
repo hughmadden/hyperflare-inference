@@ -3290,7 +3290,7 @@ mod tests {
                 tuned_bindings: Vec::new(),
                 output_bindings: readbacks,
             });
-            config.contract.graphs.push(GraphContract {
+            config.contract.graphs.push(GraphContract { copy_proposals: None,
                 graph: name.into(),
                 kind: op,
                 inputs,
@@ -3878,6 +3878,7 @@ mod tests {
         // Submit 2 text requests and 2 diffusion requests concurrently (4 > max_active = 2).
         let make_text_prompt = |seed: u64| Prompt {
             tokens: vec![b'h' as u32, b'i' as u32, 128],
+            prediction_tokens: Vec::new(),
             message_boundaries: Vec::new(),
             data: PromptData::default(),
             conditioned_inputs: Vec::new(),
@@ -4484,7 +4485,7 @@ mod tests {
             tuned_bindings: Vec::new(),
             output_bindings: Vec::new(),
         });
-        config.contract.graphs.push(GraphContract {
+        config.contract.graphs.push(GraphContract { copy_proposals: None,
             graph: "vision_64".into(),
             kind: GraphOperation::Vision,
             inputs: vision_inputs,
@@ -5099,7 +5100,7 @@ mod tests {
             tuned_bindings: Vec::new(),
             output_bindings: Vec::new(),
         });
-        config.contract.graphs.push(GraphContract {
+        config.contract.graphs.push(GraphContract { copy_proposals: None,
             graph: "vision_64".into(),
             kind: GraphOperation::Vision,
             inputs: vision_inputs,
@@ -5157,7 +5158,7 @@ mod tests {
                 rank_zero_only: true,
             }],
         });
-        config.contract.graphs.push(GraphContract {
+        config.contract.graphs.push(GraphContract { copy_proposals: None,
             graph: "diffusion_decode_32x16".into(),
             kind: GraphOperation::DiffusionDecode,
             inputs: decode_32x16_inputs,

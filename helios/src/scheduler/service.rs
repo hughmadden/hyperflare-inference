@@ -97,6 +97,70 @@ impl ServiceAccounting {
     }
 }
 
+fn accumulate_packed_delivery_shape(
+    shape: &cost::PackedRoundShape,
+    eligible_lanes: &[(usize, usize); REQUEST_LANES],
+    sorted_lengths: &mut [usize; REQUEST_LANES],
+    n: usize,
+    total_tokens: usize,
+    best: &mut [(f64, f64); REQUEST_LANES],
+    consider_decode: &mut impl FnMut(u64, usize),
+) {
+    if n == 0 || shape.nanos == 0 {
+        return;
+    }
+    let ns = shape.nanos;
+    let update_slot = |best: &mut [(f64, f64); REQUEST_LANES],
+                       slot: usize,
+                       nanos: u64,
+                       served: usize| {
+        if nanos == 0 || served == 0 {
+            return;
+        }
+        let served = served as f64;
+        let cost = nanos as f64 / 1e6 / served;
+        if cost < best[slot].0 || (cost == best[slot].0 && served > best[slot].1) {
+            best[slot] = (cost, served);
+        }
+    };
+    if total_tokens <= shape.tokens {
+        let served = shape.batch.min(n);
+        consider_decode(ns, served);
+        for &(slot, _) in &eligible_lanes[..n] {
+            update_slot(best, slot, ns, served);
+        }
+    } else {
+        let lengths = &mut sorted_lengths[..n];
+        lengths.sort_unstable();
+        let (mut max_served, mut used) = (0usize, 0usize);
+        for &length in lengths.iter() {
+            if max_served < shape.batch && used + length <= shape.tokens {
+                used += length;
+                max_served += 1;
+            } else {
+                break;
+            }
+        }
+        consider_decode(ns, max_served);
+        for &(slot, lane_len) in &eligible_lanes[..n] {
+            let (mut served, mut used, mut skipped_self) = (1usize, lane_len, false);
+            for &length in lengths.iter() {
+                if !skipped_self && length == lane_len {
+                    skipped_self = true;
+                    continue;
+                }
+                if served < shape.batch && used + length <= shape.tokens {
+                    used += length;
+                    served += 1;
+                } else {
+                    break;
+                }
+            }
+            update_slot(best, slot, ns, served);
+        }
+    }
+}
+
 impl RequestScheduler {
     pub(super) fn delivery_references(
         &self,
@@ -191,68 +255,36 @@ impl RequestScheduler {
             if matches!(kind, GraphKind::Speculative) {
                 let spec_bin = self.active_spec_bin_for_mask(mask);
                 if self.speculative_fixed_width.is_some() {
-                    let mut eligible_lanes = [(0usize, 0usize); REQUEST_LANES];
-                    let mut sorted_lengths = [0usize; REQUEST_LANES];
-                    for shape in self.costs.packed_round_shapes_for_bin(spec_bin) {
-                        if shape.nanos == 0 {
-                            continue;
-                        }
-                        let ns = shape.nanos;
-                        let mut n = 0usize;
-                        let mut total_tokens = 0usize;
-                        for slot in policy::bits(mask) {
-                            let length = self.speculative_tokens(
-                                self.slots[slot].request.as_ref().unwrap(),
-                                shape.width,
+                    self.costs.with_ordinary_packed_shapes_for_bin(spec_bin, |shapes| {
+                        let mut eligible_lanes = [(0usize, 0usize); REQUEST_LANES];
+                        let mut sorted_lengths = [0usize; REQUEST_LANES];
+                        for shape in shapes {
+                            if shape.nanos == 0 {
+                                continue;
+                            }
+                            let mut n = 0usize;
+                            let mut total_tokens = 0usize;
+                            for slot in policy::bits(mask) {
+                                let request = self.slots[slot].request.as_ref().unwrap();
+                                let length = self.speculative_tokens(request, shape.width);
+                                if shape.drafts + 1 >= length && shape.tokens >= length {
+                                    eligible_lanes[n] = (slot, length);
+                                    sorted_lengths[n] = length;
+                                    total_tokens += length;
+                                    n += 1;
+                                }
+                            }
+                            accumulate_packed_delivery_shape(
+                                shape,
+                                &eligible_lanes,
+                                &mut sorted_lengths,
+                                n,
+                                total_tokens,
+                                &mut best,
+                                &mut consider_decode,
                             );
-                            if shape.drafts + 1 >= length && shape.tokens >= length {
-                                eligible_lanes[n] = (slot, length);
-                                sorted_lengths[n] = length;
-                                total_tokens += length;
-                                n += 1;
-                            }
                         }
-                        if n == 0 {
-                            continue;
-                        }
-                        if total_tokens <= shape.tokens {
-                            let served = shape.batch.min(n);
-                            consider_decode(ns, served);
-                            for &(slot, _) in &eligible_lanes[..n] {
-                                update_slot(&mut best, slot, ns, served);
-                            }
-                        } else {
-                            let lengths = &mut sorted_lengths[..n];
-                            lengths.sort_unstable();
-                            let (mut max_served, mut used) = (0usize, 0usize);
-                            for &length in lengths.iter() {
-                                if max_served < shape.batch && used + length <= shape.tokens {
-                                    used += length;
-                                    max_served += 1;
-                                } else {
-                                    break;
-                                }
-                            }
-                            consider_decode(ns, max_served);
-                            for &(slot, lane_len) in &eligible_lanes[..n] {
-                                let (mut served, mut used, mut skipped_self) =
-                                    (1usize, lane_len, false);
-                                for &length in lengths.iter() {
-                                    if !skipped_self && length == lane_len {
-                                        skipped_self = true;
-                                        continue;
-                                    }
-                                    if served < shape.batch && used + length <= shape.tokens {
-                                        used += length;
-                                        served += 1;
-                                    } else {
-                                        break;
-                                    }
-                                }
-                                update_slot(&mut best, slot, ns, served);
-                            }
-                        }
-                    }
+                    });
                 } else {
                     for &(batch, ref widths) in &self.speculative_catalog {
                         for &width in widths {
@@ -264,6 +296,55 @@ impl RequestScheduler {
                             }
                         }
                     }
+                }
+                if !self.copy_graphs.is_empty() {
+                    self.costs.with_copy_only_packed_shapes_for_bin(spec_bin, |shapes| {
+                        let mut eligible_lanes = [(0usize, 0usize); REQUEST_LANES];
+                        let mut sorted_lengths = [0usize; REQUEST_LANES];
+                        for shape in shapes {
+                            if shape.nanos == 0
+                                || shape.batch > self.limits.request_slots
+                                || !self
+                                    .speculative_widths_for(shape.batch)
+                                    .contains(&shape.width)
+                            {
+                                continue;
+                            }
+                            let Some(spec) = self.copy_graph_spec((
+                                GraphKind::Speculative,
+                                shape.batch,
+                                shape.drafts,
+                                shape.width,
+                                shape.tokens,
+                                0,
+                            )) else {
+                                continue;
+                            };
+                            let mut n = 0usize;
+                            let mut total_tokens = 0usize;
+                            for slot in policy::bits(mask) {
+                                let request = self.slots[slot].request.as_ref().unwrap();
+                                let drafts = self.ready_copy_draft_count_for_spec(request, spec);
+                                if drafts == 0 || 1 + drafts > shape.tokens {
+                                    continue;
+                                }
+                                let length = 1 + drafts;
+                                eligible_lanes[n] = (slot, length);
+                                sorted_lengths[n] = length;
+                                total_tokens += length;
+                                n += 1;
+                            }
+                            accumulate_packed_delivery_shape(
+                                shape,
+                                &eligible_lanes,
+                                &mut sorted_lengths,
+                                n,
+                                total_tokens,
+                                &mut best,
+                                &mut consider_decode,
+                            );
+                        }
+                    });
                 }
             } else {
                 for &batch in self.costs.batches(kind) {
@@ -408,6 +489,43 @@ impl RequestScheduler {
                                 );
                             }
                         }
+                    }
+                    if !self.copy_graphs.is_empty()
+                        && request.copy_state.as_ref().is_some_and(|c| c.ready_for_wide())
+                    {
+                        let spec_bin = cost::spec_context_bin_for_pos(request.scheduled_consumed);
+                        self.costs.with_copy_only_packed_shapes_for_bin(spec_bin, |shapes| {
+                            for shape in shapes {
+                                if shape.nanos == 0
+                                    || shape.batch > self.limits.request_slots
+                                    || !self
+                                        .speculative_widths_for(shape.batch)
+                                        .contains(&shape.width)
+                                {
+                                    continue;
+                                }
+                                let Some(spec) = self.copy_graph_spec((
+                                    GraphKind::Speculative,
+                                    shape.batch,
+                                    shape.drafts,
+                                    shape.width,
+                                    shape.tokens,
+                                    0,
+                                )) else {
+                                    continue;
+                                };
+                                let drafts = self.ready_copy_draft_count_for_spec(request, spec);
+                                if drafts > 0 && 1 + drafts <= shape.tokens {
+                                    let expected = request
+                                        .copy_state
+                                        .as_ref()
+                                        .map_or(1.0, |copy| copy.expected_tokens(drafts));
+                                    let per_ms = 1e6 / shape.nanos as f64;
+                                    token_rate = token_rate.max(expected * per_ms);
+                                    delivery_rate = delivery_rate.max(per_ms);
+                                }
+                            }
+                        });
                     }
                 }
             }

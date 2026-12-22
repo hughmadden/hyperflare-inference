@@ -1998,7 +1998,7 @@ fn video_outputs_require_rank_zero_output_binding_and_bypass_host_readback_budge
     });
 
     let mut contract = crate::model::testing::metadata();
-    contract.graphs.push(GraphContract {
+    contract.graphs.push(GraphContract { copy_proposals: None,
         graph: "decode_video".into(),
         kind: GraphOperation::DiffusionDecode,
         inputs: vec![],
@@ -2233,7 +2233,7 @@ fn bind_audio_outputs_scopes_allows_audio_output_samples_strictly_to_ar_audio_gr
     m.graphs = vec![m.graphs[0].clone(), non_audio_ar, diffusion_audio, av_ar];
 
     let mut contract = crate::model::testing::metadata();
-    let mk_graph = |name: &str, kind: GraphOperation, outputs: Vec<OutputBinding>| GraphContract {
+    let mk_graph = |name: &str, kind: GraphOperation, outputs: Vec<OutputBinding>| GraphContract { copy_proposals: None,
         graph: name.into(),
         kind,
         inputs: vec![],

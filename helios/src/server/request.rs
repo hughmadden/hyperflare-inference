@@ -17,6 +17,21 @@ pub(super) mod clamps;
 
 use clamps::{SamplingClamps, SamplingParameter};
 
+pub const DEFAULT_PREDICTION_MAX_TOKENS: usize = 65_536;
+
+pub(crate) fn tokenize_prediction(frontend: &Frontend, text: &str, max_tokens: usize) -> Vec<u32> {
+    let Ok(mut tokens) = frontend.encode(text, false) else {
+        return Vec::new();
+    };
+    if tokens.len() > max_tokens {
+        tokens.truncate(max_tokens);
+    }
+    if tokens.capacity() > tokens.len() {
+        tokens = tokens.as_slice().to_vec();
+    }
+    tokens
+}
+
 pub struct PreparedRequest {
     pub prompt: Prompt,
     pub stream: bool,
@@ -341,6 +356,7 @@ fn prepare_inference_inner(
         (frontend.render_chat(&normalized, &options)?, String::new(), None)
     };
     let images = describe_images(&rendered.image_sources, processor, input_store)?;
+    let no_images = images.is_empty();
     let output = if raw.is_some() {
         None
     } else {
@@ -672,9 +688,28 @@ fn prepare_inference_inner(
     } else {
         clamped
     };
+    let copy_eligible = !no_output
+        && config.supports_copy_proposals()
+        && no_images
+        && rendered.image_sources.is_empty()
+        && conditioned_inputs.is_empty()
+        && data.audio_reference.is_none()
+        && grammar.is_none()
+        && tml_guard.is_none()
+        && opts.logprobs.is_none()
+        && opts.prompt_logprobs.is_none()
+        && (!sampling.is_stochastic() || config.supports_stochastic_copy_proposals());
+    let prediction_tokens = if copy_eligible
+        && let Some(prediction) = opts.prediction.as_deref()
+    {
+        tokenize_prediction(frontend, prediction, DEFAULT_PREDICTION_MAX_TOKENS)
+    } else {
+        Vec::new()
+    };
     Ok(PreparedInference {
         prompt: Prompt {
             tokens,
+            prediction_tokens,
             message_boundaries,
             data,
             conditioned_inputs,
@@ -1613,6 +1648,355 @@ mod tests {
                 "expected byte-limit error, got: {err}"
             );
         }
+    }
+
+    fn prediction_fixture() -> (
+        Frontend,
+        crate::grammar::GrammarCompiler,
+        ModelConfig,
+        crate::frontend::images::ImageProcessor,
+    ) {
+        use crate::frontend::images::{ImageLimits, ImageProcessor, ImageSettings};
+        use crate::model::contract::{ImageLayoutKind, ImageTokenLayout};
+        use sha2::{Digest, Sha256};
+        let mut tokenizer = crate::grammar::tests::byte_tokenizer();
+        tokenizer
+            .add_special_tokens(
+                ["<|media_pad|>", "<|media_begin|>", "<|media_content|>", "<|media_end|>"]
+                    .map(|text| tokenizers::AddedToken::from(text, true)),
+            )
+            .unwrap();
+        let bytes = tokenizer.to_string(false).unwrap();
+        let template = "{% for m in messages %}{{ m.role }}|{% if m.content is string %}{{ m.content }}{% else %}{% for block in m.content %}{% if block.type == \"image\" %}<|media_pad|>{% else %}{{ block.text }}{% endif %}{% endfor %}{% endif %}{% mark %}{% endfor %}";
+        static SERIAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "flare-request-prediction-{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let asset = |name: &str, bytes: &[u8]| {
+            let path = directory.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            crate::frontend::Asset {
+                range: None,
+                path,
+                sha256: format!("{:x}", Sha256::digest(bytes)),
+            }
+        };
+        let settings: crate::frontend::FrontendSettings = serde_json::from_value(
+            serde_json::json!({"tokenizer": {}, "eos_token_ids": [256]}),
+        )
+        .unwrap();
+        let frontend = Frontend::load_with_settings(
+            crate::frontend::FrontendAssets {
+                tokenizer: asset("tokenizer.json", bytes.as_bytes()),
+                tokens: Default::default(),
+                chat_template: Some(asset("chat.jinja", template.as_bytes())),
+            },
+            Default::default(),
+            &settings,
+        )
+        .unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+        let mut config =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        config.contract.vocabulary = frontend.tokenizer().get_vocab_size(true);
+        config.contract.input_vocabulary = config.contract.vocabulary;
+        config.eos_token_ids = vec![256];
+        config.limits.max_sequence_tokens = 4096;
+        config.contract.frontend.position_dimensions = 0;
+        config.contract.frontend.image_layout = Some(ImageLayoutKind::Moonvit);
+        config.contract.frontend.image_tokens = Some(ImageTokenLayout {
+            feature_token: frontend.encode("<|media_pad|>", false).unwrap()[0],
+            span: None,
+        });
+        config.contract.frontend.rejected_tokens.clear();
+        let processor = ImageProcessor::load(ImageSettings::Moonvit {}, ImageLimits::default()).unwrap();
+        let geometry = processor.geometry(64, 64).unwrap();
+        config.contract.vision = crate::model::VisionCapabilities {
+            feature_slots: 2,
+            features_per_request: geometry.tokens * 2,
+            max_images: 2,
+            patches_per_feature: 4,
+            patch_capacities: vec![geometry.patches],
+            patch_features: 0,
+        };
+        config.sampling_ranges.temperature = Some(SamplingRange {
+            min: 0.1,
+            max: 2.0,
+        });
+        config.sampling_ranges.top_k = Some(SamplingRange {
+            min: -1,
+            max: 100,
+        });
+        config
+            .contract
+            .graphs
+            .iter_mut()
+            .find(|graph| {
+                graph.kind == crate::model::contract::GraphOperation::Speculative
+                    && graph.graph == "Speculative-1-8"
+            })
+            .unwrap()
+            .copy_proposals = Some(crate::model::contract::CopyProposalCapability::default());
+        let compiler = crate::grammar::GrammarCompiler::new(
+            frontend.tokenizer(),
+            config.contract.vocabulary,
+            &config.eos_token_ids,
+            &[],
+        )
+        .unwrap();
+        (frontend, compiler, config, processor)
+    }
+
+    #[test]
+    fn prediction_tokenization_uses_raw_tokens_and_truncates() {
+        let (frontend, _compiler, _config, _processor) = prediction_fixture();
+        let encoded = frontend.encode("hello world", false).unwrap();
+        assert_eq!(
+            tokenize_prediction(&frontend, "hello world", DEFAULT_PREDICTION_MAX_TOKENS),
+            encoded
+        );
+        assert_eq!(tokenize_prediction(&frontend, "hello world", 3), encoded[..3]);
+        let long = "a".repeat(4 * 1024 * 1024);
+        assert!(frontend.encode(&long, false).unwrap().len() > DEFAULT_PREDICTION_MAX_TOKENS);
+        let truncated = tokenize_prediction(&frontend, &long, DEFAULT_PREDICTION_MAX_TOKENS);
+        assert_eq!(truncated.len(), DEFAULT_PREDICTION_MAX_TOKENS);
+        assert_eq!(truncated.capacity(), DEFAULT_PREDICTION_MAX_TOKENS);
+        let short = tokenize_prediction(&frontend, "hello world", DEFAULT_PREDICTION_MAX_TOKENS);
+        assert_eq!(short.capacity(), short.len());
+    }
+
+    #[test]
+    fn prediction_tokenization_compacts_capacity_and_skips_non_copy_cores() {
+        let (frontend, compiler, config, _processor) = prediction_fixture();
+        let long = "a".repeat(DEFAULT_PREDICTION_MAX_TOKENS + 100);
+        let encoded = frontend.encode(&long, false).unwrap();
+        assert!(encoded.len() > DEFAULT_PREDICTION_MAX_TOKENS);
+        let truncated = tokenize_prediction(&frontend, &long, DEFAULT_PREDICTION_MAX_TOKENS);
+        assert_eq!(truncated.len(), DEFAULT_PREDICTION_MAX_TOKENS);
+        assert_eq!(truncated.capacity(), DEFAULT_PREDICTION_MAX_TOKENS);
+        let decoded = crate::server::protocol::decode(
+            crate::server::protocol::Protocol::Chat,
+            serde_json::json!({
+                "max_tokens": 4,
+                "top_k": 1,
+                "prediction": {"type": "content", "content": "hello world"},
+                "messages": [{"role": "user", "content": "hello"}]
+            }),
+            false,
+        )
+        .unwrap();
+        let mut non_copy = config.clone();
+        for graph in &mut non_copy.contract.graphs {
+            graph.copy_proposals = None;
+        }
+        assert!(!non_copy.supports_copy_proposals());
+        let prepared = prepare_inference(
+            &frontend,
+            None,
+            &compiler,
+            &non_copy,
+            &decoded.request,
+            0,
+            false,
+        )
+        .unwrap();
+        assert!(prepared.prompt.prediction_tokens.is_empty());
+        let prepared = prepare_inference(
+            &frontend,
+            None,
+            &compiler,
+            &config,
+            &decoded.request,
+            0,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            prepared.prompt.prediction_tokens.capacity(),
+            prepared.prompt.prediction_tokens.len()
+        );
+        assert_eq!(
+            prepared.prompt.prediction_tokens,
+            tokenize_prediction(&frontend, "hello world", DEFAULT_PREDICTION_MAX_TOKENS)
+        );
+    }
+
+    #[test]
+    fn multimodal_requests_ignore_prediction_tokens() {
+        let (frontend, compiler, config, processor) = prediction_fixture();
+        let decoded = crate::server::protocol::decode(
+            crate::server::protocol::Protocol::Chat,
+            serde_json::json!({
+                "max_tokens": 4,
+                "top_k": 1,
+                "prediction": {"type": "content", "content": "hello world"},
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "describe"},
+                    {"type": "image_url", "image_url": {"url": png_data_url(64, 64)}}
+                ]}]
+            }),
+            false,
+        )
+        .unwrap();
+        let prepared = prepare_inference(
+            &frontend,
+            Some(&processor),
+            &compiler,
+            &config,
+            &decoded.request,
+            0,
+            false,
+        )
+        .unwrap();
+        assert!(!prepared.prompt.conditioned_inputs.is_empty());
+        assert!(prepared.prompt.prediction_tokens.is_empty());
+
+        let decoded = crate::server::protocol::decode(
+            crate::server::protocol::Protocol::Chat,
+            serde_json::json!({
+                "max_tokens": 4,
+                "top_k": 1,
+                "prediction": {"type": "content", "content": "hello world"},
+                "messages": [{"role": "user", "content": "hello"}]
+            }),
+            false,
+        )
+        .unwrap();
+        let prepared = prepare_inference(
+            &frontend,
+            Some(&processor),
+            &compiler,
+            &config,
+            &decoded.request,
+            0,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            prepared.prompt.prediction_tokens,
+            tokenize_prediction(&frontend, "hello world", DEFAULT_PREDICTION_MAX_TOKENS)
+        );
+        assert!(!prepared.prompt.prediction_tokens.is_empty());
+        let mut disabled = config.clone();
+        for graph in &mut disabled.contract.graphs {
+            graph.copy_proposals = None;
+        }
+        assert!(!disabled.supports_copy_proposals());
+        let prepared = prepare_inference(
+            &frontend,
+            Some(&processor),
+            &compiler,
+            &disabled,
+            &decoded.request,
+            0,
+            false,
+        )
+        .unwrap();
+        assert!(prepared.prompt.prediction_tokens.is_empty());
+    }
+
+    #[test]
+    fn prediction_tokenization_skips_ineligible_requests() {
+        let (frontend, compiler, config, _processor) = prediction_fixture();
+        let prepare = |config: &ModelConfig, body: Value| {
+            let decoded = crate::server::protocol::decode(
+                crate::server::protocol::Protocol::Chat,
+                body,
+                false,
+            )
+            .unwrap();
+            prepare_inference(&frontend, None, &compiler, config, &decoded.request, 0, false)
+                .unwrap()
+        };
+
+        let grammar = prepare(
+            &config,
+            serde_json::json!({
+                "max_tokens": 4,
+                "top_k": 1,
+                "response_format": {"type": "json_object"},
+                "prediction": {"type": "content", "content": "hello world"},
+                "messages": [{"role": "user", "content": "hello"}]
+            }),
+        );
+        assert!(!grammar.prompt.sampling.is_stochastic());
+        assert!(grammar.prompt.grammar.is_some());
+        assert!(grammar.prompt.prediction_tokens.is_empty());
+
+        let mut with_logprobs = config.clone();
+        with_logprobs.max_top_logprobs = 5;
+        let logprobs = prepare(
+            &with_logprobs,
+            serde_json::json!({
+                "max_tokens": 4,
+                "top_k": 1,
+                "logprobs": true,
+                "prediction": {"type": "content", "content": "hello world"},
+                "messages": [{"role": "user", "content": "hello"}]
+            }),
+        );
+        assert!(!logprobs.prompt.sampling.is_stochastic());
+        assert!(logprobs.prompt.logprobs);
+        assert!(logprobs.prompt.prediction_tokens.is_empty());
+
+        let mut with_prompt_logprobs = config.clone();
+        with_prompt_logprobs.max_top_logprobs = 5;
+        let mut scored = with_prompt_logprobs
+            .contract
+            .graphs
+            .iter()
+            .find(|graph| graph.kind == crate::model::contract::GraphOperation::Prefill)
+            .unwrap()
+            .clone();
+        scored.graph = "ScoredPrefill-test".into();
+        scored.kind = crate::model::contract::GraphOperation::ScoredPrefill;
+        with_prompt_logprobs.contract.graphs.push(scored);
+        let prompt_logprobs = prepare(
+            &with_prompt_logprobs,
+            serde_json::json!({
+                "max_tokens": 4,
+                "top_k": 1,
+                "prompt_logprobs": 1,
+                "prediction": {"type": "content", "content": "hello world"},
+                "messages": [{"role": "user", "content": "hello"}]
+            }),
+        );
+        assert!(!prompt_logprobs.prompt.sampling.is_stochastic());
+        assert!(prompt_logprobs.prompt.prompt_logprobs);
+        assert!(prompt_logprobs.prompt.prediction_tokens.is_empty());
+
+        let stochastic_body = serde_json::json!({
+            "max_tokens": 4,
+            "temperature": 0.7,
+            "top_k": -1,
+            "prediction": {"type": "content", "content": "hello world"},
+            "messages": [{"role": "user", "content": "hello"}]
+        });
+        assert!(!config.supports_stochastic_copy_proposals());
+        let ineligible = prepare(&config, stochastic_body.clone());
+        assert!(ineligible.prompt.sampling.is_stochastic());
+        assert!(ineligible.prompt.prediction_tokens.is_empty());
+
+        let mut stochastic = config.clone();
+        for graph in &mut stochastic.contract.graphs {
+            if graph.copy_proposals.is_some() {
+                graph.copy_proposals = Some(crate::model::contract::CopyProposalCapability {
+                    stochastic_exact: true,
+                    ..Default::default()
+                });
+            }
+        }
+        assert!(stochastic.supports_stochastic_copy_proposals());
+        let eligible = prepare(&stochastic, stochastic_body);
+        assert!(eligible.prompt.sampling.is_stochastic());
+        assert_eq!(
+            eligible.prompt.prediction_tokens,
+            tokenize_prediction(&frontend, "hello world", DEFAULT_PREDICTION_MAX_TOKENS)
+        );
+        assert!(!eligible.prompt.prediction_tokens.is_empty());
     }
 }
 

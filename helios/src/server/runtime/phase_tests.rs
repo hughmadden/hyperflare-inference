@@ -226,6 +226,7 @@ impl Fixture {
     fn prompt_for(tokens: Vec<u32>, limit: u32, data: PromptData) -> Prompt {
         Prompt {
             tokens,
+            prediction_tokens: vec![],
             message_boundaries: vec![],
             data,
             conditioned_inputs: vec![],
@@ -7533,7 +7534,7 @@ fn worker_restores_conditioned_windows_with_fresh_generation_and_unchanged_sampl
         });
         manifest.input_frame_bytes += 16;
     }
-    fixture.config.contract.graphs.push(GraphContract { tuned_bindings: vec![],
+    fixture.config.contract.graphs.push(GraphContract { copy_proposals: None, tuned_bindings: vec![],
         graph: "Vision-1-256".into(),
         kind: GraphOperation::Vision,
         inputs: semantic,
@@ -9661,7 +9662,7 @@ fn async_grammar_rekeys_controller_slot_on_conditioned_window_resume() {
         });
         manifest.input_frame_bytes += 16;
     }
-    fixture.config.contract.graphs.push(GraphContract {
+    fixture.config.contract.graphs.push(GraphContract { copy_proposals: None,
         tuned_bindings: vec![],
         graph: "Vision-1-256".into(),
         kind: GraphOperation::Vision,
@@ -21401,6 +21402,7 @@ async fn prefill_anchor_completes_with_finish_reason_stop_zero_output_and_full_p
     let tokens: Vec<u32> = (1..=64).collect();
     let make_prompt = |max_new: u32| Prompt {
         tokens: tokens.clone(),
+        prediction_tokens: Vec::new(),
         message_boundaries: vec![32],
         data: PromptData {
             positions: (0..tokens.len()).map(|i| [i as i64; 3]).collect(),
@@ -21805,4 +21807,272 @@ fn handle_sleep_flushes_pending_publications_and_deferred_stores_before_unmappin
     assert_eq!(report.level, 1);
     assert_eq!(flushed_keys.lock().unwrap().len(), 2);
     assert!(worker.scheduler.prefix_cache_empty());
+}
+
+fn completion_from_prediction(
+    worker: &Worker<'_>,
+    step: &ScheduledStep,
+    sequence: u64,
+    prediction: &[u32],
+) -> FrameCompletion {
+    let mut records = vec![CompletionRecord::default(); 4];
+    for (row, lane) in step.lanes.iter().enumerate() {
+        let live = worker.scheduler.request(lane.request).unwrap();
+        let carried = worker
+            .active
+            .get(lane.request.slot as usize)
+            .and_then(Option::as_ref)
+            .map_or(0, |active| active.carried.generated_tokens);
+        let offset = (carried + live.generated_tokens) as usize;
+        let kind = step.lane_kind(row);
+        let generates = match kind {
+            GraphKind::Decode | GraphKind::Resume | GraphKind::Speculative => true,
+            GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill => {
+                lane.start_position + lane.tokens as u64 == live.prompt_tokens as u64
+            }
+            _ => false,
+        };
+        let token = generates
+            .then(|| prediction.get(offset).copied())
+            .flatten();
+        let record = &mut records[lane.request.slot as usize];
+        record.generation = lane.request.generation as i64;
+        record.submission_sequence = sequence as i64;
+        record.status = 1;
+        if kind == GraphKind::Speculative {
+            let remaining = worker
+                .active
+                .get(lane.request.slot as usize)
+                .and_then(Option::as_ref)
+                .map_or(lane.tokens, |active| {
+                    active
+                        .incoming
+                        .prompt
+                        .max_new_tokens
+                        .saturating_sub(live.generated_tokens) as usize
+                });
+            let mut emitted = i64::from(token.is_some());
+            let mut accepted_drafts = 0i64;
+            let mut copy_offered_mask = 0i64;
+            let mut vector_tokens = vec![-1i64; 16];
+            if emitted > 0 && let Some(proposal) = worker.scheduler.copy_proposal(step, lane) {
+                let offered_drafts = lane.tokens.saturating_sub(1);
+                let k = proposal.tokens.len().min(offered_drafts);
+                copy_offered_mask = if k == 0 {
+                    0
+                } else if k >= 63 {
+                    i64::MAX
+                } else {
+                    (1i64 << k) - 1
+                };
+                let matches_prediction = k > 0
+                    && remaining > 0
+                    && prediction.get(offset + k).is_some()
+                    && proposal.tokens.iter().enumerate().all(|(index, &copied)| {
+                        prediction.get(offset + index).copied() == Some(copied as u32)
+                    });
+                if matches_prediction {
+                    let accepted = k.min(remaining.saturating_sub(1));
+                    for index in 0..=accepted {
+                        vector_tokens[index] = i64::from(prediction[offset + index]);
+                    }
+                    emitted = (accepted + 1) as i64;
+                    accepted_drafts = accepted as i64;
+                } else if let Some(token) = token {
+                    vector_tokens[0] = token as i64;
+                }
+            } else if let Some(token) = token {
+                vector_tokens[0] = token as i64;
+            }
+            record.consumed_tokens = live.consumed_tokens as i64 + emitted;
+            record.generated_tokens = live.generated_tokens as i64 + emitted;
+            record.token_id = if emitted == 0 {
+                -1
+            } else {
+                vector_tokens[emitted as usize - 1]
+            };
+            let offered_drafts = if emitted == 0 {
+                0
+            } else {
+                lane.tokens.saturating_sub(1) as i64
+            };
+            record.vector = Some(crate::execution::TokenVector {
+                emitted_count: emitted,
+                offered_drafts,
+                accepted_drafts,
+                copy_offered_mask,
+                model_reserved: -1,
+                draft_cache_consumed: live.consumed_tokens as i64 + emitted - 1,
+                verification_width: step.token_capacity as i64,
+                tokens: vector_tokens,
+            });
+        } else {
+            record.consumed_tokens = (lane.start_position + lane.tokens as u64) as i64;
+            record.generated_tokens = live.generated_tokens as i64 + i64::from(token.is_some());
+            record.token_id = token.map_or(-1, |value| value as i64);
+        }
+    }
+    FrameCompletion {
+        logprobs: None,
+        prompt_logprobs: None,
+        proposal_confidence: None,
+        speculative_survival: None,
+        outputs: Vec::new(),
+        video_outputs: Vec::new(),
+        fence: Fence(sequence),
+        graph_index: 0,
+        timing: Default::default(),
+        records: records.into(),
+    }
+}
+
+#[test]
+fn worker_preemption_preserves_prediction_tokens_and_resumes_copy_drafting() {
+    use crate::model::contract::{
+        CopyProposalCapability, GraphOperation, InputIndexing, ValueSource,
+    };
+    let mut fixture = Fixture::new();
+    fixture.config.speculative_widths = vec![1, 8];
+    for graph in &mut fixture.config.contract.graphs {
+        if graph.kind == GraphOperation::Speculative
+            && graph
+                .graph
+                .rsplit('-')
+                .next()
+                .and_then(|width| width.parse::<usize>().ok())
+                .is_some_and(|width| width > 1)
+        {
+            graph.copy_proposals = Some(CopyProposalCapability {
+                copy_only: false,
+                stochastic_exact: true,
+            });
+            for (name, source) in [
+                ("copy_token_ids", ValueSource::CopyTokenIds),
+                ("copy_token_count", ValueSource::CopyTokenCount),
+                ("copy_expected_consumed", ValueSource::CopyConsumedTokens),
+                ("copy_generation", ValueSource::CopyGeneration),
+            ] {
+                graph.inputs.push(crate::model::testing::binding(
+                    name,
+                    source,
+                    InputIndexing::RequestRow,
+                    0,
+                    0,
+                ));
+            }
+        }
+    }
+    fixture.config.prepared_sequence_tokens = 4096;
+    fixture.config.limits.max_sequence_tokens = 4096;
+    fixture.config.limits.pages = 6;
+    fixture.config.limits.max_active = 2;
+    let page_tokens = crate::model::scheduler_capabilities(&fixture.config).page_tokens;
+    let budget = (page_tokens * 4) as u32;
+    let prediction: Vec<u32> = (0..512).map(|i| ((i % 4) + 1) as u32).collect();
+    let prompt_a: Vec<u32> = (0..60).map(|i| (i % 3) as u32).collect();
+    let prompt_b: Vec<u32> = (0..60).map(|i| ((i + 1) % 3) as u32).collect();
+    let (sender, receiver) = mpsc::channel();
+    let (mut first, mut first_generation) = fixture.incoming(prompt_a, budget);
+    first.prompt.prediction_tokens = prediction.clone();
+    let (mut second, mut second_generation) = fixture.incoming(prompt_b, budget);
+    second.prompt.prediction_tokens = prediction.clone();
+    sender
+        .send(WorkerMessage::Text(vec![first, second]))
+        .unwrap();
+    let manifest = crate::model::testing::manifest(&fixture.config);
+    let copy_graphs = crate::model::copy_graphs_with_manifest(&fixture.config, &manifest).unwrap();
+    let mut worker = fixture.worker(receiver);
+    worker
+        .scheduler
+        .enable_speculation(&fixture.config.speculative_widths)
+        .unwrap();
+    worker.scheduler.configure_copy_graphs(copy_graphs).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.active.iter().flatten().count(), 2);
+
+    let mut sequence = 0u64;
+    while worker.parked.is_empty() {
+        sequence += 1;
+        assert!(
+            sequence < page_tokens as u64 * 32,
+            "page pressure must preempt one request"
+        );
+        let step = worker
+            .plan()
+            .unwrap()
+            .0
+            .expect("page pressure must make progress");
+        worker.reserve_and_pack(&step, Fence(sequence)).unwrap();
+        let frame = completion_from_prediction(&worker, &step, sequence, &prediction);
+        worker.complete(step.kind, frame).unwrap();
+        worker.publish().unwrap();
+        let _ = budget_events(&mut first_generation);
+        let _ = budget_events(&mut second_generation);
+    }
+    assert!(worker.scheduler.stats().preemptions > 0);
+    let (parked_in, parked_state) = worker.parked.front().unwrap();
+    let generated = parked_state.carried.generated_tokens;
+    assert!(generated > 0);
+    assert_eq!(parked_in.prompt.prediction_tokens, prediction);
+    assert_eq!(parked_in.prompt.tokens.len(), 60 + generated as usize);
+    assert_eq!(
+        &parked_in.prompt.tokens[60..],
+        &prediction[..generated as usize]
+    );
+
+    let running = worker
+        .active
+        .iter()
+        .flatten()
+        .map(|active| active.request)
+        .collect::<Vec<_>>();
+    worker.retire(&running).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.parked.is_empty());
+    let readmitted = worker
+        .active
+        .iter()
+        .flatten()
+        .next()
+        .expect("parked request must be readmitted")
+        .request;
+    let mut saw_copy_proposal = false;
+    for _ in 0..64 {
+        let (Some(step), _) = worker.plan().unwrap() else {
+            panic!("readmitted request must make progress");
+        };
+        if step.kind == GraphKind::Speculative {
+            if let Some(lane) = step.lanes.iter().find(|lane| lane.request == readmitted)
+                && let Some(proposal) = worker.scheduler.copy_proposal(&step, lane)
+            {
+                assert!(!proposal.tokens.is_empty());
+                assert_eq!(proposal.generation, readmitted.generation);
+                assert_eq!(
+                    proposal.expected_consumed,
+                    worker.scheduler.request(readmitted).unwrap().consumed_tokens
+                );
+                sequence += 1;
+                worker.reserve_and_pack(&step, Fence(sequence)).unwrap();
+                let frame = completion_from_prediction(&worker, &step, sequence, &prediction);
+                worker.complete(step.kind, frame).unwrap();
+                worker.publish().unwrap();
+                let _ = budget_events(&mut first_generation);
+                let _ = budget_events(&mut second_generation);
+                assert!(worker.scheduler.copy_stats().steps > 0);
+                saw_copy_proposal = true;
+                break;
+            }
+        }
+        sequence += 1;
+        worker.reserve_and_pack(&step, Fence(sequence)).unwrap();
+        let frame = completion_from_prediction(&worker, &step, sequence, &prediction);
+        worker.complete(step.kind, frame).unwrap();
+        worker.publish().unwrap();
+        let _ = budget_events(&mut first_generation);
+        let _ = budget_events(&mut second_generation);
+    }
+    assert!(
+        saw_copy_proposal,
+        "readmission must resume active copy proposals after continuation extension"
+    );
 }

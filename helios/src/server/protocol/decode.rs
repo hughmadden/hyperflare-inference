@@ -46,6 +46,45 @@ fn reject(v: &Value, keys: &[&str]) -> Result<()> {
     }
     Ok(())
 }
+const PREDICTION_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+fn parse_prediction(value: Option<&Value>) -> Option<String> {
+    let value = value?;
+    if value.is_null() {
+        return None;
+    }
+    let object = value.as_object()?;
+    if object.get("type").and_then(Value::as_str) != Some("content") {
+        return None;
+    }
+    match object.get("content")? {
+        Value::String(text) => {
+            if !text.is_empty() && text.len() <= PREDICTION_MAX_BYTES {
+                Some(text.clone())
+            } else {
+                None
+            }
+        }
+        Value::Array(parts) => {
+            let mut joined = String::new();
+            let mut total_bytes = 0usize;
+            for part in parts {
+                let part = part.as_object()?;
+                if part.get("type").and_then(Value::as_str) != Some("text") {
+                    return None;
+                }
+                let text = part.get("text").and_then(Value::as_str)?;
+                total_bytes = total_bytes.saturating_add(text.len());
+                if total_bytes > PREDICTION_MAX_BYTES {
+                    return None;
+                }
+                joined.push_str(text);
+            }
+            if joined.is_empty() { None } else { Some(joined) }
+        }
+        _ => None,
+    }
+}
 fn core_parameter_map(value: &Value) -> Result<crate::model::CoreParameters> {
     let object = value
         .as_object()
@@ -943,10 +982,12 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
             "audio",
             "mcp_servers",
             "container",
-            "prediction",
             "max_tool_calls",
         ],
     )?;
+    if protocol != Protocol::Chat {
+        reject(&body, &["prediction"])?;
+    }
     if present(&body, "context_management") {
         let context = &body["context_management"];
         let preserve = protocol == Protocol::Messages
@@ -990,6 +1031,9 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
         }
     }
     let (mut options, text_format) = options(&body, protocol)?;
+    if protocol == Protocol::Chat {
+        options.prediction = parse_prediction(body.get("prediction"));
+    }
     if protocol == Protocol::Messages && !count && options.output_limit.is_none() {
         return Err("max_tokens is required".into());
     }
@@ -1817,7 +1861,7 @@ mod native_prompt_tests {
     #[test]
     fn prompt_only_completions_and_chat_zero_limit_follow_endpoint_rules() {
         let (frontend, compiler, mut config) = native(PromptEncoder::DeepseekV41);
-        config.contract.graphs.push(crate::model::contract::GraphContract { tuned_bindings: vec![],
+        config.contract.graphs.push(crate::model::contract::GraphContract { copy_proposals: None, tuned_bindings: vec![],
             graph: "score".into(), kind: crate::model::contract::GraphOperation::ScoredPrefill,
             inputs: vec![], state: vec![], state_rows_per_request: 1,
             draft_cursor: None, embedding_tables: vec![], pending_token: None, outputs: vec![],

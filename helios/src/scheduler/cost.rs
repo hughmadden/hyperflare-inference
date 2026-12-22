@@ -16,6 +16,8 @@ use crate::{
 thread_local! {
     /// Cost-table lookups on this thread, for tests that bound planning work.
     pub(super) static ENTRY_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Packed-shape clamp batches executed on this thread.
+    pub(super) static PACKED_SHAPE_CLAMPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(crate) fn observed_duration_ns(timing: ExecutionTiming) -> Option<u64> {
@@ -60,6 +62,24 @@ pub(super) struct Key {
 }
 
 impl Key {
+    pub fn new(
+        kind: GraphKind,
+        batch: usize,
+        drafts: usize,
+        tokens: usize,
+        packed: usize,
+        prefill: usize,
+    ) -> Self {
+        Self {
+            drafts,
+            kind,
+            batch,
+            tokens,
+            prefill,
+            packed,
+        }
+    }
+
     pub fn from_step(step: &ScheduledStep) -> Self {
         Self { drafts: step.draft_tokens, kind: step.kind, batch: step.batch_capacity, tokens: step.token_capacity,
             prefill: step.prefill_capacity(), packed: step.packed_token_capacity }
@@ -73,6 +93,31 @@ pub(super) struct PackedRoundShape {
     pub width: usize,
     pub tokens: usize,
     pub nanos: u64,
+}
+
+/// Clamps narrower packed capacities within one `(batch, drafts, width)` ladder to the
+/// shortest positive measured duration; unmeasured shapes remain zero.
+fn clamp_packed_round_shapes(shapes: &mut [PackedRoundShape]) {
+    let snapshot: Vec<u64> = shapes.iter().map(|shape| shape.nanos).collect();
+    for (index, &orig_nanos) in snapshot.iter().enumerate() {
+        if orig_nanos == 0 {
+            continue;
+        }
+        let mut clamped = orig_nanos;
+        for (other_index, &other_nanos) in snapshot.iter().enumerate() {
+            if index == other_index || other_nanos == 0 {
+                continue;
+            }
+            if shapes[index].batch == shapes[other_index].batch
+                && shapes[index].drafts == shapes[other_index].drafts
+                && shapes[index].width == shapes[other_index].width
+                && shapes[index].tokens <= shapes[other_index].tokens
+            {
+                clamped = clamped.min(other_nanos);
+            }
+        }
+        shapes[index].nanos = clamped;
+    }
 }
 
 const PREFILL_FILL_STRATA: usize = 4;
@@ -98,16 +143,19 @@ fn spec_context_bin(step: &ScheduledStep) -> usize {
     spec_context_bin_for_pos(max_pos)
 }
 
-/// Enforces monotonic non-decreasing durations per `(kind, batch)` ordered by
-/// `(tokens, packed, prefill, drafts)` via backward-min clamping across positive
+/// Enforces monotonic non-decreasing durations per `(kind, batch, copy-only class)`
+/// ordered by `(tokens, packed, prefill, drafts)` via backward-min clamping across positive
 /// (measured) entries satisfying the work dominance order (`a.tokens <= b.tokens &&
 /// a.packed <= b.packed && a.prefill <= b.prefill`). Unmeasured (`0`) entries stay `0`.
 #[cfg(any(test, all(feature = "server", feature = "runtime-core", target_os = "linux")))]
-fn enforce_monotonic_durations(items: &mut [(Key, u64)]) {
-    let mut groups: std::collections::HashMap<(GraphKind, usize), Vec<usize>> =
+fn enforce_monotonic_durations(items: &mut [(Key, u64)], copy_only_keys: &[Key]) {
+    let mut groups: std::collections::HashMap<(GraphKind, usize, bool), Vec<usize>> =
         std::collections::HashMap::new();
     for (idx, (key, _)) in items.iter().enumerate() {
-        groups.entry((key.kind, key.batch)).or_default().push(idx);
+        groups
+            .entry((key.kind, key.batch, copy_only_keys.contains(key)))
+            .or_default()
+            .push(idx);
     }
     for mut group in groups.into_values() {
         group.sort_unstable_by_key(|&idx| {
@@ -1089,6 +1137,18 @@ pub struct RetainedGraphCost {
 }
 
 #[derive(Default)]
+struct PackedShapesCache {
+    valid: bool,
+    revision: u64,
+    now_ns: u64,
+    ttl_ns: u64,
+    ordinary_shallow: Vec<PackedRoundShape>,
+    ordinary_deep: Vec<PackedRoundShape>,
+    copy_shallow: Vec<PackedRoundShape>,
+    copy_deep: Vec<PackedRoundShape>,
+}
+
+#[derive(Default)]
 pub(super) struct ActionCosts {
     entries: Vec<(Key, Estimate)>,
     index: std::collections::HashMap<Key, usize>,
@@ -1097,6 +1157,11 @@ pub(super) struct ActionCosts {
     /// so `mark_cold_siblings_stale` only scans peers in the same batch.
     spec_entries_by_batch: Vec<(usize, Vec<usize>)>,
     packed_round_durations: [Vec<Vec<Option<u64>>>; 2],
+    /// Cost keys of copy-only speculative graphs, sorted and deduplicated.
+    copy_only_keys: Vec<Key>,
+    /// Ordinary (non-copy-only) speculative graph presence indexed by `[batch][width]`.
+    ordinary_shape_present: Vec<Vec<bool>>,
+    packed_shapes_cache: std::cell::RefCell<PackedShapesCache>,
     /// True once any speculative entry carries a distinct deep-context (`bin == 1`) duration,
     /// allowing `refresh_packed_durations` to skip bin 1 on shallow-only workloads.
     has_deep_spec_costs: bool,
@@ -1127,6 +1192,36 @@ impl ActionCosts {
     #[cfg(all(feature = "server", feature = "runtime-core", target_os = "linux"))]
     pub fn cost_revision(&self) -> u64 {
         self.revision
+    }
+
+    pub fn set_copy_only_keys(&mut self, mut keys: Vec<Key>) {
+        keys.sort_unstable_by_key(|key| {
+            (
+                key.kind as u8,
+                key.batch,
+                key.drafts,
+                key.tokens,
+                key.prefill,
+                key.packed,
+            )
+        });
+        keys.dedup();
+        self.copy_only_keys = keys;
+        self.revision = self.revision.wrapping_add(1);
+        self.refresh_packed_durations();
+        self.packed_shapes_cache.get_mut().valid = false;
+    }
+
+    pub fn is_copy_only_key(&self, key: Key) -> bool {
+        self.copy_only_keys.contains(&key)
+    }
+
+    pub fn has_ordinary_speculative(&self, batch: usize, width: usize) -> bool {
+        self.ordinary_shape_present
+            .get(batch)
+            .and_then(|row| row.get(width))
+            .copied()
+            .unwrap_or(false)
     }
 
     #[cfg(test)]
@@ -1164,6 +1259,7 @@ impl ActionCosts {
         if is_measured {
             self.reset_cold_seed_for(key);
         }
+        self.revision = self.revision.wrapping_add(1);
         self.refresh_packed_durations();
         if (key.kind.is_prefill() && key.batch == 1) || key.kind == GraphKind::Mixed {
             self.refresh_prefill_context_slopes();
@@ -1242,7 +1338,11 @@ impl ActionCosts {
                     .map(|_| vec![None; token_capacity + 1])
                     .collect()
             }),
+            ordinary_shape_present: (0..=super::REQUEST_LANES)
+                .map(|_| vec![false; token_capacity + 1])
+                .collect(),
             ttl_ns: super::PolicyConfig::default().estimate_ttl_ns,
+            revision: 1,
             ..Default::default()
         };
         costs.refresh_packed_durations();
@@ -1334,8 +1434,8 @@ impl ActionCosts {
             deep.push((*key, spec_deep.unwrap_or(0)));
             slopes.push(slope);
         }
-        enforce_monotonic_durations(&mut shallow);
-        enforce_monotonic_durations(&mut deep);
+        enforce_monotonic_durations(&mut shallow, &self.copy_only_keys);
+        enforce_monotonic_durations(&mut deep, &self.copy_only_keys);
         let mut records: Vec<_> = shallow
             .into_iter()
             .zip(deep)
@@ -1396,8 +1496,8 @@ impl ActionCosts {
             deep.push((*key, record.spec_deep_nanos.unwrap_or(0)));
             slopes.push(record.prefill_context_slope_ns);
         }
-        enforce_monotonic_durations(&mut shallow);
-        enforce_monotonic_durations(&mut deep);
+        enforce_monotonic_durations(&mut shallow, &self.copy_only_keys);
+        enforce_monotonic_durations(&mut deep, &self.copy_only_keys);
         let mut restored = 0;
         let mut restored_keys = Vec::new();
         let mut restored_deep_spec = false;
@@ -1450,6 +1550,7 @@ impl ActionCosts {
             self.update_measured_counts(key, false, true);
             self.reset_cold_seed_for(key);
         }
+        self.revision = self.revision.wrapping_add(1);
         self.refresh_packed_durations();
         self.refresh_prefill_context_slopes();
         Ok(restored)
@@ -2048,18 +2149,38 @@ impl ActionCosts {
 
     fn refresh_packed_durations(&mut self) {
         let bins = if self.has_deep_spec_costs { 2 } else { 1 };
+        let Self {
+            entries,
+            packed_round_durations,
+            ordinary_shape_present,
+            copy_only_keys,
+            packed_shapes_cache,
+            ..
+        } = self;
+        for row in ordinary_shape_present.iter_mut() {
+            row.fill(false);
+        }
         for bin in 0..bins {
-            for row in &mut self.packed_round_durations[bin] {
+            for row in packed_round_durations[bin].iter_mut() {
                 row.fill(None);
             }
         }
-        for (key, estimate) in &self.entries {
+        for (key, estimate) in entries.iter() {
+            if copy_only_keys.contains(key) {
+                continue;
+            }
+            if key.kind == GraphKind::Speculative
+                && let Some(row) = ordinary_shape_present.get_mut(key.batch)
+                && let Some(present) = row.get_mut(key.tokens)
+            {
+                *present = true;
+            }
             if key.kind != GraphKind::Speculative || key.packed == 0 {
                 continue;
             }
             let maximum = (key.drafts + 1).min(key.tokens).min(key.packed);
             for bin in 0..bins {
-                let Some(row) = self.packed_round_durations[bin].get_mut(key.batch) else {
+                let Some(row) = packed_round_durations[bin].get_mut(key.batch) else {
                     continue;
                 };
                 let nanos = estimate.spec_nanos_for_bin(bin);
@@ -2068,6 +2189,7 @@ impl ActionCosts {
                 }
             }
         }
+        packed_shapes_cache.get_mut().valid = false;
     }
 
     #[cfg(test)]
@@ -2086,38 +2208,138 @@ impl ActionCosts {
         self.packed_round_shapes_for_bin(0)
     }
 
-    pub fn packed_round_shapes_for_bin(&self, bin: usize) -> impl Iterator<Item = PackedRoundShape> + '_ {
-        let bin = bin.min(1);
-        self.entries
-            .iter()
-            .filter(|(key, _)| key.kind == GraphKind::Speculative && key.packed != 0)
-            .map(move |(key, estimate)| PackedRoundShape {
+    fn ensure_packed_shapes_cache(&self) {
+        {
+            let cache = self.packed_shapes_cache.borrow();
+            if cache.valid
+                && cache.revision == self.revision
+                && cache.now_ns == self.now_ns
+                && cache.ttl_ns == self.ttl_ns
+            {
+                return;
+            }
+        }
+        let mut cache = self.packed_shapes_cache.borrow_mut();
+        cache.ordinary_shallow.clear();
+        cache.ordinary_deep.clear();
+        cache.copy_shallow.clear();
+        cache.copy_deep.clear();
+        for (key, estimate) in &self.entries {
+            if key.kind != GraphKind::Speculative || key.packed == 0 {
+                continue;
+            }
+            let shallow = PackedRoundShape {
                 batch: key.batch,
                 drafts: key.drafts,
                 width: key.tokens,
                 tokens: key.packed,
-                nanos: estimate.spec_nanos_for_bin(bin),
-            })
+                nanos: estimate.spec_nanos_for_bin(0),
+            };
+            let deep = PackedRoundShape {
+                batch: key.batch,
+                drafts: key.drafts,
+                width: key.tokens,
+                tokens: key.packed,
+                nanos: estimate.spec_nanos_for_bin(1),
+            };
+            if self.is_copy_only_key(*key) {
+                cache.copy_shallow.push(shallow);
+                cache.copy_deep.push(deep);
+            } else {
+                cache.ordinary_shallow.push(shallow);
+                cache.ordinary_deep.push(deep);
+            }
+        }
+        if !cache.ordinary_shallow.is_empty() {
+            clamp_packed_round_shapes(&mut cache.ordinary_shallow);
+            #[cfg(test)]
+            PACKED_SHAPE_CLAMPS.with(|clamps| clamps.set(clamps.get() + 1));
+        }
+        if !cache.ordinary_deep.is_empty() {
+            clamp_packed_round_shapes(&mut cache.ordinary_deep);
+            #[cfg(test)]
+            PACKED_SHAPE_CLAMPS.with(|clamps| clamps.set(clamps.get() + 1));
+        }
+        if !cache.copy_shallow.is_empty() {
+            clamp_packed_round_shapes(&mut cache.copy_shallow);
+            #[cfg(test)]
+            PACKED_SHAPE_CLAMPS.with(|clamps| clamps.set(clamps.get() + 1));
+        }
+        if !cache.copy_deep.is_empty() {
+            clamp_packed_round_shapes(&mut cache.copy_deep);
+            #[cfg(test)]
+            PACKED_SHAPE_CLAMPS.with(|clamps| clamps.set(clamps.get() + 1));
+        }
+        cache.valid = true;
+        cache.revision = self.revision;
+        cache.now_ns = self.now_ns;
+        cache.ttl_ns = self.ttl_ns;
     }
 
+    pub fn with_ordinary_packed_shapes_for_bin<R>(
+        &self,
+        bin: usize,
+        f: impl FnOnce(&[PackedRoundShape]) -> R,
+    ) -> R {
+        self.ensure_packed_shapes_cache();
+        let cache = self.packed_shapes_cache.borrow();
+        f(if bin.min(1) == 0 {
+            &cache.ordinary_shallow
+        } else {
+            &cache.ordinary_deep
+        })
+    }
+
+    pub fn with_copy_only_packed_shapes_for_bin<R>(
+        &self,
+        bin: usize,
+        f: impl FnOnce(&[PackedRoundShape]) -> R,
+    ) -> R {
+        self.ensure_packed_shapes_cache();
+        let cache = self.packed_shapes_cache.borrow();
+        f(if bin.min(1) == 0 {
+            &cache.copy_shallow
+        } else {
+            &cache.copy_deep
+        })
+    }
+
+    pub fn with_ordinary_packed_shapes_both_bins<R>(
+        &self,
+        f: impl FnOnce(&[PackedRoundShape], &[PackedRoundShape]) -> R,
+    ) -> R {
+        self.ensure_packed_shapes_cache();
+        let cache = self.packed_shapes_cache.borrow();
+        f(&cache.ordinary_shallow, &cache.ordinary_deep)
+    }
+
+    pub fn with_copy_only_packed_shapes_both_bins<R>(
+        &self,
+        f: impl FnOnce(&[PackedRoundShape], &[PackedRoundShape]) -> R,
+    ) -> R {
+        self.ensure_packed_shapes_cache();
+        let cache = self.packed_shapes_cache.borrow();
+        f(&cache.copy_shallow, &cache.copy_deep)
+    }
+
+    #[allow(dead_code)]
+    pub fn packed_round_shapes_for_bin(&self, bin: usize) -> std::vec::IntoIter<PackedRoundShape> {
+        let mut shapes = Vec::new();
+        self.with_ordinary_packed_shapes_for_bin(bin, |cached| {
+            shapes.extend_from_slice(cached);
+        });
+        shapes.into_iter()
+    }
+
+    #[allow(dead_code)]
     pub fn packed_round_shapes_both_bins(
         &self,
-    ) -> impl Iterator<Item = (PackedRoundShape, u64)> + '_ {
-        self.entries
-            .iter()
-            .filter(|(key, _)| key.kind == GraphKind::Speculative && key.packed != 0)
-            .map(|(key, estimate)| {
-                (
-                    PackedRoundShape {
-                        batch: key.batch,
-                        drafts: key.drafts,
-                        width: key.tokens,
-                        tokens: key.packed,
-                        nanos: estimate.spec_nanos_for_bin(0),
-                    },
-                    estimate.spec_nanos_for_bin(1),
-                )
-            })
+    ) -> std::vec::IntoIter<(PackedRoundShape, PackedRoundShape)> {
+        let mut pairs = Vec::new();
+        self.with_ordinary_packed_shapes_both_bins(|shallow, deep| {
+            pairs.extend(shallow.iter().copied().zip(deep.iter().copied()));
+        });
+        pairs.into_iter()
     }
 
     pub fn speculative_duration_for_bin(&self, bin: usize, batch: usize, tokens: usize) -> Option<u64> {
@@ -2535,8 +2757,9 @@ impl ActionCosts {
     /// Marks dominated single-sample speculative siblings (`tokens <= warm.tokens &&
     /// packed <= warm.packed`) stale when slower than a confirmed sibling, and invalidates
     /// confirmed strictly narrower siblings that are >5% slower (`*20 > *21`) than a confirmed
-    /// wider sibling in the same batch and context bin with immediate upper-bound clamping.
-    /// Strictly wider siblings are never marked anomalous for being slower than narrower ones.
+    /// wider sibling in the same batch, copy-only class and context bin with immediate
+    /// upper-bound clamping. Strictly wider siblings are never marked anomalous for being
+    /// slower than narrower ones.
     fn mark_cold_siblings_stale(&mut self, warm_key: Key, warm_nanos: u64, bin: usize) {
         let Ok(batch_pos) = self
             .spec_entries_by_batch
@@ -2546,10 +2769,13 @@ impl ActionCosts {
         };
         let now_ns = self.now_ns;
         let ttl_ns = self.ttl_ns;
+        let warm_is_copy_only = self.copy_only_keys.contains(&warm_key);
         let mut touched_deep = false;
         for &idx in &self.spec_entries_by_batch[batch_pos].1 {
             let (other_key, other) = &mut self.entries[idx];
-            if *other_key == warm_key {
+            if *other_key == warm_key
+                || self.copy_only_keys.contains(other_key) != warm_is_copy_only
+            {
                 continue;
             }
             let strictly_narrower = other_key.tokens <= warm_key.tokens
@@ -2840,6 +3066,186 @@ mod tests {
         let clamped_saved = dst.retained_durations();
         let w2_record = clamped_saved.iter().find(|r| r.key == "Speculative:8:1:2:0:16").unwrap();
         assert_eq!(w2_record.nanos, 12_000_000);
+    }
+
+    #[test]
+    fn confirmed_fast_copy_only_timing_never_clamps_ordinary_speculative_siblings() {
+        let make = |name: &str, drafts, width| GraphDescriptor {
+            grammar_delivery: false,
+            output_bindings: vec![],
+            tuned_bindings: vec![],
+            name: name.into(),
+            kind: GraphKind::Speculative,
+            sampling_mode: SamplingMode::General,
+            confidence_width: 0,
+            draft_tokens: drafts,
+            handle: 1,
+            batch_capacity: 1,
+            token_capacity: width,
+            packed_token_capacity: width,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+        };
+        let step = |drafts: usize, width: usize| ScheduledStep {
+            draft_tokens: drafts,
+            kind: GraphKind::Speculative,
+            batch_capacity: 1,
+            token_capacity: width,
+            packed_token_capacity: width,
+            mixed: None,
+            lanes: vec![crate::scheduler::ScheduledLane {
+                request: crate::scheduler::RequestHandle {
+                    slot: 0,
+                    generation: 1,
+                },
+                start_position: 1024,
+                tokens: width,
+            }],
+            requires_feedback: false,
+        };
+        let timing = |ns: u64| {
+            let mut gpu_ns = [None; 16];
+            gpu_ns[0] = Some(ns);
+            crate::execution::ExecutionTiming {
+                gpu_ns,
+                wall_ns: ns,
+                ..Default::default()
+            }
+        };
+        let graphs = vec![
+            make("w4", 3, 4),
+            make("w8", 7, 8),
+            make("copy-w16", 15, 16),
+        ];
+        let w4_step = step(3, 4);
+        let w8_step = step(7, 8);
+        let copy_step = step(15, 16);
+        let w4_key = super::Key::from_step(&w4_step);
+        let w8_key = super::Key::from_step(&w8_step);
+        let copy_key = super::Key::from_step(&copy_step);
+
+        let mut costs = ActionCosts::prepared(&graphs, 8).unwrap();
+        costs.advance_to(1_000, 30_000_000_000);
+        costs.set_copy_only_keys(vec![copy_key]);
+        costs.observe(&w4_step, timing(10_000_000));
+        costs.observe(&w4_step, timing(10_000_000));
+        costs.observe(&w8_step, timing(12_000_000));
+        costs.observe(&w8_step, timing(12_000_000));
+        assert_eq!(
+            costs.entry(w4_key).unwrap().spec_bin_state[0],
+            super::ObservationState::Confirmed
+        );
+        assert_eq!(
+            costs.entry(w8_key).unwrap().spec_bin_state[0],
+            super::ObservationState::Confirmed
+        );
+
+        costs.observe(&copy_step, timing(3_000_000));
+        costs.observe(&copy_step, timing(3_000_000));
+        {
+            let entry = costs.entry(copy_key).unwrap();
+            assert_eq!(entry.spec_bin_state[0], super::ObservationState::Confirmed);
+            assert_eq!(entry.spec_bin_nanos[0], 3_000_000);
+        }
+        {
+            let entry = costs.entry(w8_key).unwrap();
+            assert_eq!(entry.spec_bin_state[0], super::ObservationState::Confirmed);
+            assert_eq!(entry.spec_bin_nanos[0], 12_000_000);
+            assert_eq!(entry.nanos, 12_000_000);
+        }
+        {
+            let entry = costs.entry(w4_key).unwrap();
+            assert_eq!(entry.spec_bin_state[0], super::ObservationState::Confirmed);
+            assert_eq!(entry.spec_bin_nanos[0], 10_000_000);
+            assert_eq!(entry.nanos, 10_000_000);
+        }
+        assert_eq!(costs.packed_round_duration(1, 8), Some(12_000_000));
+        assert_eq!(costs.packed_round_duration(1, 4), Some(10_000_000));
+        let retained = costs.retained_durations();
+        assert_eq!(
+            retained
+                .iter()
+                .find(|record| record.key == "Speculative:1:7:8:0:8")
+                .unwrap()
+                .nanos,
+            12_000_000
+        );
+        assert_eq!(
+            retained
+                .iter()
+                .find(|record| record.key == "Speculative:1:15:16:0:16")
+                .unwrap()
+                .nanos,
+            3_000_000
+        );
+        assert_eq!(
+            retained
+                .iter()
+                .find(|record| record.key == "Speculative:1:3:4:0:4")
+                .unwrap()
+                .nanos,
+            10_000_000
+        );
+
+        let mut restored = ActionCosts::prepared(&graphs, 8).unwrap();
+        restored.set_copy_only_keys(vec![copy_key]);
+        restored.restore_durations(&retained).unwrap();
+        assert_eq!(
+            restored.speculative_duration_for_bin(0, 1, 8),
+            Some(12_000_000)
+        );
+        assert_eq!(
+            restored.speculative_duration_for_bin(0, 1, 16),
+            Some(3_000_000)
+        );
+        assert_eq!(
+            restored.speculative_duration_for_bin(0, 1, 4),
+            Some(10_000_000)
+        );
+
+        let ordinary_w16 = make("ordinary-w16", 15, 16);
+        let copy_w8 = make("copy-w8", 7, 8);
+        let symmetric_graphs = vec![ordinary_w16, copy_w8];
+        let ordinary_w16_step = step(15, 16);
+        let copy_w8_step = step(7, 8);
+        let ordinary_w16_key = super::Key::from_step(&ordinary_w16_step);
+        let copy_w8_key = super::Key::from_step(&copy_w8_step);
+        let mut symmetric = ActionCosts::prepared(&symmetric_graphs, 8).unwrap();
+        symmetric.advance_to(1_000, 30_000_000_000);
+        symmetric.set_copy_only_keys(vec![copy_w8_key]);
+        symmetric.observe(&copy_w8_step, timing(12_000_000));
+        symmetric.observe(&copy_w8_step, timing(12_000_000));
+        symmetric.observe(&ordinary_w16_step, timing(3_000_000));
+        symmetric.observe(&ordinary_w16_step, timing(3_000_000));
+        {
+            let entry = symmetric.entry(copy_w8_key).unwrap();
+            assert_eq!(entry.spec_bin_state[0], super::ObservationState::Confirmed);
+            assert_eq!(entry.spec_bin_nanos[0], 12_000_000);
+            assert_eq!(entry.nanos, 12_000_000);
+        }
+        {
+            let entry = symmetric.entry(ordinary_w16_key).unwrap();
+            assert_eq!(entry.spec_bin_state[0], super::ObservationState::Confirmed);
+            assert_eq!(entry.spec_bin_nanos[0], 3_000_000);
+        }
+        let symmetric_retained = symmetric.retained_durations();
+        assert_eq!(
+            symmetric_retained
+                .iter()
+                .find(|record| record.key == "Speculative:1:7:8:0:8")
+                .unwrap()
+                .nanos,
+            12_000_000
+        );
+        assert_eq!(
+            symmetric_retained
+                .iter()
+                .find(|record| record.key == "Speculative:1:15:16:0:16")
+                .unwrap()
+                .nanos,
+            3_000_000
+        );
     }
 
     #[test]

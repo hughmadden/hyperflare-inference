@@ -620,3 +620,24 @@ def test_write_cubin_atomic_recovers_from_transient_preread_permission_error(tmp
     assert calls["count"] == 1
     assert real_read_bytes(target) == payload
     assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_cubin_location_falls_back_when_resolve_load_device_is_absent(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path))
+    monkeypatch.delattr(heuristics, "_resolve_load_device", raising=False)
+    long_name = "triton_poi_fused_ngc2608_" + "z" * 240
+    result_explicit = _make_static_result(name=long_name, kernel_hash="ngc-hash-1", device=2)
+    expected = (
+        tmp_path
+        / heuristics.triton_hash_to_path_key("ngc-hash-1")
+        / f"{long_name[:150]}.cubin"
+    )
+    assert inductor_tuning._cubin_location(result_explicit) == str(expected)
+
+    result_none_device = _make_static_result(name=long_name, kernel_hash="ngc-hash-2", device=None)
+    expected_none = (
+        tmp_path
+        / heuristics.triton_hash_to_path_key("ngc-hash-2")
+        / f"{long_name[:150]}.cubin"
+    )
+    assert inductor_tuning._cubin_location(result_none_device) == str(expected_none)
