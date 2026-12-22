@@ -6,7 +6,7 @@
 
 //! Model discovery uses the same effective configuration as request admission.
 
-use crate::model::{CoreCapabilities, Modality, ModelConfig};
+use crate::model::{CoreCapabilities, CoreParameters, Modality, ModelConfig, PreparedContract};
 use axum::{
     Json, Router,
     extract::{Path, State, rejection::JsonRejection},
@@ -18,17 +18,526 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub(super) struct ModelCatalog {
+/// Server-side model alias binding a publicly advertised model name to locked core
+/// parameters, optionally with fail-closed per-alias allowlisted discrete overrides.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelAlias {
+    pub name: String,
+    /// Locked core parameter values (full resolved map after [`validate_and_resolve_aliases`]).
+    pub core_parameters: CoreParameters,
+    /// Core parameter names explicitly locked by configuration; these can never be overridden.
+    pub locked_keys: BTreeSet<String>,
+    /// Per-parameter discrete allowlist accepted from clients; keys are disjoint from locked keys.
+    pub allowed_core_parameters: BTreeMap<String, Vec<f32>>,
+}
+
+impl ModelAlias {
+    /// Format this alias back into its canonical `--model-alias` CLI specification.
+    pub fn to_cli_spec(&self) -> String {
+        let legacy_locked = self.locked_keys.is_empty()
+            && self.allowed_core_parameters.is_empty()
+            && !self.core_parameters.is_empty();
+        let params: Vec<String> = self
+            .core_parameters
+            .iter()
+            .filter(|(key, _)| legacy_locked || self.locked_keys.contains(*key))
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        let mut spec = format!("{}={}", self.name, params.join(","));
+        if !self.allowed_core_parameters.is_empty() {
+            let allowed: Vec<String> = self
+                .allowed_core_parameters
+                .iter()
+                .map(|(key, values)| {
+                    let values = values
+                        .iter()
+                        .map(|value| crate::model::contract::canonical_core_parameter(*value).to_string())
+                        .collect::<Vec<_>>()
+                        .join("|");
+                    format!("{key}={values}")
+                })
+                .collect();
+            spec.push_str(";allow:");
+            spec.push_str(&allowed.join(","));
+        }
+        spec
+    }
+}
+
+/// Parse a `--model-alias` specification:
+/// `ALIAS=KEY=VAL[,...]` (fail-closed locked alias) or
+/// `ALIAS=KEY=VAL[,...];allow:PARAM=V1|V2[,...]` (hybrid per-parameter allowlist).
+pub fn parse_model_alias(spec: &str) -> std::result::Result<ModelAlias, String> {
+    let (binding, allow_spec) = match spec.split_once(";allow:") {
+        Some((binding, allow)) => (binding, Some(allow)),
+        None => (spec, None),
+    };
+    let (name, rest) = binding.split_once('=').ok_or_else(|| {
+        format!("invalid --model-alias {spec:?}: expected ALIAS=key=value[,key=value...]")
+    })?;
+    if name.trim().is_empty() {
+        return Err("model alias name must not be empty".into());
+    }
+    let mut core_parameters = CoreParameters::new();
+    if !rest.trim().is_empty() {
+        for entry in rest.split(',') {
+            let entry = entry.trim();
+            let (key, raw_val) = entry.split_once('=').ok_or_else(|| {
+                format!("invalid core parameter {entry:?} in --model-alias {name:?}: expected key=value")
+            })?;
+            let key = key.trim();
+            let raw_val = raw_val.trim();
+            if key.is_empty() {
+                return Err(format!(
+                    "core parameter name must not be empty in --model-alias {name:?}"
+                ));
+            }
+            if core_parameters.contains_key(key) {
+                return Err(format!(
+                    "duplicate core parameter {key:?} in --model-alias {name:?}"
+                ));
+            }
+            core_parameters.insert(key.to_owned(), parse_alias_f32(raw_val, key, name)?);
+        }
+    } else if allow_spec.is_none() {
+        return Err(format!(
+            "model alias {name:?} requires at least one key=value core parameter"
+        ));
+    }
+    let mut allowed_core_parameters = BTreeMap::new();
+    if let Some(allow_spec) = allow_spec {
+        if allow_spec.trim().is_empty() {
+            return Err(format!(
+                "model alias {name:?} has empty allowlist after ;allow:"
+            ));
+        }
+        for entry in allow_spec.split(',') {
+            let entry = entry.trim();
+            let (key, raw_values) = entry.split_once('=').ok_or_else(|| {
+                format!(
+                    "invalid allowlist entry {entry:?} in --model-alias {name:?}: expected PARAM=V1|V2"
+                )
+            })?;
+            let key = key.trim();
+            if key.is_empty() {
+                return Err(format!(
+                    "allowlisted core parameter name must not be empty in --model-alias {name:?}"
+                ));
+            }
+            if core_parameters.contains_key(key) {
+                return Err(format!(
+                    "core parameter {key:?} cannot be both locked and allowlisted in --model-alias {name:?}"
+                ));
+            }
+            if allowed_core_parameters.contains_key(key) {
+                return Err(format!(
+                    "duplicate allowlisted core parameter {key:?} in --model-alias {name:?}"
+                ));
+            }
+            let mut values = Vec::new();
+            for raw_value in raw_values.split('|') {
+                let raw_value = raw_value.trim();
+                if raw_value.is_empty() {
+                    return Err(format!(
+                        "empty allowed value for core parameter {key:?} in --model-alias {name:?}"
+                    ));
+                }
+                let value = parse_alias_f32(raw_value, key, name)?;
+                if values.iter().any(|existing: &f32| existing.to_bits() == value.to_bits()) {
+                    return Err(format!(
+                        "duplicate allowed value {raw_value:?} for core parameter {key:?} in --model-alias {name:?}"
+                    ));
+                }
+                values.push(value);
+            }
+            allowed_core_parameters.insert(key.to_owned(), values);
+        }
+    }
+    if core_parameters.is_empty() && allowed_core_parameters.is_empty() {
+        return Err(format!(
+            "model alias {name:?} requires at least one locked or allowlisted core parameter"
+        ));
+    }
+    let locked_keys = core_parameters.keys().cloned().collect();
+    Ok(ModelAlias {
+        name: name.to_owned(),
+        core_parameters,
+        locked_keys,
+        allowed_core_parameters,
+    })
+}
+
+fn parse_alias_f32(raw: &str, key: &str, alias: &str) -> std::result::Result<f32, String> {
+    let wide = raw.parse::<f64>().map_err(|_| {
+        format!(
+            "core parameter {key:?} value {raw:?} in --model-alias {alias:?} must be a finite FP32 number"
+        )
+    })?;
+    crate::model::contract::narrow_core_parameter(wide).ok_or_else(|| {
+        format!(
+            "core parameter {key:?} value {raw:?} in --model-alias {alias:?} is outside the finite FP32 range"
+        )
+    })
+}
+
+/// Parse a client `core_parameters` JSON value without resolving defaults.
+pub(super) fn parse_client_core_parameters(
+    value: &Value,
+) -> std::result::Result<CoreParameters, String> {
+    if value.is_null() {
+        return Ok(CoreParameters::new());
+    }
+    let object = value
+        .as_object()
+        .ok_or_else(|| "core_parameters must be a JSON object".to_owned())?;
+    let mut parameters = CoreParameters::new();
+    for (key, value) in object {
+        if key.is_empty() {
+            return Err("core_parameters names must be nonempty".into());
+        }
+        let wide = value
+            .as_f64()
+            .ok_or_else(|| format!("core_parameters.{key} must be a finite FP32 number"))?;
+        let narrowed = crate::model::contract::narrow_core_parameter(wide)
+            .ok_or_else(|| format!("core_parameters.{key} is outside the finite FP32 range"))?;
+        parameters.insert(key.clone(), narrowed);
+    }
+    Ok(parameters)
+}
+
+fn alias_locked_keys(alias: &ModelAlias) -> BTreeSet<String> {
+    if !alias.locked_keys.is_empty() {
+        return alias.locked_keys.clone();
+    }
+    if alias.allowed_core_parameters.is_empty() && !alias.core_parameters.is_empty() {
+        return alias.core_parameters.keys().cloned().collect();
+    }
+    BTreeSet::new()
+}
+
+/// Validate model aliases against declared `core_parameters` before GPU load (used by CLI preflight).
+pub fn validate_model_aliases_against_declarations(
+    declared: &[crate::model::contract::CoreParameter],
+    aliases: &[ModelAlias],
+) -> crate::Result<()> {
+    if aliases.is_empty() {
+        return Ok(());
+    }
+    let mut seen = HashSet::with_capacity(aliases.len());
+    for alias in aliases {
+        if alias.name.trim().is_empty() {
+            return Err("model alias name must not be empty".into());
+        }
+        if !seen.insert(alias.name.as_str()) {
+            return Err(format!("duplicate model alias {:?}", alias.name).into());
+        }
+        let locked_keys = alias_locked_keys(alias);
+        if locked_keys.is_empty() && alias.allowed_core_parameters.is_empty() {
+            return Err(format!(
+                "model alias {:?} requires at least one locked or allowlisted core parameter",
+                alias.name
+            )
+            .into());
+        }
+        for key in &locked_keys {
+            let Some(&value) = alias.core_parameters.get(key) else {
+                return Err(format!(
+                    "model alias {:?} declares locked core parameter {key:?} without a value",
+                    alias.name
+                )
+                .into());
+            };
+            let Some(decl) = declared.iter().find(|p| p.name == *key) else {
+                return Err(format!(
+                    "model alias {:?} references core parameter {key:?} not declared by this model core",
+                    alias.name
+                )
+                .into());
+            };
+            let canonical = crate::model::contract::canonical_core_parameter(value);
+            if !decl.validate_value(canonical) {
+                return Err(format!(
+                    "model alias {:?} sets core parameter {key:?} to {value}, outside the core's declared range",
+                    alias.name
+                )
+                .into());
+            }
+        }
+        if alias.locked_keys.is_empty()
+            && alias.allowed_core_parameters.is_empty()
+            && !alias.core_parameters.is_empty()
+        {
+            // Legacy manually constructed locked alias: all core_parameters entries are locked.
+            for (key, &value) in &alias.core_parameters {
+                let Some(decl) = declared.iter().find(|p| p.name == *key) else {
+                    return Err(format!(
+                        "model alias {:?} references core parameter {key:?} not declared by this model core",
+                        alias.name
+                    )
+                    .into());
+                };
+                let canonical = crate::model::contract::canonical_core_parameter(value);
+                if !decl.validate_value(canonical) {
+                    return Err(format!(
+                        "model alias {:?} sets core parameter {key:?} to {value}, outside the core's declared range",
+                        alias.name
+                    )
+                    .into());
+                }
+            }
+        }
+        for (key, values) in &alias.allowed_core_parameters {
+            if locked_keys.contains(key) {
+                return Err(format!(
+                    "model alias {:?} lists locked core parameter {key:?} in its allowlist",
+                    alias.name
+                )
+                .into());
+            }
+            let Some(decl) = declared.iter().find(|p| p.name == *key) else {
+                return Err(format!(
+                    "model alias {:?} allowlists core parameter {key:?} not declared by this model core",
+                    alias.name
+                )
+                .into());
+            };
+            if values.is_empty() {
+                return Err(format!(
+                    "model alias {:?} allowlists core parameter {key:?} without values",
+                    alias.name
+                )
+                .into());
+            }
+            let mut seen_values = BTreeSet::new();
+            for &value in values {
+                let canonical = crate::model::contract::canonical_core_parameter(value);
+                if !decl.validate_value(canonical) {
+                    return Err(format!(
+                        "model alias {:?} allowlists core parameter {key:?} value {value}, outside the core's declared range",
+                        alias.name
+                    )
+                    .into());
+                }
+                if !seen_values.insert(canonical.to_bits()) {
+                    return Err(format!(
+                        "model alias {:?} allowlists duplicate value {value} for core parameter {key:?}",
+                        alias.name
+                    )
+                    .into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate configured model aliases against the loaded core's declared `core_parameters`
+/// contract and resolve each alias to its full canonical parameter baseline.
+pub(super) fn validate_and_resolve_aliases(
+    contract: &PreparedContract,
+    aliases: &[ModelAlias],
+) -> crate::Result<Vec<ModelAlias>> {
+    validate_model_aliases_against_declarations(&contract.core_parameters, aliases)?;
+    let mut resolved = Vec::with_capacity(aliases.len());
+    for alias in aliases {
+        let locked_keys = alias_locked_keys(alias);
+        let mut explicit_locked = CoreParameters::new();
+        for key in &locked_keys {
+            let Some(&value) = alias.core_parameters.get(key) else {
+                return Err(format!(
+                    "model alias {:?} declares locked core parameter {key:?} without a value",
+                    alias.name
+                )
+                .into());
+            };
+            explicit_locked.insert(key.clone(), value);
+        }
+        let full_parameters = contract.resolve_core_parameters(&explicit_locked)?;
+        resolved.push(ModelAlias {
+            name: alias.name.clone(),
+            core_parameters: full_parameters,
+            locked_keys,
+            allowed_core_parameters: alias.allowed_core_parameters.clone(),
+        });
+    }
+    Ok(resolved)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum AliasRejection {
+    /// Client supplied `core_parameters` while a locked-only alias is active.
+    CoreParametersLocked,
+    /// Client supplied a locked parameter on a hybrid alias.
+    LockedCoreParameter(String),
+    /// Client supplied a core parameter outside the alias's allowlist.
+    CoreParameterNotAllowed(String),
+    /// Client supplied a value outside an allowlisted parameter's discrete value set.
+    CoreParameterValueNotAllowed { key: String, value: f32 },
+    /// Client omitted `model` (or provided a non-string/empty value) while aliases are active.
+    MissingModel,
+    /// Client requested an unknown `model` while aliases are active.
+    UnknownModel(String),
+}
+
+impl AliasRejection {
+    pub(super) fn into_http_parts(
+        self,
+        protocol: super::protocol::Protocol,
+    ) -> (StatusCode, Value) {
+        match self {
+            Self::CoreParametersLocked => (
+                StatusCode::BAD_REQUEST,
+                protocol.error(
+                    StatusCode::BAD_REQUEST,
+                    "core_parameters cannot be supplied when locked model aliases are configured",
+                ),
+            ),
+            Self::LockedCoreParameter(key) => (
+                StatusCode::BAD_REQUEST,
+                protocol.error(
+                    StatusCode::BAD_REQUEST,
+                    format!("core_parameters.{key} is locked by the selected model alias"),
+                ),
+            ),
+            Self::CoreParameterNotAllowed(key) => (
+                StatusCode::BAD_REQUEST,
+                protocol.error(
+                    StatusCode::BAD_REQUEST,
+                    format!("core_parameters.{key} is not allowed by the selected model alias allowlist"),
+                ),
+            ),
+            Self::CoreParameterValueNotAllowed { key, value } => (
+                StatusCode::BAD_REQUEST,
+                protocol.error(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "core_parameters.{key} value {value} is not in the selected model alias allowlist"
+                    ),
+                ),
+            ),
+            Self::MissingModel => (
+                StatusCode::BAD_REQUEST,
+                protocol.error(
+                    StatusCode::BAD_REQUEST,
+                    "model is required when model aliases are configured",
+                ),
+            ),
+            Self::UnknownModel(model) => {
+                if protocol == super::protocol::Protocol::Messages {
+                    (
+                        StatusCode::NOT_FOUND,
+                        protocol.error(
+                            StatusCode::NOT_FOUND,
+                            format!("The model `{model}` does not exist."),
+                        ),
+                    )
+                } else {
+                    (StatusCode::NOT_FOUND, model_not_found_body(&model))
+                }
+            }
+        }
+    }
+}
+
+/// Runtime lookup table mapping configured model alias names to locked/allowlisted core parameters.
+#[derive(Clone, Debug, Default)]
+pub(super) struct AliasBindings {
+    aliases: Vec<ModelAlias>,
+    by_name: HashMap<String, usize>,
+}
+
+impl AliasBindings {
+    pub(super) fn from_resolved(aliases: Vec<ModelAlias>) -> Self {
+        let mut by_name = HashMap::with_capacity(aliases.len());
+        for (idx, alias) in aliases.iter().enumerate() {
+            by_name.insert(alias.name.clone(), idx);
+        }
+        Self { aliases, by_name }
+    }
+
+    pub(super) fn is_configured(&self) -> bool {
+        !self.aliases.is_empty()
+    }
+
+    pub(super) fn aliases(&self) -> &[ModelAlias] {
+        &self.aliases
+    }
+
+    /// Resolve a generation request's `model` field against configured aliases.
+    ///
+    /// Without configured aliases, returns the default response model and leaves client
+    /// `core_parameters` untouched. Locked-only aliases reject every client-supplied
+    /// `core_parameters` value. Hybrid aliases validate every supplied key against the alias's
+    /// allowlist and enforce exact canonical membership in each parameter's discrete value set;
+    /// omitted allowlisted keys fall back to the core's resolved declared default.
+    pub(super) fn resolve_request(
+        &self,
+        requested_model: Option<&str>,
+        client_supplied_core_parameters: bool,
+        client_core_parameters: &CoreParameters,
+        default_response_model: &str,
+    ) -> std::result::Result<(String, Option<CoreParameters>), AliasRejection> {
+        if self.aliases.is_empty() {
+            return Ok((default_response_model.to_owned(), None));
+        }
+        let Some(model) = requested_model.filter(|m| !m.is_empty()) else {
+            return Err(AliasRejection::MissingModel);
+        };
+        let Some(&idx) = self.by_name.get(model) else {
+            return Err(AliasRejection::UnknownModel(model.to_owned()));
+        };
+        let alias = &self.aliases[idx];
+        if alias.allowed_core_parameters.is_empty() {
+            if client_supplied_core_parameters {
+                return Err(AliasRejection::CoreParametersLocked);
+            }
+            return Ok((alias.name.clone(), Some(alias.core_parameters.clone())));
+        }
+        let mut resolved = alias.core_parameters.clone();
+        if client_supplied_core_parameters {
+            let locked = alias_locked_keys(alias);
+            for (key, &value) in client_core_parameters {
+                if locked.contains(key) {
+                    return Err(AliasRejection::LockedCoreParameter(key.clone()));
+                }
+                let Some(allowed) = alias.allowed_core_parameters.get(key) else {
+                    return Err(AliasRejection::CoreParameterNotAllowed(key.clone()));
+                };
+                let canonical = crate::model::contract::canonical_core_parameter(value);
+                let value_bits = canonical.to_bits();
+                if !canonical.is_finite()
+                    || !allowed.iter().any(|allowed_value| {
+                        crate::model::contract::canonical_core_parameter(*allowed_value).to_bits()
+                            == value_bits
+                    })
+                {
+                    return Err(AliasRejection::CoreParameterValueNotAllowed {
+                        key: key.clone(),
+                        value,
+                    });
+                }
+                resolved.insert(key.clone(), canonical);
+            }
+        }
+        Ok((alias.name.clone(), Some(resolved)))
+    }
+}
+
+struct ModelEntry {
     card: Value,
     model_info: Value,
-    names: HashSet<String>,
     ollama_model: Value,
     ollama_info: Value,
+}
+
+pub(super) struct ModelCatalog {
+    entries: Vec<ModelEntry>,
+    by_name: HashMap<String, usize>,
 }
 
 pub(super) fn response_name<'a>(model: &'a ModelConfig, served_names: &'a [String]) -> &'a str {
@@ -48,10 +557,21 @@ pub(super) fn model_names(model: &ModelConfig, served_names: &[String]) -> Vec<S
 }
 
 impl ModelCatalog {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn new(
         model: &ModelConfig,
         capabilities: &CoreCapabilities,
         served_names: &[String],
+        thinking_token_budget: Option<u32>,
+    ) -> Self {
+        Self::new_with_aliases(model, capabilities, served_names, &[], thinking_token_budget)
+    }
+
+    pub(super) fn new_with_aliases(
+        model: &ModelConfig,
+        capabilities: &CoreCapabilities,
+        served_names: &[String],
+        model_aliases: &[ModelAlias],
         thinking_token_budget: Option<u32>,
     ) -> Self {
         // The timestamp describes this serving instance, not the source checkpoint.
@@ -59,9 +579,51 @@ impl ModelCatalog {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let id = response_name(model, served_names);
-        let names = model_names(model, served_names).into_iter().collect();
-        // One card represents the loaded model; its other names only resolve lookups.
+        if model_aliases.is_empty() {
+            let id = response_name(model, served_names);
+            let entry = Self::build_entry(
+                model,
+                capabilities,
+                id,
+                None,
+                thinking_token_budget,
+                created,
+            );
+            let mut by_name = HashMap::new();
+            for name in model_names(model, served_names) {
+                by_name.insert(name, 0);
+            }
+            return Self {
+                entries: vec![entry],
+                by_name,
+            };
+        }
+
+        let mut entries = Vec::with_capacity(model_aliases.len());
+        let mut by_name = HashMap::with_capacity(model_aliases.len());
+        for (idx, alias) in model_aliases.iter().enumerate() {
+            let entry = Self::build_entry(
+                model,
+                capabilities,
+                &alias.name,
+                Some(alias),
+                thinking_token_budget,
+                created,
+            );
+            by_name.insert(alias.name.clone(), idx);
+            entries.push(entry);
+        }
+        Self { entries, by_name }
+    }
+
+    fn build_entry(
+        model: &ModelConfig,
+        capabilities: &CoreCapabilities,
+        id: &str,
+        model_alias: Option<&ModelAlias>,
+        thinking_token_budget: Option<u32>,
+        created: u64,
+    ) -> ModelEntry {
         // Bootstrap validated these capacities before serving; a text-only core has none.
         let limits = model
             .contract
@@ -80,17 +642,58 @@ impl ModelCatalog {
             .core_parameters
             .iter()
             .map(|parameter| {
-                let range = parameter.range.map(|range| {
-                    crate::model::contract::CoreParameterRange {
-                        min: crate::model::contract::canonical_core_parameter(range.min),
-                        max: crate::model::contract::canonical_core_parameter(range.max),
+                if let Some(alias) = model_alias {
+                    if let Some(allowed) = alias.allowed_core_parameters.get(&parameter.name) {
+                        let range = parameter.range.map(|range| {
+                            crate::model::contract::CoreParameterRange {
+                                min: crate::model::contract::canonical_core_parameter(range.min),
+                                max: crate::model::contract::canonical_core_parameter(range.max),
+                            }
+                        });
+                        let allowed_values: Vec<f32> = allowed
+                            .iter()
+                            .map(|value| {
+                                crate::model::contract::canonical_core_parameter(*value)
+                            })
+                            .collect();
+                        return json!({
+                            "name": &parameter.name,
+                            "default": crate::model::contract::canonical_core_parameter(parameter.default_value),
+                            "range": range,
+                            "locked": false,
+                            "allowlisted": true,
+                            "allowed_values": allowed_values,
+                        });
                     }
-                });
-                json!({
-                    "name": &parameter.name,
-                    "default": crate::model::contract::canonical_core_parameter(parameter.default_value),
-                    "range": range,
-                })
+                    let value = crate::model::contract::canonical_core_parameter(
+                        alias
+                            .core_parameters
+                            .get(&parameter.name)
+                            .copied()
+                            .unwrap_or(parameter.default_value),
+                    );
+                    json!({
+                        "name": &parameter.name,
+                        "default": value,
+                        "range": crate::model::contract::CoreParameterRange {
+                            min: value,
+                            max: value,
+                        },
+                        "locked": true,
+                    })
+                } else {
+                    let range = parameter.range.map(|range| {
+                        crate::model::contract::CoreParameterRange {
+                            min: crate::model::contract::canonical_core_parameter(range.min),
+                            max: crate::model::contract::canonical_core_parameter(range.max),
+                        }
+                    });
+                    json!({
+                        "name": &parameter.name,
+                        "default": crate::model::contract::canonical_core_parameter(parameter.default_value),
+                        "range": range,
+                    })
+                }
             })
             .collect();
         let produces_text = capabilities.produces(Modality::Text);
@@ -359,6 +962,30 @@ impl ModelCatalog {
         // Discovery clients cache /api/show by digest, including across server restarts.
         let mut digest = Sha256::new();
         digest.update(model.identity);
+        if let Some(alias) = model_alias {
+            for (k, v) in &alias.core_parameters {
+                digest.update((k.len() as u64).to_le_bytes());
+                digest.update(k.as_bytes());
+                digest.update(
+                    crate::model::contract::canonical_core_parameter(*v)
+                        .to_bits()
+                        .to_le_bytes(),
+                );
+            }
+            for (key, values) in &alias.allowed_core_parameters {
+                digest.update(b"allow:");
+                digest.update((key.len() as u64).to_le_bytes());
+                digest.update(key.as_bytes());
+                digest.update((values.len() as u64).to_le_bytes());
+                for value in values {
+                    digest.update(
+                        crate::model::contract::canonical_core_parameter(*value)
+                            .to_bits()
+                            .to_le_bytes(),
+                    );
+                }
+            }
+        }
         digest.update(ollama_info.to_string().as_bytes());
         let ollama_model = json!({
             "name": id,
@@ -368,17 +995,16 @@ impl ModelCatalog {
             "digest": format!("{:x}", digest.finalize()),
             "details": details,
         });
-        Self {
+        ModelEntry {
             card,
             model_info,
-            names,
             ollama_model,
             ollama_info,
         }
     }
 
     pub(super) fn accepts(&self, name: &str) -> bool {
-        self.names.contains(name)
+        self.by_name.contains_key(name)
     }
 }
 
@@ -415,8 +1041,29 @@ where
     )))
 }
 
+#[cfg(test)]
+pub(super) fn router_with_aliases<S>(
+    model: &ModelConfig,
+    capabilities: &CoreCapabilities,
+    served_names: &[String],
+    model_aliases: &[ModelAlias],
+    thinking_token_budget: Option<u32>,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    router_with_catalog(Arc::new(ModelCatalog::new_with_aliases(
+        model,
+        capabilities,
+        served_names,
+        model_aliases,
+        thinking_token_budget,
+    )))
+}
+
 async fn ollama_list(State(catalog): State<Arc<ModelCatalog>>) -> Json<Value> {
-    Json(json!({"models": [&catalog.ollama_model]}))
+    let models: Vec<&Value> = catalog.entries.iter().map(|e| &e.ollama_model).collect();
+    Json(json!({"models": models}))
 }
 
 #[derive(Deserialize)]
@@ -448,8 +1095,8 @@ async fn ollama_show(
         )
             .into_response();
     }
-    if catalog.names.contains(&request.model) {
-        Json(catalog.ollama_info.clone()).into_response()
+    if let Some(&idx) = catalog.by_name.get(&request.model) {
+        Json(catalog.entries[idx].ollama_info.clone()).into_response()
     } else {
         (
             StatusCode::NOT_FOUND,
@@ -462,11 +1109,13 @@ async fn ollama_show(
 }
 
 async fn list(State(catalog): State<Arc<ModelCatalog>>) -> Json<Value> {
-    Json(json!({"object": "list", "data": [&catalog.card]}))
+    let data: Vec<&Value> = catalog.entries.iter().map(|e| &e.card).collect();
+    Json(json!({"object": "list", "data": data}))
 }
 
 async fn model_info(State(catalog): State<Arc<ModelCatalog>>) -> Json<Value> {
-    Json(json!({"data": [&catalog.model_info]}))
+    let data: Vec<&Value> = catalog.entries.iter().map(|e| &e.model_info).collect();
+    Json(json!({"data": data}))
 }
 
 pub(super) fn model_not_found_body(model: &str) -> Value {
@@ -479,8 +1128,8 @@ pub(super) fn model_not_found_body(model: &str) -> Value {
 }
 
 async fn retrieve(State(catalog): State<Arc<ModelCatalog>>, Path(model): Path<String>) -> Response {
-    if catalog.names.contains(&model) {
-        Json(catalog.card.clone()).into_response()
+    if let Some(&idx) = catalog.by_name.get(&model) {
+        Json(catalog.entries[idx].card.clone()).into_response()
     } else {
         (StatusCode::NOT_FOUND, Json(model_not_found_body(&model))).into_response()
     }
@@ -545,7 +1194,9 @@ mod tests {
     #[test]
     fn metadata_reports_effective_limits_and_prepared_modalities() {
         let mut model = config();
-        let text = ModelCatalog::new(&model, &capabilities_for(&model), &[], None).card;
+        let text = ModelCatalog::new(&model, &capabilities_for(&model), &[], None).entries[0]
+            .card
+            .clone();
         assert_eq!(text["max_model_len"], 8192);
         assert_eq!(text["flare"]["max_concurrency"], 3);
         assert_eq!(text["flare"]["prefill_chunk_size"], 512);
@@ -577,7 +1228,9 @@ mod tests {
             },
         ];
         let parameter_card =
-            ModelCatalog::new(&model, &capabilities_for(&model), &[], None).card;
+            ModelCatalog::new(&model, &capabilities_for(&model), &[], None).entries[0]
+                .card
+                .clone();
         assert_eq!(
             parameter_card["flare"]["core_parameters"],
             json!([
@@ -614,7 +1267,9 @@ mod tests {
 
         assert_eq!(text["flare"]["max_top_logprobs"], 0);
         model.max_top_logprobs = crate::execution::MAX_TOP_LOGPROBS;
-        let logprobs = ModelCatalog::new(&model, &capabilities_for(&model), &[], None).card;
+        let logprobs = ModelCatalog::new(&model, &capabilities_for(&model), &[], None).entries[0]
+            .card
+            .clone();
         assert_eq!(logprobs["permission"][0]["allow_logprobs"], true);
         assert_eq!(
             logprobs["flare"]["max_top_logprobs"],
@@ -629,7 +1284,9 @@ mod tests {
             patch_capacities: vec![1024],
             patch_features: 0,
         };
-        let vision = ModelCatalog::new(&model, &capabilities_for(&model), &[], None).card;
+        let vision = ModelCatalog::new(&model, &capabilities_for(&model), &[], None).entries[0]
+            .card
+            .clone();
         assert_eq!(vision["max_model_len"], 4096);
         assert_eq!(
             vision["flare"]["input_modalities"],
@@ -669,15 +1326,15 @@ mod tests {
             let aliases = aliases.into_iter().map(String::from).collect::<Vec<_>>();
             let model = config();
             let catalog = ModelCatalog::new(&model, &capabilities_for(&model), &aliases, None);
-            assert_eq!(catalog.card["id"], expected);
-            assert_eq!(catalog.card["root"], "organization/model");
-            assert!(catalog.names.contains("organization/model"));
-            assert!(!catalog.names.contains(""));
+            assert_eq!(catalog.entries[0].card["id"], expected);
+            assert_eq!(catalog.entries[0].card["root"], "organization/model");
+            assert!(catalog.by_name.contains_key("organization/model"));
+            assert!(!catalog.by_name.contains_key(""));
             assert!(
                 aliases
                     .iter()
                     .filter(|name| !name.is_empty())
-                    .all(|name| catalog.names.contains(name))
+                    .all(|name| catalog.by_name.contains_key(name))
             );
         }
     }
@@ -740,7 +1397,8 @@ mod tests {
                         terminal_markers: vec![],
                     });
                     let catalog = ModelCatalog::new(&model, &capabilities_for(&model), &[], None);
-                    let capabilities = catalog.ollama_info["capabilities"].as_array().unwrap();
+                    let capabilities =
+                        catalog.entries[0].ollama_info["capabilities"].as_array().unwrap();
                     assert!(capabilities.contains(&json!("completion")));
                     assert_eq!(capabilities.contains(&json!("vision")), vision);
                     assert_eq!(capabilities.contains(&json!("tools")), tools);
@@ -758,23 +1416,27 @@ mod tests {
     fn ollama_digest_invalidates_cached_metadata() {
         let mut model = config();
         let caps = capabilities_for(&model);
-        let original = ModelCatalog::new(&model, &caps, &[], None).ollama_model["digest"].clone();
+        let original = ModelCatalog::new(&model, &caps, &[], None).entries[0].ollama_model
+            ["digest"]
+            .clone();
         assert_eq!(
             original,
-            ModelCatalog::new(&model, &caps, &[], None).ollama_model["digest"]
+            ModelCatalog::new(&model, &caps, &[], None).entries[0].ollama_model["digest"]
         );
         model.limits.max_sequence_tokens /= 2;
-        let reduced = ModelCatalog::new(&model, &caps, &[], None).ollama_model["digest"].clone();
+        let reduced = ModelCatalog::new(&model, &caps, &[], None).entries[0].ollama_model["digest"]
+            .clone();
         assert_ne!(original, reduced);
         model.identity[0] = 1;
         assert_ne!(
             reduced,
-            ModelCatalog::new(&model, &caps, &[], None).ollama_model["digest"]
+            ModelCatalog::new(&model, &caps, &[], None).entries[0].ollama_model["digest"]
         );
         let fresh = config();
         assert_ne!(
             original,
             ModelCatalog::new(&fresh, &capabilities_for(&fresh), &["alias".into()], None)
+                .entries[0]
                 .ollama_model["digest"]
         );
     }
@@ -956,28 +1618,37 @@ mod tests {
             }),
         };
         let catalog = ModelCatalog::new(&model, &caps, &[], None);
-        assert_eq!(catalog.model_info["model_info"]["mode"], "video_generation");
         assert_eq!(
-            catalog.model_info["model_info"]["supported_endpoints"],
+            catalog.entries[0].model_info["model_info"]["mode"],
+            "video_generation"
+        );
+        assert_eq!(
+            catalog.entries[0].model_info["model_info"]["supported_endpoints"],
             json!(["/v1/videos"])
         );
         assert_eq!(
-            catalog.model_info["model_info"]["supported_video_sizes"],
+            catalog.entries[0].model_info["model_info"]["supported_video_sizes"],
             json!(["1280x720"])
         );
         assert_eq!(
-            catalog.model_info["model_info"]["default_video_size"],
+            catalog.entries[0].model_info["model_info"]["default_video_size"],
             "1280x720"
         );
         assert_eq!(
-            catalog.ollama_info["capabilities"],
+            catalog.entries[0].ollama_info["capabilities"],
             json!(["vision", "video_generation"])
         );
-        assert_eq!(catalog.card["flare"]["default_video_size"], "1280x720");
-        assert_eq!(catalog.card["flare"]["default_video_seconds"], "5.04");
-        assert_eq!(catalog.card["flare"]["video_i2v"], true);
         assert_eq!(
-            catalog.card["flare"]["video_variants"][0],
+            catalog.entries[0].card["flare"]["default_video_size"],
+            "1280x720"
+        );
+        assert_eq!(
+            catalog.entries[0].card["flare"]["default_video_seconds"],
+            "5.04"
+        );
+        assert_eq!(catalog.entries[0].card["flare"]["video_i2v"], true);
+        assert_eq!(
+            catalog.entries[0].card["flare"]["video_variants"][0],
             json!({
                 "size": "1280x720",
                 "width": 1280,
@@ -996,17 +1667,365 @@ mod tests {
         rgb_only_caps.video_outputs.clear();
         let rgb_catalog = ModelCatalog::new(&model, &rgb_only_caps, &[], None);
         assert_ne!(
-            rgb_catalog.model_info["model_info"]["mode"],
+            rgb_catalog.entries[0].model_info["model_info"]["mode"],
             "video_generation"
         );
         assert_eq!(
-            rgb_catalog.model_info["model_info"]["supported_endpoints"],
+            rgb_catalog.entries[0].model_info["model_info"]["supported_endpoints"],
             json!([])
         );
-        assert!(!rgb_catalog.ollama_info["capabilities"]
+        assert!(!rgb_catalog.entries[0].ollama_info["capabilities"]
             .as_array()
             .unwrap()
             .iter()
             .any(|v| v == "video_generation"));
+    }
+
+    #[test]
+    fn parse_hybrid_alias_validates_allowlist_syntax_and_round_trips() {
+        let hybrid = parse_model_alias(
+            "DeepSeek-V4.1-Flash-1214-DSH=steering_scale=0.0;allow:atlas_stir_tool=0|1|2|3,atlas_stir_scale=0.0|1.0",
+        )
+        .unwrap();
+        assert_eq!(hybrid.name, "DeepSeek-V4.1-Flash-1214-DSH");
+        assert_eq!(hybrid.core_parameters.len(), 1);
+        assert_eq!(hybrid.core_parameters["steering_scale"], 0.0);
+        assert!(hybrid.locked_keys.contains("steering_scale"));
+        assert_eq!(hybrid.allowed_core_parameters["atlas_stir_tool"], vec![0.0, 1.0, 2.0, 3.0]);
+        assert_eq!(hybrid.allowed_core_parameters["atlas_stir_scale"], vec![0.0, 1.0]);
+        assert_eq!(
+            parse_model_alias(&hybrid.to_cli_spec()).unwrap(),
+            hybrid,
+            "to_cli_spec must round-trip hybrid aliases"
+        );
+
+        let allow_only = parse_model_alias("DSH=;allow:atlas_stir_tool=0|1").unwrap();
+        assert!(allow_only.core_parameters.is_empty());
+        assert!(allow_only.locked_keys.is_empty());
+        assert_eq!(allow_only.allowed_core_parameters["atlas_stir_tool"], vec![0.0, 1.0]);
+
+        for bad in [
+            "alias=steering_scale=0.0;allow:",
+            "alias=steering_scale=0.0;allow:steering_scale=1.0",
+            "alias=steering_scale=0.0;allow:tool=0|1;allow:tool=2",
+            "alias=steering_scale=0.0;allow:tool=0|1,tool=2|3",
+            "alias=steering_scale=0.0;allow:tool=",
+            "alias=steering_scale=0.0;allow:tool=0||1",
+            "alias=steering_scale=0.0;allow:tool=0|0",
+            "alias=steering_scale=0.0;allow:tool=nan",
+            "alias=steering_scale=0.0;allow:=1",
+            "alias=steering_scale=0.0;allow:tool",
+        ] {
+            assert!(parse_model_alias(bad).is_err(), "expected rejection for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn hybrid_alias_validation_and_resolution_enforce_locked_allowed_and_default_rules() {
+        let mut model = config();
+        model.contract.core_parameters = vec![
+            crate::model::contract::CoreParameter {
+                name: "steering_scale".into(),
+                default_value: 0.0,
+                range: Some(crate::model::contract::CoreParameterRange { min: 0.0, max: 1.0 }),
+            },
+            crate::model::contract::CoreParameter {
+                name: "atlas_stir_tool".into(),
+                default_value: 0.0,
+                range: Some(crate::model::contract::CoreParameterRange { min: 0.0, max: 3.0 }),
+            },
+            crate::model::contract::CoreParameter {
+                name: "atlas_stir_scale".into(),
+                default_value: 0.0,
+                range: Some(crate::model::contract::CoreParameterRange { min: 0.0, max: 2.0 }),
+            },
+        ];
+        let raw = parse_model_alias(
+            "DSH=steering_scale=0.0;allow:atlas_stir_tool=0|1|2|3,atlas_stir_scale=0.0|1.0",
+        )
+        .unwrap();
+        let resolved = validate_and_resolve_aliases(&model.contract, &[raw]).unwrap();
+        assert_eq!(resolved[0].core_parameters["steering_scale"], 0.0);
+        assert_eq!(resolved[0].core_parameters["atlas_stir_tool"], 0.0);
+        assert_eq!(resolved[0].core_parameters["atlas_stir_scale"], 0.0);
+        assert_eq!(resolved[0].locked_keys.len(), 1);
+        assert!(resolved[0].locked_keys.contains("steering_scale"));
+
+        let bindings = AliasBindings::from_resolved(resolved);
+        let defaults = bindings
+            .resolve_request(Some("DSH"), false, &CoreParameters::new(), "fallback")
+            .unwrap();
+        assert_eq!(defaults.0, "DSH");
+        let defaults_map = defaults.1.unwrap();
+        assert_eq!(defaults_map["steering_scale"], 0.0);
+        assert_eq!(defaults_map["atlas_stir_tool"], 0.0);
+        assert_eq!(defaults_map["atlas_stir_scale"], 0.0);
+
+        let mut requested = CoreParameters::new();
+        requested.insert("atlas_stir_tool".into(), 2.0);
+        requested.insert("atlas_stir_scale".into(), 1.0);
+        let selected = bindings
+            .resolve_request(Some("DSH"), true, &requested, "fallback")
+            .unwrap()
+            .1
+            .unwrap();
+        assert_eq!(selected["steering_scale"], 0.0);
+        assert_eq!(selected["atlas_stir_tool"], 2.0);
+        assert_eq!(selected["atlas_stir_scale"], 1.0);
+
+        // Empty supplied core_parameters on a hybrid alias falls back to defaults.
+        let empty = bindings
+            .resolve_request(Some("DSH"), true, &CoreParameters::new(), "fallback")
+            .unwrap()
+            .1
+            .unwrap();
+        assert_eq!(empty, defaults_map);
+
+        let mut locked_override = CoreParameters::new();
+        locked_override.insert("steering_scale".into(), 1.0);
+        assert_eq!(
+            bindings.resolve_request(Some("DSH"), true, &locked_override, "fallback"),
+            Err(AliasRejection::LockedCoreParameter("steering_scale".into()))
+        );
+        let mut unknown = CoreParameters::new();
+        unknown.insert("unknown_knob".into(), 1.0);
+        assert_eq!(
+            bindings.resolve_request(Some("DSH"), true, &unknown, "fallback"),
+            Err(AliasRejection::CoreParameterNotAllowed("unknown_knob".into()))
+        );
+        let mut out_of_set = CoreParameters::new();
+        out_of_set.insert("atlas_stir_tool".into(), 4.0);
+        assert_eq!(
+            bindings.resolve_request(Some("DSH"), true, &out_of_set, "fallback"),
+            Err(AliasRejection::CoreParameterValueNotAllowed {
+                key: "atlas_stir_tool".into(),
+                value: 4.0,
+            })
+        );
+
+        // Startup validation rejects undeclared and out-of-bounds allowlists.
+        let undeclared = parse_model_alias("DSH=steering_scale=0.0;allow:missing=1").unwrap();
+        assert!(validate_and_resolve_aliases(&model.contract, &[undeclared]).is_err());
+        let out_of_bounds =
+            parse_model_alias("DSH=steering_scale=0.0;allow:atlas_stir_tool=0|4").unwrap();
+        assert!(validate_and_resolve_aliases(&model.contract, &[out_of_bounds]).is_err());
+        assert!(
+            parse_model_alias("DSH=steering_scale=0.0;allow:steering_scale=1.0").is_err(),
+            "locked core parameters must not also be allowlisted"
+        );
+
+        let capabilities = capabilities_for(&model);
+        let resolved = validate_and_resolve_aliases(
+            &model.contract,
+            &[parse_model_alias(
+                "DSH=steering_scale=0.0;allow:atlas_stir_tool=0|1|2|3,atlas_stir_scale=0.0|1.0",
+            )
+            .unwrap()],
+        )
+        .unwrap();
+        let catalog =
+            ModelCatalog::new_with_aliases(&model, &capabilities, &[], &resolved, None);
+        let card = &catalog.entries[0].card["flare"]["core_parameters"];
+        assert_eq!(card[0]["name"], "steering_scale");
+        assert_eq!(card[0]["locked"], true);
+        assert_eq!(card[1]["name"], "atlas_stir_tool");
+        assert_eq!(card[1]["locked"], false);
+        assert_eq!(card[1]["allowlisted"], true);
+        assert_eq!(card[1]["allowed_values"], json!([0.0, 1.0, 2.0, 3.0]));
+    }
+
+    #[test]
+    fn parse_model_alias_validates_syntax_and_fp32_bounds() {
+        let stock = parse_model_alias("DeepSeek-V4.1-Flash-1214=steering_scale=-0.0").unwrap();
+        assert_eq!(stock.name, "DeepSeek-V4.1-Flash-1214");
+        assert_eq!(stock.core_parameters["steering_scale"].to_bits(), 0.0f32.to_bits());
+        assert_eq!(stock.to_cli_spec(), "DeepSeek-V4.1-Flash-1214=steering_scale=0");
+
+        let multi = parse_model_alias("org/model-v2=alpha=0.5,beta=1.0").unwrap();
+        assert_eq!(multi.name, "org/model-v2");
+        assert_eq!(multi.core_parameters["alpha"], 0.5);
+        assert_eq!(multi.core_parameters["beta"], 1.0);
+        assert_eq!(multi.to_cli_spec(), "org/model-v2=alpha=0.5,beta=1");
+
+        for bad in [
+            "",
+            "no-equals",
+            "=steering_scale=0.0",
+            "   =steering_scale=0.0",
+            "alias=",
+            "alias=   ",
+            "alias=steering_scale",
+            "alias==1.0",
+            "alias=steering_scale=nan",
+            "alias=steering_scale=inf",
+            "alias=steering_scale=1e300",
+            "alias=steering_scale=1e-100",
+            "alias=a=0.0,a=1.0",
+        ] {
+            assert!(parse_model_alias(bad).is_err(), "expected rejection for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn validate_and_resolve_aliases_enforces_contract_and_locks_parameters() {
+        let mut model = config();
+        model.contract.core_parameters = vec![
+            crate::model::contract::CoreParameter {
+                name: "steering_scale".into(),
+                default_value: 0.0,
+                range: Some(crate::model::contract::CoreParameterRange { min: 0.0, max: 1.0 }),
+            },
+            crate::model::contract::CoreParameter {
+                name: "aux_gain".into(),
+                default_value: 0.25,
+                range: None,
+            },
+        ];
+
+        let raw = vec![
+            parse_model_alias("DeepSeek-V4.1-Flash-1214=steering_scale=0.0").unwrap(),
+            parse_model_alias("DeepSeek-V4.1-Flash-1214-Uncensored=steering_scale=1.0").unwrap(),
+        ];
+        let resolved = validate_and_resolve_aliases(&model.contract, &raw).unwrap();
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].core_parameters["steering_scale"], 0.0);
+        assert_eq!(resolved[0].core_parameters["aux_gain"], 0.25);
+        assert_eq!(resolved[1].core_parameters["steering_scale"], 1.0);
+        assert_eq!(resolved[1].core_parameters["aux_gain"], 0.25);
+
+        let bindings = AliasBindings::from_resolved(resolved);
+        assert!(bindings.is_configured());
+        assert_eq!(
+            bindings.resolve_request(Some("DeepSeek-V4.1-Flash-1214"), false, &CoreParameters::new(), "fallback"),
+            Ok((
+                "DeepSeek-V4.1-Flash-1214".into(),
+                Some(bindings.aliases()[0].core_parameters.clone()),
+            ))
+        );
+        assert_eq!(
+            bindings.resolve_request(
+                Some("DeepSeek-V4.1-Flash-1214-Uncensored"),
+                false,
+                &CoreParameters::new(),
+                "fallback"
+            ),
+            Ok((
+                "DeepSeek-V4.1-Flash-1214-Uncensored".into(),
+                Some(bindings.aliases()[1].core_parameters.clone()),
+            ))
+        );
+        assert_eq!(
+            bindings.resolve_request(Some("DeepSeek-V4.1-Flash-1214"), true, &CoreParameters::new(), "fallback"),
+            Err(AliasRejection::CoreParametersLocked)
+        );
+        assert_eq!(
+            bindings.resolve_request(None, false, &CoreParameters::new(), "fallback"),
+            Err(AliasRejection::MissingModel)
+        );
+        assert_eq!(
+            bindings.resolve_request(Some("organization/model"), false, &CoreParameters::new(), "fallback"),
+            Err(AliasRejection::UnknownModel("organization/model".into()))
+        );
+
+        let unconfigured = AliasBindings::default();
+        assert!(!unconfigured.is_configured());
+        assert_eq!(
+            unconfigured.resolve_request(Some("anything"), true, &CoreParameters::new(), "default-name"),
+            Ok(("default-name".into(), None))
+        );
+
+        assert!(
+            validate_and_resolve_aliases(
+                &model.contract,
+                &[parse_model_alias("bad=undeclared=1.0").unwrap()]
+            )
+            .is_err()
+        );
+        assert!(
+            validate_and_resolve_aliases(
+                &model.contract,
+                &[parse_model_alias("bad=steering_scale=1.5").unwrap()]
+            )
+            .is_err()
+        );
+        assert!(
+            validate_and_resolve_aliases(
+                &model.contract,
+                &[
+                    parse_model_alias("dup=steering_scale=0.0").unwrap(),
+                    parse_model_alias("dup=steering_scale=1.0").unwrap(),
+                ]
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn http_discovery_exposes_every_configured_model_alias_and_locked_parameters() {
+        let mut model = config();
+        model.contract.core_parameters = vec![crate::model::contract::CoreParameter {
+            name: "steering_scale".into(),
+            default_value: 0.0,
+            range: Some(crate::model::contract::CoreParameterRange { min: 0.0, max: 1.0 }),
+        }];
+        let aliases = validate_and_resolve_aliases(
+            &model.contract,
+            &[
+                parse_model_alias("DeepSeek-V4.1-Flash-1214=steering_scale=0.0").unwrap(),
+                parse_model_alias("DeepSeek-V4.1-Flash-1214-Uncensored=steering_scale=1.0")
+                    .unwrap(),
+            ],
+        )
+        .unwrap();
+        let router = router_with_aliases::<()>(&model, &capabilities_for(&model), &[], &aliases, None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let result = tokio::task::spawn_blocking(move || {
+            let (status, list) = get(address, "/v1/models");
+            assert_eq!(status, 200);
+            let cards = list["data"].as_array().unwrap();
+            assert_eq!(cards.len(), 2);
+            assert_eq!(cards[0]["id"], "DeepSeek-V4.1-Flash-1214");
+            assert_eq!(cards[0]["root"], "organization/model");
+            assert_eq!(
+                cards[0]["flare"]["core_parameters"],
+                json!([{"name":"steering_scale","default":0.0,"range":{"min":0.0,"max":0.0},"locked":true}])
+            );
+            assert_eq!(cards[1]["id"], "DeepSeek-V4.1-Flash-1214-Uncensored");
+            assert_eq!(cards[1]["root"], "organization/model");
+            assert_eq!(
+                cards[1]["flare"]["core_parameters"],
+                json!([{"name":"steering_scale","default":1.0,"range":{"min":1.0,"max":1.0},"locked":true}])
+            );
+
+            let (s0, c0) = get(address, "/v1/models/DeepSeek-V4.1-Flash-1214");
+            assert_eq!(s0, 200);
+            assert_eq!(c0, cards[0]);
+            let (s1, c1) = get(address, "/v1/models/DeepSeek-V4.1-Flash-1214-Uncensored");
+            assert_eq!(s1, 200);
+            assert_eq!(c1, cards[1]);
+            let (s_raw, err_raw) = get(address, "/v1/models/organization/model");
+            assert_eq!(s_raw, 404);
+            assert_eq!(err_raw["error"]["code"], "model_not_found");
+
+            let (s_info, info) = get(address, "/v1/model/info");
+            assert_eq!(s_info, 200);
+            let infos = info["data"].as_array().unwrap();
+            assert_eq!(infos.len(), 2);
+            assert_eq!(infos[0]["model_name"], "DeepSeek-V4.1-Flash-1214");
+            assert_eq!(infos[1]["model_name"], "DeepSeek-V4.1-Flash-1214-Uncensored");
+
+            let (s_tags, tags) = get(address, "/api/tags");
+            assert_eq!(s_tags, 200);
+            let ollama_models = tags["models"].as_array().unwrap();
+            assert_eq!(ollama_models.len(), 2);
+            assert_eq!(ollama_models[0]["name"], "DeepSeek-V4.1-Flash-1214");
+            assert_eq!(ollama_models[1]["name"], "DeepSeek-V4.1-Flash-1214-Uncensored");
+            assert_ne!(ollama_models[0]["digest"], ollama_models[1]["digest"]);
+        })
+        .await;
+        serving.abort();
+        result.unwrap();
     }
 }

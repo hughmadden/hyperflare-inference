@@ -1110,14 +1110,45 @@ pub(super) async fn create(
         Err(err) => return images::rejection(&state, &req_id, "decode", err),
     };
 
-    let decoded = match decode_video_object(&state, &catalog, &object, multipart_ref) {
+    let supplied = images::object_supplies_core_parameters(
+        &state.runtime.config().contract,
+        &object,
+    );
+    let client_core_parameters = match images::client_diffusion_core_parameters(
+        &state.runtime.config().contract,
+        &object,
+    ) {
+        Ok(params) => params,
+        Err(failure) => return images::rejection(&state, &req_id, "decode", failure),
+    };
+    let (alias_model, locked_core_parameters) = match state.aliases.resolve_request(
+        object.get("model").and_then(Value::as_str),
+        supplied,
+        &client_core_parameters,
+        &state.response_model,
+    ) {
+        Ok(pair) => pair,
+        Err(rejection) => {
+            let (status, err_body) = rejection.into_http_parts(Protocol::Chat);
+            return images::with_request_id((status, Json(err_body)).into_response(), &req_id);
+        }
+    };
+
+    let mut decoded = match decode_video_object(&state, &catalog, &object, multipart_ref) {
         Ok(d) => d,
         Err(err) => return images::rejection(&state, &req_id, "decode", err),
     };
+    if let Some(locked) = locked_core_parameters {
+        decoded.core_parameters = locked;
+    }
 
-    let model_name = match check_model_name(&state, &model_catalog, decoded.model.as_deref()) {
-        Ok(m) => m,
-        Err(err) => return images::rejection(&state, &req_id, "admission", err),
+    let model_name = if state.aliases.is_configured() {
+        alias_model
+    } else {
+        match check_model_name(&state, &model_catalog, decoded.model.as_deref()) {
+            Ok(m) => m,
+            Err(err) => return images::rejection(&state, &req_id, "admission", err),
+        }
     };
 
     let Ok(frontend_permit) = state.frontend_slots.clone().acquire_owned().await else {
@@ -2370,6 +2401,7 @@ mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            aliases: Arc::new(crate::server::models::AliasBindings::default()),
         });
         let app = super::super::router(state, &served_names, 4 * 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

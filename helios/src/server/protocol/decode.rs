@@ -1099,7 +1099,14 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
             "token observation extensions require /v1/chat/completions",
         ));
     }
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let core_parameters_supplied = body.get("core_parameters").is_some();
     Ok(Decoded {
+        model,
+        core_parameters_supplied,
         request,
         stream: flag(&body, "stream", false)?,
         echo: flag(&body, "echo", false)?,
