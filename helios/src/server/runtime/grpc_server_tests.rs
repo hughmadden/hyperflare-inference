@@ -197,6 +197,9 @@ async fn spawn_grpc_http_server(
         has_grammar_delivery,
         manifest_buffers: Arc::new(Vec::new()),
         world_size: 1,
+        max_resume_batch: 0,
+        has_scored_prefill: false,
+        tap_hub: crate::server::observatory::TapHub::new(),
     });
     let manifest = crate::model::testing::manifest(model.config());
     let capabilities = Arc::new(
@@ -253,6 +256,7 @@ async fn spawn_grpc_http_server(
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         aliases,
         overlays: crate::server::overlays::OverlayManager::empty(),
+        observatory: crate::server::observatory::ObservatoryState::empty(),
     });
     let app = router(state, &served_names, 1024 * 1024);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2015,6 +2019,9 @@ async fn grpc_create_continuation_prefill_and_session_enforce_overlay_binding_an
         has_grammar_delivery: false,
         manifest_buffers: Arc::new(Vec::new()),
         world_size: 1,
+        max_resume_batch: 0,
+        has_scored_prefill: false,
+        tap_hub: crate::server::observatory::TapHub::new(),
     });
     let manifest = crate::model::testing::manifest(model.config());
     let capabilities = Arc::new(
@@ -2084,6 +2091,7 @@ async fn grpc_create_continuation_prefill_and_session_enforce_overlay_binding_an
         response_model,
         aliases: aliases.clone(),
         overlays: overlays.clone(),
+        observatory: crate::server::observatory::ObservatoryState::empty(),
         started: std::time::Instant::now(),
         generated: Mutex::new(std::collections::VecDeque::new()),
         accepting: Mutex::new(true),
