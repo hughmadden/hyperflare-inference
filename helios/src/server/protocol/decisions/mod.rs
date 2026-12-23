@@ -344,6 +344,15 @@ pub(in crate::server) async fn generate(
                         },
                     )?;
             }
+            if let Err(error) = crate::server::overlays::validate_untrusted_spans_within(
+                &prompt.untrusted_spans,
+                prompt.tokens.len(),
+            ) {
+                return Err((
+                    crate::server::status(&error),
+                    protocol::Protocol::Chat.failure(&error),
+                ));
+            }
             let (overlay_digest, overlay_lease) = prepare_state
                 .overlays
                 .acquire_request_binding(

@@ -732,6 +732,7 @@ fn prepare_inference_inner(
         }
         super::overlays::canonicalize_untrusted_spans(&merged)?
     };
+    super::overlays::validate_untrusted_spans_within(&untrusted_spans, tokens.len())?;
     Ok(PreparedInference {
         prompt: Prompt {
             tokens,

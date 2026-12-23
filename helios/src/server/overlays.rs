@@ -104,6 +104,22 @@ pub fn canonicalize_untrusted_spans(raw: &[[u32; 2]]) -> Result<Vec<[u32; 2]>> {
     Ok(merged)
 }
 
+/// Fail-closed check ensuring all canonicalized `untrusted_spans` lie strictly within
+/// the prompt token count (`end <= prompt_tokens`) so spans can never spill onto decode tokens.
+pub fn validate_untrusted_spans_within(spans: &[[u32; 2]], prompt_tokens: usize) -> Result<()> {
+    if let Some(&[start, end]) = spans.last()
+        && (end as usize) > prompt_tokens
+    {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            format!(
+                "untrusted_spans entry [{start}, {end}] exceeds prompt token count {prompt_tokens}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Canonical SHA-256 digest of a canonicalized `untrusted_spans` slice (`None` when empty).
 pub fn untrusted_spans_digest(spans: &[[u32; 2]]) -> Option<[u8; 32]> {
     if spans.is_empty() {

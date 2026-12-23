@@ -2229,6 +2229,12 @@ async fn post_extract(State(state): State<Arc<HttpState>>, body: Bytes) -> Respo
             Ok(b) => b,
             Err(err) => return map_overlay_error(err),
         };
+    if let Some(min_tokens) = token_lists.iter().map(Vec::len).min()
+        && let Err(err) =
+            super::overlays::validate_untrusted_spans_within(&canonical_spans, min_tokens)
+    {
+        return map_overlay_error(err);
+    }
 
     let capture_final = readout == ReadoutKind::Final
         && effective_layers
@@ -2847,6 +2853,11 @@ async fn post_patched_forward(State(state): State<Arc<HttpState>>, body: Bytes) 
             Ok(b) => b,
             Err(err) => return map_overlay_error(err),
         };
+    if let Err(err) =
+        super::overlays::validate_untrusted_spans_within(&canonical_spans, req.token_ids.len())
+    {
+        return map_overlay_error(err);
+    }
 
     let need_final = req.return_logits
         || (readout == ReadoutKind::Final
@@ -3206,6 +3217,11 @@ async fn post_patchscope(State(state): State<Arc<HttpState>>, body: Bytes) -> Re
             Ok(b) => b,
             Err(err) => return map_overlay_error(err),
         };
+    if let Err(err) =
+        super::overlays::validate_untrusted_spans_within(&canonical_spans, tokens.len())
+    {
+        return map_overlay_error(err);
+    }
 
     let probe_lock = Arc::clone(&state.observatory.probe_mu).lock_owned().await;
     // When live dynamic steering is non-empty and `suppress_steering` is requested, also zero
@@ -3513,6 +3529,20 @@ async fn post_decisions(State(state): State<Arc<HttpState>>, body: Bytes) -> Res
             Ok(b) => b,
             Err(err) => return map_overlay_error(err),
         };
+    let max_span_tokens = if req.reuse_prefix && !req.prefix_ids.is_empty() {
+        req.prefix_ids.len()
+    } else {
+        req.questions
+            .iter()
+            .map(|q| req.prefix_ids.len() + q.suffix_ids.len())
+            .min()
+            .unwrap_or(req.prefix_ids.len())
+    };
+    if let Err(err) =
+        super::overlays::validate_untrusted_spans_within(&canonical_spans, max_span_tokens)
+    {
+        return map_overlay_error(err);
+    }
 
     let lp_cap = model_cfg.logprob_token_id_capacity;
     let per_q_unique: Vec<Vec<u32>> = req
@@ -3898,6 +3928,11 @@ async fn post_nll(State(state): State<Arc<HttpState>>, body: Bytes) -> Response 
             Ok(b) => b,
             Err(err) => return map_overlay_error(err),
         };
+    if let Err(err) =
+        super::overlays::validate_untrusted_spans_within(&canonical_spans, req.token_ids.len())
+    {
+        return map_overlay_error(err);
+    }
 
     let salt = state.observatory.next_ephemeral_salt(state.run, "nll");
     let mut prompt = build_observatory_prompt(
@@ -4278,6 +4313,11 @@ async fn post_branch_steer(State(state): State<Arc<HttpState>>, body: Bytes) -> 
             Ok(b) => b,
             Err(err) => return map_overlay_error(err),
         };
+    if let Err(err) =
+        super::overlays::validate_untrusted_spans_within(&canonical_spans, req.prefix_ids.len())
+    {
+        return map_overlay_error(err);
+    }
 
     let branch_pos = req.prefix_ids.len();
     let branch_salt = state.observatory.next_ephemeral_salt(state.run, "branch");
