@@ -453,16 +453,24 @@ pub(super) struct AliasBindings {
     /// request to name an alias. When false, dynamic overlay aliases may still be advertised
     /// alongside the default base model without rejecting base-model requests.
     strict_aliases: bool,
+    /// Dynamic overlay alias names that were previously published and later deleted. Requests
+    /// naming a retired alias fail closed with `UnknownModel` (404) instead of silently falling
+    /// back to the base model.
+    retired_aliases: HashSet<String>,
 }
 
 impl AliasBindings {
     #[cfg(test)]
     pub(super) fn from_resolved(aliases: Vec<ModelAlias>) -> Self {
         let strict_aliases = !aliases.is_empty();
-        Self::from_resolved_with_mode(aliases, strict_aliases)
+        Self::from_resolved_with_mode(aliases, strict_aliases, HashSet::new())
     }
 
-    pub(super) fn from_resolved_with_mode(aliases: Vec<ModelAlias>, strict_aliases: bool) -> Self {
+    pub(super) fn from_resolved_with_mode(
+        aliases: Vec<ModelAlias>,
+        strict_aliases: bool,
+        retired_aliases: HashSet<String>,
+    ) -> Self {
         let mut by_name = HashMap::with_capacity(aliases.len());
         for (idx, alias) in aliases.iter().enumerate() {
             by_name.insert(alias.name.clone(), idx);
@@ -471,6 +479,7 @@ impl AliasBindings {
             aliases,
             by_name,
             strict_aliases,
+            retired_aliases,
         }
     }
 
@@ -486,7 +495,8 @@ impl AliasBindings {
     ///
     /// Without configured static aliases, base-model requests return the default response model
     /// and leave client `core_parameters` untouched, while requests naming a dynamically published
-    /// overlay alias resolve against that alias. Locked-only aliases reject every client-supplied
+    /// overlay alias resolve against that alias and requests naming a retired dynamic alias fail
+    /// closed with `UnknownModel`. Locked-only aliases reject every client-supplied
     /// `core_parameters` value. Hybrid aliases validate every supplied key against the alias's
     /// allowlist and enforce exact canonical membership in each parameter's discrete value set;
     /// omitted allowlisted keys fall back to the alias's resolved default baseline.
@@ -497,7 +507,7 @@ impl AliasBindings {
         client_core_parameters: &CoreParameters,
         default_response_model: &str,
     ) -> std::result::Result<(String, Option<CoreParameters>), AliasRejection> {
-        if self.aliases.is_empty() && !self.strict_aliases {
+        if self.aliases.is_empty() && !self.strict_aliases && self.retired_aliases.is_empty() {
             return Ok((default_response_model.to_owned(), None));
         }
         let requested = requested_model.filter(|m| !m.is_empty());
@@ -508,7 +518,7 @@ impl AliasBindings {
             return Ok((default_response_model.to_owned(), None));
         };
         let Some(&idx) = self.by_name.get(model) else {
-            if self.strict_aliases {
+            if self.strict_aliases || self.retired_aliases.contains(model) {
                 return Err(AliasRejection::UnknownModel(model.to_owned()));
             }
             return Ok((default_response_model.to_owned(), None));
@@ -562,6 +572,7 @@ pub(super) struct ModelAliases {
     thinking_token_budget: Option<u32>,
     base_aliases: Vec<ModelAlias>,
     dynamic_aliases: Vec<ModelAlias>,
+    retired_dynamic_aliases: HashSet<String>,
     bindings: AliasBindings,
     catalog: Arc<ModelCatalog>,
     tokenizer_names: Arc<[String]>,
@@ -582,6 +593,7 @@ impl ModelAliases {
             thinking_token_budget,
             base_aliases: resolved_base_aliases,
             dynamic_aliases: Vec::new(),
+            retired_dynamic_aliases: HashSet::new(),
             bindings: AliasBindings::default(),
             catalog: Arc::new(ModelCatalog {
                 entries: Vec::new(),
@@ -614,7 +626,11 @@ impl ModelAliases {
             Vec::with_capacity(self.base_aliases.len() + self.dynamic_aliases.len());
         all_aliases.extend(self.base_aliases.iter().cloned());
         all_aliases.extend(self.dynamic_aliases.iter().cloned());
-        self.bindings = AliasBindings::from_resolved_with_mode(all_aliases.clone(), strict);
+        self.bindings = AliasBindings::from_resolved_with_mode(
+            all_aliases.clone(),
+            strict,
+            self.retired_dynamic_aliases.clone(),
+        );
         self.catalog = Arc::new(ModelCatalog::new_with_alias_mode(
             &self.model,
             &self.capabilities,
@@ -731,6 +747,7 @@ impl ModelAliases {
         let replace_names: Vec<String> = aliases.iter().map(|a| a.name.clone()).collect();
         self.check_dynamic_alias_collisions(&aliases, &replace_names)?;
         for alias in aliases {
+            self.retired_dynamic_aliases.remove(&alias.name);
             if let Some(existing) = self
                 .dynamic_aliases
                 .iter_mut()
@@ -746,14 +763,22 @@ impl ModelAliases {
     }
 
     /// Atomically retire dynamic overlay aliases by name and rebuild `/v1/models`.
+    /// Retired names are tombstoned so requests targeting them fail closed (`404`) rather than
+    /// falling back to the base model.
     pub(super) fn remove_dynamic_aliases(&mut self, names: &[String]) {
         if names.is_empty() {
             return;
         }
-        let before = self.dynamic_aliases.len();
-        self.dynamic_aliases
-            .retain(|alias| !names.iter().any(|n| n == &alias.name));
-        if self.dynamic_aliases.len() != before {
+        let mut removed_any = false;
+        self.dynamic_aliases.retain(|alias| {
+            let remove = names.iter().any(|n| n == &alias.name);
+            if remove {
+                self.retired_dynamic_aliases.insert(alias.name.clone());
+                removed_any = true;
+            }
+            !remove
+        });
+        if removed_any {
             self.rebuild();
         }
     }
@@ -2364,5 +2389,107 @@ mod tests {
         .await;
         serving.abort();
         result.unwrap();
+    }
+
+    #[test]
+    fn retired_dynamic_lora_alias_fails_closed_until_reregistered() {
+        let mut model = config();
+        model.contract.core_parameters = vec![
+            crate::model::contract::CoreParameter {
+                name: "lora_slot".into(),
+                default_value: -1.0,
+                range: Some(crate::model::contract::CoreParameterRange { min: -1.0, max: 3.0 }),
+            },
+            crate::model::contract::CoreParameter {
+                name: "lora_scale".into(),
+                default_value: 0.0,
+                range: Some(crate::model::contract::CoreParameterRange { min: -4.0, max: 4.0 }),
+            },
+        ];
+        let caps = Arc::new(capabilities_for(&model));
+        // Non-strict mode: no static --model-alias configured.
+        let mut aliases = ModelAliases::new(model.clone(), caps, Vec::new(), Vec::new(), None);
+        assert!(!aliases.is_configured());
+
+        let dyn_alias = ModelAlias {
+            name: "organization/model-lora-a".into(),
+            core_parameters: std::collections::BTreeMap::from([
+                ("lora_slot".into(), 0.0),
+                ("lora_scale".into(), 1.0),
+            ]),
+            locked_keys: std::collections::BTreeSet::from([
+                "lora_slot".into(),
+                "lora_scale".into(),
+            ]),
+            allowed_core_parameters: std::collections::BTreeMap::new(),
+        };
+        aliases.upsert_dynamic_aliases(vec![dyn_alias.clone()]).unwrap();
+
+        let (resolved_name, resolved_params) = aliases
+            .resolve_request(
+                Some("organization/model-lora-a"),
+                false,
+                &CoreParameters::new(),
+                "organization/model",
+            )
+            .unwrap();
+        assert_eq!(resolved_name, "organization/model-lora-a");
+        assert_eq!(resolved_params.unwrap()["lora_slot"], 0.0);
+
+        // Base model still resolves in non-strict mode.
+        let (base_name, base_params) = aliases
+            .resolve_request(
+                Some("organization/model"),
+                false,
+                &CoreParameters::new(),
+                "organization/model",
+            )
+            .unwrap();
+        assert_eq!(base_name, "organization/model");
+        assert!(base_params.is_none());
+
+        // Retire dynamic alias -> subsequent requests naming it MUST fail closed with UnknownModel (404),
+        // never silently falling back to the base model.
+        aliases.remove_dynamic_aliases(&["organization/model-lora-a".into()]);
+        let err = aliases
+            .resolve_request(
+                Some("organization/model-lora-a"),
+                false,
+                &CoreParameters::new(),
+                "organization/model",
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            AliasRejection::UnknownModel("organization/model-lora-a".into())
+        );
+        let (status, body) = err.into_http_parts(crate::server::protocol::Protocol::Chat);
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"]["code"], "model_not_found");
+
+        // Base model continues to resolve cleanly.
+        assert!(
+            aliases
+                .resolve_request(
+                    Some("organization/model"),
+                    false,
+                    &CoreParameters::new(),
+                    "organization/model",
+                )
+                .is_ok()
+        );
+
+        // Re-registering the same alias name clears its tombstone.
+        aliases.upsert_dynamic_aliases(vec![dyn_alias]).unwrap();
+        let (rereg_name, rereg_params) = aliases
+            .resolve_request(
+                Some("organization/model-lora-a"),
+                false,
+                &CoreParameters::new(),
+                "organization/model",
+            )
+            .unwrap();
+        assert_eq!(rereg_name, "organization/model-lora-a");
+        assert_eq!(rereg_params.unwrap()["lora_scale"], 1.0);
     }
 }

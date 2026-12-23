@@ -24,7 +24,7 @@ use std::{
 
 use axum::{
     Json, Router,
-    body::Body,
+    body::Bytes,
     extract::{
         ConnectInfo, DefaultBodyLimit, FromRequest, Multipart, Path as AxumPath, Request, State,
     },
@@ -639,56 +639,19 @@ fn discover_lora_geometry(
                         format!("LoRA projection {} has zero dimension", proj.name()),
                     ));
                 }
-                let (in_global, out_global) = match proj.sharding() {
-                    ShardingKind::Replicated => (in_local, out_local),
-                    ShardingKind::ColumnSharded => (
-                        in_local,
-                        out_local.checked_mul(world_size).ok_or_else(|| {
-                            Error::execution(
-                                crate::ExecutionError::Manifest,
-                                "LoRA column dimension overflow",
-                            )
-                        })?,
-                    ),
-                    ShardingKind::HeadGroupLocal => (
-                        in_local.checked_mul(world_size).ok_or_else(|| {
-                            Error::execution(
-                                crate::ExecutionError::Manifest,
-                                "LoRA input dimension overflow",
-                            )
-                        })?,
-                        out_local.checked_mul(world_size).ok_or_else(|| {
-                            Error::execution(
-                                crate::ExecutionError::Manifest,
-                                "LoRA output dimension overflow",
-                            )
-                        })?,
-                    ),
-                    ShardingKind::RowSharded => (
-                        in_local.checked_mul(world_size).ok_or_else(|| {
-                            Error::execution(
-                                crate::ExecutionError::Manifest,
-                                "LoRA row dimension overflow",
-                            )
-                        })?,
-                        out_local,
-                    ),
-                };
-                total_vram_bytes = total_vram_bytes
-                    .saturating_add(a_buf.nbytes)
-                    .saturating_add(b_buf.nbytes);
-
                 let (full_a_name, full_b_name) = proj.full_buffer_names();
                 let mut rsa_layers = 0usize;
                 let mut has_full_a = false;
                 let mut has_full_b = false;
+                let mut full_a_dim: Option<usize> = None;
+                let mut full_b_dim: Option<usize> = None;
                 if let Some(name) = full_a_name
                     && let Some(full_a) = find_buf(buffers, name)
                 {
                     if full_a.dtype != Dtype::Bfloat16
                         || full_a.shape.len() != 4
                         || full_a.shape[0] != num_slots
-                        || full_a.shape[2] != in_global
+                        || full_a.shape[2] == 0
                         || full_a.shape[3] != r_a
                         || full_a.shape[1] == 0
                         || full_a.shape[1] > num_layers
@@ -696,13 +659,14 @@ fn discover_lora_geometry(
                         return Err(Error::execution(
                             crate::ExecutionError::Manifest,
                             format!(
-                                "row-sharded full LoRA buffer {name:?} shape {:?} does not match expected [{num_slots}, 1..={num_layers}, {in_global}, {r_a}]",
+                                "row-sharded full LoRA buffer {name:?} shape {:?} does not match expected [{num_slots}, 1..={num_layers}, >0, {r_a}]",
                                 full_a.shape
                             ),
                         ));
                     }
                     rsa_layers = full_a.shape[1];
                     has_full_a = true;
+                    full_a_dim = Some(full_a.shape[2]);
                     total_vram_bytes = total_vram_bytes.saturating_add(full_a.nbytes);
                 }
                 if let Some(name) = full_b_name
@@ -712,14 +676,14 @@ fn discover_lora_geometry(
                         || full_b.shape.len() != 4
                         || full_b.shape[0] != num_slots
                         || full_b.shape[2] != r_a
-                        || full_b.shape[3] != out_global
+                        || full_b.shape[3] == 0
                         || full_b.shape[1] == 0
                         || full_b.shape[1] > num_layers
                     {
                         return Err(Error::execution(
                             crate::ExecutionError::Manifest,
                             format!(
-                                "row-sharded full LoRA buffer {name:?} shape {:?} does not match expected [{num_slots}, 1..={num_layers}, {r_a}, {out_global}]",
+                                "row-sharded full LoRA buffer {name:?} shape {:?} does not match expected [{num_slots}, 1..={num_layers}, {r_a}, >0]",
                                 full_b.shape
                             ),
                         ));
@@ -735,6 +699,7 @@ fn discover_lora_geometry(
                     }
                     rsa_layers = full_b.shape[1];
                     has_full_b = true;
+                    full_b_dim = Some(full_b.shape[3]);
                     total_vram_bytes = total_vram_bytes.saturating_add(full_b.nbytes);
                 }
                 if (full_a_name.is_some() && full_b_name.is_some()) && (has_full_a != has_full_b) {
@@ -746,6 +711,85 @@ fn discover_lora_geometry(
                         ),
                     ));
                 }
+
+                let resolve_sharded_axis =
+                    |local: usize, full_dim: Option<usize>, label: &str| -> Result<usize> {
+                        let capacity = local.checked_mul(world_size).ok_or_else(|| {
+                            Error::execution(
+                                crate::ExecutionError::Manifest,
+                                format!("LoRA {label} dimension overflow"),
+                            )
+                        })?;
+                        if let Some(full) = full_dim {
+                            if full == 0 || full > capacity {
+                                return Err(Error::execution(
+                                    crate::ExecutionError::Manifest,
+                                    format!(
+                                        "row-sharded full LoRA {label} dim {full} for {} exceeds TP capacity {capacity} (local={local}, world_size={world_size})",
+                                        proj.name()
+                                    ),
+                                ));
+                            }
+                            return Ok(full);
+                        }
+                        // When row-sharded full buffers are absent on non-power-of-two TP
+                        // (e.g., TP=3 or TP=6), group-sharded attention projections use
+                        // padded_partition(o_groups=8): local = ceil(8 / world_size) * group_width.
+                        const CANONICAL_O_GROUPS: usize = 8;
+                        if world_size > 1
+                            && matches!(
+                                proj,
+                                LoraProjection::WqB | LoraProjection::WoA | LoraProjection::WoB
+                            )
+                            && CANONICAL_O_GROUPS % world_size != 0
+                        {
+                            let groups_per_rank = CANONICAL_O_GROUPS.div_ceil(world_size);
+                            if local % groups_per_rank == 0 {
+                                let group_width = local / groups_per_rank;
+                                return group_width.checked_mul(CANONICAL_O_GROUPS).ok_or_else(
+                                    || {
+                                        Error::execution(
+                                            crate::ExecutionError::Manifest,
+                                            format!("LoRA {label} dimension overflow"),
+                                        )
+                                    },
+                                );
+                            }
+                        }
+                        Ok(capacity)
+                    };
+
+                let (in_global, out_global) = match proj.sharding() {
+                    ShardingKind::Replicated => (in_local, out_local),
+                    ShardingKind::ColumnSharded => (
+                        in_local,
+                        resolve_sharded_axis(out_local, full_b_dim, "column")?,
+                    ),
+                    ShardingKind::HeadGroupLocal => (
+                        resolve_sharded_axis(in_local, full_a_dim, "input")?,
+                        resolve_sharded_axis(out_local, full_b_dim, "output")?,
+                    ),
+                    ShardingKind::RowSharded => {
+                        if let Some(full_out) = full_b_dim
+                            && full_out != out_local
+                        {
+                            return Err(Error::execution(
+                                crate::ExecutionError::Manifest,
+                                format!(
+                                    "row-sharded full LoRA output dim {full_out} for {} disagrees with replicated out_local {out_local}",
+                                    proj.name()
+                                ),
+                            ));
+                        }
+                        (
+                            resolve_sharded_axis(in_local, full_a_dim, "row")?,
+                            out_local,
+                        )
+                    }
+                };
+                total_vram_bytes = total_vram_bytes
+                    .saturating_add(a_buf.nbytes)
+                    .saturating_add(b_buf.nbytes);
 
                 projections[proj.id()] = Some(LoraProjectionGeometry {
                     projection: proj,
@@ -1035,11 +1079,13 @@ fn decode_tensor_to_bf16(raw: &[u8], dtype: SafetensorsDtype, count: usize) -> R
 /// Parse a PEFT tensor key into `(layer, projection, A/B side, canonical_module_key)`.
 /// Fail-closed: rejects any unrecognized prefix, projection suffix, or trailing segment.
 fn parse_peft_tensor_key(key: &str) -> Result<(usize, LoraProjection, LoraMatrixSide, String)> {
-    let rest = key
-        .strip_prefix("base_model.model.model.layers.")
-        .or_else(|| key.strip_prefix("base_model.model.layers."))
-        .or_else(|| key.strip_prefix("model.layers."))
-        .or_else(|| key.strip_prefix("layers."))
+    let after_base = key.strip_prefix("base_model.model.").unwrap_or(key);
+    let after_lm = after_base
+        .strip_prefix("language_model.")
+        .unwrap_or(after_base);
+    let rest = after_lm
+        .strip_prefix("model.layers.")
+        .or_else(|| after_lm.strip_prefix("layers."))
         .ok_or_else(|| {
             Error::admission(
                 AdmissionError::Invalid,
@@ -1058,14 +1104,24 @@ fn parse_peft_tensor_key(key: &str) -> Result<(usize, LoraProjection, LoraMatrix
             format!("invalid layer index {layer_str:?} in LoRA tensor key {key:?}"),
         )
     })?;
-    let (proj_suffix, side) = if let Some(prefix) = after_layer
-        .strip_suffix(".lora_A.default.weight")
-        .or_else(|| after_layer.strip_suffix(".lora_A.weight"))
+    let without_weight = after_layer.strip_suffix(".weight").ok_or_else(|| {
+        Error::admission(
+            AdmissionError::Invalid,
+            format!("unrecognized LoRA tensor suffix in key {key:?}"),
+        )
+    })?;
+    let (proj_suffix, side) = if let Some(prefix) = without_weight.strip_suffix(".lora_A") {
+        (prefix, LoraMatrixSide::A)
+    } else if let Some(prefix) = without_weight.strip_suffix(".lora_B") {
+        (prefix, LoraMatrixSide::B)
+    } else if let Some((prefix, adapter_name)) = without_weight.rsplit_once(".lora_A.")
+        && !adapter_name.is_empty()
+        && !adapter_name.contains('.')
     {
         (prefix, LoraMatrixSide::A)
-    } else if let Some(prefix) = after_layer
-        .strip_suffix(".lora_B.default.weight")
-        .or_else(|| after_layer.strip_suffix(".lora_B.weight"))
+    } else if let Some((prefix, adapter_name)) = without_weight.rsplit_once(".lora_B.")
+        && !adapter_name.is_empty()
+        && !adapter_name.contains('.')
     {
         (prefix, LoraMatrixSide::B)
     } else {
@@ -1502,7 +1558,7 @@ pub fn parse_and_validate_safetensors(
 }
 
 /// Transpose `[r, in_global]` column slice `col_start..col_start+in_local` into zero-padded
-/// BF16 LE bytes of shape `[in_local, max_rank]`.
+/// BF16 LE bytes of shape `[in_local, max_rank]`, zero-padding any tail columns `>= in_global`.
 fn pack_a_shard_bf16_le(
     a_bf16: &[u16],
     rank: usize,
@@ -1514,6 +1570,9 @@ fn pack_a_shard_bf16_le(
     let mut out = vec![0u8; in_local * max_rank * 2];
     for i in 0..in_local {
         let src_col = col_start + i;
+        if src_col >= in_global {
+            break;
+        }
         let dst_row = i * max_rank;
         for k in 0..rank {
             let bits = a_bf16[k * in_global + src_col];
@@ -1525,10 +1584,11 @@ fn pack_a_shard_bf16_le(
 }
 
 /// Transpose `[out_global, r]` row slice `row_start..row_start+out_local` into zero-padded
-/// BF16 LE bytes of shape `[max_rank, out_local]`.
+/// BF16 LE bytes of shape `[max_rank, out_local]`, zero-padding any tail rows `>= out_global`.
 fn pack_b_shard_bf16_le(
     b_bf16: &[u16],
     rank: usize,
+    out_global: usize,
     row_start: usize,
     out_local: usize,
     max_rank: usize,
@@ -1538,6 +1598,9 @@ fn pack_b_shard_bf16_le(
         let dst_row = k * out_local;
         for o in 0..out_local {
             let src_row = row_start + o;
+            if src_row >= out_global {
+                break;
+            }
             let bits = b_bf16[src_row * rank + k];
             let byte_off = (dst_row + o) * 2;
             out[byte_off..byte_off + 2].copy_from_slice(&bits.to_le_bytes());
@@ -1624,10 +1687,17 @@ pub fn shard_adapter_for_ranks(
             ShardingKind::Replicated | ShardingKind::RowSharded
         )
         .then(|| {
-            pack_b_shard_bf16_le(&pair.b_bf16, pair.rank, 0, proj_geom.out_local, max_rank)
+            pack_b_shard_bf16_le(
+                &pair.b_bf16,
+                pair.rank,
+                pair.out_global,
+                0,
+                proj_geom.out_local,
+                max_rank,
+            )
         });
 
-        let full_a_bytes = (proj_geom.has_full_a && pair.layer < proj_geom.rsa_layers).then(|| {
+        let full_a_bytes = (proj_geom.has_full_a && layer_offset < proj_geom.rsa_layers).then(|| {
             pack_a_shard_bf16_le(
                 &pair.a_bf16,
                 pair.rank,
@@ -1637,8 +1707,15 @@ pub fn shard_adapter_for_ranks(
                 max_rank,
             )
         });
-        let full_b_bytes = (proj_geom.has_full_b && pair.layer < proj_geom.rsa_layers).then(|| {
-            pack_b_shard_bf16_le(&pair.b_bf16, pair.rank, 0, proj_geom.out_global, max_rank)
+        let full_b_bytes = (proj_geom.has_full_b && layer_offset < proj_geom.rsa_layers).then(|| {
+            pack_b_shard_bf16_le(
+                &pair.b_bf16,
+                pair.rank,
+                pair.out_global,
+                0,
+                proj_geom.out_global,
+                max_rank,
+            )
         });
         let (full_a_name, full_b_name) = pair.projection.full_buffer_names();
 
@@ -1659,6 +1736,7 @@ pub fn shard_adapter_for_ranks(
                 None => pack_b_shard_bf16_le(
                     &pair.b_bf16,
                     pair.rank,
+                    pair.out_global,
                     rank * proj_geom.out_local,
                     proj_geom.out_local,
                     max_rank,
@@ -1676,7 +1754,7 @@ pub fn shard_adapter_for_ranks(
             });
             if let (Some(name), Some(bytes)) = (full_a_name, &full_a_bytes) {
                 let slice_bytes = proj_geom.in_global * max_rank * 2;
-                let offset = (slot * proj_geom.rsa_layers + pair.layer) * slice_bytes;
+                let offset = (slot * proj_geom.rsa_layers + layer_offset) * slice_bytes;
                 rank_uploads.push(OwnedUpload {
                     buffer: name.to_owned(),
                     offset,
@@ -1685,7 +1763,7 @@ pub fn shard_adapter_for_ranks(
             }
             if let (Some(name), Some(bytes)) = (full_b_name, &full_b_bytes) {
                 let slice_bytes = max_rank * proj_geom.out_global * 2;
-                let offset = (slot * proj_geom.rsa_layers + pair.layer) * slice_bytes;
+                let offset = (slot * proj_geom.rsa_layers + layer_offset) * slice_bytes;
                 rank_uploads.push(OwnedUpload {
                     buffer: name.to_owned(),
                     offset,
@@ -2183,7 +2261,7 @@ impl OverlayManager {
                 alias: spec.alias.clone(),
                 uncensored_alias: spec.uncensored_alias.clone(),
                 allowed_scales: spec.allowed_scales.clone(),
-                safetensors_bytes,
+                safetensors_bytes: Bytes::from(safetensors_bytes),
                 adapter_config,
             };
             self.load_lora_sync(request, model, aliases, upload)?;
@@ -2198,21 +2276,31 @@ impl OverlayManager {
         aliases: &RwLock<models::ModelAliases>,
         upload: &dyn Fn(Vec<Vec<OwnedUpload>>) -> Result<()>,
     ) -> Result<Value> {
+        let LoadLoraRequest {
+            name: req_name,
+            slot: req_slot,
+            scale: req_scale,
+            alias: req_alias,
+            uncensored_alias: req_uncensored_alias,
+            allowed_scales: req_allowed_scales,
+            safetensors_bytes,
+            adapter_config,
+        } = request;
         let lora_geom = self.geometry.lora.as_ref().ok_or_else(|| {
             Error::admission(
                 AdmissionError::Feature,
                 "LoRA overlay slots are not exported in this model core",
             )
         })?;
-        validate_adapter_name(&request.name)?;
-        validate_lora_scale(model, request.scale)?;
-        let allowed_scales = canonicalize_allowed_scales(model, &request.allowed_scales)?;
+        validate_adapter_name(&req_name)?;
+        validate_lora_scale(model, req_scale)?;
+        let allowed_scales = canonicalize_allowed_scales(model, &req_allowed_scales)?;
         let prepared_aliases = build_lora_aliases(
             model,
-            request.alias.as_deref(),
-            request.uncensored_alias.as_deref(),
+            req_alias.as_deref(),
+            req_uncensored_alias.as_deref(),
             0, // placeholder slot checked again after slot selection
-            request.scale,
+            req_scale,
             &allowed_scales,
         )?;
 
@@ -2223,14 +2311,14 @@ impl OverlayManager {
                 .slots
                 .iter()
                 .flatten()
-                .any(|entry| entry.name == request.name)
+                .any(|entry| entry.name == req_name)
             {
                 return Err(Error::admission(
                     AdmissionError::Conflict,
-                    format!("LoRA adapter {:?} is already loaded", request.name),
+                    format!("LoRA adapter {:?} is already loaded", req_name),
                 ));
             }
-            match request.slot {
+            match req_slot {
                 Some(s) => {
                     if s >= lora_geom.num_slots {
                         return Err(Error::admission(
@@ -2272,10 +2360,10 @@ impl OverlayManager {
         } else {
             let built = build_lora_aliases(
                 model,
-                request.alias.as_deref(),
-                request.uncensored_alias.as_deref(),
+                req_alias.as_deref(),
+                req_uncensored_alias.as_deref(),
                 chosen_slot,
-                request.scale,
+                req_scale,
                 &allowed_scales,
             )?;
             let alias_guard = aliases.read().unwrap_or_else(|e| e.into_inner());
@@ -2284,10 +2372,13 @@ impl OverlayManager {
         };
 
         let parsed = parse_and_validate_safetensors(
-            &request.safetensors_bytes,
-            request.adapter_config.as_ref(),
+            &safetensors_bytes,
+            adapter_config.as_ref(),
             lora_geom,
         )?;
+        // Release raw safetensors payload before allocating per-rank shards.
+        drop(safetensors_bytes);
+        drop(adapter_config);
         let per_rank = shard_adapter_for_ranks(&parsed, lora_geom, chosen_slot)?;
         upload(per_rank)?;
 
@@ -2308,12 +2399,12 @@ impl OverlayManager {
             .collect();
 
         let entry = LoadedLoraSlot {
-            name: request.name,
+            name: req_name,
             slot: chosen_slot,
-            scale: crate::model::contract::canonical_core_parameter(request.scale),
+            scale: crate::model::contract::canonical_core_parameter(req_scale),
             allowed_scales,
-            alias: request.alias,
-            uncensored_alias: request.uncensored_alias,
+            alias: req_alias,
+            uncensored_alias: req_uncensored_alias,
             safetensors_sha256: parsed.safetensors_sha256,
             effective_digest: parsed.effective_digest,
             max_adapter_rank: parsed.max_adapter_rank,
@@ -2434,7 +2525,7 @@ struct LoadLoraRequest {
     alias: Option<String>,
     uncensored_alias: Option<String>,
     allowed_scales: Vec<f32>,
-    safetensors_bytes: Vec<u8>,
+    safetensors_bytes: Bytes,
     adapter_config: Option<AdapterConfig>,
 }
 
@@ -3244,18 +3335,8 @@ async fn parse_post_lora_request(
         .trim()
         .eq_ignore_ascii_case("multipart/form-data");
     if is_multipart {
-        let (parts, body) = request.into_parts();
-        let raw = axum::body::to_bytes(body, MAX_ADMIN_LORA_BODY_BYTES)
-            .await
-            .map_err(|e| {
-                Error::admission(
-                    AdmissionError::Invalid,
-                    format!("failed to read multipart LoRA request: {e}"),
-                )
-            })?;
-        let rebuilt = Request::from_parts(parts, Body::from(raw));
         let mut multipart =
-            <Multipart as FromRequest<Arc<HttpState>>>::from_request(rebuilt, state)
+            <Multipart as FromRequest<Arc<HttpState>>>::from_request(request, state)
                 .await
                 .map_err(|e| {
                     Error::admission(
@@ -3271,21 +3352,75 @@ async fn parse_post_lora_request(
         let mut uncensored_field: Option<String> = None;
         let mut allowed_scales_field: Option<Vec<f32>> = None;
         let mut adapter_config_field: Option<AdapterConfig> = None;
-        let mut safetensors_bytes: Option<Vec<u8>> = None;
+        let mut safetensors_bytes: Option<Bytes> = None;
+        let mut total_field_bytes = 0usize;
 
-        while let Some(field) = multipart.next_field().await.map_err(|e| {
+        while let Some(mut field) = multipart.next_field().await.map_err(|e| {
             Error::admission(
                 AdmissionError::Invalid,
                 format!("malformed multipart field: {e}"),
             )
         })? {
             let field_name = field.name().unwrap_or("").to_owned();
-            let data = field.bytes().await.map_err(|e| {
+            if matches!(
+                field_name.as_str(),
+                "safetensors" | "file" | "adapter_model"
+            ) {
+                let data = field.bytes().await.map_err(|e| {
+                    Error::admission(
+                        AdmissionError::Invalid,
+                        format!("failed to read multipart field {field_name:?}: {e}"),
+                    )
+                })?;
+                if data.len() > MAX_SAFETENSORS_FILE_BYTES {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        format!(
+                            "safetensors upload size {} exceeds limit {MAX_SAFETENSORS_FILE_BYTES}",
+                            data.len()
+                        ),
+                    ));
+                }
+                total_field_bytes = total_field_bytes.saturating_add(data.len());
+                if total_field_bytes > MAX_ADMIN_LORA_BODY_BYTES {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        format!(
+                            "multipart LoRA upload size exceeds limit {MAX_ADMIN_LORA_BODY_BYTES}"
+                        ),
+                    ));
+                }
+                safetensors_bytes = Some(data);
+                continue;
+            }
+            // Stream non-file fields with a strict MAX_SAFETENSORS_HEADER_BYTES cap to avoid
+            // buffering oversized JSON/text fields before validation.
+            let mut data = Vec::new();
+            while let Some(chunk) = field.chunk().await.map_err(|e| {
                 Error::admission(
                     AdmissionError::Invalid,
                     format!("failed to read multipart field {field_name:?}: {e}"),
                 )
-            })?;
+            })? {
+                if data.len().saturating_add(chunk.len()) > MAX_SAFETENSORS_HEADER_BYTES {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        format!(
+                            "multipart field {field_name:?} exceeds maximum size {MAX_SAFETENSORS_HEADER_BYTES}"
+                        ),
+                    ));
+                }
+                total_field_bytes = total_field_bytes.saturating_add(chunk.len());
+                if total_field_bytes > MAX_ADMIN_LORA_BODY_BYTES {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        format!(
+                            "multipart LoRA upload size exceeds limit {MAX_ADMIN_LORA_BODY_BYTES}"
+                        ),
+                    ));
+                }
+                data.extend_from_slice(&chunk);
+            }
             match field_name.as_str() {
                 "metadata" => {
                     metadata = Some(serde_json::from_slice(&data).map_err(|e| {
@@ -3294,18 +3429,6 @@ async fn parse_post_lora_request(
                             format!("invalid multipart metadata JSON: {e}"),
                         )
                     })?);
-                }
-                "safetensors" | "file" | "adapter_model" => {
-                    if data.len() > MAX_SAFETENSORS_FILE_BYTES {
-                        return Err(Error::admission(
-                            AdmissionError::Invalid,
-                            format!(
-                                "safetensors upload size {} exceeds limit {MAX_SAFETENSORS_FILE_BYTES}",
-                                data.len()
-                            ),
-                        ));
-                    }
-                    safetensors_bytes = Some(data.to_vec());
                 }
                 "adapter_config" => {
                     adapter_config_field = Some(serde_json::from_slice(&data).map_err(|e| {
@@ -3468,6 +3591,7 @@ async fn parse_post_lora_request(
             format!("invalid LoRA JSON payload: {e}"),
         )
     })?;
+    drop(raw);
     match (payload.path, payload.safetensors_base64) {
         (Some(req_path), None) => {
             let Some(root) = state.overlays.lora_dir.clone() else {
@@ -3501,7 +3625,7 @@ async fn parse_post_lora_request(
                     }
                     (None, None) => None,
                 };
-                Ok::<_, Error>((weights, config))
+                Ok::<_, Error>((Bytes::from(weights), config))
             })
             .await
             .map_err(|e| Error::from(format!("LoRA file load task failed: {e}")))??;
@@ -3525,6 +3649,7 @@ async fn parse_post_lora_request(
                         format!("invalid safetensors_base64 payload: {e}"),
                     )
                 })?;
+            drop(b64);
             if decoded.len() > MAX_SAFETENSORS_FILE_BYTES {
                 return Err(Error::admission(
                     AdmissionError::Invalid,
@@ -3541,7 +3666,7 @@ async fn parse_post_lora_request(
                 alias: payload.alias,
                 uncensored_alias: payload.uncensored_alias,
                 allowed_scales: payload.allowed_scales,
-                safetensors_bytes: decoded,
+                safetensors_bytes: Bytes::from(decoded),
                 adapter_config: payload.adapter_config,
             })
         }
@@ -4808,6 +4933,7 @@ mod tests {
             };
             let query_lengths = find_i32s("query_lengths");
             let sample_enabled = find_i32s("sample_enabled");
+            let expected_consumed = find_i64s("state_expected_consumed");
             let slots = self.manifest.request_capacity();
             let mut records = vec![crate::execution::CompletionRecord::default(); slots];
 
@@ -4819,10 +4945,15 @@ mod tests {
                 let generation = row_gens.get(row_idx).copied().unwrap_or(0);
                 let mut token_id = -1_i64;
                 match kind {
-                    crate::execution::GraphKind::Init | crate::execution::GraphKind::Restore => {
+                    crate::execution::GraphKind::Init => {
                         self.slot_consumed[s] = 0;
                         self.slot_generated[s] = 0;
                     }
+                    crate::execution::GraphKind::Restore => {
+                        self.slot_consumed[s] = expected_consumed.get(row_idx).copied().unwrap_or(0);
+                        self.slot_generated[s] = 0;
+                    }
+                    crate::execution::GraphKind::Snapshot => {}
                     crate::execution::GraphKind::Prefill
                     | crate::execution::GraphKind::TerminalPrefill
                     | crate::execution::GraphKind::ScoredPrefill => {
@@ -4964,7 +5095,7 @@ mod tests {
                 request_slots: 4,
                 max_active: 3,
                 max_sequence_tokens: 4096,
-                prefill_chunk_size: 256,
+                prefill_chunk_size: 64,
                 pages: 32,
                 snapshots: 8,
             },
@@ -5030,6 +5161,10 @@ mod tests {
         let mut manifest = crate::model::testing::manifest(&config);
         for (i, graph) in manifest.graphs.iter_mut().enumerate() {
             graph.handle = i + 1;
+            graph.estimated_duration_ns = match graph.kind {
+                crate::execution::GraphKind::Snapshot | crate::execution::GraphKind::Restore => 10,
+                _ => 10_000,
+            };
         }
         let mut next_addr = manifest
             .buffers
@@ -5056,9 +5191,11 @@ mod tests {
             next_addr = (next_addr + buf.nbytes).next_multiple_of(4096);
         }
         manifest.buffers.extend(overlay_bufs);
+        static TEST_TOK_SERIAL: AtomicUsize = AtomicUsize::new(0);
         let tok_dir = std::env::temp_dir().join(format!(
-            "flare-overlay-test-tok-{}",
-            std::process::id()
+            "flare-overlay-test-tok-{}-{}",
+            std::process::id(),
+            TEST_TOK_SERIAL.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&tok_dir).unwrap();
         let tok_path = tok_dir.join("tokenizer.json");
@@ -5757,5 +5894,1083 @@ mod tests {
         let _ = server_task.await;
         let _ = runtime.close();
         let _ = std::fs::remove_dir_all(&lora_dir);
+    }
+
+    #[test]
+    fn rsa_full_buffers_use_layer_offset_when_layer_start_nonzero() {
+        // Exported layer window L10..=L39 (num_layers = 30), with RSA full buffers covering
+        // the first 10 exported layers (L10..=L19 -> rsa_layers = 10).
+        let num_slots = 4usize;
+        let num_layers = 30usize;
+        let rsa_layers = 10usize;
+        let max_rank = 8usize;
+        let world_size = 4usize;
+        let hidden = 16usize;
+        let q_lora = 8usize;
+        let kv_lora = 4usize;
+        let heads_dim = 32usize;
+        let o_mid = 16usize;
+        let shared_inter = 16usize;
+
+        let mut bufs = build_overlay_buffers(
+            num_slots,
+            num_layers,
+            max_rank,
+            world_size,
+            rsa_layers,
+            hidden,
+            q_lora,
+            kv_lora,
+            heads_dim,
+            o_mid,
+            shared_inter,
+        );
+        bufs.push(make_buffer("lora_layer_range", Dtype::Int32, vec![2], 0x9000_0000));
+        let mut geom = OverlayGeometry::discover(&bufs, world_size, 128)
+            .unwrap()
+            .lora
+            .unwrap();
+        assert!(geom.has_layer_range_buffer);
+        geom.layer_start = 10;
+        geom.layer_end = 39;
+
+        // Adapter spanning L10..=L25 (L10..=L19 inside RSA window, L20..=L25 outside RSA window).
+        let r = 4usize;
+        let mut raw_entries: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+        for layer in 10..=25 {
+            for (suffix, in_d, out_d) in [
+                ("attn.linears.wq_b", q_lora, heads_dim),
+                ("attn.linears.wo_a", heads_dim, o_mid),
+                ("attn.linears.wo_b", o_mid, hidden),
+            ] {
+                let tag = f32_to_bf16_bits(0.125 * ((layer - 9) as f32)).unwrap();
+                let a_vals: Vec<u16> = (0..(r * in_d)).map(|_| tag).collect();
+                let b_vals: Vec<u16> = (0..(out_d * r)).map(|_| tag).collect();
+                raw_entries.push((
+                    format!("layers.{layer}.{suffix}.lora_A.weight"),
+                    vec![r, in_d],
+                    a_vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                ));
+                raw_entries.push((
+                    format!("layers.{layer}.{suffix}.lora_B.weight"),
+                    vec![out_d, r],
+                    b_vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                ));
+            }
+        }
+        let st_entries: Vec<(&str, &str, &[usize], &[u8])> = raw_entries
+            .iter()
+            .map(|(k, s, b)| (k.as_str(), "BF16", s.as_slice(), b.as_slice()))
+            .collect();
+        let st_bytes = build_safetensors_bytes(&st_entries);
+        let parsed = parse_and_validate_safetensors(&st_bytes, None, &geom).unwrap();
+
+        let slot = 2usize;
+        let per_rank = shard_adapter_for_ranks(&parsed, &geom, slot).unwrap();
+        assert_eq!(per_rank.len(), world_size);
+
+        let full_specs: [(&str, usize); 5] = [
+            ("lora_wq_b_full_b", max_rank * heads_dim * 2),
+            ("lora_wo_a_full_a", heads_dim * max_rank * 2),
+            ("lora_wo_a_full_b", max_rank * o_mid * 2),
+            ("lora_wo_b_full_a", o_mid * max_rank * 2),
+            ("lora_wo_b_full_b", max_rank * hidden * 2),
+        ];
+        for rank_uploads in &per_rank {
+            for &(buf_name, slice_bytes) in &full_specs {
+                let offsets: Vec<usize> = rank_uploads
+                    .iter()
+                    .filter(|u| u.buffer == buf_name)
+                    .map(|u| u.offset)
+                    .collect();
+                // Exactly 10 RSA layers (L10..=L19 -> layer_offset 0..10); L20..=L25 emit none.
+                let expected_offsets: Vec<usize> = (0..rsa_layers)
+                    .map(|layer_offset| (slot * rsa_layers + layer_offset) * slice_bytes)
+                    .collect();
+                assert_eq!(offsets, expected_offsets, "mismatch for {buf_name}");
+                // Verify non-zero payload for layer 10 (layer_offset = 0).
+                let first = rank_uploads
+                    .iter()
+                    .find(|u| u.buffer == buf_name && u.offset == expected_offsets[0])
+                    .unwrap();
+                assert_eq!(first.bytes.len(), slice_bytes);
+                assert!(first.bytes.iter().any(|&b| b != 0));
+            }
+            // Standard sharded buffers cover all 16 layers L10..=L25 (layer_offset 0..16).
+            let wq_b_slice = max_rank * (heads_dim / world_size) * 2;
+            let sharded_offsets: Vec<usize> = rank_uploads
+                .iter()
+                .filter(|u| u.buffer == "lora_wq_b_b")
+                .map(|u| u.offset)
+                .collect();
+            let expected_sharded: Vec<usize> = (0..16usize)
+                .map(|layer_offset| (slot * num_layers + layer_offset) * wq_b_slice)
+                .collect();
+            assert_eq!(sharded_offsets, expected_sharded);
+        }
+    }
+
+    #[test]
+    fn tp3_and_tp6_padded_o_groups_discovery_and_zero_padded_tail_sharding() {
+        // Canonical o_groups = 8 geometry scaled down cleanly:
+        // full_q_out = 8 * 4 = 32, full_o_mid = 8 * 2 = 16, shared_inter = 24 (divisible by 3 and 6).
+        let build_padded_bufs = |world_size: usize, rsa_layers: usize| -> Vec<BufferDescriptor> {
+            let slots = 2usize;
+            let layers = 4usize;
+            let max_rank = 4usize;
+            let hidden = 16usize;
+            let q_lora = 8usize;
+            let kv_lora = 4usize;
+            let full_q_out = 32usize;
+            let full_o_mid = 16usize;
+            let shared_inter = 24usize;
+            let groups_per_rank = 8usize.div_ceil(world_size);
+            let local_q_out = groups_per_rank * (full_q_out / 8);
+            let local_o_mid = groups_per_rank * (full_o_mid / 8);
+            let local_shared = shared_inter / world_size;
+
+            let mut addr = 0x20_0000usize;
+            let mut next = |name: &str, dtype: Dtype, shape: Vec<usize>| -> BufferDescriptor {
+                let buf = make_buffer(name, dtype, shape, addr);
+                addr = addr.saturating_add(buf.nbytes.max(64));
+                buf
+            };
+            let mut bufs = vec![
+                next("lora_global_active", Dtype::Int32, vec![1]),
+                next(
+                    "lora_active_mask",
+                    Dtype::Int32,
+                    vec![slots, layers, LORA_PROJECTION_COUNT],
+                ),
+                next(
+                    "lora_slot_peft_scale",
+                    Dtype::Float32,
+                    vec![slots, layers, LORA_PROJECTION_COUNT],
+                ),
+                next("lora_wq_a_a", Dtype::Bfloat16, vec![slots, layers, hidden, max_rank]),
+                next("lora_wq_a_b", Dtype::Bfloat16, vec![slots, layers, max_rank, q_lora]),
+                next("lora_wkv_a", Dtype::Bfloat16, vec![slots, layers, hidden, max_rank]),
+                next("lora_wkv_b", Dtype::Bfloat16, vec![slots, layers, max_rank, kv_lora]),
+                next("lora_wq_b_a", Dtype::Bfloat16, vec![slots, layers, q_lora, max_rank]),
+                next("lora_wq_b_b", Dtype::Bfloat16, vec![slots, layers, max_rank, local_q_out]),
+                next("lora_wo_a_a", Dtype::Bfloat16, vec![slots, layers, local_q_out, max_rank]),
+                next("lora_wo_a_b", Dtype::Bfloat16, vec![slots, layers, max_rank, local_o_mid]),
+                next("lora_wo_b_a", Dtype::Bfloat16, vec![slots, layers, local_o_mid, max_rank]),
+                next("lora_wo_b_b", Dtype::Bfloat16, vec![slots, layers, max_rank, hidden]),
+                next("lora_shared_w1_a", Dtype::Bfloat16, vec![slots, layers, hidden, max_rank]),
+                next("lora_shared_w1_b", Dtype::Bfloat16, vec![slots, layers, max_rank, local_shared]),
+                next("lora_shared_w3_a", Dtype::Bfloat16, vec![slots, layers, hidden, max_rank]),
+                next("lora_shared_w3_b", Dtype::Bfloat16, vec![slots, layers, max_rank, local_shared]),
+                next("lora_shared_w2_a", Dtype::Bfloat16, vec![slots, layers, local_shared, max_rank]),
+                next("lora_shared_w2_b", Dtype::Bfloat16, vec![slots, layers, max_rank, hidden]),
+            ];
+            if rsa_layers > 0 {
+                bufs.push(next("lora_wq_b_full_b", Dtype::Bfloat16, vec![slots, rsa_layers, max_rank, full_q_out]));
+                bufs.push(next("lora_wo_a_full_a", Dtype::Bfloat16, vec![slots, rsa_layers, full_q_out, max_rank]));
+                bufs.push(next("lora_wo_a_full_b", Dtype::Bfloat16, vec![slots, rsa_layers, max_rank, full_o_mid]));
+                bufs.push(next("lora_wo_b_full_a", Dtype::Bfloat16, vec![slots, rsa_layers, full_o_mid, max_rank]));
+                bufs.push(next("lora_wo_b_full_b", Dtype::Bfloat16, vec![slots, rsa_layers, max_rank, hidden]));
+            }
+            bufs
+        };
+
+        let r = 2usize;
+        let q_b_a_vals: Vec<f32> = (0..(r * 8)).map(|i| 0.5 + (i as f32) * 0.015625).collect();
+        let q_b_b_vals: Vec<f32> = (0..(32 * r)).map(|i| 1.0 + (i as f32) * 0.015625).collect();
+        let o_a_a_vals: Vec<f32> = (0..(r * 32)).map(|i| 2.0 + (i as f32) * 0.015625).collect();
+        let o_a_b_vals: Vec<f32> = (0..(16 * r)).map(|i| 3.0 + (i as f32) * 0.015625).collect();
+        let o_b_a_vals: Vec<f32> = (0..(r * 16)).map(|i| 4.0 + (i as f32) * 0.015625).collect();
+        let o_b_b_vals: Vec<f32> = (0..(16 * r)).map(|i| 5.0 + (i as f32) * 0.015625).collect();
+        let st_bytes = build_safetensors_bytes(&[
+            ("layers.0.attn.linears.wq_b.lora_A.weight", "BF16", &[r, 8], &bf16_bytes(&q_b_a_vals)),
+            ("layers.0.attn.linears.wq_b.lora_B.weight", "BF16", &[32, r], &bf16_bytes(&q_b_b_vals)),
+            ("layers.0.attn.linears.wo_a.lora_A.weight", "BF16", &[r, 32], &bf16_bytes(&o_a_a_vals)),
+            ("layers.0.attn.linears.wo_a.lora_B.weight", "BF16", &[16, r], &bf16_bytes(&o_a_b_vals)),
+            ("layers.0.attn.linears.wo_b.lora_A.weight", "BF16", &[r, 16], &bf16_bytes(&o_b_a_vals)),
+            ("layers.0.attn.linears.wo_b.lora_B.weight", "BF16", &[16, r], &bf16_bytes(&o_b_b_vals)),
+        ]);
+
+        // TP=3 both with RSA (rsa_layers = 2) and without RSA (rsa_layers = 0):
+        for rsa_layers in [2usize, 0usize] {
+            let bufs = build_padded_bufs(3, rsa_layers);
+            let geom = OverlayGeometry::discover(&bufs, 3, 128)
+                .unwrap()
+                .lora
+                .unwrap();
+            let wqb = geom.projections[LoraProjection::WqB.id()].as_ref().unwrap();
+            let woa = geom.projections[LoraProjection::WoA.id()].as_ref().unwrap();
+            let wob = geom.projections[LoraProjection::WoB.id()].as_ref().unwrap();
+            assert_eq!((wqb.in_global, wqb.out_global, wqb.out_local), (8, 32, 12));
+            assert_eq!((woa.in_global, woa.out_global, woa.in_local, woa.out_local), (32, 16, 12, 6));
+            assert_eq!((wob.in_global, wob.out_global, wob.in_local), (16, 16, 6));
+
+            let parsed = parse_and_validate_safetensors(&st_bytes, None, &geom).unwrap();
+            let per_rank = shard_adapter_for_ranks(&parsed, &geom, 0).unwrap();
+            assert_eq!(per_rank.len(), 3);
+
+            // On rank 2, groups 6..9 cover global q_out 24..36: indices 0..8 are valid (24..32),
+            // and padded tail indices 8..12 (32..36) MUST be exact BF16 zero (0u16).
+            let r2_wqb_b = per_rank[2]
+                .iter()
+                .find(|u| u.buffer == "lora_wq_b_b")
+                .unwrap();
+            for k in 0..4usize {
+                for o in 0..12usize {
+                    let off = (k * 12 + o) * 2;
+                    let got = u16::from_le_bytes([r2_wqb_b.bytes[off], r2_wqb_b.bytes[off + 1]]);
+                    if k < r && 24 + o < 32 {
+                        let expected = f32_to_bf16_bits(q_b_b_vals[(24 + o) * r + k]).unwrap();
+                        assert_eq!(got, expected);
+                    } else {
+                        assert_eq!(got, 0, "expected zero padding at k={k}, o={o}");
+                    }
+                }
+            }
+
+            // On rank 2, wo_a_a rows 0..8 are global cols 24..32 and rows 8..12 MUST be 0u16.
+            let r2_woa_a = per_rank[2]
+                .iter()
+                .find(|u| u.buffer == "lora_wo_a_a")
+                .unwrap();
+            for i in 0..12usize {
+                for k in 0..4usize {
+                    let off = (i * 4 + k) * 2;
+                    let got = u16::from_le_bytes([r2_woa_a.bytes[off], r2_woa_a.bytes[off + 1]]);
+                    if k < r && 24 + i < 32 {
+                        let expected = f32_to_bf16_bits(o_a_a_vals[k * 32 + 24 + i]).unwrap();
+                        assert_eq!(got, expected);
+                    } else {
+                        assert_eq!(got, 0, "expected zero padding at i={i}, k={k}");
+                    }
+                }
+            }
+
+            // On rank 2, wo_b_a rows 0..4 are global o_mid 12..16 and rows 4..6 MUST be 0u16.
+            let r2_wob_a = per_rank[2]
+                .iter()
+                .find(|u| u.buffer == "lora_wo_b_a")
+                .unwrap();
+            for i in 0..6usize {
+                for k in 0..4usize {
+                    let off = (i * 4 + k) * 2;
+                    let got = u16::from_le_bytes([r2_wob_a.bytes[off], r2_wob_a.bytes[off + 1]]);
+                    if k < r && 12 + i < 16 {
+                        let expected = f32_to_bf16_bits(o_b_a_vals[k * 16 + 12 + i]).unwrap();
+                        assert_eq!(got, expected);
+                    } else {
+                        assert_eq!(got, 0, "expected zero padding at i={i}, k={k}");
+                    }
+                }
+            }
+        }
+
+        // TP=6 without RSA: groups_per_rank = 2 -> ranks 0..4 own all 8 groups, ranks 4 & 5 are
+        // completely beyond o_groups and must pack to all-zero BF16 bytes without panicking.
+        let bufs6 = build_padded_bufs(6, 0);
+        let geom6 = OverlayGeometry::discover(&bufs6, 6, 128)
+            .unwrap()
+            .lora
+            .unwrap();
+        assert_eq!(
+            geom6.projections[LoraProjection::WqB.id()].as_ref().unwrap().out_global,
+            32
+        );
+        assert_eq!(
+            geom6.projections[LoraProjection::WoB.id()].as_ref().unwrap().in_global,
+            16
+        );
+        let parsed6 = parse_and_validate_safetensors(&st_bytes, None, &geom6).unwrap();
+        let per_rank6 = shard_adapter_for_ranks(&parsed6, &geom6, 0).unwrap();
+        assert_eq!(per_rank6.len(), 6);
+        for pad_rank in [4usize, 5usize] {
+            for buf_name in ["lora_wq_b_b", "lora_wo_a_a", "lora_wo_a_b", "lora_wo_b_a"] {
+                let up = per_rank6[pad_rank]
+                    .iter()
+                    .find(|u| u.buffer == buf_name)
+                    .unwrap();
+                assert!(
+                    up.bytes.iter().all(|&b| b == 0),
+                    "TP=6 tail rank {pad_rank} {buf_name} must be all-zero padded"
+                );
+            }
+        }
+
+        // Fail-closed check: full_dim exceeding local * world_size is rejected at discovery.
+        let mut bad_bufs = build_padded_bufs(3, 2);
+        let full_b = bad_bufs
+            .iter_mut()
+            .find(|b| b.name == "lora_wq_b_full_b")
+            .unwrap();
+        full_b.shape[3] = 40; // > local_q_out (12) * world_size (3) = 36
+        assert!(OverlayGeometry::discover(&bad_bufs, 3, 128).is_err());
+    }
+
+    #[test]
+    fn peft_key_parser_accepts_language_model_prefix_and_named_adapters() {
+        for (key, expected_layer, expected_proj, expected_side) in [
+            (
+                "base_model.model.language_model.model.layers.3.self_attn.q_a_proj.lora_A.weight",
+                3,
+                LoraProjection::WqA,
+                LoraMatrixSide::A,
+            ),
+            (
+                "base_model.model.language_model.layers.4.attn.linears.wo_b.lora_B.coding.weight",
+                4,
+                LoraProjection::WoB,
+                LoraMatrixSide::B,
+            ),
+            (
+                "language_model.model.layers.5.mlp.shared_experts.up_proj.lora_A.v2_fast-1.weight",
+                5,
+                LoraProjection::SharedW3,
+                LoraMatrixSide::A,
+            ),
+            (
+                "language_model.layers.6.ffn.shared_experts.w2.lora_B.default.weight",
+                6,
+                LoraProjection::SharedW2,
+                LoraMatrixSide::B,
+            ),
+            (
+                "layers.0.self_attn.o_proj.lora_A.my_adapter.weight",
+                0,
+                LoraProjection::WoB,
+                LoraMatrixSide::A,
+            ),
+        ] {
+            let (layer, proj, side, _) = parse_peft_tensor_key(key).unwrap();
+            assert_eq!((layer, proj, side), (expected_layer, expected_proj, expected_side));
+        }
+
+        // Malformed suffixes, empty/nested adapter names, or unknown prefixes fail closed.
+        for bad_key in [
+            "layers.0.attn.linears.wq_a.lora_A..weight",
+            "layers.0.attn.linears.wq_a.lora_A.a.b.weight",
+            "layers.0.attn.linears.wq_a.lora_A.coding.bias",
+            "vision_tower.layers.0.attn.linears.wq_a.lora_A.weight",
+            "base_model.model.vision.model.layers.0.attn.linears.wq_a.lora_A.weight",
+        ] {
+            assert!(
+                parse_peft_tensor_key(bad_key).is_err(),
+                "expected rejection for {bad_key:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn multipart_rejects_oversized_non_file_json_field_fail_closed() {
+        let world_size = 2usize;
+        let (config, manifest, frontend) = test_overlay_model_and_manifest(world_size);
+        let capabilities = Arc::new(
+            crate::model::CoreCapabilities::from_contract(&config.contract, &manifest).unwrap(),
+        );
+        let runtime = Arc::new(
+            super::super::ModelRuntime::start_with_executor(
+                manifest.clone(),
+                config.clone(),
+                8,
+                64,
+                frontend.clone(),
+                crate::scheduler::PolicyConfig::default(),
+                crate::scheduler::DiffusionPolicyConfig::default(),
+                move |m| {
+                    let cap = m.request_capacity();
+                    Ok(MockOverlayExecutor {
+                        manifest: m,
+                        world_size,
+                        next_fence: 1,
+                        outstanding: VecDeque::new(),
+                        slot_consumed: vec![0; cap],
+                        slot_generated: vec![0; cap],
+                        submitted_frames: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                        hold_frame: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                        upload_log: Arc::new(Mutex::new(Vec::new())),
+                        rank0_store: Arc::new(Mutex::new(HashMap::new())),
+                    })
+                },
+            )
+            .unwrap(),
+        );
+        let geometry = OverlayGeometry::discover(
+            runtime.manifest_buffers(),
+            runtime.world_size(),
+            runtime.config().contract.vocabulary,
+        )
+        .unwrap();
+        let overlays = Arc::new(OverlayManager::new(geometry, None, || Ok(None)).unwrap());
+        let aliases = Arc::new(RwLock::new(models::ModelAliases::new(
+            config.clone(),
+            capabilities.clone(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        )));
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let state = Arc::new(HttpState {
+            first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
+            log_to_stderr: false,
+            runtime: super::super::ServingRuntime::Text {
+                model: runtime.clone(),
+                grammar: None,
+            },
+            capabilities,
+            frontend,
+            images: None,
+            frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            ingress_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            max_body_bytes: 1024 * 1024,
+            frontend_capacity: 2,
+            ingress_capacity: 8,
+            run: super::super::run_id(),
+            ids: Default::default(),
+            api_key: None,
+            videos: None,
+            voice_store: None,
+            responses: Arc::new(super::super::responses::ResponseStore::default()),
+            continuations: Arc::new(super::super::continuations::ContinuationStore::default()),
+            served_names: Vec::new(),
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model: config.model_id.clone(),
+            aliases,
+            overlays,
+            started: Instant::now(),
+            generated: Mutex::new(VecDeque::new()),
+            accepting: Mutex::new(true),
+            sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Level1,
+            wake_on_request: false,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+            shutdown_tx,
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
+        });
+
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let listener = super::super::listener::HttpListener::new(tcp);
+        let app = admin_router(state).into_make_service_with_connect_info::<super::super::listener::PeerAddr>();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let boundary = "----flareoversizeboundary";
+        let oversized_meta = vec![b' '; MAX_SAFETENSORS_HEADER_BYTES + 1024];
+        let mut mp = Vec::with_capacity(oversized_meta.len() + 256);
+        mp.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"metadata\"\r\n\r\n")
+                .as_bytes(),
+        );
+        mp.extend_from_slice(&oversized_meta);
+        mp.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let ct = format!("multipart/form-data; boundary={boundary}");
+
+        let (status, body) = tokio::task::spawn_blocking(move || {
+            http_request_raw(addr, "POST", "/admin/loras", Some(&ct), &mp)
+        })
+        .await
+        .unwrap();
+        assert_eq!(status, 400, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("exceeds maximum size"),
+            "{body}"
+        );
+
+        server_task.abort();
+        let _ = server_task.await;
+        let _ = runtime.close();
+    }
+
+    #[tokio::test]
+    async fn responses_warmup_and_generate_bind_overlay_lease_and_isolate_recycled_slot() {
+        use crate::frontend::{
+            Asset, Frontend, FrontendAssets, FrontendSettings, PromptEncoder, TemplateEncoding,
+            TokenizerSettings,
+        };
+        use crate::model::contract::{CoreParameter, CoreParameterRange};
+        use crate::model::SamplingParameters;
+        use crate::scheduler::SchedulerLimits;
+
+        // ByteLevel tokenizer so GrammarCompiler + /v1/responses + /v1/chat/completions all run
+        // through the production HTTP router end to end.
+        let tok_dir = std::env::temp_dir().join(format!(
+            "flare-overlay-responses-tok-{}-{}",
+            std::process::id(),
+            super::super::run_id()
+        ));
+        std::fs::create_dir_all(&tok_dir).unwrap();
+        let mut alphabet: Vec<_> = tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
+            .into_iter()
+            .collect();
+        alphabet.sort_unstable();
+        let vocabulary: tokenizers::models::bpe::Vocab = alphabet
+            .into_iter()
+            .enumerate()
+            .map(|(id, ch)| (ch.to_string(), id as u32))
+            .collect();
+        let mut tokenizer = tokenizers::Tokenizer::new(
+            tokenizers::models::bpe::BPE::builder()
+                .vocab_and_merges(vocabulary, vec![])
+                .build()
+                .unwrap(),
+        );
+        tokenizer.with_pre_tokenizer(Some(
+            tokenizers::pre_tokenizers::byte_level::ByteLevel::new(false, true, false),
+        ));
+        tokenizer.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
+        tokenizer
+            .add_special_tokens(
+                ["<|im_start|>", "<|im_end|>"].map(|s| tokenizers::AddedToken::from(s, true)),
+            )
+            .unwrap();
+        let eos = tokenizer.token_to_id("<|im_end|>").unwrap();
+        let vocab_size = tokenizer.get_vocab_size(true);
+        let tok_raw = tokenizer.to_string(false).unwrap().into_bytes();
+        let tpl_raw = b"{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% mark %}{% endfor %}<|im_start|>assistant\n";
+        let tok_path = tok_dir.join("tokenizer.json");
+        let tpl_path = tok_dir.join("chat_template.jinja");
+        std::fs::write(&tok_path, &tok_raw).unwrap();
+        std::fs::write(&tpl_path, tpl_raw).unwrap();
+        let frontend = Arc::new(
+            Frontend::load_with_settings(
+                FrontendAssets {
+                    tokenizer: Asset {
+                        path: tok_path,
+                        sha256: format!("{:x}", Sha256::digest(&tok_raw)),
+                        range: None,
+                    },
+                    tokens: TokenizerSettings::default(),
+                    chat_template: Some(Asset {
+                        path: tpl_path,
+                        sha256: format!("{:x}", Sha256::digest(tpl_raw)),
+                        range: None,
+                    }),
+                },
+                serde_json::Map::new(),
+                &FrontendSettings {
+                    prompt_encoder: PromptEncoder::Jinja,
+                    image_placeholder_token_id: None,
+                    tokenizer: TokenizerSettings::default(),
+                    eos_token_ids: vec![eos],
+                    template_encoding: TemplateEncoding::default(),
+                    image: None,
+                },
+            )
+            .unwrap(),
+        );
+        let _ = std::fs::remove_dir_all(&tok_dir);
+
+        let world_size = 2usize;
+        let mut config = ModelConfig {
+            completion_token_capacity: 16,
+            max_top_logprobs: 0,
+            logprob_token_id_capacity: 0,
+            prepared_sequence_tokens: 4096,
+            contract: crate::model::PreparedContract {
+                vocabulary: vocab_size,
+                input_vocabulary: vocab_size,
+                ..crate::model::testing::metadata()
+            },
+            identity: [7; 32],
+            model_id: "test-ds41-base".into(),
+            limits: SchedulerLimits {
+                request_slots: 4,
+                max_active: 3,
+                max_sequence_tokens: 4096,
+                prefill_chunk_size: 64,
+                pages: 32,
+                snapshots: 8,
+            },
+            eos_token_ids: vec![eos],
+            sampling_ranges: Default::default(),
+            sampling_defaults: SamplingParameters::default(),
+            max_new_tokens: 64,
+            speculative_widths: vec![],
+            speculative_fixed_width: None,
+            speculative_token_capacity: 64,
+            decode_weight_bytes: 0,
+            device_pages: None,
+        };
+        config
+            .contract
+            .graphs
+            .retain(|g| g.kind != crate::model::contract::GraphOperation::Speculative);
+        config.contract.core_parameters = vec![
+            CoreParameter {
+                name: "lora_slot".into(),
+                default_value: -1.0,
+                range: Some(CoreParameterRange { min: -1.0, max: 3.0 }),
+            },
+            CoreParameter {
+                name: "lora_scale".into(),
+                default_value: 0.0,
+                range: Some(CoreParameterRange { min: -4.0, max: 4.0 }),
+            },
+        ];
+        for graph in &mut config.contract.graphs {
+            graph.inputs.retain(|b| {
+                !matches!(
+                    b.source,
+                    crate::model::contract::ValueSource::ImageFeatureIndex
+                        | crate::model::contract::ValueSource::ImageFeatureSlot
+                )
+            });
+            if matches!(
+                graph.kind,
+                crate::model::contract::GraphOperation::Prefill
+                    | crate::model::contract::GraphOperation::TerminalPrefill
+                    | crate::model::contract::GraphOperation::ScoredPrefill
+                    | crate::model::contract::GraphOperation::Resume
+                    | crate::model::contract::GraphOperation::Decode
+                    | crate::model::contract::GraphOperation::Mixed
+            ) {
+                for (buf, param) in [
+                    ("request_lora_slot", "lora_slot"),
+                    ("request_lora_scale", "lora_scale"),
+                ] {
+                    let mut binding = crate::model::testing::binding(
+                        buf,
+                        crate::model::contract::ValueSource::CoreParameter,
+                        crate::model::contract::InputIndexing::RequestRow,
+                        0,
+                        0,
+                    );
+                    binding.parameter = param.into();
+                    graph.inputs.push(binding);
+                }
+            }
+        }
+        let mut manifest = crate::model::testing::manifest(&config);
+        for (i, graph) in manifest.graphs.iter_mut().enumerate() {
+            graph.handle = i + 1;
+            graph.estimated_duration_ns = match graph.kind {
+                crate::execution::GraphKind::Snapshot | crate::execution::GraphKind::Restore => 10,
+                _ => 10_000,
+            };
+        }
+        let mut next_addr = manifest
+            .buffers
+            .iter()
+            .map(|b| b.address + b.nbytes)
+            .max()
+            .unwrap_or(0x10000)
+            .next_multiple_of(4096);
+        let mut overlay_bufs = build_overlay_buffers(4, 4, 16, world_size, 0, 16, 8, 4, 16, 8, 8);
+        for buf in &mut overlay_bufs {
+            buf.address = next_addr;
+            next_addr = (next_addr + buf.nbytes).next_multiple_of(4096);
+        }
+        manifest.buffers.extend(overlay_bufs);
+
+        let capabilities = Arc::new(
+            crate::model::CoreCapabilities::from_contract(&config.contract, &manifest).unwrap(),
+        );
+        let grammar = Arc::new(
+            crate::grammar::GrammarCompiler::new(
+                frontend.tokenizer(),
+                vocab_size,
+                &config.eos_token_ids,
+                &[],
+            )
+            .unwrap(),
+        );
+        let eos_i64 = i64::from(eos);
+        // Custom mock executor that emits `eos` so real RequestScheduler completes generations
+        // and records prefix-cache checkpoints cleanly.
+        struct ResponsesMockExec {
+            inner: MockOverlayExecutor,
+            eos_token: i64,
+        }
+        impl super::super::runtime::RuntimeExecutor for ResponsesMockExec {
+            fn manifest(&self) -> &crate::execution::ExecutionManifest {
+                self.inner.manifest()
+            }
+            fn can_submit_step(&self, g: usize, req_empty: bool, blocks: bool) -> bool {
+                self.inner.can_submit_step(g, req_empty, blocks)
+            }
+            fn next_fence(&self) -> Result<crate::cache::Fence> {
+                self.inner.next_fence()
+            }
+            fn submit_step(
+                &mut self,
+                graph: usize,
+                uploads: &[crate::execution::Upload<'_>],
+                req_empty: bool,
+                blocks: bool,
+            ) -> Result<Option<crate::cache::Fence>> {
+                let fence = self.inner.submit_step(graph, uploads, req_empty, blocks)?;
+                if fence.is_some()
+                    && let Some((_, _, records)) = self.inner.outstanding.back_mut()
+                {
+                    for rec in records.iter_mut() {
+                        if rec.token_id == 2 {
+                            rec.token_id = self.eos_token;
+                        }
+                    }
+                }
+                Ok(fence)
+            }
+            fn poll(&mut self) -> Result<Option<crate::execution::FrameCompletion>> {
+                self.inner.poll()
+            }
+            fn park(&self) -> bool {
+                self.inner.park()
+            }
+            fn outstanding(&self) -> usize {
+                self.inner.outstanding()
+            }
+            fn has_copy_gate(&self) -> bool {
+                false
+            }
+            fn set_offload_background_urgent(&self, _: bool) {}
+            fn world_size(&self) -> usize {
+                self.inner.world_size()
+            }
+            fn upload_rank_buffers(&mut self, per_rank: Vec<Vec<OwnedUpload>>) -> Result<()> {
+                self.inner.upload_rank_buffers(per_rank)
+            }
+            fn read_rank0_buffer(&mut self, b: &str, o: usize, n: usize) -> Result<Vec<u8>> {
+                self.inner.read_rank0_buffer(b, o, n)
+            }
+            fn close(&mut self) -> crate::Shutdown {
+                self.inner.close()
+            }
+        }
+
+        let runtime = Arc::new(
+            super::super::ModelRuntime::start_with_executor(
+                manifest.clone(),
+                config.clone(),
+                8,
+                64,
+                frontend.clone(),
+                crate::scheduler::PolicyConfig {
+                    checkpoint_extra_work_fraction: 1.0,
+                    ..Default::default()
+                },
+                crate::scheduler::DiffusionPolicyConfig::default(),
+                move |m| {
+                    let cap = m.request_capacity();
+                    Ok(ResponsesMockExec {
+                        inner: MockOverlayExecutor {
+                            manifest: m,
+                            world_size,
+                            next_fence: 1,
+                            outstanding: VecDeque::new(),
+                            slot_consumed: vec![0; cap],
+                            slot_generated: vec![0; cap],
+                            submitted_frames: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                            hold_frame: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                            upload_log: Arc::new(Mutex::new(Vec::new())),
+                            rank0_store: Arc::new(Mutex::new(HashMap::new())),
+                        },
+                        eos_token: eos_i64,
+                    })
+                },
+            )
+            .unwrap(),
+        );
+
+        let geometry = OverlayGeometry::discover(
+            runtime.manifest_buffers(),
+            runtime.world_size(),
+            runtime.config().contract.vocabulary,
+        )
+        .unwrap();
+        let overlays = Arc::new(OverlayManager::new(geometry, None, || Ok(None)).unwrap());
+        let aliases = Arc::new(RwLock::new(models::ModelAliases::new(
+            config.clone(),
+            capabilities.clone(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        )));
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let state = Arc::new(HttpState {
+            first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
+            log_to_stderr: false,
+            runtime: super::super::ServingRuntime::Text {
+                model: runtime.clone(),
+                grammar: Some(grammar),
+            },
+            capabilities,
+            frontend,
+            images: None,
+            frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            ingress_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            max_body_bytes: 1024 * 1024,
+            frontend_capacity: 2,
+            ingress_capacity: 8,
+            run: super::super::run_id(),
+            ids: Default::default(),
+            api_key: None,
+            videos: None,
+            voice_store: None,
+            responses: Arc::new(super::super::responses::ResponseStore::default()),
+            continuations: Arc::new(super::super::continuations::ContinuationStore::default()),
+            served_names: Vec::new(),
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model: config.model_id.clone(),
+            aliases: aliases.clone(),
+            overlays: overlays.clone(),
+            started: Instant::now(),
+            generated: Mutex::new(VecDeque::new()),
+            accepting: Mutex::new(true),
+            sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Level1,
+            wake_on_request: false,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+            shutdown_tx,
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
+        });
+
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let listener = super::super::listener::HttpListener::new(tcp);
+        let app = super::super::router(state.clone(), &[], 1024 * 1024)
+            .merge(admin_router(state.clone()))
+            .into_make_service_with_connect_info::<super::super::listener::PeerAddr>();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. POST /v1/responses generate=false referencing unloaded slot 1 must fail closed (409).
+        let unloaded_warmup = json!({
+            "model": "test-ds41-base",
+            "input": "hello warmup",
+            "generate": false,
+            "core_parameters": {"lora_slot": 1.0, "lora_scale": 1.0}
+        })
+        .to_string();
+        let (status, body) = tokio::task::spawn_blocking(move || {
+            http_request_raw(
+                addr,
+                "POST",
+                "/v1/responses",
+                Some("application/json"),
+                unloaded_warmup.as_bytes(),
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(status, 409, "unloaded warmup must fail closed: {body}");
+
+        // 2. Load Adapter A into slot 0 with dynamic alias "ds41-resp-a".
+        let st_a = build_safetensors_bytes(&[
+            ("layers.0.attn.linears.wq_a.lora_A.weight", "BF16", &[4, 16], &bf16_bytes(&vec![0.25; 4 * 16])),
+            ("layers.0.attn.linears.wq_a.lora_B.weight", "BF16", &[8, 4], &bf16_bytes(&vec![0.5; 8 * 4])),
+        ]);
+        let post_a = json!({
+            "name": "resp-a",
+            "slot": 0,
+            "scale": 1.0,
+            "alias": "ds41-resp-a",
+            "safetensors_base64": base64::engine::general_purpose::STANDARD.encode(&st_a),
+        })
+        .to_string();
+        let (status, body) = tokio::task::spawn_blocking(move || {
+            http_request_raw(
+                addr,
+                "POST",
+                "/admin/loras",
+                Some("application/json"),
+                post_a.as_bytes(),
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(status, 201, "{body}");
+
+        // 3. POST /v1/responses generate=false warmup on loaded Adapter A succeeds and releases lease.
+        let long_prompt = "The quick brown fox jumps over the lazy dog repeatedly to exceed one sixty-four-token hash block. ".repeat(2);
+        let warmup_a = json!({
+            "model": "ds41-resp-a",
+            "input": long_prompt,
+            "generate": false,
+            "store": true
+        })
+        .to_string();
+        let (status, warmup_resp) = tokio::task::spawn_blocking(move || {
+            http_request_raw(
+                addr,
+                "POST",
+                "/v1/responses",
+                Some("application/json"),
+                warmup_a.as_bytes(),
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(status, 200, "{warmup_resp}");
+        let warmup_id = warmup_resp["id"].as_str().unwrap().to_owned();
+        assert_eq!(overlays.status_loras_json()["loras"][0]["active_requests"], 0);
+
+        // 4. First generate=true follow-up populates Adapter A KV prefix checkpoint; second generate=true
+        //    on Adapter A reuses the checkpointed prefix (`cached_tokens > 0`).
+        let turn1_a = json!({
+            "model": "ds41-resp-a",
+            "previous_response_id": warmup_id,
+            "input": "Continue.",
+            "generate": true,
+            "max_output_tokens": 1
+        })
+        .to_string();
+        let (status, r1) = tokio::task::spawn_blocking(move || {
+            http_request_raw(
+                addr,
+                "POST",
+                "/v1/responses",
+                Some("application/json"),
+                turn1_a.as_bytes(),
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(status, 200, "{r1}");
+
+        let turn2_a = json!({
+            "model": "ds41-resp-a",
+            "previous_response_id": warmup_id,
+            "input": "Another follow-up.",
+            "generate": true,
+            "max_output_tokens": 1
+        })
+        .to_string();
+        let (status, r2) = tokio::task::spawn_blocking(move || {
+            http_request_raw(
+                addr,
+                "POST",
+                "/v1/responses",
+                Some("application/json"),
+                turn2_a.as_bytes(),
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(status, 200, "{r2}");
+        let cached_a = r2["usage"]["input_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .unwrap_or(0);
+        assert!(cached_a >= 64, "expected Adapter A KV prefix reuse >= 64 tokens, got {r2}");
+
+        // 5. Delete Adapter A -> retired alias "ds41-resp-a" MUST return 404 on /v1/chat/completions
+        //    (never silently falling back to base model).
+        let (status, del) = tokio::task::spawn_blocking(move || {
+            http_request_raw(addr, "DELETE", "/admin/loras/resp-a", None, b"")
+        })
+        .await
+        .unwrap();
+        assert_eq!(status, 200, "{del}");
+
+        let retired_chat = json!({
+            "model": "ds41-resp-a",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 1
+        })
+        .to_string();
+        let (status, retired_resp) = tokio::task::spawn_blocking(move || {
+            http_request_raw(
+                addr,
+                "POST",
+                "/v1/chat/completions",
+                Some("application/json"),
+                retired_chat.as_bytes(),
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(status, 404, "retired dynamic alias must return 404: {retired_resp}");
+        assert_eq!(retired_resp["error"]["code"], "model_not_found");
+
+        // 6. Recycle slot 0 with Adapter B -> exact same prompt gets cached_tokens == 0 (KV isolated!).
+        let st_b = build_safetensors_bytes(&[
+            ("layers.0.attn.linears.wq_a.lora_A.weight", "BF16", &[4, 16], &bf16_bytes(&vec![-0.75; 4 * 16])),
+            ("layers.0.attn.linears.wq_a.lora_B.weight", "BF16", &[8, 4], &bf16_bytes(&vec![0.25; 8 * 4])),
+        ]);
+        let post_b = json!({
+            "name": "resp-b",
+            "slot": 0,
+            "scale": 1.0,
+            "alias": "ds41-resp-b",
+            "safetensors_base64": base64::engine::general_purpose::STANDARD.encode(&st_b),
+        })
+        .to_string();
+        let (status, body) = tokio::task::spawn_blocking(move || {
+            http_request_raw(
+                addr,
+                "POST",
+                "/admin/loras",
+                Some("application/json"),
+                post_b.as_bytes(),
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(status, 201, "{body}");
+
+        let warmup_b = json!({
+            "model": "ds41-resp-b",
+            "input": long_prompt,
+            "generate": false,
+            "store": true
+        })
+        .to_string();
+        let (status, wb) = tokio::task::spawn_blocking(move || {
+            http_request_raw(
+                addr,
+                "POST",
+                "/v1/responses",
+                Some("application/json"),
+                warmup_b.as_bytes(),
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(status, 200, "{wb}");
+        let warmup_b_id = wb["id"].as_str().unwrap().to_owned();
+
+        let turn_b = json!({
+            "model": "ds41-resp-b",
+            "previous_response_id": warmup_b_id,
+            "input": "Another follow-up.",
+            "generate": true,
+            "max_output_tokens": 1
+        })
+        .to_string();
+        let (status, rb) = tokio::task::spawn_blocking(move || {
+            http_request_raw(
+                addr,
+                "POST",
+                "/v1/responses",
+                Some("application/json"),
+                turn_b.as_bytes(),
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(status, 200, "{rb}");
+        let cached_b = rb["usage"]["input_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .unwrap_or(0);
+        assert_eq!(
+            cached_b, 0,
+            "recycled slot Adapter B must not reuse Adapter A KV checkpoints: {rb}"
+        );
+
+        server_task.abort();
+        let _ = server_task.await;
+        let _ = runtime.close();
     }
 }

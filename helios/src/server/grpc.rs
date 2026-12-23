@@ -561,7 +561,7 @@ async fn run_prefill_anchor(
     let prep_state = state.clone();
     let prep_model = model.clone();
     let prep_grammar = grammar.clone();
-    let prepared = tokio::task::spawn_blocking(move || {
+    let mut prepared = tokio::task::spawn_blocking(move || {
         let _permit = frontend_permit;
         request::compile_strict_validators_requiring_raw(&prep_grammar, &inf_request)?;
         request::prepare_validated_inference_with_prefix(
@@ -580,6 +580,13 @@ async fn run_prefill_anchor(
     .await
     .map_err(|e| Status::internal(format!("frontend task failed: {e}")))?
     .map_err(|e| map_error_to_status(&e))?;
+
+    let (overlay_digest, overlay_lease) = state
+        .overlays
+        .acquire_request_binding(model.config(), &prepared.prompt.core_parameters)
+        .map_err(|e| map_error_to_status(&e))?;
+    prepared.prompt.overlay_digest = overlay_digest;
+    prepared.prompt.overlay_lease = overlay_lease;
 
     let next_prefix = prepared.prefix.map(Arc::new);
     let rendered_tokens = Arc::new(prepared.prompt.tokens.clone());
@@ -1730,7 +1737,7 @@ async fn run_session_turn(
     })
     .await;
 
-    let (prepared, strict_validators) = match prep_result {
+    let (mut prepared, strict_validators) = match prep_result {
         Ok(Ok(tuple)) => tuple,
         Ok(Err(err)) => {
             let _ =
@@ -1796,6 +1803,20 @@ async fn run_session_turn(
         state.run,
         state.ids.fetch_add(1, Ordering::Relaxed)
     );
+
+    let (overlay_digest, overlay_lease) = match state
+        .overlays
+        .acquire_request_binding(model.config(), &prepared.prompt.core_parameters)
+    {
+        Ok(binding) => binding,
+        Err(err) => {
+            let _ =
+                emit_turn_error(&tx, map_error_to_session_code(&err), err.to_string(), true).await;
+            return;
+        }
+    };
+    prepared.prompt.overlay_digest = overlay_digest;
+    prepared.prompt.overlay_lease = overlay_lease;
 
     let mut generation = match model.generate(prepared.prompt) {
         Ok(generation) => generation,
