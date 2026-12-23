@@ -131,7 +131,15 @@ impl PrefixHistory {
         let mut hash = Blake2b::<U16>::new();
         hash.update(b"flare-prefix-root-v1\0");
         hash.update(identity);
+        let canonicalize_lora_slot = overlay
+            .as_ref()
+            .is_some_and(|digest| digest.lora_slot_digest.is_some());
         for (name, value) in parameters {
+            let value = if canonicalize_lora_slot && name == "lora_slot" {
+                -1.0_f32
+            } else {
+                value
+            };
             let value = crate::model::contract::canonical_core_parameter(value);
             hash.update((name.len() as u64).to_le_bytes());
             hash.update(name.as_bytes());
@@ -519,6 +527,21 @@ mod tests {
         assert_ne!(adapter_a.key_at(0), adapter_b.key_at(0));
         assert_ne!(adapter_a.aligned_boundaries(), adapter_b.aligned_boundaries());
         assert_ne!(adapter_a.aligned_boundaries(), stock_baseline.aligned_boundaries());
+
+        // Same adapter digest loaded into a different GPU slot (slot 1 vs slot 0) at the same scale
+        // produces the EXACT same prefix keys (content-addressed, slot-independent KV & NVMe reuse).
+        let mut adapter_a_slot1 = PrefixHistory::with_core_parameters_salt_and_overlay(
+            identity,
+            [("lora_slot", 1.0_f32), ("lora_scale", 1.0_f32)],
+            None,
+            Some(OverlayDigest {
+                lora_slot_digest: Some([0xAA; 32]),
+                dynamic_steering_digest: None,
+            }),
+        );
+        adapter_a_slot1.append(&tokens, &[]).unwrap();
+        assert_eq!(adapter_a.key_at(0), adapter_a_slot1.key_at(0));
+        assert_eq!(adapter_a.aligned_boundaries(), adapter_a_slot1.aligned_boundaries());
 
         // Different lora_scale on the same adapter produces distinct keys.
         let mut adapter_a_half = PrefixHistory::with_core_parameters_salt_and_overlay(

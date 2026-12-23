@@ -1136,6 +1136,7 @@ fn validate_token_ids(tokens: &[u32], vocab_size: usize, max_seq: usize) -> Resu
 
 #[allow(clippy::too_many_arguments)]
 fn build_observatory_prompt(
+    model: &ModelConfig,
     tokens: Vec<u32>,
     core_parameters: CoreParameters,
     overlay_digest: OverlayDigest,
@@ -1154,12 +1155,17 @@ fn build_observatory_prompt(
     tap_recorder: Option<Arc<Mutex<Vec<u8>>>>,
 ) -> Prompt {
     let n = tokens.len();
+    let positions = if model.contract.frontend.position_dimensions == 3 {
+        (0..n).map(|i| [i as i64; 3]).collect()
+    } else {
+        Vec::new()
+    };
     Prompt {
         tokens,
         prediction_tokens: Vec::new(),
         message_boundaries,
         data: PromptData {
-            positions: (0..n).map(|i| [i as i64; 3]).collect(),
+            positions,
             vision_token_indices: vec![-1; n],
             ..PromptData::default()
         },
@@ -2102,6 +2108,7 @@ async fn post_extract(State(state): State<Arc<HttpState>>, body: Bytes) -> Respo
 
             let salt = state.observatory.next_ephemeral_salt(state.run, "extract");
             let prompt = build_observatory_prompt(
+                model_cfg,
                 tokens.clone(),
                 core_params.clone(),
                 overlay_digest,
@@ -2630,6 +2637,7 @@ async fn post_patched_forward(State(state): State<Arc<HttpState>>, body: Bytes) 
 
     let salt = state.observatory.next_ephemeral_salt(state.run, "patchfwd");
     let prompt = build_observatory_prompt(
+        model_cfg,
         req.token_ids,
         core_params,
         overlay_digest,
@@ -2999,6 +3007,7 @@ async fn post_patchscope(State(state): State<Arc<HttpState>>, body: Bytes) -> Re
     let stop_sequences: Vec<Vec<u32>> = stop_ids.into_iter().map(|id| vec![id]).collect();
     let salt = state.observatory.next_ephemeral_salt(state.run, "patchscope");
     let mut prompt = build_observatory_prompt(
+        model_cfg,
         tokens,
         core_params,
         overlay_digest,
@@ -3195,6 +3204,7 @@ async fn post_decisions(State(state): State<Arc<HttpState>>, body: Bytes) -> Res
         // When sharing a non-empty prefix across multiple questions, anchor it once first.
         if req.reuse_prefix && !req.prefix_ids.is_empty() && req.questions.len() > 1 {
             let anchor_prompt = build_observatory_prompt(
+                model_cfg,
                 req.prefix_ids.clone(),
                 core_params.clone(),
                 overlay_digest,
@@ -3236,6 +3246,7 @@ async fn post_decisions(State(state): State<Arc<HttpState>>, body: Bytes) -> Res
                 Vec::new()
             };
             let prompt = build_observatory_prompt(
+                model_cfg,
                 full_tokens,
                 core_params.clone(),
                 overlay_digest,
@@ -3355,6 +3366,7 @@ async fn post_decisions(State(state): State<Arc<HttpState>>, body: Bytes) -> Res
             }
             let salt = state.observatory.next_ephemeral_salt(state.run, "decfb");
             let prompt = build_observatory_prompt(
+                model_cfg,
                 full_tokens,
                 core_params.clone(),
                 overlay_digest,
@@ -3516,6 +3528,7 @@ async fn post_nll(State(state): State<Arc<HttpState>>, body: Bytes) -> Response 
 
     let salt = state.observatory.next_ephemeral_salt(state.run, "nll");
     let prompt = build_observatory_prompt(
+        model_cfg,
         req.token_ids,
         core_params,
         overlay_digest,
@@ -3842,6 +3855,7 @@ async fn post_branch_steer(State(state): State<Arc<HttpState>>, body: Bytes) -> 
     // prefills only the final token `N-1` (always non-row-sharded).
     if branch_pos > 1 {
         let mut anchor_prompt = build_observatory_prompt(
+            model_cfg,
             req.prefix_ids[..branch_pos - 1].to_vec(),
             core_params.clone(),
             overlay_digest,
@@ -3933,6 +3947,7 @@ async fn post_branch_steer(State(state): State<Arc<HttpState>>, body: Bytes) -> 
             vec![branch_pos]
         };
         let mut p1 = build_observatory_prompt(
+            model_cfg,
             req.prefix_ids.clone(),
             core_params.clone(),
             overlay_digest,
@@ -3979,6 +3994,7 @@ async fn post_branch_steer(State(state): State<Arc<HttpState>>, body: Bytes) -> 
             let mut cont_ids = req.prefix_ids.clone();
             cont_ids.extend_from_slice(&first_tokens);
             let mut p2 = build_observatory_prompt(
+                model_cfg,
                 cont_ids,
                 core_params,
                 overlay_digest,
@@ -4022,6 +4038,7 @@ async fn post_branch_steer(State(state): State<Arc<HttpState>>, body: Bytes) -> 
             Vec::new()
         };
         let mut p = build_observatory_prompt(
+            model_cfg,
             req.prefix_ids.clone(),
             core_params,
             overlay_digest,
@@ -5532,6 +5549,7 @@ mod tests {
 
         // Subsequent normal generation works with untouched scheduler.
         let prompt = build_observatory_prompt(
+            runtime.config(),
             vec![1, 65, 66],
             Default::default(),
             OverlayDigest::default(),
@@ -5580,6 +5598,7 @@ mod tests {
 
         // 1) Zero-tax check with 0 subscribers: no obs_tap_written_seq reads and blocks_following stays false.
         let p_idle = build_observatory_prompt(
+            runtime.config(),
             vec![1, 65, 66],
             Default::default(),
             OverlayDigest::default(),
@@ -5660,6 +5679,7 @@ mod tests {
 
         // 3) Run a generation while subscribed and decode chunked frames from the stream.
         let p_live = build_observatory_prompt(
+            runtime.config(),
             vec![1, 65, 66],
             Default::default(),
             OverlayDigest::default(),
@@ -5808,6 +5828,7 @@ mod tests {
         // Normal request MUST complete immediately without waiting for disarm; non-probe
         // ScoredPrefill MUST be deferred until disarm!
         let normal_prompt = build_observatory_prompt(
+            runtime.config(),
             vec![1, 65, 66, 67],
             Default::default(),
             OverlayDigest::default(),
@@ -5826,6 +5847,7 @@ mod tests {
             None,
         );
         let user_scored_prompt = build_observatory_prompt(
+            runtime.config(),
             vec![1, 65, 66, 67],
             Default::default(),
             OverlayDigest::default(),
@@ -5860,6 +5882,7 @@ mod tests {
 
         // Now run an observatory_probe request (with NoStore + ephemeral salt) — it MUST run!
         let obs_probe_prompt = build_observatory_prompt(
+            runtime.config(),
             vec![1, 65, 66, 67],
             Default::default(),
             OverlayDigest::default(),
@@ -6465,6 +6488,7 @@ mod tests {
             .unwrap();
 
         let prompt = build_observatory_prompt(
+            runtime.config(),
             vec![1, 70, 71],
             Default::default(),
             OverlayDigest::default(),
@@ -6680,6 +6704,7 @@ mod tests {
         .unwrap();
         let user_rt = Arc::clone(&runtime);
         let user_prompt = build_observatory_prompt(
+            runtime.config(),
             vec![1, 80, 81],
             Default::default(),
             base_digest_before,
@@ -6952,6 +6977,7 @@ mod tests {
         // Hold an in-flight frame so `set_tap_enable(true)` blocks in `drain_in_flight_frames`.
         hold_all.store(true, Ordering::Release);
         let inflight_prompt = build_observatory_prompt(
+            runtime.config(),
             vec![1, 65, 66],
             Default::default(),
             OverlayDigest::default(),
@@ -7144,6 +7170,7 @@ mod tests {
             .await
             .unwrap();
         let p_prefill = build_observatory_prompt(
+            runtime.config(),
             vec![1, 70, 71, 72],
             Default::default(),
             OverlayDigest::default(),
@@ -7212,6 +7239,7 @@ mod tests {
             tel.decode_script = vec![120, 65, 66, 67, 2];
         }
         let p_mid = build_observatory_prompt(
+            runtime.config(),
             vec![1, 70],
             Default::default(),
             OverlayDigest::default(),
@@ -7277,5 +7305,90 @@ mod tests {
             "mid-stream TapHub subscriber must see in_thinking=true from unconditional tracking"
         );
         drop(sub2);
+    }
+
+    #[test]
+    fn build_observatory_prompt_respects_1d_and_3d_position_geometry() {
+        let (_state, runtime, _tel, _hold) = test_observatory_fixture(1, true, false);
+        let mut cfg_1d = runtime.config().clone();
+        cfg_1d.contract.frontend.position_dimensions = 0;
+        cfg_1d.contract.frontend.image_tokens = None;
+        let p_1d = build_observatory_prompt(
+            &cfg_1d,
+            vec![1, 65, 66],
+            Default::default(),
+            OverlayDigest::default(),
+            None,
+            greedy_sampling(&cfg_1d),
+            0,
+            true,
+            true,
+            PrefixCacheWritePolicy::NoStore,
+            None,
+            true,
+            Vec::new(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        assert!(p_1d.data.positions.is_empty());
+        assert_eq!(p_1d.data.vision_token_indices, vec![-1, -1, -1]);
+        crate::model::validate_prompt_data(&cfg_1d, &p_1d.tokens, &p_1d.data)
+            .expect("1D RoPE (position_dimensions=0) prompt must pass validate_prompt_data");
+
+        let mut cfg_1d_vis = cfg_1d.clone();
+        cfg_1d_vis.contract.frontend.image_tokens = Some(crate::model::contract::ImageTokenLayout {
+            feature_token: 99999,
+            span: None,
+        });
+        let p_1d_vis = build_observatory_prompt(
+            &cfg_1d_vis,
+            vec![1, 65, 66],
+            Default::default(),
+            OverlayDigest::default(),
+            None,
+            greedy_sampling(&cfg_1d_vis),
+            0,
+            true,
+            true,
+            PrefixCacheWritePolicy::NoStore,
+            None,
+            true,
+            Vec::new(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        assert!(p_1d_vis.data.positions.is_empty());
+        assert_eq!(p_1d_vis.data.vision_token_indices, vec![-1, -1, -1]);
+        crate::model::validate_prompt_data(&cfg_1d_vis, &p_1d_vis.tokens, &p_1d_vis.data)
+            .expect("1D RoPE + vision image_tokens prompt must pass validate_prompt_data");
+
+        let mut cfg_3d = cfg_1d;
+        cfg_3d.contract.frontend.position_dimensions = 3;
+        let p_3d = build_observatory_prompt(
+            &cfg_3d,
+            vec![1, 65, 66],
+            Default::default(),
+            OverlayDigest::default(),
+            None,
+            greedy_sampling(&cfg_3d),
+            0,
+            true,
+            true,
+            PrefixCacheWritePolicy::NoStore,
+            None,
+            true,
+            Vec::new(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        assert_eq!(p_3d.data.positions.len(), 3);
+        crate::model::validate_prompt_data(&cfg_3d, &p_3d.tokens, &p_3d.data)
+            .expect("3D mRoPE (position_dimensions=3) prompt must pass validate_prompt_data");
     }
 }
