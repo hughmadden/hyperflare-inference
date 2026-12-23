@@ -154,7 +154,29 @@ impl PrefixHistory {
         let mut hash = Blake2b::<U16>::new();
         hash.update(b"flare-prefix-root-v1\0");
         hash.update(identity);
-        for (name, value) in parameters {
+        let params: Vec<(&str, f32)> = parameters.into_iter().collect();
+        let canonicalize_lora_slot = overlay
+            .as_ref()
+            .is_some_and(|digest| digest.lora_slot_digest.is_some())
+            || params.iter().any(|&(name, value)| {
+                name == "lora_scale"
+                    && crate::model::contract::canonical_core_parameter(value) == 0.0_f32
+            });
+        let canonicalize_span_lora_slot = overlay
+            .as_ref()
+            .is_some_and(|digest| digest.span_lora_slot_digest.is_some())
+            || params.iter().any(|&(name, value)| {
+                name == "span_lora_scale"
+                    && crate::model::contract::canonical_core_parameter(value) == 0.0_f32
+            });
+        for (name, value) in params {
+            let value = if (canonicalize_lora_slot && name == "lora_slot")
+                || (canonicalize_span_lora_slot && name == "span_lora_slot")
+            {
+                -1.0_f32
+            } else {
+                value
+            };
             let value = crate::model::contract::canonical_core_parameter(value);
             hash.update((name.len() as u64).to_le_bytes());
             hash.update(name.as_bytes());
@@ -581,6 +603,37 @@ mod tests {
         assert_ne!(adapter_a.aligned_boundaries(), adapter_b.aligned_boundaries());
         assert_ne!(adapter_a.aligned_boundaries(), stock_baseline.aligned_boundaries());
 
+        // Same adapter digest loaded into a different GPU slot (slot 1 vs slot 0) at the same scale
+        // produces the EXACT same prefix keys (content-addressed, slot-independent KV & NVMe reuse).
+        let mut adapter_a_slot1 = PrefixHistory::with_core_parameters_salt_and_overlay(
+            identity,
+            [("lora_slot", 1.0_f32), ("lora_scale", 1.0_f32)],
+            None,
+            Some(OverlayDigest {
+                lora_slot_digest: Some([0xAA; 32]),
+                ..Default::default()
+            }),
+        );
+        adapter_a_slot1.append(&tokens, &[]).unwrap();
+        assert_eq!(adapter_a.key_at(0), adapter_a_slot1.key_at(0));
+        assert_eq!(adapter_a.aligned_boundaries(), adapter_a_slot1.aligned_boundaries());
+
+        // Zero-scale LoRA requests (scale == 0.0 / -0.0, lora_slot_digest = None) share Stock's
+        // prefix keys regardless of physical slot index (0-ULP Stock parity).
+        for slot in [0.0_f32, 1.0_f32] {
+            for scale in [0.0_f32, -0.0_f32] {
+                let mut zero_scale = PrefixHistory::with_core_parameters_salt_and_overlay(
+                    identity,
+                    [("lora_slot", slot), ("lora_scale", scale)],
+                    None,
+                    Some(OverlayDigest::default()),
+                );
+                zero_scale.append(&tokens, &[]).unwrap();
+                assert_eq!(stock_baseline.key_at(0), zero_scale.key_at(0));
+                assert_eq!(stock_baseline.aligned_boundaries(), zero_scale.aligned_boundaries());
+            }
+        }
+
         // Different lora_scale on the same adapter produces distinct keys.
         let mut adapter_a_half = PrefixHistory::with_core_parameters_salt_and_overlay(
             identity,
@@ -713,5 +766,116 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn prefix_history_span_lora_slot_independence_and_zero_scale_stock_parity() {
+        let identity = [23u8; 32];
+        let tokens: Vec<u32> = (1..=(HASH_BLOCK_TOKENS as u32 * 2)).collect();
+        let stock_params = [
+            ("lora_slot", -1.0_f32),
+            ("lora_scale", 0.0_f32),
+            ("span_lora_slot", -1.0_f32),
+            ("span_lora_scale", 0.0_f32),
+        ];
+
+        let mut stock_baseline =
+            PrefixHistory::with_core_parameters_and_salt(identity, stock_params, None);
+        stock_baseline.append(&tokens, &[]).unwrap();
+
+        // Zero-scale span LoRA requests share Stock prefix keys regardless of physical slot index.
+        for slot in [0.0_f32, 1.0_f32, 3.0_f32] {
+            for scale in [0.0_f32, -0.0_f32] {
+                let mut zero_span = PrefixHistory::with_core_parameters_salt_and_overlay(
+                    identity,
+                    [
+                        ("lora_slot", -1.0_f32),
+                        ("lora_scale", 0.0_f32),
+                        ("span_lora_slot", slot),
+                        ("span_lora_scale", scale),
+                    ],
+                    None,
+                    Some(OverlayDigest::default()),
+                );
+                zero_span.append(&tokens, &[]).unwrap();
+                assert_eq!(stock_baseline.key_at(0), zero_span.key_at(0));
+                assert_eq!(
+                    stock_baseline.aligned_boundaries(),
+                    zero_span.aligned_boundaries()
+                );
+            }
+        }
+
+        // Same span adapter digest across physical slots (0 vs 1 vs 3) at identical scale
+        // produces identical content-addressed prefix keys.
+        let make_span = |slot: f32, scale: f32, digest: [u8; 32]| {
+            let mut h = PrefixHistory::with_core_parameters_salt_and_overlay(
+                identity,
+                [
+                    ("lora_slot", -1.0_f32),
+                    ("lora_scale", 0.0_f32),
+                    ("span_lora_slot", slot),
+                    ("span_lora_scale", scale),
+                ],
+                None,
+                Some(OverlayDigest {
+                    span_lora_slot_digest: Some(digest),
+                    span_lora_scale_bits: Some(
+                        crate::model::contract::canonical_core_parameter(scale).to_bits(),
+                    ),
+                    untrusted_spans_digest: Some([0x33; 32]),
+                    ..Default::default()
+                }),
+            );
+            h.append(&tokens, &[]).unwrap();
+            h
+        };
+
+        let span_a_slot0 = make_span(0.0, 1.0, [0xAA; 32]);
+        let span_a_slot1 = make_span(1.0, 1.0, [0xAA; 32]);
+        let span_a_slot3 = make_span(3.0, 1.0, [0xAA; 32]);
+        assert_eq!(span_a_slot0.key_at(0), span_a_slot1.key_at(0));
+        assert_eq!(span_a_slot0.aligned_boundaries(), span_a_slot1.aligned_boundaries());
+        assert_eq!(span_a_slot0.aligned_boundaries(), span_a_slot3.aligned_boundaries());
+        assert_ne!(
+            span_a_slot0.aligned_boundaries(),
+            stock_baseline.aligned_boundaries()
+        );
+
+        // Recycled slot with a different span adapter digest or different scale stays isolated.
+        let span_b_slot0 = make_span(0.0, 1.0, [0xBB; 32]);
+        let span_a_half = make_span(0.0, 0.5, [0xAA; 32]);
+        assert_ne!(span_a_slot0.aligned_boundaries(), span_b_slot0.aligned_boundaries());
+        assert_ne!(span_a_slot0.aligned_boundaries(), span_a_half.aligned_boundaries());
+
+        // Joint lora_slot + span_lora_slot move across slots preserves exact prefix keys while
+        // swapping which adapter binds to which role remains isolated.
+        let make_joint = |l_slot: f32, s_slot: f32, l_dig: [u8; 32], s_dig: [u8; 32]| {
+            let mut h = PrefixHistory::with_core_parameters_salt_and_overlay(
+                identity,
+                [
+                    ("lora_slot", l_slot),
+                    ("lora_scale", 1.0_f32),
+                    ("span_lora_slot", s_slot),
+                    ("span_lora_scale", 0.75_f32),
+                ],
+                None,
+                Some(OverlayDigest {
+                    lora_slot_digest: Some(l_dig),
+                    span_lora_slot_digest: Some(s_dig),
+                    span_lora_scale_bits: Some(0.75_f32.to_bits()),
+                    untrusted_spans_digest: Some([0x33; 32]),
+                    ..Default::default()
+                }),
+            );
+            h.append(&tokens, &[]).unwrap();
+            h
+        };
+        let joint_0_1 = make_joint(0.0, 1.0, [0xAA; 32], [0xBB; 32]);
+        let joint_2_3 = make_joint(2.0, 3.0, [0xAA; 32], [0xBB; 32]);
+        let joint_swapped = make_joint(0.0, 1.0, [0xBB; 32], [0xAA; 32]);
+        assert_eq!(joint_0_1.key_at(0), joint_2_3.key_at(0));
+        assert_eq!(joint_0_1.aligned_boundaries(), joint_2_3.aligned_boundaries());
+        assert_ne!(joint_0_1.aligned_boundaries(), joint_swapped.aligned_boundaries());
     }
 }

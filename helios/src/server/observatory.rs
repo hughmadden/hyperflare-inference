@@ -1296,6 +1296,7 @@ fn validate_token_ids(tokens: &[u32], vocab_size: usize, max_seq: usize) -> Resu
 
 #[allow(clippy::too_many_arguments)]
 fn build_observatory_prompt(
+    model: &ModelConfig,
     tokens: Vec<u32>,
     core_parameters: CoreParameters,
     overlay_digest: OverlayDigest,
@@ -1314,12 +1315,17 @@ fn build_observatory_prompt(
     tap_recorder: Option<Arc<Mutex<Vec<u8>>>>,
 ) -> Prompt {
     let n = tokens.len();
+    let positions = if model.contract.frontend.position_dimensions == 3 {
+        (0..n).map(|i| [i as i64; 3]).collect()
+    } else {
+        Vec::new()
+    };
     Prompt {
         tokens,
         prediction_tokens: Vec::new(),
         message_boundaries,
         data: PromptData {
-            positions: (0..n).map(|i| [i as i64; 3]).collect(),
+            positions,
             vision_token_indices: vec![-1; n],
             ..PromptData::default()
         },
@@ -2370,6 +2376,7 @@ async fn post_extract(State(state): State<Arc<HttpState>>, body: Bytes) -> Respo
 
             let salt = state.observatory.next_ephemeral_salt(state.run, "extract");
             let mut prompt = build_observatory_prompt(
+                model_cfg,
                 tokens.clone(),
                 core_params.clone(),
                 overlay_digest,
@@ -2934,6 +2941,7 @@ async fn post_patched_forward(State(state): State<Arc<HttpState>>, body: Bytes) 
 
     let salt = state.observatory.next_ephemeral_salt(state.run, "patchfwd");
     let mut prompt = build_observatory_prompt(
+        model_cfg,
         req.token_ids,
         core_params,
         overlay_digest,
@@ -3335,6 +3343,7 @@ async fn post_patchscope(State(state): State<Arc<HttpState>>, body: Bytes) -> Re
     let stop_sequences: Vec<Vec<u32>> = stop_ids.into_iter().map(|id| vec![id]).collect();
     let salt = state.observatory.next_ephemeral_salt(state.run, "patchscope");
     let mut prompt = build_observatory_prompt(
+        model_cfg,
         tokens,
         core_params,
         overlay_digest,
@@ -3576,6 +3585,7 @@ async fn post_decisions(State(state): State<Arc<HttpState>>, body: Bytes) -> Res
         // When sharing a non-empty prefix across multiple questions, anchor it once first.
         if req.reuse_prefix && !req.prefix_ids.is_empty() && req.questions.len() > 1 {
             let mut anchor_prompt = build_observatory_prompt(
+                model_cfg,
                 req.prefix_ids.clone(),
                 core_params.clone(),
                 overlay_digest,
@@ -3619,6 +3629,7 @@ async fn post_decisions(State(state): State<Arc<HttpState>>, body: Bytes) -> Res
                     Vec::new()
                 };
             let mut prompt = build_observatory_prompt(
+                model_cfg,
                 full_tokens,
                 core_params.clone(),
                 overlay_digest,
@@ -3739,6 +3750,7 @@ async fn post_decisions(State(state): State<Arc<HttpState>>, body: Bytes) -> Res
             }
             let salt = state.observatory.next_ephemeral_salt(state.run, "decfb");
             let mut prompt = build_observatory_prompt(
+                model_cfg,
                 full_tokens,
                 core_params.clone(),
                 overlay_digest,
@@ -3936,6 +3948,7 @@ async fn post_nll(State(state): State<Arc<HttpState>>, body: Bytes) -> Response 
 
     let salt = state.observatory.next_ephemeral_salt(state.run, "nll");
     let mut prompt = build_observatory_prompt(
+        model_cfg,
         req.token_ids,
         core_params,
         overlay_digest,
@@ -4327,6 +4340,7 @@ async fn post_branch_steer(State(state): State<Arc<HttpState>>, body: Bytes) -> 
     // prefills only the final token `N-1` (always non-row-sharded).
     if branch_pos > 1 {
         let mut anchor_prompt = build_observatory_prompt(
+            model_cfg,
             req.prefix_ids[..branch_pos - 1].to_vec(),
             core_params.clone(),
             overlay_digest,
@@ -4419,6 +4433,7 @@ async fn post_branch_steer(State(state): State<Arc<HttpState>>, body: Bytes) -> 
             vec![branch_pos]
         };
         let mut p1 = build_observatory_prompt(
+            model_cfg,
             req.prefix_ids.clone(),
             core_params.clone(),
             overlay_digest,
@@ -4466,6 +4481,7 @@ async fn post_branch_steer(State(state): State<Arc<HttpState>>, body: Bytes) -> 
             let mut cont_ids = req.prefix_ids.clone();
             cont_ids.extend_from_slice(&first_tokens);
             let mut p2 = build_observatory_prompt(
+                model_cfg,
                 cont_ids,
                 core_params,
                 overlay_digest,
@@ -4510,6 +4526,7 @@ async fn post_branch_steer(State(state): State<Arc<HttpState>>, body: Bytes) -> 
             Vec::new()
         };
         let mut p = build_observatory_prompt(
+            model_cfg,
             req.prefix_ids.clone(),
             core_params,
             overlay_digest,
@@ -4633,13 +4650,19 @@ async fn get_taps_stream(State(state): State<Arc<HttpState>>) -> Response {
     };
     let stream = async_stream::stream! {
         let mut sub = sub;
+        let keepalive = Bytes::from_static(&[0u8; 4]);
         loop {
-            match sub.recv().await {
-                Ok(frame) => {
+            match tokio::time::timeout(std::time::Duration::from_secs(2), sub.recv()).await {
+                Ok(Ok(frame)) => {
                     yield Ok::<Bytes, std::io::Error>(Bytes::copy_from_slice(&frame));
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => break,
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) => break,
+                Err(_) => {
+                    // Emit 4-byte zero-length keepalive while idle so half-open SSH tunnels
+                    // and proxies surface peer disconnects and release obs_tap_enable -> 0.
+                    yield Ok::<Bytes, std::io::Error>(keepalive.clone());
+                }
             }
         }
     };
@@ -6028,6 +6051,7 @@ mod tests {
 
         // Subsequent normal generation works with untouched scheduler.
         let prompt = build_observatory_prompt(
+            runtime.config(),
             vec![1, 65, 66],
             Default::default(),
             OverlayDigest::default(),
@@ -6076,6 +6100,7 @@ mod tests {
 
         // 1) Zero-tax check with 0 subscribers: no obs_tap_written_seq reads and blocks_following stays false.
         let p_idle = build_observatory_prompt(
+            runtime.config(),
             vec![1, 65, 66],
             Default::default(),
             OverlayDigest::default(),
@@ -6156,6 +6181,7 @@ mod tests {
 
         // 3) Run a generation while subscribed and decode chunked frames from the stream.
         let p_live = build_observatory_prompt(
+            runtime.config(),
             vec![1, 65, 66],
             Default::default(),
             OverlayDigest::default(),
@@ -6304,6 +6330,7 @@ mod tests {
         // Normal request MUST complete immediately without waiting for disarm; non-probe
         // ScoredPrefill MUST be deferred until disarm!
         let normal_prompt = build_observatory_prompt(
+            runtime.config(),
             vec![1, 65, 66, 67],
             Default::default(),
             OverlayDigest::default(),
@@ -6322,6 +6349,7 @@ mod tests {
             None,
         );
         let user_scored_prompt = build_observatory_prompt(
+            runtime.config(),
             vec![1, 65, 66, 67],
             Default::default(),
             OverlayDigest::default(),
@@ -6356,6 +6384,7 @@ mod tests {
 
         // Now run an observatory_probe request (with NoStore + ephemeral salt) — it MUST run!
         let obs_probe_prompt = build_observatory_prompt(
+            runtime.config(),
             vec![1, 65, 66, 67],
             Default::default(),
             OverlayDigest::default(),
@@ -6961,6 +6990,7 @@ mod tests {
             .unwrap();
 
         let prompt = build_observatory_prompt(
+            runtime.config(),
             vec![1, 70, 71],
             Default::default(),
             OverlayDigest::default(),
@@ -7176,6 +7206,7 @@ mod tests {
         .unwrap();
         let user_rt = Arc::clone(&runtime);
         let user_prompt = build_observatory_prompt(
+            runtime.config(),
             vec![1, 80, 81],
             Default::default(),
             base_digest_before,
@@ -7448,6 +7479,7 @@ mod tests {
         // Hold an in-flight frame so `set_tap_enable(true)` blocks in `drain_in_flight_frames`.
         hold_all.store(true, Ordering::Release);
         let inflight_prompt = build_observatory_prompt(
+            runtime.config(),
             vec![1, 65, 66],
             Default::default(),
             OverlayDigest::default(),
@@ -7640,6 +7672,7 @@ mod tests {
             .await
             .unwrap();
         let p_prefill = build_observatory_prompt(
+            runtime.config(),
             vec![1, 70, 71, 72],
             Default::default(),
             OverlayDigest::default(),
@@ -7708,6 +7741,7 @@ mod tests {
             tel.decode_script = vec![120, 65, 66, 67, 2];
         }
         let p_mid = build_observatory_prompt(
+            runtime.config(),
             vec![1, 70],
             Default::default(),
             OverlayDigest::default(),
@@ -8510,5 +8544,165 @@ mod tests {
         server_task.abort();
         let _ = runtime.close();
         let _ = base_rt.close();
+    }
+
+    #[test]
+    fn build_observatory_prompt_respects_1d_and_3d_position_geometry() {
+        let (_state, runtime, _tel, _hold) = test_observatory_fixture(1, true, false);
+        let mut cfg_1d = runtime.config().clone();
+        cfg_1d.contract.frontend.position_dimensions = 0;
+        cfg_1d.contract.frontend.image_tokens = None;
+        let p_1d = build_observatory_prompt(
+            &cfg_1d,
+            vec![1, 65, 66],
+            Default::default(),
+            OverlayDigest::default(),
+            None,
+            greedy_sampling(&cfg_1d),
+            0,
+            true,
+            true,
+            PrefixCacheWritePolicy::NoStore,
+            None,
+            true,
+            Vec::new(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        assert!(p_1d.data.positions.is_empty());
+        assert_eq!(p_1d.data.vision_token_indices, vec![-1, -1, -1]);
+        crate::model::validate_prompt_data(&cfg_1d, &p_1d.tokens, &p_1d.data)
+            .expect("1D RoPE (position_dimensions=0) prompt must pass validate_prompt_data");
+
+        let mut cfg_1d_vis = cfg_1d.clone();
+        cfg_1d_vis.contract.frontend.image_tokens =
+            Some(crate::model::contract::ImageTokenLayout {
+                feature_token: 99999,
+                span: None,
+            });
+        let p_1d_vis = build_observatory_prompt(
+            &cfg_1d_vis,
+            vec![1, 65, 66],
+            Default::default(),
+            OverlayDigest::default(),
+            None,
+            greedy_sampling(&cfg_1d_vis),
+            0,
+            true,
+            true,
+            PrefixCacheWritePolicy::NoStore,
+            None,
+            true,
+            Vec::new(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        assert!(p_1d_vis.data.positions.is_empty());
+        assert_eq!(p_1d_vis.data.vision_token_indices, vec![-1, -1, -1]);
+        crate::model::validate_prompt_data(&cfg_1d_vis, &p_1d_vis.tokens, &p_1d_vis.data)
+            .expect("1D RoPE + vision image_tokens prompt must pass validate_prompt_data");
+
+        let mut cfg_3d = cfg_1d;
+        cfg_3d.contract.frontend.position_dimensions = 3;
+        let p_3d = build_observatory_prompt(
+            &cfg_3d,
+            vec![1, 65, 66],
+            Default::default(),
+            OverlayDigest::default(),
+            None,
+            greedy_sampling(&cfg_3d),
+            0,
+            true,
+            true,
+            PrefixCacheWritePolicy::NoStore,
+            None,
+            true,
+            Vec::new(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        assert_eq!(p_3d.data.positions.len(), 3);
+        crate::model::validate_prompt_data(&cfg_3d, &p_3d.tokens, &p_3d.data)
+            .expect("3D mRoPE (position_dimensions=3) prompt must pass validate_prompt_data");
+    }
+
+    #[tokio::test]
+    async fn taps_stream_emits_zero_length_keepalive_when_idle() {
+        let (state, runtime, _tel, _hold) = test_observatory_fixture(1, true, false);
+        let app = admin_router(state.clone());
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let listener = crate::server::listener::HttpListener::with_limits(tcp, false, 16);
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<crate::server::listener::PeerAddr>(),
+            )
+            .await;
+        });
+
+        let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        sock.write_all(
+            b"GET /admin/observatory/taps/stream HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await
+        .unwrap();
+
+        let mut raw = Vec::new();
+        let mut tmp = [0u8; 256];
+        let body_start = loop {
+            let n = tokio::time::timeout(Duration::from_secs(5), sock.read(&mut tmp))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0);
+            raw.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        assert!(std::str::from_utf8(&raw[..body_start])
+            .unwrap()
+            .starts_with("HTTP/1.1 200"));
+        assert!(state.observatory.tap_hub().enabled_on_gpu());
+
+        // Wait up to 4s with no inference running: stream must emit a 4-byte `[0, 0, 0, 0]` keepalive chunk.
+        let mut body = raw[body_start..].to_vec();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut saw_keepalive = false;
+        while !saw_keepalive && Instant::now() < deadline {
+            if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(500), sock.read(&mut tmp)).await
+                && n > 0
+            {
+                body.extend_from_slice(&tmp[..n]);
+            }
+            if body.windows(8).any(|w| w == b"4\r\n\0\0\0\0\r") {
+                saw_keepalive = true;
+            }
+        }
+        assert!(
+            saw_keepalive,
+            "expected 4-byte zero-length keepalive chunk while idle, got {:?}",
+            body
+        );
+
+        drop(sock);
+        let off_deadline = Instant::now() + Duration::from_secs(4);
+        while state.observatory.tap_hub().enabled_on_gpu() && Instant::now() < off_deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            !state.observatory.tap_hub().enabled_on_gpu(),
+            "dropping idle taps stream client must release obs_tap_enable -> 0"
+        );
+        server_task.abort();
+        let _ = runtime.close();
     }
 }

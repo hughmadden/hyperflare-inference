@@ -159,6 +159,10 @@ pub const MAX_SAFETENSORS_HEADER_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_SAFETENSORS_FILE_BYTES: usize = 512 * 1024 * 1024;
 /// Maximum HTTP request body size on `POST /admin/loras` (allows base64 overhead on large adapters).
 pub(super) const MAX_ADMIN_LORA_BODY_BYTES: usize = 700 * 1024 * 1024;
+/// Maximum HTTP request body size on admin control endpoints (`/admin/steering`,
+/// `/admin/lexotomy`, `/admin/router_bias`, `/admin/engram_overlay`), where multi-layer
+/// steering vectors or dense payloads can exceed Axum's 2 MiB default.
+pub(super) const MAX_ADMIN_CONTROL_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// Default drain wait timeout for `DELETE /admin/loras/{name}` when requests are in flight.
 const DEFAULT_DELETE_WAIT_MS: u64 = 5_000;
 const MAX_DELETE_WAIT_MS: u64 = 60_000;
@@ -1282,15 +1286,23 @@ fn discover_lexotomy_geometry(
     }))
 }
 
-/// Optional PEFT `adapter_config.json` fields affecting LoRA scaling and rank checks.
+/// Optional PEFT / native `adapter_config.json` fields affecting LoRA scaling and rank checks.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct AdapterConfig {
     #[serde(default)]
     pub r: Option<usize>,
     #[serde(default)]
+    pub rank: Option<usize>,
+    #[serde(default)]
     pub lora_alpha: Option<f32>,
     #[serde(default)]
+    pub lora_scale: Option<f32>,
+    #[serde(default)]
     pub use_rslora: Option<bool>,
+    #[serde(default)]
+    pub fan_in_fan_out: Option<bool>,
+    #[serde(default)]
+    pub use_dora: Option<bool>,
     #[serde(default)]
     pub alpha_pattern: BTreeMap<String, f32>,
     #[serde(default)]
@@ -1432,22 +1444,38 @@ fn decode_tensor_to_bf16(raw: &[u8], dtype: SafetensorsDtype, count: usize) -> R
     Ok(out)
 }
 
-/// Parse a PEFT tensor key into `(layer, projection, A/B side, canonical_module_key)`.
+/// Parse a PEFT or native-blocks tensor key into
+/// `(layer, projection, A/B side, native_matmul_layout, canonical_module_key)`.
+///
+/// - Standard PEFT (`native_matmul_layout = false`):
+///   `[base_model.model.][language_model.][model.]layers.<L>.<proj>.lora_{A,B}[.<adapter>].weight`
+///   with shapes `A: [r, in]`, `B: [out, r]`.
+/// - Native matmul format (`native_matmul_layout = true`, e.g. native `[in, r]` / `[r, out]` checkpoints):
+///   `[base_model.model.][language_model.][model.]blocks.<L>.<proj>.lora_{a,b}`
+///   with shapes `A: [in, r]`, `B: [r, out]`.
+///
 /// Fail-closed: rejects any unrecognized prefix, projection suffix, or trailing segment.
-fn parse_peft_tensor_key(key: &str) -> Result<(usize, LoraProjection, LoraMatrixSide, String)> {
+fn parse_peft_tensor_key(
+    key: &str,
+) -> Result<(usize, LoraProjection, LoraMatrixSide, bool, String)> {
     let after_base = key.strip_prefix("base_model.model.").unwrap_or(key);
     let after_lm = after_base
         .strip_prefix("language_model.")
         .unwrap_or(after_base);
-    let rest = after_lm
-        .strip_prefix("model.layers.")
-        .or_else(|| after_lm.strip_prefix("layers."))
-        .ok_or_else(|| {
-            Error::admission(
-                AdmissionError::Invalid,
-                format!("unrecognized LoRA tensor key prefix: {key:?}"),
-            )
-        })?;
+    let (rest, is_blocks_prefix) = if let Some(r) = after_lm.strip_prefix("model.layers.") {
+        (r, false)
+    } else if let Some(r) = after_lm.strip_prefix("layers.") {
+        (r, false)
+    } else if let Some(r) = after_lm.strip_prefix("model.blocks.") {
+        (r, true)
+    } else if let Some(r) = after_lm.strip_prefix("blocks.") {
+        (r, true)
+    } else {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            format!("unrecognized LoRA tensor key prefix: {key:?}"),
+        ));
+    };
     let (layer_str, after_layer) = rest.split_once('.').ok_or_else(|| {
         Error::admission(
             AdmissionError::Invalid,
@@ -1460,39 +1488,69 @@ fn parse_peft_tensor_key(key: &str) -> Result<(usize, LoraProjection, LoraMatrix
             format!("invalid layer index {layer_str:?} in LoRA tensor key {key:?}"),
         )
     })?;
-    let without_weight = after_layer.strip_suffix(".weight").ok_or_else(|| {
-        Error::admission(
-            AdmissionError::Invalid,
-            format!("unrecognized LoRA tensor suffix in key {key:?}"),
-        )
-    })?;
-    let (proj_suffix, side) = if let Some(prefix) = without_weight.strip_suffix(".lora_A") {
-        (prefix, LoraMatrixSide::A)
-    } else if let Some(prefix) = without_weight.strip_suffix(".lora_B") {
-        (prefix, LoraMatrixSide::B)
-    } else if let Some((prefix, adapter_name)) = without_weight.rsplit_once(".lora_A.")
-        && !adapter_name.is_empty()
-        && !adapter_name.contains('.')
-    {
-        (prefix, LoraMatrixSide::A)
-    } else if let Some((prefix, adapter_name)) = without_weight.rsplit_once(".lora_B.")
-        && !adapter_name.is_empty()
-        && !adapter_name.contains('.')
-    {
-        (prefix, LoraMatrixSide::B)
-    } else {
-        return Err(Error::admission(
-            AdmissionError::Invalid,
-            format!("unrecognized LoRA tensor suffix in key {key:?}"),
-        ));
-    };
+    let (proj_suffix, side, native_matmul_layout) =
+        if !is_blocks_prefix && let Some(without_weight) = after_layer.strip_suffix(".weight") {
+            if let Some(prefix) = without_weight.strip_suffix(".lora_A") {
+                (prefix, LoraMatrixSide::A, false)
+            } else if let Some(prefix) = without_weight.strip_suffix(".lora_B") {
+                (prefix, LoraMatrixSide::B, false)
+            } else if let Some((prefix, adapter_name)) = without_weight.rsplit_once(".lora_A.")
+                && !adapter_name.is_empty()
+                && !adapter_name.contains('.')
+            {
+                (prefix, LoraMatrixSide::A, false)
+            } else if let Some((prefix, adapter_name)) = without_weight.rsplit_once(".lora_B.")
+                && !adapter_name.is_empty()
+                && !adapter_name.contains('.')
+            {
+                (prefix, LoraMatrixSide::B, false)
+            } else {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    format!("unrecognized LoRA tensor suffix in key {key:?}"),
+                ));
+            }
+        } else if is_blocks_prefix {
+            if let Some(prefix) = after_layer.strip_suffix(".lora_a") {
+                (prefix, LoraMatrixSide::A, true)
+            } else if let Some(prefix) = after_layer.strip_suffix(".lora_b") {
+                (prefix, LoraMatrixSide::B, true)
+            } else {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    format!("unrecognized LoRA tensor suffix in key {key:?}"),
+                ));
+            }
+        } else {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                format!("unrecognized LoRA tensor suffix in key {key:?}"),
+            ));
+        };
     let projection = LoraProjection::from_peft_suffix(proj_suffix).ok_or_else(|| {
         Error::admission(
             AdmissionError::Invalid,
             format!("unsupported LoRA projection suffix {proj_suffix:?} in key {key:?}"),
         )
     })?;
-    Ok((layer, projection, side, format!("layers.{layer}.{proj_suffix}")))
+    Ok((
+        layer,
+        projection,
+        side,
+        native_matmul_layout,
+        format!("layers.{layer}.{proj_suffix}"),
+    ))
+}
+
+fn transpose_2d_u16(src: &[u16], rows: usize, cols: usize) -> Vec<u16> {
+    let mut dst = vec![0u16; rows * cols];
+    for r in 0..rows {
+        let row_off = r * cols;
+        for c in 0..cols {
+            dst[c * rows + r] = src[row_off + c];
+        }
+    }
+    dst
 }
 
 fn lookup_pattern_value<T: Copy>(
@@ -1503,22 +1561,30 @@ fn lookup_pattern_value<T: Copy>(
     if pattern.is_empty() {
         return None;
     }
-    if let Some(&val) = pattern.get(module_key) {
-        return Some(val);
+    let blocks_alt = module_key
+        .strip_prefix("layers.")
+        .map(|rest| format!("blocks.{rest}"));
+    let keys = [Some(module_key), blocks_alt.as_deref()];
+    for key in keys.into_iter().flatten() {
+        if let Some(&val) = pattern.get(key) {
+            return Some(val);
+        }
     }
     // Check suffix match (PEFT `alpha_pattern` / `rank_pattern` matches trailing module names).
     let mut best: Option<(usize, T)> = None;
-    for (pat, &val) in pattern {
-        if module_key.ends_with(pat)
-            && (module_key.len() == pat.len()
-                || module_key
-                    .as_bytes()
-                    .get(module_key.len() - pat.len() - 1)
-                    .copied()
-                    == Some(b'.'))
-        {
-            if best.is_none_or(|(len, _)| pat.len() > len) {
-                best = Some((pat.len(), val));
+    for key in keys.into_iter().flatten() {
+        for (pat, &val) in pattern {
+            if key.ends_with(pat)
+                && (key.len() == pat.len()
+                    || key
+                        .as_bytes()
+                        .get(key.len() - pat.len() - 1)
+                        .copied()
+                        == Some(b'.'))
+            {
+                if best.is_none_or(|(len, _)| pat.len() > len) {
+                    best = Some((pat.len(), val));
+                }
             }
         }
     }
@@ -1594,10 +1660,26 @@ pub fn parse_and_validate_safetensors(
     })?;
     let data_section = &bytes[data_start..];
 
+    if let Some(cfg) = adapter_config {
+        if cfg.fan_in_fan_out == Some(true) {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "fan_in_fan_out LoRA adapters are not supported",
+            ));
+        }
+        if cfg.use_dora == Some(true) {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "use_dora LoRA adapters are not supported",
+            ));
+        }
+    }
+
     struct SideTensor {
         shape: [usize; 2],
         bf16: Vec<u16>,
         module_key: String,
+        native_matmul_layout: bool,
     }
 
     let mut side_a: BTreeMap<(usize, LoraProjection), SideTensor> = BTreeMap::new();
@@ -1606,7 +1688,8 @@ pub fn parse_and_validate_safetensors(
         if key == "__metadata__" {
             continue;
         }
-        let (layer, projection, side, module_key) = parse_peft_tensor_key(key)?;
+        let (layer, projection, side, native_matmul_layout, module_key) =
+            parse_peft_tensor_key(key)?;
         if layer < geometry.layer_start || layer > geometry.layer_end {
             return Err(Error::admission(
                 AdmissionError::Invalid,
@@ -1676,8 +1759,8 @@ pub fn parse_and_validate_safetensors(
                     format!("LoRA tensor {key:?} has invalid dim 1"),
                 )
             })?;
-        match side {
-            LoraMatrixSide::A => {
+        match (side, native_matmul_layout) {
+            (LoraMatrixSide::A, false) => {
                 if d0 > geometry.max_rank {
                     return Err(Error::admission(
                         AdmissionError::Invalid,
@@ -1698,7 +1781,28 @@ pub fn parse_and_validate_safetensors(
                     ));
                 }
             }
-            LoraMatrixSide::B => {
+            (LoraMatrixSide::A, true) => {
+                if d0 != proj_geom.in_global {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        format!(
+                            "LoRA tensor {key:?} input dimension {d0} does not match expected {} for {}",
+                            proj_geom.in_global,
+                            projection.name()
+                        ),
+                    ));
+                }
+                if d1 > geometry.max_rank {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        format!(
+                            "LoRA tensor {key:?} rank {d1} exceeds exported max_rank {}",
+                            geometry.max_rank
+                        ),
+                    ));
+                }
+            }
+            (LoraMatrixSide::B, false) => {
                 if d0 != proj_geom.out_global {
                     return Err(Error::admission(
                         AdmissionError::Invalid,
@@ -1715,6 +1819,27 @@ pub fn parse_and_validate_safetensors(
                         format!(
                             "LoRA tensor {key:?} rank {d1} exceeds exported max_rank {}",
                             geometry.max_rank
+                        ),
+                    ));
+                }
+            }
+            (LoraMatrixSide::B, true) => {
+                if d0 > geometry.max_rank {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        format!(
+                            "LoRA tensor {key:?} rank {d0} exceeds exported max_rank {}",
+                            geometry.max_rank
+                        ),
+                    ));
+                }
+                if d1 != proj_geom.out_global {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        format!(
+                            "LoRA tensor {key:?} output dimension {d1} does not match expected {} for {}",
+                            proj_geom.out_global,
+                            projection.name()
                         ),
                     ));
                 }
@@ -1768,7 +1893,14 @@ pub fn parse_and_validate_safetensors(
                 ),
             ));
         }
-        let bf16 = decode_tensor_to_bf16(&data_section[start..end], dtype, elem_count)?;
+        let raw_bf16 = decode_tensor_to_bf16(&data_section[start..end], dtype, elem_count)?;
+        // Normalize native matmul tensors (`A: [in, r]`, `B: [r, out]`) to canonical PEFT
+        // layout (`A: [r, in]`, `B: [out, r]`) consumed by `shard_adapter_for_ranks`.
+        let (canonical_shape, bf16) = if native_matmul_layout {
+            ([d1, d0], transpose_2d_u16(&raw_bf16, d0, d1))
+        } else {
+            ([d0, d1], raw_bf16)
+        };
         let target_map = match side {
             LoraMatrixSide::A => &mut side_a,
             LoraMatrixSide::B => &mut side_b,
@@ -1777,9 +1909,10 @@ pub fn parse_and_validate_safetensors(
             .insert(
                 (layer, projection),
                 SideTensor {
-                    shape: [d0, d1],
+                    shape: canonical_shape,
                     bf16,
                     module_key,
+                    native_matmul_layout,
                 },
             )
             .is_some()
@@ -1827,6 +1960,15 @@ pub fn parse_and_validate_safetensors(
                 ),
             ));
         };
+        if a.native_matmul_layout != b.native_matmul_layout {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                format!(
+                    "mixed PEFT and native LoRA key formats for layer {layer} projection {}",
+                    projection.name()
+                ),
+            ));
+        }
         let rank = a.shape[0];
         if rank != b.shape[1] {
             return Err(Error::admission(
@@ -1839,8 +1981,9 @@ pub fn parse_and_validate_safetensors(
             ));
         }
         if let Some(cfg) = adapter_config {
-            let expected_rank =
-                lookup_pattern_value(&cfg.rank_pattern, &a.module_key, projection).or(cfg.r);
+            let expected_rank = lookup_pattern_value(&cfg.rank_pattern, &a.module_key, projection)
+                .or(cfg.r)
+                .or(cfg.rank);
             if let Some(expected_rank) = expected_rank
                 && expected_rank != rank
             {
@@ -1853,22 +1996,25 @@ pub fn parse_and_validate_safetensors(
                 ));
             }
         }
-        let alpha = adapter_config
-            .and_then(|cfg| {
-                lookup_pattern_value(&cfg.alpha_pattern, &a.module_key, projection)
-                    .or(cfg.lora_alpha)
-            })
-            .unwrap_or(rank as f32);
-        if !alpha.is_finite() {
-            return Err(Error::admission(
-                AdmissionError::Invalid,
-                format!("non-finite lora_alpha for {}", a.module_key),
-            ));
-        }
-        let peft_scale = if use_rslora {
-            alpha / (rank as f32).sqrt()
+        let explicit_alpha = adapter_config.and_then(|cfg| {
+            lookup_pattern_value(&cfg.alpha_pattern, &a.module_key, projection).or(cfg.lora_alpha)
+        });
+        let peft_scale = if let Some(alpha) = explicit_alpha {
+            if !alpha.is_finite() {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    format!("non-finite lora_alpha for {}", a.module_key),
+                ));
+            }
+            if use_rslora {
+                alpha / (rank as f32).sqrt()
+            } else {
+                alpha / (rank as f32)
+            }
+        } else if let Some(direct_scale) = adapter_config.and_then(|cfg| cfg.lora_scale) {
+            direct_scale
         } else {
-            alpha / (rank as f32)
+            1.0
         };
         if !peft_scale.is_finite() {
             return Err(Error::admission(
@@ -5274,30 +5420,50 @@ pub(super) fn admin_router(state: Arc<HttpState>) -> Router {
         .route(
             "/admin/steering",
             get(get_steering)
-                .post(post_steering)
+                .post(
+                    post_steering.layer(DefaultBodyLimit::max(MAX_ADMIN_CONTROL_BODY_BYTES)),
+                )
                 .delete(delete_steering_all),
         )
         .route(
             "/admin/steering/{profile}",
-            post(post_steering_profile).delete(delete_steering_profile),
+            post(
+                post_steering_profile
+                    .layer(DefaultBodyLimit::max(MAX_ADMIN_CONTROL_BODY_BYTES)),
+            )
+            .delete(delete_steering_profile),
         )
         .route(
             "/admin/router_bias",
             get(get_router_bias)
-                .post(post_router_bias)
+                .post(
+                    post_router_bias.layer(DefaultBodyLimit::max(MAX_ADMIN_CONTROL_BODY_BYTES)),
+                )
                 .delete(delete_router_bias_all),
         )
         .route(
             "/admin/router_bias/{profile}",
-            post(post_router_bias_profile).delete(delete_router_bias_profile),
+            post(
+                post_router_bias_profile
+                    .layer(DefaultBodyLimit::max(MAX_ADMIN_CONTROL_BODY_BYTES)),
+            )
+            .delete(delete_router_bias_profile),
         )
         .route(
             "/admin/engram_overlay",
             get(get_engram_overlay)
-                .post(post_engram_overlay)
+                .post(
+                    post_engram_overlay
+                        .layer(DefaultBodyLimit::max(MAX_ADMIN_CONTROL_BODY_BYTES)),
+                )
                 .delete(delete_engram_overlay),
         )
-        .route("/admin/lexotomy", get(get_lexotomy).post(post_lexotomy))
+        .route(
+            "/admin/lexotomy",
+            get(get_lexotomy).post(
+                post_lexotomy.layer(DefaultBodyLimit::max(MAX_ADMIN_CONTROL_BODY_BYTES)),
+            ),
+        )
         .with_state(state.clone())
         .route_layer(middleware::from_fn_with_state(state, super::authorize))
         .route_layer(middleware::from_fn(require_loopback_peer))
@@ -8643,17 +8809,55 @@ mod tests {
                 LoraMatrixSide::A,
             ),
         ] {
-            let (layer, proj, side, _) = parse_peft_tensor_key(key).unwrap();
+            let (layer, proj, side, native, _) = parse_peft_tensor_key(key).unwrap();
+            assert!(!native);
             assert_eq!((layer, proj, side), (expected_layer, expected_proj, expected_side));
         }
 
-        // Malformed suffixes, empty/nested adapter names, or unknown prefixes fail closed.
+        // Native `blocks.<L>` and `model.blocks.<L>` keys parse with `native_matmul_layout = true`.
+        for (key, expected_layer, expected_proj, expected_side) in [
+            (
+                "blocks.2.attn.linears.wq_a.lora_a",
+                2,
+                LoraProjection::WqA,
+                LoraMatrixSide::A,
+            ),
+            (
+                "model.blocks.3.ffn.shared_experts.w2.lora_b",
+                3,
+                LoraProjection::SharedW2,
+                LoraMatrixSide::B,
+            ),
+            (
+                "base_model.model.language_model.model.blocks.4.attn.wo_b.lora_a",
+                4,
+                LoraProjection::WoB,
+                LoraMatrixSide::A,
+            ),
+            (
+                "language_model.blocks.5.self_attn.kv_a_proj_with_mqa.lora_b",
+                5,
+                LoraProjection::Wkv,
+                LoraMatrixSide::B,
+            ),
+        ] {
+            let (layer, proj, side, native, _) = parse_peft_tensor_key(key).unwrap();
+            assert!(native);
+            assert_eq!((layer, proj, side), (expected_layer, expected_proj, expected_side));
+        }
+
+        // Malformed suffixes, empty/nested adapter names, hybrid blocks+PEFT keys, or unknown prefixes fail closed.
         for bad_key in [
             "layers.0.attn.linears.wq_a.lora_A..weight",
             "layers.0.attn.linears.wq_a.lora_A.a.b.weight",
             "layers.0.attn.linears.wq_a.lora_A.coding.bias",
             "vision_tower.layers.0.attn.linears.wq_a.lora_A.weight",
             "base_model.model.vision.model.layers.0.attn.linears.wq_a.lora_A.weight",
+            "blocks.2.attn.linears.wq_a.lora_A.weight",
+            "model.blocks.2.attn.linears.wq_a.lora_B.weight",
+            "blocks.2.attn.linears.wq_a.lora_A.default.weight",
+            "layers.2.attn.linears.wq_a.lora_a",
+            "model.layers.2.attn.linears.wq_a.lora_b",
         ] {
             assert!(
                 parse_peft_tensor_key(bad_key).is_err(),
@@ -11713,5 +11917,141 @@ mod tests {
         pub_task.abort();
         let _ = pub_task.await;
         let _ = lab_rt.close();
+    }
+
+    #[test]
+    fn parse_and_shard_native_blocks_format_matches_peft_layout() {
+        let buffers = build_overlay_buffers(2, 4, 8, 2, 2, 16, 12, 8, 32, 16, 16);
+        let geom = OverlayGeometry::discover(&buffers, 2, 1024).unwrap();
+        let lora_geom = geom.lora.as_ref().unwrap();
+        assert_eq!(
+            lora_geom.projections[LoraProjection::WqA.id()]
+                .as_ref()
+                .unwrap()
+                .in_global,
+            16
+        );
+        assert_eq!(
+            lora_geom.projections[LoraProjection::SharedW2.id()]
+                .as_ref()
+                .unwrap()
+                .in_global,
+            16
+        );
+
+        // Build identical logical matrices in PEFT (`[r, in]`, `[out, r]`) vs native (`[in, r]`, `[r, out]`).
+        let rank = 4usize;
+        let mut a_peft = vec![0.0_f32; rank * 16];
+        let mut a_native = vec![0.0_f32; 16 * rank];
+        for r in 0..rank {
+            for i in 0..16 {
+                let v = ((r * 17 + i) as f32) * 0.125 - 1.0;
+                a_peft[r * 16 + i] = v;
+                a_native[i * rank + r] = v;
+            }
+        }
+        let mut b_peft = vec![0.0_f32; 12 * rank];
+        let mut b_native = vec![0.0_f32; rank * 12];
+        for o in 0..12 {
+            for r in 0..rank {
+                let v = ((o * 7 + r) as f32) * 0.0625 - 0.5;
+                b_peft[o * rank + r] = v;
+                b_native[r * 12 + o] = v;
+            }
+        }
+        let f32_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+
+        let st_peft = build_safetensors_bytes(&[
+            ("layers.2.attn.linears.wq_a.lora_A.weight", "F32", &[rank, 16], &f32_bytes(&a_peft)),
+            ("layers.2.attn.linears.wq_a.lora_B.weight", "F32", &[12, rank], &f32_bytes(&b_peft)),
+        ]);
+        let st_native = build_safetensors_bytes(&[
+            ("blocks.2.attn.linears.wq_a.lora_a", "F32", &[16, rank], &f32_bytes(&a_native)),
+            ("blocks.2.attn.linears.wq_a.lora_b", "F32", &[rank, 12], &f32_bytes(&b_native)),
+        ]);
+        let st_model_blocks = build_safetensors_bytes(&[
+            ("model.blocks.2.attn.linears.wq_a.lora_a", "F32", &[16, rank], &f32_bytes(&a_native)),
+            ("model.blocks.2.attn.linears.wq_a.lora_b", "F32", &[rank, 12], &f32_bytes(&b_native)),
+        ]);
+        let cfg = AdapterConfig {
+            r: Some(rank),
+            rank: Some(rank),
+            lora_alpha: Some(8.0),
+            lora_scale: Some(2.0),
+            ..Default::default()
+        };
+
+        let parsed_peft = parse_and_validate_safetensors(&st_peft, Some(&cfg), lora_geom).unwrap();
+        let parsed_native =
+            parse_and_validate_safetensors(&st_native, Some(&cfg), lora_geom).unwrap();
+        let parsed_model_blocks =
+            parse_and_validate_safetensors(&st_model_blocks, Some(&cfg), lora_geom).unwrap();
+        assert_eq!(parsed_peft.pairs.len(), 1);
+        assert_eq!(parsed_native.pairs.len(), 1);
+        assert_eq!(parsed_model_blocks.pairs.len(), 1);
+        assert_eq!(parsed_peft.pairs[0].a_bf16, parsed_native.pairs[0].a_bf16);
+        assert_eq!(parsed_peft.pairs[0].b_bf16, parsed_native.pairs[0].b_bf16);
+        assert_eq!(parsed_peft.pairs[0].a_bf16, parsed_model_blocks.pairs[0].a_bf16);
+        assert_eq!(parsed_peft.pairs[0].b_bf16, parsed_model_blocks.pairs[0].b_bf16);
+        assert_eq!(parsed_peft.pairs[0].peft_scale, 2.0);
+        assert_eq!(parsed_native.pairs[0].peft_scale, 2.0);
+
+        let uploads_peft = shard_adapter_for_ranks(&parsed_peft, lora_geom, 0).unwrap();
+        let uploads_native = shard_adapter_for_ranks(&parsed_native, lora_geom, 0).unwrap();
+        let uploads_model_blocks =
+            shard_adapter_for_ranks(&parsed_model_blocks, lora_geom, 0).unwrap();
+        assert_eq!(uploads_peft, uploads_native);
+        assert_eq!(uploads_peft, uploads_model_blocks);
+
+        // `blocks.<L>` keys resolve in `alpha_pattern` and `rank_pattern`, and `rank` + direct `lora_scale` work.
+        let mut alpha_pat = BTreeMap::new();
+        alpha_pat.insert("blocks.2.attn.linears.wq_a".to_owned(), 12.0_f32);
+        let mut rank_pat = BTreeMap::new();
+        rank_pat.insert("blocks.2.attn.linears.wq_a".to_owned(), rank);
+        let blocks_pat_cfg = AdapterConfig {
+            alpha_pattern: alpha_pat,
+            rank_pattern: rank_pat,
+            ..Default::default()
+        };
+        let parsed_pat =
+            parse_and_validate_safetensors(&st_native, Some(&blocks_pat_cfg), lora_geom).unwrap();
+        assert_eq!(parsed_pat.pairs[0].peft_scale, 3.0);
+
+        let direct_scale_cfg = AdapterConfig {
+            rank: Some(rank),
+            lora_scale: Some(1.5),
+            ..Default::default()
+        };
+        let parsed_direct =
+            parse_and_validate_safetensors(&st_native, Some(&direct_scale_cfg), lora_geom).unwrap();
+        assert_eq!(parsed_direct.pairs[0].peft_scale, 1.5);
+
+        // Unsupported `fan_in_fan_out` and `use_dora` configs fail closed.
+        let fifo_cfg = AdapterConfig {
+            fan_in_fan_out: Some(true),
+            ..Default::default()
+        };
+        assert!(parse_and_validate_safetensors(&st_native, Some(&fifo_cfg), lora_geom).is_err());
+        let dora_cfg = AdapterConfig {
+            use_dora: Some(true),
+            ..Default::default()
+        };
+        assert!(parse_and_validate_safetensors(&st_native, Some(&dora_cfg), lora_geom).is_err());
+
+        // Mixed PEFT A + native B on the same projection must fail closed.
+        let st_mixed = build_safetensors_bytes(&[
+            ("layers.2.attn.linears.wq_a.lora_A.weight", "F32", &[rank, 16], &f32_bytes(&a_peft)),
+            ("blocks.2.attn.linears.wq_a.lora_b", "F32", &[rank, 12], &f32_bytes(&b_native)),
+        ]);
+        assert!(parse_and_validate_safetensors(&st_mixed, Some(&cfg), lora_geom).is_err());
+
+        // Hybrid `blocks.<L>...lora_A.weight` keys must fail closed.
+        let st_hybrid = build_safetensors_bytes(&[
+            ("blocks.2.attn.linears.wq_a.lora_A.weight", "F32", &[rank, 16], &f32_bytes(&a_peft)),
+            ("blocks.2.attn.linears.wq_a.lora_B.weight", "F32", &[12, rank], &f32_bytes(&b_peft)),
+        ]);
+        assert!(parse_and_validate_safetensors(&st_hybrid, Some(&cfg), lora_geom).is_err());
     }
 }
