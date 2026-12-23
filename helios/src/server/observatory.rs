@@ -4161,13 +4161,19 @@ async fn get_taps_stream(State(state): State<Arc<HttpState>>) -> Response {
     };
     let stream = async_stream::stream! {
         let mut sub = sub;
+        let keepalive = Bytes::from_static(&[0u8; 4]);
         loop {
-            match sub.recv().await {
-                Ok(frame) => {
+            match tokio::time::timeout(std::time::Duration::from_secs(2), sub.recv()).await {
+                Ok(Ok(frame)) => {
                     yield Ok::<Bytes, std::io::Error>(Bytes::copy_from_slice(&frame));
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => break,
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) => break,
+                Err(_) => {
+                    // Emit 4-byte zero-length keepalive while idle so half-open SSH tunnels
+                    // and proxies surface peer disconnects and release obs_tap_enable -> 0.
+                    yield Ok::<Bytes, std::io::Error>(keepalive.clone());
+                }
             }
         }
     };

@@ -1093,7 +1093,7 @@ fn decode_tensor_to_bf16(raw: &[u8], dtype: SafetensorsDtype, count: usize) -> R
 /// - Standard PEFT (`native_matmul_layout = false`):
 ///   `[base_model.model.][language_model.][model.]layers.<L>.<proj>.lora_{A,B}[.<adapter>].weight`
 ///   with shapes `A: [r, in]`, `B: [out, r]`.
-/// - Native matmul format (`native_matmul_layout = true`, e.g. ExamReflex checkpoints):
+/// - Native matmul format (`native_matmul_layout = true`, e.g. native `[in, r]` / `[r, out]` checkpoints):
 ///   `[base_model.model.][language_model.]blocks.<L>.<proj>.lora_{a,b}`
 ///   with shapes `A: [in, r]`, `B: [r, out]`.
 ///
@@ -1107,6 +1107,8 @@ fn parse_peft_tensor_key(key: &str) -> Result<(usize, LoraProjection, LoraMatrix
         (r, false)
     } else if let Some(r) = after_lm.strip_prefix("layers.") {
         (r, false)
+    } else if let Some(r) = after_lm.strip_prefix("model.blocks.") {
+        (r, true)
     } else if let Some(r) = after_lm.strip_prefix("blocks.") {
         (r, true)
     } else {
@@ -1128,7 +1130,7 @@ fn parse_peft_tensor_key(key: &str) -> Result<(usize, LoraProjection, LoraMatrix
         )
     })?;
     let (proj_suffix, side, native_matmul_layout) =
-        if let Some(without_weight) = after_layer.strip_suffix(".weight") {
+        if !is_blocks_prefix && let Some(without_weight) = after_layer.strip_suffix(".weight") {
             if let Some(prefix) = without_weight.strip_suffix(".lora_A") {
                 (prefix, LoraMatrixSide::A, false)
             } else if let Some(prefix) = without_weight.strip_suffix(".lora_B") {
@@ -1200,22 +1202,30 @@ fn lookup_pattern_value<T: Copy>(
     if pattern.is_empty() {
         return None;
     }
-    if let Some(&val) = pattern.get(module_key) {
-        return Some(val);
+    let blocks_alt = module_key
+        .strip_prefix("layers.")
+        .map(|rest| format!("blocks.{rest}"));
+    let keys = [Some(module_key), blocks_alt.as_deref()];
+    for key in keys.into_iter().flatten() {
+        if let Some(&val) = pattern.get(key) {
+            return Some(val);
+        }
     }
     // Check suffix match (PEFT `alpha_pattern` / `rank_pattern` matches trailing module names).
     let mut best: Option<(usize, T)> = None;
-    for (pat, &val) in pattern {
-        if module_key.ends_with(pat)
-            && (module_key.len() == pat.len()
-                || module_key
-                    .as_bytes()
-                    .get(module_key.len() - pat.len() - 1)
-                    .copied()
-                    == Some(b'.'))
-        {
-            if best.is_none_or(|(len, _)| pat.len() > len) {
-                best = Some((pat.len(), val));
+    for key in keys.into_iter().flatten() {
+        for (pat, &val) in pattern {
+            if key.ends_with(pat)
+                && (key.len() == pat.len()
+                    || key
+                        .as_bytes()
+                        .get(key.len() - pat.len() - 1)
+                        .copied()
+                        == Some(b'.'))
+            {
+                if best.is_none_or(|(len, _)| pat.len() > len) {
+                    best = Some((pat.len(), val));
+                }
             }
         }
     }

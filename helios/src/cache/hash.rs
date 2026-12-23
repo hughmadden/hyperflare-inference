@@ -131,10 +131,15 @@ impl PrefixHistory {
         let mut hash = Blake2b::<U16>::new();
         hash.update(b"flare-prefix-root-v1\0");
         hash.update(identity);
+        let params: Vec<(&str, f32)> = parameters.into_iter().collect();
         let canonicalize_lora_slot = overlay
             .as_ref()
-            .is_some_and(|digest| digest.lora_slot_digest.is_some());
-        for (name, value) in parameters {
+            .is_some_and(|digest| digest.lora_slot_digest.is_some())
+            || params.iter().any(|&(name, value)| {
+                name == "lora_scale"
+                    && crate::model::contract::canonical_core_parameter(value) == 0.0_f32
+            });
+        for (name, value) in params {
             let value = if canonicalize_lora_slot && name == "lora_slot" {
                 -1.0_f32
             } else {
@@ -542,6 +547,20 @@ mod tests {
         adapter_a_slot1.append(&tokens, &[]).unwrap();
         assert_eq!(adapter_a.key_at(0), adapter_a_slot1.key_at(0));
         assert_eq!(adapter_a.aligned_boundaries(), adapter_a_slot1.aligned_boundaries());
+
+        // Zero-scale LoRA requests (scale == 0.0, lora_slot_digest = None) share Stock's prefix keys
+        // regardless of physical slot index (0-ULP Stock parity).
+        for slot in [0.0_f32, 1.0_f32] {
+            let mut zero_scale = PrefixHistory::with_core_parameters_salt_and_overlay(
+                identity,
+                [("lora_slot", slot), ("lora_scale", 0.0_f32)],
+                None,
+                Some(OverlayDigest::default()),
+            );
+            zero_scale.append(&tokens, &[]).unwrap();
+            assert_eq!(stock_baseline.key_at(0), zero_scale.key_at(0));
+            assert_eq!(stock_baseline.aligned_boundaries(), zero_scale.aligned_boundaries());
+        }
 
         // Different lora_scale on the same adapter produces distinct keys.
         let mut adapter_a_half = PrefixHistory::with_core_parameters_salt_and_overlay(
