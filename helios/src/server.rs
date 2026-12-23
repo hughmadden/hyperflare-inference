@@ -20,6 +20,7 @@ pub use latency::FirstResponseSnapshot;
 mod metrics;
 mod models;
 mod observation;
+pub mod overlays;
 mod process;
 pub(crate) mod output;
 mod logprobs;
@@ -49,6 +50,7 @@ pub use diffusion_runtime::{
 pub use videos::{VideoJobError, VideoJobRecord, VideoJobStatus};
 pub use metrics::Snapshot;
 pub use models::{ModelAlias, parse_model_alias, validate_model_aliases_against_declarations};
+pub use overlays::{StartupLoraOverlay, parse_lora_overlay};
 pub use runtime::{Generation, GenerationEvent, ModelRuntime, Prompt, SleepReport, WakeReport};
 pub use crate::execution::{
     CacheResetReport, IdleSleepLevel, PersistentWorkerSnapshot, SleepController, SleepLevel,
@@ -170,6 +172,16 @@ pub struct ServerConfig {
     pub sleep_on_idle_level: IdleSleepLevel,
     /// Automatically wake a sleeping server when an inference HTTP request arrives.
     pub wake_on_request: bool,
+    /// Optional dedicated loopback bind address for `/admin/*` overlay endpoints.
+    ///
+    /// Must be a loopback IP (`127.0.0.1` / `::1`). When unset, `/admin/*` endpoints are
+    /// mounted only when `bind` itself is loopback; non-loopback `bind` without `admin_bind`
+    /// leaves `/admin/*` disabled.
+    pub admin_bind: Option<SocketAddr>,
+    /// Optional canonicalized root directory allowlisted for path-based `POST /admin/loras`.
+    pub lora_dir: Option<std::path::PathBuf>,
+    /// LoRA overlays pre-loaded before opening the HTTP listener (`--lora-overlay`).
+    pub lora_overlays: Vec<StartupLoraOverlay>,
 }
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -193,6 +205,9 @@ impl Default for ServerConfig {
             sleep_on_idle: None,
             sleep_on_idle_level: IdleSleepLevel::Auto,
             wake_on_request: false,
+            admin_bind: None,
+            lora_dir: None,
+            lora_overlays: Vec::new(),
         }
     }
 }
@@ -404,7 +419,8 @@ struct HttpState {
     context_hint: String,
     capacity_hint: String,
     response_model: String,
-    aliases: Arc<models::AliasBindings>,
+    aliases: Arc<std::sync::RwLock<models::ModelAliases>>,
+    overlays: Arc<overlays::OverlayManager>,
     started: Instant,
     generated: Mutex<VecDeque<(Instant, u64)>>,
     accepting: Mutex<bool>,
@@ -442,6 +458,16 @@ impl HttpState {
         let now_ms = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
         let last_ms = self.last_activity_ms.load(Ordering::Acquire);
         Duration::from_millis(now_ms.saturating_sub(last_ms))
+    }
+
+    fn overlay_runtime(&self) -> std::result::Result<&Arc<ModelRuntime>, Error> {
+        match &self.runtime {
+            ServingRuntime::Text { model, .. } => Ok(model),
+            ServingRuntime::Diffusion(_) => Err(Error::admission(
+                AdmissionError::Feature,
+                "runtime overlays are not supported by diffusion-only model cores",
+            )),
+        }
     }
 
     fn text_runtime(
@@ -567,6 +593,7 @@ impl HttpState {
 
 pub struct Server {
     address: SocketAddr,
+    admin_address: Option<SocketAddr>,
     runtime: ServingRuntime,
     control: Mutex<HttpControl>,
     shutdown: Mutex<Option<Shutdown>>,
@@ -719,10 +746,25 @@ impl Server {
         } else {
             None
         };
+        if let Some(admin_bind) = config.admin_bind
+            && !admin_bind.ip().to_canonical().is_loopback()
+        {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                format!("admin_bind {admin_bind} must use a loopback IP address"),
+            )
+            .into());
+        }
         config.validate_thinking_budget(&frontend, &model)?;
         let resolved_aliases =
             models::validate_and_resolve_aliases(&model.contract, &config.model_aliases)?;
-        let aliases = Arc::new(models::AliasBindings::from_resolved(resolved_aliases));
+        let aliases = Arc::new(std::sync::RwLock::new(models::ModelAliases::new(
+            model.clone(),
+            capabilities.clone(),
+            config.served_names.clone(),
+            resolved_aliases,
+            config.thinking_token_budget,
+        )));
         let ingress_capacity = config
             .queue_capacity
             .checked_add(model.limits.max_active)
@@ -778,11 +820,104 @@ impl Server {
                 grammar,
             }
         };
+        // Discover exported overlay geometry and pre-load any configured startup LoRA overlays
+        // before binding the HTTP listener.
+        let overlays = match &runtime {
+            ServingRuntime::Text { model: text_runtime, .. } => {
+                let geometry = match overlays::OverlayGeometry::discover(
+                    text_runtime.manifest_buffers(),
+                    text_runtime.world_size(),
+                    text_runtime.config().contract.vocabulary,
+                ) {
+                    Ok(g) => g,
+                    Err(error) => {
+                        let shutdown = runtime.close();
+                        return Err(StartFailure {
+                            message: error,
+                            drained: shutdown.drained,
+                        });
+                    }
+                };
+                let manager = match overlays::OverlayManager::new(
+                    geometry,
+                    config.lora_dir.clone(),
+                    || {
+                        let raw =
+                            text_runtime.read_rank0_buffer("lora_layer_range".to_owned(), 0, 8)?;
+                        let start = i32::from_le_bytes(raw[0..4].try_into().unwrap());
+                        let end = i32::from_le_bytes(raw[4..8].try_into().unwrap());
+                        if start < 0 || end < start {
+                            return Err(Error::execution(
+                                ExecutionError::Manifest,
+                                format!("invalid lora_layer_range [{start}, {end}]"),
+                            ));
+                        }
+                        Ok(Some((start as usize, end as usize)))
+                    },
+                ) {
+                    Ok(m) => Arc::new(m),
+                    Err(error) => {
+                        let shutdown = runtime.close();
+                        return Err(StartFailure {
+                            message: error,
+                            drained: shutdown.drained,
+                        });
+                    }
+                };
+                if let Err(error) = manager.load_startup_overlays(
+                    &config.lora_overlays,
+                    text_runtime.config(),
+                    &aliases,
+                    &|per_rank| text_runtime.upload_rank_buffers(per_rank),
+                ) {
+                    let shutdown = runtime.close();
+                    return Err(StartFailure {
+                        message: error,
+                        drained: shutdown.drained,
+                    });
+                }
+                manager
+            }
+            ServingRuntime::Diffusion(_) => {
+                if !config.lora_overlays.is_empty() {
+                    let shutdown = runtime.close();
+                    return Err(StartFailure {
+                        message: Error::admission(
+                            AdmissionError::Feature,
+                            "--lora-overlay is not supported on diffusion-only cores",
+                        ),
+                        drained: shutdown.drained,
+                    });
+                }
+                Arc::new(
+                    overlays::OverlayManager::new(
+                        overlays::OverlayGeometry::default(),
+                        config.lora_dir.clone(),
+                        || Ok(None),
+                    )
+                    .expect("empty overlay geometry is valid"),
+                )
+            }
+        };
         // Return temporary glibc heap arenas allocated during runtime and grammar
         // startup before binding the HTTP listener and accepting traffic.
         flare_eos::trim_host_heap();
         let (shutdown_watch_tx, _) = watch::channel(false);
         let continuations = Arc::new(continuations::ContinuationStore::default());
+        let response_model = {
+            let guard = aliases.read().unwrap_or_else(|e| e.into_inner());
+            if guard.is_configured() {
+                guard
+                    .aliases()
+                    .first()
+                    .map(|alias| alias.name.clone())
+                    .unwrap_or_else(|| {
+                        models::response_name(runtime.config(), &config.served_names).to_owned()
+                    })
+            } else {
+                models::response_name(runtime.config(), &config.served_names).to_owned()
+            }
+        };
         let state = Arc::new(HttpState {
             first_response: Arc::new(latency::FirstResponseSamples::default()),
             log_to_stderr: config.log_to_stderr,
@@ -806,14 +941,9 @@ impl Server {
             thinking_token_budget: config.thinking_token_budget,
             context_hint: config.context_hint.clone(),
             capacity_hint: config.capacity_hint.clone(),
-            response_model: aliases
-                .aliases()
-                .first()
-                .map(|alias| alias.name.clone())
-                .unwrap_or_else(|| {
-                    models::response_name(runtime.config(), &config.served_names).to_owned()
-                }),
+            response_model,
             aliases,
+            overlays,
             started: Instant::now(),
             generated: Mutex::new(VecDeque::new()),
             accepting: Mutex::new(true),
@@ -828,7 +958,8 @@ impl Server {
             chat_prefixes: Mutex::new(http::ChatPrefixCache::default()),
         });
         let server_state = state.clone();
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let (ready_tx, ready_rx) =
+            std::sync::mpsc::sync_channel::<Result<(SocketAddr, Option<SocketAddr>)>>(1);
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let runtime_model = runtime.clone();
         let http_alive = Arc::new(AtomicBool::new(false));
@@ -860,7 +991,6 @@ impl Server {
                             idle_sleep_loop(idle_state, idle_timeout).await;
                         });
                     }
-                    let router = router(state, &config.served_names, config.max_body_bytes);
                     let listener = match tokio::net::TcpListener::bind(config.bind).await {
                         Ok(listener) => listener,
                         Err(error) => {
@@ -874,29 +1004,110 @@ impl Server {
                         .max(64)
                         .saturating_mul(4)
                         .min(4096);
+                    let mount_admin_on_main = match config.admin_bind {
+                        Some(admin_bind) => admin_bind == config.bind || admin_bind == address,
+                        None => address.ip().to_canonical().is_loopback(),
+                    };
+                    let dedicated_admin_listener = match config.admin_bind {
+                        Some(admin_bind) if !mount_admin_on_main => {
+                            let tcp = match tokio::net::TcpListener::bind(admin_bind).await {
+                                Ok(tcp) => tcp,
+                                Err(error) => {
+                                    let error = Error::Execution(ExecutionError::Worker(
+                                        Failure::caused_by(
+                                            format!("cannot bind admin HTTP listener on {admin_bind}: {error}"),
+                                            error,
+                                        ),
+                                    ));
+                                    let _ = ready_tx.send(Err(error.clone()));
+                                    return Err(error);
+                                }
+                            };
+                            let admin_addr = tcp.local_addr().map_err(|error| {
+                                Error::Execution(ExecutionError::Worker(Failure::caused_by(
+                                    error.to_string(),
+                                    error,
+                                )))
+                            })?;
+                            Some((
+                                admin_addr,
+                                listener::HttpListener::with_limits(
+                                    tcp,
+                                    config.log_to_stderr,
+                                    64,
+                                ),
+                            ))
+                        }
+                        _ => None,
+                    };
+                    let admin_address = if mount_admin_on_main {
+                        Some(address)
+                    } else {
+                        dedicated_admin_listener.as_ref().map(|(addr, _)| *addr)
+                    };
+                    let mut main_router = router(state.clone(), &config.served_names, config.max_body_bytes);
+                    if mount_admin_on_main {
+                        main_router = main_router.merge(overlays::admin_router(state.clone()));
+                    }
                     let listener = listener::HttpListener::with_limits(
                         listener,
                         config.log_to_stderr,
                         max_connections,
                     );
                     worker_alive.store(true, Ordering::Release);
-                    let _ = ready_tx.send(Ok(address));
+                    let _ = ready_tx.send(Ok((address, admin_address)));
                     let (drain_tx, drain_rx) = oneshot::channel();
+                    let (admin_drain_tx, admin_drain_rx) = oneshot::channel();
                     let mut serving = tokio::spawn(async move {
-                        axum::serve(listener, router)
+                        axum::serve(
+                            listener,
+                            main_router.into_make_service_with_connect_info::<listener::PeerAddr>(),
+                        )
+                        .with_graceful_shutdown(async {
+                            let _ = drain_rx.await;
+                        })
+                        .await
+                    });
+                    let admin_serving = dedicated_admin_listener.map(|(_, admin_listener)| {
+                        let admin_router = overlays::admin_router(state.clone());
+                        tokio::spawn(async move {
+                            axum::serve(
+                                admin_listener,
+                                admin_router
+                                    .into_make_service_with_connect_info::<listener::PeerAddr>(),
+                            )
                             .with_graceful_shutdown(async {
-                                let _ = drain_rx.await;
+                                let _ = admin_drain_rx.await;
                             })
                             .await
+                        })
                     });
                     tokio::select! {
-                        result=&mut serving=>{runtime_model.request_stop();return result.map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(error.to_string(), error))))?.map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(error.to_string(), error))));},
-                        _=shutdown_rx=>{}
+                        result = &mut serving => {
+                            let _ = admin_drain_tx.send(());
+                            if let Some(handle) = admin_serving {
+                                handle.abort();
+                                let _ = handle.await;
+                            }
+                            runtime_model.request_stop();
+                            return result.map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(error.to_string(), error))))?.map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(error.to_string(), error))));
+                        }
+                        _ = shutdown_rx => {}
                     }
                     shutdown_state.frontend_slots.close();
                     shutdown_state.ingress_slots.close();
                     let _ = shutdown_state.shutdown_tx.send(true);
                     let _ = drain_tx.send(());
+                    let _ = admin_drain_tx.send(());
+                    if let Some(mut handle) = admin_serving {
+                        if tokio::time::timeout(Duration::from_secs(5), &mut handle)
+                            .await
+                            .is_err()
+                        {
+                            handle.abort();
+                            let _ = handle.await;
+                        }
+                    }
                     match tokio::time::timeout(Duration::from_secs(5), &mut serving).await {
                         Ok(result) => result
                             .map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(error.to_string(), error))))?
@@ -919,8 +1130,9 @@ impl Server {
             }
         };
         match ready_rx.recv() {
-            Ok(Ok(address)) => Ok(Self {
+            Ok(Ok((address, admin_address))) => Ok(Self {
                 address,
+                admin_address,
                 runtime,
                 control: Mutex::new(HttpControl {
                     stop: Some(shutdown_tx),
@@ -951,6 +1163,10 @@ impl Server {
     }
     pub fn address(&self) -> SocketAddr {
         self.address
+    }
+    /// Loopback socket address serving `/admin/*` overlay endpoints, if enabled.
+    pub fn admin_address(&self) -> Option<SocketAddr> {
+        self.admin_address
     }
     /// Whether the authenticated routes require the serving key.
     pub fn requires_api_key(&self) -> bool {
@@ -1123,34 +1339,23 @@ impl Drop for Server {
 /// Routes generation and model discovery behind API-key authentication; health
 /// and metrics expose no request content and stay unauthenticated.
 fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize) -> Router {
-    let tokenizer_names: Arc<[String]> = if state.aliases.is_configured() {
+    if !served_names.is_empty() {
         state
             .aliases
-            .aliases()
-            .iter()
-            .map(|alias| alias.name.clone())
-            .collect()
-    } else {
-        models::model_names(state.runtime.config(), served_names).into()
-    };
-    let model_catalog = Arc::new(models::ModelCatalog::new_with_aliases(
-        state.runtime.config(),
-        &state.capabilities,
-        served_names,
-        state.aliases.aliases(),
-        state.thinking_token_budget,
-    ));
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .sync_served_names(served_names);
+    }
     let authed = Router::new()
-        .merge(models::router_with_catalog(model_catalog.clone()))
+        .merge(models::router_with_dynamic_aliases(state.aliases.clone()))
         .route("/v1/images/generations", post(images::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/images/edits", post(images::edit).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
-        .route("/tokenize", post(tokenize::handle).layer(Extension(tokenizer_names)).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
+        .route("/tokenize", post(tokenize::handle).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route(
             "/v1/videos",
             MethodRouter::new()
                 .post(
                     videos::create
-                        .layer(Extension(model_catalog.clone()))
                         .layer(middleware::from_fn_with_state(state.clone(), admit_http)),
                 )
                 .get(videos::list),
@@ -1160,7 +1365,6 @@ fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize)
         .route(
             "/v1/audio/speech",
             post(audio::create_speech)
-                .layer(Extension(model_catalog))
                 .layer(middleware::from_fn_with_state(state.clone(), admit_http)),
         )
         .route(

@@ -509,6 +509,39 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                 .collect::<Vec<_>>()
         );
     }
+    if let Some(admin_bind) = args.admin_bind {
+        config["admin_bind"] = admin_bind.to_string().into();
+    }
+    if let Some(dir) = &args.lora_dir {
+        config["lora_dir"] = dir.to_string_lossy().into_owned().into();
+    }
+    if !args.lora_overlay.is_empty() {
+        config["lora_overlays"] = serde_json::json!(
+            args.lora_overlay
+                .iter()
+                .map(|overlay| {
+                    let mut entry = serde_json::json!({
+                        "name": overlay.name,
+                        "path": overlay.path.to_string_lossy(),
+                        "scale": overlay.scale,
+                    });
+                    if let Some(slot) = overlay.slot {
+                        entry["slot"] = slot.into();
+                    }
+                    if let Some(alias) = &overlay.alias {
+                        entry["alias"] = alias.clone().into();
+                    }
+                    if let Some(uncensored) = &overlay.uncensored_alias {
+                        entry["uncensored_alias"] = uncensored.clone().into();
+                    }
+                    if !overlay.allowed_scales.is_empty() {
+                        entry["allowed_scales"] = serde_json::json!(overlay.allowed_scales);
+                    }
+                    entry
+                })
+                .collect::<Vec<_>>()
+        );
+    }
     config["api_key"] = key.into();
     config["thinking_token_budget"] = serde_json::json!(configuration.thinking_token_budget());
     if let Some(dir) = &args.video_dir {

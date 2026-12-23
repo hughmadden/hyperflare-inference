@@ -37,6 +37,9 @@ pub(super) const PAUSE_ROCE: u8 = 20;
 pub(super) const PAUSED_ROCE: u8 = 21;
 pub(super) const RESET_ROCE: u8 = 22;
 pub(super) const RESUMED_ROCE: u8 = 23;
+pub(super) const UPLOAD_RANK_BUFFERS_MORE: u8 = 24;
+pub(super) const UPLOAD_RANK_BUFFERS: u8 = 25;
+pub(super) const UPLOADED_RANK_BUFFERS: u8 = 26;
 /// Sub-operations carried in the first byte of a `SLEEP` frame payload.
 pub(super) const SLEEP_OP_EXECUTE: u8 = 0;
 pub(super) const SLEEP_OP_VALIDATE: u8 = 1;
@@ -966,5 +969,190 @@ fn end_without_outputs(reader: &mut Reader<'_>) -> Result<Vec<OutputDigest>> {
         Ok(Vec::new())
     } else {
         Err(invalid("rank completion size differs from its ABI"))
+    }
+}
+
+/// Lightweight `Send + Sync` snapshot of manifest buffer names, alignments, and byte extents
+/// used by parallel rank-buffer uploads without sharing non-`Sync` CUDA handles across threads.
+#[derive(Clone, Debug)]
+pub(super) struct RankBufferEntry {
+    pub name: String,
+    pub align: usize,
+    pub nbytes: usize,
+}
+
+pub(super) fn rank_buffer_layout(manifest: &ExecutionManifest) -> Vec<RankBufferEntry> {
+    manifest
+        .buffers
+        .iter()
+        .map(|buffer| RankBufferEntry {
+            name: buffer.name.clone(),
+            align: buffer.dtype.size(),
+            nbytes: buffer.nbytes,
+        })
+        .collect()
+}
+
+/// Encode persistent rank-buffer uploads into bounded `MAX_PACKET` frames while preserving dtype
+/// alignment. Unlike `prepare_into`, total payload size is bounded by the manifest's persistent
+/// buffers rather than `input_frame_bytes`.
+pub(super) fn encode_rank_buffer_uploads_into(
+    packet: &mut Vec<u8>,
+    layout: &[RankBufferEntry],
+    uploads: &[OwnedUpload],
+    mut send: impl FnMut(u8, &[u8]) -> Result<()>,
+) -> Result<()> {
+    // Validate every slice upfront before emitting any wire frame.
+    let mut resolved = Vec::with_capacity(uploads.len());
+    for upload in uploads {
+        let index = layout
+            .iter()
+            .position(|entry| entry.name == upload.buffer)
+            .ok_or_else(|| {
+                crate::Error::admission(
+                    crate::AdmissionError::Invalid,
+                    format!("rank buffer upload references unknown buffer {:?}", upload.buffer),
+                )
+            })?;
+        let entry = &layout[index];
+        if !upload.offset.is_multiple_of(entry.align)
+            || !upload.bytes.len().is_multiple_of(entry.align)
+        {
+            return Err(crate::Error::admission(
+                crate::AdmissionError::Invalid,
+                format!(
+                    "rank buffer upload to {:?} is not aligned to dtype size {}",
+                    upload.buffer, entry.align
+                ),
+            ));
+        }
+        let end = upload.offset.checked_add(upload.bytes.len()).ok_or_else(|| {
+            crate::Error::admission(
+                crate::AdmissionError::Invalid,
+                format!("rank buffer upload offset overflow for {:?}", upload.buffer),
+            )
+        })?;
+        if end > entry.nbytes {
+            return Err(crate::Error::admission(
+                crate::AdmissionError::Invalid,
+                format!(
+                    "rank buffer upload to {:?} range {}..{} exceeds buffer size {}",
+                    upload.buffer, upload.offset, end, entry.nbytes
+                ),
+            ));
+        }
+        resolved.push((index, entry.align, upload));
+    }
+
+    let capacity = uploads
+        .iter()
+        .fold(8usize, |size, upload| {
+            size.saturating_add(24).saturating_add(upload.bytes.len())
+        })
+        .min(MAX_PACKET);
+    packet.clear();
+    packet.reserve(capacity);
+    number(packet, 0);
+    let mut count = 0usize;
+    let mut flush = |packet: &mut Vec<u8>, count: &mut usize, tag: u8| -> Result<()> {
+        packet[0..8].copy_from_slice(&(*count as u64).to_le_bytes());
+        send(tag, packet)?;
+        packet.truncate(8);
+        *count = 0;
+        Ok(())
+    };
+    for (index, align, upload) in resolved {
+        let mut offset = upload.offset;
+        let mut bytes = upload.bytes.as_slice();
+        while !bytes.is_empty() {
+            let available = MAX_PACKET.saturating_sub(packet.len() + 24);
+            let size = (available / align * align).min(bytes.len());
+            if size == 0 {
+                flush(packet, &mut count, UPLOAD_RANK_BUFFERS_MORE)?;
+                continue;
+            }
+            for value in [index, offset, size] {
+                number(packet, value);
+            }
+            packet.extend_from_slice(&bytes[..size]);
+            count += 1;
+            offset += size;
+            bytes = &bytes[size..];
+        }
+    }
+    flush(packet, &mut count, UPLOAD_RANK_BUFFERS)?;
+    packet.clear();
+    if packet.capacity() > MAX_RETAINED_RX_CAPACITY {
+        *packet = Vec::with_capacity(INITIAL_RX_CAPACITY);
+    }
+    Ok(())
+}
+
+/// Receive one or more `UPLOAD_RANK_BUFFERS_MORE` packets terminated by `UPLOAD_RANK_BUFFERS`,
+/// validating each chunk against `manifest.buffers` and coalescing contiguous slices.
+pub(super) fn receive_rank_buffer_uploads(
+    channel: &mut Channel,
+    manifest: &ExecutionManifest,
+    mut tag: u8,
+    mut bytes: Vec<u8>,
+) -> Result<Vec<OwnedUpload>> {
+    let max_total_bytes = manifest
+        .buffers
+        .iter()
+        .fold(0usize, |acc, buffer| acc.saturating_add(buffer.nbytes))
+        .max(MAX_PACKET);
+    let mut total_bytes = 0usize;
+    let mut owned: Vec<OwnedUpload> = Vec::new();
+    loop {
+        if ![UPLOAD_RANK_BUFFERS, UPLOAD_RANK_BUFFERS_MORE].contains(&tag) {
+            return Err(invalid("expected rank buffer upload packet"));
+        }
+        let mut reader = Reader(&bytes);
+        let count = reader.number()?;
+        if count > reader.0.len() / 24 {
+            return Err(invalid("invalid rank buffer upload count"));
+        }
+        if tag == UPLOAD_RANK_BUFFERS_MORE && count == 0 {
+            return Err(invalid("empty rank buffer upload continuation"));
+        }
+        for _ in 0..count {
+            let index = reader.number()?;
+            let buffer = manifest
+                .buffers
+                .get(index)
+                .ok_or_else(|| invalid("rank buffer upload index out of range"))?;
+            let align = buffer.dtype.size();
+            let offset = reader.number()?;
+            let size = reader.number()?;
+            if size == 0
+                || !offset.is_multiple_of(align)
+                || !size.is_multiple_of(align)
+                || offset.checked_add(size).is_none_or(|end| end > buffer.nbytes)
+            {
+                return Err(invalid("rank buffer upload range or alignment is invalid"));
+            }
+            total_bytes = total_bytes
+                .checked_add(size)
+                .filter(|&sum| sum <= max_total_bytes)
+                .ok_or_else(|| invalid("rank buffer uploads exceed manifest buffer capacity"))?;
+            let chunk = reader.bytes(size)?;
+            if let Some(previous) = owned.last_mut().filter(|previous| {
+                previous.buffer == buffer.name
+                    && previous.offset.checked_add(previous.bytes.len()) == Some(offset)
+            }) {
+                previous.bytes.extend_from_slice(chunk);
+            } else {
+                owned.push(OwnedUpload {
+                    buffer: buffer.name.clone(),
+                    offset,
+                    bytes: chunk.to_vec(),
+                });
+            }
+        }
+        reader.end()?;
+        if tag == UPLOAD_RANK_BUFFERS {
+            return Ok(owned);
+        }
+        (tag, bytes) = channel.wait(false)?;
     }
 }

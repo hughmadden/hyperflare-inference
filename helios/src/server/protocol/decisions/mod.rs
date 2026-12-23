@@ -205,6 +205,8 @@ pub(in crate::server) async fn generate(
         };
         let (response_model, locked_core_parameters) = prepare_state
             .aliases
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .resolve_request(
                 body.get("model").and_then(Value::as_str),
                 client_supplied_core_parameters,
@@ -254,8 +256,20 @@ pub(in crate::server) async fn generate(
                 protocol::Protocol::Chat.failure(&error),
             )
         })?;
+        let model_cfg = prepare_state.runtime.config();
         for prompt in &mut prompts {
             prompt.cache_write_policy = cache_write_policy;
+            let (overlay_digest, overlay_lease) = prepare_state
+                .overlays
+                .acquire_request_binding(model_cfg, &prompt.core_parameters)
+                .map_err(|error| {
+                    (
+                        crate::server::status(&error),
+                        protocol::Protocol::Chat.failure(&error),
+                    )
+                })?;
+            prompt.overlay_digest = overlay_digest;
+            prompt.overlay_lease = overlay_lease;
         }
         Ok::<_, (StatusCode, Value)>((response_model, response_questions, prompts))
     })

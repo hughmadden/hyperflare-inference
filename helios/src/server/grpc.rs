@@ -54,7 +54,13 @@ pub(super) struct ContinuationsGrpc {
 
 impl ContinuationsGrpc {
     fn ensure_enabled(&self) -> std::result::Result<(), Status> {
-        if self.state.aliases.is_configured() {
+        if self
+            .state
+            .aliases
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_configured()
+        {
             Err(Status::permission_denied(MODEL_ALIAS_GRPC_DISABLED))
         } else {
             Ok(())
@@ -2304,7 +2310,7 @@ mod tests {
             crate::server::parse_model_alias("stock-only=steering_scale=0.0").unwrap(),
         ];
         let state = crate::server::runtime::grpc_alias_test_state(&aliases);
-        assert!(state.aliases.is_configured());
+        assert!(state.aliases.read().unwrap().is_configured());
         let (addr, server) = spawn_grpc_test_server(state).await;
         let mut client = grpc_client(addr).await;
 
@@ -2363,7 +2369,7 @@ mod tests {
     #[tokio::test]
     async fn grpc_capabilities_report_core_parameters_without_model_aliases() {
         let state = crate::server::runtime::grpc_alias_test_state(&[]);
-        assert!(!state.aliases.is_configured());
+        assert!(!state.aliases.read().unwrap().is_configured());
         let (addr, server) = spawn_grpc_test_server(state).await;
         let mut client = grpc_client(addr).await;
 

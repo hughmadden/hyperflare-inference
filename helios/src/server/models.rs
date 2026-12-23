@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, RwLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -449,19 +449,33 @@ impl AliasRejection {
 pub(super) struct AliasBindings {
     aliases: Vec<ModelAlias>,
     by_name: HashMap<String, usize>,
+    /// True when static `--model-alias` entries were configured at startup, requiring every
+    /// request to name an alias. When false, dynamic overlay aliases may still be advertised
+    /// alongside the default base model without rejecting base-model requests.
+    strict_aliases: bool,
 }
 
 impl AliasBindings {
+    #[cfg(test)]
     pub(super) fn from_resolved(aliases: Vec<ModelAlias>) -> Self {
+        let strict_aliases = !aliases.is_empty();
+        Self::from_resolved_with_mode(aliases, strict_aliases)
+    }
+
+    pub(super) fn from_resolved_with_mode(aliases: Vec<ModelAlias>, strict_aliases: bool) -> Self {
         let mut by_name = HashMap::with_capacity(aliases.len());
         for (idx, alias) in aliases.iter().enumerate() {
             by_name.insert(alias.name.clone(), idx);
         }
-        Self { aliases, by_name }
+        Self {
+            aliases,
+            by_name,
+            strict_aliases,
+        }
     }
 
     pub(super) fn is_configured(&self) -> bool {
-        !self.aliases.is_empty()
+        self.strict_aliases
     }
 
     pub(super) fn aliases(&self) -> &[ModelAlias] {
@@ -470,11 +484,12 @@ impl AliasBindings {
 
     /// Resolve a generation request's `model` field against configured aliases.
     ///
-    /// Without configured aliases, returns the default response model and leaves client
-    /// `core_parameters` untouched. Locked-only aliases reject every client-supplied
+    /// Without configured static aliases, base-model requests return the default response model
+    /// and leave client `core_parameters` untouched, while requests naming a dynamically published
+    /// overlay alias resolve against that alias. Locked-only aliases reject every client-supplied
     /// `core_parameters` value. Hybrid aliases validate every supplied key against the alias's
     /// allowlist and enforce exact canonical membership in each parameter's discrete value set;
-    /// omitted allowlisted keys fall back to the core's resolved declared default.
+    /// omitted allowlisted keys fall back to the alias's resolved default baseline.
     pub(super) fn resolve_request(
         &self,
         requested_model: Option<&str>,
@@ -482,14 +497,21 @@ impl AliasBindings {
         client_core_parameters: &CoreParameters,
         default_response_model: &str,
     ) -> std::result::Result<(String, Option<CoreParameters>), AliasRejection> {
-        if self.aliases.is_empty() {
+        if self.aliases.is_empty() && !self.strict_aliases {
             return Ok((default_response_model.to_owned(), None));
         }
-        let Some(model) = requested_model.filter(|m| !m.is_empty()) else {
-            return Err(AliasRejection::MissingModel);
+        let requested = requested_model.filter(|m| !m.is_empty());
+        let Some(model) = requested else {
+            if self.strict_aliases {
+                return Err(AliasRejection::MissingModel);
+            }
+            return Ok((default_response_model.to_owned(), None));
         };
         let Some(&idx) = self.by_name.get(model) else {
-            return Err(AliasRejection::UnknownModel(model.to_owned()));
+            if self.strict_aliases {
+                return Err(AliasRejection::UnknownModel(model.to_owned()));
+            }
+            return Ok((default_response_model.to_owned(), None));
         };
         let alias = &self.aliases[idx];
         if alias.allowed_core_parameters.is_empty() {
@@ -525,6 +547,215 @@ impl AliasBindings {
             }
         }
         Ok((alias.name.clone(), Some(resolved)))
+    }
+}
+
+/// Thread-safe dynamically updatable model alias registry and `/v1/models` catalog state.
+///
+/// Static `--model-alias` entries stay immutable; overlay admin mutations atomically publish,
+/// update, or retire dynamic overlay aliases and rebuild the cached [`ModelCatalog`] snapshot
+/// without restarting the server or blocking active generation streams.
+pub(super) struct ModelAliases {
+    model: ModelConfig,
+    capabilities: Arc<CoreCapabilities>,
+    served_names: Vec<String>,
+    thinking_token_budget: Option<u32>,
+    base_aliases: Vec<ModelAlias>,
+    dynamic_aliases: Vec<ModelAlias>,
+    bindings: AliasBindings,
+    catalog: Arc<ModelCatalog>,
+    tokenizer_names: Arc<[String]>,
+}
+
+impl ModelAliases {
+    pub(super) fn new(
+        model: ModelConfig,
+        capabilities: Arc<CoreCapabilities>,
+        served_names: Vec<String>,
+        resolved_base_aliases: Vec<ModelAlias>,
+        thinking_token_budget: Option<u32>,
+    ) -> Self {
+        let mut state = Self {
+            model,
+            capabilities,
+            served_names,
+            thinking_token_budget,
+            base_aliases: resolved_base_aliases,
+            dynamic_aliases: Vec::new(),
+            bindings: AliasBindings::default(),
+            catalog: Arc::new(ModelCatalog {
+                entries: Vec::new(),
+                by_name: HashMap::new(),
+            }),
+            tokenizer_names: Arc::from(Vec::<String>::new()),
+        };
+        state.rebuild();
+        state
+    }
+
+    #[cfg(test)]
+    pub(super) fn empty_for_test(
+        model: &ModelConfig,
+        capabilities: Arc<CoreCapabilities>,
+        served_names: &[String],
+    ) -> Arc<RwLock<Self>> {
+        Arc::new(RwLock::new(Self::new(
+            model.clone(),
+            capabilities,
+            served_names.to_vec(),
+            Vec::new(),
+            None,
+        )))
+    }
+
+    fn rebuild(&mut self) {
+        let strict = !self.base_aliases.is_empty();
+        let mut all_aliases =
+            Vec::with_capacity(self.base_aliases.len() + self.dynamic_aliases.len());
+        all_aliases.extend(self.base_aliases.iter().cloned());
+        all_aliases.extend(self.dynamic_aliases.iter().cloned());
+        self.bindings = AliasBindings::from_resolved_with_mode(all_aliases.clone(), strict);
+        self.catalog = Arc::new(ModelCatalog::new_with_alias_mode(
+            &self.model,
+            &self.capabilities,
+            &self.served_names,
+            &all_aliases,
+            strict,
+            self.thinking_token_budget,
+        ));
+        let mut tok_names: Vec<String> = if strict {
+            all_aliases.iter().map(|a| a.name.clone()).collect()
+        } else {
+            let mut names = model_names(&self.model, &self.served_names);
+            for alias in &all_aliases {
+                if !names.contains(&alias.name) {
+                    names.push(alias.name.clone());
+                }
+            }
+            names
+        };
+        tok_names.shrink_to_fit();
+        self.tokenizer_names = Arc::from(tok_names);
+    }
+
+    pub(super) fn sync_served_names(&mut self, served_names: &[String]) {
+        if self.served_names != served_names {
+            self.served_names = served_names.to_vec();
+            self.rebuild();
+        }
+    }
+
+    pub(super) fn is_configured(&self) -> bool {
+        self.bindings.is_configured()
+    }
+
+    pub(super) fn aliases(&self) -> &[ModelAlias] {
+        self.bindings.aliases()
+    }
+
+    pub(super) fn catalog(&self) -> Arc<ModelCatalog> {
+        Arc::clone(&self.catalog)
+    }
+
+    pub(super) fn tokenizer_names(&self) -> Arc<[String]> {
+        Arc::clone(&self.tokenizer_names)
+    }
+
+    pub(super) fn resolve_request(
+        &self,
+        requested_model: Option<&str>,
+        client_supplied_core_parameters: bool,
+        client_core_parameters: &CoreParameters,
+        default_response_model: &str,
+    ) -> std::result::Result<(String, Option<CoreParameters>), AliasRejection> {
+        self.bindings.resolve_request(
+            requested_model,
+            client_supplied_core_parameters,
+            client_core_parameters,
+            default_response_model,
+        )
+    }
+
+    /// Reject collisions with static aliases, base model names (when static aliases are absent),
+    /// or other dynamic aliases outside `allow_replace`.
+    pub(super) fn check_dynamic_alias_collisions(
+        &self,
+        candidates: &[ModelAlias],
+        allow_replace: &[String],
+    ) -> crate::Result<()> {
+        let base_model_names: Vec<String> = if self.base_aliases.is_empty() {
+            model_names(&self.model, &self.served_names)
+        } else {
+            Vec::new()
+        };
+        let mut seen = HashSet::new();
+        for alias in candidates {
+            if !seen.insert(alias.name.as_str()) {
+                return Err(crate::Error::admission(
+                    crate::AdmissionError::Invalid,
+                    format!("duplicate dynamic model alias {:?}", alias.name),
+                ));
+            }
+            if self.base_aliases.iter().any(|b| b.name == alias.name) {
+                return Err(crate::Error::admission(
+                    crate::AdmissionError::Conflict,
+                    format!(
+                        "dynamic model alias {:?} collides with a configured static --model-alias",
+                        alias.name
+                    ),
+                ));
+            }
+            if base_model_names.iter().any(|n| n == &alias.name) {
+                return Err(crate::Error::admission(
+                    crate::AdmissionError::Conflict,
+                    format!(
+                        "dynamic model alias {:?} collides with the base served model name",
+                        alias.name
+                    ),
+                ));
+            }
+            if self.dynamic_aliases.iter().any(|d| d.name == alias.name)
+                && !allow_replace.iter().any(|r| r == &alias.name)
+            {
+                return Err(crate::Error::admission(
+                    crate::AdmissionError::Conflict,
+                    format!("dynamic model alias {:?} is already registered", alias.name),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Atomically insert or update dynamic overlay aliases and rebuild `/v1/models`.
+    pub(super) fn upsert_dynamic_aliases(&mut self, aliases: Vec<ModelAlias>) -> crate::Result<()> {
+        let replace_names: Vec<String> = aliases.iter().map(|a| a.name.clone()).collect();
+        self.check_dynamic_alias_collisions(&aliases, &replace_names)?;
+        for alias in aliases {
+            if let Some(existing) = self
+                .dynamic_aliases
+                .iter_mut()
+                .find(|existing| existing.name == alias.name)
+            {
+                *existing = alias;
+            } else {
+                self.dynamic_aliases.push(alias);
+            }
+        }
+        self.rebuild();
+        Ok(())
+    }
+
+    /// Atomically retire dynamic overlay aliases by name and rebuild `/v1/models`.
+    pub(super) fn remove_dynamic_aliases(&mut self, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        let before = self.dynamic_aliases.len();
+        self.dynamic_aliases
+            .retain(|alias| !names.iter().any(|n| n == &alias.name));
+        if self.dynamic_aliases.len() != before {
+            self.rebuild();
+        }
     }
 }
 
@@ -574,29 +805,57 @@ impl ModelCatalog {
         model_aliases: &[ModelAlias],
         thinking_token_budget: Option<u32>,
     ) -> Self {
+        Self::new_with_alias_mode(
+            model,
+            capabilities,
+            served_names,
+            model_aliases,
+            !model_aliases.is_empty(),
+            thinking_token_budget,
+        )
+    }
+
+    pub(super) fn new_with_alias_mode(
+        model: &ModelConfig,
+        capabilities: &CoreCapabilities,
+        served_names: &[String],
+        model_aliases: &[ModelAlias],
+        strict_aliases: bool,
+        thinking_token_budget: Option<u32>,
+    ) -> Self {
         // The timestamp describes this serving instance, not the source checkpoint.
         let created = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        if model_aliases.is_empty() {
+        if !strict_aliases {
             let id = response_name(model, served_names);
-            let entry = Self::build_entry(
+            let mut entries = Vec::with_capacity(1 + model_aliases.len());
+            let mut by_name = HashMap::new();
+            entries.push(Self::build_entry(
                 model,
                 capabilities,
                 id,
                 None,
                 thinking_token_budget,
                 created,
-            );
-            let mut by_name = HashMap::new();
+            ));
             for name in model_names(model, served_names) {
                 by_name.insert(name, 0);
             }
-            return Self {
-                entries: vec![entry],
-                by_name,
-            };
+            for alias in model_aliases {
+                let idx = entries.len();
+                entries.push(Self::build_entry(
+                    model,
+                    capabilities,
+                    &alias.name,
+                    Some(alias),
+                    thinking_token_budget,
+                    created,
+                ));
+                by_name.insert(alias.name.clone(), idx);
+            }
+            return Self { entries, by_name };
         }
 
         let mut entries = Vec::with_capacity(model_aliases.len());
@@ -1008,19 +1267,35 @@ impl ModelCatalog {
     }
 }
 
+#[cfg(test)]
 pub(super) fn router_with_catalog<S>(catalog: Arc<ModelCatalog>) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
 {
     Router::new()
-        .route("/v1/models", get(list))
+        .route("/v1/models", get(list_static))
         // A wildcard also accepts repository IDs such as organization/model.
-        .route("/v1/models/{*model}", get(retrieve))
-        .route("/v1/model/info", get(model_info))
-        .route("/model/info", get(model_info))
-        .route("/api/tags", get(ollama_list))
-        .route("/api/show", post(ollama_show))
+        .route("/v1/models/{*model}", get(retrieve_static))
+        .route("/v1/model/info", get(model_info_static))
+        .route("/model/info", get(model_info_static))
+        .route("/api/tags", get(ollama_list_static))
+        .route("/api/show", post(ollama_show_static))
         .with_state(catalog)
+}
+
+pub(super) fn router_with_dynamic_aliases<S>(aliases: Arc<RwLock<ModelAliases>>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route("/v1/models", get(list_dynamic))
+        // A wildcard also accepts repository IDs such as organization/model.
+        .route("/v1/models/{*model}", get(retrieve_dynamic))
+        .route("/v1/model/info", get(model_info_dynamic))
+        .route("/model/info", get(model_info_dynamic))
+        .route("/api/tags", get(ollama_list_dynamic))
+        .route("/api/show", post(ollama_show_dynamic))
+        .with_state(aliases)
 }
 
 #[cfg(test)]
@@ -1061,9 +1336,19 @@ where
     )))
 }
 
-async fn ollama_list(State(catalog): State<Arc<ModelCatalog>>) -> Json<Value> {
+fn ollama_list_from(catalog: &ModelCatalog) -> Json<Value> {
     let models: Vec<&Value> = catalog.entries.iter().map(|e| &e.ollama_model).collect();
     Json(json!({"models": models}))
+}
+
+#[cfg(test)]
+async fn ollama_list_static(State(catalog): State<Arc<ModelCatalog>>) -> Json<Value> {
+    ollama_list_from(&catalog)
+}
+
+async fn ollama_list_dynamic(State(aliases): State<Arc<RwLock<ModelAliases>>>) -> Json<Value> {
+    let catalog = aliases.read().unwrap_or_else(|e| e.into_inner()).catalog();
+    ollama_list_from(&catalog)
 }
 
 #[derive(Deserialize)]
@@ -1074,8 +1359,8 @@ struct ShowRequest {
     _verbose: bool,
 }
 
-async fn ollama_show(
-    State(catalog): State<Arc<ModelCatalog>>,
+fn ollama_show_from(
+    catalog: &ModelCatalog,
     request: Result<Json<ShowRequest>, JsonRejection>,
 ) -> Response {
     let request = match request {
@@ -1108,14 +1393,50 @@ async fn ollama_show(
     }
 }
 
-async fn list(State(catalog): State<Arc<ModelCatalog>>) -> Json<Value> {
+#[cfg(test)]
+async fn ollama_show_static(
+    State(catalog): State<Arc<ModelCatalog>>,
+    request: Result<Json<ShowRequest>, JsonRejection>,
+) -> Response {
+    ollama_show_from(&catalog, request)
+}
+
+async fn ollama_show_dynamic(
+    State(aliases): State<Arc<RwLock<ModelAliases>>>,
+    request: Result<Json<ShowRequest>, JsonRejection>,
+) -> Response {
+    let catalog = aliases.read().unwrap_or_else(|e| e.into_inner()).catalog();
+    ollama_show_from(&catalog, request)
+}
+
+fn list_from(catalog: &ModelCatalog) -> Json<Value> {
     let data: Vec<&Value> = catalog.entries.iter().map(|e| &e.card).collect();
     Json(json!({"object": "list", "data": data}))
 }
 
-async fn model_info(State(catalog): State<Arc<ModelCatalog>>) -> Json<Value> {
+#[cfg(test)]
+async fn list_static(State(catalog): State<Arc<ModelCatalog>>) -> Json<Value> {
+    list_from(&catalog)
+}
+
+async fn list_dynamic(State(aliases): State<Arc<RwLock<ModelAliases>>>) -> Json<Value> {
+    let catalog = aliases.read().unwrap_or_else(|e| e.into_inner()).catalog();
+    list_from(&catalog)
+}
+
+fn model_info_from(catalog: &ModelCatalog) -> Json<Value> {
     let data: Vec<&Value> = catalog.entries.iter().map(|e| &e.model_info).collect();
     Json(json!({"data": data}))
+}
+
+#[cfg(test)]
+async fn model_info_static(State(catalog): State<Arc<ModelCatalog>>) -> Json<Value> {
+    model_info_from(&catalog)
+}
+
+async fn model_info_dynamic(State(aliases): State<Arc<RwLock<ModelAliases>>>) -> Json<Value> {
+    let catalog = aliases.read().unwrap_or_else(|e| e.into_inner()).catalog();
+    model_info_from(&catalog)
 }
 
 pub(super) fn model_not_found_body(model: &str) -> Value {
@@ -1127,12 +1448,28 @@ pub(super) fn model_not_found_body(model: &str) -> Value {
     }})
 }
 
-async fn retrieve(State(catalog): State<Arc<ModelCatalog>>, Path(model): Path<String>) -> Response {
+fn retrieve_from(catalog: &ModelCatalog, model: String) -> Response {
     if let Some(&idx) = catalog.by_name.get(&model) {
         Json(catalog.entries[idx].card.clone()).into_response()
     } else {
         (StatusCode::NOT_FOUND, Json(model_not_found_body(&model))).into_response()
     }
+}
+
+#[cfg(test)]
+async fn retrieve_static(
+    State(catalog): State<Arc<ModelCatalog>>,
+    Path(model): Path<String>,
+) -> Response {
+    retrieve_from(&catalog, model)
+}
+
+async fn retrieve_dynamic(
+    State(aliases): State<Arc<RwLock<ModelAliases>>>,
+    Path(model): Path<String>,
+) -> Response {
+    let catalog = aliases.read().unwrap_or_else(|e| e.into_inner()).catalog();
+    retrieve_from(&catalog, model)
 }
 
 #[cfg(test)]

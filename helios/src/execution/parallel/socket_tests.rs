@@ -135,6 +135,8 @@ struct EngineState {
     close_calls: usize,
     abandon_calls: usize,
     shutdown: Option<Shutdown>,
+    runtime_uploads: Vec<Vec<RecordedUpload>>,
+    buffer_store: std::collections::HashMap<String, Vec<u8>>,
 }
 
 struct MockControl {
@@ -582,6 +584,51 @@ impl ParallelRankEngine for MockEngine {
             return Err(invalid(message.clone()));
         }
         Ok(())
+    }
+
+    fn upload_buffers(&mut self, uploads: &[Upload<'_>]) -> Result<()> {
+        let mut state = self.control.state.lock().unwrap();
+        let mut batch = Vec::with_capacity(uploads.len());
+        for upload in uploads {
+            let desc = self.manifest.buffer(upload.buffer)?;
+            let entry = state
+                .buffer_store
+                .entry(upload.buffer.to_owned())
+                .or_insert_with(|| vec![0u8; desc.nbytes]);
+            if entry.len() < desc.nbytes {
+                entry.resize(desc.nbytes, 0);
+            }
+            let end = upload.offset + upload.bytes.len();
+            if end > entry.len() {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "mock buffer upload out of bounds",
+                ));
+            }
+            entry[upload.offset..end].copy_from_slice(upload.bytes);
+            batch.push(RecordedUpload {
+                buffer: upload.buffer.to_owned(),
+                offset: upload.offset,
+                bytes: upload.bytes.to_vec(),
+            });
+        }
+        state.runtime_uploads.push(batch);
+        Ok(())
+    }
+
+    fn read_buffer(&mut self, buffer: &str, offset: usize, nbytes: usize) -> Result<Vec<u8>> {
+        let desc = self.manifest.buffer(buffer)?;
+        if offset.checked_add(nbytes).is_none_or(|end| end > desc.nbytes) {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "mock buffer read out of bounds",
+            ));
+        }
+        let state = self.control.state.lock().unwrap();
+        match state.buffer_store.get(buffer) {
+            Some(buf) => Ok(buf[offset..offset + nbytes].to_vec()),
+            None => Ok(vec![0u8; nbytes]),
+        }
     }
 
     fn close(&mut self) -> Shutdown {
@@ -4542,4 +4589,165 @@ fn wire_layout_and_peer_sleep_enforce_async_transfers_agreement() {
     assert!(shutdown0.drained && shutdown0.error.is_none());
     let shutdown1 = peer_thread.join().unwrap();
     assert!(shutdown1.drained && shutdown1.error.is_none());
+}
+
+#[test]
+fn upload_rank_buffers_sends_distinct_per_rank_and_chunked_over_64mib_payloads() {
+    use crate::execution::BufferDescriptor;
+
+    // 72 MiB (> MAX_PACKET = 64 MiB) BF16 persistent overlay buffer plus a small control buffer.
+    const BIG_BYTES: usize = 72 * 1024 * 1024;
+    let mut manifest = super::super::tests::manifest();
+    let mut next_addr = manifest
+        .buffers
+        .iter()
+        .map(|b| b.address + b.nbytes)
+        .max()
+        .unwrap_or(0x10000)
+        .next_multiple_of(4096);
+    manifest.buffers.push(BufferDescriptor {
+        name: "lora_big_shard".into(),
+        address: next_addr,
+        nbytes: BIG_BYTES,
+        dtype: Dtype::Bfloat16,
+        shape: vec![BIG_BYTES / 2],
+        strides: vec![1],
+    });
+    next_addr = (next_addr + BIG_BYTES).next_multiple_of(4096);
+    manifest.buffers.push(BufferDescriptor {
+        name: "lora_active_mask".into(),
+        address: next_addr,
+        nbytes: 32,
+        dtype: Dtype::Int32,
+        shape: vec![1, 1, 8],
+        strides: vec![8, 8, 1],
+    });
+
+    let local_ctrl = MockControl::new();
+    let peer1_ctrl = MockControl::new();
+    let peer2_ctrl = MockControl::new();
+    let (r0_to_p1, p1_stream) = crate::execution::rank_stream::test_pair().unwrap();
+    let (r0_to_p2, p2_stream) = crate::execution::rank_stream::test_pair().unwrap();
+
+    let m1 = manifest.clone();
+    let c1 = peer1_ctrl.clone();
+    let t1 = thread::spawn(move || {
+        serve_rank_with_controller(
+            p1_stream,
+            1,
+            3,
+            PeerGraphLeases::new(None, Vec::new()),
+            MockEngine::new(m1, c1),
+            None,
+        )
+    });
+    let m2 = manifest.clone();
+    let c2 = peer2_ctrl.clone();
+    let t2 = thread::spawn(move || {
+        serve_rank_with_controller(
+            p2_stream,
+            2,
+            3,
+            PeerGraphLeases::new(None, Vec::new()),
+            MockEngine::new(m2, c2),
+            None,
+        )
+    });
+
+    let lc = local_ctrl.clone();
+    let mut coord = ParallelCoordinator::new_with(
+        manifest.clone(),
+        vec![r0_to_p1, r0_to_p2],
+        move |m| Ok(MockEngine::new(m, lc)),
+    )
+    .unwrap();
+    assert_eq!(coord.world_size(), 3);
+
+    let mut big_payload = vec![0u8; BIG_BYTES];
+    for (i, chunk) in big_payload.chunks_exact_mut(4096).enumerate() {
+        let tag = (i as u32).wrapping_mul(2654435761).to_le_bytes();
+        chunk[0..4].copy_from_slice(&tag);
+        chunk[4092..4096].copy_from_slice(&tag);
+    }
+    let rank0_mask: Vec<u8> = [10i32, 0, 0, 0, 0, 0, 0, 0]
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect();
+    let rank1_mask: Vec<u8> = [20i32, 0, 0, 0, 0, 0, 0, 0]
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect();
+    let rank2_mask: Vec<u8> = [30i32, 0, 0, 0, 0, 0, 0, 0]
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect();
+
+    coord
+        .upload_rank_buffers(vec![
+            vec![OwnedUpload {
+                buffer: "lora_active_mask".into(),
+                offset: 0,
+                bytes: rank0_mask.clone(),
+            }],
+            vec![
+                OwnedUpload {
+                    buffer: "lora_big_shard".into(),
+                    offset: 0,
+                    bytes: big_payload.clone(),
+                },
+                OwnedUpload {
+                    buffer: "lora_active_mask".into(),
+                    offset: 0,
+                    bytes: rank1_mask.clone(),
+                },
+            ],
+            vec![
+                OwnedUpload {
+                    buffer: "lora_big_shard".into(),
+                    offset: 1024,
+                    bytes: vec![0x5Au8; 4096],
+                },
+                OwnedUpload {
+                    buffer: "lora_active_mask".into(),
+                    offset: 0,
+                    bytes: rank2_mask.clone(),
+                },
+            ],
+        ])
+        .unwrap();
+
+    let readback = coord.read_rank0_buffer("lora_active_mask", 0, 32).unwrap();
+    assert_eq!(readback, rank0_mask);
+
+    {
+        let p1 = peer1_ctrl.state.lock().unwrap();
+        assert_eq!(p1.runtime_uploads.len(), 1);
+        assert_eq!(p1.runtime_uploads[0].len(), 2);
+        assert_eq!(p1.runtime_uploads[0][0].buffer, "lora_big_shard");
+        assert_eq!(p1.runtime_uploads[0][0].offset, 0);
+        assert_eq!(p1.runtime_uploads[0][0].bytes.len(), BIG_BYTES);
+        assert_eq!(p1.runtime_uploads[0][0].bytes, big_payload);
+        assert_eq!(p1.buffer_store["lora_active_mask"], rank1_mask);
+    }
+    {
+        let p2 = peer2_ctrl.state.lock().unwrap();
+        assert_eq!(p2.runtime_uploads.len(), 1);
+        assert_eq!(p2.buffer_store["lora_active_mask"], rank2_mask);
+        assert_eq!(
+            &p2.buffer_store["lora_big_shard"][1024..1024 + 4096],
+            &vec![0x5Au8; 4096][..]
+        );
+    }
+
+    let err = coord.upload_rank_buffers(vec![Vec::new()]).unwrap_err();
+    assert!(matches!(err, Error::Admission(AdmissionError::Invalid(_))));
+    assert!(coord.poison.is_none());
+
+    let s0 = coord.close();
+    drop(coord);
+    assert!(s0.drained && s0.error.is_none());
+    let s1 = t1.join().unwrap();
+    assert!(s1.drained && s1.error.is_none());
+    let s2 = t2.join().unwrap();
+    assert!(s2.drained && s2.error.is_none());
 }

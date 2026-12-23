@@ -431,6 +431,8 @@ pub(super) async fn start_generation(
             decode_request(protocol, &bytes, &encoding, prepare_state.max_body_bytes, count)?;
         let (response_model, locked_core_parameters) = prepare_state
             .aliases
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .resolve_request(
                 decoded.model.as_deref(),
                 decoded.core_parameters_supplied,
@@ -582,6 +584,14 @@ pub(super) async fn start_generation(
                 && let Ok(mut cache) = prepare_state.chat_prefixes.lock()
             {
                 cache.store(full_key, head_key, Arc::new(prefix));
+            }
+            if !count && !warmup_only {
+                let (overlay_digest, overlay_lease) = prepare_state
+                    .overlays
+                    .acquire_request_binding(model.config(), &first.prompt.core_parameters)
+                    .map_err(PreparationError::Failure)?;
+                first.prompt.overlay_digest = overlay_digest;
+                first.prompt.overlay_lease = overlay_lease;
             }
             let base_seed = first.prompt.sampling.seed;
             let clones: Vec<_> = (1..choices)

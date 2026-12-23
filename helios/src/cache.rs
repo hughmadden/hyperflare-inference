@@ -13,7 +13,7 @@ use std::ops::ControlFlow;
 
 use crate::Result;
 pub use flare_selene::{CheckpointId, PageId};
-pub use hash::{ConditioningEvent, PrefixHistory, PrefixKey, HASH_BLOCK_TOKENS};
+pub use hash::{ConditioningEvent, OverlayDigest, PrefixHistory, PrefixKey, HASH_BLOCK_TOKENS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SnapshotId(pub u32);

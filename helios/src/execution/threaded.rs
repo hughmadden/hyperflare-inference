@@ -7,7 +7,7 @@
 //! Coordinated CUDA ranks sharing one process address space.
 
 use super::{
-    ExecutionManifest, FrameCompletion, GraphExecutor, Upload,
+    ExecutionManifest, FrameCompletion, GraphExecutor, OwnedUpload, Upload,
     kv_migration::{KvMigrationOutcome, KvMigrationStart},
     watchdog::{
         CacheAligned, RankWedgeWatchdog, WATCHDOG_GRACE, WATCHDOG_POLL, WatchdogCallGuard,
@@ -290,6 +290,7 @@ enum DispatchEvent {
 enum LoopEvent {
     Step,
     MigrateKvPages,
+    UploadRankBuffers,
     Drain,
 }
 
@@ -387,6 +388,8 @@ struct DispatchRing {
     parked: CacheAligned<AtomicUsize>,
     migration_epoch: CacheAligned<AtomicU64>,
     migration_job: Mutex<MigrationJobSlot>,
+    upload_epoch: CacheAligned<AtomicU64>,
+    upload_jobs: Mutex<Vec<Option<Vec<OwnedUpload>>>>,
     wake_seq: CacheAligned<AtomicU64>,
     #[cfg(target_os = "linux")]
     idle_futex_seq: CacheAligned<AtomicU32>,
@@ -430,6 +433,8 @@ impl DispatchRing {
             parked: CacheAligned(AtomicUsize::new(0)),
             migration_epoch: CacheAligned(AtomicU64::new(0)),
             migration_job: Mutex::new(MigrationJobSlot::default()),
+            upload_epoch: CacheAligned(AtomicU64::new(0)),
+            upload_jobs: Mutex::new(Vec::new()),
             wake_seq: CacheAligned(AtomicU64::new(0)),
             #[cfg(target_os = "linux")]
             idle_futex_seq: CacheAligned(AtomicU32::new(0)),
@@ -684,7 +689,37 @@ impl DispatchRing {
             .clone()
     }
 
-    fn poll_loop_event(&self, next_epoch: u64, next_migration: u64) -> Option<LoopEvent> {
+    fn publish_rank_uploads(&self, peer_uploads: Vec<Vec<OwnedUpload>>) {
+        {
+            let mut slots = self
+                .upload_jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            slots.clear();
+            slots.extend(peer_uploads.into_iter().map(Some));
+        }
+        self.upload_epoch.0.fetch_add(1, Ordering::SeqCst);
+        self.wake_seq.0.fetch_add(1, Ordering::SeqCst);
+        self.wake_parked(false);
+    }
+
+    fn take_peer_uploads(&self, peer_index: usize) -> Vec<OwnedUpload> {
+        let mut slots = self
+            .upload_jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        slots
+            .get_mut(peer_index)
+            .and_then(Option::take)
+            .unwrap_or_default()
+    }
+
+    fn poll_loop_event(
+        &self,
+        next_epoch: u64,
+        next_migration: u64,
+        next_upload: u64,
+    ) -> Option<LoopEvent> {
         if self.drain.0.load(Ordering::Acquire) {
             return Some(LoopEvent::Drain);
         }
@@ -694,14 +729,26 @@ impl DispatchRing {
         if self.migration_epoch.0.load(Ordering::Acquire) >= next_migration {
             return Some(LoopEvent::MigrateKvPages);
         }
+        if self.upload_epoch.0.load(Ordering::Acquire) >= next_upload {
+            return Some(LoopEvent::UploadRankBuffers);
+        }
         None
     }
 
-    fn wait_loop_event(&self, next_epoch: u64, next_migration: u64) -> LoopEvent {
+    fn wait_loop_event(
+        &self,
+        next_epoch: u64,
+        next_migration: u64,
+        next_upload: u64,
+    ) -> LoopEvent {
         if let Some(event) = spin_wait_until(
             HANDOFF_POLL,
-            || self.poll_loop_event(next_epoch, next_migration),
-            || self.wait_seq_or_poll(|| self.poll_loop_event(next_epoch, next_migration)),
+            || self.poll_loop_event(next_epoch, next_migration, next_upload),
+            || {
+                self.wait_seq_or_poll(|| {
+                    self.poll_loop_event(next_epoch, next_migration, next_upload)
+                })
+            },
         ) {
             return event;
         }
@@ -714,6 +761,9 @@ impl DispatchRing {
             }
             if self.migration_epoch.0.load(Ordering::SeqCst) >= next_migration {
                 return Some(LoopEvent::MigrateKvPages);
+            }
+            if self.upload_epoch.0.load(Ordering::SeqCst) >= next_upload {
+                return Some(LoopEvent::UploadRankBuffers);
             }
             None
         })
@@ -949,6 +999,7 @@ enum Reply {
     Started(Result<()>),
     Complete(FrameCompletion),
     MigratedKv(KvMigrationOutcome),
+    UploadedRankBuffers(Result<()>),
     Drained,
 }
 struct Peer {
@@ -1072,6 +1123,12 @@ trait ThreadedRankEngine {
     fn migration_in_flight(&self) -> bool {
         false
     }
+    fn upload_buffers(&mut self, _uploads: &[Upload<'_>]) -> Result<()> {
+        Ok(())
+    }
+    fn read_buffer(&mut self, _buffer: &str, _offset: usize, _nbytes: usize) -> Result<Vec<u8>> {
+        Err(invalid("rank engine does not support buffer readback"))
+    }
     fn close(&mut self) -> Shutdown;
     fn abandon(&mut self, error: Error) -> Shutdown;
 }
@@ -1171,6 +1228,12 @@ impl ThreadedRankEngine for GraphExecutor {
     }
     fn migration_in_flight(&self) -> bool {
         GraphExecutor::migration_in_flight(self)
+    }
+    fn upload_buffers(&mut self, uploads: &[Upload<'_>]) -> Result<()> {
+        GraphExecutor::upload_buffers(self, uploads)
+    }
+    fn read_buffer(&mut self, buffer: &str, offset: usize, nbytes: usize) -> Result<Vec<u8>> {
+        GraphExecutor::read_buffer(self, buffer, offset, nbytes)
     }
     fn close(&mut self) -> Shutdown {
         GraphExecutor::close(self)
@@ -1492,6 +1555,23 @@ impl ThreadedExecutor {
         self.0.local.synchronize_idle()
     }
     #[inline]
+    pub(crate) fn world_size(&self) -> usize {
+        self.0.world_size()
+    }
+    #[inline]
+    pub(crate) fn upload_rank_buffers(&mut self, per_rank: Vec<Vec<OwnedUpload>>) -> Result<()> {
+        self.0.upload_rank_buffers(per_rank)
+    }
+    #[inline]
+    pub(crate) fn read_rank0_buffer(
+        &mut self,
+        buffer: &str,
+        offset: usize,
+        nbytes: usize,
+    ) -> Result<Vec<u8>> {
+        self.0.read_rank0_buffer(buffer, offset, nbytes)
+    }
+    #[inline]
     pub fn close(&mut self) -> Shutdown {
         self.0.close()
     }
@@ -1507,6 +1587,155 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
     }
     fn outstanding(&self) -> usize {
         self.pending.len()
+    }
+    fn world_size(&self) -> usize {
+        self.peers.len() + 1
+    }
+    /// Upload distinct persistent buffer slices to rank zero and every peer thread in parallel
+    /// while no frames or KV migrations are in flight.
+    fn upload_rank_buffers(&mut self, mut per_rank: Vec<Vec<OwnedUpload>>) -> Result<()> {
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if self.shutdown.is_some() {
+            return Err(invalid("rank executor is closed"));
+        }
+        if self.ring.peer_exited() {
+            let error = Self::surface_peer_error(&self.peers);
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
+        let world_size = self.world_size();
+        if per_rank.len() != world_size {
+            return Err(Error::admission(
+                crate::AdmissionError::Invalid,
+                format!(
+                    "rank buffer upload expected {world_size} rank payloads, got {}",
+                    per_rank.len()
+                ),
+            ));
+        }
+        if !self.pending.is_empty() || self.local.outstanding() != 0 || self.migration.is_some() {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "cannot upload rank buffers while frames or KV migrations are outstanding",
+            ));
+        }
+        let manifest = self.local.manifest();
+        for (rank_idx, uploads) in per_rank.iter().enumerate() {
+            for upload in uploads {
+                let descriptor = manifest.buffer(&upload.buffer).map_err(|_| {
+                    Error::admission(
+                        crate::AdmissionError::Invalid,
+                        format!(
+                            "rank {rank_idx} buffer upload references unknown buffer {:?}",
+                            upload.buffer
+                        ),
+                    )
+                })?;
+                let align = descriptor.dtype.size();
+                if !upload.offset.is_multiple_of(align)
+                    || !upload.bytes.len().is_multiple_of(align)
+                {
+                    return Err(Error::admission(
+                        crate::AdmissionError::Invalid,
+                        format!(
+                            "rank {rank_idx} buffer upload to {:?} is not aligned to dtype size {align}",
+                            upload.buffer
+                        ),
+                    ));
+                }
+                if upload
+                    .offset
+                    .checked_add(upload.bytes.len())
+                    .is_none_or(|end| end > descriptor.nbytes)
+                {
+                    return Err(Error::admission(
+                        crate::AdmissionError::Invalid,
+                        format!(
+                            "rank {rank_idx} buffer upload to {:?} exceeds buffer extent {}",
+                            upload.buffer, descriptor.nbytes
+                        ),
+                    ));
+                }
+            }
+        }
+        let _wd_guard = WatchdogCallGuard::enter(&self.watchdog_state, false);
+        let rank0_uploads = per_rank.remove(0);
+        // Dispatch to peer threads before starting local rank 0 so all ranks upload in parallel.
+        self.ring.publish_rank_uploads(per_rank);
+        let borrowed: Vec<Upload<'_>> = rank0_uploads
+            .iter()
+            .map(|upload| Upload {
+                buffer: &upload.buffer,
+                offset: upload.offset,
+                bytes: &upload.bytes,
+            })
+            .collect();
+        let local_result = self.local.upload_buffers(&borrowed);
+        let deadline = Instant::now() + self.timeout;
+        let mut fatal_error: Option<Error> = None;
+        let mut recoverable_error: Option<Error> = None;
+        let mut record_err = |err: Error| match err {
+            err @ Error::Admission(_) => {
+                recoverable_error.get_or_insert(err);
+            }
+            err => {
+                fatal_error.get_or_insert(err);
+            }
+        };
+        if let Err(err) = local_result {
+            record_err(err);
+        }
+        for (index, peer) in self.peers.iter().enumerate() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match receive(&peer.receiver, Some(remaining)) {
+                Ok(Ok(Reply::UploadedRankBuffers(Ok(())))) => {}
+                Ok(Ok(Reply::UploadedRankBuffers(Err(err)))) => record_err(err),
+                Ok(Ok(_)) => {
+                    record_err(invalid(format!(
+                        "rank {} returned unexpected reply to buffer upload",
+                        index + 1
+                    )));
+                }
+                Ok(Err(err)) => record_err(err),
+                Err(_) => {
+                    record_err(invalid(format!(
+                        "rank {} buffer upload response deadline expired",
+                        index + 1
+                    )));
+                }
+            }
+        }
+        if let Some(err) = fatal_error {
+            self.poison = Some(err.clone());
+            return Err(err);
+        }
+        if let Some(err) = recoverable_error {
+            return Err(err);
+        }
+        self.watchdog_state.record_progress();
+        Ok(())
+    }
+    fn read_rank0_buffer(
+        &mut self,
+        buffer: &str,
+        offset: usize,
+        nbytes: usize,
+    ) -> Result<Vec<u8>> {
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if self.shutdown.is_some() {
+            return Err(invalid("rank executor is closed"));
+        }
+        if !self.pending.is_empty() || self.local.outstanding() != 0 || self.migration.is_some() {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "cannot read rank-0 buffer while frames or KV migrations are outstanding",
+            ));
+        }
+        self.local.read_buffer(buffer, offset, nbytes)
     }
     #[cfg(test)]
     fn can_submit(&self, grammar: bool) -> bool {
@@ -2311,11 +2540,12 @@ fn rank_loop<E: ThreadedRankEngine>(
     // Serving phase: lock-free Prepare -> Ready -> Commit/Cancel step dispatch over DispatchRing.
     let mut next_epoch = 1u64;
     let mut next_migration = 1u64;
+    let mut next_upload = 1u64;
     loop {
         let event = if executor.outstanding() == 0 && !executor.migration_in_flight() {
-            Some(ring.wait_loop_event(next_epoch, next_migration))
+            Some(ring.wait_loop_event(next_epoch, next_migration, next_upload))
         } else {
-            ring.poll_loop_event(next_epoch, next_migration)
+            ring.poll_loop_event(next_epoch, next_migration, next_upload)
         };
         match event {
             Some(LoopEvent::Step) => {
@@ -2402,6 +2632,29 @@ fn rank_loop<E: ThreadedRankEngine>(
                     Err(error) => {
                         send(Reply::MigratedKv(KvMigrationOutcome::err(error, true)))?;
                     }
+                }
+            }
+            Some(LoopEvent::UploadRankBuffers) => {
+                let owned = ring.take_peer_uploads(peer_index);
+                next_upload += 1;
+                if executor.outstanding() != 0 || executor.migration_in_flight() {
+                    return Err(invalid(
+                        "rank buffer upload arrived with outstanding frames or KV migration",
+                    ));
+                }
+                let uploads: Vec<Upload<'_>> = owned
+                    .iter()
+                    .map(|upload| Upload {
+                        buffer: &upload.buffer,
+                        offset: upload.offset,
+                        bytes: &upload.bytes,
+                    })
+                    .collect();
+                let result = executor.upload_buffers(&uploads);
+                let fatal = matches!(result, Err(Error::Execution(_)));
+                send(Reply::UploadedRankBuffers(result.clone()))?;
+                if fatal {
+                    return result;
                 }
             }
             Some(LoopEvent::Drain) => {
@@ -4800,7 +5053,7 @@ mod tests {
                 let migration = state.peer_migration[p];
                 match state.peer_phase[p] {
                     ModelPeerPhase::WaitingStep => {
-                        match ring_ro.poll_loop_event(epoch, migration) {
+                        match ring_ro.poll_loop_event(epoch, migration, 1) {
                             Some(LoopEvent::Step) => {
                                 // 2. PeerObserveStep
                                 let mut after = state.clone();
@@ -4823,7 +5076,7 @@ mod tests {
                                 after.peer_phase[p] = ModelPeerPhase::Draining;
                                 emit(after, [13, p, epoch as usize]);
                             }
-                            None => {}
+                            Some(LoopEvent::UploadRankBuffers) | None => {}
                         }
                     }
                     ModelPeerPhase::ReadingPrepare => {
@@ -5597,7 +5850,7 @@ mod tests {
                 let mut next_epoch = 1u64;
                 let mut next_migration = 1u64;
                 loop {
-                    match peer_ring.wait_loop_event(next_epoch, next_migration) {
+                    match peer_ring.wait_loop_event(next_epoch, next_migration, 1) {
                         LoopEvent::Step => {
                             let (fence, checksum) = {
                                 // SAFETY: `prepare_epoch >= next_epoch` synchronizes with `prepare_step`.
@@ -5623,6 +5876,7 @@ mod tests {
                             tx.send(("migrate", job.pairs.len() as u64)).unwrap();
                             next_migration += 1;
                         }
+                        LoopEvent::UploadRankBuffers => unreachable!(),
                         LoopEvent::Drain => {
                             tx.send(("drain", next_epoch - 1)).unwrap();
                             break;
@@ -5698,7 +5952,7 @@ mod tests {
             workers.push(thread::spawn(move || {
                 let mut next_epoch = 1u64;
                 loop {
-                    match peer_ring.wait_loop_event(next_epoch, 1) {
+                    match peer_ring.wait_loop_event(next_epoch, 1, 1) {
                         LoopEvent::Step => {
                             let (fence, graph, sum_prepare) = {
                                 let slot = unsafe { peer_ring.slot(next_epoch) };
@@ -5751,7 +6005,7 @@ mod tests {
                                 DecisionEvent::Drain => break,
                             }
                         }
-                        LoopEvent::MigrateKvPages => unreachable!(),
+                        LoopEvent::MigrateKvPages | LoopEvent::UploadRankBuffers => unreachable!(),
                         LoopEvent::Drain => break,
                     }
                 }
