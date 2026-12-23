@@ -7,6 +7,7 @@
 //! Host- or graph-produced n-gram requests and asynchronous compact-row delivery.
 
 mod cache;
+pub(crate) mod overlay;
 #[cfg(unix)]
 mod prepared;
 mod reader;
@@ -14,6 +15,11 @@ mod reader;
 mod shared_resident;
 #[cfg(target_os = "linux")]
 pub(crate) use shared_resident::SharedResident;
+#[cfg_attr(not(feature = "server"), allow(unused_imports))]
+pub(crate) use overlay::{
+    EngramHeadRemap, EngramOverlayHandle, EngramOverlayState, EngramRowFormat, EngramRowKey,
+    EngramTableLayout, decode_engram_overlay_state, encode_engram_overlay_state,
+};
 use crate::{
     Error, Result,
     cuda::{Event, PinnedHost, Stream},
@@ -841,6 +847,9 @@ pub(crate) struct Table {
     pub(crate) event: String,
     pub(crate) request: Option<String>,
     pub(crate) prefetch: Option<(String, usize)>,
+    /// Logical & rank-local head/row layout used by CPU shadow/delta Engram overlays
+    /// (`total_heads`, `total_rows`, strided LCM `global_heads`, and `HAS_REMAP` offsets).
+    pub(crate) overlay_layout: Option<EngramTableLayout>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1785,6 +1794,17 @@ fn ranges_overlap(a_start: usize, a_len: usize, b_start: usize, b_len: usize) ->
     a_start < b_end && b_start < a_end
 }
 
+#[derive(Clone, Copy)]
+struct OverlayContext<'a> {
+    handle: &'a EngramOverlayHandle,
+    layer_idx: u16,
+    heads: usize,
+    per_rank: bool,
+    world_size: usize,
+    head_remaps: &'a [EngramHeadRemap],
+    format: Option<EngramRowFormat>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn gather_and_deliver_ptrs_checked(
     reader: &mut reader::Reader,
@@ -1793,9 +1813,11 @@ fn gather_and_deliver_ptrs_checked(
     staging_output: &mut [u8],
     targets: &[HostTargetPtrs],
     retired: &[&AtomicBool],
+    lane: usize,
     sequence: u64,
     stop: &AtomicBool,
     direct_host_used: &mut bool,
+    overlay: Option<OverlayContext<'_>>,
 ) -> Result<bool> {
     let weights_bytes = ids
         .len()
@@ -1876,6 +1898,26 @@ fn gather_and_deliver_ptrs_checked(
             .unwrap_or_else(|_| Err("Engram reader panicked".into()));
             return match gather_result {
                 Ok(pending) => {
+                    if let Some(ctx) = overlay
+                        && let Some(format) = ctx.format
+                        && let Some((state, step_mask)) = ctx.handle.load_for_step(sequence)
+                    {
+                        overlay::apply_overlay_to_split(
+                            &state,
+                            step_mask.as_deref(),
+                            format,
+                            ctx.layer_idx,
+                            ctx.heads,
+                            ctx.per_rank,
+                            ctx.world_size,
+                            lane,
+                            ctx.head_remaps,
+                            planes,
+                            ids,
+                            out_weights,
+                            out_scales.as_deref_mut(),
+                        );
+                    }
                     std::sync::atomic::fence(Ordering::Release);
                     Ok(pending)
                 }
@@ -1892,6 +1934,25 @@ fn gather_and_deliver_ptrs_checked(
         *direct_host_used = false;
     }
     let pending = reader.gather_into_output_with_sequence(planes, ids, staging_output, sequence)?;
+    if let Some(ctx) = overlay
+        && let Some(format) = ctx.format
+        && let Some((state, step_mask)) = ctx.handle.load_for_step(sequence)
+    {
+        overlay::apply_overlay_to_staging(
+            &state,
+            step_mask.as_deref(),
+            format,
+            ctx.layer_idx,
+            ctx.heads,
+            ctx.per_rank,
+            ctx.world_size,
+            lane,
+            ctx.head_remaps,
+            planes,
+            ids,
+            staging_output,
+        );
+    }
     deliver_to_host_targets_ptrs_checked(
         targets,
         retired,
@@ -1915,6 +1976,7 @@ fn gather_and_deliver(
     sequence: u64,
     stop: &AtomicBool,
     direct_host_used: &mut bool,
+    overlay: Option<OverlayContext<'_>>,
 ) -> Result<bool> {
     let Some((targets, _guard)) = registry.begin_delivery(lane) else {
         return gather_and_deliver_ptrs_checked(
@@ -1924,9 +1986,11 @@ fn gather_and_deliver(
             staging_output,
             &[],
             &[],
+            lane,
             sequence,
             stop,
             direct_host_used,
+            overlay,
         );
     };
     match targets.as_slice() {
@@ -1937,9 +2001,11 @@ fn gather_and_deliver(
             staging_output,
             &[single.ptrs()],
             &[single.retired.as_ref()],
+            lane,
             sequence,
             stop,
             direct_host_used,
+            overlay,
         ),
         many => {
             let ptrs: Vec<HostTargetPtrs> = many.iter().map(HostTarget::ptrs).collect();
@@ -1951,14 +2017,17 @@ fn gather_and_deliver(
                 staging_output,
                 &ptrs,
                 &retired,
+                lane,
                 sequence,
                 stop,
                 direct_host_used,
+                overlay,
             )
         }
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn gather_and_deliver_batch_ptrs_checked(
     reader: &mut reader::Reader,
@@ -1971,6 +2040,37 @@ fn gather_and_deliver_batch_ptrs_checked(
     stop: &AtomicBool,
     direct_host: bool,
     direct_host_used: &mut [bool],
+) -> Result<bool> {
+    gather_and_deliver_batch_ptrs_checked_with_overlay(
+        reader,
+        planes,
+        lane_ids,
+        staging_outputs,
+        lane_targets,
+        lane_retired,
+        &[],
+        sequence,
+        stop,
+        direct_host,
+        direct_host_used,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gather_and_deliver_batch_ptrs_checked_with_overlay(
+    reader: &mut reader::Reader,
+    planes: &Planes,
+    lane_ids: &[&[i64]],
+    staging_outputs: &mut [&mut [u8]],
+    lane_targets: &[&[HostTargetPtrs]],
+    lane_retired: &[&[&AtomicBool]],
+    job_lanes: &[usize],
+    sequence: u64,
+    stop: &AtomicBool,
+    direct_host: bool,
+    direct_host_used: &mut [bool],
+    overlay: Option<OverlayContext<'_>>,
 ) -> Result<bool> {
     let count = lane_ids.len();
     if count == 0
@@ -2100,6 +2200,30 @@ fn gather_and_deliver_batch_ptrs_checked(
 
     match gather_result {
         Ok(pending) => {
+            if let Some(ctx) = overlay
+                && let Some(format) = ctx.format
+                && let Some((state, step_mask)) = ctx.handle.load_for_step(sequence)
+            {
+                for k in 0..count {
+                    let lane = job_lanes.get(k).copied().unwrap_or(k);
+                    let out = &mut lane_outputs[k];
+                    overlay::apply_overlay_to_split(
+                        &state,
+                        step_mask.as_deref(),
+                        format,
+                        ctx.layer_idx,
+                        ctx.heads,
+                        ctx.per_rank,
+                        ctx.world_size,
+                        lane,
+                        ctx.head_remaps,
+                        planes,
+                        lane_ids[k],
+                        out.weights,
+                        out.scales.as_deref_mut(),
+                    );
+                }
+            }
             drop(lane_outputs);
             if any_direct {
                 std::sync::atomic::fence(Ordering::Release);
@@ -2147,22 +2271,25 @@ fn gather_and_deliver_batch(
     sequence: u64,
     stop: &AtomicBool,
     direct_host_used: &mut [bool],
+    overlay: Option<OverlayContext<'_>>,
 ) -> Result<bool> {
     let count = job_lanes.len();
     let Some((per_lane, _guard)) = registry.begin_delivery_lanes(job_lanes) else {
         let empty_targets = vec![&[][..]; count];
         let empty_retired = vec![&[][..]; count];
-        return gather_and_deliver_batch_ptrs_checked(
+        return gather_and_deliver_batch_ptrs_checked_with_overlay(
             reader,
             planes,
             lane_ids,
             staging_outputs,
             &empty_targets,
             &empty_retired,
+            job_lanes,
             sequence,
             stop,
             true,
             direct_host_used,
+            overlay,
         );
     };
     let ptrs_owned: Vec<Vec<HostTargetPtrs>> = per_lane
@@ -2175,17 +2302,19 @@ fn gather_and_deliver_batch(
         .collect();
     let ptr_slices: Vec<&[HostTargetPtrs]> = ptrs_owned.iter().map(Vec::as_slice).collect();
     let retired_slices: Vec<&[&AtomicBool]> = retired_owned.iter().map(Vec::as_slice).collect();
-    gather_and_deliver_batch_ptrs_checked(
+    gather_and_deliver_batch_ptrs_checked_with_overlay(
         reader,
         planes,
         lane_ids,
         staging_outputs,
         &ptr_slices,
         &retired_slices,
+        job_lanes,
         sequence,
         stop,
         true,
         direct_host_used,
+        overlay,
     )
 }
 
@@ -2229,6 +2358,7 @@ fn serve<S: StagingSlot>(
     stop: &AtomicBool,
     ids_buf: &mut Vec<i64>,
     job: Job,
+    overlay: Option<OverlayContext<'_>>,
 ) {
     let buffers = &buffers[job.frame];
     let rows = job.requests.rows();
@@ -2251,6 +2381,7 @@ fn serve<S: StagingSlot>(
             job.sequence,
             stop,
             &mut direct_host_used,
+            overlay,
         )
     }))
     .unwrap_or_else(|_| Err("Engram reader panicked".into()));
@@ -2276,6 +2407,7 @@ fn serve<S: StagingSlot>(
 }
 
 /// Production per-rank RAM worker loop shared with unit tests.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn run_per_rank_worker<S: StagingSlot>(
     reader: &mut reader::Reader,
@@ -2286,6 +2418,23 @@ fn run_per_rank_worker<S: StagingSlot>(
     max_rows: usize,
     stop: &AtomicBool,
     receiver: &mpsc::Receiver<Job>,
+) {
+    run_per_rank_worker_with_overlay(
+        reader, planes, buffers, targets, row_bytes, max_rows, stop, receiver, None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_per_rank_worker_with_overlay<S: StagingSlot>(
+    reader: &mut reader::Reader,
+    planes: &Planes,
+    buffers: &[S; STAGING_FRAMES],
+    targets: &HostTargets,
+    row_bytes: usize,
+    max_rows: usize,
+    stop: &AtomicBool,
+    receiver: &mpsc::Receiver<Job>,
+    overlay: Option<OverlayContext<'_>>,
 ) {
     let mut ids_buf: Vec<i64> = Vec::with_capacity(max_rows);
     while let Ok(job) = receiver.recv() {
@@ -2298,11 +2447,13 @@ fn run_per_rank_worker<S: StagingSlot>(
             stop,
             &mut ids_buf,
             job,
+            overlay,
         );
     }
 }
 
 /// Production single-lane and coalesced multi-lane worker loop shared with unit tests.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn run_multi_lane_worker<S: StagingSlot>(
     reader: &mut reader::Reader,
@@ -2316,6 +2467,37 @@ fn run_multi_lane_worker<S: StagingSlot>(
     row_bytes: usize,
     stop: &AtomicBool,
     receiver: &mpsc::Receiver<Job>,
+) {
+    run_multi_lane_worker_with_overlay(
+        reader,
+        planes,
+        all_buffers,
+        targets,
+        lanes,
+        prefetch_cap,
+        max_rows,
+        decode_max_rows,
+        row_bytes,
+        stop,
+        receiver,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_multi_lane_worker_with_overlay<S: StagingSlot>(
+    reader: &mut reader::Reader,
+    planes: &Planes,
+    all_buffers: &[Arc<[S; STAGING_FRAMES]>],
+    targets: &HostTargets,
+    lanes: usize,
+    prefetch_cap: usize,
+    max_rows: usize,
+    decode_max_rows: usize,
+    row_bytes: usize,
+    stop: &AtomicBool,
+    receiver: &mpsc::Receiver<Job>,
+    overlay: Option<OverlayContext<'_>>,
 ) {
     let mut held: Vec<Job> = Vec::with_capacity(STAGING_FRAMES * lanes);
     let mut warm = WarmAccumulator::new(lanes, prefetch_cap);
@@ -2498,6 +2680,7 @@ fn run_multi_lane_worker<S: StagingSlot>(
                             target_seq,
                             stop,
                             &mut batch_direct_used,
+                            overlay,
                         )
                     }))
                     .unwrap_or_else(|_| Err("Engram reader panicked".into()))
@@ -2664,6 +2847,7 @@ fn run_multi_lane_worker<S: StagingSlot>(
                         job.sequence,
                         stop,
                         &mut direct_host_used,
+                        overlay,
                     )
                 }))
                 .unwrap_or_else(|_| Err("Engram reader panicked".into()));
@@ -2805,6 +2989,8 @@ pub(crate) struct Shared {
     max_tokens: usize,
     stats: Arc<Stats>,
     storage_scope: String,
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    overlay: Arc<EngramOverlayHandle>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2958,6 +3144,7 @@ impl Shared {
             max_tokens: 4096,
             stats: Arc::new(Stats::default()),
             storage_scope: String::new(),
+            overlay: Arc::new(EngramOverlayHandle::new()),
         })
     }
 
@@ -3281,6 +3468,7 @@ impl Shared {
         }
         let storage_scope = storage_scope_for_readers(&index.tables, &readers, prefetch);
         let stream = Stream::open(context, device)?;
+        let overlay = Arc::new(EngramOverlayHandle::new());
         let mut layers = Vec::new();
         let mut next_pin_cpu = pin_cpu_base;
         let min_layer = index.tables.iter().map(|t| t.layer).min().unwrap_or(0);
@@ -3310,6 +3498,20 @@ impl Shared {
             }
             let planes = table.planes.clone();
             let row_bytes = planes.row_bytes();
+            let row_format = EngramRowFormat::from_planes(&planes);
+            let layer_idx = table.layer as u16;
+            let table_heads = table.heads;
+            let overlay_world_size = table
+                .overlay_layout
+                .as_ref()
+                .map_or(ranks.max(1), |layout| layout.world_size.max(1));
+            let overlay_head_remaps: Arc<[EngramHeadRemap]> = table
+                .overlay_layout
+                .as_ref()
+                .map_or_else(
+                    || Arc::from(Vec::new()),
+                    |layout| Arc::from(layout.head_remaps.as_slice()),
+                );
             let cancelled = Arc::new(AtomicBool::new(false));
             let host_targets = Arc::new(HostTargets::new(ranks, per_rank));
             let mut senders = Vec::with_capacity(lanes);
@@ -3332,6 +3534,8 @@ impl Shared {
                     let targets = host_targets.clone();
                     let stop = cancelled.clone();
                     let lane_planes = planes.clone();
+                    let lane_overlay = Arc::clone(&overlay);
+                    let lane_head_remaps = Arc::clone(&overlay_head_remaps);
                     let mut lane_reader =
                         reader::Reader::resident(ram_weights.clone(), ram_scales.clone(), stats.clone())
                             .with_gather_threads(gather_threads)
@@ -3347,7 +3551,16 @@ impl Shared {
                             if let Some(cpu) = pin_cpu {
                                 crate::os::pin_current_thread(cpu);
                             }
-                            run_per_rank_worker(
+                            let ctx = OverlayContext {
+                                handle: &lane_overlay,
+                                layer_idx,
+                                heads: table_heads,
+                                per_rank,
+                                world_size: overlay_world_size,
+                                head_remaps: &lane_head_remaps,
+                                format: row_format,
+                            };
+                            run_per_rank_worker_with_overlay(
                                 &mut lane_reader,
                                 &lane_planes,
                                 &buffers,
@@ -3356,6 +3569,7 @@ impl Shared {
                                 max_rows,
                                 &stop,
                                 &receiver,
+                                Some(ctx),
                             );
                         })
                         .map_err(|e| format!("start Engram reader: {e}"))?;
@@ -3367,6 +3581,8 @@ impl Shared {
                 let all_buffers = staging.clone();
                 let targets = host_targets.clone();
                 let stop = cancelled.clone();
+                let worker_overlay = Arc::clone(&overlay);
+                let worker_head_remaps = Arc::clone(&overlay_head_remaps);
                 let pin_cpu = next_pin_cpu.map(|cpu| {
                     next_pin_cpu = Some(cpu + 1);
                     cpu
@@ -3379,7 +3595,16 @@ impl Shared {
                         if let Some(cpu) = pin_cpu {
                             crate::os::pin_current_thread(cpu);
                         }
-                        run_multi_lane_worker(
+                        let ctx = OverlayContext {
+                            handle: &worker_overlay,
+                            layer_idx,
+                            heads: table_heads,
+                            per_rank,
+                            world_size: overlay_world_size,
+                            head_remaps: &worker_head_remaps,
+                            format: row_format,
+                        };
+                        run_multi_lane_worker_with_overlay(
                             &mut reader,
                             &planes,
                             &all_buffers,
@@ -3391,6 +3616,7 @@ impl Shared {
                             row_bytes,
                             &stop,
                             &receiver,
+                            Some(ctx),
                         );
                     })
                     .map_err(|e| format!("start Engram reader: {e}"))?;
@@ -3419,12 +3645,22 @@ impl Shared {
             max_tokens,
             stats,
             storage_scope,
+            overlay,
         }))
     }
 
     #[cfg(feature = "server")]
     pub(crate) fn stats(&self) -> Arc<Stats> {
         self.stats.clone()
+    }
+
+    pub(crate) fn overlay(&self) -> Arc<EngramOverlayHandle> {
+        Arc::clone(&self.overlay)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn ranks(&self) -> usize {
+        self.ranks
     }
 
     pub(crate) fn cache_bytes(&self) -> u64 {
@@ -3954,6 +4190,7 @@ mod tests {
             heads: 4, per_rank: false, weights: "weights".into(), scales: Some("scales".into()),
             hashes: "hashes".into(), event: "ready".into(), request: None,
             prefetch: None,
+            overlay_layout: None,
         };
         let index = Index { tables: vec![table.clone(), table] };
         assert_eq!(staging_bytes(&index, 128, 3).unwrap(), 2 * 2 * (128 * 4 * (64 + 8) + 4));
@@ -3970,6 +4207,7 @@ mod tests {
             heads: 8, per_rank: true, weights: "weights".into(), scales: Some("scales".into()),
             hashes: "hashes".into(), event: "ready".into(), request: Some("requests".into()),
             prefetch: None,
+            overlay_layout: None,
         };
         let legacy = Table { heads: 24, per_rank: false, ..compact.clone() };
         let compact_bytes = staging_bytes(&Index { tables: vec![compact] }, 16384, 3).unwrap();
@@ -6005,6 +6243,7 @@ mod tests {
                     event: format!("e{i}"),
                     request: None,
                     prefetch: Some((format!("p{i}"), 128)),
+                    overlay_layout: None,
                 })
                 .collect(),
         };
@@ -6559,6 +6798,7 @@ mod tests {
                     event: format!("e{i}"),
                     request: None,
                     prefetch: None,
+                    overlay_layout: None,
                 })
                 .collect(),
         };
@@ -6774,6 +7014,7 @@ mod tests {
                     event: "e0".into(),
                     request: None,
                     prefetch: None,
+                    overlay_layout: None,
                 },
                 Table {
                     layer: 1,
@@ -6787,6 +7028,7 @@ mod tests {
                     event: "e1".into(),
                     request: None,
                     prefetch: None,
+                    overlay_layout: None,
                 },
             ],
         };
@@ -6946,6 +7188,7 @@ mod tests {
             event: format!("e{layer}"),
             request: None,
             prefetch: None,
+            overlay_layout: None,
         };
         let group = (
             Index {
@@ -7223,6 +7466,7 @@ mod tests {
             event: "e".into(),
             request: None,
             prefetch: prefetch.map(|(name, cap)| (name.into(), cap)),
+            overlay_layout: None,
         };
 
         // All-RAM (whether loaded as RAM or promoted from hybrid with resident_scales=true)
@@ -7727,6 +7971,7 @@ mod tests {
             event: format!("e-{label}"),
             request: None,
             prefetch: None,
+            overlay_layout: None,
         };
         let index = Index {
             tables: vec![
@@ -7800,5 +8045,425 @@ mod tests {
             .gather(&planes1, &ids, &mut out1)
             .unwrap();
         assert_eq!(out1, expected1);
+    }
+
+    #[test]
+    fn per_rank_worker_engram_overlay_mxfp8_delta_provenance_and_zero_ulp_parity() {
+        // 2-plane MXFP8 table (`weights: 64 bytes` = 2 blocks of 32 FP8, `scales: 2 bytes` UE8M0)
+        // with 2 heads per rank on rank 1 (`head_base = 2`).
+        let head_dim = 64usize;
+        let w_row = head_dim;
+        let s_row = head_dim / 32;
+        let rows = 8usize;
+        let mut weights_table = vec![0u8; rows * w_row];
+        let mut scales_table = vec![0u8; rows * s_row];
+        for r in 0..rows {
+            let base_vals = vec![(r as f32 + 1.0) * 0.5; head_dim];
+            overlay::encode_mxfp8_row(
+                &base_vals,
+                &mut weights_table[r * w_row..(r + 1) * w_row],
+                &mut scales_table[r * s_row..(r + 1) * s_row],
+            );
+        }
+        let orig_weights_table = weights_table.clone();
+        let orig_scales_table = scales_table.clone();
+
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-overlay-mxfp8-{}.bin",
+            std::process::id()
+        ));
+        let _cleanup = TempFile(path.clone());
+        let mut file_bytes = Vec::with_capacity(weights_table.len() + scales_table.len());
+        file_bytes.extend_from_slice(&weights_table);
+        file_bytes.extend_from_slice(&scales_table);
+        std::fs::write(&path, &file_bytes).unwrap();
+        let files = [Arc::new(crate::os::direct_file(&path, false).unwrap())];
+        let planes = Planes::two(
+            Plane::single(0, 0, weights_table.len(), w_row),
+            Plane::single(0, weights_table.len() as u64, scales_table.len(), s_row),
+        );
+        let mut reader = reader::Reader::from_files(
+            &files,
+            &planes,
+            true,
+            0,
+            8,
+            Arc::default(),
+            1,
+            false,
+        )
+        .unwrap();
+
+        let handle = Arc::new(EngramOverlayHandle::new());
+        let ctx = OverlayContext {
+            handle: &handle,
+            format: EngramRowFormat::from_planes(&planes),
+            layer_idx: 1,
+            heads: 2,
+            per_rank: true,
+            world_size: 2,
+            head_remaps: &[],
+        };
+        let row_bytes = planes.row_bytes();
+        // 3 tokens x 2 heads = 6 ids. Token 0 trusted, Token 1 untrusted, Token 2 trusted.
+        // Rank lane 1 with world_size = 2 => strided LCM global heads = (1, 3).
+        // 2-plane staging layout is planar: `[all N weight rows][all N scale rows]`.
+        let ids = vec![1i64, 2, 3, 4, 5, 6];
+        let weights_total = ids.len() * w_row;
+        let mut expected_baseline = vec![0u8; ids.len() * row_bytes];
+        for (i, &id) in ids.iter().enumerate() {
+            let r = id as usize;
+            expected_baseline[i * w_row..(i + 1) * w_row]
+                .copy_from_slice(&orig_weights_table[r * w_row..(r + 1) * w_row]);
+            expected_baseline[weights_total + i * s_row..weights_total + (i + 1) * s_row]
+                .copy_from_slice(&orig_scales_table[r * s_row..(r + 1) * s_row]);
+        }
+
+        // Phase 1: overlay inactive (None) -> exact 0-ULP byte-for-byte identity.
+        let mut f0 = vec![0u8; ids.len() * row_bytes];
+        let mut f1 = vec![0u8; ids.len() * row_bytes];
+        {
+            let buffers = [TestStaging::new(&mut f0), TestStaging::new(&mut f1)];
+            let targets = HostTargets::new(2, true);
+            let stop = AtomicBool::new(false);
+            let (tx, rx) = mpsc::sync_channel::<Job>(STAGING_FRAMES);
+            tx.send(Job {
+                lane: 1,
+                frame: 0,
+                generation: 1,
+                sequence: 10,
+                requests: Requests::Host(ids.clone()),
+            })
+            .unwrap();
+            drop(tx);
+            run_per_rank_worker_with_overlay(
+                &mut reader,
+                &planes,
+                &buffers,
+                &targets,
+                row_bytes,
+                8,
+                &stop,
+                &rx,
+                Some(ctx),
+            );
+            assert_eq!(buffers[0].ready.load(Ordering::Acquire), 1);
+            assert!(buffers[0].error.lock().unwrap().is_none());
+        }
+        assert_eq!(f0, expected_baseline, "inactive overlay must be 0-ULP identical");
+
+        // Phase 2: activate delta + untrusted_scale + targeted dampen + marker.
+        let mut deltas = std::collections::HashMap::new();
+        // Token 0, local head 0 (strided global head 1, row 1): trusted delta +1.0
+        deltas.insert(
+            EngramRowKey {
+                layer_idx: 1,
+                head_idx: 1,
+                row_index: 1,
+            },
+            vec![1.0f32; head_dim],
+        );
+        // Token 1, local head 0 (strided global head 1, row 3): untrusted delta +2.0
+        deltas.insert(
+            EngramRowKey {
+                layer_idx: 1,
+                head_idx: 1,
+                row_index: 3,
+            },
+            vec![2.0f32; head_dim],
+        );
+        let mut untrusted_dampen = std::collections::HashMap::new();
+        // Token 1, local head 1 (strided global head 3, row 4): targeted scale 0.0 (suppress)
+        untrusted_dampen.insert(
+            EngramRowKey {
+                layer_idx: 1,
+                head_idx: 3,
+                row_index: 4,
+            },
+            0.0f32,
+        );
+        handle.set(Some(Arc::new(EngramOverlayState::new(
+            deltas,
+            0.5,
+            untrusted_dampen,
+            Some(vec![0.25f32; head_dim]),
+            std::collections::HashMap::new(),
+            [0x11; 32],
+        ))));
+        handle.register_step_mask(11, Arc::from([false, true, false]));
+
+        let mut f_active = vec![0u8; ids.len() * row_bytes];
+        let mut f_unused = vec![0u8; ids.len() * row_bytes];
+        {
+            let buffers = [
+                TestStaging::new(&mut f_active),
+                TestStaging::new(&mut f_unused),
+            ];
+            let targets = HostTargets::new(2, true);
+            let stop = AtomicBool::new(false);
+            let (tx, rx) = mpsc::sync_channel::<Job>(STAGING_FRAMES);
+            tx.send(Job {
+                lane: 1,
+                frame: 0,
+                generation: 2,
+                sequence: 11,
+                requests: Requests::Host(ids.clone()),
+            })
+            .unwrap();
+            drop(tx);
+            run_per_rank_worker_with_overlay(
+                &mut reader,
+                &planes,
+                &buffers,
+                &targets,
+                row_bytes,
+                8,
+                &stop,
+                &rx,
+                Some(ctx),
+            );
+            assert_eq!(buffers[0].ready.load(Ordering::Acquire), 2);
+            assert!(buffers[0].error.lock().unwrap().is_none());
+        }
+        handle.clear_step_mask(11);
+
+        let decode_row = |buf: &[u8], idx: usize| -> Vec<f32> {
+            let mut out = vec![0.0f32; head_dim];
+            let w_slice = &buf[idx * w_row..(idx + 1) * w_row];
+            let s_slice = &buf[weights_total + idx * s_row..weights_total + (idx + 1) * s_row];
+            overlay::decode_mxfp8_row(w_slice, s_slice, &mut out);
+            out
+        };
+        // Token 0, head 2 (row 1, trusted): base 1.0 + delta 1.0 = 2.0 (no untrusted scale/marker).
+        for &v in &decode_row(&f_active, 0) {
+            assert!((v - 2.0).abs() < 1e-2, "expected 2.0, got {v}");
+        }
+        // Token 0, head 3 (row 2, trusted, untouched): 0-ULP identical to baseline (both weights & scales).
+        assert_eq!(
+            &f_active[w_row..2 * w_row],
+            &expected_baseline[w_row..2 * w_row]
+        );
+        assert_eq!(
+            &f_active[weights_total + s_row..weights_total + 2 * s_row],
+            &expected_baseline[weights_total + s_row..weights_total + 2 * s_row]
+        );
+        // Token 1, head 2 (row 3, untrusted): (base 2.0 + delta 2.0) * 0.5 + marker 0.25 = 2.25.
+        for &v in &decode_row(&f_active, 2) {
+            assert!((v - 2.25).abs() < 5e-2, "expected 2.25, got {v}");
+        }
+        // Token 1, head 3 (row 4, untrusted targeted suppress 0.0): base * 0.0 + marker 0.25 = 0.25.
+        for &v in &decode_row(&f_active, 3) {
+            assert!((v - 0.25).abs() < 1e-2, "expected 0.25, got {v}");
+        }
+        // Token 2 (trusted, untouched): 0-ULP identical to baseline (both weights & scales).
+        assert_eq!(
+            &f_active[4 * w_row..6 * w_row],
+            &expected_baseline[4 * w_row..6 * w_row]
+        );
+        assert_eq!(
+            &f_active[weights_total + 4 * s_row..weights_total + 6 * s_row],
+            &expected_baseline[weights_total + 4 * s_row..weights_total + 6 * s_row]
+        );
+
+        // Phase 3: clear overlay -> exact 0-ULP parity returns (RAM tables never mutated!).
+        handle.set(None);
+        let mut f_cleared = vec![0u8; ids.len() * row_bytes];
+        let mut f_unused2 = vec![0u8; ids.len() * row_bytes];
+        {
+            let buffers = [
+                TestStaging::new(&mut f_cleared),
+                TestStaging::new(&mut f_unused2),
+            ];
+            let targets = HostTargets::new(2, true);
+            let stop = AtomicBool::new(false);
+            let (tx, rx) = mpsc::sync_channel::<Job>(STAGING_FRAMES);
+            tx.send(Job {
+                lane: 1,
+                frame: 0,
+                generation: 3,
+                sequence: 12,
+                requests: Requests::Host(ids.clone()),
+            })
+            .unwrap();
+            drop(tx);
+            run_per_rank_worker_with_overlay(
+                &mut reader,
+                &planes,
+                &buffers,
+                &targets,
+                row_bytes,
+                8,
+                &stop,
+                &rx,
+                Some(ctx),
+            );
+            assert_eq!(buffers[0].ready.load(Ordering::Acquire), 3);
+        }
+        assert_eq!(
+            f_cleared, expected_baseline,
+            "cleared overlay must restore exact 0-ULP baseline without mutating RAM tables"
+        );
+    }
+
+    #[test]
+    fn multi_lane_worker_engram_overlay_bf16_delta_provenance_and_unmutated_ram() {
+        // Single-plane BF16 table (`head_dim = 16`, `row_bytes = 32`, `heads = 1`, replicated).
+        let head_dim = 16usize;
+        let row_bytes = head_dim * 2;
+        let rows = 8usize;
+        let mut table = vec![0u8; rows * row_bytes];
+        for r in 0..rows {
+            let vals = vec![(r as f32 + 1.0) * 1.0; head_dim];
+            overlay::encode_bf16_row(&vals, &mut table[r * row_bytes..(r + 1) * row_bytes]);
+        }
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-overlay-bf16-{}.bin",
+            std::process::id()
+        ));
+        let _cleanup = TempFile(path.clone());
+        std::fs::write(&path, &table).unwrap();
+        let files = [Arc::new(crate::os::direct_file(&path, false).unwrap())];
+        let planes = Planes::single(Plane::single(0, 0, table.len(), row_bytes));
+        let mut reader = reader::Reader::from_files(
+            &files,
+            &planes,
+            true,
+            0,
+            8,
+            Arc::default(),
+            1,
+            false,
+        )
+        .unwrap();
+
+        let handle = Arc::new(EngramOverlayHandle::new());
+        let ctx = OverlayContext {
+            handle: &handle,
+            format: EngramRowFormat::from_planes(&planes),
+            layer_idx: 2,
+            heads: 1,
+            per_rank: false,
+            world_size: 1,
+            head_remaps: &[],
+        };
+        let ids = vec![0i64, 2, 5];
+        let expected_baseline: Vec<u8> = ids
+            .iter()
+            .flat_map(|&id| {
+                let r = id as usize;
+                table[r * row_bytes..(r + 1) * row_bytes].to_vec()
+            })
+            .collect();
+
+        let mut layer_markers = std::collections::HashMap::new();
+        layer_markers.insert(2u16, vec![-0.5f32; head_dim]);
+        let mut deltas = std::collections::HashMap::new();
+        deltas.insert(
+            EngramRowKey {
+                layer_idx: 2,
+                head_idx: 0,
+                row_index: 0,
+            },
+            vec![3.0f32; head_dim],
+        );
+        handle.set(Some(Arc::new(EngramOverlayState::new(
+            deltas,
+            0.0, // full suppression on untrusted tokens before marker
+            std::collections::HashMap::new(),
+            None,
+            layer_markers,
+            [0x22; 32],
+        ))));
+        handle.register_step_mask(21, Arc::from([false, true, false]));
+
+        let mut f0 = vec![0u8; ids.len() * row_bytes];
+        let mut f1 = vec![0u8; ids.len() * row_bytes];
+        {
+            let all_buffers = vec![Arc::new([TestStaging::new(&mut f0), TestStaging::new(&mut f1)])];
+            let targets = HostTargets::new(2, true);
+            let stop = AtomicBool::new(false);
+            let (tx, rx) = mpsc::sync_channel::<Job>(STAGING_FRAMES);
+            tx.send(Job {
+                lane: 0,
+                frame: 0,
+                generation: 1,
+                sequence: 21,
+                requests: Requests::Host(ids.clone()),
+            })
+            .unwrap();
+            drop(tx);
+            run_multi_lane_worker_with_overlay(
+                &mut reader,
+                &planes,
+                &all_buffers,
+                &targets,
+                1,
+                0,
+                8,
+                1,
+                row_bytes,
+                &stop,
+                &rx,
+                Some(ctx),
+            );
+            assert_eq!(all_buffers[0][0].ready.load(Ordering::Acquire), 1);
+            assert!(all_buffers[0][0].error.lock().unwrap().is_none());
+        }
+        handle.clear_step_mask(21);
+
+        let decode_bf16 = |buf: &[u8], idx: usize| -> Vec<f32> {
+            let mut out = vec![0.0f32; head_dim];
+            overlay::decode_bf16_row(&buf[idx * row_bytes..(idx + 1) * row_bytes], &mut out);
+            out
+        };
+        // Token 0 (row 0, trusted): base 1.0 + delta 3.0 = 4.0.
+        for &v in &decode_bf16(&f0, 0) {
+            assert_eq!(v, 4.0);
+        }
+        // Token 1 (row 2, untrusted): base 3.0 * 0.0 + layer_marker (-0.5) = -0.5.
+        for &v in &decode_bf16(&f0, 1) {
+            assert_eq!(v, -0.5);
+        }
+        // Token 2 (row 5, trusted, untouched): 0-ULP identical to baseline.
+        assert_eq!(&f0[2 * row_bytes..3 * row_bytes], &expected_baseline[2 * row_bytes..3 * row_bytes]);
+
+        // Clearing overlay restores exact 0-ULP baseline on subsequent multi-lane fetch.
+        handle.set(None);
+        let mut f_clear = vec![0u8; ids.len() * row_bytes];
+        let mut f_unused = vec![0u8; ids.len() * row_bytes];
+        {
+            let all_buffers = vec![Arc::new([
+                TestStaging::new(&mut f_clear),
+                TestStaging::new(&mut f_unused),
+            ])];
+            let targets = HostTargets::new(2, true);
+            let stop = AtomicBool::new(false);
+            let (tx, rx) = mpsc::sync_channel::<Job>(STAGING_FRAMES);
+            tx.send(Job {
+                lane: 0,
+                frame: 0,
+                generation: 2,
+                sequence: 22,
+                requests: Requests::Host(ids.clone()),
+            })
+            .unwrap();
+            drop(tx);
+            run_multi_lane_worker_with_overlay(
+                &mut reader,
+                &planes,
+                &all_buffers,
+                &targets,
+                1,
+                0,
+                8,
+                1,
+                row_bytes,
+                &stop,
+                &rx,
+                Some(ctx),
+            );
+            assert_eq!(all_buffers[0][0].ready.load(Ordering::Acquire), 2);
+        }
+        assert_eq!(f_clear, expected_baseline);
     }
 }

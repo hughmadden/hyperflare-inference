@@ -393,6 +393,11 @@ impl ServingRuntime {
     }
 }
 
+/// Request extension indicating whether the receiving listener authorizes loopback admin
+/// lab controls (matching the exact `admin_bind` / loopback gate used for `/admin/*`).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AdminListenerEnabled(pub bool);
+
 const GENERATED_WINDOW: Duration = Duration::from_secs(60);
 const GENERATED_SAMPLE_PERIOD: Duration = Duration::from_secs(5);
 struct HttpState {
@@ -826,7 +831,7 @@ impl Server {
         // before binding the HTTP listener.
         let overlays = match &runtime {
             ServingRuntime::Text { model: text_runtime, .. } => {
-                let geometry = match overlays::OverlayGeometry::discover(
+                let mut geometry = match overlays::OverlayGeometry::discover(
                     text_runtime.manifest_buffers(),
                     text_runtime.world_size(),
                     text_runtime.config().contract.vocabulary,
@@ -840,9 +845,15 @@ impl Server {
                         });
                     }
                 };
-                let manager = match overlays::OverlayManager::new(
+                if !text_runtime.engram_tables().is_empty() {
+                    geometry.engram = Some(overlays::EngramOverlayGeometry {
+                        tables: text_runtime.engram_tables().to_vec(),
+                    });
+                }
+                let manager = match overlays::OverlayManager::new_with_engram(
                     geometry,
                     config.lora_dir.clone(),
+                    text_runtime.engram_overlays().to_vec(),
                     || {
                         let raw =
                             text_runtime.read_rank0_buffer("lora_layer_range".to_owned(), 0, 8)?;
@@ -1080,6 +1091,7 @@ impl Server {
                             .merge(overlays::admin_router(state.clone()))
                             .merge(observatory::admin_router(state.clone()));
                     }
+                    main_router = main_router.layer(Extension(AdminListenerEnabled(mount_admin_on_main)));
                     let listener = listener::HttpListener::with_limits(
                         listener,
                         config.log_to_stderr,
@@ -1099,9 +1111,18 @@ impl Server {
                         })
                         .await
                     });
+                    let admin_served_names = config.served_names.clone();
+                    let admin_max_body_bytes = config.max_body_bytes;
                     let admin_serving = dedicated_admin_listener.map(|(_, admin_listener)| {
-                        let admin_router = overlays::admin_router(state.clone())
-                            .merge(observatory::admin_router(state.clone()));
+                        let admin_router = router(
+                            state.clone(),
+                            &admin_served_names,
+                            admin_max_body_bytes,
+                        )
+                        .route_layer(middleware::from_fn(overlays::require_loopback_peer))
+                        .merge(overlays::admin_router(state.clone()))
+                        .merge(observatory::admin_router(state.clone()))
+                        .layer(Extension(AdminListenerEnabled(true)));
                         tokio::spawn(async move {
                             axum::serve(
                                 admin_listener,

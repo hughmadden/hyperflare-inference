@@ -1094,6 +1094,10 @@ struct Pending {
     blocks_following: bool,
     dispatched: Instant,
     queued: bool,
+    /// Retains pinned host bytes for stream-ordered persistent sideband uploads
+    /// (`obs_untrusted_*`) until `frame.transferred` completes.
+    #[allow(dead_code)]
+    sideband_staging: Option<PinnedHost>,
 }
 
 struct Frame {
@@ -2323,6 +2327,23 @@ impl GraphExecutor {
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
+        self.validate_submission_step_with_sideband(
+            graph,
+            uploads,
+            requires_empty_queue,
+            blocks_following,
+            &[],
+        )
+    }
+
+    pub(super) fn validate_submission_step_with_sideband(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+        persistent_uploads: &[super::OwnedUpload],
+    ) -> Result<Option<Fence>> {
         let fence = self.next_fence()?;
         if let Err(error) = self.manifest.check_async_transfers() {
             self.poison = Some(error.clone());
@@ -2335,6 +2356,17 @@ impl GraphExecutor {
             uploads,
             &mut self.resolved_uploads,
         )?;
+        if !persistent_uploads.is_empty() {
+            let borrowed: Vec<Upload<'_>> = persistent_uploads
+                .iter()
+                .map(|u| Upload {
+                    buffer: &u.buffer,
+                    offset: u.offset,
+                    bytes: &u.bytes,
+                })
+                .collect();
+            validate_runtime_buffer_uploads(&self.manifest, &borrowed)?;
+        }
         let (must_be_empty, _) =
             self.submission_step_constraints(graph, requires_empty_queue, blocks_following)?;
         if !self.can_submit(must_be_empty) {
@@ -2404,6 +2436,25 @@ impl GraphExecutor {
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
+        self.submit_step_with_sideband(
+            graph_index,
+            uploads,
+            requires_empty_queue,
+            blocks_following,
+            &[],
+        )
+    }
+
+    /// Submit a graph with optional stream-ordered persistent buffer uploads enqueued on
+    /// `resources.model` immediately before the graph launches (zero pipeline drain).
+    pub(crate) fn submit_step_with_sideband(
+        &mut self,
+        graph_index: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+        persistent_uploads: &[super::OwnedUpload],
+    ) -> Result<Option<Fence>> {
         if let Some(error) = &self.poison {
             return Err(ExecutionError::Poisoned(Failure::caused_by(
                 format!("executor failed: {error}"),
@@ -2435,6 +2486,19 @@ impl GraphExecutor {
             uploads,
             &mut self.resolved_uploads,
         )?;
+        let sideband_borrowed: Vec<Upload<'_>> = persistent_uploads
+            .iter()
+            .map(|u| Upload {
+                buffer: &u.buffer,
+                offset: u.offset,
+                bytes: &u.bytes,
+            })
+            .collect();
+        let validated_sideband = if sideband_borrowed.is_empty() {
+            Vec::new()
+        } else {
+            validate_runtime_buffer_uploads(&self.manifest, &sideband_borrowed)?
+        };
         if (resources.frames.iter().any(|frame| frame.pending.is_some()) && must_be_empty)
             || resources
                 .frames
@@ -2464,6 +2528,27 @@ impl GraphExecutor {
                 gd.validate(self.next_sequence)?;
             }
         }
+        let sideband_total_bytes: usize = validated_sideband
+            .iter()
+            .fold(0usize, |acc, item| acc.saturating_add(item.bytes.len()));
+        let mut sideband_copies: Vec<(usize, usize, usize)> =
+            Vec::with_capacity(validated_sideband.len());
+        let sideband_staging = if sideband_total_bytes > 0 {
+            let mut staging = resources.model.host_buffer(sideband_total_bytes)?;
+            let mut cursor = 0usize;
+            for item in &validated_sideband {
+                if item.bytes.is_empty() {
+                    continue;
+                }
+                staging.bytes_mut()[cursor..cursor + item.bytes.len()]
+                    .copy_from_slice(item.bytes);
+                sideband_copies.push((item.device_address, cursor, item.bytes.len()));
+                cursor += item.bytes.len();
+            }
+            Some(staging)
+        } else {
+            None
+        };
         let fence = Fence(self.next_sequence);
         let queued = resources.frames.iter().any(|frame| frame.pending.is_some());
         let frame = &mut resources.frames[index];
@@ -2494,11 +2579,25 @@ impl GraphExecutor {
             blocks_following,
             dispatched,
             queued,
+            sideband_staging,
         });
         self.next_sequence += 1;
         let mut operation = || -> Result<()> {
             // SAFETY: Upload validation bounds each range. The pinned frame stays
             // immutable until completion, including when enqueue fails partway.
+            if let Some(staging) = frame.pending.as_ref().and_then(|p| p.sideband_staging.as_ref())
+            {
+                for &(device_address, host_offset, nbytes) in &sideband_copies {
+                    // SAFETY: `validate_runtime_buffer_uploads` verified every target device
+                    // range against `manifest.buffers`, and `staging` is retained inside
+                    // `frame.pending` until `frame.transferred` completes.
+                    unsafe {
+                        resources
+                            .model
+                            .upload(device_address, staging, host_offset, nbytes)?;
+                    }
+                }
+            }
             let compute = if queued { resources.queued_copy.as_ref() } else { None };
             if let Some(copy_kernel) = compute {
                 // Leave the copy engine available for expert fetches by the preceding graph.
@@ -4249,6 +4348,7 @@ mod confidence_tests {
             logprobs: 0, logprob_width: 0, logprob_token_ids: vec![], prompt_rows: 0,
             fence: Fence(2), graph_index: 0, blocks_following: false,
             dispatched: Instant::now(), queued: true,
+            sideband_staging: None,
         };
         let predictive = ParkMode::Predictive {
             #[cfg(target_arch = "aarch64")]

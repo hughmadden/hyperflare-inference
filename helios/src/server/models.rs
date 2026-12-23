@@ -459,6 +459,18 @@ pub(super) struct AliasBindings {
     retired_aliases: HashSet<String>,
 }
 
+/// Lab overlay core parameters that a loopback `admin_authorized` caller may merge onto a
+/// locked `--model-alias` (e.g. `DeepSeek-V4.1-Flash-1214-Uncensored`), while non-admin
+/// public callers remain strictly locked (`403`/`400`).
+const ADMIN_ALIAS_OVERLAY_MERGE_PARAMETERS: &[&str] = &[
+    "steer_profile",
+    "router_profile",
+    "span_lora_slot",
+    "span_lora_scale",
+    "lora_slot",
+    "lora_scale",
+];
+
 impl AliasBindings {
     #[cfg(test)]
     pub(super) fn from_resolved(aliases: Vec<ModelAlias>) -> Self {
@@ -500,12 +512,30 @@ impl AliasBindings {
     /// `core_parameters` value. Hybrid aliases validate every supplied key against the alias's
     /// allowlist and enforce exact canonical membership in each parameter's discrete value set;
     /// omitted allowlisted keys fall back to the alias's resolved default baseline.
+    #[cfg(test)]
     pub(super) fn resolve_request(
         &self,
         requested_model: Option<&str>,
         client_supplied_core_parameters: bool,
         client_core_parameters: &CoreParameters,
         default_response_model: &str,
+    ) -> std::result::Result<(String, Option<CoreParameters>), AliasRejection> {
+        self.resolve_request_with_admin(
+            requested_model,
+            client_supplied_core_parameters,
+            client_core_parameters,
+            default_response_model,
+            false,
+        )
+    }
+
+    pub(super) fn resolve_request_with_admin(
+        &self,
+        requested_model: Option<&str>,
+        client_supplied_core_parameters: bool,
+        client_core_parameters: &CoreParameters,
+        default_response_model: &str,
+        admin_authorized: bool,
     ) -> std::result::Result<(String, Option<CoreParameters>), AliasRejection> {
         if self.aliases.is_empty() && !self.strict_aliases && self.retired_aliases.is_empty() {
             return Ok((default_response_model.to_owned(), None));
@@ -526,7 +556,33 @@ impl AliasBindings {
         let alias = &self.aliases[idx];
         if alias.allowed_core_parameters.is_empty() {
             if client_supplied_core_parameters {
-                return Err(AliasRejection::CoreParametersLocked);
+                if !admin_authorized {
+                    return Err(AliasRejection::CoreParametersLocked);
+                }
+                let mut resolved = alias.core_parameters.clone();
+                for (key, &value) in client_core_parameters {
+                    let canonical = crate::model::contract::canonical_core_parameter(value);
+                    if !ADMIN_ALIAS_OVERLAY_MERGE_PARAMETERS.contains(&key.as_str()) {
+                        let matches_locked = canonical.is_finite()
+                            && alias.core_parameters.get(key).is_some_and(|locked_val| {
+                                crate::model::contract::canonical_core_parameter(*locked_val)
+                                    .to_bits()
+                                    == canonical.to_bits()
+                            });
+                        if !matches_locked {
+                            return Err(AliasRejection::LockedCoreParameter(key.clone()));
+                        }
+                        continue;
+                    }
+                    if !canonical.is_finite() {
+                        return Err(AliasRejection::CoreParameterValueNotAllowed {
+                            key: key.clone(),
+                            value,
+                        });
+                    }
+                    resolved.insert(key.clone(), canonical);
+                }
+                return Ok((alias.name.clone(), Some(resolved)));
             }
             return Ok((alias.name.clone(), Some(alias.core_parameters.clone())));
         }
@@ -534,6 +590,17 @@ impl AliasBindings {
         if client_supplied_core_parameters {
             let locked = alias_locked_keys(alias);
             for (key, &value) in client_core_parameters {
+                if admin_authorized && ADMIN_ALIAS_OVERLAY_MERGE_PARAMETERS.contains(&key.as_str()) {
+                    let canonical = crate::model::contract::canonical_core_parameter(value);
+                    if !canonical.is_finite() {
+                        return Err(AliasRejection::CoreParameterValueNotAllowed {
+                            key: key.clone(),
+                            value,
+                        });
+                    }
+                    resolved.insert(key.clone(), canonical);
+                    continue;
+                }
                 if locked.contains(key) {
                     return Err(AliasRejection::LockedCoreParameter(key.clone()));
                 }
@@ -684,12 +751,47 @@ impl ModelAliases {
         client_core_parameters: &CoreParameters,
         default_response_model: &str,
     ) -> std::result::Result<(String, Option<CoreParameters>), AliasRejection> {
-        self.bindings.resolve_request(
+        self.bindings.resolve_request_with_admin(
             requested_model,
             client_supplied_core_parameters,
             client_core_parameters,
             default_response_model,
+            false,
         )
+    }
+
+    pub(super) fn resolve_request_with_admin(
+        &self,
+        requested_model: Option<&str>,
+        client_supplied_core_parameters: bool,
+        client_core_parameters: &CoreParameters,
+        default_response_model: &str,
+        admin_authorized: bool,
+    ) -> std::result::Result<(String, Option<CoreParameters>), AliasRejection> {
+        self.bindings.resolve_request_with_admin(
+            requested_model,
+            client_supplied_core_parameters,
+            client_core_parameters,
+            default_response_model,
+            admin_authorized,
+        )
+    }
+
+    /// Look up an alias's base `core_parameters` by name (used by admin `/admin/observatory/*`
+    /// when `model` is specified). Returns `Ok(None)` when aliases are unconfigured and `name`
+    /// does not match a dynamic alias, or `Err` when `name` is retired or unknown under strict aliases.
+    pub(super) fn lookup_alias_core_parameters(
+        &self,
+        requested_model: &str,
+    ) -> std::result::Result<Option<CoreParameters>, AliasRejection> {
+        let (_, locked) = self.bindings.resolve_request_with_admin(
+            Some(requested_model),
+            false,
+            &CoreParameters::new(),
+            requested_model,
+            true,
+        )?;
+        Ok(locked)
     }
 
     /// Reject collisions with static aliases, base model names (when static aliases are absent),
@@ -2491,5 +2593,128 @@ mod tests {
             .unwrap();
         assert_eq!(rereg_name, "organization/model-lora-a");
         assert_eq!(rereg_params.unwrap()["lora_scale"], 1.0);
+    }
+
+    #[test]
+    fn admin_authorized_merges_lab_overlay_params_onto_locked_alias_while_public_stays_locked() {
+        let mut model = config();
+        model.contract.core_parameters = vec![
+            crate::model::contract::CoreParameter {
+                name: "steering_scale".into(),
+                default_value: 0.0,
+                range: Some(crate::model::contract::CoreParameterRange { min: 0.0, max: 1.0 }),
+            },
+            crate::model::contract::CoreParameter {
+                name: "steer_profile".into(),
+                default_value: 0.0,
+                range: Some(crate::model::contract::CoreParameterRange { min: -1.0, max: 7.0 }),
+            },
+            crate::model::contract::CoreParameter {
+                name: "router_profile".into(),
+                default_value: -1.0,
+                range: Some(crate::model::contract::CoreParameterRange { min: -1.0, max: 7.0 }),
+            },
+            crate::model::contract::CoreParameter {
+                name: "span_lora_slot".into(),
+                default_value: -1.0,
+                range: Some(crate::model::contract::CoreParameterRange { min: -1.0, max: 3.0 }),
+            },
+            crate::model::contract::CoreParameter {
+                name: "span_lora_scale".into(),
+                default_value: 0.0,
+                range: Some(crate::model::contract::CoreParameterRange { min: -4.0, max: 4.0 }),
+            },
+            crate::model::contract::CoreParameter {
+                name: "lora_slot".into(),
+                default_value: -1.0,
+                range: Some(crate::model::contract::CoreParameterRange { min: -1.0, max: 3.0 }),
+            },
+            crate::model::contract::CoreParameter {
+                name: "lora_scale".into(),
+                default_value: 0.0,
+                range: Some(crate::model::contract::CoreParameterRange { min: -4.0, max: 4.0 }),
+            },
+        ];
+        let raw = vec![
+            parse_model_alias("DeepSeek-V4.1-Flash-1214=steering_scale=0.0").unwrap(),
+            parse_model_alias("DeepSeek-V4.1-Flash-1214-Uncensored=steering_scale=1.0").unwrap(),
+        ];
+        let resolved = validate_and_resolve_aliases(&model.contract, &raw).unwrap();
+        let bindings = AliasBindings::from_resolved(resolved);
+
+        let overlay_cp = CoreParameters::from([
+            ("steer_profile".into(), 2.0),
+            ("router_profile".into(), 3.0),
+            ("span_lora_slot".into(), 0.0),
+            ("span_lora_scale".into(), 1.0),
+            ("lora_slot".into(), 1.0),
+            ("lora_scale".into(), 0.5),
+        ]);
+
+        // Public caller (`admin_authorized == false`) MUST remain 100% locked!
+        assert_eq!(
+            bindings.resolve_request_with_admin(
+                Some("DeepSeek-V4.1-Flash-1214-Uncensored"),
+                true,
+                &overlay_cp,
+                "fallback",
+                false,
+            ),
+            Err(AliasRejection::CoreParametersLocked)
+        );
+
+        // Loopback admin caller (`admin_authorized == true`) cleanly merges lab overlay keys
+        // onto the locked `--model-alias` while preserving `steering_scale = 1.0`!
+        let (alias_name, merged) = bindings
+            .resolve_request_with_admin(
+                Some("DeepSeek-V4.1-Flash-1214-Uncensored"),
+                true,
+                &overlay_cp,
+                "fallback",
+                true,
+            )
+            .unwrap();
+        assert_eq!(alias_name, "DeepSeek-V4.1-Flash-1214-Uncensored");
+        let merged = merged.expect("alias returns resolved core_parameters");
+        assert_eq!(merged["steering_scale"], 1.0);
+        assert_eq!(merged["steer_profile"], 2.0);
+        assert_eq!(merged["router_profile"], 3.0);
+        assert_eq!(merged["span_lora_slot"], 0.0);
+        assert_eq!(merged["span_lora_scale"], 1.0);
+        assert_eq!(merged["lora_slot"], 1.0);
+        assert_eq!(merged["lora_scale"], 0.5);
+
+        // Even for admin callers, overriding a locked non-overlay parameter (e.g. `steering_scale`)
+        // to a different value MUST fail closed!
+        let conflicting = CoreParameters::from([
+            ("steering_scale".into(), 0.0),
+            ("steer_profile".into(), 1.0),
+        ]);
+        assert_eq!(
+            bindings.resolve_request_with_admin(
+                Some("DeepSeek-V4.1-Flash-1214-Uncensored"),
+                true,
+                &conflicting,
+                "fallback",
+                true,
+            ),
+            Err(AliasRejection::LockedCoreParameter("steering_scale".into()))
+        );
+
+        // Supplying the identical locked value alongside overlay params succeeds for admin.
+        let matching = CoreParameters::from([
+            ("steering_scale".into(), 1.0),
+            ("steer_profile".into(), 1.0),
+        ]);
+        let (_, merged_same) = bindings
+            .resolve_request_with_admin(
+                Some("DeepSeek-V4.1-Flash-1214-Uncensored"),
+                true,
+                &matching,
+                "fallback",
+                true,
+            )
+            .unwrap();
+        assert_eq!(merged_same.unwrap()["steer_profile"], 1.0);
     }
 }

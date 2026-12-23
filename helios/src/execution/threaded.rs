@@ -205,6 +205,7 @@ struct StepSlot {
     names: String,
     payload: Vec<u8>,
     uploads: Vec<SlotUpload>,
+    persistent_uploads: Vec<OwnedUpload>,
 }
 
 impl StepSlot {
@@ -217,6 +218,7 @@ impl StepSlot {
             names: String::with_capacity(upload_count.saturating_mul(24)),
             payload: Vec::with_capacity(payload_bytes),
             uploads: Vec::with_capacity(upload_count),
+            persistent_uploads: Vec::new(),
         }
     }
 
@@ -227,6 +229,7 @@ impl StepSlot {
         requires_empty_queue: bool,
         blocks_following: bool,
         uploads: &[Upload<'_>],
+        persistent_uploads: &[OwnedUpload],
     ) {
         self.fence = fence;
         self.graph = graph;
@@ -235,6 +238,10 @@ impl StepSlot {
         self.names.clear();
         self.payload.clear();
         self.uploads.clear();
+        self.persistent_uploads.clear();
+        if !persistent_uploads.is_empty() {
+            self.persistent_uploads.extend_from_slice(persistent_uploads);
+        }
         for upload in uploads {
             let name_start = self.names.len();
             self.names.push_str(upload.buffer);
@@ -502,9 +509,10 @@ impl DispatchRing {
         grammar: bool,
         uploads: &[Upload<'_>],
     ) {
-        unsafe { self.prepare_step(epoch, fence, graph, grammar, grammar, uploads) }
+        unsafe { self.prepare_step(epoch, fence, graph, grammar, grammar, uploads, &[]) }
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn prepare_step(
         &self,
         epoch: u64,
@@ -513,11 +521,19 @@ impl DispatchRing {
         requires_empty_queue: bool,
         grammar: bool,
         uploads: &[Upload<'_>],
+        persistent_uploads: &[OwnedUpload],
     ) {
         let slot = (epoch as usize) & 1;
         // SAFETY: Exclusive write access to this parity slot is guaranteed by the caller.
         unsafe {
-            (*self.slots[slot].0.get()).write(fence, graph, requires_empty_queue, grammar, uploads)
+            (*self.slots[slot].0.get()).write(
+                fence,
+                graph,
+                requires_empty_queue,
+                grammar,
+                uploads,
+                persistent_uploads,
+            )
         };
         self.prepare_epoch.0.store(epoch, Ordering::SeqCst);
         self.wake_seq.0.fetch_add(1, Ordering::SeqCst);
@@ -849,6 +865,7 @@ where
             grammar,
             grammar,
             uploads,
+            &[],
             timeout,
             on_peer_exit,
             local,
@@ -873,6 +890,7 @@ unsafe fn coordinate_step_with_barrier<L, V, S>(
     requires_empty_queue: bool,
     grammar: bool,
     uploads: &[Upload<'_>],
+    persistent_uploads: &[OwnedUpload],
     timeout: Duration,
     on_peer_exit: impl FnOnce() -> Error,
     local: &mut L,
@@ -886,7 +904,15 @@ where
     let epoch = *next_epoch;
     // SAFETY: Caller guarantees exclusive write access to `slots[epoch & 1]`.
     unsafe {
-        ring.prepare_step(epoch, fence, graph, requires_empty_queue, grammar, uploads);
+        ring.prepare_step(
+            epoch,
+            fence,
+            graph,
+            requires_empty_queue,
+            grammar,
+            uploads,
+            persistent_uploads,
+        );
     }
     match ring.wait_peer_acks(peer_count, epoch << 1, timeout) {
         Ok(()) => {}
@@ -1084,6 +1110,16 @@ trait ThreadedRankEngine {
     ) -> Result<Option<Fence>> {
         self.validate_submission(graph, uploads, requires_empty_queue || blocks_following)
     }
+    fn validate_submission_step_with_sideband(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+        _persistent_uploads: &[OwnedUpload],
+    ) -> Result<Option<Fence>> {
+        self.validate_submission_step(graph, uploads, requires_empty_queue, blocks_following)
+    }
     fn submit(
         &mut self,
         graph: usize,
@@ -1098,6 +1134,16 @@ trait ThreadedRankEngine {
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
         self.submit(graph, uploads, requires_empty_queue || blocks_following)
+    }
+    fn submit_step_with_sideband(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+        _persistent_uploads: &[OwnedUpload],
+    ) -> Result<Option<Fence>> {
+        self.submit_step(graph, uploads, requires_empty_queue, blocks_following)
     }
     fn poll(&mut self) -> Result<Option<FrameCompletion>>;
     fn run_tuning_graph(&mut self, index: usize) -> Result<()>;
@@ -1177,6 +1223,23 @@ impl ThreadedRankEngine for GraphExecutor {
             blocks_following,
         )
     }
+    fn validate_submission_step_with_sideband(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+        persistent_uploads: &[OwnedUpload],
+    ) -> Result<Option<Fence>> {
+        GraphExecutor::validate_submission_step_with_sideband(
+            self,
+            graph,
+            uploads,
+            requires_empty_queue,
+            blocks_following,
+            persistent_uploads,
+        )
+    }
     fn submit(
         &mut self,
         graph: usize,
@@ -1198,6 +1261,23 @@ impl ThreadedRankEngine for GraphExecutor {
             uploads,
             requires_empty_queue,
             blocks_following,
+        )
+    }
+    fn submit_step_with_sideband(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+        persistent_uploads: &[OwnedUpload],
+    ) -> Result<Option<Fence>> {
+        GraphExecutor::submit_step_with_sideband(
+            self,
+            graph,
+            uploads,
+            requires_empty_queue,
+            blocks_following,
+            persistent_uploads,
         )
     }
     fn poll(&mut self) -> Result<Option<FrameCompletion>> {
@@ -1509,6 +1589,7 @@ impl ThreadedExecutor {
     }
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
     #[inline]
+    #[allow(dead_code)]
     pub(crate) fn submit_step(
         &mut self,
         graph: usize,
@@ -1517,7 +1598,25 @@ impl ThreadedExecutor {
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
         self.0
-            .submit_step(graph, uploads, requires_empty_queue, blocks_following)
+            .submit_step_with_sideband(graph, uploads, requires_empty_queue, blocks_following, &[])
+    }
+    #[inline]
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn submit_step_with_sideband(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+        persistent_uploads: &[OwnedUpload],
+    ) -> Result<Option<Fence>> {
+        self.0.submit_step_with_sideband(
+            graph,
+            uploads,
+            requires_empty_queue,
+            blocks_following,
+            persistent_uploads,
+        )
     }
     #[inline]
     pub fn poll(&mut self) -> Result<Option<FrameCompletion>> {
@@ -1952,6 +2051,16 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
+        self.submit_step_with_sideband(graph, uploads, requires_empty_queue, blocks_following, &[])
+    }
+    fn submit_step_with_sideband(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+        persistent_uploads: &[OwnedUpload],
+    ) -> Result<Option<Fence>> {
         let mut wd_guard = WatchdogCallGuard::enter(&self.watchdog_state, !self.pending.is_empty());
         self.next_fence()?;
         if self.ring.peer_exited() {
@@ -1976,11 +2085,12 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         {
             return Ok(None);
         }
-        let Some(fence) = self.local.validate_submission_step(
+        let Some(fence) = self.local.validate_submission_step_with_sideband(
             graph,
             uploads,
             requires_empty_queue,
             blocks_following,
+            persistent_uploads,
         )?
         else {
             return Ok(None);
@@ -2004,18 +2114,28 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
                 requires_empty_queue,
                 blocks_following,
                 uploads,
+                persistent_uploads,
                 self.timeout,
                 || Self::surface_peer_error(peers),
                 local,
                 |exec| {
-                    exec.validate_submission_step(
+                    exec.validate_submission_step_with_sideband(
                         graph,
                         uploads,
                         requires_empty_queue,
                         blocks_following,
+                        persistent_uploads,
                     )
                 },
-                |exec| exec.submit_step(graph, uploads, requires_empty_queue, blocks_following),
+                |exec| {
+                    exec.submit_step_with_sideband(
+                        graph,
+                        uploads,
+                        requires_empty_queue,
+                        blocks_following,
+                        persistent_uploads,
+                    )
+                },
             )
         };
         match coordinated {
@@ -2558,11 +2678,12 @@ fn rank_loop<E: ThreadedRankEngine>(
                     let requires_empty_queue = slot.requires_empty_queue;
                     let blocks_following = slot.blocks_following;
                     let validated = slot.with_uploads(|uploads| {
-                        executor.validate_submission_step(
+                        executor.validate_submission_step_with_sideband(
                             graph,
                             uploads,
                             requires_empty_queue,
                             blocks_following,
+                            &slot.persistent_uploads,
                         )
                     });
                     (fence, graph, requires_empty_queue, blocks_following, validated)
@@ -2598,11 +2719,12 @@ fn rank_loop<E: ThreadedRankEngine>(
                         let submitted = {
                             let slot = unsafe { ring.slot(next_epoch) };
                             slot.with_uploads(|uploads| {
-                                executor.submit_step(
+                                executor.submit_step_with_sideband(
                                     graph,
                                     uploads,
                                     requires_empty_queue,
                                     blocks_following,
+                                    &slot.persistent_uploads,
                                 )
                             })?
                         };
@@ -2941,6 +3063,7 @@ mod tests {
                                 event: "ready".into(),
                                 request: Some("requests".into()),
                                 prefetch: None,
+                                overlay_layout: None,
                             }],
                         },
                         if partitioned { 1 } else { 4 },
@@ -3075,6 +3198,7 @@ mod tests {
                                     event: "ready".into(),
                                     request: Some("requests".into()),
                                     prefetch: None,
+                                    overlay_layout: None,
                                 }],
                             },
                             if partitioned { 1 } else { 4 },
@@ -5820,7 +5944,7 @@ mod tests {
         assert_eq!(ring.wake_seq.0.load(Ordering::SeqCst), 0);
 
         // SAFETY: Test is the sole producer and epoch 1 has no active peer slot borrows.
-        unsafe { ring.prepare_step(1, Fence(1), 0, false, false, &[]) };
+        unsafe { ring.prepare_step(1, Fence(1), 0, false, false, &[], &[]) };
         assert_eq!(ring.wake_seq.0.load(Ordering::SeqCst), 1);
 
         ring.commit(1);
@@ -5903,7 +6027,7 @@ mod tests {
             Upload { buffer: "tokens", offset: 0, bytes: &a },
             Upload { buffer: "positions", offset: 8, bytes: &b },
         ];
-        unsafe { ring.prepare_step(1, Fence(1), 0, false, false, &uploads); }
+        unsafe { ring.prepare_step(1, Fence(1), 0, false, false, &uploads, &[]); }
         ring.wait_peer_acks(PEERS, 1 << 1, Duration::from_secs(2)).unwrap();
         ring.commit(1);
         let expected = 1u64 ^ (0x1122_3344_5566_7788u64.wrapping_add(0x0102_0304_0506_0708u64));
@@ -6045,7 +6169,7 @@ mod tests {
             // SAFETY: Prior epoch completed `wait_peer_acks((epoch - 1) << 1)`, so
             // no peer still holds `&StepSlot` for `slots[epoch & 1]`.
             unsafe {
-                ring.prepare_step(epoch, Fence(fence_id), graph, false, false, &uploads);
+                ring.prepare_step(epoch, Fence(fence_id), graph, false, false, &uploads, &[]);
             }
             ring.wait_peer_acks(PEERS, epoch << 1, Duration::from_secs(5))
                 .unwrap();

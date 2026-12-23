@@ -200,6 +200,8 @@ async fn spawn_grpc_http_server(
         max_resume_batch: 0,
         has_scored_prefill: false,
         tap_hub: crate::server::observatory::TapHub::new(),
+        engram_overlays: Vec::new(),
+        engram_tables: Vec::new(),
     });
     let manifest = crate::model::testing::manifest(model.config());
     let capabilities = Arc::new(
@@ -2022,6 +2024,8 @@ async fn grpc_create_continuation_prefill_and_session_enforce_overlay_binding_an
         max_resume_batch: 0,
         has_scored_prefill: false,
         tap_hub: crate::server::observatory::TapHub::new(),
+        engram_overlays: Vec::new(),
+        engram_tables: Vec::new(),
     });
     let manifest = crate::model::testing::manifest(model.config());
     let capabilities = Arc::new(

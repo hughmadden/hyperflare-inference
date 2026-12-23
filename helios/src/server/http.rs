@@ -386,6 +386,7 @@ pub(super) struct GenerationIngress {
     pub(super) bytes: axum::body::Bytes,
     pub(super) encoding: String,
     pub(super) cache_write_policy: crate::cache::PrefixCacheWritePolicy,
+    pub(super) admin_authorized: bool,
     pub(super) ingress: Arc<OwnedSemaphorePermit>,
     pub(super) ws_local_cache: Option<Arc<CachedResponse>>,
     pub(super) admitted_at: Instant,
@@ -402,6 +403,7 @@ pub(super) async fn start_generation(
         bytes,
         encoding,
         cache_write_policy,
+        admin_authorized,
         ingress,
         ws_local_cache,
         admitted_at,
@@ -429,15 +431,23 @@ pub(super) async fn start_generation(
         let _ingress = preparation_ingress;
         let mut decoded =
             decode_request(protocol, &bytes, &encoding, prepare_state.max_body_bytes, count)?;
+        super::overlays::validate_client_lab_controls_with_images(
+            admin_authorized,
+            decoded.untrusted_spans_supplied,
+            decoded.untrusted_image_indices_supplied,
+            &decoded.request.options.core_parameters,
+        )
+        .map_err(|(status, message)| PreparationError::Http(status, message))?;
         let (response_model, locked_core_parameters) = prepare_state
             .aliases
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .resolve_request(
+            .resolve_request_with_admin(
                 decoded.model.as_deref(),
                 decoded.core_parameters_supplied,
                 &decoded.request.options.core_parameters,
                 &prepare_state.response_model,
+                admin_authorized,
             )
             .map_err(PreparationError::Alias)?;
         if let Some(locked) = locked_core_parameters {
@@ -588,7 +598,11 @@ pub(super) async fn start_generation(
             if !count {
                 let (overlay_digest, overlay_lease) = prepare_state
                     .overlays
-                    .acquire_request_binding(model.config(), &first.prompt.core_parameters)
+                    .acquire_request_binding(
+                        model.config(),
+                        &first.prompt.core_parameters,
+                        &first.prompt.untrusted_spans,
+                    )
                     .map_err(PreparationError::Failure)?;
                 first.prompt.overlay_digest = overlay_digest;
                 first.prompt.overlay_lease = overlay_lease;
@@ -1202,6 +1216,7 @@ pub(super) async fn generate(
             "anthropic-version must be 2023-06-01",
         );
     }
+    let admin_authorized = super::overlays::is_admin_authorized_request(&request);
     let encoding = request
         .headers()
         .get("content-encoding")
@@ -1245,6 +1260,7 @@ pub(super) async fn generate(
             bytes,
             encoding,
             cache_write_policy,
+            admin_authorized,
             ingress,
             ws_local_cache: None,
             admitted_at,

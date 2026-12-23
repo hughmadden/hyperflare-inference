@@ -71,6 +71,8 @@ pub struct Prompt {
     pub overlay_digest: crate::cache::OverlayDigest,
     /// RAII slot lease keeping the referenced LoRA slot pinned while this request is live.
     pub(crate) overlay_lease: Option<Arc<super::overlays::OverlaySlotLease>>,
+    /// Validated, canonicalized half-open `[start_pos, end_pos)` untrusted token intervals.
+    pub untrusted_spans: Vec<[u32; 2]>,
     /// Marks exclusive observatory `ScoredPrefill` probes so concurrent non-probe `ScoredPrefill`
     /// traffic is deferred while probe/patch device buffers are armed.
     pub observatory_probe: bool,
@@ -117,6 +119,7 @@ fn fanout_prompt_hash(incoming: &Incoming) -> u64 {
     }
     incoming.effective_cache_salt().hash(&mut hasher);
     prompt.overlay_digest.hash(&mut hasher);
+    prompt.untrusted_spans.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -1401,6 +1404,10 @@ enum AdminCommand {
         per_rank: Vec<Vec<crate::execution::OwnedUpload>>,
         reply: mpsc::SyncSender<Result<()>>,
     },
+    SetEngramOverlay {
+        state: Option<Arc<crate::engram::EngramOverlayState>>,
+        reply: mpsc::SyncSender<Result<()>>,
+    },
 }
 
 enum WorkerMessage {
@@ -1442,6 +1449,22 @@ pub(crate) trait RuntimeExecutor: 'static {
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<crate::cache::Fence>>;
+    fn submit_step_with_sideband(
+        &mut self,
+        graph: usize,
+        uploads: &[crate::execution::Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+        _sideband: crate::execution::StepSideband,
+    ) -> Result<Option<crate::cache::Fence>> {
+        self.submit_step(graph, uploads, requires_empty_queue, blocks_following)
+    }
+    fn set_engram_overlay(
+        &mut self,
+        _state: Option<&crate::engram::EngramOverlayState>,
+    ) -> Result<()> {
+        Ok(())
+    }
     fn poll(&mut self) -> Result<Option<crate::execution::FrameCompletion>>;
     fn park(&self) -> bool;
     fn outstanding(&self) -> usize;
@@ -1545,6 +1568,29 @@ impl RuntimeExecutor for RankExecutor {
         blocks_following: bool,
     ) -> Result<Option<crate::cache::Fence>> {
         RankExecutor::submit_step(self, graph, uploads, requires_empty_queue, blocks_following)
+    }
+    fn submit_step_with_sideband(
+        &mut self,
+        graph: usize,
+        uploads: &[crate::execution::Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+        sideband: crate::execution::StepSideband,
+    ) -> Result<Option<crate::cache::Fence>> {
+        RankExecutor::submit_step_with_sideband(
+            self,
+            graph,
+            uploads,
+            requires_empty_queue,
+            blocks_following,
+            sideband,
+        )
+    }
+    fn set_engram_overlay(
+        &mut self,
+        state: Option<&crate::engram::EngramOverlayState>,
+    ) -> Result<()> {
+        RankExecutor::set_engram_overlay(self, state)
     }
     fn poll(&mut self) -> Result<Option<crate::execution::FrameCompletion>> {
         RankExecutor::poll(self)
@@ -1654,6 +1700,160 @@ pub struct ModelRuntime {
     max_resume_batch: usize,
     has_scored_prefill: bool,
     tap_hub: Arc<super::observatory::TapHub>,
+    engram_overlays: Vec<Arc<crate::engram::EngramOverlayHandle>>,
+    engram_tables: Vec<super::overlays::EngramTableSummary>,
+}
+
+/// Collect unique local Engram overlay handles and deduplicated logical table summaries across
+/// rank 0, in-process peer ranks (`RankPeers::Threads`), and multi-host peer processes
+/// (`RankPeers::Processes`, where `world_size = 1 + peers.len()`).
+fn collect_engram_overlays_and_tables(
+    manifest: &ExecutionManifest,
+    peers: Option<&crate::execution::RankPeers>,
+) -> (
+    Vec<Arc<crate::engram::EngramOverlayHandle>>,
+    Vec<super::overlays::EngramTableSummary>,
+) {
+    let world_size = match peers {
+        Some(crate::execution::RankPeers::Processes(sockets)) => 1 + sockets.len(),
+        Some(crate::execution::RankPeers::Threads(ranks)) => 1 + ranks.len(),
+        None => 1,
+    };
+    let is_multi_process = matches!(peers, Some(crate::execution::RankPeers::Processes(_)));
+    let mut handles: Vec<Arc<crate::engram::EngramOverlayHandle>> = Vec::new();
+    struct TableAcc {
+        heads: usize,
+        head_dim: usize,
+        rows: u64,
+        encoding: &'static str,
+        partitioned: bool,
+        has_exact_layout: bool,
+        global_heads: Vec<u16>,
+        head_bounds: Vec<(u64, u64)>,
+    }
+    let mut table_map: std::collections::BTreeMap<u16, TableAcc> =
+        std::collections::BTreeMap::new();
+    let mut seen_shared: Vec<*const crate::engram::Shared> = Vec::new();
+    let mut visit = |binding: &crate::engram::Binding| {
+        let ptr = Arc::as_ptr(&binding.shared);
+        if seen_shared.contains(&ptr) {
+            return;
+        }
+        seen_shared.push(ptr);
+        let handle = binding.shared.overlay();
+        if !handles.iter().any(|existing| Arc::ptr_eq(existing, &handle)) {
+            handles.push(handle);
+        }
+        let ranks = binding.shared.ranks().max(1);
+        for table in &binding.shared.index.tables {
+            let Some(fmt) = crate::engram::EngramRowFormat::from_planes(&table.planes) else {
+                continue;
+            };
+            let layer = table.layer as u16;
+            let partitioned = table.partition.is_some();
+            let (total_heads, rows, has_exact_layout, global_heads, head_bounds) =
+                if let Some(layout) = &table.overlay_layout {
+                    (
+                        layout.total_heads.max(table.heads),
+                        layout.total_rows,
+                        true,
+                        layout.global_heads.clone(),
+                        layout.all_head_bounds.clone(),
+                    )
+                } else {
+                    let effective_world = if is_multi_process {
+                        world_size
+                    } else {
+                        ranks.max(world_size)
+                    };
+                    let total_heads = if table.per_rank {
+                        table.heads.saturating_mul(effective_world)
+                    } else {
+                        table.heads
+                    };
+                    let local_rows =
+                        (table.planes.weights.nbytes / table.planes.weights.row_bytes.max(1)) as u64;
+                    let est_rows = if partitioned && is_multi_process {
+                        local_rows.saturating_mul(world_size as u64)
+                    } else {
+                        local_rows
+                    };
+                    let g_heads = if table.per_rank {
+                        let r = table.partition.unwrap_or(0);
+                        (0..table.heads)
+                            .map(|slot| {
+                                crate::engram::overlay::strided_rank_global_head(
+                                    r,
+                                    slot,
+                                    effective_world,
+                                )
+                            })
+                            .collect()
+                    } else {
+                        (0..table.heads as u16).collect()
+                    };
+                    (total_heads, est_rows, false, g_heads, Vec::new())
+                };
+            table_map
+                .entry(layer)
+                .and_modify(|entry| {
+                    if has_exact_layout {
+                        entry.rows = entry.rows.max(rows);
+                        entry.has_exact_layout = true;
+                        if entry.head_bounds.is_empty() && !head_bounds.is_empty() {
+                            entry.head_bounds = head_bounds.clone();
+                        }
+                    } else if entry.partitioned && !entry.has_exact_layout {
+                        entry.rows = entry.rows.saturating_add(rows);
+                    } else {
+                        entry.rows = entry.rows.max(rows);
+                    }
+                    entry.heads = entry.heads.max(total_heads);
+                    for &h in &global_heads {
+                        if !entry.global_heads.contains(&h) {
+                            entry.global_heads.push(h);
+                        }
+                    }
+                })
+                .or_insert(TableAcc {
+                    heads: total_heads,
+                    head_dim: fmt.head_dim(),
+                    rows,
+                    encoding: fmt.name(),
+                    partitioned,
+                    has_exact_layout,
+                    global_heads,
+                    head_bounds,
+                });
+        }
+    };
+    if let Some(binding) = &manifest.engram {
+        visit(binding);
+    }
+    if let Some(crate::execution::RankPeers::Threads(peer_manifests)) = peers {
+        for peer in peer_manifests {
+            if let Some(binding) = &peer.engram {
+                visit(binding);
+            }
+        }
+    }
+    let tables = table_map
+        .into_iter()
+        .map(|(layer, mut acc)| {
+            acc.global_heads.sort_unstable();
+            acc.global_heads.dedup();
+            super::overlays::EngramTableSummary {
+                layer,
+                heads: acc.heads,
+                head_dim: acc.head_dim,
+                rows: acc.rows,
+                encoding: acc.encoding,
+                global_heads: acc.global_heads,
+                head_bounds: acc.head_bounds,
+            }
+        })
+        .collect();
+    (handles, tables)
 }
 
 /// Collect unique local Engram metric stores across rank 0 and in-process peer ranks.
@@ -1878,6 +2078,8 @@ impl ModelRuntime {
             None
         };
         let engram = collect_engram_stats(&manifest, peers.as_ref());
+        let (engram_overlays, engram_tables) =
+            collect_engram_overlays_and_tables(&manifest, peers.as_ref());
         let async_transfer_health = collect_async_transfer_health(&manifest, peers.as_ref());
         let persistent_worker = manifest
             .persistent_workers
@@ -1896,6 +2098,8 @@ impl ModelRuntime {
             policy,
             diffusion_policy,
             engram,
+            engram_overlays,
+            engram_tables,
             async_transfer_health,
             persistent_worker,
             input_store,
@@ -1973,6 +2177,8 @@ impl ModelRuntime {
         E: RuntimeExecutor,
         F: FnOnce(ExecutionManifest) -> Result<E> + Send + 'static,
     {
+        let (engram_overlays, engram_tables) =
+            collect_engram_overlays_and_tables(&manifest, None);
         Self::start_with_runtime_executor(
             manifest,
             config,
@@ -1982,6 +2188,8 @@ impl ModelRuntime {
             policy,
             diffusion_policy,
             Vec::new(),
+            engram_overlays,
+            engram_tables,
             Vec::new(),
             None,
             None,
@@ -2001,6 +2209,8 @@ impl ModelRuntime {
         policy: crate::scheduler::PolicyConfig,
         diffusion_policy: crate::scheduler::DiffusionPolicyConfig,
         engram: Vec<Arc<crate::engram::Stats>>,
+        engram_overlays: Vec<Arc<crate::engram::EngramOverlayHandle>>,
+        engram_tables: Vec<super::overlays::EngramTableSummary>,
         async_transfer_health: Vec<crate::execution::AsyncTransferHealth>,
         persistent_worker: Option<crate::execution::PersistentWorkerReader>,
         input_store: Option<flare_selene::input::InputStore>,
@@ -2060,6 +2270,7 @@ impl ModelRuntime {
             .any(|g| g.kind == GraphKind::ScoredPrefill);
         let tap_hub = super::observatory::TapHub::new();
         let worker_tap_hub = Arc::clone(&tap_hub);
+        let worker_engram_overlays = engram_overlays.clone();
         let worker_diffusion_catalog = diffusion_catalog.clone();
         let capacity = Arc::new(tokio::sync::Semaphore::new(
             queue_capacity + config.limits.max_active,
@@ -2307,6 +2518,7 @@ impl ModelRuntime {
                 );
                 worker.omni = omni_diffusion;
                 worker.tap_hub = worker_tap_hub;
+                worker.engram_overlays = worker_engram_overlays;
                 worker.tap_geometry = super::observatory::ObservatoryGeometry::discover(
                     &executor.manifest().buffers,
                     max_resume_batch,
@@ -2421,6 +2633,8 @@ impl ModelRuntime {
                 max_resume_batch,
                 has_scored_prefill,
                 tap_hub,
+                engram_overlays,
+                engram_tables,
             }),
             result => {
                 let shutdown = thread.join().unwrap_or_else(|_| Shutdown {
@@ -2728,6 +2942,20 @@ impl ModelRuntime {
         per_rank: Vec<Vec<crate::execution::OwnedUpload>>,
     ) -> Result<()> {
         self.admin_request(|reply| AdminCommand::DisarmExclusiveSteering { per_rank, reply })
+    }
+    pub(crate) fn engram_overlays(&self) -> &[Arc<crate::engram::EngramOverlayHandle>] {
+        &self.engram_overlays
+    }
+    pub(crate) fn engram_tables(&self) -> &[super::overlays::EngramTableSummary] {
+        &self.engram_tables
+    }
+    /// Broadcast a CPU shadow Engram overlay snapshot (or clear `None`) to rank 0 and all
+    /// peer ranks (`RankPeers::Processes` included) cleanly between frames.
+    pub(crate) fn set_engram_overlay(
+        &self,
+        state: Option<Arc<crate::engram::EngramOverlayState>>,
+    ) -> Result<()> {
+        self.admin_request(|reply| AdminCommand::SetEngramOverlay { state, reply })
     }
     /// Upload distinct per-rank persistent buffer payloads between scheduler frames without
     /// dropping or failing active requests.
@@ -3327,6 +3555,24 @@ struct Worker<'a> {
     /// True while a temporary steering override is armed on GPU (`branch_steer` or
     /// steering-suppressed `patchscope`), pausing non-exclusive user execution until restored.
     exclusive_steering_armed: bool,
+    /// Host-side CPU Engram overlay handles shared with `/admin/engram_overlay` for passing
+    /// per-step packed-token `untrusted_spans` provenance masks.
+    engram_overlays: Vec<Arc<crate::engram::EngramOverlayHandle>>,
+    /// Exported per-row untrusted-span buffer geometry (`obs_untrusted_*`), when present.
+    untrusted_span_geometry: Option<super::overlays::UntrustedSpanGeometry>,
+    /// Tracks which active slots currently have non-zero spans uploaded on GPU.
+    untrusted_slot_active: Vec<bool>,
+    /// Tracks slots whose `obs_untrusted_spans` / `obs_untrusted_span_counts` need GPU sync.
+    untrusted_slot_dirty: Vec<bool>,
+    /// Fast-path flag: `false` on stock traffic so zero sync/drain checks run.
+    any_untrusted_dirty: bool,
+    /// Mirror of `obs_untrusted_active[0]` on GPU.
+    untrusted_global_active: bool,
+    /// Highest fence submitted while each slot was active; prevents clearing a slot's
+    /// `obs_untrusted_span_counts[slot]` before its final in-flight frame finishes.
+    slot_last_submitted_fence: Vec<u64>,
+    /// Highest fence observed completed by `complete_with_executor`.
+    last_completed_fence: u64,
     /// Set when a proactive demotion attempt found no batch to start (every device checkpoint
     /// pinned, in use, or excluded, or no unaliased free host page). Pins, completed fences,
     /// free pages, and published checkpoints change only through worker-loop progress, admin
@@ -3509,6 +3755,14 @@ impl<'a> Worker<'a> {
             think_delimiters: (None, None),
             observatory_probe_armed: false,
             exclusive_steering_armed: false,
+            engram_overlays: Vec::new(),
+            untrusted_span_geometry: None,
+            untrusted_slot_active: vec![false; config.limits.request_capacity()],
+            untrusted_slot_dirty: vec![false; config.limits.request_capacity()],
+            any_untrusted_dirty: false,
+            untrusted_global_active: false,
+            slot_last_submitted_fence: vec![0; config.limits.request_capacity()],
+            last_completed_fence: 0,
             proactive_demotion_exhausted: false,
         }
     }
@@ -3852,6 +4106,8 @@ impl<'a> Worker<'a> {
         let (covers_standard, covers_scored) = async_grammar_coverage(executor.manifest());
         self.async_grammar_covers_standard = covers_standard;
         self.async_grammar_covers_scored = covers_scored;
+        self.untrusted_span_geometry =
+            super::overlays::discover_untrusted_span_geometry(&executor.manifest().buffers)?;
         while !self.stop.load(Ordering::Acquire) {
             if self.sleeping_level().is_some() {
                 self.proactive_demotion_exhausted = false;
@@ -3884,6 +4140,9 @@ impl<'a> Worker<'a> {
                 progress |= self.service_store()?;
             }
             progress |= self.admit_waiting(Some(executor))?;
+            if self.any_untrusted_dirty {
+                progress |= self.flush_idle_untrusted_spans(executor)?;
+            }
             if progress {
                 self.proactive_demotion_exhausted = false;
             }
@@ -4210,7 +4469,42 @@ impl<'a> Worker<'a> {
                     Ok(())
                 }
             }
+            AdminCommand::SetEngramOverlay { state, reply } => {
+                let result = self.handle_set_engram_overlay(executor, state);
+                let fatal = result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|error| matches!(error, Error::Execution(_)));
+                if fatal && let Some(health) = self.worker_health {
+                    health.store(false, Ordering::Release);
+                }
+                let _ = reply.send(result.clone());
+                if fatal {
+                    result
+                } else {
+                    Ok(())
+                }
+            }
         }
+    }
+
+    fn handle_set_engram_overlay<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+        state: Option<Arc<crate::engram::EngramOverlayState>>,
+    ) -> Result<()> {
+        if self.sleeping_level().is_some() {
+            return Err(Error::admission(
+                AdmissionError::Conflict,
+                "cannot update Engram overlay while server is sleeping",
+            ));
+        }
+        self.drain_in_flight_frames(executor)?;
+        executor.set_engram_overlay(state.as_deref())?;
+        for handle in &self.engram_overlays {
+            handle.set(state.clone());
+        }
+        Ok(())
     }
 
     /// Drain only currently in-flight GPU frames and KV page migrations while leaving active
@@ -5442,6 +5736,8 @@ impl<'a> Worker<'a> {
                     leader.prompt.tokens == requests[i].prompt.tokens
                         && leader.prompt.conditioning == requests[i].prompt.conditioning
                         && leader.prompt.core_parameters == requests[i].prompt.core_parameters
+                        && leader.prompt.overlay_digest == requests[i].prompt.overlay_digest
+                        && leader.prompt.untrusted_spans == requests[i].prompt.untrusted_spans
                         && leader.effective_cache_salt() == requests[i].effective_cache_salt()
                         && leader.prompt.data.language_index
                             == requests[i].prompt.data.language_index
@@ -5538,6 +5834,166 @@ impl<'a> Worker<'a> {
         close_store(self.store.take(), shutdown);
     }
 
+    /// Build stream-ordered `obs_untrusted_*` persistent buffer uploads for all dirty slots
+    /// that are safe to update right now (idle admitted slots and retired completed slots whose
+    /// final submitted fence has already completed).
+    ///
+    /// Never calls `drain_in_flight_frames`:
+    /// - Newly admitted span-carrying slots are guaranteed idle by the scheduler, so uploading
+    ///   their spans + `obs_untrusted_active = [1]` inline on `resources.model` before launching
+    ///   the next frame has zero race with any in-flight frame on other slots.
+    /// - Completed/cancelled span-carrying slots defer zeroing `obs_untrusted_span_counts[slot]`
+    ///   until `last_completed_fence >= slot_last_submitted_fence[slot]`.
+    fn prepare_ready_untrusted_uploads(
+        &self,
+    ) -> (
+        Vec<crate::execution::OwnedUpload>,
+        Vec<(usize, bool)>,
+        Option<bool>,
+        bool,
+    ) {
+        let Some(geom) = self.untrusted_span_geometry.as_ref() else {
+            return (Vec::new(), Vec::new(), None, false);
+        };
+        let span_row_bytes = geom.max_spans * 2 * size_of::<i32>();
+        let mut uploads: Vec<crate::execution::OwnedUpload> = Vec::new();
+        let mut transitions: Vec<(usize, bool)> = Vec::new();
+        let mut any_still_deferred = false;
+        let limit = self.untrusted_slot_dirty.len().min(geom.request_capacity);
+
+        let mut next_active = self.untrusted_slot_active.clone();
+        for slot in 0..limit {
+            if !self.untrusted_slot_dirty[slot] {
+                continue;
+            }
+            let spans = self
+                .active
+                .get(slot)
+                .and_then(Option::as_ref)
+                .map(|a| a.incoming.prompt.untrusted_spans.as_slice())
+                .unwrap_or(&[]);
+            let slot_in_flight = self
+                .slot_last_submitted_fence
+                .get(slot)
+                .copied()
+                .unwrap_or(0)
+                > self.last_completed_fence;
+            if !spans.is_empty() {
+                if slot_in_flight {
+                    any_still_deferred = true;
+                    continue;
+                }
+                let count = spans.len().min(geom.max_spans);
+                let mut span_bytes = vec![0u8; span_row_bytes];
+                for (idx, &[start, end]) in spans.iter().take(count).enumerate() {
+                    let off = idx * 8;
+                    span_bytes[off..off + 4].copy_from_slice(&(start as i32).to_le_bytes());
+                    span_bytes[off + 4..off + 8].copy_from_slice(&(end as i32).to_le_bytes());
+                }
+                uploads.push(crate::execution::OwnedUpload {
+                    buffer: "obs_untrusted_spans".to_owned(),
+                    offset: slot * span_row_bytes,
+                    bytes: span_bytes,
+                });
+                uploads.push(crate::execution::OwnedUpload {
+                    buffer: "obs_untrusted_span_counts".to_owned(),
+                    offset: slot * size_of::<i32>(),
+                    bytes: (count as i32).to_le_bytes().to_vec(),
+                });
+                next_active[slot] = true;
+                transitions.push((slot, true));
+            } else if !self.untrusted_slot_active[slot] {
+                // Slot was cancelled before its spans were ever uploaded; drop the dirty bit
+                // without issuing any GPU transfer.
+                next_active[slot] = false;
+                transitions.push((slot, false));
+            } else if slot_in_flight {
+                // Do not zero `obs_untrusted_span_counts[slot]` while a frame referencing this
+                // slot is still in flight; `complete()` will advance `last_completed_fence`.
+                any_still_deferred = true;
+            } else {
+                uploads.push(crate::execution::OwnedUpload {
+                    buffer: "obs_untrusted_span_counts".to_owned(),
+                    offset: slot * size_of::<i32>(),
+                    bytes: 0i32.to_le_bytes().to_vec(),
+                });
+                uploads.push(crate::execution::OwnedUpload {
+                    buffer: "obs_untrusted_spans".to_owned(),
+                    offset: slot * span_row_bytes,
+                    bytes: vec![0u8; span_row_bytes],
+                });
+                next_active[slot] = false;
+                transitions.push((slot, false));
+            }
+        }
+        let new_global = next_active.iter().any(|&active| active);
+        let next_global_opt = if new_global != self.untrusted_global_active {
+            uploads.push(crate::execution::OwnedUpload {
+                buffer: "obs_untrusted_active".to_owned(),
+                offset: 0,
+                bytes: i32::from(new_global).to_le_bytes().to_vec(),
+            });
+            Some(new_global)
+        } else {
+            None
+        };
+        (uploads, transitions, next_global_opt, any_still_deferred)
+    }
+
+    fn commit_untrusted_upload_transitions(
+        &mut self,
+        transitions: &[(usize, bool)],
+        next_global: Option<bool>,
+        any_still_deferred: bool,
+    ) {
+        for &(slot, active) in transitions {
+            if slot < self.untrusted_slot_active.len() {
+                self.untrusted_slot_active[slot] = active;
+            }
+            if slot < self.untrusted_slot_dirty.len() {
+                self.untrusted_slot_dirty[slot] = false;
+            }
+        }
+        if let Some(g) = next_global {
+            self.untrusted_global_active = g;
+        }
+        self.any_untrusted_dirty =
+            any_still_deferred || self.untrusted_slot_dirty.iter().any(|&d| d);
+    }
+
+    /// Non-draining flush of ready `obs_untrusted_*` clear/admit updates when the executor
+    /// queue is ALREADY idle (`outstanding() == 0 && kv_migration.is_none()`). Never stalls
+    /// or calls `drain_in_flight_frames`: while frames are in flight, updates piggyback inline
+    /// on the next `submit_step_with_sideband` instead.
+    fn flush_idle_untrusted_spans<E: RuntimeExecutor>(&mut self, executor: &mut E) -> Result<bool> {
+        if !self.any_untrusted_dirty {
+            return Ok(false);
+        }
+        if self.sleeping_level().is_some() || self.stop.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        if self.untrusted_span_geometry.is_none() {
+            self.untrusted_slot_dirty.fill(false);
+            self.any_untrusted_dirty = false;
+            return Ok(false);
+        }
+        if executor.outstanding() != 0 || self.kv_migration.is_some() {
+            // Never drain in-flight frames! Ready updates will piggyback inline on the next
+            // `submit()` or flush immediately once the remaining in-flight frame completes.
+            return Ok(false);
+        }
+        let (base_uploads, transitions, next_global, deferred) =
+            self.prepare_ready_untrusted_uploads();
+        if !base_uploads.is_empty() {
+            let world = executor.world_size().max(1);
+            let per_rank = (0..world).map(|_| base_uploads.clone()).collect();
+            executor.upload_rank_buffers(per_rank)?;
+        }
+        let progressed = !base_uploads.is_empty() || !transitions.is_empty();
+        self.commit_untrusted_upload_transitions(&transitions, next_global, deferred);
+        Ok(progressed)
+    }
+
     fn clear_active_slot(&mut self, slot: usize) -> Option<Active<'a>> {
         let removed = clear_active_entry(
             &mut self.active,
@@ -5549,6 +6005,12 @@ impl<'a> Worker<'a> {
             && let Some(controller) = &self.grammar_delivery
         {
             controller.unregister_slot(slot, removed.request.generation);
+        }
+        if slot < self.untrusted_slot_dirty.len()
+            && (self.untrusted_slot_active[slot] || !removed.incoming.prompt.untrusted_spans.is_empty())
+        {
+            self.untrusted_slot_dirty[slot] = true;
+            self.any_untrusted_dirty = true;
         }
         Some(removed)
     }
@@ -6458,6 +6920,8 @@ impl<'a> Worker<'a> {
             }
             incoming.restore_wait = RestoreWait::default();
             incoming.notify_admission(Ok(()));
+            let needs_untrusted_sync = !incoming.prompt.untrusted_spans.is_empty()
+                || self.untrusted_slot_active.get(slot).copied().unwrap_or(false);
             self.active[slot] = Some(Active {
                 request: handle,
                 stops: parked.stops,
@@ -6475,6 +6939,10 @@ impl<'a> Worker<'a> {
                 async_grammar: use_async_grammar,
                 in_thinking: parked.in_thinking,
             });
+            if needs_untrusted_sync && slot < self.untrusted_slot_dirty.len() {
+                self.untrusted_slot_dirty[slot] = true;
+                self.any_untrusted_dirty = true;
+            }
             return Ok((true, true));
         }
         Ok((false, progress))
@@ -6597,6 +7065,10 @@ impl<'a> Worker<'a> {
         // Reject completions if an async weight-transfer channel faulted during or before replay
         // so outputs computed over stale or invalidated VRAM weights are never published.
         self.check_async_transfers()?;
+        self.last_completed_fence = self.last_completed_fence.max(completion.fence.0);
+        for handle in &self.engram_overlays {
+            handle.clear_step(completion.fence.0);
+        }
         let completed_at_ns = super::observation::monotonic_ns();
         self.scheduler.advance_to(completed_at_ns)?;
         let measured_step = self.scheduler.submitted_step(completion.fence)?.clone();
@@ -8346,12 +8818,88 @@ impl<'a> Worker<'a> {
         } else {
             false
         };
-        let submitted = executor.submit_step(
-            graph,
-            &uploads,
-            empty_queue,
-            executor_feedback,
-        );
+        let (untrusted_uploads, untrusted_transitions, untrusted_next_global, untrusted_deferred) =
+            if self.any_untrusted_dirty && self.untrusted_span_geometry.is_some() {
+                self.prepare_ready_untrusted_uploads()
+            } else {
+                (Vec::new(), Vec::new(), None, false)
+            };
+        let any_engram_active = step.kind.is_text_forward()
+            && !self.engram_overlays.is_empty()
+            && self.engram_overlays.iter().any(|h| h.is_active());
+        let engram_step_mask: Vec<bool> = if any_engram_active
+            && self
+                .engram_overlays
+                .iter()
+                .any(|h| h.needs_step_provenance())
+        {
+            let any_lane_spans = step.lanes.iter().any(|lane| {
+                self.active
+                    .get(lane.request.slot as usize)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|a| {
+                        a.request == lane.request && !a.incoming.prompt.untrusted_spans.is_empty()
+                    })
+            });
+            if any_lane_spans {
+                let total_tokens: usize = step.lanes.iter().map(|l| l.tokens).sum();
+                let mut mask = Vec::with_capacity(total_tokens);
+                for lane in &step.lanes {
+                    let spans = self
+                        .active
+                        .get(lane.request.slot as usize)
+                        .and_then(Option::as_ref)
+                        .filter(|a| a.request == lane.request)
+                        .map(|a| a.incoming.prompt.untrusted_spans.as_slice())
+                        .unwrap_or(&[]);
+                    if spans.is_empty() {
+                        mask.resize(mask.len() + lane.tokens, false);
+                    } else {
+                        for k in 0..lane.tokens {
+                            let pos = (lane.start_position + k as u64) as u32;
+                            mask.push(super::overlays::spans_contain(spans, pos));
+                        }
+                    }
+                }
+                mask
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let mut registered_engram_step = false;
+        if any_engram_active {
+            let mask_arc: Option<Arc<[bool]>> = (!engram_step_mask.is_empty())
+                .then(|| Arc::from(engram_step_mask.as_slice()));
+            for handle in &self.engram_overlays {
+                if handle.register_step(fence.0, mask_arc.clone()) {
+                    registered_engram_step = true;
+                }
+            }
+        }
+        let sideband = crate::execution::StepSideband {
+            persistent_uploads: untrusted_uploads,
+            engram_step_mask,
+        };
+        let submitted = if sideband.is_empty() {
+            executor.submit_step(graph, &uploads, empty_queue, executor_feedback)
+        } else {
+            executor.submit_step_with_sideband(
+                graph,
+                &uploads,
+                empty_queue,
+                executor_feedback,
+                sideband,
+            )
+        };
+        if registered_engram_step
+            && !matches!(submitted, Ok(Some(returned)) if returned == fence)
+        {
+            for handle in &self.engram_overlays {
+                handle.clear_step(fence.0);
+            }
+        }
         if staged_grammar_hint
             && !matches!(submitted, Ok(Some(returned)) if returned == fence)
             && let Some(controller) = &self.grammar_delivery
@@ -8360,6 +8908,22 @@ impl<'a> Worker<'a> {
         }
         if submitted? != Some(fence) {
             return Err("executor refused a reserved scheduler submission".into());
+        }
+        if !untrusted_transitions.is_empty() || untrusted_next_global.is_some() {
+            self.commit_untrusted_upload_transitions(
+                &untrusted_transitions,
+                untrusted_next_global,
+                untrusted_deferred,
+            );
+        }
+        if step.kind.is_text_forward() {
+            for lane in &step.lanes {
+                let slot = lane.request.slot as usize;
+                if slot < self.slot_last_submitted_fence.len() {
+                    self.slot_last_submitted_fence[slot] =
+                        self.slot_last_submitted_fence[slot].max(fence.0);
+                }
+            }
         }
         observe_submission(self.metrics, &self.scheduler, step, executor.outstanding())?;
         if step.kind.is_text_forward()
@@ -10058,6 +10622,7 @@ mod tests {
                 cache_write_policy: Default::default(),
                 overlay_digest: Default::default(),
                 overlay_lease: None,
+                untrusted_spans: Vec::new(),
                 observatory_probe: false,
                 observatory_flags: Default::default(),
                 tap_recorder: None,
@@ -11342,6 +11907,7 @@ mod tests {
                         event: "ready".into(),
                         request: Some("req".into()),
                         prefetch: Some(("prefetch".into(), 64)),
+                        overlay_layout: None,
                     }],
                 },
                 ranks,

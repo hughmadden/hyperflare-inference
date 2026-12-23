@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     Result,
-    engram::{Index, Plane, PlaneSegment, Planes, Table},
+    engram::{EngramHeadRemap, EngramTableLayout, Index, Plane, PlaneSegment, Planes, Table},
     execution::GraphKind,
 };
 use std::collections::HashSet;
@@ -509,6 +509,16 @@ pub(super) fn decode<F: super::payload::Files>(
             }
         }
         let table_heads = staged_heads.unwrap_or(heads);
+        let overlay_layout = build_engram_table_layout(
+            &table.shards,
+            table.rows,
+            heads,
+            table_heads,
+            &geometry.primes,
+            &geometry.offsets,
+            rank,
+            world,
+        );
         tables.push(Table {
             layer: table.layer,
             planes,
@@ -521,9 +531,167 @@ pub(super) fn decode<F: super::payload::Files>(
             event: table.ready_event,
             request: gpu.then_some(table.request_buffer),
             prefetch: has_prefetch.then_some((table.prefetch_buffer, prefetch_max_rows)),
+            overlay_layout: Some(overlay_layout),
         });
     }
     Ok(Index { tables })
+}
+
+/// Derive exact logical head bounds and per-rank `HAS_REMAP` mappings from the exported
+/// `wire::EngramTable` shards and hash geometry (matching `EmbeddingHeadPartition` and
+/// `_engram_hash_copy_kernel` across all `world` / `lcm_shards` topologies).
+fn build_engram_table_layout(
+    shards: &[wire::EngramTableShard],
+    total_rows: u64,
+    total_heads: usize,
+    staged_heads: usize,
+    primes: &[u64],
+    offsets: &[u64],
+    rank: usize,
+    world: usize,
+) -> EngramTableLayout {
+    let world_size = world.max(1);
+    let mut all_head_bounds = Vec::with_capacity(total_heads);
+    if primes.len() == total_heads {
+        let mut cursor = 0u64;
+        for &p in primes {
+            let end = cursor.saturating_add(p);
+            all_head_bounds.push((cursor, end));
+            cursor = end;
+        }
+    } else if total_heads == 1 {
+        all_head_bounds.push((0, total_rows));
+    }
+
+    if shards.is_empty() {
+        // Keep unpartitioned shared tables rank-independent so `Index::shares_delivery_with`
+        // continues deduplicating RAM storage across local ranks.
+        let (global_heads, head_remaps) = if staged_heads == total_heads
+            && all_head_bounds.len() == total_heads
+            && offsets.len() == total_heads
+        {
+            let mut g_heads = Vec::with_capacity(total_heads);
+            let mut remaps = Vec::with_capacity(total_heads);
+            for h in 0..total_heads {
+                let (source_start, source_end) = all_head_bounds[h];
+                let sharded_start = offsets[h];
+                g_heads.push(h as u16);
+                remaps.push(EngramHeadRemap {
+                    global_head: h as u16,
+                    source_start,
+                    source_end,
+                    sharded_start,
+                    local_dst: sharded_start,
+                });
+            }
+            (g_heads, remaps)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        return EngramTableLayout {
+            total_heads,
+            total_rows,
+            global_heads,
+            head_remaps,
+            all_head_bounds,
+            world_size,
+        };
+    }
+
+    // Partitioned table (`table.partition = Some(rank)`): determine rank's owned global
+    // heads in exact GPU staged column order and each head's local mailbox destination `rd`.
+    let rank_shards: Vec<&wire::EngramTableShard> = shards
+        .iter()
+        .filter(|s| s.rank as usize == rank)
+        .collect();
+    let rank_first_row = rank_shards.first().map_or(0, |s| s.first_row);
+    let rank_end_row = rank_shards
+        .last()
+        .map_or(0, |s| s.first_row.saturating_add(s.rows));
+
+    let mut owned: Vec<(u64, u16)> = Vec::new();
+    if offsets.len() == total_heads && all_head_bounds.len() == total_heads {
+        for (h, &sharded_start) in offsets.iter().enumerate() {
+            if sharded_start >= rank_first_row && sharded_start < rank_end_row {
+                owned.push((sharded_start, h as u16));
+            }
+        }
+        // `export_metadata` lays out each rank's LCM buckets and heads monotonically by
+        // `sharded_start`, so ascending sort reproduces `EmbeddingHeadPartition.rank_heads`.
+        owned.sort_unstable_by_key(|&(sharded_start, h)| (sharded_start, h));
+    }
+
+    let (global_heads, head_remaps) = if owned.len() == staged_heads && !owned.is_empty() {
+        let mut g_heads = Vec::with_capacity(staged_heads);
+        let mut remaps = Vec::with_capacity(staged_heads);
+        for (sharded_start, h) in owned {
+            let (source_start, source_end) = all_head_bounds[h as usize];
+            g_heads.push(h);
+            remaps.push(EngramHeadRemap {
+                global_head: h,
+                source_start,
+                source_end,
+                sharded_start,
+                local_dst: sharded_start.saturating_sub(rank_first_row),
+            });
+        }
+        (g_heads, remaps)
+    } else if staged_heads < total_heads && total_heads % world_size == 0 {
+        let mut g_heads = Vec::with_capacity(staged_heads);
+        let mut remaps = Vec::with_capacity(staged_heads);
+        for slot in 0..staged_heads {
+            let h = (rank + slot * world_size) as u16;
+            g_heads.push(h);
+            if let (Some(&(source_start, source_end)), Some(&sharded_start)) =
+                (all_head_bounds.get(h as usize), offsets.get(h as usize))
+            {
+                remaps.push(EngramHeadRemap {
+                    global_head: h,
+                    source_start,
+                    source_end,
+                    sharded_start,
+                    local_dst: sharded_start.saturating_sub(rank_first_row),
+                });
+            }
+        }
+        (g_heads, remaps)
+    } else {
+        let g_heads: Vec<u16> = (0..staged_heads as u16).collect();
+        let remaps = if all_head_bounds.len() == staged_heads && offsets.len() == staged_heads {
+            g_heads
+                .iter()
+                .map(|&h| {
+                    let (source_start, source_end) = all_head_bounds[h as usize];
+                    let sharded_start = offsets[h as usize];
+                    let local_dst = if sharded_start >= rank_first_row && sharded_start < rank_end_row
+                    {
+                        sharded_start.saturating_sub(rank_first_row)
+                    } else {
+                        u64::MAX
+                    };
+                    EngramHeadRemap {
+                        global_head: h,
+                        source_start,
+                        source_end,
+                        sharded_start,
+                        local_dst,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (g_heads, remaps)
+    };
+
+    EngramTableLayout {
+        total_heads,
+        total_rows,
+        global_heads,
+        head_remaps,
+        all_head_bounds,
+        world_size,
+    }
 }
 
 #[cfg(test)]
@@ -1451,5 +1619,78 @@ mod tests {
         partial_missing.tables[0].shards[3].weights = None;
         partial_missing.tables[0].shards[3].scales = None;
         assert!(validate_shards(&partial_missing.tables[0], 2, true).is_err());
+    }
+
+    #[test]
+    fn partitioned_four_rank_strided_lcm_layout_captures_all_24_heads_and_has_remap() {
+        let archive = StubFiles::new();
+        let (mut catalog, core) = decode_fixture(4, 6, true, true);
+        // Configure exact DSF-1214 strided LCM head partition:
+        // rank r owns global heads (r, r+4, r+8, r+12, r+16, r+20) with distinct primes.
+        let world = 4usize;
+        let total_heads = 24usize;
+        let primes: Vec<u64> = (0..total_heads).map(|h| 11 + (h as u64)).collect();
+        let mut offsets = vec![0u64; total_heads];
+        let mut shard_first = 0u64;
+        let mut shards = Vec::with_capacity(world);
+        for rank in 0..world {
+            let mut rank_rows = 0u64;
+            for slot in 0..6 {
+                let gh = rank + slot * world;
+                offsets[gh] = shard_first + rank_rows;
+                rank_rows += primes[gh];
+            }
+            shards.push(wire::EngramTableShard {
+                rank: rank as u32,
+                first_row: shard_first,
+                rows: rank_rows,
+                weights: Some(wire::Span {
+                    offset: 0,
+                    nbytes: rank_rows * 256,
+                    ..Default::default()
+                }),
+                scales: Some(wire::Span {
+                    offset: rank_rows * 256,
+                    nbytes: rank_rows * 8,
+                    ..Default::default()
+                }),
+            });
+            shard_first += rank_rows;
+        }
+        let table = &mut catalog.tables[0];
+        table.rows = shard_first;
+        table.shards = shards;
+        let hash = table.hash.as_mut().unwrap();
+        hash.primes = primes.clone();
+        hash.offsets = offsets.clone();
+
+        for rank in 0..world {
+            let decoded = decode(catalog.clone(), &archive, std::slice::from_ref(&core), rank, world).unwrap();
+            let layout = decoded.tables[0]
+                .overlay_layout
+                .as_ref()
+                .expect("partitioned decode must populate overlay_layout");
+            assert_eq!(layout.total_heads, 24);
+            assert_eq!(layout.total_rows, shard_first);
+            assert_eq!(layout.world_size, 4);
+            assert_eq!(layout.all_head_bounds.len(), 24);
+            let expected_heads: Vec<u16> = (0..6).map(|s| (rank + s * world) as u16).collect();
+            assert_eq!(layout.global_heads, expected_heads);
+            assert_eq!(layout.head_remaps.len(), 6);
+            let rank_first_row = catalog.tables[0].shards[rank].first_row;
+            for (slot, remap) in layout.head_remaps.iter().enumerate() {
+                let gh = (rank + slot * world) as usize;
+                assert_eq!(remap.global_head as usize, gh);
+                let expected_src_start: u64 = primes[..gh].iter().sum();
+                assert_eq!(remap.source_start, expected_src_start);
+                assert_eq!(remap.source_end, expected_src_start + primes[gh]);
+                assert_eq!(remap.sharded_start, offsets[gh]);
+                assert_eq!(remap.local_dst, offsets[gh] - rank_first_row);
+                // Sample row translation roundtrip!
+                let sample_global = expected_src_start + 3;
+                let local_id = remap.global_to_local_row(sample_global).unwrap();
+                assert_eq!(remap.local_to_global_row(local_id), Some(sample_global));
+            }
+        }
     }
 }

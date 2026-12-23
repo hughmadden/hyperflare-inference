@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use crate::cache::Fence;
 use crate::execution::threaded::protocol::{OUTPUT_DIGEST_BYTES, OutputDigest, output_digest};
 use crate::execution::{
-    BufferReadback, ExecutionManifest, FrameCompletion, OwnedUpload, RankStream, Upload,
+    BufferReadback, ExecutionManifest, FrameCompletion, OwnedUpload, RankStream, StepSideband,
+    Upload,
 };
 use crate::{Error, ExecutionError, Failure, Result};
 
@@ -40,6 +41,12 @@ pub(super) const RESUMED_ROCE: u8 = 23;
 pub(super) const UPLOAD_RANK_BUFFERS_MORE: u8 = 24;
 pub(super) const UPLOAD_RANK_BUFFERS: u8 = 25;
 pub(super) const UPLOADED_RANK_BUFFERS: u8 = 26;
+pub(super) const SET_ENGRAM_OVERLAY_MORE: u8 = 27;
+pub(super) const SET_ENGRAM_OVERLAY: u8 = 28;
+pub(super) const ENGRAM_OVERLAY_ACK: u8 = 29;
+/// Optional bit in `PREPARE`'s `step_flags` indicating a trailing [`StepSideband`] section
+/// (`engram_step_mask` bitmap + stream-ordered `persistent_uploads`). Never set on stock steps.
+const STEP_FLAG_HAS_SIDEBAND: usize = 1 << 2;
 /// Sub-operations carried in the first byte of a `SLEEP` frame payload.
 pub(super) const SLEEP_OP_EXECUTE: u8 = 0;
 pub(super) const SLEEP_OP_VALIDATE: u8 = 1;
@@ -651,6 +658,7 @@ pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
 /// Split validated uploads into bounded packets while preserving element alignment,
 /// reusing `packet` across steps.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(super) fn prepare_into(
     packet: &mut Vec<u8>,
     manifest: &ExecutionManifest,
@@ -659,19 +667,146 @@ pub(super) fn prepare_into(
     requires_empty_queue: bool,
     blocks_following: bool,
     uploads: &[Upload<'_>],
+    send: impl FnMut(u8, &[u8]) -> Result<()>,
+) -> Result<()> {
+    prepare_into_with_sideband(
+        packet,
+        manifest,
+        fence,
+        graph,
+        requires_empty_queue,
+        blocks_following,
+        uploads,
+        &StepSideband::default(),
+        send,
+    )
+}
+
+fn encode_sideband_bytes(manifest: &ExecutionManifest, sideband: &StepSideband) -> Result<Vec<u8>> {
+    let mask_bytes = sideband.engram_step_mask.len().div_ceil(8);
+    let persistent_est = sideband.persistent_uploads.iter().fold(0usize, |acc, u| {
+        acc.saturating_add(24).saturating_add(u.bytes.len())
+    });
+    let mut out = Vec::with_capacity(16 + mask_bytes + persistent_est);
+    number(&mut out, sideband.engram_step_mask.len());
+    if mask_bytes > 0 {
+        let base = out.len();
+        out.resize(base + mask_bytes, 0);
+        for (idx, &flag) in sideband.engram_step_mask.iter().enumerate() {
+            if flag {
+                out[base + (idx / 8)] |= 1u8 << (idx % 8);
+            }
+        }
+    }
+    number(&mut out, sideband.persistent_uploads.len());
+    for upload in &sideband.persistent_uploads {
+        let index = manifest
+            .buffers
+            .iter()
+            .position(|buffer| buffer.name == upload.buffer)
+            .ok_or_else(|| invalid("rank sideband upload buffer is absent"))?;
+        let align = manifest.buffers[index].dtype.size();
+        if !upload.offset.is_multiple_of(align)
+            || !upload.bytes.len().is_multiple_of(align)
+            || upload
+                .offset
+                .checked_add(upload.bytes.len())
+                .is_none_or(|end| end > manifest.buffers[index].nbytes)
+        {
+            return Err(invalid("rank sideband upload range or alignment is invalid"));
+        }
+        number(&mut out, index);
+        number(&mut out, upload.offset);
+        number(&mut out, upload.bytes.len());
+        out.extend_from_slice(&upload.bytes);
+    }
+    Ok(out)
+}
+
+fn decode_sideband_bytes(
+    manifest: &ExecutionManifest,
+    reader: &mut Reader<'_>,
+) -> Result<StepSideband> {
+    let mask_len = reader.number()?;
+    let mask_bytes_len = mask_len.div_ceil(8);
+    let mask_raw = reader.bytes(mask_bytes_len)?;
+    let mut engram_step_mask = Vec::with_capacity(mask_len);
+    for idx in 0..mask_len {
+        engram_step_mask.push(((mask_raw[idx / 8] >> (idx % 8)) & 1) != 0);
+    }
+    let persistent_count = reader.number()?;
+    if persistent_count > reader.0.len() / 24 {
+        return Err(invalid("invalid rank sideband upload count"));
+    }
+    let mut persistent_uploads = Vec::with_capacity(persistent_count);
+    for _ in 0..persistent_count {
+        let index = reader.number()?;
+        let buffer = manifest
+            .buffers
+            .get(index)
+            .ok_or_else(|| invalid("rank sideband upload buffer index out of range"))?;
+        let align = buffer.dtype.size();
+        let offset = reader.number()?;
+        let size = reader.number()?;
+        if !offset.is_multiple_of(align)
+            || !size.is_multiple_of(align)
+            || offset.checked_add(size).is_none_or(|end| end > buffer.nbytes)
+        {
+            return Err(invalid("rank sideband upload range or alignment is invalid"));
+        }
+        let chunk = reader.bytes(size)?;
+        persistent_uploads.push(OwnedUpload {
+            buffer: buffer.name.clone(),
+            offset,
+            bytes: chunk.to_vec(),
+        });
+    }
+    Ok(StepSideband {
+        persistent_uploads,
+        engram_step_mask,
+    })
+}
+
+/// Split validated uploads into bounded packets while preserving element alignment,
+/// reusing `packet` across steps, and piggybacking optional [`StepSideband`] onto the
+/// terminal `PREPARE` packet with zero overhead when `sideband.is_empty()`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_into_with_sideband(
+    packet: &mut Vec<u8>,
+    manifest: &ExecutionManifest,
+    fence: Fence,
+    graph: usize,
+    requires_empty_queue: bool,
+    blocks_following: bool,
+    uploads: &[Upload<'_>],
+    sideband: &StepSideband,
     mut send: impl FnMut(u8, &[u8]) -> Result<()>,
 ) -> Result<()> {
-    let capacity = uploads.iter().fold(32usize, |size, upload| {
-        size.saturating_add(24).saturating_add(upload.bytes.len())
-    }).min(MAX_PACKET);
+    let sideband_bytes = if sideband.is_empty() {
+        None
+    } else {
+        let encoded = encode_sideband_bytes(manifest, sideband)?;
+        if 32usize.saturating_add(encoded.len()) > MAX_PACKET {
+            return Err(invalid("rank step sideband exceeds control packet capacity"));
+        }
+        Some(encoded)
+    };
+    let capacity = uploads
+        .iter()
+        .fold(32usize, |size, upload| {
+            size.saturating_add(24).saturating_add(upload.bytes.len())
+        })
+        .saturating_add(sideband_bytes.as_ref().map_or(0, Vec::len))
+        .min(MAX_PACKET);
     packet.clear();
     packet.reserve(capacity);
-    let step_flags = (usize::from(requires_empty_queue) << 1) | usize::from(blocks_following);
-    for value in [fence.0 as usize, graph, step_flags, 0] {
+    let base_step_flags = (usize::from(requires_empty_queue) << 1) | usize::from(blocks_following);
+    for value in [fence.0 as usize, graph, base_step_flags, 0] {
         number(packet, value);
     }
     let mut count = 0;
-    let mut flush = |packet: &mut Vec<u8>, count: &mut usize, tag| -> Result<()> {
+    let mut flush = |packet: &mut Vec<u8>, count: &mut usize, tag, flags: usize| -> Result<()> {
+        packet[16..24].copy_from_slice(&(flags as u64).to_le_bytes());
         packet[24..32].copy_from_slice(&(*count as u64).to_le_bytes());
         send(tag, packet)?;
         packet.truncate(32);
@@ -689,7 +824,7 @@ pub(super) fn prepare_into(
             let available = MAX_PACKET.saturating_sub(packet.len() + 24);
             let size = (available / alignment * alignment).min(bytes.len());
             if size == 0 {
-                flush(packet, &mut count, PREPARE_MORE)?;
+                flush(packet, &mut count, PREPARE_MORE, base_step_flags)?;
                 continue;
             }
             for value in [index, offset, size] {
@@ -701,7 +836,22 @@ pub(super) fn prepare_into(
             bytes = &bytes[size..];
         }
     }
-    flush(packet, &mut count, PREPARE)?;
+    if let Some(sb) = sideband_bytes {
+        if packet.len().saturating_add(sb.len()) > MAX_PACKET {
+            if count > 0 {
+                flush(packet, &mut count, PREPARE_MORE, base_step_flags)?;
+            }
+        }
+        packet.extend_from_slice(&sb);
+        flush(
+            packet,
+            &mut count,
+            PREPARE,
+            base_step_flags | STEP_FLAG_HAS_SIDEBAND,
+        )?;
+    } else {
+        flush(packet, &mut count, PREPARE, base_step_flags)?;
+    }
     packet.clear();
     if packet.capacity() > MAX_RETAINED_RX_CAPACITY {
         *packet = Vec::with_capacity(INITIAL_RX_CAPACITY);
@@ -709,15 +859,28 @@ pub(super) fn prepare_into(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn receive_prepare(
+    channel: &mut Channel,
+    manifest: &ExecutionManifest,
+    tag: u8,
+    bytes: Vec<u8>,
+) -> Result<(Fence, usize, bool, bool, Vec<OwnedUpload>)> {
+    let (fence, graph, req_empty, blocks, owned, _sideband) =
+        receive_prepare_with_sideband(channel, manifest, tag, bytes)?;
+    Ok((fence, graph, req_empty, blocks, owned))
+}
+
+pub(super) fn receive_prepare_with_sideband(
     channel: &mut Channel,
     manifest: &ExecutionManifest,
     mut tag: u8,
     mut bytes: Vec<u8>,
-) -> Result<(Fence, usize, bool, bool, Vec<OwnedUpload>)> {
+) -> Result<(Fence, usize, bool, bool, Vec<OwnedUpload>, StepSideband)> {
     let mut identity = None;
     let mut remaining = manifest.input_frame_bytes;
     let mut owned: Vec<OwnedUpload> = Vec::new();
+    let mut sideband = StepSideband::default();
     loop {
         if ![PREPARE, PREPARE_MORE].contains(&tag) {
             return Err(invalid("expected rank prepare packet"));
@@ -725,12 +888,20 @@ pub(super) fn receive_prepare(
         let mut reader = Reader(&bytes);
         let fence = Fence(reader.number()? as u64);
         let graph = reader.number()?;
-        let (requires_empty_queue, blocks_following) = match reader.number()? {
+        let raw_flags = reader.number()?;
+        if raw_flags > (3 | STEP_FLAG_HAS_SIDEBAND) {
+            return Err(invalid("invalid step barrier flags"));
+        }
+        let has_sideband = (raw_flags & STEP_FLAG_HAS_SIDEBAND) != 0;
+        if has_sideband && tag != PREPARE {
+            return Err(invalid("step sideband is only valid on terminal PREPARE packet"));
+        }
+        let (requires_empty_queue, blocks_following) = match raw_flags & 3 {
             0 => (false, false),
             1 => (false, true),
             2 => (true, false),
             3 => (true, true),
-            _ => return Err(invalid("invalid step barrier flags")),
+            _ => unreachable!(),
         };
         let received = (fence, graph, requires_empty_queue, blocks_following);
         if identity.is_some_and(|expected| expected != received) {
@@ -738,6 +909,9 @@ pub(super) fn receive_prepare(
         }
         identity = Some(received);
         let part = uploads(manifest, &mut reader, &mut remaining)?;
+        if has_sideband {
+            sideband = decode_sideband_bytes(manifest, &mut reader)?;
+        }
         reader.end()?;
         if tag == PREPARE_MORE && part.is_empty() {
             return Err(invalid("empty rank prepare continuation"));
@@ -753,7 +927,14 @@ pub(super) fn receive_prepare(
             }
         }
         if tag == PREPARE {
-            return Ok((fence, graph, requires_empty_queue, blocks_following, owned));
+            return Ok((
+                fence,
+                graph,
+                requires_empty_queue,
+                blocks_following,
+                owned,
+                sideband,
+            ));
         }
         (tag, bytes) = channel.wait(false)?;
     }
@@ -1152,6 +1333,56 @@ pub(super) fn receive_rank_buffer_uploads(
         reader.end()?;
         if tag == UPLOAD_RANK_BUFFERS {
             return Ok(owned);
+        }
+        (tag, bytes) = channel.wait(false)?;
+    }
+}
+
+/// Chunk and send a serialized `EngramOverlayState` payload over `RankStream`.
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub(super) fn send_engram_overlay_bytes(
+    payload: &[u8],
+    mut send: impl FnMut(u8, &[u8]) -> Result<()>,
+) -> Result<()> {
+    if payload.len() <= MAX_PACKET {
+        return send(SET_ENGRAM_OVERLAY, payload);
+    }
+    let mut pos = 0usize;
+    while pos < payload.len() {
+        let end = (pos + MAX_PACKET).min(payload.len());
+        let tag = if end < payload.len() {
+            SET_ENGRAM_OVERLAY_MORE
+        } else {
+            SET_ENGRAM_OVERLAY
+        };
+        send(tag, &payload[pos..end])?;
+        pos = end;
+    }
+    Ok(())
+}
+
+/// Receive one or more `SET_ENGRAM_OVERLAY_MORE` frames terminated by `SET_ENGRAM_OVERLAY`
+/// and decode the resulting `Option<Arc<EngramOverlayState>>`.
+pub(super) fn receive_engram_overlay(
+    channel: &mut Channel,
+    mut tag: u8,
+    mut bytes: Vec<u8>,
+) -> Result<Option<std::sync::Arc<crate::engram::EngramOverlayState>>> {
+    let max_bytes = MAX_PACKET.saturating_mul(4);
+    let mut combined = Vec::new();
+    loop {
+        if ![SET_ENGRAM_OVERLAY, SET_ENGRAM_OVERLAY_MORE].contains(&tag) {
+            return Err(invalid("expected rank Engram overlay packet"));
+        }
+        if tag == SET_ENGRAM_OVERLAY_MORE && bytes.is_empty() {
+            return Err(invalid("empty rank Engram overlay continuation"));
+        }
+        if combined.len().saturating_add(bytes.len()) > max_bytes {
+            return Err(invalid("rank Engram overlay payload exceeds size limit"));
+        }
+        combined.extend_from_slice(&bytes);
+        if tag == SET_ENGRAM_OVERLAY {
+            return crate::engram::decode_engram_overlay_state(&combined);
         }
         (tag, bytes) = channel.wait(false)?;
     }

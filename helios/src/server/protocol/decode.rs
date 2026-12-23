@@ -774,6 +774,13 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
     if present(body, "core_parameters") {
         options.core_parameters = core_parameter_map(&body["core_parameters"])?;
     }
+    if present(body, "untrusted_spans") {
+        options.untrusted_spans = parse_untrusted_spans_value(&body["untrusted_spans"])?;
+    }
+    if present(body, "untrusted_image_indices") {
+        options.untrusted_image_indices =
+            parse_untrusted_image_indices_value(&body["untrusted_image_indices"])?;
+    }
     if present(body, "chat_template_kwargs") {
         options.template.extend(
             body["chat_template_kwargs"]
@@ -784,6 +791,46 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
     }
     Ok((options, text_format))
 }
+pub(in crate::server) fn parse_untrusted_spans_value(value: &Value) -> Result<Vec<[u32; 2]>> {
+    let items = value
+        .as_array()
+        .ok_or("untrusted_spans must be an array of [start, end] integer pairs")?;
+    let mut raw = Vec::with_capacity(items.len());
+    for item in items {
+        let pair = item
+            .as_array()
+            .filter(|a| a.len() == 2)
+            .ok_or("each untrusted_spans entry must be a [start, end] pair")?;
+        let start = pair[0]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or("untrusted_spans start must be a non-negative uint32 integer")?;
+        let end = pair[1]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or("untrusted_spans end must be a non-negative uint32 integer")?;
+        raw.push([start, end]);
+    }
+    crate::server::overlays::canonicalize_untrusted_spans(&raw)
+}
+
+pub(in crate::server) fn parse_untrusted_image_indices_value(value: &Value) -> Result<Vec<usize>> {
+    let items = value
+        .as_array()
+        .ok_or("untrusted_image_indices must be an array of non-negative integers")?;
+    let mut indices = Vec::with_capacity(items.len());
+    for item in items {
+        let idx = item
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or("untrusted_image_indices entries must be non-negative integers")?;
+        indices.push(idx);
+    }
+    indices.sort_unstable();
+    indices.dedup();
+    Ok(indices)
+}
+
 fn raw_prompts(value: &Value) -> Result<Vec<RawPrompt>> {
     if let Some(text) = value.as_str() {
         return Ok(vec![RawPrompt::Text(text.into())]);
@@ -1104,9 +1151,13 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
         .and_then(Value::as_str)
         .map(str::to_owned);
     let core_parameters_supplied = body.get("core_parameters").is_some();
+    let untrusted_spans_supplied = present(&body, "untrusted_spans");
+    let untrusted_image_indices_supplied = present(&body, "untrusted_image_indices");
     Ok(Decoded {
         model,
         core_parameters_supplied,
+        untrusted_spans_supplied,
+        untrusted_image_indices_supplied,
         request,
         stream: flag(&body, "stream", false)?,
         echo: flag(&body, "echo", false)?,

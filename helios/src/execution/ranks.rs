@@ -10,7 +10,7 @@
 use super::OwnedUpload;
 use super::{
     ExecutionManifest, FrameCompletion, GraphExecutor, RankStream, SleepLevel,
-    SleepOutcome, TensorParallelExecutor, Upload, WakeOutcome,
+    SleepOutcome, StepSideband, TensorParallelExecutor, Upload, WakeOutcome,
 };
 use crate::{Result, Shutdown, cache::Fence, offload::PeerGraphLeases};
 
@@ -26,7 +26,7 @@ enum RankExecutorInner {
 }
 
 impl RankExecutorInner {
-    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    #[allow(dead_code)]
     fn submit_step(
         &mut self,
         graph: usize,
@@ -34,16 +34,57 @@ impl RankExecutorInner {
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
+        self.submit_step_with_sideband(
+            graph,
+            uploads,
+            requires_empty_queue,
+            blocks_following,
+            StepSideband::default(),
+        )
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    fn submit_step_with_sideband(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+        sideband: StepSideband,
+    ) -> Result<Option<Fence>> {
         match self {
-            Self::Local(executor) => {
-                executor.submit_step(graph, uploads, requires_empty_queue, blocks_following)
-            }
-            Self::Parallel(executor) => {
-                executor.submit_step(graph, uploads, requires_empty_queue, blocks_following)
-            }
-            Self::Threaded(executor) => {
-                executor.submit_step(graph, uploads, requires_empty_queue, blocks_following)
-            }
+            Self::Local(executor) => executor.submit_step_with_sideband(
+                graph,
+                uploads,
+                requires_empty_queue,
+                blocks_following,
+                &sideband.persistent_uploads,
+            ),
+            Self::Parallel(executor) => executor.submit_step_with_sideband(
+                graph,
+                uploads,
+                requires_empty_queue,
+                blocks_following,
+                sideband,
+            ),
+            Self::Threaded(executor) => executor.submit_step_with_sideband(
+                graph,
+                uploads,
+                requires_empty_queue,
+                blocks_following,
+                &sideband.persistent_uploads,
+            ),
+        }
+    }
+
+    #[cfg(feature = "server")]
+    fn set_engram_overlay(
+        &mut self,
+        state: Option<&crate::engram::EngramOverlayState>,
+    ) -> Result<()> {
+        match self {
+            Self::Local(_) | Self::Threaded(_) => Ok(()),
+            Self::Parallel(executor) => executor.set_engram_overlay(state),
         }
     }
 
@@ -304,13 +345,47 @@ impl RankExecutor {
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
+        self.submit_step_with_sideband(
+            graph,
+            uploads,
+            requires_empty_queue,
+            blocks_following,
+            StepSideband::default(),
+        )
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn submit_step_with_sideband(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+        sideband: StepSideband,
+    ) -> Result<Option<Fence>> {
         let inner = &mut self.inner;
         self.leases.with_submit_lease(
             graph,
             inner,
-            |inner| inner.submit_step(graph, uploads, requires_empty_queue, blocks_following),
+            |inner| {
+                inner.submit_step_with_sideband(
+                    graph,
+                    uploads,
+                    requires_empty_queue,
+                    blocks_following,
+                    sideband,
+                )
+            },
             |inner| inner.is_poisoned(),
         )
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn set_engram_overlay(
+        &mut self,
+        state: Option<&crate::engram::EngramOverlayState>,
+    ) -> Result<()> {
+        self.inner.set_engram_overlay(state)
     }
 
     #[allow(dead_code)]

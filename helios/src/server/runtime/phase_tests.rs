@@ -250,6 +250,7 @@ impl Fixture {
             tml_guard: None,
             overlay_digest: Default::default(),
             overlay_lease: None,
+            untrusted_spans: Vec::new(),
             observatory_probe: false,
             observatory_flags: Default::default(),
             tap_recorder: None,
@@ -4803,6 +4804,8 @@ fn group_runtime(
             max_resume_batch: 0,
             has_scored_prefill: false,
             tap_hub: super::super::observatory::TapHub::new(),
+        engram_overlays: Vec::new(),
+        engram_tables: Vec::new(),
         },
         receiver,
     )
@@ -5402,6 +5405,8 @@ fn http_state_for_manifest(
         max_resume_batch: 0,
         has_scored_prefill: false,
         tap_hub: super::super::observatory::TapHub::new(),
+        engram_overlays: Vec::new(),
+        engram_tables: Vec::new(),
     });
     let response_model =
         super::super::models::response_name(model.config(), served_names).to_owned();
@@ -15527,6 +15532,8 @@ fn async_transfer_health_during_sleep_transition_allows_draining_and_idle_but_fa
         max_resume_batch: 0,
         has_scored_prefill: false,
         tap_hub: super::super::observatory::TapHub::new(),
+        engram_overlays: Vec::new(),
+        engram_tables: Vec::new(),
     };
 
     // Running is healthy in both awake and paused checks.
@@ -15722,7 +15729,8 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
                 | AdminCommand::ArmObservatoryProbe { reply, .. }
                 | AdminCommand::DisarmObservatoryProbe { reply, .. }
                 | AdminCommand::ArmExclusiveSteering { reply, .. }
-                | AdminCommand::DisarmExclusiveSteering { reply, .. } => {
+                | AdminCommand::DisarmExclusiveSteering { reply, .. }
+                | AdminCommand::SetEngramOverlay { reply, .. } => {
                     let _ = reply.send(Ok(()));
                 }
             }
@@ -15763,6 +15771,8 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         max_resume_batch: 0,
         has_scored_prefill: false,
         tap_hub: super::super::observatory::TapHub::new(),
+        engram_overlays: Vec::new(),
+        engram_tables: Vec::new(),
     });
     model.attach_sleep_controller(mock_sleep.clone());
     let aliases = super::super::models::ModelAliases::empty_for_test(
@@ -16099,7 +16109,8 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
                 | AdminCommand::ArmObservatoryProbe { reply, .. }
                 | AdminCommand::DisarmObservatoryProbe { reply, .. }
                 | AdminCommand::ArmExclusiveSteering { reply, .. }
-                | AdminCommand::DisarmExclusiveSteering { reply, .. } => {
+                | AdminCommand::DisarmExclusiveSteering { reply, .. }
+                | AdminCommand::SetEngramOverlay { reply, .. } => {
                     let _ = reply.send(Ok(()));
                 }
             }
@@ -16140,6 +16151,8 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         max_resume_batch: 0,
         has_scored_prefill: false,
         tap_hub: super::super::observatory::TapHub::new(),
+        engram_overlays: Vec::new(),
+        engram_tables: Vec::new(),
     });
     model.attach_sleep_controller(faulty.clone());
     let aliases = super::super::models::ModelAliases::empty_for_test(
@@ -16594,7 +16607,8 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
                 | AdminCommand::ArmObservatoryProbe { reply, .. }
                 | AdminCommand::DisarmObservatoryProbe { reply, .. }
                 | AdminCommand::ArmExclusiveSteering { reply, .. }
-                | AdminCommand::DisarmExclusiveSteering { reply, .. } => {
+                | AdminCommand::DisarmExclusiveSteering { reply, .. }
+                | AdminCommand::SetEngramOverlay { reply, .. } => {
                     let _ = reply.send(Ok(()));
                 }
             }
@@ -16638,6 +16652,8 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
         max_resume_batch: 0,
         has_scored_prefill: false,
         tap_hub: super::super::observatory::TapHub::new(),
+        engram_overlays: Vec::new(),
+        engram_tables: Vec::new(),
     });
     model.attach_sleep_controller(mock_sleep.clone());
 
@@ -16924,7 +16940,8 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
                 | AdminCommand::ArmObservatoryProbe { reply, .. }
                 | AdminCommand::DisarmObservatoryProbe { reply, .. }
                 | AdminCommand::ArmExclusiveSteering { reply, .. }
-                | AdminCommand::DisarmExclusiveSteering { reply, .. } => {
+                | AdminCommand::DisarmExclusiveSteering { reply, .. }
+                | AdminCommand::SetEngramOverlay { reply, .. } => {
                     let _ = reply.send(Ok(()));
                 }
             }
@@ -16987,6 +17004,8 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
         max_resume_batch: 0,
         has_scored_prefill: false,
         tap_hub: super::super::observatory::TapHub::new(),
+        engram_overlays: Vec::new(),
+        engram_tables: Vec::new(),
     });
     model.attach_sleep_controller(mock_sleep.clone());
 
@@ -17174,6 +17193,8 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
         max_resume_batch: 0,
         has_scored_prefill: false,
         tap_hub: super::super::observatory::TapHub::new(),
+        engram_overlays: Vec::new(),
+        engram_tables: Vec::new(),
     });
     let grammar = crate::grammar::GrammarCompiler::new(
         fixture.frontend.tokenizer(),
@@ -17797,6 +17818,8 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
         max_resume_batch: 0,
         has_scored_prefill: false,
         tap_hub: super::super::observatory::TapHub::new(),
+        engram_overlays: Vec::new(),
+        engram_tables: Vec::new(),
     });
     let grammar = crate::grammar::GrammarCompiler::new(
         fixture.frontend.tokenizer(),
@@ -18410,7 +18433,8 @@ impl ControlledWakeHarness {
                     | AdminCommand::ArmObservatoryProbe { reply, .. }
                     | AdminCommand::DisarmObservatoryProbe { reply, .. }
                     | AdminCommand::ArmExclusiveSteering { reply, .. }
-                    | AdminCommand::DisarmExclusiveSteering { reply, .. } => {
+                    | AdminCommand::DisarmExclusiveSteering { reply, .. }
+                    | AdminCommand::SetEngramOverlay { reply, .. } => {
                         let _ = reply.send(Ok(()));
                     }
                 }
@@ -18454,6 +18478,8 @@ impl ControlledWakeHarness {
             max_resume_batch: 0,
             has_scored_prefill: false,
             tap_hub: super::super::observatory::TapHub::new(),
+        engram_overlays: Vec::new(),
+        engram_tables: Vec::new(),
         });
         model.attach_sleep_controller(mock.clone());
 
@@ -21627,6 +21653,7 @@ async fn prefill_anchor_completes_with_finish_reason_stop_zero_output_and_full_p
         defer_uneconomical_anchor: false,
         overlay_digest: Default::default(),
         overlay_lease: None,
+        untrusted_spans: Vec::new(),
         observatory_probe: false,
         observatory_flags: Default::default(),
         tap_recorder: None,

@@ -583,7 +583,11 @@ async fn run_prefill_anchor(
 
     let (overlay_digest, overlay_lease) = state
         .overlays
-        .acquire_request_binding(model.config(), &prepared.prompt.core_parameters)
+        .acquire_request_binding(
+            model.config(),
+            &prepared.prompt.core_parameters,
+            &prepared.prompt.untrusted_spans,
+        )
         .map_err(|e| map_error_to_status(&e))?;
     prepared.prompt.overlay_digest = overlay_digest;
     prepared.prompt.overlay_lease = overlay_lease;
@@ -692,6 +696,8 @@ impl ContinuationService for ContinuationsGrpc {
         request: Request<CreateContinuationRequest>,
     ) -> std::result::Result<Response<proto::ContinuationInfo>, Status> {
         self.ensure_enabled()?;
+        let admin_authorized =
+            super::overlays::is_admin_authorized_extensions(request.extensions());
         let req = request.into_inner();
         let (model, _) = self
             .state
@@ -704,6 +710,8 @@ impl ContinuationService for ContinuationsGrpc {
             .collect::<std::result::Result<_, _>>()?;
         let tools = convert_tools(req.tools)?;
         let core_parameters = convert_core_parameters(req.core_parameters);
+        super::overlays::validate_client_lab_controls(admin_authorized, false, &core_parameters)
+            .map_err(|(_, msg)| Status::permission_denied(msg))?;
         let cache_salt = (!req.cache_salt.is_empty()).then_some(req.cache_salt);
 
         model
@@ -803,6 +811,8 @@ impl ContinuationService for ContinuationsGrpc {
         request: Request<Streaming<AppendRequest>>,
     ) -> std::result::Result<Response<AppendResponse>, Status> {
         self.ensure_enabled()?;
+        let admin_authorized =
+            super::overlays::is_admin_authorized_extensions(request.extensions());
         let started = Instant::now();
         let (model, _) = self
             .state
@@ -862,6 +872,8 @@ impl ContinuationService for ContinuationsGrpc {
                 (!header.cache_salt.is_empty()).then_some(header.cache_salt),
             )
         };
+        super::overlays::validate_client_lab_controls(admin_authorized, false, &core_parameters)
+            .map_err(|(_, msg)| Status::permission_denied(msg))?;
         model
             .config()
             .contract
@@ -1018,6 +1030,8 @@ impl ContinuationService for ContinuationsGrpc {
             .state
             .text_runtime()
             .map_err(|e| map_error_to_status(&e))?;
+        let admin_authorized =
+            super::overlays::is_admin_authorized_extensions(request.extensions());
 
         let inbound = request.into_inner();
         let state = self.state.clone();
@@ -1026,7 +1040,7 @@ impl ContinuationService for ContinuationsGrpc {
         );
 
         tokio::spawn(async move {
-            run_session_loop(state, inbound, out_tx).await;
+            run_session_loop(state, admin_authorized, inbound, out_tx).await;
         });
 
         let stream = async_stream::stream! {
@@ -1086,6 +1100,7 @@ fn make_session_error(
 
 async fn run_session_loop(
     state: Arc<HttpState>,
+    admin_authorized: bool,
     mut inbound: Streaming<SessionClientEvent>,
     out_tx: mpsc::Sender<std::result::Result<SessionServerEvent, Status>>,
 ) {
@@ -1151,6 +1166,7 @@ async fn run_session_loop(
                                                 }
                                                 if !handle_session_client_event(
                                                     &state,
+                                                    admin_authorized,
                                                     msg,
                                                     &out_tx,
                                                     &mut sequence,
@@ -1208,6 +1224,7 @@ async fn run_session_loop(
                         Some(Ok(msg)) => {
                             if !handle_session_client_event(
                                 &state,
+                                admin_authorized,
                                 msg,
                                 &out_tx,
                                 &mut sequence,
@@ -1241,6 +1258,7 @@ async fn run_session_loop(
                         Some(Ok(msg)) => {
                             if !handle_session_client_event(
                                 &state,
+                                admin_authorized,
                                 msg,
                                 &out_tx,
                                 &mut sequence,
@@ -1262,6 +1280,7 @@ async fn run_session_loop(
 
 async fn handle_session_client_event(
     state: &Arc<HttpState>,
+    admin_authorized: bool,
     msg: SessionClientEvent,
     out_tx: &mpsc::Sender<std::result::Result<SessionServerEvent, Status>>,
     sequence: &mut u64,
@@ -1291,7 +1310,7 @@ async fn handle_session_client_event(
             let (turn_tx, turn_rx) = mpsc::channel(SESSION_EVENT_BUFFER);
             let turn_state = state.clone();
             let handle = tokio::spawn(async move {
-                run_session_turn(turn_state, start, turn_tx).await;
+                run_session_turn(turn_state, admin_authorized, start, turn_tx).await;
             });
             *active_turn = Some(ActiveTurnTask {
                 handle,
@@ -1520,6 +1539,7 @@ async fn apply_parsed_events(
 
 async fn run_session_turn(
     state: Arc<HttpState>,
+    admin_authorized: bool,
     start: StartTurn,
     tx: mpsc::Sender<TurnOutput>,
 ) {
@@ -1618,6 +1638,14 @@ async fn run_session_turn(
             }
         };
         let core_parameters = convert_core_parameters(start.core_parameters);
+        if let Err((_, msg)) = super::overlays::validate_client_lab_controls(
+            admin_authorized,
+            false,
+            &core_parameters,
+        ) {
+            let _ = emit_turn_error(&tx, "permission_denied", msg, true).await;
+            return;
+        }
         let cache_salt = (!start.cache_salt.is_empty()).then_some(start.cache_salt);
         (tools, core_parameters, cache_salt)
     };
@@ -1806,7 +1834,11 @@ async fn run_session_turn(
 
     let (overlay_digest, overlay_lease) = match state
         .overlays
-        .acquire_request_binding(model.config(), &prepared.prompt.core_parameters)
+        .acquire_request_binding(
+            model.config(),
+            &prepared.prompt.core_parameters,
+            &prepared.prompt.untrusted_spans,
+        )
     {
         Ok(binding) => binding,
         Err(err) => {

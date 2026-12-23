@@ -1851,6 +1851,7 @@ fn grammar_delivery_manifest_rejects_overlapping_engram_readiness_interval() {
                     event: "ready".into(),
                     request: Some("requests".into()),
                     prefetch: None,
+                    overlay_layout: None,
                 }],
             },
             1,

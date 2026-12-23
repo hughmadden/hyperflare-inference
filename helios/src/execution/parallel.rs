@@ -22,7 +22,7 @@ use std::{
 
 use super::{
     ExecutionManifest, FrameCompletion, GraphExecutor, OwnedUpload, RankStream, SleepController,
-    SleepLevel, SleepOutcome, Upload, WakeOutcome,
+    SleepLevel, SleepOutcome, StepSideband, Upload, WakeOutcome,
     kv_migration::{KvMigrationOutcome, KvMigrationStart},
     threaded::protocol,
     watchdog::{
@@ -115,6 +115,7 @@ struct Pending {
     requires_empty_queue: bool,
     blocks_following: bool,
     uploads: Vec<OwnedUpload>,
+    sideband: StepSideband,
     dispatched: Instant,
     committed: bool,
     queued: bool,
@@ -207,6 +208,16 @@ trait ParallelRankEngine {
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>>;
+    fn validate_submission_step_with_sideband(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+        _persistent_uploads: &[OwnedUpload],
+    ) -> Result<Option<Fence>> {
+        self.validate_submission_step(graph, uploads, requires_empty_queue, blocks_following)
+    }
     fn submit_step(
         &mut self,
         graph: usize,
@@ -214,6 +225,16 @@ trait ParallelRankEngine {
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>>;
+    fn submit_step_with_sideband(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+        _persistent_uploads: &[OwnedUpload],
+    ) -> Result<Option<Fence>> {
+        self.submit_step(graph, uploads, requires_empty_queue, blocks_following)
+    }
     fn poll(&mut self) -> Result<Option<FrameCompletion>>;
     fn run_tuning_graph(&mut self, _index: usize) -> Result<()> {
         Ok(())
@@ -311,6 +332,23 @@ impl ParallelRankEngine for GraphExecutor {
             blocks_following,
         )
     }
+    fn validate_submission_step_with_sideband(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+        persistent_uploads: &[OwnedUpload],
+    ) -> Result<Option<Fence>> {
+        GraphExecutor::validate_submission_step_with_sideband(
+            self,
+            graph,
+            uploads,
+            requires_empty_queue,
+            blocks_following,
+            persistent_uploads,
+        )
+    }
     fn submit_step(
         &mut self,
         graph: usize,
@@ -324,6 +362,23 @@ impl ParallelRankEngine for GraphExecutor {
             uploads,
             requires_empty_queue,
             blocks_following,
+        )
+    }
+    fn submit_step_with_sideband(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+        persistent_uploads: &[OwnedUpload],
+    ) -> Result<Option<Fence>> {
+        GraphExecutor::submit_step_with_sideband(
+            self,
+            graph,
+            uploads,
+            requires_empty_queue,
+            blocks_following,
+            persistent_uploads,
         )
     }
     fn poll(&mut self) -> Result<Option<FrameCompletion>> {
@@ -609,6 +664,7 @@ impl TensorParallelExecutor {
         self.0.submit(graph, uploads, grammar)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn submit_step(
         &mut self,
         graph: usize,
@@ -616,8 +672,39 @@ impl TensorParallelExecutor {
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
-        self.0
-            .submit_step(graph, uploads, requires_empty_queue, blocks_following)
+        self.0.submit_step_with_sideband(
+            graph,
+            uploads,
+            requires_empty_queue,
+            blocks_following,
+            StepSideband::default(),
+        )
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn submit_step_with_sideband(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+        sideband: StepSideband,
+    ) -> Result<Option<Fence>> {
+        self.0.submit_step_with_sideband(
+            graph,
+            uploads,
+            requires_empty_queue,
+            blocks_following,
+            sideband,
+        )
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn set_engram_overlay(
+        &mut self,
+        state: Option<&crate::engram::EngramOverlayState>,
+    ) -> Result<()> {
+        self.0.set_engram_overlay(state)
     }
 
     pub fn poll(&mut self) -> Result<Option<FrameCompletion>> {
@@ -897,6 +984,23 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
+        self.submit_step_with_sideband(
+            graph,
+            uploads,
+            requires_empty_queue,
+            blocks_following,
+            StepSideband::default(),
+        )
+    }
+
+    fn submit_step_with_sideband(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+        sideband: StepSideband,
+    ) -> Result<Option<Fence>> {
         if let Some(error) = &self.poison {
             return Err(error.clone());
         }
@@ -927,11 +1031,12 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             }
             self.rollover_collectives()?;
         }
-        let Some(fence) = (match self.local.validate_submission_step(
+        let Some(fence) = (match self.local.validate_submission_step_with_sideband(
             graph,
             uploads,
             requires_empty_queue,
             blocks_following,
+            &sideband.persistent_uploads,
         ) {
             Ok(fence) => fence,
             Err(error) => {
@@ -944,6 +1049,26 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             return Ok(None);
         };
         let queued = !self.pending.is_empty();
+        let result = wire::prepare_into_with_sideband(
+            &mut self.prepare_buf,
+            self.local.manifest(),
+            fence,
+            graph,
+            requires_empty_queue,
+            blocks_following,
+            uploads,
+            &sideband,
+            |tag, bytes| {
+                for peer in &mut self.peers {
+                    peer.channel.send(tag, bytes)?;
+                }
+                Ok(())
+            },
+        );
+        if let Err(error) = result {
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
         self.pending.push_back(Pending {
             fence,
             graph,
@@ -960,29 +1085,11 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                     bytes: u.bytes.to_vec(),
                 })
                 .collect(),
+            sideband,
             ready: vec![false; self.peers.len()],
             completions: (0..=self.peers.len()).map(|_| None).collect(),
             peer_output_digests: vec![Vec::new(); self.peers.len()],
         });
-        let result = wire::prepare_into(
-            &mut self.prepare_buf,
-            self.local.manifest(),
-            fence,
-            graph,
-            requires_empty_queue,
-            blocks_following,
-            uploads,
-            |tag, bytes| {
-                for peer in &mut self.peers {
-                    peer.channel.send(tag, bytes)?;
-                }
-                Ok(())
-            },
-        );
-        if let Err(error) = result {
-            self.poison = Some(error.clone());
-            return Err(error);
-        }
         #[cfg(unix)]
         {
             self.last_activity = Instant::now();
@@ -1321,11 +1428,12 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             if frame.committed { continue; }
             if !protocol::ready_to_commit(frame) { break; }
             let uploads = frame.uploads();
-            if self.local.validate_submission_step(
+            if self.local.validate_submission_step_with_sideband(
                 frame.graph,
                 &uploads,
                 frame.requires_empty_queue,
                 frame.blocks_following,
+                &frame.sideband.persistent_uploads,
             )? != Some(frame.fence)
             {
                 return Err(invalid("rank-zero reservation changed before commit"));
@@ -1335,11 +1443,12 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                 &mut self.peers,
                 |peer| peer.channel.send(COMMIT, &payload),
                 || {
-                    if self.local.submit_step(
+                    if self.local.submit_step_with_sideband(
                         frame.graph,
                         &uploads,
                         frame.requires_empty_queue,
                         frame.blocks_following,
+                        &frame.sideband.persistent_uploads,
                     )? != Some(frame.fence)
                     {
                         return Err(invalid(
@@ -1606,6 +1715,79 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         }
         if let Some(err) = recoverable_error {
             return Err(err);
+        }
+        self.watchdog_state.record_progress();
+        Ok(())
+    }
+
+    /// Broadcast a CPU shadow Engram overlay snapshot (or clear `None`) to every peer process
+    /// in parallel while the execution queue is idle.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    fn set_engram_overlay(
+        &mut self,
+        state: Option<&crate::engram::EngramOverlayState>,
+    ) -> Result<()> {
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if self.shutdown.is_some() {
+            return Err(invalid("tensor-parallel executor is closed"));
+        }
+        if !self.pending.is_empty() || self.local.outstanding() != 0 || self.migration.is_some() {
+            return Err(Error::execution(
+                crate::ExecutionError::State,
+                "cannot update peer Engram overlay while frames or KV migrations are outstanding",
+            ));
+        }
+        let encoded = crate::engram::encode_engram_overlay_state(state);
+        self.watchdog_state.record_progress();
+        let deadline = Instant::now() + self.timeout.max(Duration::from_secs(1));
+        let watchdog = self.watchdog_state.clone();
+        let payload_ref = encoded.as_slice();
+        let peer_results = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(self.peers.len());
+            for (peer_idx, peer) in self.peers.iter_mut().enumerate() {
+                let rank = peer_idx + 1;
+                let wd = watchdog.clone();
+                handles.push(scope.spawn(move || -> (usize, Result<()>) {
+                    let outcome = (|| -> Result<()> {
+                        #[cfg(not(unix))]
+                        peer.channel.nonblocking(false)?;
+                        send_engram_overlay_bytes(payload_ref, |tag, data| {
+                            peer.channel.send(tag, data)?;
+                            wd.record_progress();
+                            Ok(())
+                        })?;
+                        let reply = peer
+                            .channel
+                            .receive_until(ENGRAM_OVERLAY_ACK, deadline)?;
+                        wd.record_progress();
+                        let rest = decode_recoverable_status(rank, &reply)?;
+                        Reader(rest).end()?;
+                        Ok(())
+                    })();
+                    (rank, outcome)
+                }));
+            }
+            let mut results = Vec::with_capacity(handles.len());
+            for handle in handles {
+                match handle.join() {
+                    Ok(item) => results.push(item),
+                    Err(_) => results.push((
+                        0,
+                        Err(invalid("rank Engram overlay broadcast thread panicked")),
+                    )),
+                }
+            }
+            results
+        });
+        for (_rank, result) in peer_results {
+            if let Err(err) = result {
+                if !matches!(err, Error::Admission(_)) {
+                    self.poison = Some(err.clone());
+                }
+                return Err(err);
+            }
         }
         self.watchdog_state.record_progress();
         Ok(())
@@ -2223,6 +2405,9 @@ fn drain_peer_outstanding_frames<E: ParallelRankEngine>(
     let deadline = Instant::now() + timeout;
     while executor.outstanding() != 0 {
         if let Some(completed) = executor.poll()? {
+            if let Some(binding) = &executor.manifest().engram {
+                binding.shared.overlay().clear_step(completed.fence.0);
+            }
             leases.release_through(completed.fence);
             started.pop_front();
             wire::completion_into(&completed, completion_buf);
@@ -2251,7 +2436,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
 ) -> Result<()> {
     #[cfg(unix)]
     channel.nonblocking(true)?;
-    let mut prepared: Option<(Fence, usize, bool, bool, Vec<OwnedUpload>)> = None;
+    let mut prepared: Option<(Fence, usize, bool, bool, Vec<OwnedUpload>, StepSideband)> = None;
     let mut ready_pending = false;
     let mut prepared_at: Option<Instant> = None;
     let mut migration_started: Option<Instant> = None;
@@ -2382,21 +2567,29 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                         return Err(invalid("rank prepare arrived while RoCE collectives are paused"));
                     }
                     if prepared.is_some() { return Err(invalid("rank already has a prepared frame")); }
-                    let (fence, graph, requires_empty_queue, blocks_following, owned) =
-                        receive_prepare(channel, executor.manifest(), tag, bytes)?;
+                    let (fence, graph, requires_empty_queue, blocks_following, owned, sideband) =
+                        receive_prepare_with_sideband(channel, executor.manifest(), tag, bytes)?;
                     let uploads: Vec<_> = owned.iter().map(|upload| Upload {
                         buffer: &upload.buffer, offset: upload.offset, bytes: &upload.bytes,
                     }).collect();
-                    if executor.validate_submission_step(
+                    if executor.validate_submission_step_with_sideband(
                         graph,
                         &uploads,
                         requires_empty_queue,
                         blocks_following,
+                        &sideband.persistent_uploads,
                     )? != Some(fence)
                     {
                         return Err(invalid("rank submission sequence or capacity differs"));
                     }
-                    prepared = Some((fence, graph, requires_empty_queue, blocks_following, owned));
+                    prepared = Some((
+                        fence,
+                        graph,
+                        requires_empty_queue,
+                        blocks_following,
+                        owned,
+                        sideband,
+                    ));
                     if leases.should_drain_for_offload() {
                         ready_pending = true;
                         prepared_at = None;
@@ -2416,24 +2609,46 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     }
                     let (fence, graph) = read_identity(&bytes)?;
                     prepared_at = None;
-                    let (expected, expected_graph, requires_empty_queue, blocks_following, owned) =
-                        prepared.take()
-                            .ok_or_else(|| invalid("rank commit arrived without preparation"))?;
+                    let (
+                        expected,
+                        expected_graph,
+                        requires_empty_queue,
+                        blocks_following,
+                        owned,
+                        sideband,
+                    ) = prepared
+                        .take()
+                        .ok_or_else(|| invalid("rank commit arrived without preparation"))?;
                     if fence != expected || graph != expected_graph {
                         return Err(invalid("rank commit identity differs"));
                     }
+                    let engram_overlay = executor
+                        .manifest()
+                        .engram
+                        .as_ref()
+                        .map(|binding| binding.shared.overlay());
+                    let registered_engram_step = if let Some(ref handle) = engram_overlay
+                        && handle.is_active()
+                    {
+                        let mask = (!sideband.engram_step_mask.is_empty())
+                            .then(|| Arc::<[bool]>::from(sideband.engram_step_mask.as_slice()));
+                        handle.register_step(fence.0, mask)
+                    } else {
+                        false
+                    };
                     let uploads: Vec<_> = owned.iter().map(|upload| Upload {
                         buffer: &upload.buffer, offset: upload.offset, bytes: &upload.bytes,
                     }).collect();
-                    let submitted = leases.with_submit_lease(
+                    let submit_res = leases.with_submit_lease(
                         graph,
                         executor,
                         |executor| {
-                            if executor.submit_step(
+                            if executor.submit_step_with_sideband(
                                 graph,
                                 &uploads,
                                 requires_empty_queue,
                                 blocks_following,
+                                &sideband.persistent_uploads,
                             )? != Some(fence)
                             {
                                 return Err(invalid("rank lost its prepared submission"));
@@ -2441,7 +2656,13 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                             Ok(Some(fence))
                         },
                         |_| true,
-                    )?;
+                    );
+                    if submit_res.is_err() && registered_engram_step
+                        && let Some(ref handle) = engram_overlay
+                    {
+                        handle.clear_step(fence.0);
+                    }
+                    let submitted = submit_res?;
                     debug_assert_eq!(submitted, Some(fence));
                     started.push_back(Instant::now());
                     watchdog_state.record_progress();
@@ -2718,11 +2939,39 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     }
                     watchdog_state.record_progress();
                 }
+                SET_ENGRAM_OVERLAY | SET_ENGRAM_OVERLAY_MORE => {
+                    if roce_paused {
+                        return Err(invalid(
+                            "rank Engram overlay arrived while RoCE collectives are paused",
+                        ));
+                    }
+                    if active {
+                        return Err(invalid(
+                            "rank Engram overlay arrived with outstanding frames",
+                        ));
+                    }
+                    match receive_engram_overlay(channel, tag, bytes) {
+                        Ok(next_state) => {
+                            if let Some(binding) = &executor.manifest().engram {
+                                binding.shared.overlay().set(next_state);
+                            }
+                            channel.send(ENGRAM_OVERLAY_ACK, &[REPLY_OK])?;
+                        }
+                        Err(err) => {
+                            let reply = encode_recoverable_error(&err);
+                            channel.send(ENGRAM_OVERLAY_ACK, &reply)?;
+                        }
+                    }
+                    watchdog_state.record_progress();
+                }
                 _ => return Err(invalid("unexpected rank command")),
             }
         }
         if let Some(completed) = executor.poll()? {
             progress = true;
+            if let Some(binding) = &executor.manifest().engram {
+                binding.shared.overlay().clear_step(completed.fence.0);
+            }
             leases.release_through(completed.fence);
             started.pop_front();
             wire::completion_into(&completed, &mut completion_buf);
@@ -2768,7 +3017,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
             && !leases.should_drain_for_offload()
         {
             progress = true;
-            if let Some((fence, graph, _, _, _)) = prepared.as_ref() {
+            if let Some((fence, graph, _, _, _, _)) = prepared.as_ref() {
                 let payload = identity(*fence, *graph);
                 channel.send(READY, &payload)?;
                 prepared_at = Some(Instant::now());

@@ -131,6 +131,7 @@ impl PreparedTables {
                 event: source.event.clone(),
                 request: source.request.clone(),
                 prefetch: None,
+                overlay_layout: None,
             });
         }
         Ok(Arc::new(Index { tables }))

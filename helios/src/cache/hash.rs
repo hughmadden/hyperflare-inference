@@ -17,27 +17,50 @@ pub struct ConditioningEvent {
     pub identity: [u8; 32],
 }
 
-/// Active weight-overlay digests mixed into a request's [`PrefixHistory`] root hash.
+/// Active weight-overlay and lab-control digests mixed into a request's [`PrefixHistory`]
+/// root hash.
 ///
-/// When both fields are `None`, no overlay bytes are mixed in and the root hash remains
+/// When all fields are `None`, no overlay bytes are mixed in and the root hash remains
 /// bit-identical to stock prefix histories.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct OverlayDigest {
     /// Digest of the LoRA adapter loaded in the request's resolved `lora_slot` when
     /// `lora_slot >= 0` and `lora_scale != 0.0`.
     pub lora_slot_digest: Option<[u8; 32]>,
-    /// Digest of the active dynamic 4-stream steering/ablation state (`None` when disabled).
+    /// Digest of the active dynamic 4-stream steering/ablation profile (`None` when disabled).
     pub dynamic_steering_digest: Option<[u8; 32]>,
+    /// Digest of the LoRA adapter loaded in the request's resolved `span_lora_slot` when
+    /// `span_lora_slot >= 0` and `span_lora_scale != 0.0`.
+    pub span_lora_slot_digest: Option<[u8; 32]>,
+    /// Canonical FP32 bit pattern of `span_lora_scale` when `span_lora_slot` is active.
+    pub span_lora_scale_bits: Option<u32>,
+    /// SHA-256 digest of the request's canonicalized `untrusted_spans` (`None` when empty).
+    pub untrusted_spans_digest: Option<[u8; 32]>,
+    /// SHA-256 digest of the request's active MoE router logit-bias profile (`None` when disabled).
+    pub router_bias_digest: Option<[u8; 32]>,
+    /// SHA-256 digest of the active CPU shadow/delta Engram overlay (`None` when disabled).
+    pub engram_overlay_digest: Option<[u8; 32]>,
 }
 
 impl OverlayDigest {
     pub fn is_empty(self) -> bool {
-        self.lora_slot_digest.is_none() && self.dynamic_steering_digest.is_none()
+        self.lora_slot_digest.is_none()
+            && self.dynamic_steering_digest.is_none()
+            && !self.has_lab_fields()
+    }
+
+    pub fn has_lab_fields(self) -> bool {
+        self.span_lora_slot_digest.is_some()
+            || self.span_lora_scale_bits.is_some()
+            || self.untrusted_spans_digest.is_some()
+            || self.router_bias_digest.is_some()
+            || self.engram_overlay_digest.is_some()
     }
 }
 
 const PREFIX_BLOCK_DOMAIN: &[u8; 22] = b"flare-prefix-block-v1\0";
 const PREFIX_OVERLAY_DOMAIN: &[u8; 24] = b"flare-prefix-overlay-v1\0";
+const PREFIX_OVERLAY_V2_DOMAIN: &[u8; 24] = b"flare-prefix-overlay-v2\0";
 
 #[inline]
 fn update_tokens_le(hash: &mut Blake2b<U16>, tokens: &[u32]) {
@@ -157,6 +180,44 @@ impl PrefixHistory {
                     hash.update(digest);
                 }
                 None => hash.update([0u8]),
+            }
+            if overlay.has_lab_fields() {
+                hash.update(PREFIX_OVERLAY_V2_DOMAIN);
+                match overlay.span_lora_slot_digest {
+                    Some(digest) => {
+                        hash.update([1u8]);
+                        hash.update(digest);
+                    }
+                    None => hash.update([0u8]),
+                }
+                match overlay.span_lora_scale_bits {
+                    Some(bits) => {
+                        hash.update([1u8]);
+                        hash.update(bits.to_le_bytes());
+                    }
+                    None => hash.update([0u8]),
+                }
+                match overlay.untrusted_spans_digest {
+                    Some(digest) => {
+                        hash.update([1u8]);
+                        hash.update(digest);
+                    }
+                    None => hash.update([0u8]),
+                }
+                match overlay.router_bias_digest {
+                    Some(digest) => {
+                        hash.update([1u8]);
+                        hash.update(digest);
+                    }
+                    None => hash.update([0u8]),
+                }
+                match overlay.engram_overlay_digest {
+                    Some(digest) => {
+                        hash.update([1u8]);
+                        hash.update(digest);
+                    }
+                    None => hash.update([0u8]),
+                }
             }
         }
         Self {
@@ -500,7 +561,7 @@ mod tests {
             None,
             Some(OverlayDigest {
                 lora_slot_digest: Some([0xAA; 32]),
-                dynamic_steering_digest: None,
+                ..Default::default()
             }),
         );
         adapter_a.append(&tokens, &[]).unwrap();
@@ -511,7 +572,7 @@ mod tests {
             None,
             Some(OverlayDigest {
                 lora_slot_digest: Some([0xBB; 32]),
-                dynamic_steering_digest: None,
+                ..Default::default()
             }),
         );
         adapter_b.append(&tokens, &[]).unwrap();
@@ -527,7 +588,7 @@ mod tests {
             None,
             Some(OverlayDigest {
                 lora_slot_digest: Some([0xAA; 32]),
-                dynamic_steering_digest: None,
+                ..Default::default()
             }),
         );
         adapter_a_half.append(&tokens, &[]).unwrap();
@@ -539,8 +600,8 @@ mod tests {
             stock_params,
             None,
             Some(OverlayDigest {
-                lora_slot_digest: None,
                 dynamic_steering_digest: Some([0x11; 32]),
+                ..Default::default()
             }),
         );
         stock_steered_1.append(&tokens, &[]).unwrap();
@@ -550,8 +611,8 @@ mod tests {
             stock_params,
             None,
             Some(OverlayDigest {
-                lora_slot_digest: None,
                 dynamic_steering_digest: Some([0x22; 32]),
+                ..Default::default()
             }),
         );
         stock_steered_2.append(&tokens, &[]).unwrap();
@@ -566,10 +627,91 @@ mod tests {
             Some(OverlayDigest {
                 lora_slot_digest: Some([0xAA; 32]),
                 dynamic_steering_digest: Some([0x11; 32]),
+                ..Default::default()
             }),
         );
         lora_plus_steer.append(&tokens, &[]).unwrap();
         assert_ne!(adapter_a.aligned_boundaries(), lora_plus_steer.aligned_boundaries());
         assert_ne!(stock_steered_1.aligned_boundaries(), lora_plus_steer.aligned_boundaries());
+    }
+
+    #[test]
+    fn prefix_history_lab_overlay_fields_isolate_every_dimension_with_stock_parity() {
+        let identity = [19u8; 32];
+        let tokens: Vec<u32> = (1..=(HASH_BLOCK_TOKENS as u32 * 2)).collect();
+        let make = |overlay: OverlayDigest| {
+            let mut h = PrefixHistory::with_core_parameters_salt_and_overlay(
+                identity,
+                [],
+                None,
+                Some(overlay),
+            );
+            h.append(&tokens, &[]).unwrap();
+            h.aligned_boundaries().to_vec()
+        };
+
+        let mut baseline = PrefixHistory::with_core_parameters_and_salt(identity, [], None);
+        baseline.append(&tokens, &[]).unwrap();
+        let stock = make(OverlayDigest::default());
+        assert_eq!(stock, baseline.aligned_boundaries());
+
+        let variants = [
+            stock,
+            make(OverlayDigest {
+                span_lora_slot_digest: Some([0x11; 32]),
+                span_lora_scale_bits: Some(1.0_f32.to_bits()),
+                ..Default::default()
+            }),
+            make(OverlayDigest {
+                span_lora_slot_digest: Some([0x11; 32]),
+                span_lora_scale_bits: Some(0.5_f32.to_bits()),
+                ..Default::default()
+            }),
+            make(OverlayDigest {
+                span_lora_slot_digest: Some([0x22; 32]),
+                span_lora_scale_bits: Some(1.0_f32.to_bits()),
+                ..Default::default()
+            }),
+            make(OverlayDigest {
+                untrusted_spans_digest: Some([0x33; 32]),
+                ..Default::default()
+            }),
+            make(OverlayDigest {
+                untrusted_spans_digest: Some([0x34; 32]),
+                ..Default::default()
+            }),
+            make(OverlayDigest {
+                router_bias_digest: Some([0x44; 32]),
+                ..Default::default()
+            }),
+            make(OverlayDigest {
+                router_bias_digest: Some([0x45; 32]),
+                ..Default::default()
+            }),
+            make(OverlayDigest {
+                engram_overlay_digest: Some([0x55; 32]),
+                ..Default::default()
+            }),
+            make(OverlayDigest {
+                engram_overlay_digest: Some([0x56; 32]),
+                ..Default::default()
+            }),
+            make(OverlayDigest {
+                span_lora_slot_digest: Some([0x11; 32]),
+                span_lora_scale_bits: Some(1.0_f32.to_bits()),
+                untrusted_spans_digest: Some([0x33; 32]),
+                router_bias_digest: Some([0x44; 32]),
+                engram_overlay_digest: Some([0x55; 32]),
+                ..Default::default()
+            }),
+        ];
+        for i in 0..variants.len() {
+            for j in (i + 1)..variants.len() {
+                assert_ne!(
+                    variants[i], variants[j],
+                    "overlay variants {i} and {j} must not collide in PrefixHistory"
+                );
+            }
+        }
     }
 }

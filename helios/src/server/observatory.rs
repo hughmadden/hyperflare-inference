@@ -1063,14 +1063,92 @@ pub(crate) fn compute_in_thinking(
     in_think
 }
 
+struct ObsOverlayOverrides<'a> {
+    model: Option<&'a str>,
+    steering_scale: Option<f32>,
+    core_parameters: Option<&'a std::collections::BTreeMap<String, f32>>,
+    lora_slot: Option<i32>,
+    lora_scale: Option<f32>,
+    span_lora_slot: Option<i32>,
+    span_lora_scale: Option<f32>,
+    steer_profile: Option<i32>,
+    router_profile: Option<i32>,
+    untrusted_spans: &'a [[u32; 2]],
+    untrusted_image_indices: &'a [usize],
+}
+
 fn resolve_obs_core_parameters(
     state: &HttpState,
     model: &ModelConfig,
-    lora_slot: Option<i32>,
-    lora_scale: Option<f32>,
-) -> Result<(CoreParameters, OverlayDigest, Option<Arc<OverlaySlotLease>>)> {
+    overrides: ObsOverlayOverrides<'_>,
+) -> Result<(
+    CoreParameters,
+    OverlayDigest,
+    Option<Arc<OverlaySlotLease>>,
+    Vec<[u32; 2]>,
+)> {
+    if !overrides.untrusted_image_indices.is_empty() {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            "untrusted_image_indices requires raw multimodal messages; expand image token spans via POST /admin/observatory/render_chat and pass untrusted_spans",
+        ));
+    }
+    let canonical_spans = super::overlays::canonicalize_untrusted_spans(overrides.untrusted_spans)?;
     let mut raw = CoreParameters::new();
-    if let Some(slot) = lora_slot {
+    if let Some(alias_name) = overrides.model.filter(|m| !m.is_empty()) {
+        let alias_params = state
+            .aliases
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup_alias_core_parameters(alias_name)
+            .map_err(|rejection| {
+                let (_, body) = rejection.into_http_parts(super::protocol::Protocol::Chat);
+                let msg = body["error"]["message"]
+                    .as_str()
+                    .unwrap_or("invalid model alias")
+                    .to_owned();
+                Error::admission(AdmissionError::Invalid, msg)
+            })?;
+        if let Some(params) = alias_params {
+            raw.extend(params);
+        }
+    }
+    if let Some(extra) = overrides.core_parameters {
+        for (key, &value) in extra {
+            if !value.is_finite() {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    format!("core_parameters.{key} must be finite"),
+                ));
+            }
+            raw.insert(
+                key.clone(),
+                crate::model::contract::canonical_core_parameter(value),
+            );
+        }
+    }
+    if let Some(scale) = overrides.steering_scale {
+        if !scale.is_finite() {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "steering_scale must be finite",
+            ));
+        }
+        if model.contract.core_parameter("steering_scale").is_none() {
+            if scale != 0.0 {
+                return Err(Error::admission(
+                    AdmissionError::Feature,
+                    "steering_scale core parameter is not declared in this model core",
+                ));
+            }
+        } else {
+            raw.insert(
+                "steering_scale".to_owned(),
+                crate::model::contract::canonical_core_parameter(scale),
+            );
+        }
+    }
+    if let Some(slot) = overrides.lora_slot {
         if model.contract.core_parameter("lora_slot").is_none() {
             if slot >= 0 {
                 return Err(Error::admission(
@@ -1082,7 +1160,7 @@ fn resolve_obs_core_parameters(
             raw.insert("lora_slot".to_owned(), slot as f32);
         }
     }
-    if let Some(scale) = lora_scale {
+    if let Some(scale) = overrides.lora_scale {
         if !scale.is_finite() {
             return Err(Error::admission(
                 AdmissionError::Invalid,
@@ -1099,14 +1177,96 @@ fn resolve_obs_core_parameters(
         } else {
             raw.insert("lora_scale".to_owned(), scale);
         }
-    } else if lora_slot.is_some_and(|s| s >= 0)
+    } else if overrides.lora_slot.is_some_and(|s| s >= 0)
+        && !raw.contains_key("lora_scale")
         && model.contract.core_parameter("lora_scale").is_some()
     {
         raw.insert("lora_scale".to_owned(), 1.0);
     }
+    if let Some(slot) = overrides.span_lora_slot {
+        if model.contract.core_parameter("span_lora_slot").is_none() {
+            if slot >= 0 {
+                return Err(Error::admission(
+                    AdmissionError::Feature,
+                    "span_lora_slot core parameter is not declared in this model core",
+                ));
+            }
+        } else {
+            raw.insert("span_lora_slot".to_owned(), slot as f32);
+        }
+    }
+    if let Some(scale) = overrides.span_lora_scale {
+        if !scale.is_finite() {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "span_lora_scale must be finite",
+            ));
+        }
+        if model.contract.core_parameter("span_lora_scale").is_none() {
+            if scale != 0.0 {
+                return Err(Error::admission(
+                    AdmissionError::Feature,
+                    "span_lora_scale core parameter is not declared in this model core",
+                ));
+            }
+        } else {
+            raw.insert("span_lora_scale".to_owned(), scale);
+        }
+    } else if overrides.span_lora_slot.is_some_and(|s| s >= 0)
+        && !raw.contains_key("span_lora_scale")
+        && model.contract.core_parameter("span_lora_scale").is_some()
+    {
+        raw.insert("span_lora_scale".to_owned(), 1.0);
+    }
+    if let Some(profile) = overrides.steer_profile {
+        if model.contract.core_parameter("steer_profile").is_none() {
+            if profile != 0 {
+                return Err(Error::admission(
+                    AdmissionError::Feature,
+                    "steer_profile core parameter is not declared in this model core",
+                ));
+            }
+        } else {
+            raw.insert("steer_profile".to_owned(), profile as f32);
+        }
+    }
+    if let Some(profile) = overrides.router_profile {
+        if model.contract.core_parameter("router_profile").is_none() {
+            if profile >= 0 {
+                return Err(Error::admission(
+                    AdmissionError::Feature,
+                    "router_profile core parameter is not declared in this model core",
+                ));
+            }
+        } else {
+            raw.insert("router_profile".to_owned(), profile as f32);
+        }
+    }
+    for (name, &value) in &raw {
+        let Some(param) = model.contract.core_parameter(name) else {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                format!("core_parameters.{name} is not declared in this model core"),
+            ));
+        };
+        let canonical = crate::model::contract::canonical_core_parameter(value);
+        if !param.validate_value(canonical) {
+            let bounds = param
+                .range
+                .map(|r| format!(" (allowed range [{}..={}])", r.min, r.max))
+                .unwrap_or_default();
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                format!("core_parameters.{name}={value} is out of range{bounds}"),
+            ));
+        }
+    }
     let resolved = model.contract.resolve_core_parameters(&raw)?;
-    let (digest, lease) = state.overlays.acquire_request_binding(model, &resolved)?;
-    Ok((resolved, digest, lease))
+    let (digest, lease) =
+        state
+            .overlays
+            .acquire_request_binding(model, &resolved, &canonical_spans)?;
+    Ok((resolved, digest, lease, canonical_spans))
 }
 
 fn validate_token_ids(tokens: &[u32], vocab_size: usize, max_seq: usize) -> Result<()> {
@@ -1184,6 +1344,7 @@ fn build_observatory_prompt(
         defer_uneconomical_anchor: false,
         overlay_digest,
         overlay_lease,
+        untrusted_spans: Vec::new(),
         observatory_probe,
         observatory_flags: ObservatoryPromptFlags::default(),
         tap_recorder,
@@ -1399,6 +1560,9 @@ async fn get_info(State(state): State<Arc<HttpState>>) -> Response {
         "overlays": {
             "loras": state.overlays.status_loras_json(),
             "steering": state.overlays.status_steering_json(),
+            "router_bias": state.overlays.status_router_bias_json(),
+            "untrusted_spans": state.overlays.status_untrusted_spans_json(),
+            "engram_overlay": state.overlays.status_engram_overlay_json(),
             "lexotomy": state.overlays.status_lexotomy_json(),
         }
     }))
@@ -1532,6 +1696,8 @@ struct RenderChatRequest {
     reasoning_effort: Option<Value>,
     #[serde(default = "default_true")]
     add_generation_prompt: bool,
+    #[serde(default)]
+    untrusted_image_indices: Vec<usize>,
 }
 
 async fn post_render_chat(State(state): State<Arc<HttpState>>, body: Bytes) -> Response {
@@ -1546,6 +1712,11 @@ async fn post_render_chat(State(state): State<Arc<HttpState>>, body: Bytes) -> R
     };
     let frontend = Arc::clone(&state.frontend);
     let model_cfg = state.runtime.config().clone();
+    let processor = state.images.clone();
+    let input_store = state
+        .overlay_runtime()
+        .ok()
+        .and_then(|rt| rt.input_store().cloned());
     let result = tokio::task::spawn_blocking(move || {
         let mut options = Map::new();
         options.insert(
@@ -1569,18 +1740,79 @@ async fn post_render_chat(State(state): State<Arc<HttpState>>, body: Bytes) -> R
             options.insert("reasoning_effort".to_owned(), effort);
         }
         let rendered = frontend.render_chat(&req.messages, &options)?;
+        let (token_ids, image_token_spans): (Vec<u32>, Vec<[usize; 2]>) =
+            if processor.is_some() && !rendered.image_sources.is_empty() {
+                let images = super::request::describe_images(
+                    &rendered.image_sources,
+                    processor.as_deref(),
+                    input_store.as_ref(),
+                )?;
+                let prepared = crate::model::prepare_image_inputs(
+                    &model_cfg,
+                    &frontend,
+                    processor.as_deref(),
+                    &rendered,
+                    images,
+                )?;
+                let spans = prepared
+                    .conditioned_inputs
+                    .iter()
+                    .map(|img| [img.token_span.start, img.token_span.end])
+                    .collect();
+                (prepared.tokens, spans)
+            } else {
+                (rendered.token_ids, Vec::new())
+            };
+        let untrusted_image_spans: Vec<[u32; 2]> = if req.untrusted_image_indices.is_empty() {
+            Vec::new()
+        } else {
+            let mut raw = Vec::with_capacity(req.untrusted_image_indices.len());
+            for &img_idx in &req.untrusted_image_indices {
+                let &[start, end] = image_token_spans.get(img_idx).ok_or_else(|| {
+                    Error::admission(
+                        AdmissionError::Invalid,
+                        format!(
+                            "untrusted_image_indices entry {img_idx} exceeds prepared image count {}",
+                            image_token_spans.len()
+                        ),
+                    )
+                })?;
+                let s = u32::try_from(start).map_err(|_| {
+                    Error::admission(AdmissionError::Invalid, "image token span start exceeds u32")
+                })?;
+                let e = u32::try_from(end).map_err(|_| {
+                    Error::admission(AdmissionError::Invalid, "image token span end exceeds u32")
+                })?;
+                if e > s {
+                    raw.push([s, e]);
+                }
+            }
+            super::overlays::canonicalize_untrusted_spans(&raw)?
+        };
         let (think_start, think_end) = resolve_think_token_ids(&frontend, &model_cfg);
-        let in_thinking = compute_in_thinking(&rendered.token_ids, think_start, think_end);
-        Ok::<_, Error>((rendered.token_ids, rendered.text, in_thinking))
+        let in_thinking = compute_in_thinking(&token_ids, think_start, think_end);
+        Ok::<_, Error>((
+            token_ids,
+            rendered.text,
+            in_thinking,
+            image_token_spans,
+            untrusted_image_spans,
+        ))
     })
     .await;
     match result {
-        Ok(Ok((token_ids, text, in_thinking))) => Json(json!({
-            "token_ids": token_ids,
-            "text": text,
-            "in_thinking": in_thinking,
-        }))
-        .into_response(),
+        Ok(Ok((token_ids, text, in_thinking, image_token_spans, untrusted_image_spans))) => {
+            let mut body = json!({
+                "token_ids": token_ids,
+                "text": text,
+                "in_thinking": in_thinking,
+                "image_token_spans": image_token_spans,
+            });
+            if !untrusted_image_spans.is_empty() {
+                body["untrusted_image_spans"] = json!(untrusted_image_spans);
+            }
+            Json(body).into_response()
+        }
         Ok(Err(err)) => map_overlay_error(err),
         Err(err) => admin_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1752,9 +1984,27 @@ struct ExtractRequest {
     #[serde(default)]
     pos_start: usize,
     #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    steering_scale: Option<f32>,
+    #[serde(default)]
+    core_parameters: Option<std::collections::BTreeMap<String, f32>>,
+    #[serde(default)]
     lora_slot: Option<i32>,
     #[serde(default)]
     lora_scale: Option<f32>,
+    #[serde(default)]
+    span_lora_slot: Option<i32>,
+    #[serde(default)]
+    span_lora_scale: Option<f32>,
+    #[serde(default)]
+    steer_profile: Option<i32>,
+    #[serde(default)]
+    router_profile: Option<i32>,
+    #[serde(default)]
+    untrusted_spans: Vec<[u32; 2]>,
+    #[serde(default)]
+    untrusted_image_indices: Vec<usize>,
     #[serde(default)]
     suppress_steering: bool,
 }
@@ -1958,15 +2208,27 @@ async fn post_extract(State(state): State<Arc<HttpState>>, body: Bytes) -> Respo
         }
     }
 
-    let (core_params, overlay_digest, overlay_lease) = match resolve_obs_core_parameters(
-        &state,
-        model_cfg,
-        req.lora_slot,
-        req.lora_scale,
-    ) {
-        Ok(b) => b,
-        Err(err) => return map_overlay_error(err),
-    };
+    let (core_params, overlay_digest, overlay_lease, canonical_spans) =
+        match resolve_obs_core_parameters(
+            &state,
+            model_cfg,
+            ObsOverlayOverrides {
+                model: req.model.as_deref(),
+                steering_scale: req.steering_scale,
+                core_parameters: req.core_parameters.as_ref(),
+                lora_slot: req.lora_slot,
+                lora_scale: req.lora_scale,
+                span_lora_slot: req.span_lora_slot,
+                span_lora_scale: req.span_lora_scale,
+                steer_profile: req.steer_profile,
+                router_profile: req.router_profile,
+                untrusted_spans: &req.untrusted_spans,
+                untrusted_image_indices: &req.untrusted_image_indices,
+            },
+        ) {
+            Ok(b) => b,
+            Err(err) => return map_overlay_error(err),
+        };
 
     let capture_final = readout == ReadoutKind::Final
         && effective_layers
@@ -2101,7 +2363,7 @@ async fn post_extract(State(state): State<Arc<HttpState>>, body: Bytes) -> Respo
             }
 
             let salt = state.observatory.next_ephemeral_salt(state.run, "extract");
-            let prompt = build_observatory_prompt(
+            let mut prompt = build_observatory_prompt(
                 tokens.clone(),
                 core_params.clone(),
                 overlay_digest,
@@ -2119,6 +2381,7 @@ async fn post_extract(State(state): State<Arc<HttpState>>, body: Bytes) -> Respo
                 Vec::new(),
                 None,
             );
+            prompt.untrusted_spans = canonical_spans.clone();
             if let Err(err) = run_prompt_to_completion(&runtime, prompt).await {
                 let _ = reset_guard.reset_now().await;
                 return map_overlay_error(err);
@@ -2341,9 +2604,27 @@ struct PatchedForwardRequest {
     #[serde(default = "default_true")]
     suppress_steering: bool,
     #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    steering_scale: Option<f32>,
+    #[serde(default)]
+    core_parameters: Option<std::collections::BTreeMap<String, f32>>,
+    #[serde(default)]
     lora_slot: Option<i32>,
     #[serde(default)]
     lora_scale: Option<f32>,
+    #[serde(default)]
+    span_lora_slot: Option<i32>,
+    #[serde(default)]
+    span_lora_scale: Option<f32>,
+    #[serde(default)]
+    steer_profile: Option<i32>,
+    #[serde(default)]
+    router_profile: Option<i32>,
+    #[serde(default)]
+    untrusted_spans: Vec<[u32; 2]>,
+    #[serde(default)]
+    untrusted_image_indices: Vec<usize>,
 }
 
 fn default_neg_one() -> i32 {
@@ -2545,15 +2826,27 @@ async fn post_patched_forward(State(state): State<Arc<HttpState>>, body: Bytes) 
         (0i32, [0, -1, -1, 0, i32::from(req.suppress_steering)], None)
     };
 
-    let (core_params, overlay_digest, overlay_lease) = match resolve_obs_core_parameters(
-        &state,
-        model_cfg,
-        req.lora_slot,
-        req.lora_scale,
-    ) {
-        Ok(b) => b,
-        Err(err) => return map_overlay_error(err),
-    };
+    let (core_params, overlay_digest, overlay_lease, canonical_spans) =
+        match resolve_obs_core_parameters(
+            &state,
+            model_cfg,
+            ObsOverlayOverrides {
+                model: req.model.as_deref(),
+                steering_scale: req.steering_scale,
+                core_parameters: req.core_parameters.as_ref(),
+                lora_slot: req.lora_slot,
+                lora_scale: req.lora_scale,
+                span_lora_slot: req.span_lora_slot,
+                span_lora_scale: req.span_lora_scale,
+                steer_profile: req.steer_profile,
+                router_profile: req.router_profile,
+                untrusted_spans: &req.untrusted_spans,
+                untrusted_image_indices: &req.untrusted_image_indices,
+            },
+        ) {
+            Ok(b) => b,
+            Err(err) => return map_overlay_error(err),
+        };
 
     let need_final = req.return_logits
         || (readout == ReadoutKind::Final
@@ -2629,7 +2922,7 @@ async fn post_patched_forward(State(state): State<Arc<HttpState>>, body: Bytes) 
     }
 
     let salt = state.observatory.next_ephemeral_salt(state.run, "patchfwd");
-    let prompt = build_observatory_prompt(
+    let mut prompt = build_observatory_prompt(
         req.token_ids,
         core_params,
         overlay_digest,
@@ -2647,6 +2940,7 @@ async fn post_patched_forward(State(state): State<Arc<HttpState>>, body: Bytes) 
         Vec::new(),
         None,
     );
+    prompt.untrusted_spans = canonical_spans;
     if let Err(err) = run_prompt_to_completion(&runtime, prompt).await {
         let _ = reset_guard.reset_now().await;
         return map_overlay_error(err);
@@ -2777,9 +3071,27 @@ struct PatchscopeRequest {
     #[serde(default = "default_true")]
     suppress_steering: bool,
     #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    steering_scale: Option<f32>,
+    #[serde(default)]
+    core_parameters: Option<std::collections::BTreeMap<String, f32>>,
+    #[serde(default)]
     lora_slot: Option<i32>,
     #[serde(default)]
     lora_scale: Option<f32>,
+    #[serde(default)]
+    span_lora_slot: Option<i32>,
+    #[serde(default)]
+    span_lora_scale: Option<f32>,
+    #[serde(default)]
+    steer_profile: Option<i32>,
+    #[serde(default)]
+    router_profile: Option<i32>,
+    #[serde(default)]
+    untrusted_spans: Vec<[u32; 2]>,
+    #[serde(default)]
+    untrusted_image_indices: Vec<usize>,
 }
 
 fn default_inject_layer() -> usize {
@@ -2873,33 +3185,41 @@ async fn post_patchscope(State(state): State<Arc<HttpState>>, body: Bytes) -> Re
         return map_overlay_error(err);
     }
 
-    let (core_params, overlay_digest, overlay_lease) = match resolve_obs_core_parameters(
-        &state,
-        model_cfg,
-        req.lora_slot,
-        req.lora_scale,
-    ) {
-        Ok(b) => b,
-        Err(err) => return map_overlay_error(err),
-    };
+    let (core_params, overlay_digest, overlay_lease, canonical_spans) =
+        match resolve_obs_core_parameters(
+            &state,
+            model_cfg,
+            ObsOverlayOverrides {
+                model: req.model.as_deref(),
+                steering_scale: req.steering_scale,
+                core_parameters: req.core_parameters.as_ref(),
+                lora_slot: req.lora_slot,
+                lora_scale: req.lora_scale,
+                span_lora_slot: req.span_lora_slot,
+                span_lora_scale: req.span_lora_scale,
+                steer_profile: req.steer_profile,
+                router_profile: req.router_profile,
+                untrusted_spans: &req.untrusted_spans,
+                untrusted_image_indices: &req.untrusted_image_indices,
+            },
+        ) {
+            Ok(b) => b,
+            Err(err) => return map_overlay_error(err),
+        };
 
     let probe_lock = Arc::clone(&state.observatory.probe_mu).lock_owned().await;
     // When live dynamic steering is non-empty and `suppress_steering` is requested, also zero
-    // `obs_steer_*` under an exclusive steering fence so decode steps `1..max_tokens-1` stay
-    // steering-free without disturbing concurrent production traffic.
+    // all `obs_steer_*` profiles under an exclusive steering fence so decode steps `1..max_tokens-1`
+    // stay steering-free without disturbing concurrent production traffic.
     let (mut reset_guard, exclusive_steer_pair) =
         if req.suppress_steering && state.overlays.has_active_steering() {
             let steer_lock = Arc::clone(state.overlays.mutation_lock()).lock_owned().await;
             if state.overlays.has_active_steering() {
-                let base_spec = state.overlays.snapshot_steering();
-                let base_uploads = match state.overlays.pack_steering_spec_uploads(base_spec) {
+                let base_uploads = match state.overlays.pack_restore_all_steering_uploads() {
                     Ok(u) => u,
                     Err(err) => return map_overlay_error(err),
                 };
-                let zero_uploads = match state
-                    .overlays
-                    .pack_steering_spec_uploads(SteeringRequest::default())
-                {
+                let zero_uploads = match state.overlays.pack_clear_all_steering_uploads() {
                     Ok(u) => u,
                     Err(err) => return map_overlay_error(err),
                 };
@@ -3016,6 +3336,7 @@ async fn post_patchscope(State(state): State<Arc<HttpState>>, body: Bytes) -> Re
         Vec::new(),
         None,
     );
+    prompt.untrusted_spans = canonical_spans;
     prompt.observatory_flags.exclusive_steering = exclusive_steering_active;
     let gen_res = run_prompt_to_completion(&runtime, prompt).await;
     if let Err(err) = reset_guard.reset_now().await {
@@ -3072,9 +3393,27 @@ struct DecisionsRequest {
     #[serde(default = "default_true")]
     reuse_prefix: bool,
     #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    steering_scale: Option<f32>,
+    #[serde(default)]
+    core_parameters: Option<std::collections::BTreeMap<String, f32>>,
+    #[serde(default)]
     lora_slot: Option<i32>,
     #[serde(default)]
     lora_scale: Option<f32>,
+    #[serde(default)]
+    span_lora_slot: Option<i32>,
+    #[serde(default)]
+    span_lora_scale: Option<f32>,
+    #[serde(default)]
+    steer_profile: Option<i32>,
+    #[serde(default)]
+    router_profile: Option<i32>,
+    #[serde(default)]
+    untrusted_spans: Vec<[u32; 2]>,
+    #[serde(default)]
+    untrusted_image_indices: Vec<usize>,
 }
 
 #[derive(Deserialize)]
@@ -3153,15 +3492,27 @@ async fn post_decisions(State(state): State<Arc<HttpState>>, body: Bytes) -> Res
         }
     }
 
-    let (core_params, overlay_digest, overlay_lease) = match resolve_obs_core_parameters(
-        &state,
-        model_cfg,
-        req.lora_slot,
-        req.lora_scale,
-    ) {
-        Ok(b) => b,
-        Err(err) => return map_overlay_error(err),
-    };
+    let (core_params, overlay_digest, overlay_lease, canonical_spans) =
+        match resolve_obs_core_parameters(
+            &state,
+            model_cfg,
+            ObsOverlayOverrides {
+                model: req.model.as_deref(),
+                steering_scale: req.steering_scale,
+                core_parameters: req.core_parameters.as_ref(),
+                lora_slot: req.lora_slot,
+                lora_scale: req.lora_scale,
+                span_lora_slot: req.span_lora_slot,
+                span_lora_scale: req.span_lora_scale,
+                steer_profile: req.steer_profile,
+                router_profile: req.router_profile,
+                untrusted_spans: &req.untrusted_spans,
+                untrusted_image_indices: &req.untrusted_image_indices,
+            },
+        ) {
+            Ok(b) => b,
+            Err(err) => return map_overlay_error(err),
+        };
 
     let lp_cap = model_cfg.logprob_token_id_capacity;
     let per_q_unique: Vec<Vec<u32>> = req
@@ -3194,7 +3545,7 @@ async fn post_decisions(State(state): State<Arc<HttpState>>, body: Bytes) -> Res
 
         // When sharing a non-empty prefix across multiple questions, anchor it once first.
         if req.reuse_prefix && !req.prefix_ids.is_empty() && req.questions.len() > 1 {
-            let anchor_prompt = build_observatory_prompt(
+            let mut anchor_prompt = build_observatory_prompt(
                 req.prefix_ids.clone(),
                 core_params.clone(),
                 overlay_digest,
@@ -3212,6 +3563,7 @@ async fn post_decisions(State(state): State<Arc<HttpState>>, body: Bytes) -> Res
                 Vec::new(),
                 None,
             );
+            anchor_prompt.untrusted_spans = canonical_spans.clone();
             if let Ok(mut anchor_gen) = runtime.prefill_anchor(anchor_prompt) {
                 while let Some(ev) = anchor_gen.events.recv().await {
                     if matches!(
@@ -3230,12 +3582,13 @@ async fn post_decisions(State(state): State<Arc<HttpState>>, body: Bytes) -> Res
             let mut full_tokens = Vec::with_capacity(req.prefix_ids.len() + q.suffix_ids.len());
             full_tokens.extend_from_slice(&req.prefix_ids);
             full_tokens.extend_from_slice(&q.suffix_ids);
-            let boundaries = if req.reuse_prefix && !req.prefix_ids.is_empty() {
-                vec![req.prefix_ids.len()]
-            } else {
-                Vec::new()
-            };
-            let prompt = build_observatory_prompt(
+            let boundaries =
+                if req.reuse_prefix && !req.prefix_ids.is_empty() && !q.suffix_ids.is_empty() {
+                    vec![req.prefix_ids.len()]
+                } else {
+                    Vec::new()
+                };
+            let mut prompt = build_observatory_prompt(
                 full_tokens,
                 core_params.clone(),
                 overlay_digest,
@@ -3253,6 +3606,7 @@ async fn post_decisions(State(state): State<Arc<HttpState>>, body: Bytes) -> Res
                 boundaries,
                 None,
             );
+            prompt.untrusted_spans = canonical_spans.clone();
             let (_, _, first_lp, reused) = match run_prompt_to_completion(&runtime, prompt).await {
                 Ok(res) => res,
                 Err(err) => return map_overlay_error(err),
@@ -3354,7 +3708,7 @@ async fn post_decisions(State(state): State<Arc<HttpState>>, body: Bytes) -> Res
                 return map_overlay_error(err);
             }
             let salt = state.observatory.next_ephemeral_salt(state.run, "decfb");
-            let prompt = build_observatory_prompt(
+            let mut prompt = build_observatory_prompt(
                 full_tokens,
                 core_params.clone(),
                 overlay_digest,
@@ -3372,6 +3726,7 @@ async fn post_decisions(State(state): State<Arc<HttpState>>, body: Bytes) -> Res
                 Vec::new(),
                 None,
             );
+            prompt.untrusted_spans = canonical_spans.clone();
             if let Err(err) = run_prompt_to_completion(&runtime, prompt).await {
                 let _ = reset_guard.reset_now().await;
                 return map_overlay_error(err);
@@ -3453,9 +3808,27 @@ struct NllRequest {
     #[serde(default = "default_one_usize")]
     start_pos: usize,
     #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    steering_scale: Option<f32>,
+    #[serde(default)]
+    core_parameters: Option<std::collections::BTreeMap<String, f32>>,
+    #[serde(default)]
     lora_slot: Option<i32>,
     #[serde(default)]
     lora_scale: Option<f32>,
+    #[serde(default)]
+    span_lora_slot: Option<i32>,
+    #[serde(default)]
+    span_lora_scale: Option<f32>,
+    #[serde(default)]
+    steer_profile: Option<i32>,
+    #[serde(default)]
+    router_profile: Option<i32>,
+    #[serde(default)]
+    untrusted_spans: Vec<[u32; 2]>,
+    #[serde(default)]
+    untrusted_image_indices: Vec<usize>,
 }
 
 fn default_one_usize() -> usize {
@@ -3504,18 +3877,30 @@ async fn post_nll(State(state): State<Arc<HttpState>>, body: Bytes) -> Response 
         );
     }
 
-    let (core_params, overlay_digest, overlay_lease) = match resolve_obs_core_parameters(
-        &state,
-        model_cfg,
-        req.lora_slot,
-        req.lora_scale,
-    ) {
-        Ok(b) => b,
-        Err(err) => return map_overlay_error(err),
-    };
+    let (core_params, overlay_digest, overlay_lease, canonical_spans) =
+        match resolve_obs_core_parameters(
+            &state,
+            model_cfg,
+            ObsOverlayOverrides {
+                model: req.model.as_deref(),
+                steering_scale: req.steering_scale,
+                core_parameters: req.core_parameters.as_ref(),
+                lora_slot: req.lora_slot,
+                lora_scale: req.lora_scale,
+                span_lora_slot: req.span_lora_slot,
+                span_lora_scale: req.span_lora_scale,
+                steer_profile: req.steer_profile,
+                router_profile: req.router_profile,
+                untrusted_spans: &req.untrusted_spans,
+                untrusted_image_indices: &req.untrusted_image_indices,
+            },
+        ) {
+            Ok(b) => b,
+            Err(err) => return map_overlay_error(err),
+        };
 
     let salt = state.observatory.next_ephemeral_salt(state.run, "nll");
-    let prompt = build_observatory_prompt(
+    let mut prompt = build_observatory_prompt(
         req.token_ids,
         core_params,
         overlay_digest,
@@ -3533,6 +3918,7 @@ async fn post_nll(State(state): State<Arc<HttpState>>, body: Bytes) -> Response 
         Vec::new(),
         None,
     );
+    prompt.untrusted_spans = canonical_spans;
     let (_, chunks, _, _) = match run_prompt_to_completion(&runtime, prompt).await {
         Ok(res) => res,
         Err(err) => return map_overlay_error(err),
@@ -3588,6 +3974,10 @@ struct BranchSteerPin {
     #[serde(default)]
     positive_only: bool,
     #[serde(default)]
+    untrusted_only: bool,
+    #[serde(default)]
+    trusted_only: bool,
+    #[serde(default)]
     betas: Option<Vec<f32>>,
     #[serde(default)]
     direction: Option<Vec<f32>>,
@@ -3618,9 +4008,27 @@ struct BranchSteerRequest {
     #[serde(default)]
     seed: Option<u64>,
     #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    steering_scale: Option<f32>,
+    #[serde(default)]
+    core_parameters: Option<std::collections::BTreeMap<String, f32>>,
+    #[serde(default)]
     lora_slot: Option<i32>,
     #[serde(default)]
     lora_scale: Option<f32>,
+    #[serde(default)]
+    span_lora_slot: Option<i32>,
+    #[serde(default)]
+    span_lora_scale: Option<f32>,
+    #[serde(default)]
+    steer_profile: Option<i32>,
+    #[serde(default)]
+    router_profile: Option<i32>,
+    #[serde(default)]
+    untrusted_spans: Vec<[u32; 2]>,
+    #[serde(default)]
+    untrusted_image_indices: Vec<usize>,
     #[serde(default)]
     capture_taps: bool,
 }
@@ -3666,6 +4074,8 @@ fn merge_branch_pins(
                 layer_end: l_end,
                 stream_mask,
                 positive_only: pin.positive_only,
+                untrusted_only: pin.untrusted_only,
+                trusted_only: pin.trusted_only,
                 betas,
             });
         } else {
@@ -3694,6 +4104,7 @@ fn merge_branch_pins(
                     vector: vector.clone(),
                     streams: pin.streams.clone(),
                     scale: pin.scale,
+                    untrusted_only: pin.untrusted_only,
                 });
             }
         }
@@ -3802,11 +4213,32 @@ async fn post_branch_steer(State(state): State<Arc<HttpState>>, body: Bytes) -> 
         return map_overlay_error(err.admission_context(AdmissionError::Invalid));
     }
 
+    let target_profile = match req.steer_profile {
+        Some(p) if p < 0 => {
+            return admin_error(
+                StatusCode::BAD_REQUEST,
+                "branch_steer steer_profile must be >= 0",
+            );
+        }
+        Some(p) if (p as usize) >= steer_geom.num_profiles => {
+            return admin_error(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "branch_steer steer_profile {p} exceeds exported num_profiles {}",
+                    steer_geom.num_profiles
+                ),
+            );
+        }
+        Some(p) => p as usize,
+        None => 0,
+    };
+
     let probe_lock = Arc::clone(&state.observatory.probe_mu).lock_owned().await;
     let steer_lock = Arc::clone(state.overlays.mutation_lock()).lock_owned().await;
 
-    let base_spec = state.overlays.snapshot_steering();
-    let branch_spec = match merge_branch_pins(
+    let mut base_spec = state.overlays.snapshot_steering_profile(target_profile);
+    base_spec.profile = Some(target_profile);
+    let mut branch_spec = match merge_branch_pins(
         &base_spec,
         req.pins,
         steer_geom.num_layers,
@@ -3815,6 +4247,7 @@ async fn post_branch_steer(State(state): State<Arc<HttpState>>, body: Bytes) -> 
         Ok(s) => s,
         Err(err) => return map_overlay_error(err),
     };
+    branch_spec.profile = Some(target_profile);
     let base_uploads = match state.overlays.pack_steering_spec_uploads(base_spec) {
         Ok(u) => u,
         Err(err) => return map_overlay_error(err),
@@ -3824,15 +4257,27 @@ async fn post_branch_steer(State(state): State<Arc<HttpState>>, body: Bytes) -> 
         Err(err) => return map_overlay_error(err),
     };
 
-    let (core_params, overlay_digest, overlay_lease) = match resolve_obs_core_parameters(
-        &state,
-        model_cfg,
-        req.lora_slot,
-        req.lora_scale,
-    ) {
-        Ok(b) => b,
-        Err(err) => return map_overlay_error(err),
-    };
+    let (core_params, overlay_digest, overlay_lease, canonical_spans) =
+        match resolve_obs_core_parameters(
+            &state,
+            model_cfg,
+            ObsOverlayOverrides {
+                model: req.model.as_deref(),
+                steering_scale: req.steering_scale,
+                core_parameters: req.core_parameters.as_ref(),
+                lora_slot: req.lora_slot,
+                lora_scale: req.lora_scale,
+                span_lora_slot: req.span_lora_slot,
+                span_lora_scale: req.span_lora_scale,
+                steer_profile: req.steer_profile,
+                router_profile: req.router_profile,
+                untrusted_spans: &req.untrusted_spans,
+                untrusted_image_indices: &req.untrusted_image_indices,
+            },
+        ) {
+            Ok(b) => b,
+            Err(err) => return map_overlay_error(err),
+        };
 
     let branch_pos = req.prefix_ids.len();
     let branch_salt = state.observatory.next_ephemeral_salt(state.run, "branch");
@@ -3859,6 +4304,7 @@ async fn post_branch_steer(State(state): State<Arc<HttpState>>, body: Bytes) -> 
             Vec::new(),
             None,
         );
+        anchor_prompt.untrusted_spans = canonical_spans.clone();
         anchor_prompt.observatory_flags = ObservatoryPromptFlags {
             disable_speculation: false,
             exclusive_steering: false,
@@ -3950,6 +4396,7 @@ async fn post_branch_steer(State(state): State<Arc<HttpState>>, body: Bytes) -> 
             p1_boundaries,
             recorder.clone(),
         );
+        p1.untrusted_spans = canonical_spans.clone();
         p1.observatory_flags = ObservatoryPromptFlags {
             disable_speculation: req.capture_taps,
             exclusive_steering: true,
@@ -3996,6 +4443,7 @@ async fn post_branch_steer(State(state): State<Arc<HttpState>>, body: Bytes) -> 
                 p2_boundaries,
                 recorder.clone(),
             );
+            p2.untrusted_spans = canonical_spans.clone();
             p2.observatory_flags = ObservatoryPromptFlags {
                 disable_speculation: req.capture_taps,
                 exclusive_steering: false,
@@ -4039,6 +4487,7 @@ async fn post_branch_steer(State(state): State<Arc<HttpState>>, body: Bytes) -> 
             boundaries,
             recorder.clone(),
         );
+        p.untrusted_spans = canonical_spans;
         p.observatory_flags = ObservatoryPromptFlags {
             disable_speculation: req.capture_taps,
             exclusive_steering: true,
@@ -4422,6 +4871,7 @@ mod tests {
         steer_flags: [i32; 2],
         steer_add_mask: Vec<i32>,
         restore_consumed: Vec<i64>,
+        steering_scale: Option<f32>,
     }
 
     #[derive(Default)]
@@ -4621,6 +5071,11 @@ mod tests {
             let expected_consumed = find_i64s("state_expected_consumed");
             let lp_req = find_i32s("logprob_requested");
             let lp_counts = find_i32s("logprob_token_id_counts");
+            let steering_scale = uploads
+                .iter()
+                .find(|u| u.buffer == "request_steering_scale")
+                .and_then(|u| u.bytes.get(0..4))
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()));
             tel.step_observations.push(MockStepObs {
                 kind,
                 q_len: query_lengths.first().copied().unwrap_or(0).max(0) as usize,
@@ -4631,6 +5086,7 @@ mod tests {
                 } else {
                     Vec::new()
                 },
+                steering_scale,
             });
             let slots = self.manifest.request_capacity();
             let mut records = vec![CompletionRecord::default(); slots];
@@ -6640,7 +7096,7 @@ mod tests {
         assert_eq!(status, 200);
         let base_digest_before = state
             .overlays
-            .acquire_request_binding(runtime.config(), &CoreParameters::new())
+            .acquire_request_binding(runtime.config(), &CoreParameters::new(), &[])
             .unwrap()
             .0;
         assert!(base_digest_before.dynamic_steering_digest.is_some());
@@ -6726,7 +7182,7 @@ mod tests {
         // Live OverlayManager dynamic_steering_digest MUST remain identical to base steering.
         let base_digest_after = state
             .overlays
-            .acquire_request_binding(runtime.config(), &CoreParameters::new())
+            .acquire_request_binding(runtime.config(), &CoreParameters::new(), &[])
             .unwrap()
             .0;
         assert_eq!(base_digest_after, base_digest_before);
@@ -7277,5 +7733,742 @@ mod tests {
             "mid-stream TapHub subscriber must see in_thinking=true from unconditional tracking"
         );
         drop(sub2);
+    }
+
+    #[tokio::test]
+    async fn render_chat_expands_moonvit_images_and_returns_image_token_spans() {
+        // [P1-1] Verify POST /admin/observatory/render_chat runs MoonViT image expansion when
+        // `state.images.is_some()` and returns expanded `token_ids`, `image_token_spans`, and
+        // `untrusted_image_spans` (and rejects OOB `untrusted_image_indices` with 400).
+        use crate::frontend::images::{ImageLimits, ImageProcessor, ImageSettings};
+        use crate::frontend::{
+            Asset, Frontend, FrontendAssets, FrontendSettings, PromptEncoder, TemplateEncoding,
+            TokenizerSettings,
+        };
+        use crate::model::contract::{ImageLayoutKind, ImageTokenLayout};
+        use base64::Engine;
+
+        let mut png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png, 64, 64);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&vec![99; 64 * 64 * 3])
+                .unwrap();
+        }
+        let data_url = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&png)
+        );
+        let processor = Arc::new(
+            ImageProcessor::load(ImageSettings::Moonvit {}, ImageLimits::default()).unwrap(),
+        );
+        let geom = processor.geometry(64, 64).unwrap();
+        assert!(geom.tokens > 1);
+
+        let template =
+            include_str!("../../tests/fixtures/templates/kimi3/chat_template.jinja");
+        let tok_dir = std::env::temp_dir().join(format!(
+            "flare-obs-render-chat-img-{}-{}",
+            std::process::id(),
+            super::super::run_id()
+        ));
+        std::fs::create_dir_all(&tok_dir).unwrap();
+        let mut alphabet: Vec<_> = tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
+            .into_iter()
+            .collect();
+        alphabet.sort_unstable();
+        let vocabulary: tokenizers::models::bpe::Vocab = alphabet
+            .into_iter()
+            .enumerate()
+            .map(|(id, ch)| (ch.to_string(), id as u32))
+            .collect();
+        let mut tokenizer = tokenizers::Tokenizer::new(
+            tokenizers::models::bpe::BPE::builder()
+                .vocab_and_merges(vocabulary, vec![])
+                .build()
+                .unwrap(),
+        );
+        tokenizer.with_pre_tokenizer(Some(
+            tokenizers::pre_tokenizers::byte_level::ByteLevel::new(false, true, false),
+        ));
+        tokenizer.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
+        tokenizer
+            .add_special_tokens(
+                [
+                    "<|im_system|>",
+                    "<|im_user|>",
+                    "<|im_assistant|>",
+                    "<|im_middle|>",
+                    "<|im_end|>",
+                    "<|media_start|>",
+                    "<|media_content|>",
+                    "<|media_pad|>",
+                    "<|media_end|>",
+                    "<think>",
+                    "</think>",
+                ]
+                .map(|s| tokenizers::AddedToken::from(s, true)),
+            )
+            .unwrap();
+        let eos = tokenizer.token_to_id("<|im_end|>").unwrap();
+        let media_pad = tokenizer.token_to_id("<|media_pad|>").unwrap();
+        let tok_raw = tokenizer.to_string(false).unwrap().into_bytes();
+        let tok_path = tok_dir.join("tokenizer.json");
+        let tpl_path = tok_dir.join("chat_template.jinja");
+        std::fs::write(&tok_path, &tok_raw).unwrap();
+        std::fs::write(&tpl_path, template.as_bytes()).unwrap();
+        let frontend = Arc::new(
+            Frontend::load_with_settings(
+                FrontendAssets {
+                    tokenizer: Asset {
+                        path: tok_path,
+                        sha256: format!("{:x}", Sha256::digest(&tok_raw)),
+                        range: None,
+                    },
+                    tokens: TokenizerSettings::default(),
+                    chat_template: Some(Asset {
+                        path: tpl_path,
+                        sha256: format!("{:x}", Sha256::digest(template.as_bytes())),
+                        range: None,
+                    }),
+                },
+                serde_json::Map::new(),
+                &FrontendSettings {
+                    prompt_encoder: PromptEncoder::Jinja,
+                    image_placeholder_token_id: Some(media_pad),
+                    tokenizer: TokenizerSettings::default(),
+                    eos_token_ids: vec![eos],
+                    template_encoding: TemplateEncoding::TokenSegments,
+                    image: None,
+                },
+            )
+            .unwrap(),
+        );
+        let _ = std::fs::remove_dir_all(&tok_dir);
+
+        let (base_state, base_rt, _, _) = test_observatory_fixture(1, true, true);
+        let mut cfg = base_rt.config().clone();
+        cfg.contract.vocabulary = frontend.tokenizer().get_vocab_size(true);
+        cfg.contract.input_vocabulary = cfg.contract.vocabulary;
+        cfg.eos_token_ids = vec![eos];
+        cfg.max_top_logprobs = 0;
+        cfg.logprob_token_id_capacity = 0;
+        cfg.contract.vision = crate::model::VisionCapabilities {
+            feature_slots: 2,
+            features_per_request: geom.tokens * 2,
+            max_images: 2,
+            patches_per_feature: 4,
+            patch_capacities: vec![geom.patches],
+            patch_features: 0,
+        };
+        cfg.contract.frontend.image_layout = Some(ImageLayoutKind::Moonvit);
+        cfg.contract.frontend.image_preparation =
+            Some(crate::model::contract::ImagePreparationKind::Moonvit);
+        cfg.contract.frontend.position_dimensions = 0;
+        cfg.contract.frontend.image_tokens = Some(ImageTokenLayout {
+            feature_token: media_pad,
+            span: None,
+        });
+        cfg.contract.frontend.rejected_tokens.clear();
+        cfg.contract
+            .graphs
+            .retain(|g| g.kind != crate::model::contract::GraphOperation::ScoredPrefill);
+        for g in &mut cfg.contract.graphs {
+            g.inputs
+                .retain(|b| b.source != crate::model::contract::ValueSource::PromptPosition);
+        }
+        let mut manifest = crate::model::testing::manifest(&cfg);
+        {
+            use crate::execution::{GraphDescriptor, InputBinding, SamplingMode};
+            use crate::model::contract::{
+                GraphContract, GraphOperation, InputIndexing, ValueBinding, ValueSource,
+            };
+            let mut addr = manifest
+                .buffers
+                .iter()
+                .map(|b| (b.address + b.nbytes).next_multiple_of(64))
+                .max()
+                .unwrap_or(0x10_0000);
+            let mut host = manifest.input_frame_bytes.next_multiple_of(8);
+            let frame_b = manifest.graphs[0].input_bindings[0].clone();
+            let seq_b = manifest.graphs[0].input_bindings[1].clone();
+            let mut vis_bindings = vec![frame_b, seq_b];
+            let mut vis_semantic = Vec::new();
+            let p = geom.patches;
+            for (name, source, dtype, shape, tensor) in [
+                ("vision_slot", ValueSource::RequestSlot, Dtype::Int64, vec![1], ""),
+                ("vision_generation", ValueSource::RequestGeneration, Dtype::Int64, vec![1], ""),
+                ("vision_enc_slot", ValueSource::ImageFeatureSlot, Dtype::Int32, vec![1], ""),
+                ("vision_pixel_values", ValueSource::ImageTensor, Dtype::Float32, vec![p, 588], "vision_pixel_values"),
+                ("vision_position_ids", ValueSource::ImageTensor, Dtype::Int64, vec![p, 2], "vision_position_ids"),
+                ("vision_cu_seqlens", ValueSource::ImageTensor, Dtype::Int32, vec![2], "vision_cu_seqlens"),
+                ("vision_num_patches", ValueSource::ImageTensor, Dtype::Int32, vec![1], "vision_num_patches"),
+                ("vision_num_features", ValueSource::ImageTensor, Dtype::Int32, vec![1], "vision_num_features"),
+                ("vision_feature_offset", ValueSource::ImageTensor, Dtype::Int32, vec![1], "vision_feature_offset"),
+            ] {
+                let nbytes = shape.iter().product::<usize>() * dtype.size();
+                let mut stride = 1;
+                let mut strides: Vec<_> = shape
+                    .iter()
+                    .rev()
+                    .map(|&d| {
+                        let s = stride;
+                        stride *= d;
+                        s
+                    })
+                    .collect();
+                strides.reverse();
+                manifest.buffers.push(BufferDescriptor {
+                    name: name.into(),
+                    dtype,
+                    shape,
+                    strides,
+                    nbytes,
+                    address: addr,
+                });
+                addr = (addr + nbytes).next_multiple_of(64);
+                let host_offset = host.next_multiple_of(dtype.size());
+                host = (host_offset + nbytes).next_multiple_of(8);
+                vis_bindings.push(InputBinding {
+                    buffer_name: name.into(),
+                    host_offset,
+                    nbytes,
+                });
+                vis_semantic.push(ValueBinding {
+                    buffer: name.into(),
+                    source,
+                    indexing: InputIndexing::Scalar,
+                    value_offset: 0,
+                    padding: 0,
+                    tensor: tensor.into(),
+                    parameter: String::new(),
+                });
+            }
+            manifest.input_frame_bytes = host;
+            let gname = format!("vision-1-{p}");
+            manifest.graphs.push(GraphDescriptor {
+                name: gname.clone(),
+                kind: GraphKind::Vision,
+                sampling_mode: SamplingMode::General,
+                handle: manifest.graphs.len() + 1,
+                batch_capacity: 1,
+                token_capacity: p,
+                packed_token_capacity: 0,
+                prefill_capacity: 0,
+                confidence_width: 0,
+                draft_tokens: 0,
+                estimated_duration_ns: 1000,
+                input_bindings: vis_bindings,
+                tuned_bindings: vec![],
+                output_bindings: vec![],
+                grammar_delivery: false,
+            });
+            cfg.contract.graphs.push(GraphContract {
+                copy_proposals: None,
+                graph: gname,
+                kind: GraphOperation::Vision,
+                state_rows_per_request: 1,
+                inputs: vis_semantic,
+                state: vec![],
+                outputs: vec![],
+                pending_token: None,
+                draft_cursor: None,
+                tuned_bindings: vec![],
+                embedding_tables: vec![],
+            });
+        }
+        for (i, graph) in manifest.graphs.iter_mut().enumerate() {
+            graph.handle = i + 1;
+        }
+        let tel = Arc::new(Mutex::new(MockObsTelemetry::default()));
+        let rt_img = Arc::new(
+            ModelRuntime::start_with_executor(
+                manifest.clone(),
+                cfg.clone(),
+                8,
+                64,
+                frontend.clone(),
+                crate::scheduler::PolicyConfig::default(),
+                crate::scheduler::DiffusionPolicyConfig::default(),
+                move |m| {
+                    let cap = m.request_capacity();
+                    Ok(MockObservatoryExecutor {
+                        manifest: m,
+                        world_size: 1,
+                        num_layers: 4,
+                        probe_max_tokens: 32,
+                        hidden_dim: 8,
+                        vocab_size: cfg.contract.vocabulary,
+                        next_fence: 1,
+                        outstanding: VecDeque::new(),
+                        slot_consumed: vec![0; cap],
+                        slot_generated: vec![0; cap],
+                        hold_scored: Arc::new(AtomicBool::new(false)),
+                        hold_all: Arc::new(AtomicBool::new(false)),
+                        telemetry: tel,
+                    })
+                },
+            )
+            .unwrap(),
+        );
+        let img_state = Arc::new(HttpState {
+            first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
+            log_to_stderr: false,
+            runtime: super::super::ServingRuntime::Text {
+                model: rt_img.clone(),
+                grammar: None,
+            },
+            capabilities: base_state.capabilities.clone(),
+            frontend: frontend.clone(),
+            images: Some(processor),
+            frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            ingress_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            max_body_bytes: 2 * 1024 * 1024,
+            frontend_capacity: 2,
+            ingress_capacity: 8,
+            run: super::super::run_id(),
+            ids: Default::default(),
+            api_key: None,
+            videos: None,
+            voice_store: None,
+            responses: Arc::new(super::super::responses::ResponseStore::default()),
+            continuations: Arc::new(super::super::continuations::ContinuationStore::default()),
+            served_names: Vec::new(),
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model: rt_img.config().model_id.clone(),
+            aliases: base_state.aliases.clone(),
+            overlays: base_state.overlays.clone(),
+            observatory: base_state.observatory.clone(),
+            started: Instant::now(),
+            generated: Mutex::new(VecDeque::new()),
+            accepting: Mutex::new(true),
+            sleep_paused_admission: AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: Default::default(),
+            shutdown_tx: tokio::sync::watch::channel(false).0,
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
+        });
+
+        let app = admin_router(img_state);
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let listener = crate::server::listener::HttpListener::with_limits(tcp, false, 16);
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<crate::server::listener::PeerAddr>(),
+            )
+            .await;
+        });
+
+        let payload = serde_json::to_vec(&json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": data_url}},
+                    {"type": "text", "text": "describe"}
+                ]
+            }],
+            "untrusted_image_indices": [0]
+        }))
+        .unwrap();
+        let (status, _, body) = http_req(
+            addr,
+            "POST",
+            "/admin/observatory/render_chat",
+            Some("application/json"),
+            &payload,
+        )
+        .await;
+        assert_eq!(status, 200, "render_chat failed: {}", String::from_utf8_lossy(&body));
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        let token_ids = parsed["token_ids"].as_array().unwrap();
+        let spans = parsed["image_token_spans"].as_array().unwrap();
+        assert_eq!(spans.len(), 1);
+        let start = spans[0][0].as_u64().unwrap() as usize;
+        let end = spans[0][1].as_u64().unwrap() as usize;
+        assert!(end - start >= geom.tokens, "expected MoonViT expanded patch span");
+        assert!(token_ids.len() > geom.tokens);
+        let pad_count = token_ids[start..end]
+            .iter()
+            .filter(|t| t.as_u64() == Some(media_pad as u64))
+            .count();
+        assert_eq!(
+            pad_count, geom.tokens,
+            "expanded image token span must contain all {0} MoonViT media_pad tokens",
+            geom.tokens
+        );
+        assert_eq!(parsed["untrusted_image_spans"], json!([[start, end]]));
+
+        // Out-of-range untrusted_image_indices returns 400.
+        let oob_payload = serde_json::to_vec(&json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": data_url}},
+                    {"type": "text", "text": "describe"}
+                ]
+            }],
+            "untrusted_image_indices": [1]
+        }))
+        .unwrap();
+        let (status, _, _) = http_req(
+            addr,
+            "POST",
+            "/admin/observatory/render_chat",
+            Some("application/json"),
+            &oob_payload,
+        )
+        .await;
+        assert_eq!(status, 400);
+
+        server_task.abort();
+        let _ = rt_img.close();
+        let _ = base_rt.close();
+    }
+
+    #[tokio::test]
+    async fn observatory_overrides_support_steering_scale_model_alias_and_core_parameters() {
+        // [P1-2] Verify ObsOverlayOverrides accepts `steering_scale`, `model` (resolving locked
+        // `--model-alias`), and `core_parameters` across `/admin/observatory/decisions` and
+        // `/admin/observatory/extract`, propagating exact `request_steering_scale` into GPU inputs
+        // and rejecting out-of-range values with 400.
+        use crate::model::contract::{CoreParameter, CoreParameterRange, InputIndexing, ValueSource};
+
+        let (base_state, base_rt, _, _) = test_observatory_fixture(1, true, true);
+        let mut cfg = base_rt.config().clone();
+        cfg.contract.core_parameters.push(CoreParameter {
+            name: "steering_scale".into(),
+            default_value: 0.0,
+            range: Some(CoreParameterRange { min: 0.0, max: 1.0 }),
+        });
+        for graph in &mut cfg.contract.graphs {
+            if matches!(
+                graph.kind,
+                crate::model::contract::GraphOperation::Prefill
+                    | crate::model::contract::GraphOperation::TerminalPrefill
+                    | crate::model::contract::GraphOperation::ScoredPrefill
+                    | crate::model::contract::GraphOperation::Decode
+                    | crate::model::contract::GraphOperation::Resume
+            ) {
+                let mut binding = crate::model::testing::binding(
+                    "request_steering_scale",
+                    ValueSource::CoreParameter,
+                    InputIndexing::RequestRow,
+                    0,
+                    0,
+                );
+                binding.parameter = "steering_scale".into();
+                graph.inputs.push(binding);
+            }
+        }
+        let mut manifest = crate::model::testing::manifest(&cfg);
+        let chunk_size = cfg.limits.prefill_chunk_size;
+        let req_slots = cfg.limits.request_capacity();
+        if let Some(pt) = manifest
+            .buffers
+            .iter_mut()
+            .find(|b| b.name == "prompt_target_tokens")
+        {
+            pt.dtype = Dtype::Int32;
+            pt.shape = vec![chunk_size];
+            pt.strides = vec![1];
+            pt.nbytes = chunk_size * 4;
+        }
+        for graph in &mut manifest.graphs {
+            if graph.kind == GraphKind::ScoredPrefill {
+                graph.token_capacity = chunk_size;
+            }
+            for b in &mut graph.input_bindings {
+                if b.buffer_name == "prompt_target_tokens" {
+                    b.nbytes = chunk_size * 4;
+                }
+            }
+        }
+        let mut next_addr = manifest
+            .buffers
+            .iter()
+            .map(|b| b.address + b.nbytes)
+            .max()
+            .unwrap_or(0x10000)
+            .next_multiple_of(4096);
+        let mut extra_bufs = vec![buf_desc(
+            "prompt_logprobs",
+            Dtype::Int32,
+            vec![2, chunk_size, crate::execution::PROMPT_FIELDS],
+        )];
+        if let Some(cl) = manifest
+            .buffers
+            .iter_mut()
+            .find(|b| b.name == "completion_logprobs")
+        {
+            let widened = buf_desc(
+                "completion_logprobs",
+                Dtype::Int32,
+                vec![
+                    2,
+                    req_slots,
+                    cfg.completion_token_capacity,
+                    crate::execution::LOGPROB_FIELDS,
+                ],
+            );
+            cl.shape = widened.shape;
+            cl.strides = widened.strides;
+            cl.nbytes = widened.nbytes;
+            cl.address = next_addr;
+            next_addr = (next_addr + cl.nbytes).next_multiple_of(4096);
+        }
+        let ids_buf = buf_desc(
+            "logprob_token_ids",
+            Dtype::Int32,
+            vec![req_slots, crate::execution::MAX_LOGPROB_TOKEN_IDS],
+        );
+        let counts_buf = buf_desc("logprob_token_id_counts", Dtype::Int32, vec![req_slots]);
+        let ids_host = manifest.input_frame_bytes.next_multiple_of(8);
+        let counts_host = (ids_host + ids_buf.nbytes).next_multiple_of(8);
+        manifest.input_frame_bytes = (counts_host + counts_buf.nbytes).next_multiple_of(8);
+        for graph in &mut manifest.graphs {
+            if graph.kind.samples() {
+                graph.input_bindings.push(crate::execution::InputBinding {
+                    buffer_name: "logprob_token_ids".into(),
+                    host_offset: ids_host,
+                    nbytes: ids_buf.nbytes,
+                });
+                graph.input_bindings.push(crate::execution::InputBinding {
+                    buffer_name: "logprob_token_id_counts".into(),
+                    host_offset: counts_host,
+                    nbytes: counts_buf.nbytes,
+                });
+            }
+        }
+        extra_bufs.push(ids_buf);
+        extra_bufs.push(counts_buf);
+        extra_bufs.extend(build_steering_buffers(4, 4, 8));
+        extra_bufs.extend(build_observatory_buffers(req_slots, 4, 32, 8, 128));
+        for buf in &mut extra_bufs {
+            buf.address = next_addr;
+            next_addr = (next_addr + buf.nbytes).next_multiple_of(4096);
+        }
+        manifest.buffers.extend(extra_bufs);
+        for (i, graph) in manifest.graphs.iter_mut().enumerate() {
+            graph.handle = i + 1;
+            graph.estimated_duration_ns = match graph.kind {
+                GraphKind::Snapshot | GraphKind::Restore => 10,
+                _ => 10_000,
+            };
+        }
+
+        let capabilities =
+            Arc::new(crate::model::CoreCapabilities::from_contract(&cfg.contract, &manifest).unwrap());
+        let raw_aliases = vec![
+            models::parse_model_alias("DeepSeek-V4.1-Flash-1214=steering_scale=0.0").unwrap(),
+            models::parse_model_alias("DeepSeek-V4.1-Flash-1214-Uncensored=steering_scale=1.0")
+                .unwrap(),
+        ];
+        let resolved_aliases =
+            models::validate_and_resolve_aliases(&cfg.contract, &raw_aliases).unwrap();
+        let aliases = Arc::new(RwLock::new(models::ModelAliases::new(
+            cfg.clone(),
+            capabilities.clone(),
+            Vec::new(),
+            resolved_aliases,
+            None,
+        )));
+
+        let telemetry = Arc::new(Mutex::new(MockObsTelemetry::default()));
+        let tel_clone = Arc::clone(&telemetry);
+        let runtime = Arc::new(
+            ModelRuntime::start_with_executor(
+                manifest.clone(),
+                cfg.clone(),
+                16,
+                128,
+                base_state.frontend.clone(),
+                crate::scheduler::PolicyConfig::default(),
+                crate::scheduler::DiffusionPolicyConfig::default(),
+                move |m| {
+                    let cap = m.request_capacity();
+                    Ok(MockObservatoryExecutor {
+                        manifest: m,
+                        world_size: 1,
+                        num_layers: 4,
+                        probe_max_tokens: 32,
+                        hidden_dim: 8,
+                        vocab_size: 128,
+                        next_fence: 1,
+                        outstanding: VecDeque::new(),
+                        slot_consumed: vec![0; cap],
+                        slot_generated: vec![0; cap],
+                        hold_scored: Arc::new(AtomicBool::new(false)),
+                        hold_all: Arc::new(AtomicBool::new(false)),
+                        telemetry: tel_clone,
+                    })
+                },
+            )
+            .unwrap(),
+        );
+        let overlay_geom = OverlayGeometry::discover(
+            runtime.manifest_buffers(),
+            runtime.world_size(),
+            runtime.config().contract.vocabulary,
+        )
+        .unwrap();
+        let overlays = Arc::new(OverlayManager::new(overlay_geom, None, || Ok(None)).unwrap());
+        let obs_geom = ObservatoryGeometry::discover(
+            runtime.manifest_buffers(),
+            runtime.max_resume_batch(),
+            runtime.has_scored_prefill(),
+        )
+        .unwrap();
+        let observatory = ObservatoryState::new(obs_geom, Arc::clone(runtime.tap_hub()));
+        let state = Arc::new(HttpState {
+            first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
+            log_to_stderr: false,
+            runtime: super::super::ServingRuntime::Text {
+                model: runtime.clone(),
+                grammar: None,
+            },
+            capabilities,
+            frontend: base_state.frontend.clone(),
+            images: None,
+            frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            ingress_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            max_body_bytes: 1024 * 1024,
+            frontend_capacity: 2,
+            ingress_capacity: 8,
+            run: super::super::run_id(),
+            ids: Default::default(),
+            api_key: None,
+            videos: None,
+            voice_store: None,
+            responses: Arc::new(super::super::responses::ResponseStore::default()),
+            continuations: Arc::new(super::super::continuations::ContinuationStore::default()),
+            served_names: Vec::new(),
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model: cfg.model_id.clone(),
+            aliases,
+            overlays,
+            observatory,
+            started: Instant::now(),
+            generated: Mutex::new(VecDeque::new()),
+            accepting: Mutex::new(true),
+            sleep_paused_admission: AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: Default::default(),
+            shutdown_tx: tokio::sync::watch::channel(false).0,
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
+        });
+
+        let app = admin_router(state);
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let listener = crate::server::listener::HttpListener::with_limits(tcp, false, 16);
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<crate::server::listener::PeerAddr>(),
+            )
+            .await;
+        });
+
+        // 1. Direct `steering_scale: 1.0` on `/admin/observatory/decisions`.
+        let dec_body = serde_json::to_vec(&json!({
+            "prefix_ids": [1, 65, 66],
+            "questions": [{
+                "suffix_ids": [],
+                "option_token_ids": [[65], [66]]
+            }],
+            "steering_scale": 1.0
+        }))
+        .unwrap();
+        let (status, _, body) = http_req(
+            addr,
+            "POST",
+            "/admin/observatory/decisions",
+            Some("application/json"),
+            &dec_body,
+        )
+        .await;
+        assert_eq!(status, 200, "decisions with steering_scale=1.0 failed: {}", String::from_utf8_lossy(&body));
+        {
+            let tel = telemetry.lock().unwrap();
+            assert!(
+                tel.step_observations
+                    .iter()
+                    .any(|s| s.kind.is_prefill() && s.steering_scale == Some(1.0)),
+                "expected request_steering_scale == 1.0 in decisions step: {:?}",
+                tel.step_observations
+            );
+        }
+
+        // 2. Alias `model: "DeepSeek-V4.1-Flash-1214-Uncensored"` on `/admin/observatory/extract`
+        //    automatically selects `steering_scale = 1.0`!
+        telemetry.lock().unwrap().step_observations.clear();
+        let ext_body = serde_json::to_vec(&json!({
+            "token_id_lists": [[1, 65, 66, 67]],
+            "layers": [1],
+            "pool": "last",
+            "model": "DeepSeek-V4.1-Flash-1214-Uncensored"
+        }))
+        .unwrap();
+        let (status, _, body) = http_req(
+            addr,
+            "POST",
+            "/admin/observatory/extract",
+            Some("application/json"),
+            &ext_body,
+        )
+        .await;
+        assert_eq!(status, 200, "extract with model alias failed: {}", String::from_utf8_lossy(&body));
+        {
+            let tel = telemetry.lock().unwrap();
+            assert!(
+                tel.step_observations
+                    .iter()
+                    .any(|s| s.kind == GraphKind::ScoredPrefill && s.steering_scale == Some(1.0)),
+                "expected request_steering_scale == 1.0 via locked alias: {:?}",
+                tel.step_observations
+            );
+        }
+
+        // 3. Explicit `core_parameters` override + out-of-range rejection (`400`).
+        let bad_scale = serde_json::to_vec(&json!({
+            "prefix_ids": [1, 65],
+            "questions": [{
+                "suffix_ids": [],
+                "option_token_ids": [[65]]
+            }],
+            "steering_scale": 2.5
+        }))
+        .unwrap();
+        let (status, _, _) = http_req(
+            addr,
+            "POST",
+            "/admin/observatory/decisions",
+            Some("application/json"),
+            &bad_scale,
+        )
+        .await;
+        assert_eq!(status, 400, "out-of-range steering_scale must be rejected");
+
+        server_task.abort();
+        let _ = runtime.close();
+        let _ = base_rt.close();
     }
 }

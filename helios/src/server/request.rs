@@ -706,6 +706,32 @@ fn prepare_inference_inner(
     } else {
         Vec::new()
     };
+    let untrusted_spans = if opts.untrusted_image_indices.is_empty() {
+        opts.untrusted_spans.clone()
+    } else {
+        let mut merged = opts.untrusted_spans.clone();
+        for &img_idx in &opts.untrusted_image_indices {
+            let image = conditioned_inputs.get(img_idx).ok_or_else(|| {
+                Error::admission(
+                    AdmissionError::Invalid,
+                    format!(
+                        "untrusted_image_indices entry {img_idx} exceeds prepared image count {}",
+                        conditioned_inputs.len()
+                    ),
+                )
+            })?;
+            let start = u32::try_from(image.token_span.start).map_err(|_| {
+                Error::admission(AdmissionError::Invalid, "image token span start exceeds u32")
+            })?;
+            let end = u32::try_from(image.token_span.end).map_err(|_| {
+                Error::admission(AdmissionError::Invalid, "image token span end exceeds u32")
+            })?;
+            if end > start {
+                merged.push([start, end]);
+            }
+        }
+        super::overlays::canonicalize_untrusted_spans(&merged)?
+    };
     Ok(PreparedInference {
         prompt: Prompt {
             tokens,
@@ -736,6 +762,7 @@ fn prepare_inference_inner(
             defer_uneconomical_anchor: trailing_message_mutated,
             overlay_digest: crate::cache::OverlayDigest::default(),
             overlay_lease: None,
+            untrusted_spans,
             observatory_probe: false,
             observatory_flags: Default::default(),
             tap_recorder: None,
@@ -2102,7 +2129,7 @@ fn parse_image_data_url(url: &str) -> Option<(&str, crate::frontend::images::Ima
     Some((data, encoding))
 }
 
-fn describe_images(
+pub(super) fn describe_images(
     sources: &[String],
     processor: Option<&ImageProcessor>,
     input_store: Option<&flare_selene::input::InputStore>,

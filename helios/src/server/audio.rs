@@ -1077,6 +1077,7 @@ pub(super) async fn create_speech(
     Extension(ingress): Extension<Arc<tokio::sync::OwnedSemaphorePermit>>,
     request: Request,
 ) -> Response {
+    let admin_authorized = super::overlays::is_admin_authorized_request(&request);
     let cache_write_policy = super::http::parse_cache_control_write_policy(request.headers());
     let body = match axum::body::to_bytes(request.into_body(), state.max_body_bytes).await {
         Ok(bytes) => bytes,
@@ -1109,15 +1110,27 @@ pub(super) async fn create_speech(
             crate::model::contract::canonical_core_parameter(speed),
         );
     }
+    if let Err((status, message)) = super::overlays::validate_client_lab_controls(
+        admin_authorized,
+        false,
+        &client_core_parameters,
+    ) {
+        return (
+            status,
+            Json(super::protocol::Protocol::Chat.error(status, message)),
+        )
+            .into_response();
+    }
     let client_supplied_core_params =
         req.core_parameters.is_some() || (req.speed.is_some() && speed_is_core_parameter);
     let (model_catalog, locked_core_parameters) = {
         let guard = state.aliases.read().unwrap_or_else(|e| e.into_inner());
-        let locked = match guard.resolve_request(
+        let locked = match guard.resolve_request_with_admin(
             req.model.as_deref(),
             client_supplied_core_params,
             &client_core_parameters,
             &state.response_model,
+            admin_authorized,
         ) {
             Ok((_, locked)) => locked,
             Err(rejection) => {
@@ -1432,7 +1445,7 @@ async fn handle_speech(
     drop(req.input);
     let (overlay_digest, overlay_lease) = state
         .overlays
-        .acquire_request_binding(runtime.config(), &core_parameters)?;
+        .acquire_request_binding(runtime.config(), &core_parameters, &[])?;
     let prompt = Prompt {
         tokens,
         prediction_tokens: Vec::new(),
@@ -1463,6 +1476,7 @@ async fn handle_speech(
         defer_uneconomical_anchor: false,
         overlay_digest,
         overlay_lease,
+        untrusted_spans: Vec::new(),
         observatory_probe: false,
         observatory_flags: Default::default(),
         tap_recorder: None,
@@ -1904,6 +1918,7 @@ mod tests {
             cache_write_policy: Default::default(),
             overlay_digest: Default::default(),
             overlay_lease: None,
+            untrusted_spans: Vec::new(),
             observatory_probe: false,
             observatory_flags: Default::default(),
             tap_recorder: None,
@@ -4004,5 +4019,185 @@ mod tests {
             msg.contains("AUDIO_PCM_F32 output") && msg.contains("is not bound in ExecutionManifest"),
             "unexpected error message: {msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn audio_speech_rejects_public_lab_control_spoofing_and_allows_admin_loopback() {
+        use crate::execution::{BufferDescriptor, Dtype, GraphKind, InputBinding};
+        use crate::model::contract::{
+            CoreParameter, CoreParameterRange, GraphOperation, InputIndexing, ValueSource,
+        };
+
+        let (mut manifest, mut config) =
+            audio_speech_manifest_and_config(false, vec!["en"], true, false);
+        let req_slots = config.limits.request_capacity();
+        let mut cursor = (manifest.input_frame_bytes + 7) & !7;
+        let mut next_addr = manifest
+            .buffers
+            .iter()
+            .map(|b| b.address + b.nbytes)
+            .max()
+            .unwrap_or(0x3000_0000)
+            .next_multiple_of(4096);
+        for (name, buf_name, def, min, max) in [
+            ("steer_profile", "request_steer_profile", 0.0_f32, -1.0_f32, 7.0_f32),
+            ("router_profile", "request_router_profile", -1.0_f32, -1.0_f32, 7.0_f32),
+            ("span_lora_slot", "request_span_lora_slot", -1.0_f32, -1.0_f32, 3.0_f32),
+            ("span_lora_scale", "request_span_lora_scale", 0.0_f32, -4.0_f32, 4.0_f32),
+        ] {
+            config.contract.core_parameters.push(CoreParameter {
+                name: name.into(),
+                default_value: def,
+                range: Some(CoreParameterRange { min, max }),
+            });
+            for g in &mut config.contract.graphs {
+                if matches!(
+                    g.kind,
+                    GraphOperation::Prefill
+                        | GraphOperation::TerminalPrefill
+                        | GraphOperation::ScoredPrefill
+                        | GraphOperation::Decode
+                        | GraphOperation::Resume
+                        | GraphOperation::Mixed
+                ) {
+                    let mut b = crate::model::testing::binding(
+                        buf_name,
+                        ValueSource::CoreParameter,
+                        InputIndexing::RequestRow,
+                        0,
+                        0,
+                    );
+                    b.parameter = name.into();
+                    g.inputs.push(b);
+                }
+            }
+            let nbytes = req_slots * 4;
+            manifest.buffers.push(BufferDescriptor {
+                name: buf_name.into(),
+                dtype: Dtype::Float32,
+                shape: vec![req_slots],
+                strides: vec![1],
+                nbytes,
+                address: next_addr,
+            });
+            next_addr = (next_addr + nbytes).next_multiple_of(256);
+            let host_offset = cursor;
+            cursor = (cursor + nbytes).next_multiple_of(8);
+            for g in &mut manifest.graphs {
+                if matches!(
+                    g.kind,
+                    GraphKind::Prefill
+                        | GraphKind::TerminalPrefill
+                        | GraphKind::ScoredPrefill
+                        | GraphKind::Decode
+                        | GraphKind::Resume
+                        | GraphKind::Mixed
+                ) {
+                    g.input_bindings.push(InputBinding {
+                        buffer_name: buf_name.into(),
+                        host_offset,
+                        nbytes,
+                    });
+                }
+            }
+        }
+        manifest.input_frame_bytes = cursor;
+        let srv = AudioTestServer::start_with_config(manifest, config, 64, 1024 * 1024, 4).await;
+
+        // Mount a public listener (`AdminListenerEnabled(false)`) and an admin loopback listener
+        // (`AdminListenerEnabled(true)`) over the same AudioTestServer state.
+        let pub_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pub_addr = pub_tcp.local_addr().unwrap();
+        let pub_listener = super::super::listener::HttpListener::new(pub_tcp);
+        let pub_app = super::super::router(srv.state.clone(), &[], 1024 * 1024)
+            .layer(axum::Extension(super::super::AdminListenerEnabled(false)))
+            .into_make_service_with_connect_info::<super::super::listener::PeerAddr>();
+        let pub_task = tokio::spawn(async move {
+            let _ = axum::serve(pub_listener, pub_app).await;
+        });
+
+        let adm_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let adm_addr = adm_tcp.local_addr().unwrap();
+        let adm_listener = super::super::listener::HttpListener::new(adm_tcp);
+        let adm_app = super::super::router(srv.state.clone(), &[], 1024 * 1024)
+            .layer(axum::Extension(super::super::AdminListenerEnabled(true)))
+            .into_make_service_with_connect_info::<super::super::listener::PeerAddr>();
+        let adm_task = tokio::spawn(async move {
+            let _ = axum::serve(adm_listener, adm_app).await;
+        });
+
+        for spoof_cp in [
+            json!({"steer_profile": 1.0}),
+            json!({"router_profile": 0.0}),
+            json!({"span_lora_slot": 0.0, "span_lora_scale": 1.0}),
+        ] {
+            let body = serde_json::to_vec(&json!({
+                "model": "tts-alias",
+                "input": "hello",
+                "response_format": "pcm",
+                "core_parameters": spoof_cp,
+            }))
+            .unwrap();
+            let (st, _, resp) = http_call(
+                pub_addr,
+                "POST",
+                "/v1/audio/speech",
+                &[("Content-Type", "application/json")],
+                &body,
+            )
+            .await;
+            assert_eq!(
+                st,
+                403,
+                "public /v1/audio/speech must reject lab control spoofing: {}",
+                String::from_utf8_lossy(&resp)
+            );
+        }
+
+        // Clean public speech request without privileged lab params succeeds with 200.
+        let clean = serde_json::to_vec(&json!({
+            "model": "tts-alias",
+            "input": "hello clean",
+            "response_format": "pcm",
+        }))
+        .unwrap();
+        let (st, _, _) = http_call(
+            pub_addr,
+            "POST",
+            "/v1/audio/speech",
+            &[("Content-Type", "application/json")],
+            &clean,
+        )
+        .await;
+        assert_eq!(st, 200);
+
+        // Loopback admin listener accepts privileged lab core_parameters on /v1/audio/speech.
+        let admin_body = serde_json::to_vec(&json!({
+            "model": "tts-alias",
+            "input": "hello admin",
+            "response_format": "pcm",
+            "core_parameters": {"steer_profile": 0.0},
+        }))
+        .unwrap();
+        let (st, _, resp) = http_call(
+            adm_addr,
+            "POST",
+            "/v1/audio/speech",
+            &[("Content-Type", "application/json")],
+            &admin_body,
+        )
+        .await;
+        assert_eq!(
+            st,
+            200,
+            "loopback admin /v1/audio/speech must accept lab core_parameters: {}",
+            String::from_utf8_lossy(&resp)
+        );
+
+        pub_task.abort();
+        adm_task.abort();
+        let _ = pub_task.await;
+        let _ = adm_task.await;
+        srv.shutdown();
     }
 }
