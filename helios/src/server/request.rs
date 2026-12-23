@@ -734,6 +734,8 @@ fn prepare_inference_inner(
             prefill_only: false,
             preserve_message_anchor,
             defer_uneconomical_anchor: trailing_message_mutated,
+            overlay_digest: crate::cache::OverlayDigest::default(),
+            overlay_lease: None,
         },
         output,
         rendered_prompt: rendered.text,

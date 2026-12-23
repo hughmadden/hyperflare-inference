@@ -138,6 +138,8 @@ fn readiness_with(pairs: &[[u64; 2]]) -> ReadinessIntervals {
 struct EngineTrace {
     submitted: Mutex<Vec<Fence>>,
     migrated: Mutex<Vec<Vec<(crate::cache::PageId, crate::cache::PageId)>>>,
+    runtime_uploads: Mutex<Vec<Vec<crate::execution::OwnedUpload>>>,
+    buffer_store: Mutex<std::collections::HashMap<String, Vec<u8>>>,
     poll_completions_sent: AtomicUsize,
     closed: AtomicBool,
     abandoned: Mutex<Option<String>>,
@@ -148,6 +150,8 @@ impl EngineTrace {
         Arc::new(Self {
             submitted: Mutex::new(Vec::new()),
             migrated: Mutex::new(Vec::new()),
+            runtime_uploads: Mutex::new(Vec::new()),
+            buffer_store: Mutex::new(std::collections::HashMap::new()),
             poll_completions_sent: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             abandoned: Mutex::new(None),
@@ -437,6 +441,44 @@ impl ThreadedRankEngine for FakeRankEngine {
 
     fn migration_in_flight(&self) -> bool {
         self.pending_async_migrate.is_some()
+    }
+
+    fn upload_buffers(&mut self, uploads: &[Upload<'_>]) -> Result<()> {
+        let mut store = self.trace.buffer_store.lock().unwrap();
+        let mut batch = Vec::with_capacity(uploads.len());
+        for upload in uploads {
+            let desc = self.manifest.buffer(upload.buffer)?;
+            let entry = store
+                .entry(upload.buffer.to_owned())
+                .or_insert_with(|| vec![0u8; desc.nbytes]);
+            if entry.len() < desc.nbytes {
+                entry.resize(desc.nbytes, 0);
+            }
+            entry[upload.offset..upload.offset + upload.bytes.len()]
+                .copy_from_slice(upload.bytes);
+            batch.push(crate::execution::OwnedUpload {
+                buffer: upload.buffer.to_owned(),
+                offset: upload.offset,
+                bytes: upload.bytes.to_vec(),
+            });
+        }
+        self.trace.runtime_uploads.lock().unwrap().push(batch);
+        Ok(())
+    }
+
+    fn read_buffer(&mut self, buffer: &str, offset: usize, nbytes: usize) -> Result<Vec<u8>> {
+        let desc = self.manifest.buffer(buffer)?;
+        if offset.checked_add(nbytes).is_none_or(|end| end > desc.nbytes) {
+            return Err(Error::admission(
+                crate::AdmissionError::Invalid,
+                "fake buffer read out of bounds",
+            ));
+        }
+        let store = self.trace.buffer_store.lock().unwrap();
+        Ok(store
+            .get(buffer)
+            .map(|buf| buf[offset..offset + nbytes].to_vec())
+            .unwrap_or_else(|| vec![0u8; nbytes]))
     }
 
     fn close(&mut self) -> Shutdown {
@@ -2251,5 +2293,68 @@ fn threaded_coordinator_async_kv_migration_overlaps_pipelined_frames_across_rank
     for trace in [&local_trace, &peer1_trace, &peer2_trace] {
         assert_eq!(*trace.migrated.lock().unwrap(), vec![batch.clone()]);
     }
+    assert!(coord.close().drained);
+}
+
+#[test]
+fn threaded_upload_rank_buffers_and_read_rank0_buffer_deliver_distinct_shards() {
+    let mut manifest = test_manifest();
+    manifest.buffers.push(BufferDescriptor {
+        name: "lora_active_mask".into(),
+        address: 0x4000,
+        nbytes: 32,
+        dtype: Dtype::Int32,
+        shape: vec![1, 1, 8],
+        strides: vec![8, 8, 1],
+    });
+    let release = Arc::new(AtomicU64::new(0));
+    let (local, local_trace) = FakeRankEngine::new(manifest.clone(), release.clone());
+    let (peer1, peer1_trace) = FakeRankEngine::new(manifest.clone(), release.clone());
+    let (peer2, peer2_trace) = FakeRankEngine::new(manifest, release);
+    let mut coord = spawn_coordinator(local, vec![peer1, peer2], TEST_TIMEOUT);
+    assert_eq!(coord.world_size(), 3);
+
+    let mk = |tag: i32| -> Vec<u8> {
+        [tag, 1, 2, 3, 4, 5, 6, 7]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect()
+    };
+    coord
+        .upload_rank_buffers(vec![
+            vec![crate::execution::OwnedUpload {
+                buffer: "lora_active_mask".into(),
+                offset: 0,
+                bytes: mk(100),
+            }],
+            vec![crate::execution::OwnedUpload {
+                buffer: "lora_active_mask".into(),
+                offset: 0,
+                bytes: mk(200),
+            }],
+            vec![crate::execution::OwnedUpload {
+                buffer: "lora_active_mask".into(),
+                offset: 0,
+                bytes: mk(300),
+            }],
+        ])
+        .unwrap();
+
+    assert_eq!(
+        coord.read_rank0_buffer("lora_active_mask", 0, 32).unwrap(),
+        mk(100)
+    );
+    assert_eq!(
+        local_trace.buffer_store.lock().unwrap()["lora_active_mask"],
+        mk(100)
+    );
+    assert_eq!(
+        peer1_trace.buffer_store.lock().unwrap()["lora_active_mask"],
+        mk(200)
+    );
+    assert_eq!(
+        peer2_trace.buffer_store.lock().unwrap()["lora_active_mask"],
+        mk(300)
+    );
     assert!(coord.close().drained);
 }

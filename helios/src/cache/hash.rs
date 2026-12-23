@@ -17,7 +17,27 @@ pub struct ConditioningEvent {
     pub identity: [u8; 32],
 }
 
+/// Active weight-overlay digests mixed into a request's [`PrefixHistory`] root hash.
+///
+/// When both fields are `None`, no overlay bytes are mixed in and the root hash remains
+/// bit-identical to stock prefix histories.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct OverlayDigest {
+    /// Digest of the LoRA adapter loaded in the request's resolved `lora_slot` when
+    /// `lora_slot >= 0` and `lora_scale != 0.0`.
+    pub lora_slot_digest: Option<[u8; 32]>,
+    /// Digest of the active dynamic 4-stream steering/ablation state (`None` when disabled).
+    pub dynamic_steering_digest: Option<[u8; 32]>,
+}
+
+impl OverlayDigest {
+    pub fn is_empty(self) -> bool {
+        self.lora_slot_digest.is_none() && self.dynamic_steering_digest.is_none()
+    }
+}
+
 const PREFIX_BLOCK_DOMAIN: &[u8; 22] = b"flare-prefix-block-v1\0";
+const PREFIX_OVERLAY_DOMAIN: &[u8; 24] = b"flare-prefix-overlay-v1\0";
 
 #[inline]
 fn update_tokens_le(hash: &mut Blake2b<U16>, tokens: &[u32]) {
@@ -99,6 +119,15 @@ impl PrefixHistory {
         parameters: impl IntoIterator<Item = (&'a str, f32)>,
         cache_salt: Option<&str>,
     ) -> Self {
+        Self::with_core_parameters_salt_and_overlay(identity, parameters, cache_salt, None)
+    }
+
+    pub fn with_core_parameters_salt_and_overlay<'a>(
+        identity: [u8; 32],
+        parameters: impl IntoIterator<Item = (&'a str, f32)>,
+        cache_salt: Option<&str>,
+        overlay: Option<OverlayDigest>,
+    ) -> Self {
         let mut hash = Blake2b::<U16>::new();
         hash.update(b"flare-prefix-root-v1\0");
         hash.update(identity);
@@ -112,6 +141,23 @@ impl PrefixHistory {
             hash.update(b"flare-prefix-salt-v1\0");
             hash.update((salt.len() as u64).to_le_bytes());
             hash.update(salt.as_bytes());
+        }
+        if let Some(overlay) = overlay.filter(|digest| !digest.is_empty()) {
+            hash.update(PREFIX_OVERLAY_DOMAIN);
+            match overlay.lora_slot_digest {
+                Some(digest) => {
+                    hash.update([1u8]);
+                    hash.update(digest);
+                }
+                None => hash.update([0u8]),
+            }
+            match overlay.dynamic_steering_digest {
+                Some(digest) => {
+                    hash.update([1u8]);
+                    hash.update(digest);
+                }
+                None => hash.update([0u8]),
+            }
         }
         Self {
             identity,
@@ -407,5 +453,123 @@ mod tests {
         assert_eq!(piecewise.aligned_boundaries(), whole.aligned_boundaries());
         assert_eq!(piecewise.key_at(320), whole.key_at(320));
         assert_eq!(piecewise.key_at(330), whole.key_at(330));
+    }
+
+    #[test]
+    fn prefix_history_overlay_digest_preserves_stock_and_isolates_adapters_scales_and_steering() {
+        let identity = [13u8; 32];
+        let tokens: Vec<u32> = (1..=(HASH_BLOCK_TOKENS as u32 * 2)).collect();
+        let stock_params = [("lora_slot", -1.0_f32), ("lora_scale", 0.0_f32)];
+
+        let mut stock_baseline =
+            PrefixHistory::with_core_parameters_and_salt(identity, stock_params, None);
+        stock_baseline.append(&tokens, &[]).unwrap();
+
+        let mut stock_none_overlay = PrefixHistory::with_core_parameters_salt_and_overlay(
+            identity,
+            stock_params,
+            None,
+            None,
+        );
+        stock_none_overlay.append(&tokens, &[]).unwrap();
+
+        let mut stock_empty_overlay = PrefixHistory::with_core_parameters_salt_and_overlay(
+            identity,
+            stock_params,
+            None,
+            Some(OverlayDigest::default()),
+        );
+        stock_empty_overlay.append(&tokens, &[]).unwrap();
+
+        // Stock hashes are 100% bit-identical when no overlay or dynamic steering is active.
+        assert_eq!(
+            stock_baseline.aligned_boundaries(),
+            stock_none_overlay.aligned_boundaries()
+        );
+        assert_eq!(
+            stock_baseline.aligned_boundaries(),
+            stock_empty_overlay.aligned_boundaries()
+        );
+        assert_eq!(stock_baseline.key_at(0), stock_empty_overlay.key_at(0));
+
+        // Recycled slot 0 with two distinct adapters (A vs B) at the same scale produces distinct keys.
+        let slot0_scale1 = [("lora_slot", 0.0_f32), ("lora_scale", 1.0_f32)];
+        let mut adapter_a = PrefixHistory::with_core_parameters_salt_and_overlay(
+            identity,
+            slot0_scale1,
+            None,
+            Some(OverlayDigest {
+                lora_slot_digest: Some([0xAA; 32]),
+                dynamic_steering_digest: None,
+            }),
+        );
+        adapter_a.append(&tokens, &[]).unwrap();
+
+        let mut adapter_b = PrefixHistory::with_core_parameters_salt_and_overlay(
+            identity,
+            slot0_scale1,
+            None,
+            Some(OverlayDigest {
+                lora_slot_digest: Some([0xBB; 32]),
+                dynamic_steering_digest: None,
+            }),
+        );
+        adapter_b.append(&tokens, &[]).unwrap();
+
+        assert_ne!(adapter_a.key_at(0), adapter_b.key_at(0));
+        assert_ne!(adapter_a.aligned_boundaries(), adapter_b.aligned_boundaries());
+        assert_ne!(adapter_a.aligned_boundaries(), stock_baseline.aligned_boundaries());
+
+        // Different lora_scale on the same adapter produces distinct keys.
+        let mut adapter_a_half = PrefixHistory::with_core_parameters_salt_and_overlay(
+            identity,
+            [("lora_slot", 0.0_f32), ("lora_scale", 0.5_f32)],
+            None,
+            Some(OverlayDigest {
+                lora_slot_digest: Some([0xAA; 32]),
+                dynamic_steering_digest: None,
+            }),
+        );
+        adapter_a_half.append(&tokens, &[]).unwrap();
+        assert_ne!(adapter_a.aligned_boundaries(), adapter_a_half.aligned_boundaries());
+
+        // Dynamic steering isolates both Stock and LoRA requests and differs by steering config.
+        let mut stock_steered_1 = PrefixHistory::with_core_parameters_salt_and_overlay(
+            identity,
+            stock_params,
+            None,
+            Some(OverlayDigest {
+                lora_slot_digest: None,
+                dynamic_steering_digest: Some([0x11; 32]),
+            }),
+        );
+        stock_steered_1.append(&tokens, &[]).unwrap();
+
+        let mut stock_steered_2 = PrefixHistory::with_core_parameters_salt_and_overlay(
+            identity,
+            stock_params,
+            None,
+            Some(OverlayDigest {
+                lora_slot_digest: None,
+                dynamic_steering_digest: Some([0x22; 32]),
+            }),
+        );
+        stock_steered_2.append(&tokens, &[]).unwrap();
+
+        assert_ne!(stock_baseline.aligned_boundaries(), stock_steered_1.aligned_boundaries());
+        assert_ne!(stock_steered_1.aligned_boundaries(), stock_steered_2.aligned_boundaries());
+
+        let mut lora_plus_steer = PrefixHistory::with_core_parameters_salt_and_overlay(
+            identity,
+            slot0_scale1,
+            None,
+            Some(OverlayDigest {
+                lora_slot_digest: Some([0xAA; 32]),
+                dynamic_steering_digest: Some([0x11; 32]),
+            }),
+        );
+        lora_plus_steer.append(&tokens, &[]).unwrap();
+        assert_ne!(adapter_a.aligned_boundaries(), lora_plus_steer.aligned_boundaries());
+        assert_ne!(stock_steered_1.aligned_boundaries(), lora_plus_steer.aligned_boundaries());
     }
 }

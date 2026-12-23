@@ -715,6 +715,115 @@ impl Bootstrap {
             wake_from_config,
             model.contract.is_diffusion_only(),
         )?;
+        let admin_bind = match object.get("admin_bind").filter(|v| !v.is_null()) {
+            None => None,
+            Some(Value::String(raw)) => {
+                let parsed: std::net::SocketAddr = raw.parse().map_err(|error| {
+                    crate::ExecutionError::Manifest(crate::Failure::caused_by(
+                        format!("invalid admin_bind socket address: {error}"),
+                        error,
+                    ))
+                })?;
+                if !parsed.ip().to_canonical().is_loopback() {
+                    return Err(format!(
+                        "server configuration admin_bind {parsed} must use a loopback IP address"
+                    )
+                    .into());
+                }
+                Some(parsed)
+            }
+            Some(_) => return Err("server configuration admin_bind must be a socket address string".into()),
+        };
+        let lora_dir = Some(optional_text("lora_dir")?)
+            .filter(|dir| !dir.is_empty())
+            .map(std::path::PathBuf::from);
+        let lora_overlays = match object.get("lora_overlays").filter(|v| !v.is_null()) {
+            None => Vec::new(),
+            Some(Value::Array(entries)) => {
+                let mut parsed = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    let map = entry
+                        .as_object()
+                        .ok_or("lora_overlays entries must be JSON objects")?;
+                    let name = map
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|n| !n.is_empty())
+                        .ok_or("lora_overlays entry requires non-empty string name")?
+                        .to_owned();
+                    let path = map
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .filter(|p| !p.is_empty())
+                        .ok_or("lora_overlays entry requires non-empty string path")?;
+                    let slot = match map.get("slot").filter(|v| !v.is_null()) {
+                        None => None,
+                        Some(v) => Some(
+                            v.as_u64()
+                                .and_then(|n| usize::try_from(n).ok())
+                                .ok_or("lora_overlays.slot must be a non-negative integer")?,
+                        ),
+                    };
+                    let scale = match map.get("scale").filter(|v| !v.is_null()) {
+                        None => 1.0_f32,
+                        Some(v) => {
+                            let wide = v
+                                .as_f64()
+                                .ok_or("lora_overlays.scale must be a finite number")?;
+                            crate::model::contract::narrow_core_parameter(wide)
+                                .ok_or("lora_overlays.scale is outside finite FP32 range")?
+                        }
+                    };
+                    let alias = match map.get("alias").filter(|v| !v.is_null()) {
+                        None => None,
+                        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+                        Some(_) => return Err("lora_overlays.alias must be a non-empty string".into()),
+                    };
+                    let uncensored_alias =
+                        match map.get("uncensored_alias").filter(|v| !v.is_null()) {
+                            None => None,
+                            Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+                            Some(_) => {
+                                return Err(
+                                    "lora_overlays.uncensored_alias must be a non-empty string"
+                                        .into(),
+                                );
+                            }
+                        };
+                    let allowed_scales = match map.get("allowed_scales").filter(|v| !v.is_null()) {
+                        None => Vec::new(),
+                        Some(Value::Array(arr)) => {
+                            let mut scales = Vec::with_capacity(arr.len());
+                            for item in arr {
+                                let wide = item.as_f64().ok_or(
+                                    "lora_overlays.allowed_scales values must be finite numbers",
+                                )?;
+                                scales.push(
+                                    crate::model::contract::narrow_core_parameter(wide).ok_or(
+                                        "lora_overlays.allowed_scales value is outside finite FP32 range",
+                                    )?,
+                                );
+                            }
+                            scales
+                        }
+                        Some(_) => {
+                            return Err("lora_overlays.allowed_scales must be an array".into());
+                        }
+                    };
+                    parsed.push(super::overlays::StartupLoraOverlay {
+                        name,
+                        path: std::path::PathBuf::from(path),
+                        slot,
+                        scale,
+                        alias,
+                        uncensored_alias,
+                        allowed_scales,
+                    });
+                }
+                parsed
+            }
+            Some(_) => return Err("lora_overlays must be an array".into()),
+        };
         let server = ServerConfig {
             log_to_stderr: true,
             scheduling_policy,
@@ -722,6 +831,9 @@ impl Bootstrap {
             sleep_on_idle,
             sleep_on_idle_level,
             wake_on_request,
+            admin_bind,
+            lora_dir,
+            lora_overlays,
             thinking_token_budget: object.get("thinking_token_budget")
                 .filter(|value| !value.is_null())
                 .map(|value| value.as_u64()
@@ -2512,5 +2624,149 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(error.contains("no core parameters"), "{error}");
+    }
+
+    #[test]
+    fn bootstrap_parses_overlay_config_and_rejects_non_loopback_admin_bind() {
+        use crate::model::contract::GraphOperation;
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+        use std::path::PathBuf;
+
+        struct FixtureDirectory(PathBuf);
+        impl Drop for FixtureDirectory {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let directory = FixtureDirectory(std::env::temp_dir().join(format!(
+            "flare-bootstrap-overlay-config-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        std::fs::create_dir(&directory.0).unwrap();
+        let vocab: tokenizers::models::bpe::Vocab = (0..128)
+            .map(|id| ((id as u8 as char).to_string(), id))
+            .collect();
+        let tokenizer = tokenizers::Tokenizer::new(
+            tokenizers::models::bpe::BPE::builder()
+                .vocab_and_merges(vocab, vec![])
+                .build()
+                .unwrap(),
+        );
+        let tokenizer_bytes = tokenizer.to_string(false).unwrap().into_bytes();
+        let tokenizer_path = directory.0.join("tokenizer.json");
+        std::fs::write(&tokenizer_path, &tokenizer_bytes).unwrap();
+        let tokenizer_asset = json!({
+            "path": tokenizer_path,
+            "sha256": format!("{:x}", Sha256::digest(&tokenizer_bytes))
+        });
+        let template_bytes = b"{% mark %}{{ messages[0].content }}";
+        let template_path = directory.0.join("chat_template.jinja");
+        std::fs::write(&template_path, template_bytes).unwrap();
+        let template_asset = json!({
+            "path": template_path,
+            "sha256": format!("{:x}", Sha256::digest(template_bytes))
+        });
+
+        let mut model =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        model.prepared_sequence_tokens = 2048;
+        model.limits = SchedulerLimits {
+            request_slots: 1,
+            max_active: 1,
+            max_sequence_tokens: 2048,
+            prefill_chunk_size: 512,
+            pages: 64,
+            snapshots: 40,
+        };
+        model.eos_token_ids = vec![0];
+        model.contract.graphs.retain(|graph| {
+            graph.kind != GraphOperation::Speculative && graph.graph.split('-').nth(1) == Some("1")
+        });
+        let mut manifest: ExecutionManifest = crate::model::testing::manifest(&model);
+        for (index, graph) in manifest.graphs.iter_mut().enumerate() {
+            graph.handle = index + 1;
+        }
+        let base = json!({
+            "identity": "11".repeat(32),
+            "model_id": "overlay-test-model",
+            "max_sequence_tokens": model.prepared_sequence_tokens,
+            "prefill_chunk_size": model.limits.prefill_chunk_size,
+            "pages": model.limits.pages,
+            "snapshots": model.limits.snapshots,
+            "model_contract": model.contract,
+            "sampling_defaults": model.sampling_defaults,
+            "frontend": {"tokenizer": {}, "eos_token_ids": [0]},
+            "assets": {"tokenizer": tokenizer_asset, "chat_template": template_asset}
+        });
+
+        let mut valid = base.clone();
+        valid["admin_bind"] = json!("127.0.0.1:9099");
+        valid["lora_dir"] = json!("/var/lib/flare/loras");
+        valid["lora_overlays"] = json!([
+            {
+                "name": "reflex-a",
+                "path": "reflex_a.safetensors",
+                "slot": 0,
+                "scale": 1.25,
+                "alias": "base-reflex-a",
+                "uncensored_alias": "base-reflex-a-uncensored",
+                "allowed_scales": [0.0, 1.0, 1.25]
+            }
+        ]);
+        let loaded = Bootstrap::load(&valid.to_string(), &manifest).unwrap();
+        assert_eq!(
+            loaded.server.admin_bind,
+            Some("127.0.0.1:9099".parse().unwrap())
+        );
+        assert_eq!(
+            loaded.server.lora_dir,
+            Some(PathBuf::from("/var/lib/flare/loras"))
+        );
+        assert_eq!(loaded.server.lora_overlays.len(), 1);
+        assert_eq!(loaded.server.lora_overlays[0].name, "reflex-a");
+        assert_eq!(loaded.server.lora_overlays[0].slot, Some(0));
+        assert_eq!(loaded.server.lora_overlays[0].scale, 1.25);
+        assert_eq!(
+            loaded.server.lora_overlays[0].alias.as_deref(),
+            Some("base-reflex-a")
+        );
+        assert_eq!(
+            loaded.server.lora_overlays[0].uncensored_alias.as_deref(),
+            Some("base-reflex-a-uncensored")
+        );
+        assert_eq!(
+            loaded.server.lora_overlays[0].allowed_scales,
+            vec![0.0, 1.0, 1.25]
+        );
+
+        // IPv6 loopback is accepted.
+        let mut ipv6_loopback = base.clone();
+        ipv6_loopback["admin_bind"] = json!("[::1]:9099");
+        let loaded_v6 = Bootstrap::load(&ipv6_loopback.to_string(), &manifest).unwrap();
+        assert_eq!(
+            loaded_v6.server.admin_bind,
+            Some("[::1]:9099".parse().unwrap())
+        );
+
+        // Non-loopback admin_bind (including 0.0.0.0, ::, and IPv4-mapped non-loopback) fails closed.
+        for bad_bind in [
+            "0.0.0.0:9099",
+            "192.0.2.10:9099",
+            "[::]:9099",
+            "[::ffff:192.0.2.10]:9099",
+        ] {
+            let mut bad = base.clone();
+            bad["admin_bind"] = json!(bad_bind);
+            let err = Bootstrap::load(&bad.to_string(), &manifest)
+                .err()
+                .expect("non-loopback admin_bind must fail closed")
+                .to_string();
+            assert!(err.contains("loopback"), "{bad_bind}: {err}");
+        }
     }
 }

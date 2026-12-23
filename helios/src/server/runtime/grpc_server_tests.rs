@@ -195,6 +195,8 @@ async fn spawn_grpc_http_server(
         metrics: fixture.metrics,
         input_store: None,
         has_grammar_delivery,
+        manifest_buffers: Arc::new(Vec::new()),
+        world_size: 1,
     });
     let manifest = crate::model::testing::manifest(model.config());
     let capabilities = Arc::new(
@@ -205,6 +207,11 @@ async fn spawn_grpc_http_server(
     let continuations = Arc::new(ContinuationStore::default());
     let response_model =
         crate::server::models::response_name(model.config(), &served_names).to_owned();
+    let aliases = crate::server::models::ModelAliases::empty_for_test(
+        model.config(),
+        capabilities.clone(),
+        &served_names,
+    );
     let state = Arc::new(crate::server::HttpState {
         first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
@@ -244,7 +251,8 @@ async fn spawn_grpc_http_server(
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
-        aliases: Arc::new(crate::server::models::AliasBindings::default()),
+        aliases,
+        overlays: crate::server::overlays::OverlayManager::empty(),
     });
     let app = router(state, &served_names, 1024 * 1024);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

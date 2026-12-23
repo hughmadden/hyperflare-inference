@@ -67,6 +67,10 @@ pub struct Prompt {
     /// Defer splitting an observed ephemeral-tail anchor on cached continuations when the
     /// split overhead exceeds the newly added prefix's marginal prefill duration.
     pub defer_uneconomical_anchor: bool,
+    /// Active weight-overlay digests mixed into this request's prefix-cache root hash.
+    pub overlay_digest: crate::cache::OverlayDigest,
+    /// RAII slot lease keeping the referenced LoRA slot pinned while this request is live.
+    pub(crate) overlay_lease: Option<Arc<super::overlays::OverlaySlotLease>>,
 }
 
 #[derive(Clone)]
@@ -104,6 +108,7 @@ fn fanout_prompt_hash(incoming: &Incoming) -> u64 {
         bits.hash(&mut hasher);
     }
     incoming.effective_cache_salt().hash(&mut hasher);
+    prompt.overlay_digest.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -1351,6 +1356,16 @@ enum AdminCommand {
         reply: mpsc::SyncSender<Result<SleepReport>>,
     },
     Wake(mpsc::SyncSender<Result<WakeReport>>),
+    UploadRankBuffers {
+        per_rank: Vec<Vec<crate::execution::OwnedUpload>>,
+        reply: mpsc::SyncSender<Result<()>>,
+    },
+    ReadRank0Buffer {
+        buffer: String,
+        offset: usize,
+        nbytes: usize,
+        reply: mpsc::SyncSender<Result<Vec<u8>>>,
+    },
 }
 
 enum WorkerMessage {
@@ -1419,6 +1434,26 @@ pub(crate) trait RuntimeExecutor: 'static {
     }
     fn synchronize_idle(&self) -> Result<()> {
         Ok(())
+    }
+    fn world_size(&self) -> usize {
+        1
+    }
+    fn upload_rank_buffers(
+        &mut self,
+        _per_rank: Vec<Vec<crate::execution::OwnedUpload>>,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn read_rank0_buffer(
+        &mut self,
+        _buffer: &str,
+        _offset: usize,
+        _nbytes: usize,
+    ) -> Result<Vec<u8>> {
+        Err(Error::execution(
+            ExecutionError::State,
+            "executor does not support rank-0 buffer readback",
+        ))
     }
     fn validate_peers_sleep(&mut self, _level: crate::execution::SleepLevel) -> Result<()> {
         Ok(())
@@ -1510,6 +1545,23 @@ impl RuntimeExecutor for RankExecutor {
     fn synchronize_idle(&self) -> Result<()> {
         RankExecutor::synchronize_idle(self)
     }
+    fn world_size(&self) -> usize {
+        RankExecutor::world_size(self)
+    }
+    fn upload_rank_buffers(
+        &mut self,
+        per_rank: Vec<Vec<crate::execution::OwnedUpload>>,
+    ) -> Result<()> {
+        RankExecutor::upload_rank_buffers(self, per_rank)
+    }
+    fn read_rank0_buffer(
+        &mut self,
+        buffer: &str,
+        offset: usize,
+        nbytes: usize,
+    ) -> Result<Vec<u8>> {
+        RankExecutor::read_rank0_buffer(self, buffer, offset, nbytes)
+    }
     fn validate_peers_sleep(&mut self, level: crate::execution::SleepLevel) -> Result<()> {
         RankExecutor::validate_peers_sleep(self, level)
     }
@@ -1562,6 +1614,8 @@ pub struct ModelRuntime {
     sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>>,
     sleep_state: Arc<Mutex<crate::execution::SleepStatus>>,
     sleep_transitioning: Arc<AtomicBool>,
+    manifest_buffers: Arc<Vec<crate::execution::BufferDescriptor>>,
+    world_size: usize,
 }
 
 /// Collect unique local Engram metric stores across rank 0 and in-process peer ranks.
@@ -1954,6 +2008,7 @@ impl ModelRuntime {
                         && g.token_capacity > 1
                         && g.grammar_delivery
                 }));
+        let manifest_buffers = Arc::new(manifest.buffers.clone());
         let worker_diffusion_catalog = diffusion_catalog.clone();
         let capacity = Arc::new(tokio::sync::Semaphore::new(
             queue_capacity + config.limits.max_active,
@@ -1962,7 +2017,7 @@ impl ModelRuntime {
         let config = Arc::new(config);
         let (sender, receiver) = mpsc::sync_channel(queue_capacity);
         let (admin_tx, admin_rx) = mpsc::sync_channel(4);
-        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<usize>>(1);
         let stop = Arc::new(AtomicBool::new(false));
         let healthy = Arc::new(AtomicBool::new(false));
         let sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>> =
@@ -2219,7 +2274,7 @@ impl ModelRuntime {
                 flare_eos::prefer_high_capacity_cpus();
                 worker.update_metrics();
                 worker_health.store(true, Ordering::Release);
-                let _ = ready_tx.send(Ok(()));
+                let _ = ready_tx.send(Ok(executor.world_size()));
                 let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     worker.run(&mut executor)
                 }));
@@ -2282,7 +2337,7 @@ impl ModelRuntime {
                 )))
             })?;
         match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
+            Ok(Ok(world_size)) => Ok(Self {
                 sender,
                 admin_tx,
                 stop,
@@ -2300,6 +2355,8 @@ impl ModelRuntime {
                 sleep_controller,
                 sleep_state,
                 sleep_transitioning,
+                manifest_buffers,
+                world_size,
             }),
             result => {
                 let shutdown = thread.join().unwrap_or_else(|_| Shutdown {
@@ -2316,7 +2373,7 @@ impl ModelRuntime {
                         disconnected,
                         shutdown.error,
                     ),
-                    Ok(Ok(())) => unreachable!("ready success handled above"),
+                    Ok(Ok(_)) => unreachable!("ready success handled above"),
                 };
                 Err(super::StartFailure {
                     message,
@@ -2542,6 +2599,36 @@ impl ModelRuntime {
     /// Re-create VMM physical backing, restore weights and multi-VA cache aliases, and resume workers.
     pub fn wake_up(&self) -> Result<WakeReport> {
         self.admin_request(AdminCommand::Wake)
+    }
+    /// Exported manifest buffer descriptors captured at startup for overlay discovery.
+    pub fn manifest_buffers(&self) -> &[crate::execution::BufferDescriptor] {
+        &self.manifest_buffers
+    }
+    /// Number of coordinated tensor-parallel ranks serving this runtime.
+    pub fn world_size(&self) -> usize {
+        self.world_size
+    }
+    /// Upload distinct per-rank persistent buffer payloads between scheduler frames without
+    /// dropping or failing active requests.
+    pub fn upload_rank_buffers(
+        &self,
+        per_rank: Vec<Vec<crate::execution::OwnedUpload>>,
+    ) -> Result<()> {
+        self.admin_request(|reply| AdminCommand::UploadRankBuffers { per_rank, reply })
+    }
+    /// Read a validated byte slice from a persistent rank-0 device buffer between scheduler frames.
+    pub fn read_rank0_buffer(
+        &self,
+        buffer: String,
+        offset: usize,
+        nbytes: usize,
+    ) -> Result<Vec<u8>> {
+        self.admin_request(|reply| AdminCommand::ReadRank0Buffer {
+            buffer,
+            offset,
+            nbytes,
+            reply,
+        })
     }
     pub fn wait(&self, timeout: std::time::Duration) -> bool {
         let finished = self.finished.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -3852,7 +3939,112 @@ impl<'a> Worker<'a> {
                     Ok(())
                 }
             }
+            AdminCommand::UploadRankBuffers { per_rank, reply } => {
+                let result = self.handle_upload_rank_buffers(executor, per_rank);
+                let fatal = result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|error| matches!(error, Error::Execution(_)));
+                if fatal && let Some(health) = self.worker_health {
+                    health.store(false, Ordering::Release);
+                }
+                let _ = reply.send(result.clone());
+                if fatal {
+                    result
+                } else {
+                    Ok(())
+                }
+            }
+            AdminCommand::ReadRank0Buffer {
+                buffer,
+                offset,
+                nbytes,
+                reply,
+            } => {
+                let result = self.handle_read_rank0_buffer(executor, &buffer, offset, nbytes);
+                let fatal = result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|error| matches!(error, Error::Execution(_)));
+                if fatal && let Some(health) = self.worker_health {
+                    health.store(false, Ordering::Release);
+                }
+                let _ = reply.send(result.clone());
+                if fatal {
+                    result.map(|_| ())
+                } else {
+                    Ok(())
+                }
+            }
         }
+    }
+
+    /// Drain only currently in-flight GPU frames and KV page migrations while leaving active
+    /// requests intact so persistent buffer uploads or readbacks run cleanly between frames.
+    fn drain_in_flight_frames<E: RuntimeExecutor>(&mut self, executor: &mut E) -> Result<()> {
+        while executor.outstanding() > 0 || self.kv_migration.is_some() {
+            if self.stop.load(Ordering::Acquire) {
+                return Err(Error::admission(
+                    AdmissionError::Unavailable,
+                    "native model runtime is stopping",
+                ));
+            }
+            let mut progress = false;
+            while let Some(completion) = executor.poll()? {
+                if self.scheduler.is_diffusion_submission(completion.fence) {
+                    self.complete_diffusion(completion)?;
+                } else {
+                    let kind = executor.manifest().graphs[completion.graph_index].kind;
+                    self.complete(kind, completion)?;
+                }
+                progress = true;
+            }
+            progress |= self.poll_kv_migration(executor)?;
+            if progress {
+                self.publish()?;
+                self.update_metrics();
+            } else if executor.outstanding() > 0 {
+                if !executor.park() {
+                    std::hint::spin_loop();
+                    thread::yield_now();
+                }
+            } else {
+                thread::sleep(std::time::Duration::from_micros(50));
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_upload_rank_buffers<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+        per_rank: Vec<Vec<crate::execution::OwnedUpload>>,
+    ) -> Result<()> {
+        if self.sleeping_level().is_some() {
+            return Err(Error::admission(
+                AdmissionError::Conflict,
+                "cannot upload rank buffers while server is sleeping",
+            ));
+        }
+        self.drain_in_flight_frames(executor)?;
+        executor.upload_rank_buffers(per_rank)
+    }
+
+    fn handle_read_rank0_buffer<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+        buffer: &str,
+        offset: usize,
+        nbytes: usize,
+    ) -> Result<Vec<u8>> {
+        if self.sleeping_level().is_some() {
+            return Err(Error::admission(
+                AdmissionError::Conflict,
+                "cannot read rank-0 buffer while server is sleeping",
+            ));
+        }
+        self.drain_in_flight_frames(executor)?;
+        executor.read_rank0_buffer(buffer, offset, nbytes)
     }
 
     fn handle_sleep<E: RuntimeExecutor>(
@@ -4843,10 +5035,11 @@ impl<'a> Worker<'a> {
         loop {
             let Ok(plan) = self
                 .scheduler
-                .plan_admission_with_core_parameters_and_salt(
+                .plan_admission_with_core_parameters_salt_and_overlay(
                     spec,
                     &incoming.prompt.core_parameters,
                     incoming.effective_cache_salt(),
+                    Some(incoming.prompt.overlay_digest),
                 )
             else {
                 return Ok(AsyncKvMigrationStep::Proceed { moved: moved_any });
@@ -5208,6 +5401,7 @@ impl<'a> Worker<'a> {
                         conditioned_images: &incoming.prompt.conditioned_inputs,
                         core_parameters: &incoming.prompt.core_parameters,
                         cache_salt: effective_cache_salt,
+                        overlay_digest: incoming.prompt.overlay_digest,
                         pool_lookup: incoming.pool_lookup.as_ref(),
                         queued_plan: incoming.pool_plan.as_ref(),
                         plan_refreshed,
@@ -5224,6 +5418,7 @@ impl<'a> Worker<'a> {
                     spec,
                     &incoming.prompt.core_parameters,
                     effective_cache_salt,
+                    incoming.prompt.overlay_digest,
                     checkpoint_accounting,
                 )
                 .map(|handle| HostAdmission::Admitted(handle, None))
@@ -7961,10 +8156,11 @@ fn begin_pool_lookup(
         }
     } else {
         let cache_salt = incoming.effective_cache_salt();
-        let Ok(plan) = scheduler.plan_admission_with_core_parameters_and_salt(
+        let Ok(plan) = scheduler.plan_admission_with_core_parameters_salt_and_overlay(
             &incoming.spec(),
             &incoming.prompt.core_parameters,
             cache_salt,
+            Some(incoming.prompt.overlay_digest),
         ) else {
             return false;
         };
@@ -7982,12 +8178,14 @@ fn admit_with_checkpoint_accounting(
     spec: RequestSpec,
     core_parameters: &crate::model::CoreParameters,
     cache_salt: Option<&str>,
+    overlay_digest: crate::cache::OverlayDigest,
     accounting: Option<crate::scheduler::CheckpointAccounting>,
 ) -> Result<RequestHandle> {
-    let plan = scheduler.plan_admission_with_core_parameters_and_salt(
+    let plan = scheduler.plan_admission_with_core_parameters_salt_and_overlay(
         &spec,
         core_parameters,
         cache_salt,
+        Some(overlay_digest),
     )?;
     Ok(scheduler
         .admit_planned_with_checkpoint_accounting(spec, plan, None, accounting)?
@@ -8062,6 +8260,7 @@ struct HostAdmissionProbe<'a> {
     conditioned_images: &'a [crate::frontend::images::PreparedImageInput],
     core_parameters: &'a crate::model::CoreParameters,
     cache_salt: Option<&'a str>,
+    overlay_digest: crate::cache::OverlayDigest,
     pool_lookup: Option<&'a flare_selene::pool::LookupTicket>,
     queued_plan: Option<&'a crate::scheduler::AdmissionPlan>,
     plan_refreshed: bool,
@@ -8133,6 +8332,7 @@ fn admit_with_host_store(
         conditioned_images,
         core_parameters,
         cache_salt,
+        overlay_digest,
         pool_lookup,
         queued_plan,
         plan_refreshed,
@@ -8145,10 +8345,11 @@ fn admit_with_host_store(
             scheduler.refresh_admission_plan_in_place(&mut plan)?;
             plan
         }
-        (None, _) => scheduler.plan_admission_with_core_parameters_and_salt(
+        (None, _) => scheduler.plan_admission_with_core_parameters_salt_and_overlay(
             &spec,
             core_parameters,
             cache_salt,
+            Some(overlay_digest),
         )?,
     };
     let reused = (plan.resident_tokens() != 0)
@@ -8298,6 +8499,7 @@ fn admit_with_host_store(
                     spec,
                     core_parameters,
                     cache_salt,
+                    overlay_digest,
                     accounting.clone(),
                 )?;
                 record_cost_samples(&cost_samples);
@@ -8335,6 +8537,7 @@ fn admit_with_host_store(
                 spec,
                 core_parameters,
                 cache_salt,
+                overlay_digest,
                 Some(admitted_accounting),
             )
             .map(|handle| HostAdmission::Admitted(handle, Some(LookupOutcome::EnqueueRejected)));
@@ -8742,6 +8945,8 @@ mod tests {
                 preserve_message_anchor: false,
                 defer_uneconomical_anchor: false,
                 cache_write_policy: Default::default(),
+                overlay_digest: Default::default(),
+                overlay_lease: None,
             },
             derived_cache_salt: None,
             events,

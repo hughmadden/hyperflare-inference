@@ -1074,7 +1074,6 @@ pub(super) async fn delete_voice(
 /// `POST /v1/audio/speech`
 pub(super) async fn create_speech(
     State(state): State<Arc<HttpState>>,
-    Extension(model_catalog): Extension<Arc<super::models::ModelCatalog>>,
     Extension(ingress): Extension<Arc<tokio::sync::OwnedSemaphorePermit>>,
     request: Request,
 ) -> Response {
@@ -1112,17 +1111,21 @@ pub(super) async fn create_speech(
     }
     let client_supplied_core_params =
         req.core_parameters.is_some() || (req.speed.is_some() && speed_is_core_parameter);
-    let locked_core_parameters = match state.aliases.resolve_request(
-        req.model.as_deref(),
-        client_supplied_core_params,
-        &client_core_parameters,
-        &state.response_model,
-    ) {
-        Ok((_, locked)) => locked,
-        Err(rejection) => {
-            let (status, err_body) = rejection.into_http_parts(super::protocol::Protocol::Chat);
-            return (status, Json(err_body)).into_response();
-        }
+    let (model_catalog, locked_core_parameters) = {
+        let guard = state.aliases.read().unwrap_or_else(|e| e.into_inner());
+        let locked = match guard.resolve_request(
+            req.model.as_deref(),
+            client_supplied_core_params,
+            &client_core_parameters,
+            &state.response_model,
+        ) {
+            Ok((_, locked)) => locked,
+            Err(rejection) => {
+                let (status, err_body) = rejection.into_http_parts(super::protocol::Protocol::Chat);
+                return (status, Json(err_body)).into_response();
+            }
+        };
+        (guard.catalog(), locked)
     };
     match handle_speech(
         state,
@@ -1165,7 +1168,11 @@ async fn handle_speech(
     locked_core_parameters: Option<CoreParameters>,
 ) -> Result<Response> {
     let runtime = require_audio_speech(&state)?.clone();
-    if !state.aliases.is_configured()
+    if !state
+        .aliases
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_configured()
         && let Some(model) = req.model.as_deref()
         && !model_catalog.accepts(model)
     {
@@ -1423,6 +1430,9 @@ async fn handle_speech(
 
     drop(conditioned);
     drop(req.input);
+    let (overlay_digest, overlay_lease) = state
+        .overlays
+        .acquire_request_binding(runtime.config(), &core_parameters)?;
     let prompt = Prompt {
         tokens,
         prediction_tokens: Vec::new(),
@@ -1451,6 +1461,8 @@ async fn handle_speech(
         prefill_only: false,
         preserve_message_anchor: false,
         defer_uneconomical_anchor: false,
+        overlay_digest,
+        overlay_lease,
     };
 
     let mut generation = runtime.generate(prompt)?;
@@ -1887,6 +1899,8 @@ mod tests {
             preserve_message_anchor: false,
             defer_uneconomical_anchor: false,
             cache_write_policy: Default::default(),
+            overlay_digest: Default::default(),
+            overlay_lease: None,
         };
 
         // Ordinary non-speech salt borrows without allocation.
@@ -2907,7 +2921,7 @@ mod tests {
                     model: runtime.clone(),
                     grammar: None,
                 },
-                capabilities,
+                capabilities: capabilities.clone(),
                 frontend,
                 images: None,
                 frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
@@ -2939,7 +2953,12 @@ mod tests {
                 admin_lock: Arc::new(tokio::sync::Mutex::new(())),
                 in_flight_wake: Mutex::new(None),
                 chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
-                aliases: Arc::new(crate::server::models::AliasBindings::default()),
+                aliases: crate::server::models::ModelAliases::empty_for_test(
+                    runtime.config(),
+                    capabilities.clone(),
+                    &served_names,
+                ),
+                overlays: crate::server::overlays::OverlayManager::empty(),
             });
             let app = super::super::router(state.clone(), &served_names, max_body_bytes);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

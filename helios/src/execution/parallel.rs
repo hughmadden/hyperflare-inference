@@ -233,6 +233,12 @@ trait ParallelRankEngine {
     fn synchronize_idle(&self) -> Result<()> {
         Ok(())
     }
+    fn upload_buffers(&mut self, _uploads: &[Upload<'_>]) -> Result<()> {
+        Ok(())
+    }
+    fn read_buffer(&mut self, _buffer: &str, _offset: usize, _nbytes: usize) -> Result<Vec<u8>> {
+        Err(invalid("rank engine does not support buffer readback"))
+    }
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
     fn start_kv_migration(
         &mut self,
@@ -340,6 +346,12 @@ impl ParallelRankEngine for GraphExecutor {
     }
     fn synchronize_idle(&self) -> Result<()> {
         GraphExecutor::synchronize_idle(self)
+    }
+    fn upload_buffers(&mut self, uploads: &[Upload<'_>]) -> Result<()> {
+        GraphExecutor::upload_buffers(self, uploads)
+    }
+    fn read_buffer(&mut self, buffer: &str, offset: usize, nbytes: usize) -> Result<Vec<u8>> {
+        GraphExecutor::read_buffer(self, buffer, offset, nbytes)
     }
     fn start_kv_migration(
         &mut self,
@@ -618,6 +630,23 @@ impl TensorParallelExecutor {
 
     pub(crate) fn synchronize_idle(&self) -> Result<()> {
         self.0.synchronize_idle()
+    }
+
+    pub(crate) fn world_size(&self) -> usize {
+        self.0.world_size()
+    }
+
+    pub(crate) fn upload_rank_buffers(&mut self, per_rank: Vec<Vec<OwnedUpload>>) -> Result<()> {
+        self.0.upload_rank_buffers(per_rank)
+    }
+
+    pub(crate) fn read_rank0_buffer(
+        &mut self,
+        buffer: &str,
+        offset: usize,
+        nbytes: usize,
+    ) -> Result<Vec<u8>> {
+        self.0.read_rank0_buffer(buffer, offset, nbytes)
     }
 
     pub(crate) fn validate_peers_sleep(&mut self, level: SleepLevel) -> Result<()> {
@@ -1422,6 +1451,185 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             ));
         }
         self.local.synchronize_idle()
+    }
+
+    fn world_size(&self) -> usize {
+        self.peers.len() + 1
+    }
+
+    /// Upload distinct persistent buffer slices to rank zero and every peer rank in parallel
+    /// while the execution queue is idle.
+    fn upload_rank_buffers(&mut self, mut per_rank: Vec<Vec<OwnedUpload>>) -> Result<()> {
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if self.shutdown.is_some() {
+            return Err(invalid("tensor-parallel executor is closed"));
+        }
+        let world_size = self.world_size();
+        if per_rank.len() != world_size {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                format!(
+                    "rank buffer upload expected {world_size} rank payloads, got {}",
+                    per_rank.len()
+                ),
+            ));
+        }
+        if !self.pending.is_empty() || self.local.outstanding() != 0 || self.migration.is_some() {
+            return Err(Error::execution(
+                crate::ExecutionError::State,
+                "cannot upload rank buffers while frames or KV migrations are outstanding",
+            ));
+        }
+        // Validate every rank's uploads against rank zero's manifest layout before sending
+        // anything on the wire (every peer's HELLO layout matched rank zero at startup).
+        let layout = rank_buffer_layout(self.local.manifest());
+        for (rank_idx, uploads) in per_rank.iter().enumerate() {
+            for upload in uploads {
+                let Some(entry) = layout.iter().find(|entry| entry.name == upload.buffer) else {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        format!(
+                            "rank {rank_idx} buffer upload references unknown buffer {:?}",
+                            upload.buffer
+                        ),
+                    ));
+                };
+                if !upload.offset.is_multiple_of(entry.align)
+                    || !upload.bytes.len().is_multiple_of(entry.align)
+                {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        format!(
+                            "rank {rank_idx} buffer upload to {:?} is not aligned to dtype size {}",
+                            upload.buffer, entry.align
+                        ),
+                    ));
+                }
+                if upload
+                    .offset
+                    .checked_add(upload.bytes.len())
+                    .is_none_or(|end| end > entry.nbytes)
+                {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        format!(
+                            "rank {rank_idx} buffer upload to {:?} exceeds buffer extent {}",
+                            upload.buffer, entry.nbytes
+                        ),
+                    ));
+                }
+            }
+        }
+        self.watchdog_state.record_progress();
+        let rank0_uploads = per_rank.remove(0);
+        let deadline = Instant::now() + self.timeout.max(Duration::from_secs(1));
+        let watchdog = self.watchdog_state.clone();
+        let layout_ref = &layout;
+        let (local_result, peer_results) = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(self.peers.len());
+            for (peer_idx, (peer, uploads)) in
+                self.peers.iter_mut().zip(per_rank.into_iter()).enumerate()
+            {
+                let rank = peer_idx + 1;
+                let wd = watchdog.clone();
+                handles.push(scope.spawn(move || -> (usize, Result<()>) {
+                    let outcome = (|| -> Result<()> {
+                        #[cfg(not(unix))]
+                        peer.channel.nonblocking(false)?;
+                        let mut packet = Vec::new();
+                        encode_rank_buffer_uploads_into(
+                            &mut packet,
+                            layout_ref,
+                            &uploads,
+                            |tag, data| {
+                                peer.channel.send(tag, data)?;
+                                wd.record_progress();
+                                Ok(())
+                            },
+                        )?;
+                        let reply = peer
+                            .channel
+                            .receive_until(UPLOADED_RANK_BUFFERS, deadline)?;
+                        wd.record_progress();
+                        let rest = decode_recoverable_status(rank, &reply)?;
+                        Reader(rest).end()?;
+                        Ok(())
+                    })();
+                    (rank, outcome)
+                }));
+            }
+            let borrowed: Vec<Upload<'_>> = rank0_uploads
+                .iter()
+                .map(|upload| Upload {
+                    buffer: &upload.buffer,
+                    offset: upload.offset,
+                    bytes: &upload.bytes,
+                })
+                .collect();
+            let local_result = self.local.upload_buffers(&borrowed);
+            watchdog.record_progress();
+            let mut peer_results = Vec::with_capacity(handles.len());
+            for handle in handles {
+                match handle.join() {
+                    Ok(item) => peer_results.push(item),
+                    Err(_) => peer_results.push((
+                        0,
+                        Err(invalid("rank buffer upload worker thread panicked")),
+                    )),
+                }
+            }
+            (local_result, peer_results)
+        });
+        let mut fatal_error: Option<Error> = None;
+        let mut recoverable_error: Option<Error> = None;
+        let mut record_err = |err: Error| match err {
+            err @ Error::Admission(_) => {
+                recoverable_error.get_or_insert(err);
+            }
+            err => {
+                fatal_error.get_or_insert(err);
+            }
+        };
+        if let Err(err) = local_result {
+            record_err(err);
+        }
+        for (_rank, result) in peer_results {
+            if let Err(err) = result {
+                record_err(err);
+            }
+        }
+        if let Some(err) = fatal_error {
+            self.poison = Some(err.clone());
+            return Err(err);
+        }
+        if let Some(err) = recoverable_error {
+            return Err(err);
+        }
+        self.watchdog_state.record_progress();
+        Ok(())
+    }
+
+    fn read_rank0_buffer(
+        &mut self,
+        buffer: &str,
+        offset: usize,
+        nbytes: usize,
+    ) -> Result<Vec<u8>> {
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if self.shutdown.is_some() {
+            return Err(invalid("tensor-parallel executor is closed"));
+        }
+        if !self.pending.is_empty() || self.local.outstanding() != 0 || self.migration.is_some() {
+            return Err(Error::execution(
+                crate::ExecutionError::State,
+                "cannot read rank-0 buffer while frames or KV migrations are outstanding",
+            ));
+        }
+        self.local.read_buffer(buffer, offset, nbytes)
     }
 
     /// Broadcast an idle control message to every peer and collect every reply within `timeout`.
@@ -2475,6 +2683,39 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     executor.reset_collectives()?;
                     roce_paused = false;
                     channel.send(RESUMED_ROCE, &[])?;
+                    watchdog_state.record_progress();
+                }
+                UPLOAD_RANK_BUFFERS | UPLOAD_RANK_BUFFERS_MORE => {
+                    if roce_paused {
+                        return Err(invalid(
+                            "rank buffer upload arrived while RoCE collectives are paused",
+                        ));
+                    }
+                    if active {
+                        return Err(invalid(
+                            "rank buffer upload arrived with outstanding frames",
+                        ));
+                    }
+                    let owned =
+                        receive_rank_buffer_uploads(channel, executor.manifest(), tag, bytes)?;
+                    let uploads: Vec<Upload<'_>> = owned
+                        .iter()
+                        .map(|upload| Upload {
+                            buffer: &upload.buffer,
+                            offset: upload.offset,
+                            bytes: &upload.bytes,
+                        })
+                        .collect();
+                    match executor.upload_buffers(&uploads) {
+                        Ok(()) => {
+                            channel.send(UPLOADED_RANK_BUFFERS, &[REPLY_OK])?;
+                        }
+                        Err(err) if matches!(err, Error::Admission(_)) => {
+                            let reply = encode_recoverable_error(&err);
+                            channel.send(UPLOADED_RANK_BUFFERS, &reply)?;
+                        }
+                        Err(err) => return Err(err),
+                    }
                     watchdog_state.record_progress();
                 }
                 _ => return Err(invalid("unexpected rank command")),

@@ -5083,6 +5083,8 @@ fn prefill_only_validation_rejects_contradictory_budget_and_logprobs_combination
             preserve_message_anchor: false,
             defer_uneconomical_anchor: false,
             cache_write_policy: Default::default(),
+            overlay_digest: Default::default(),
+            overlay_lease: None,
         }
     };
 

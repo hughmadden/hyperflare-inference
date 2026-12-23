@@ -824,12 +824,16 @@ pub(super) async fn generate(
             Ok(params) => params,
             Err(failure) => return rejection(&state, &id, "decode", failure),
         };
-        match state.aliases.resolve_request(
-            object.get("model").and_then(Value::as_str),
-            supplied,
-            &client_core_parameters,
-            &state.response_model,
-        ) {
+        match state
+            .aliases
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .resolve_request(
+                object.get("model").and_then(Value::as_str),
+                supplied,
+                &client_core_parameters,
+                &state.response_model,
+            ) {
             Ok((_, locked)) => locked,
             Err(rejection) => {
                 let (status, err_body) = rejection.into_http_parts(Protocol::Chat);
@@ -1704,12 +1708,16 @@ pub(super) async fn edit(
             Ok(params) => params,
             Err(failure) => return rejection(&state, &id, "decode", failure),
         };
-        match state.aliases.resolve_request(
-            object.get("model").and_then(Value::as_str),
-            supplied,
-            &client_core_parameters,
-            &state.response_model,
-        ) {
+        match state
+            .aliases
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .resolve_request(
+                object.get("model").and_then(Value::as_str),
+                supplied,
+                &client_core_parameters,
+                &state.response_model,
+            ) {
             Ok((_, locked)) => locked,
             Err(rejection) => {
                 let (status, err_body) = rejection.into_http_parts(Protocol::Chat);
@@ -2374,7 +2382,7 @@ mod tests {
             first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: ServingRuntime::Diffusion(runtime.clone()),
-            capabilities,
+            capabilities: capabilities.clone(),
             frontend,
             images: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
@@ -2406,7 +2414,12 @@ mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
-            aliases: Arc::new(crate::server::models::AliasBindings::default()),
+            aliases: crate::server::models::ModelAliases::empty_for_test(
+                runtime.config(),
+                capabilities,
+                &[],
+            ),
+            overlays: crate::server::overlays::OverlayManager::empty(),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3994,6 +4007,8 @@ mod tests {
             preserve_message_anchor: false,
             defer_uneconomical_anchor: false,
             cache_write_policy: Default::default(),
+            overlay_digest: Default::default(),
+            overlay_lease: None,
         };
         let mut text_gens = runtime
             .generate_many(vec![make_text_prompt(1), make_text_prompt(2)])
@@ -4127,7 +4142,7 @@ mod tests {
                 model: runtime.clone(),
                 grammar: Some(grammar),
             },
-            capabilities,
+            capabilities: capabilities.clone(),
             frontend,
             images: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
@@ -4159,7 +4174,12 @@ mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
-            aliases: Arc::new(crate::server::models::AliasBindings::default()),
+            aliases: crate::server::models::ModelAliases::empty_for_test(
+                runtime.config(),
+                capabilities,
+                &[],
+            ),
+            overlays: crate::server::overlays::OverlayManager::empty(),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4672,7 +4692,7 @@ mod tests {
                 model: runtime.clone(),
                 grammar: Some(grammar),
             },
-            capabilities,
+            capabilities: capabilities.clone(),
             frontend,
             images: Some(image_processor),
             frontend_slots: Arc::new(Semaphore::new(2)),
@@ -4704,7 +4724,12 @@ mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
-            aliases: Arc::new(crate::server::models::AliasBindings::default()),
+            aliases: crate::server::models::ModelAliases::empty_for_test(
+                runtime.config(),
+                capabilities,
+                &[],
+            ),
+            overlays: crate::server::overlays::OverlayManager::empty(),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5362,7 +5387,7 @@ mod tests {
                 model: runtime.clone(),
                 grammar: Some(grammar),
             },
-            capabilities,
+            capabilities: capabilities.clone(),
             frontend,
             images: Some(image_processor),
             frontend_slots: Arc::new(Semaphore::new(2)),
@@ -5394,7 +5419,12 @@ mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
-            aliases: Arc::new(crate::server::models::AliasBindings::default()),
+            aliases: crate::server::models::ModelAliases::empty_for_test(
+                runtime.config(),
+                capabilities,
+                &[],
+            ),
+            overlays: crate::server::overlays::OverlayManager::empty(),
         });
         let app = router(state, &[], 4 * 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5803,7 +5833,7 @@ mod tests {
             first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: ServingRuntime::Diffusion(runtime.clone()),
-            capabilities,
+            capabilities: capabilities.clone(),
             frontend,
             images: Some(image_processor),
             frontend_slots: Arc::new(Semaphore::new(2)),
@@ -5835,7 +5865,12 @@ mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
-            aliases: Arc::new(crate::server::models::AliasBindings::default()),
+            aliases: crate::server::models::ModelAliases::empty_for_test(
+                runtime.config(),
+                capabilities,
+                &[],
+            ),
+            overlays: crate::server::overlays::OverlayManager::empty(),
         });
         let app = router(state, &[], 4 * 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6137,7 +6172,7 @@ mod tests {
             first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: ServingRuntime::Diffusion(runtime.clone()),
-            capabilities,
+            capabilities: capabilities.clone(),
             frontend,
             images: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
@@ -6169,7 +6204,12 @@ mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
-            aliases: Arc::new(crate::server::models::AliasBindings::default()),
+            aliases: crate::server::models::ModelAliases::empty_for_test(
+                runtime.config(),
+                capabilities,
+                &[],
+            ),
+            overlays: crate::server::overlays::OverlayManager::empty(),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6320,7 +6360,7 @@ mod tests {
             first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: ServingRuntime::Diffusion(runtime.clone()),
-            capabilities,
+            capabilities: capabilities.clone(),
             frontend,
             images: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
@@ -6352,7 +6392,12 @@ mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
-            aliases: Arc::new(crate::server::models::AliasBindings::default()),
+            aliases: crate::server::models::ModelAliases::empty_for_test(
+                runtime.config(),
+                capabilities,
+                &[],
+            ),
+            overlays: crate::server::overlays::OverlayManager::empty(),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6724,7 +6769,7 @@ mod tests {
                 model: runtime.clone(),
                 grammar: Some(grammar),
             },
-            capabilities,
+            capabilities: capabilities.clone(),
             frontend,
             images: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
@@ -6756,7 +6801,12 @@ mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
-            aliases: Arc::new(crate::server::models::AliasBindings::default()),
+            aliases: crate::server::models::ModelAliases::empty_for_test(
+                runtime.config(),
+                capabilities,
+                &[],
+            ),
+            overlays: crate::server::overlays::OverlayManager::empty(),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6972,7 +7022,7 @@ mod tests {
             first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: ServingRuntime::Diffusion(runtime.clone()),
-            capabilities,
+            capabilities: capabilities.clone(),
             frontend,
             images: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
@@ -7004,7 +7054,12 @@ mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
-            aliases: Arc::new(crate::server::models::AliasBindings::default()),
+            aliases: crate::server::models::ModelAliases::empty_for_test(
+                runtime.config(),
+                capabilities,
+                &[],
+            ),
+            overlays: crate::server::overlays::OverlayManager::empty(),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -7224,7 +7279,7 @@ mod tests {
             first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: ServingRuntime::Diffusion(runtime.clone()),
-            capabilities,
+            capabilities: capabilities.clone(),
             frontend,
             images: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
@@ -7256,7 +7311,12 @@ mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
-            aliases: Arc::new(crate::server::models::AliasBindings::default()),
+            aliases: crate::server::models::ModelAliases::empty_for_test(
+                runtime.config(),
+                capabilities,
+                &[],
+            ),
+            overlays: crate::server::overlays::OverlayManager::empty(),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

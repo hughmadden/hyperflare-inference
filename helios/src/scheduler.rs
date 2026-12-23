@@ -3657,6 +3657,23 @@ impl RequestScheduler {
         core_parameters: &crate::model::CoreParameters,
         cache_salt: Option<&str>,
     ) -> Result<AdmissionPlan> {
+        self.plan_admission_with_core_parameters_salt_and_overlay(
+            spec,
+            core_parameters,
+            cache_salt,
+            None,
+        )
+    }
+
+    /// Like [`Self::plan_admission_with_core_parameters_and_salt`], additionally mixing active
+    /// weight-overlay digests into the [`PrefixHistory`] root hash.
+    pub fn plan_admission_with_core_parameters_salt_and_overlay(
+        &mut self,
+        spec: &RequestSpec,
+        core_parameters: &crate::model::CoreParameters,
+        cache_salt: Option<&str>,
+        overlay: Option<crate::cache::OverlayDigest>,
+    ) -> Result<AdmissionPlan> {
         if !self.text_enabled {
             return Err(crate::Error::admission(
                 crate::AdmissionError::Feature,
@@ -3693,8 +3710,12 @@ impl RequestScheduler {
                 core_parameters[parameter.name.as_str()],
             )
         });
-        let mut history =
-            PrefixHistory::with_core_parameters_and_salt(self.identity, parameter_values, cache_salt);
+        let mut history = PrefixHistory::with_core_parameters_salt_and_overlay(
+            self.identity,
+            parameter_values,
+            cache_salt,
+            overlay,
+        );
         history.append(&spec.prompt, &spec.conditioning)?;
         if spec.prompt_logprobs && self.scored_prefill_catalog.is_empty() {
             return Err(crate::Error::admission(crate::AdmissionError::Invalid,

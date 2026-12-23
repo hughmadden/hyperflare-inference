@@ -6,9 +6,11 @@
 
 //! Direct scheduler execution on one CUDA rank or a coordinated rank group.
 
+#[cfg(feature = "server")]
+use super::OwnedUpload;
 use super::{
-    ExecutionManifest, FrameCompletion, GraphExecutor, RankStream, SleepLevel, SleepOutcome,
-    TensorParallelExecutor, Upload, WakeOutcome,
+    ExecutionManifest, FrameCompletion, GraphExecutor, RankStream, SleepLevel,
+    SleepOutcome, TensorParallelExecutor, Upload, WakeOutcome,
 };
 use crate::{Result, Shutdown, cache::Fence, offload::PeerGraphLeases};
 
@@ -129,6 +131,57 @@ impl RankExecutorInner {
             Self::Local(executor) => executor.synchronize_idle(),
             Self::Parallel(executor) => executor.synchronize_idle(),
             Self::Threaded(executor) => executor.synchronize_idle(),
+        }
+    }
+
+    #[cfg(feature = "server")]
+    fn world_size(&self) -> usize {
+        match self {
+            Self::Local(_) => 1,
+            Self::Parallel(executor) => executor.world_size(),
+            Self::Threaded(executor) => executor.world_size(),
+        }
+    }
+
+    #[cfg(feature = "server")]
+    fn upload_rank_buffers(&mut self, per_rank: Vec<Vec<OwnedUpload>>) -> Result<()> {
+        match self {
+            Self::Local(executor) => {
+                if per_rank.len() != 1 {
+                    return Err(crate::Error::admission(
+                        crate::AdmissionError::Invalid,
+                        format!(
+                            "rank buffer upload expected 1 rank payload for local executor, got {}",
+                            per_rank.len()
+                        ),
+                    ));
+                }
+                let borrowed: Vec<Upload<'_>> = per_rank[0]
+                    .iter()
+                    .map(|u| Upload {
+                        buffer: &u.buffer,
+                        offset: u.offset,
+                        bytes: &u.bytes,
+                    })
+                    .collect();
+                executor.upload_buffers(&borrowed)
+            }
+            Self::Parallel(executor) => executor.upload_rank_buffers(per_rank),
+            Self::Threaded(executor) => executor.upload_rank_buffers(per_rank),
+        }
+    }
+
+    #[cfg(feature = "server")]
+    fn read_rank0_buffer(
+        &mut self,
+        buffer: &str,
+        offset: usize,
+        nbytes: usize,
+    ) -> Result<Vec<u8>> {
+        match self {
+            Self::Local(executor) => executor.read_buffer(buffer, offset, nbytes),
+            Self::Parallel(executor) => executor.read_rank0_buffer(buffer, offset, nbytes),
+            Self::Threaded(executor) => executor.read_rank0_buffer(buffer, offset, nbytes),
         }
     }
 
@@ -338,6 +391,26 @@ impl RankExecutor {
     #[cfg(feature = "server")]
     pub(crate) fn synchronize_idle(&self) -> Result<()> {
         self.inner.synchronize_idle()
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn world_size(&self) -> usize {
+        self.inner.world_size()
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn upload_rank_buffers(&mut self, per_rank: Vec<Vec<OwnedUpload>>) -> Result<()> {
+        self.inner.upload_rank_buffers(per_rank)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn read_rank0_buffer(
+        &mut self,
+        buffer: &str,
+        offset: usize,
+        nbytes: usize,
+    ) -> Result<Vec<u8>> {
+        self.inner.read_rank0_buffer(buffer, offset, nbytes)
     }
 
     #[cfg(feature = "server")]
