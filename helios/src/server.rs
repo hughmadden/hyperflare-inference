@@ -20,6 +20,7 @@ pub use latency::FirstResponseSnapshot;
 mod metrics;
 mod models;
 mod observation;
+pub mod observatory;
 pub mod overlays;
 mod process;
 pub(crate) mod output;
@@ -421,6 +422,7 @@ struct HttpState {
     response_model: String,
     aliases: Arc<std::sync::RwLock<models::ModelAliases>>,
     overlays: Arc<overlays::OverlayManager>,
+    observatory: Arc<observatory::ObservatoryState>,
     started: Instant,
     generated: Mutex<VecDeque<(Instant, u64)>>,
     accepting: Mutex<bool>,
@@ -899,6 +901,32 @@ impl Server {
                 )
             }
         };
+        let observatory = match &runtime {
+            ServingRuntime::Text {
+                model: text_runtime,
+                ..
+            } => {
+                let obs_geom = match observatory::ObservatoryGeometry::discover(
+                    text_runtime.manifest_buffers(),
+                    text_runtime.max_resume_batch(),
+                    text_runtime.has_scored_prefill(),
+                ) {
+                    Ok(g) => g,
+                    Err(error) => {
+                        let shutdown = runtime.close();
+                        return Err(StartFailure {
+                            message: error,
+                            drained: shutdown.drained,
+                        });
+                    }
+                };
+                observatory::ObservatoryState::new(obs_geom, Arc::clone(text_runtime.tap_hub()))
+            }
+            ServingRuntime::Diffusion(_) => observatory::ObservatoryState::new(
+                observatory::ObservatoryGeometry::default(),
+                observatory::TapHub::new(),
+            ),
+        };
         // Return temporary glibc heap arenas allocated during runtime and grammar
         // startup before binding the HTTP listener and accepting traffic.
         flare_eos::trim_host_heap();
@@ -944,6 +972,7 @@ impl Server {
             response_model,
             aliases,
             overlays,
+            observatory,
             started: Instant::now(),
             generated: Mutex::new(VecDeque::new()),
             accepting: Mutex::new(true),
@@ -1047,7 +1076,9 @@ impl Server {
                     };
                     let mut main_router = router(state.clone(), &config.served_names, config.max_body_bytes);
                     if mount_admin_on_main {
-                        main_router = main_router.merge(overlays::admin_router(state.clone()));
+                        main_router = main_router
+                            .merge(overlays::admin_router(state.clone()))
+                            .merge(observatory::admin_router(state.clone()));
                     }
                     let listener = listener::HttpListener::with_limits(
                         listener,
@@ -1069,7 +1100,8 @@ impl Server {
                         .await
                     });
                     let admin_serving = dedicated_admin_listener.map(|(_, admin_listener)| {
-                        let admin_router = overlays::admin_router(state.clone());
+                        let admin_router = overlays::admin_router(state.clone())
+                            .merge(observatory::admin_router(state.clone()));
                         tokio::spawn(async move {
                             axum::serve(
                                 admin_listener,

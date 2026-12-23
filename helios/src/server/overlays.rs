@@ -2101,6 +2101,7 @@ struct LiveOverlayState {
     slots: Vec<Option<LoadedLoraSlot>>,
     dynamic_steering_digest: Option<[u8; 32]>,
     steering_summary: SteeringSummary,
+    base_steering: SteeringRequest,
     lexotomy_entries: Vec<LexotomyEntry>,
 }
 
@@ -2112,7 +2113,7 @@ pub(crate) struct OverlayManager {
     live: RwLock<LiveOverlayState>,
     /// Serializes admin mutations (`POST`/`PATCH`/`DELETE`) so concurrent uploads and slot
     /// allocation never race.
-    mutation_lock: tokio::sync::Mutex<()>,
+    mutation_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl OverlayManager {
@@ -2145,10 +2146,57 @@ impl OverlayManager {
                 slots: (0..num_slots).map(|_| None).collect(),
                 dynamic_steering_digest: None,
                 steering_summary: SteeringSummary::default(),
+                base_steering: SteeringRequest::default(),
                 lexotomy_entries: Vec::new(),
             }),
-            mutation_lock: tokio::sync::Mutex::new(()),
+            mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
+    }
+
+    pub(super) fn steering_geometry(&self) -> Option<&SteeringGeometry> {
+        self.geometry.steering.as_ref()
+    }
+
+    pub(super) fn snapshot_steering(&self) -> SteeringRequest {
+        self.live
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .base_steering
+            .clone()
+    }
+
+    pub(super) fn mutation_lock(&self) -> &Arc<tokio::sync::Mutex<()>> {
+        &self.mutation_lock
+    }
+
+    /// Pack and upload a dynamic steering specification across all ranks, updating live digest
+    /// and stored base specification atomically. Caller must hold [`Self::mutation_lock`].
+    pub(super) fn apply_steering_spec(
+        &self,
+        spec: SteeringRequest,
+        upload: &dyn Fn(Vec<Vec<OwnedUpload>>) -> Result<()>,
+    ) -> Result<Value> {
+        let Some(geom) = self.geometry.steering.as_ref() else {
+            return Err(Error::admission(
+                AdmissionError::Feature,
+                "dynamic steering overlay buffers are not exported in this model core",
+            ));
+        };
+        let normalized = if spec.clear {
+            SteeringRequest::default()
+        } else {
+            spec
+        };
+        let (uploads, digest, summary) =
+            pack_steering_uploads(normalized.clone(), geom, self.geometry.world_size)?;
+        upload(uploads)?;
+        {
+            let mut live = self.live.write().unwrap_or_else(|e| e.into_inner());
+            live.dynamic_steering_digest = digest;
+            live.steering_summary = summary;
+            live.base_steering = normalized;
+        }
+        Ok(self.status_steering_json())
     }
 
     #[cfg(test)]
@@ -2702,42 +2750,42 @@ fn hex_32(bytes: &[u8; 32]) -> String {
 // Dynamic 4-stream steering and directional ablation packing (`obs_steer_*` buffers)
 // ---------------------------------------------------------------------------
 
-#[derive(Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SteeringRequest {
+pub(super) struct SteeringRequest {
     #[serde(default)]
-    ablations: Vec<AblationInput>,
+    pub(super) ablations: Vec<AblationInput>,
     #[serde(default)]
-    additives: Vec<AdditiveInput>,
+    pub(super) additives: Vec<AdditiveInput>,
     #[serde(default)]
-    clear: bool,
+    pub(super) clear: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct AblationInput {
-    direction: Vec<f32>,
-    layer_start: usize,
-    layer_end: usize,
-    stream_mask: u32,
+pub(super) struct AblationInput {
+    pub(super) direction: Vec<f32>,
+    pub(super) layer_start: usize,
+    pub(super) layer_end: usize,
+    pub(super) stream_mask: u32,
     #[serde(default)]
-    positive_only: bool,
-    betas: Vec<f32>,
+    pub(super) positive_only: bool,
+    pub(super) betas: Vec<f32>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct AdditiveInput {
-    layer: usize,
-    mode: String,
+pub(super) struct AdditiveInput {
+    pub(super) layer: usize,
+    pub(super) mode: String,
     #[serde(default)]
-    stream: Option<usize>,
+    pub(super) stream: Option<usize>,
     #[serde(default)]
-    vector: Option<Vec<f32>>,
+    pub(super) vector: Option<Vec<f32>>,
     #[serde(default)]
-    streams: Option<Vec<Vec<f32>>>,
+    pub(super) streams: Option<Vec<Vec<f32>>>,
     #[serde(default = "default_one")]
-    scale: f32,
+    pub(super) scale: f32,
 }
 
 fn default_one() -> f32 {
@@ -3220,7 +3268,7 @@ fn pack_lexotomy_uploads(
 // ---------------------------------------------------------------------------
 
 /// Middleware rejecting any request whose TCP peer address is not loopback (`127.0.0.1` / `::1`).
-async fn require_loopback_peer(request: Request, next: Next) -> Response {
+pub(super) async fn require_loopback_peer(request: Request, next: Next) -> Response {
     let is_loopback = request
         .extensions()
         .get::<ConnectInfo<super::listener::PeerAddr>>()
@@ -3236,7 +3284,7 @@ async fn require_loopback_peer(request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
-fn admin_error(status: StatusCode, message: impl std::fmt::Display) -> Response {
+pub(super) fn admin_error(status: StatusCode, message: impl std::fmt::Display) -> Response {
     (
         status,
         Json(json!({
@@ -3249,7 +3297,7 @@ fn admin_error(status: StatusCode, message: impl std::fmt::Display) -> Response 
         .into_response()
 }
 
-fn map_overlay_error(error: Error) -> Response {
+pub(super) fn map_overlay_error(error: Error) -> Response {
     let status = super::status(&error);
     admin_error(status, error)
 }
@@ -3961,12 +4009,12 @@ async fn post_steering(
         Ok(rt) => Arc::clone(rt),
         Err(err) => return map_overlay_error(err),
     };
-    let Some(geom) = state.overlays.geometry.steering.clone() else {
+    if state.overlays.steering_geometry().is_none() {
         return admin_error(
             StatusCode::BAD_REQUEST,
             "dynamic steering overlay buffers are not exported in this model core",
         );
-    };
+    }
     let spec: SteeringRequest = match serde_json::from_slice(&body) {
         Ok(spec) => spec,
         Err(err) => {
@@ -3976,31 +4024,23 @@ async fn post_steering(
             );
         }
     };
-    let (uploads, digest, summary) =
-        match pack_steering_uploads(spec, &geom, state.overlays.geometry.world_size) {
-            Ok(packed) => packed,
-            Err(err) => return map_overlay_error(err),
-        };
     let _guard = state.overlays.mutation_lock.lock().await;
+    let state_for_blocking = Arc::clone(&state);
     let runtime_for_blocking = Arc::clone(&model_runtime);
-    match tokio::task::spawn_blocking(move || runtime_for_blocking.upload_rank_buffers(uploads))
-        .await
+    match tokio::task::spawn_blocking(move || {
+        state_for_blocking
+            .overlays
+            .apply_steering_spec(spec, &|uploads| runtime_for_blocking.upload_rank_buffers(uploads))
+    })
+    .await
     {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => return map_overlay_error(err),
-        Err(err) => {
-            return admin_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("dynamic steering upload task failed: {err}"),
-            );
-        }
+        Ok(Ok(summary)) => (StatusCode::OK, Json(summary)).into_response(),
+        Ok(Err(err)) => map_overlay_error(err),
+        Err(err) => admin_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("dynamic steering upload task failed: {err}"),
+        ),
     }
-    {
-        let mut live = state.overlays.live.write().unwrap_or_else(|e| e.into_inner());
-        live.dynamic_steering_digest = digest;
-        live.steering_summary = summary;
-    }
-    (StatusCode::OK, Json(state.overlays.status_steering_json())).into_response()
 }
 
 async fn get_lexotomy(State(state): State<Arc<HttpState>>) -> Response {
@@ -5415,6 +5455,7 @@ mod tests {
             response_model: config.model_id.clone(),
             aliases: aliases.clone(),
             overlays: overlays.clone(),
+            observatory: super::super::observatory::ObservatoryState::empty(),
             started: Instant::now(),
             generated: Mutex::new(VecDeque::new()),
             accepting: Mutex::new(true),
@@ -5832,6 +5873,8 @@ mod tests {
                 defer_uneconomical_anchor: false,
                 overlay_digest: OverlayDigest::default(),
                 overlay_lease: None,
+                observatory_probe: false,
+                tap_recorder: None,
             };
             let mut generation = runtime.generate(prompt).unwrap();
             // Deterministically wait until the scheduler thread submits a frame while held.
@@ -6336,6 +6379,7 @@ mod tests {
             response_model: config.model_id.clone(),
             aliases,
             overlays,
+            observatory: super::super::observatory::ObservatoryState::empty(),
             started: Instant::now(),
             generated: Mutex::new(VecDeque::new()),
             accepting: Mutex::new(true),
@@ -6722,6 +6766,7 @@ mod tests {
             response_model: config.model_id.clone(),
             aliases: aliases.clone(),
             overlays: overlays.clone(),
+            observatory: super::super::observatory::ObservatoryState::empty(),
             started: Instant::now(),
             generated: Mutex::new(VecDeque::new()),
             accepting: Mutex::new(true),

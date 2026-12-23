@@ -2420,6 +2420,7 @@ mod tests {
                 &[],
             ),
             overlays: crate::server::overlays::OverlayManager::empty(),
+            observatory: crate::server::observatory::ObservatoryState::empty(),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4009,6 +4010,8 @@ mod tests {
             cache_write_policy: Default::default(),
             overlay_digest: Default::default(),
             overlay_lease: None,
+            observatory_probe: false,
+            tap_recorder: None,
         };
         let mut text_gens = runtime
             .generate_many(vec![make_text_prompt(1), make_text_prompt(2)])
@@ -4180,6 +4183,7 @@ mod tests {
                 &[],
             ),
             overlays: crate::server::overlays::OverlayManager::empty(),
+            observatory: crate::server::observatory::ObservatoryState::empty(),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4730,6 +4734,7 @@ mod tests {
                 &[],
             ),
             overlays: crate::server::overlays::OverlayManager::empty(),
+            observatory: crate::server::observatory::ObservatoryState::empty(),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5425,6 +5430,7 @@ mod tests {
                 &[],
             ),
             overlays: crate::server::overlays::OverlayManager::empty(),
+            observatory: crate::server::observatory::ObservatoryState::empty(),
         });
         let app = router(state, &[], 4 * 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5871,6 +5877,7 @@ mod tests {
                 &[],
             ),
             overlays: crate::server::overlays::OverlayManager::empty(),
+            observatory: crate::server::observatory::ObservatoryState::empty(),
         });
         let app = router(state, &[], 4 * 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6210,6 +6217,7 @@ mod tests {
                 &[],
             ),
             overlays: crate::server::overlays::OverlayManager::empty(),
+            observatory: crate::server::observatory::ObservatoryState::empty(),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6398,6 +6406,7 @@ mod tests {
                 &[],
             ),
             overlays: crate::server::overlays::OverlayManager::empty(),
+            observatory: crate::server::observatory::ObservatoryState::empty(),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6807,6 +6816,7 @@ mod tests {
                 &[],
             ),
             overlays: crate::server::overlays::OverlayManager::empty(),
+            observatory: crate::server::observatory::ObservatoryState::empty(),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7060,6 +7070,7 @@ mod tests {
                 &[],
             ),
             overlays: crate::server::overlays::OverlayManager::empty(),
+            observatory: crate::server::observatory::ObservatoryState::empty(),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -7317,6 +7328,7 @@ mod tests {
                 &[],
             ),
             overlays: crate::server::overlays::OverlayManager::empty(),
+            observatory: crate::server::observatory::ObservatoryState::empty(),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

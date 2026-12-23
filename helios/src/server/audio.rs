@@ -1463,6 +1463,8 @@ async fn handle_speech(
         defer_uneconomical_anchor: false,
         overlay_digest,
         overlay_lease,
+        observatory_probe: false,
+        tap_recorder: None,
     };
 
     let mut generation = runtime.generate(prompt)?;
@@ -1901,6 +1903,8 @@ mod tests {
             cache_write_policy: Default::default(),
             overlay_digest: Default::default(),
             overlay_lease: None,
+            observatory_probe: false,
+            tap_recorder: None,
         };
 
         // Ordinary non-speech salt borrows without allocation.
@@ -2959,6 +2963,7 @@ mod tests {
                     &served_names,
                 ),
                 overlays: crate::server::overlays::OverlayManager::empty(),
+                observatory: crate::server::observatory::ObservatoryState::empty(),
             });
             let app = super::super::router(state.clone(), &served_names, max_body_bytes);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

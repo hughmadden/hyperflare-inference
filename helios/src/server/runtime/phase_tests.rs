@@ -250,6 +250,8 @@ impl Fixture {
             tml_guard: None,
             overlay_digest: Default::default(),
             overlay_lease: None,
+            observatory_probe: false,
+            tap_recorder: None,
         }
     }
 
@@ -4797,6 +4799,9 @@ fn group_runtime(
             has_grammar_delivery: false,
             manifest_buffers: Arc::new(Vec::new()),
             world_size: 1,
+            max_resume_batch: 0,
+            has_scored_prefill: false,
+            tap_hub: super::super::observatory::TapHub::new(),
         },
         receiver,
     )
@@ -5393,6 +5398,9 @@ fn http_state_for_manifest(
         has_grammar_delivery: false,
         manifest_buffers: Arc::new(Vec::new()),
         world_size: 1,
+        max_resume_batch: 0,
+        has_scored_prefill: false,
+        tap_hub: super::super::observatory::TapHub::new(),
     });
     let response_model =
         super::super::models::response_name(model.config(), served_names).to_owned();
@@ -5423,6 +5431,7 @@ fn http_state_for_manifest(
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         aliases,
         overlays: super::super::overlays::OverlayManager::empty(),
+        observatory: super::super::observatory::ObservatoryState::empty(),
         max_body_bytes: 65536,
         frontend_capacity: 1,
         ingress_capacity: 4,
@@ -15514,6 +15523,9 @@ fn async_transfer_health_during_sleep_transition_allows_draining_and_idle_but_fa
         has_grammar_delivery: false,
         manifest_buffers: Arc::new(Vec::new()),
         world_size: 1,
+        max_resume_batch: 0,
+        has_scored_prefill: false,
+        tap_hub: super::super::observatory::TapHub::new(),
     };
 
     // Running is healthy in both awake and paused checks.
@@ -15702,6 +15714,14 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
                 AdminCommand::ReadRank0Buffer { reply, .. } => {
                     let _ = reply.send(Ok(Vec::new()));
                 }
+                AdminCommand::ObservatoryProjectLogits { reply, .. } => {
+                    let _ = reply.send(Ok(Vec::new()));
+                }
+                AdminCommand::SetTapEnable { reply, .. }
+                | AdminCommand::ArmObservatoryProbe { reply, .. }
+                | AdminCommand::DisarmObservatoryProbe { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
             }
         }
     });
@@ -15737,6 +15757,9 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         has_grammar_delivery: false,
         manifest_buffers: Arc::new(Vec::new()),
         world_size: 1,
+        max_resume_batch: 0,
+        has_scored_prefill: false,
+        tap_hub: super::super::observatory::TapHub::new(),
     });
     model.attach_sleep_controller(mock_sleep.clone());
     let aliases = super::super::models::ModelAliases::empty_for_test(
@@ -15761,6 +15784,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         aliases,
         overlays: super::super::overlays::OverlayManager::empty(),
+        observatory: super::super::observatory::ObservatoryState::empty(),
         max_body_bytes: 65536,
         frontend_capacity: 1,
         ingress_capacity: 4,
@@ -16065,6 +16089,14 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
                 AdminCommand::ReadRank0Buffer { reply, .. } => {
                     let _ = reply.send(Ok(Vec::new()));
                 }
+                AdminCommand::ObservatoryProjectLogits { reply, .. } => {
+                    let _ = reply.send(Ok(Vec::new()));
+                }
+                AdminCommand::SetTapEnable { reply, .. }
+                | AdminCommand::ArmObservatoryProbe { reply, .. }
+                | AdminCommand::DisarmObservatoryProbe { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
             }
         }
     });
@@ -16100,6 +16132,9 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         has_grammar_delivery: false,
         manifest_buffers: Arc::new(Vec::new()),
         world_size: 1,
+        max_resume_batch: 0,
+        has_scored_prefill: false,
+        tap_hub: super::super::observatory::TapHub::new(),
     });
     model.attach_sleep_controller(faulty.clone());
     let aliases = super::super::models::ModelAliases::empty_for_test(
@@ -16124,6 +16159,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         aliases,
         overlays: super::super::overlays::OverlayManager::empty(),
+        observatory: super::super::observatory::ObservatoryState::empty(),
         max_body_bytes: 65536,
         frontend_capacity: 1,
         ingress_capacity: 4,
@@ -16546,6 +16582,14 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
                 AdminCommand::ReadRank0Buffer { reply, .. } => {
                     let _ = reply.send(Ok(Vec::new()));
                 }
+                AdminCommand::ObservatoryProjectLogits { reply, .. } => {
+                    let _ = reply.send(Ok(Vec::new()));
+                }
+                AdminCommand::SetTapEnable { reply, .. }
+                | AdminCommand::ArmObservatoryProbe { reply, .. }
+                | AdminCommand::DisarmObservatoryProbe { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
             }
         }
     });
@@ -16584,6 +16628,9 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
         has_grammar_delivery: false,
         manifest_buffers: Arc::new(Vec::new()),
         world_size: 1,
+        max_resume_batch: 0,
+        has_scored_prefill: false,
+        tap_hub: super::super::observatory::TapHub::new(),
     });
     model.attach_sleep_controller(mock_sleep.clone());
 
@@ -16633,6 +16680,7 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
             &[],
         ),
         overlays: super::super::overlays::OverlayManager::empty(),
+        observatory: super::super::observatory::ObservatoryState::empty(),
     });
 
     let idle_state = state.clone();
@@ -16862,6 +16910,14 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
                 AdminCommand::ReadRank0Buffer { reply, .. } => {
                     let _ = reply.send(Ok(Vec::new()));
                 }
+                AdminCommand::ObservatoryProjectLogits { reply, .. } => {
+                    let _ = reply.send(Ok(Vec::new()));
+                }
+                AdminCommand::SetTapEnable { reply, .. }
+                | AdminCommand::ArmObservatoryProbe { reply, .. }
+                | AdminCommand::DisarmObservatoryProbe { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
             }
         }
     });
@@ -16919,6 +16975,9 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
         has_grammar_delivery: false,
         manifest_buffers: Arc::new(Vec::new()),
         world_size: 1,
+        max_resume_batch: 0,
+        has_scored_prefill: false,
+        tap_hub: super::super::observatory::TapHub::new(),
     });
     model.attach_sleep_controller(mock_sleep.clone());
 
@@ -16968,6 +17027,7 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
             &[],
         ),
         overlays: super::super::overlays::OverlayManager::empty(),
+        observatory: super::super::observatory::ObservatoryState::empty(),
     });
 
     let router = super::super::router(state.clone(), &[], 65536);
@@ -17102,6 +17162,9 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
         has_grammar_delivery: false,
         manifest_buffers: Arc::new(Vec::new()),
         world_size: 1,
+        max_resume_batch: 0,
+        has_scored_prefill: false,
+        tap_hub: super::super::observatory::TapHub::new(),
     });
     let grammar = crate::grammar::GrammarCompiler::new(
         fixture.frontend.tokenizer(),
@@ -17164,6 +17227,7 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         aliases,
         overlays: super::super::overlays::OverlayManager::empty(),
+        observatory: super::super::observatory::ObservatoryState::empty(),
     });
 
     tokio::time::timeout(
@@ -17721,6 +17785,9 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
         has_grammar_delivery: false,
         manifest_buffers: Arc::new(Vec::new()),
         world_size: 1,
+        max_resume_batch: 0,
+        has_scored_prefill: false,
+        tap_hub: super::super::observatory::TapHub::new(),
     });
     let grammar = crate::grammar::GrammarCompiler::new(
         fixture.frontend.tokenizer(),
@@ -17784,6 +17851,7 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         aliases,
         overlays: super::super::overlays::OverlayManager::empty(),
+        observatory: super::super::observatory::ObservatoryState::empty(),
     });
 
     let loop_task = tokio::spawn(super::super::idle_sleep_loop(state.clone(), idle_timeout));
@@ -18326,6 +18394,14 @@ impl ControlledWakeHarness {
                     AdminCommand::ReadRank0Buffer { reply, .. } => {
                         let _ = reply.send(Ok(Vec::new()));
                     }
+                    AdminCommand::ObservatoryProjectLogits { reply, .. } => {
+                        let _ = reply.send(Ok(Vec::new()));
+                    }
+                    AdminCommand::SetTapEnable { reply, .. }
+                    | AdminCommand::ArmObservatoryProbe { reply, .. }
+                    | AdminCommand::DisarmObservatoryProbe { reply, .. } => {
+                        let _ = reply.send(Ok(()));
+                    }
                 }
             }
         });
@@ -18364,6 +18440,9 @@ impl ControlledWakeHarness {
             has_grammar_delivery: false,
             manifest_buffers: Arc::new(Vec::new()),
             world_size: 1,
+            max_resume_batch: 0,
+            has_scored_prefill: false,
+            tap_hub: super::super::observatory::TapHub::new(),
         });
         model.attach_sleep_controller(mock.clone());
 
@@ -18413,6 +18492,7 @@ impl ControlledWakeHarness {
                 &[],
             ),
             overlays: super::super::overlays::OverlayManager::empty(),
+        observatory: super::super::observatory::ObservatoryState::empty(),
         });
 
         let router = super::super::router(state.clone(), &[], 65536);
@@ -21536,6 +21616,8 @@ async fn prefill_anchor_completes_with_finish_reason_stop_zero_output_and_full_p
         defer_uneconomical_anchor: false,
         overlay_digest: Default::default(),
         overlay_lease: None,
+        observatory_probe: false,
+        tap_recorder: None,
     };
 
     let mut prefill_gen = runtime.prefill_anchor(make_prompt(16)).unwrap();

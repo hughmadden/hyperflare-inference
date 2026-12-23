@@ -71,6 +71,11 @@ pub struct Prompt {
     pub overlay_digest: crate::cache::OverlayDigest,
     /// RAII slot lease keeping the referenced LoRA slot pinned while this request is live.
     pub(crate) overlay_lease: Option<Arc<super::overlays::OverlaySlotLease>>,
+    /// Marks exclusive observatory `ScoredPrefill` probes so concurrent non-probe `ScoredPrefill`
+    /// traffic is deferred while probe/patch device buffers are armed.
+    pub observatory_probe: bool,
+    /// Optional per-request BF16 live-tap capture sink (`[steps, num_taps, hidden_dim]`).
+    pub(crate) tap_recorder: Option<Arc<Mutex<Vec<u8>>>>,
 }
 
 #[derive(Clone)]
@@ -1184,6 +1189,8 @@ struct Active<'a> {
     pending_one_shot_park: Option<OneShotPark>,
     /// True when this slot's `RequestGrammar` is owned by the asynchronous `flare-grammar` worker.
     async_grammar: bool,
+    /// Tracks whether this request is currently inside a reasoning span for live tap metadata.
+    in_thinking: bool,
 }
 
 /// Output accounting retained across admissions.
@@ -1267,6 +1274,7 @@ struct Parked<'a> {
     checkpoint_accounting: crate::scheduler::CheckpointAccounting,
     held_logprobs: VecDeque<Option<crate::execution::TokenLogprobs>>,
     reasoning: Option<super::output::Decoder<'a, crate::output::OutputPipeline>>,
+    in_thinking: bool,
 }
 
 impl Active<'_> {
@@ -1365,6 +1373,22 @@ enum AdminCommand {
         offset: usize,
         nbytes: usize,
         reply: mpsc::SyncSender<Result<Vec<u8>>>,
+    },
+    ObservatoryProjectLogits {
+        vecs_f32: Vec<f32>,
+        reply: mpsc::SyncSender<Result<Vec<f32>>>,
+    },
+    SetTapEnable {
+        enabled: bool,
+        reply: mpsc::SyncSender<Result<()>>,
+    },
+    ArmObservatoryProbe {
+        per_rank: Vec<Vec<crate::execution::OwnedUpload>>,
+        reply: mpsc::SyncSender<Result<()>>,
+    },
+    DisarmObservatoryProbe {
+        per_rank: Vec<Vec<crate::execution::OwnedUpload>>,
+        reply: mpsc::SyncSender<Result<()>>,
     },
 }
 
@@ -1616,6 +1640,9 @@ pub struct ModelRuntime {
     sleep_transitioning: Arc<AtomicBool>,
     manifest_buffers: Arc<Vec<crate::execution::BufferDescriptor>>,
     world_size: usize,
+    max_resume_batch: usize,
+    has_scored_prefill: bool,
+    tap_hub: Arc<super::observatory::TapHub>,
 }
 
 /// Collect unique local Engram metric stores across rank 0 and in-process peer ranks.
@@ -2009,6 +2036,19 @@ impl ModelRuntime {
                         && g.grammar_delivery
                 }));
         let manifest_buffers = Arc::new(manifest.buffers.clone());
+        let max_resume_batch = manifest
+            .graphs
+            .iter()
+            .filter(|g| g.kind == GraphKind::Resume)
+            .map(|g| g.batch_capacity)
+            .max()
+            .unwrap_or(0);
+        let has_scored_prefill = manifest
+            .graphs
+            .iter()
+            .any(|g| g.kind == GraphKind::ScoredPrefill);
+        let tap_hub = super::observatory::TapHub::new();
+        let worker_tap_hub = Arc::clone(&tap_hub);
         let worker_diffusion_catalog = diffusion_catalog.clone();
         let capacity = Arc::new(tokio::sync::Semaphore::new(
             queue_capacity + config.limits.max_active,
@@ -2255,6 +2295,16 @@ impl ModelRuntime {
                     queue_capacity,
                 );
                 worker.omni = omni_diffusion;
+                worker.tap_hub = worker_tap_hub;
+                worker.tap_geometry = super::observatory::ObservatoryGeometry::discover(
+                    &executor.manifest().buffers,
+                    max_resume_batch,
+                    has_scored_prefill,
+                )
+                .ok()
+                .and_then(|g| g.tap);
+                worker.think_delimiters =
+                    super::observatory::resolve_think_token_ids(&frontend, &worker_config);
                 worker.has_copy_gate = executor.has_copy_gate();
                 worker.copy_gate_defer_active_pct = copy_gate_defer_active_pct;
                 worker.drain_store_timeout = drain_store_timeout;
@@ -2357,6 +2407,9 @@ impl ModelRuntime {
                 sleep_transitioning,
                 manifest_buffers,
                 world_size,
+                max_resume_batch,
+                has_scored_prefill,
+                tap_hub,
             }),
             result => {
                 let shutdown = thread.join().unwrap_or_else(|_| Shutdown {
@@ -2607,6 +2660,47 @@ impl ModelRuntime {
     /// Number of coordinated tensor-parallel ranks serving this runtime.
     pub fn world_size(&self) -> usize {
         self.world_size
+    }
+    /// Maximum `GraphKind::Resume` batch capacity exported in the manifest (`0` if absent).
+    pub(crate) fn max_resume_batch(&self) -> usize {
+        self.max_resume_batch
+    }
+    /// Whether the manifest exports at least one `GraphKind::ScoredPrefill` graph.
+    pub(crate) fn has_scored_prefill(&self) -> bool {
+        self.has_scored_prefill
+    }
+    /// Shared pub-sub hub for live `ITAP`/`ITOK` activation tap frames.
+    pub(crate) fn tap_hub(&self) -> &Arc<super::observatory::TapHub> {
+        &self.tap_hub
+    }
+    /// Project `[K, hidden_dim]` pre-norm FP32 hidden vectors through `final_norm + lm_head`
+    /// using the exported `Resume` graph with `obs_proj_enable = [1]` and `live_rows = [0]`.
+    pub fn observatory_project_logits(&self, vecs_f32: &[f32]) -> Result<Vec<f32>> {
+        self.admin_request(|reply| AdminCommand::ObservatoryProjectLogits {
+            vecs_f32: vecs_f32.to_vec(),
+            reply,
+        })
+    }
+    /// Toggle `obs_tap_enable` across all ranks between scheduler frames.
+    pub(crate) fn set_tap_enable(&self, enabled: bool) -> Result<()> {
+        self.admin_request(|reply| AdminCommand::SetTapEnable { enabled, reply })
+    }
+    /// Wait for any active non-probe `ScoredPrefill` work to finish, block new non-probe
+    /// `ScoredPrefill` admissions, drain in-flight frames, and upload observatory probe/patch
+    /// buffers across all ranks.
+    pub(crate) fn arm_observatory_probe(
+        &self,
+        per_rank: Vec<Vec<crate::execution::OwnedUpload>>,
+    ) -> Result<()> {
+        self.admin_request(|reply| AdminCommand::ArmObservatoryProbe { per_rank, reply })
+    }
+    /// Drain in-flight frames, reset observatory probe/patch enable buffers across all ranks,
+    /// and re-enable non-probe `ScoredPrefill` admissions.
+    pub(crate) fn disarm_observatory_probe(
+        &self,
+        per_rank: Vec<Vec<crate::execution::OwnedUpload>>,
+    ) -> Result<()> {
+        self.admin_request(|reply| AdminCommand::DisarmObservatoryProbe { per_rank, reply })
     }
     /// Upload distinct per-rank persistent buffer payloads between scheduler frames without
     /// dropping or failing active requests.
@@ -3194,6 +3288,15 @@ struct Worker<'a> {
     cost_cache_backoff: std::time::Duration,
     next_fanout_group: u64,
     kv_migration: Option<InFlightKvMigration>,
+    /// Shared pub-sub hub for live `ITAP`/`ITOK` activation tap frames.
+    tap_hub: Arc<super::observatory::TapHub>,
+    /// Exported live tap buffer geometry (`obs_tap_*`), when present in the manifest.
+    tap_geometry: Option<super::observatory::TapBufferGeometry>,
+    /// Resolved `(think_start, think_end)` token IDs for live tap metadata.
+    think_delimiters: (Option<u32>, Option<u32>),
+    /// True while observatory probe/patch buffers are armed on GPU, blocking concurrent
+    /// non-probe `ScoredPrefill` requests until reset.
+    observatory_probe_armed: bool,
     /// Set when a proactive demotion attempt found no batch to start (every device checkpoint
     /// pinned, in use, or excluded, or no unaliased free host page). Pins, completed fences,
     /// free pages, and published checkpoints change only through worker-loop progress, admin
@@ -3371,6 +3474,10 @@ impl<'a> Worker<'a> {
             cost_cache_backoff: std::time::Duration::from_secs(10),
             next_fanout_group: 0,
             kv_migration: None,
+            tap_hub: super::observatory::TapHub::new(),
+            tap_geometry: None,
+            think_delimiters: (None, None),
+            observatory_probe_armed: false,
             proactive_demotion_exhausted: false,
         }
     }
@@ -3735,7 +3842,7 @@ impl<'a> Worker<'a> {
                     self.complete_diffusion(completion)?;
                 } else {
                     let kind = executor.manifest().graphs[completion.graph_index].kind;
-                    self.complete(kind, completion)?;
+                    self.complete_with_executor(kind, completion, Some(executor))?;
                 }
                 progress = true;
             }
@@ -3976,6 +4083,70 @@ impl<'a> Worker<'a> {
                     Ok(())
                 }
             }
+            AdminCommand::ObservatoryProjectLogits { vecs_f32, reply } => {
+                let result = self.handle_observatory_project_logits(executor, &vecs_f32);
+                let fatal = result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|error| matches!(error, Error::Execution(_)));
+                if fatal && let Some(health) = self.worker_health {
+                    health.store(false, Ordering::Release);
+                }
+                let _ = reply.send(result.clone());
+                if fatal {
+                    result.map(|_| ())
+                } else {
+                    Ok(())
+                }
+            }
+            AdminCommand::SetTapEnable { enabled, reply } => {
+                let result = self.handle_set_tap_enable(executor, enabled);
+                let fatal = result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|error| matches!(error, Error::Execution(_)));
+                if fatal && let Some(health) = self.worker_health {
+                    health.store(false, Ordering::Release);
+                }
+                let _ = reply.send(result.clone());
+                if fatal {
+                    result
+                } else {
+                    Ok(())
+                }
+            }
+            AdminCommand::ArmObservatoryProbe { per_rank, reply } => {
+                let result = self.handle_arm_observatory_probe(executor, per_rank);
+                let fatal = result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|error| matches!(error, Error::Execution(_)));
+                if fatal && let Some(health) = self.worker_health {
+                    health.store(false, Ordering::Release);
+                }
+                let _ = reply.send(result.clone());
+                if fatal {
+                    result
+                } else {
+                    Ok(())
+                }
+            }
+            AdminCommand::DisarmObservatoryProbe { per_rank, reply } => {
+                let result = self.handle_disarm_observatory_probe(executor, per_rank);
+                let fatal = result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|error| matches!(error, Error::Execution(_)));
+                if fatal && let Some(health) = self.worker_health {
+                    health.store(false, Ordering::Release);
+                }
+                let _ = reply.send(result.clone());
+                if fatal {
+                    result
+                } else {
+                    Ok(())
+                }
+            }
         }
     }
 
@@ -3995,7 +4166,7 @@ impl<'a> Worker<'a> {
                     self.complete_diffusion(completion)?;
                 } else {
                     let kind = executor.manifest().graphs[completion.graph_index].kind;
-                    self.complete(kind, completion)?;
+                    self.complete_with_executor(kind, completion, Some(executor))?;
                 }
                 progress = true;
             }
@@ -4045,6 +4216,418 @@ impl<'a> Worker<'a> {
         }
         self.drain_in_flight_frames(executor)?;
         executor.read_rank0_buffer(buffer, offset, nbytes)
+    }
+
+    fn has_active_user_scored_prefill(&self) -> bool {
+        self.active.iter().flatten().any(|active| {
+            !active.incoming.prompt.observatory_probe
+                && active.incoming.prompt_scored < active.incoming.prompt_score_end
+        })
+    }
+
+    fn handle_set_tap_enable<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+        enabled: bool,
+    ) -> Result<()> {
+        if self.sleeping_level().is_some() {
+            return Err(Error::admission(
+                AdmissionError::Conflict,
+                "cannot toggle live taps while server is sleeping",
+            ));
+        }
+        if !executor
+            .manifest()
+            .buffers
+            .iter()
+            .any(|b| b.name == "obs_tap_enable")
+        {
+            return Err(Error::admission(
+                AdmissionError::Feature,
+                "live tap buffers (obs_tap_*) are not exported in this model core",
+            ));
+        }
+        self.drain_in_flight_frames(executor)?;
+        let world_size = executor.world_size().max(1);
+        let value = i32::from(enabled).to_le_bytes().to_vec();
+        let per_rank: Vec<Vec<crate::execution::OwnedUpload>> = (0..world_size)
+            .map(|_| {
+                vec![crate::execution::OwnedUpload {
+                    buffer: "obs_tap_enable".to_owned(),
+                    offset: 0,
+                    bytes: value.clone(),
+                }]
+            })
+            .collect();
+        executor.upload_rank_buffers(per_rank)
+    }
+
+    fn handle_arm_observatory_probe<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+        per_rank: Vec<Vec<crate::execution::OwnedUpload>>,
+    ) -> Result<()> {
+        if self.sleeping_level().is_some() {
+            return Err(Error::admission(
+                AdmissionError::Conflict,
+                "cannot arm observatory probe while server is sleeping",
+            ));
+        }
+        let was_armed = self.observatory_probe_armed;
+        self.observatory_probe_armed = true;
+        let result = (|| -> Result<()> {
+            while self.has_active_user_scored_prefill() {
+                if self.stop.load(Ordering::Acquire) {
+                    return Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "native model runtime is stopping",
+                    ));
+                }
+                let std::ops::ControlFlow::Continue(mut progress) = self.drain_and_reap()? else {
+                    return Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "native model runtime is stopping",
+                    ));
+                };
+                while let Some(completion) = executor.poll()? {
+                    if self.scheduler.is_diffusion_submission(completion.fence) {
+                        self.complete_diffusion(completion)?;
+                    } else {
+                        let kind = executor.manifest().graphs[completion.graph_index].kind;
+                        self.complete_with_executor(kind, completion, Some(executor))?;
+                    }
+                    progress = true;
+                }
+                progress |= self.poll_kv_migration(executor)?;
+                progress |= self.publish()?;
+                progress |= self.service_store()?;
+                progress |= self.admit_waiting(Some(executor))?;
+                let (step, planned) = self.plan_unified()?;
+                progress |= planned;
+                if let Some(step) = step {
+                    let submitted = match step {
+                        crate::scheduler::UnifiedPlan::Text(text_plan) => {
+                            self.submit(executor, &text_plan)?
+                        }
+                        crate::scheduler::UnifiedPlan::Diffusion(diff_plan) => {
+                            self.submit_diffusion(executor, &diff_plan)?
+                        }
+                    };
+                    progress |= submitted;
+                }
+                if progress {
+                    self.update_metrics();
+                } else if executor.outstanding() > 0 {
+                    if !executor.park() {
+                        std::hint::spin_loop();
+                        thread::yield_now();
+                    }
+                } else {
+                    thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            self.drain_in_flight_frames(executor)?;
+            executor.upload_rank_buffers(per_rank)
+        })();
+        if result.is_err() && !was_armed {
+            self.observatory_probe_armed = false;
+        }
+        result
+    }
+
+    fn handle_disarm_observatory_probe<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+        per_rank: Vec<Vec<crate::execution::OwnedUpload>>,
+    ) -> Result<()> {
+        if self.sleeping_level().is_some() {
+            self.observatory_probe_armed = false;
+            return Err(Error::admission(
+                AdmissionError::Conflict,
+                "cannot disarm observatory probe while server is sleeping",
+            ));
+        }
+        let drain_res = self.drain_in_flight_frames(executor);
+        let upload_res = if drain_res.is_ok() {
+            executor.upload_rank_buffers(per_rank)
+        } else {
+            Ok(())
+        };
+        self.observatory_probe_armed = false;
+        drain_res?;
+        upload_res
+    }
+
+    fn handle_observatory_project_logits<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+        vecs_f32: &[f32],
+    ) -> Result<Vec<f32>> {
+        if self.sleeping_level().is_some() {
+            return Err(Error::admission(
+                AdmissionError::Conflict,
+                "cannot project observatory logits while server is sleeping",
+            ));
+        }
+        let manifest = executor.manifest();
+        let enable_buf = manifest
+            .buffers
+            .iter()
+            .find(|b| b.name == "obs_proj_enable")
+            .ok_or_else(|| {
+                Error::admission(
+                    AdmissionError::Feature,
+                    "observatory projection buffers (obs_proj_*) are not exported in this model core",
+                )
+            })?;
+        let in_buf = manifest
+            .buffers
+            .iter()
+            .find(|b| b.name == "obs_proj_in")
+            .ok_or_else(|| {
+                Error::admission(
+                    AdmissionError::Feature,
+                    "observatory projection buffer obs_proj_in is missing",
+                )
+            })?;
+        let logits_buf = manifest
+            .buffers
+            .iter()
+            .find(|b| b.name == "obs_proj_logits")
+            .ok_or_else(|| {
+                Error::admission(
+                    AdmissionError::Feature,
+                    "observatory projection buffer obs_proj_logits is missing",
+                )
+            })?;
+        if enable_buf.dtype != crate::execution::Dtype::Int32
+            || in_buf.dtype != crate::execution::Dtype::Float32
+            || logits_buf.dtype != crate::execution::Dtype::Float32
+            || in_buf.shape.len() != 2
+            || logits_buf.shape.len() != 2
+        {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "observatory projection buffers have invalid dtype or rank",
+            ));
+        }
+        let buf_cap = in_buf.shape[0];
+        let hidden_dim = in_buf.shape[1];
+        let vocab_size = logits_buf.shape[1];
+        if buf_cap == 0 || hidden_dim == 0 || vocab_size == 0 || logits_buf.shape[0] != buf_cap {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "observatory projection buffer shapes are incompatible",
+            ));
+        }
+        let (resume_idx, resume_batch_cap) = manifest
+            .graphs
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.kind == GraphKind::Resume)
+            .max_by_key(|(_, g)| g.batch_capacity)
+            .map(|(i, g)| (i, g.batch_capacity))
+            .ok_or_else(|| {
+                Error::admission(
+                    AdmissionError::Feature,
+                    "observatory projection requires at least one exported Resume graph",
+                )
+            })?;
+        let chunk_cap = resume_batch_cap.min(buf_cap);
+        if chunk_cap == 0 {
+            return Err(Error::admission(
+                AdmissionError::Feature,
+                "observatory projection Resume batch capacity is zero",
+            ));
+        }
+        if vecs_f32.is_empty() {
+            return Ok(Vec::new());
+        }
+        if vecs_f32.len() % hidden_dim != 0 {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                format!(
+                    "projection vector length {} is not a multiple of hidden_dim {hidden_dim}",
+                    vecs_f32.len()
+                ),
+            ));
+        }
+        if vecs_f32.iter().any(|v| !v.is_finite()) {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "projection input vectors must contain finite float32 values",
+            ));
+        }
+        let total_vecs = vecs_f32.len() / hidden_dim;
+        // Build valid zero-live-row uploads for every non-reserved binding on the Resume graph.
+        let req_cap = manifest.request_capacity();
+        let has_lp_token_ids = manifest.logprob_token_id_capacity() != 0;
+        let mut resume_owned_uploads = Vec::new();
+        for binding in &manifest.graphs[resume_idx].input_bindings {
+            if matches!(
+                binding.buffer_name.as_str(),
+                "frame_index" | "submission_sequence"
+            ) || binding.nbytes == 0
+            {
+                continue;
+            }
+            let desc = manifest.buffer(&binding.buffer_name)?;
+            let bytes = if (binding.buffer_name == "logprob_requested"
+                || binding.buffer_name == "logprob_token_id_counts")
+                && has_lp_token_ids
+            {
+                let required = req_cap.checked_mul(4).ok_or_else(|| {
+                    Error::execution(ExecutionError::Manifest, "request capacity byte overflow")
+                })?;
+                if required > binding.nbytes {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        format!(
+                            "Resume binding {} is shorter than request_capacity * 4",
+                            binding.buffer_name
+                        ),
+                    ));
+                }
+                vec![0u8; required]
+            } else if binding.buffer_name == "row_slot_ids"
+                && desc.dtype == crate::execution::Dtype::Int32
+            {
+                let count = binding.nbytes / 4;
+                let mut buf = Vec::with_capacity(binding.nbytes);
+                for _ in 0..count {
+                    buf.extend_from_slice(&(-1i32).to_ne_bytes());
+                }
+                buf
+            } else if matches!(
+                binding.buffer_name.as_str(),
+                "request_lora_slot" | "lora_slot" | "lora_slots"
+            ) && desc.dtype == crate::execution::Dtype::Float32
+            {
+                let count = binding.nbytes / 4;
+                let mut buf = Vec::with_capacity(binding.nbytes);
+                for _ in 0..count {
+                    buf.extend_from_slice(&(-1.0f32).to_ne_bytes());
+                }
+                buf
+            } else if matches!(
+                binding.buffer_name.as_str(),
+                "request_lora_slot" | "lora_slot" | "lora_slots"
+            ) && desc.dtype == crate::execution::Dtype::Int32
+            {
+                let count = binding.nbytes / 4;
+                let mut buf = Vec::with_capacity(binding.nbytes);
+                for _ in 0..count {
+                    buf.extend_from_slice(&(-1i32).to_ne_bytes());
+                }
+                buf
+            } else {
+                vec![0u8; binding.nbytes]
+            };
+            resume_owned_uploads.push(crate::execution::OwnedUpload {
+                buffer: binding.buffer_name.clone(),
+                offset: 0,
+                bytes,
+            });
+        }
+
+        self.drain_in_flight_frames(executor)?;
+        let world_size = executor.world_size().max(1);
+        let run_result: Result<Vec<f32>> = (|| {
+            let mut out_logits = Vec::with_capacity(total_vecs * vocab_size);
+            let mut offset_vecs = 0usize;
+            while offset_vecs < total_vecs {
+                let chunk_k = (total_vecs - offset_vecs).min(chunk_cap);
+                let mut in_bytes = Vec::with_capacity(chunk_k * hidden_dim * 4);
+                for &v in &vecs_f32[offset_vecs * hidden_dim..(offset_vecs + chunk_k) * hidden_dim]
+                {
+                    in_bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                let per_rank: Vec<Vec<crate::execution::OwnedUpload>> = (0..world_size)
+                    .map(|_| {
+                        vec![
+                            crate::execution::OwnedUpload {
+                                buffer: "obs_proj_in".to_owned(),
+                                offset: 0,
+                                bytes: in_bytes.clone(),
+                            },
+                            crate::execution::OwnedUpload {
+                                buffer: "obs_proj_enable".to_owned(),
+                                offset: 0,
+                                bytes: 1i32.to_le_bytes().to_vec(),
+                            },
+                        ]
+                    })
+                    .collect();
+                executor.upload_rank_buffers(per_rank)?;
+                let uploads: Vec<crate::execution::Upload<'_>> = resume_owned_uploads
+                    .iter()
+                    .map(|u| crate::execution::Upload {
+                        buffer: u.buffer.as_str(),
+                        offset: u.offset,
+                        bytes: u.bytes.as_slice(),
+                    })
+                    .collect();
+                let fence = executor
+                    .submit_step(resume_idx, &uploads, true, true)?
+                    .ok_or_else(|| {
+                        Error::execution(
+                            ExecutionError::Worker,
+                            "executor refused drained observatory projection Resume submission",
+                        )
+                    })?;
+                loop {
+                    if let Some(completion) = executor.poll()? {
+                        if completion.fence == fence {
+                            break;
+                        }
+                        return Err(Error::execution(
+                            ExecutionError::Completion,
+                            format!(
+                                "unexpected completion fence {} while awaiting observatory projection fence {}",
+                                completion.fence.0, fence.0
+                            ),
+                        ));
+                    }
+                    if !executor.park() {
+                        std::hint::spin_loop();
+                        thread::yield_now();
+                    }
+                }
+                let logit_nbytes = chunk_k * vocab_size * 4;
+                let raw_logits =
+                    executor.read_rank0_buffer("obs_proj_logits", 0, logit_nbytes)?;
+                if raw_logits.len() != logit_nbytes {
+                    return Err(Error::execution(
+                        ExecutionError::Completion,
+                        format!(
+                            "obs_proj_logits readback returned {} bytes, expected {logit_nbytes}",
+                            raw_logits.len()
+                        ),
+                    ));
+                }
+                for chunk in raw_logits.chunks_exact(4) {
+                    out_logits.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                }
+                offset_vecs += chunk_k;
+            }
+            Ok(out_logits)
+        })();
+        // Unconditionally clear obs_proj_enable = [0] on all ranks even if any chunk failed.
+        let reset_per_rank: Vec<Vec<crate::execution::OwnedUpload>> = (0..world_size)
+            .map(|_| {
+                vec![crate::execution::OwnedUpload {
+                    buffer: "obs_proj_enable".to_owned(),
+                    offset: 0,
+                    bytes: 0i32.to_le_bytes().to_vec(),
+                }]
+            })
+            .collect();
+        let reset_result = executor.upload_rank_buffers(reset_per_rank);
+        match (run_result, reset_result) {
+            (Ok(logits), Ok(())) => Ok(logits),
+            (Err(err), _) => Err(err),
+            (Ok(_), Err(reset_err)) => Err(reset_err),
+        }
     }
 
     fn handle_sleep<E: RuntimeExecutor>(
@@ -4191,7 +4774,7 @@ impl<'a> Worker<'a> {
                     self.complete_diffusion(completion)?;
                 } else {
                     let kind = executor.manifest().graphs[completion.graph_index].kind;
-                    self.complete(kind, completion)?;
+                    self.complete_with_executor(kind, completion, Some(executor))?;
                 }
                 progress = true;
             }
@@ -5280,7 +5863,21 @@ impl<'a> Worker<'a> {
                 self.scheduler.free_audio_slot_count(),
             );
             let now = std::time::Instant::now();
+            let active_obs_probe = self
+                .active
+                .iter()
+                .flatten()
+                .any(|active| active.incoming.prompt.observatory_probe);
+            let probe_blocks_user_scored = self.observatory_probe_armed || active_obs_probe;
+            let user_scored_active = self.has_active_user_scored_prefill();
             let eligible = |incoming: &Incoming| {
+                let needs_scored = incoming.prompt_scored < incoming.prompt_score_end;
+                if incoming.prompt.observatory_probe && (active_obs_probe || user_scored_active) {
+                    return false;
+                }
+                if needs_scored && !incoming.prompt.observatory_probe && probe_blocks_user_scored {
+                    return false;
+                }
                 !incoming
                     .blocked
                     .is_some_and(|block| block.is_blocked(resources))
@@ -5607,6 +6204,11 @@ impl<'a> Worker<'a> {
                             )
                         }),
                         held_logprobs: VecDeque::new(),
+                        in_thinking: super::observatory::compute_in_thinking(
+                            &incoming.prompt.tokens,
+                            self.think_delimiters.0,
+                            self.think_delimiters.1,
+                        ),
                     }
                 }
             };
@@ -5657,6 +6259,7 @@ impl<'a> Worker<'a> {
                 reasoning: parked.reasoning,
                 pending_one_shot_park: None,
                 async_grammar: use_async_grammar,
+                in_thinking: parked.in_thinking,
             });
             return Ok((true, true));
         }
@@ -5762,10 +6365,20 @@ impl<'a> Worker<'a> {
         )
     }
 
+    #[cfg(test)]
     fn complete(
         &mut self,
         kind: GraphKind,
+        completion: crate::execution::FrameCompletion,
+    ) -> Result<()> {
+        self.complete_with_executor::<RankExecutor>(kind, completion, None)
+    }
+
+    fn complete_with_executor<E: RuntimeExecutor>(
+        &mut self,
+        kind: GraphKind,
         mut completion: crate::execution::FrameCompletion,
+        executor: Option<&mut E>,
     ) -> Result<()> {
         // Reject completions if an async weight-transfer channel faulted during or before replay
         // so outputs computed over stale or invalidated VRAM weights are never published.
@@ -6031,6 +6644,23 @@ impl<'a> Worker<'a> {
         let mut burst_counts = [0u32; crate::execution::REQUEST_LANES];
         for token in &generated {
             burst_counts[token.request.slot as usize] += 1;
+        }
+        // Single relaxed atomic check: zero extra syncs, D2H readbacks, or allocations when
+        // no live-tap subscriber is connected.
+        let tap_active = kind.is_text_forward()
+            && self.tap_geometry.is_some()
+            && self.tap_hub.is_active();
+        if tap_active
+            && let Some(exec) = executor
+            && let Some(tap_geom) = self.tap_geometry.clone()
+        {
+            self.emit_live_taps_for_step(
+                exec,
+                &tap_geom,
+                &measured_step,
+                &completion,
+                &generated,
+            )?;
         }
         enum GuardAction {
             Inject(u32),
@@ -6815,15 +7445,27 @@ impl<'a> Worker<'a> {
                         );
                         if user_stop {
                             let handle = request.request;
+                            let is_obs_probe = request.incoming.prompt.observatory_probe;
+                            let finished_pos = (prompt_tokens + generated_tokens as usize) as i32;
                             self.scheduler.cancel(handle)?;
                             self.clear_active_slot(slot);
+                            if !is_obs_probe {
+                                self.maybe_emit_tap_idle(finished_pos);
+                            }
                             progress = true;
                             continue;
                         }
                     }
                     let handle = request.request;
+                    let is_obs_probe = request.incoming.prompt.observatory_probe;
+                    let finished_pos = (request.carried.prompt_tokens.unwrap_or(prompt_tokens)
+                        + request.carried.generated_tokens as usize
+                        + generated as usize) as i32;
                     self.scheduler.finish(handle)?;
                     self.clear_active_slot(slot);
+                    if !is_obs_probe {
+                        self.maybe_emit_tap_idle(finished_pos);
+                    }
                     progress = true;
                 }
             }
@@ -6955,6 +7597,7 @@ impl<'a> Worker<'a> {
             text_stops: active.text_stops,
             held_logprobs: active.held_logprobs,
             reasoning: active.reasoning,
+            in_thinking: active.in_thinking,
             carried: Carried {
                 prompt_tokens: Some(active.carried.prompt_tokens.unwrap_or(prompt_tokens)),
                 reused_prompt_tokens: Some(active.carried.reused_prompt_tokens.unwrap_or(reused)),
@@ -6967,27 +7610,228 @@ impl<'a> Worker<'a> {
         Ok(())
     }
 
+    fn maybe_emit_tap_idle(&self, finished_pos: i32) {
+        if self.tap_hub.is_active()
+            && !self
+                .active
+                .iter()
+                .flatten()
+                .any(|a| !a.incoming.prompt.observatory_probe)
+            && !self
+                .parked
+                .iter()
+                .any(|(inc, _)| !inc.prompt.observatory_probe)
+        {
+            self.tap_hub.emit_idle(finished_pos);
+        }
+    }
+
+    fn emit_live_taps_for_step<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+        tap_geom: &super::observatory::TapBufferGeometry,
+        step: &crate::scheduler::ScheduledStep,
+        completion: &crate::execution::FrameCompletion,
+        generated: &[crate::scheduler::GeneratedToken],
+    ) -> Result<()> {
+        let seq_bytes = executor.read_rank0_buffer("obs_tap_written_seq", 0, 8)?;
+        if seq_bytes.len() != 8 {
+            return Ok(());
+        }
+        let written_seq = i64::from_le_bytes(seq_bytes[0..8].try_into().unwrap());
+        if written_seq != completion.fence.0 as i64 {
+            return Ok(());
+        }
+        let row_bytes = tap_geom.row_bytes();
+        let (think_start, think_end) = self.think_delimiters;
+        for (row, lane) in step.lanes.iter().enumerate() {
+            if row >= tap_geom.request_capacity {
+                break;
+            }
+            let slot = lane.request.slot as usize;
+            let record = &completion.records[slot];
+            if !matches!(record.status, 1 | 2) || record.error_code != 0 {
+                continue;
+            }
+            let Some(active) = self.active[slot]
+                .as_mut()
+                .filter(|a| a.request == lane.request)
+            else {
+                continue;
+            };
+            let is_probe = active.incoming.prompt.observatory_probe;
+            let has_recorder = active.incoming.prompt.tap_recorder.is_some();
+            if is_probe && !has_recorder {
+                continue;
+            }
+            let bf16 = executor.read_rank0_buffer("obs_tap_buf", row * row_bytes, row_bytes)?;
+            if bf16.len() != row_bytes {
+                continue;
+            }
+            let step_tokens: Vec<u32> = generated
+                .iter()
+                .filter(|t| t.request == lane.request)
+                .map(|t| t.token)
+                .collect();
+            let eff_temp = active.incoming.prompt.sampling.temperature;
+            let lane_kind = step.lane_kind(row);
+            if lane_kind.is_prefill() {
+                let start_pos = lane.start_position as usize;
+                let end_pos = (record.consumed_tokens.max(0) as usize)
+                    .min(active.incoming.prompt.tokens.len());
+                if end_pos > start_pos {
+                    for &tok in &active.incoming.prompt.tokens[start_pos..end_pos] {
+                        if think_start == Some(tok) {
+                            active.in_thinking = true;
+                        } else if think_end == Some(tok) {
+                            active.in_thinking = false;
+                        }
+                    }
+                    if !is_probe {
+                        let chunk_ids: Vec<i32> = active.incoming.prompt.tokens
+                            [start_pos..end_pos]
+                            .iter()
+                            .map(|&t| t as i32)
+                            .collect();
+                        self.tap_hub.emit_tokens(
+                            super::observatory::TapPhase::Prefill,
+                            start_pos as i32,
+                            &chunk_ids,
+                        );
+                    }
+                }
+                if step_tokens.is_empty() {
+                    if !is_probe {
+                        let last_pos = end_pos.saturating_sub(1);
+                        let last_tok = active
+                            .incoming
+                            .prompt
+                            .tokens
+                            .get(last_pos)
+                            .copied()
+                            .map_or(-1, |t| t as i32);
+                        let reserved = super::observatory::pack_tap_meta(
+                            eff_temp,
+                            active.in_thinking,
+                            0.0,
+                        );
+                        self.tap_hub.emit_tap_bf16(
+                            super::observatory::TapPhase::Prefill,
+                            tap_geom.num_taps as u16,
+                            tap_geom.hidden_dim as u16,
+                            last_tok,
+                            last_pos as i32,
+                            0,
+                            0,
+                            reserved,
+                            &bf16,
+                        );
+                    }
+                    continue;
+                }
+            }
+            if !step_tokens.is_empty() {
+                for &tok in &step_tokens {
+                    if think_start == Some(tok) {
+                        active.in_thinking = true;
+                    } else if think_end == Some(tok) {
+                        active.in_thinking = false;
+                    }
+                }
+                if let Some(rec) = &active.incoming.prompt.tap_recorder {
+                    rec.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend_from_slice(&bf16);
+                }
+                if !is_probe {
+                    let (spec_accepted, spec_width, accept_pct) =
+                        if matches!(lane_kind, GraphKind::Speculative | GraphKind::Mixed)
+                            && lane.tokens > 1
+                        {
+                            let w = lane.tokens.min(u16::MAX as usize) as u16;
+                            let a = step_tokens.len().min(u16::MAX as usize) as u16;
+                            let pct = if w > 0 {
+                                100.0 * (a as f32) / (w as f32)
+                            } else {
+                                0.0
+                            };
+                            (a, w, pct)
+                        } else {
+                            (0, 0, 0.0)
+                        };
+                    let live_pos = self
+                        .scheduler
+                        .request(lane.request)
+                        .map(|live| {
+                            live.prompt_tokens
+                                + live
+                                    .generated_tokens
+                                    .saturating_sub(step_tokens.len() as u32)
+                                    as usize
+                        })
+                        .unwrap_or(0);
+                    let reserved = super::observatory::pack_tap_meta(
+                        eff_temp,
+                        active.in_thinking,
+                        accept_pct,
+                    );
+                    self.tap_hub.emit_tap_bf16(
+                        super::observatory::TapPhase::Decode,
+                        tap_geom.num_taps as u16,
+                        tap_geom.hidden_dim as u16,
+                        step_tokens[0] as i32,
+                        live_pos as i32,
+                        spec_accepted,
+                        spec_width,
+                        reserved,
+                        &bf16,
+                    );
+                    let tok_i32: Vec<i32> = step_tokens.iter().map(|&t| t as i32).collect();
+                    self.tap_hub.emit_tokens(
+                        super::observatory::TapPhase::Decode,
+                        live_pos as i32,
+                        &tok_i32,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn retire(&mut self, stopped: &[RequestHandle]) -> Result<()> {
-        if let Some(controller) = &self.grammar_delivery {
-            for &handle in stopped {
-                let slot = handle.slot as usize;
-                if self
-                    .active
-                    .get(slot)
-                    .and_then(Option::as_ref)
-                    .is_some_and(|a| a.request == handle && a.async_grammar)
+        let mut any_non_probe = false;
+        let mut last_pos = 0i32;
+        for &handle in stopped {
+            let slot = handle.slot as usize;
+            if let Some(active) = self
+                .active
+                .get(slot)
+                .and_then(Option::as_ref)
+                .filter(|a| a.request == handle)
+            {
+                if !active.incoming.prompt.observatory_probe {
+                    any_non_probe = true;
+                    last_pos = (active.incoming.prompt.tokens.len()
+                        + active.carried.generated_tokens as usize) as i32;
+                }
+                if active.async_grammar
+                    && let Some(controller) = &self.grammar_delivery
                 {
                     controller.unregister_slot(slot, handle.generation);
                 }
             }
         }
-        cancel_stopped(
+        let res = cancel_stopped(
             stopped,
             &mut self.scheduler,
             &mut self.active,
             &mut self.admissions,
             &mut self.preparing_image,
-        )
+        );
+        if res.is_ok() && any_non_probe {
+            self.maybe_emit_tap_idle(last_pos);
+        }
+        res
     }
 
     #[cfg(test)]
@@ -7149,7 +7993,14 @@ impl<'a> Worker<'a> {
         )?;
         let empty_queue = self.scheduler.plan_requires_empty_queue(step);
         let feedback = self.scheduler.plan_requires_feedback(step);
-        if !executor.can_submit_step(graph, empty_queue, feedback)
+        // When live taps are actively subscribed, serialize text-forward frames so `obs_tap_buf`
+        // cannot be overwritten before `complete_with_executor` reads it. Single relaxed load
+        // guarantees zero tax when `subscribers == 0`.
+        let tap_active = step.kind.is_text_forward()
+            && self.tap_geometry.is_some()
+            && self.tap_hub.is_active();
+        let executor_feedback = feedback || tap_active;
+        if !executor.can_submit_step(graph, empty_queue, executor_feedback)
             || !self
                 .scheduler
                 .submission_window_available(step.estimated_duration_ns())
@@ -7240,7 +8091,7 @@ impl<'a> Worker<'a> {
             graph,
             &uploads,
             empty_queue,
-            feedback,
+            executor_feedback,
         );
         if staged_grammar_hint
             && !matches!(submitted, Ok(Some(returned)) if returned == fence)
@@ -7947,6 +8798,7 @@ impl<'a> Worker<'a> {
                 carried: active.carried,
                 held_logprobs: active.held_logprobs,
                 reasoning: active.reasoning,
+                in_thinking: active.in_thinking,
             },
         ));
     }
@@ -8947,6 +9799,8 @@ mod tests {
                 cache_write_policy: Default::default(),
                 overlay_digest: Default::default(),
                 overlay_lease: None,
+                observatory_probe: false,
+                tap_recorder: None,
             },
             derived_cache_salt: None,
             events,
@@ -9267,6 +10121,7 @@ mod tests {
             reasoning: None,
             pending_one_shot_park: None,
             async_grammar: false,
+            in_thinking: false,
         };
         let mut active: [Option<Active<'_>>; 4] = std::array::from_fn(|_| None);
         active[failed.slot as usize] = Some(make_active(failed, incoming));
@@ -9465,6 +10320,7 @@ mod tests {
             reasoning: None,
             pending_one_shot_park: None,
             async_grammar: false,
+            in_thinking: false,
         };
         request.incoming.observe_token(0, 0);
         assert!(!request.emit_output(0, &[248046], None).unwrap());
