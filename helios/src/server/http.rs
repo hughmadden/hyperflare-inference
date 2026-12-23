@@ -585,7 +585,7 @@ pub(super) async fn start_generation(
             {
                 cache.store(full_key, head_key, Arc::new(prefix));
             }
-            if !count && !warmup_only {
+            if !count {
                 let (overlay_digest, overlay_lease) = prepare_state
                     .overlays
                     .acquire_request_binding(model.config(), &first.prompt.core_parameters)
