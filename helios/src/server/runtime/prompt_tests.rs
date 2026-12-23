@@ -60,6 +60,7 @@ fn prompt_prefill_gpu_and_native_costs() {
                         overlay_digest: Default::default(),
                         overlay_lease: None,
                         observatory_probe: false,
+                        observatory_flags: Default::default(),
                         tap_recorder: None,
                     };
                     runtime.metrics().scheduler_trace.drain(&mut samples);

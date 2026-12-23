@@ -5086,6 +5086,7 @@ fn prefill_only_validation_rejects_contradictory_budget_and_logprobs_combination
             overlay_digest: Default::default(),
             overlay_lease: None,
             observatory_probe: false,
+            observatory_flags: Default::default(),
             tap_recorder: None,
         }
     };

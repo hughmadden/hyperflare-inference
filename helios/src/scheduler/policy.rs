@@ -1370,6 +1370,9 @@ impl RequestScheduler {
     }
 
     pub(super) fn eligible(&self, request: &LiveRequest) -> bool {
+        if self.exclusive_steering_mode && !request.observatory_exclusive {
+            return false;
+        }
         let Some(kind) = self.request_kind(request) else {
             return false;
         };

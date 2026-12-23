@@ -74,6 +74,9 @@ pub struct Prompt {
     /// Marks exclusive observatory `ScoredPrefill` probes so concurrent non-probe `ScoredPrefill`
     /// traffic is deferred while probe/patch device buffers are armed.
     pub observatory_probe: bool,
+    /// Internal observatory execution controls (exclusive steering fence, 1-token decode lock,
+    /// live tap suppression, and forced prompt-end checkpointing).
+    pub(crate) observatory_flags: super::observatory::ObservatoryPromptFlags,
     /// Optional per-request BF16 live-tap capture sink (`[steps, num_taps, hidden_dim]`).
     pub(crate) tap_recorder: Option<Arc<Mutex<Vec<u8>>>>,
 }
@@ -1390,6 +1393,14 @@ enum AdminCommand {
         per_rank: Vec<Vec<crate::execution::OwnedUpload>>,
         reply: mpsc::SyncSender<Result<()>>,
     },
+    ArmExclusiveSteering {
+        per_rank: Vec<Vec<crate::execution::OwnedUpload>>,
+        reply: mpsc::SyncSender<Result<()>>,
+    },
+    DisarmExclusiveSteering {
+        per_rank: Vec<Vec<crate::execution::OwnedUpload>>,
+        reply: mpsc::SyncSender<Result<()>>,
+    },
 }
 
 enum WorkerMessage {
@@ -2702,6 +2713,22 @@ impl ModelRuntime {
     ) -> Result<()> {
         self.admin_request(|reply| AdminCommand::DisarmObservatoryProbe { per_rank, reply })
     }
+    /// Pause non-exclusive user execution once a slot is available, drain in-flight frames,
+    /// and upload temporary `obs_steer_*` buffers without mutating live overlay digests.
+    pub(crate) fn arm_exclusive_steering(
+        &self,
+        per_rank: Vec<Vec<crate::execution::OwnedUpload>>,
+    ) -> Result<()> {
+        self.admin_request(|reply| AdminCommand::ArmExclusiveSteering { per_rank, reply })
+    }
+    /// Drain in-flight frames, reap cancelled slots, restore base `obs_steer_*` buffers, and
+    /// resume normal non-exclusive scheduling.
+    pub(crate) fn disarm_exclusive_steering(
+        &self,
+        per_rank: Vec<Vec<crate::execution::OwnedUpload>>,
+    ) -> Result<()> {
+        self.admin_request(|reply| AdminCommand::DisarmExclusiveSteering { per_rank, reply })
+    }
     /// Upload distinct per-rank persistent buffer payloads between scheduler frames without
     /// dropping or failing active requests.
     pub fn upload_rank_buffers(
@@ -3297,6 +3324,9 @@ struct Worker<'a> {
     /// True while observatory probe/patch buffers are armed on GPU, blocking concurrent
     /// non-probe `ScoredPrefill` requests until reset.
     observatory_probe_armed: bool,
+    /// True while a temporary steering override is armed on GPU (`branch_steer` or
+    /// steering-suppressed `patchscope`), pausing non-exclusive user execution until restored.
+    exclusive_steering_armed: bool,
     /// Set when a proactive demotion attempt found no batch to start (every device checkpoint
     /// pinned, in use, or excluded, or no unaliased free host page). Pins, completed fences,
     /// free pages, and published checkpoints change only through worker-loop progress, admin
@@ -3478,6 +3508,7 @@ impl<'a> Worker<'a> {
             tap_geometry: None,
             think_delimiters: (None, None),
             observatory_probe_armed: false,
+            exclusive_steering_armed: false,
             proactive_demotion_exhausted: false,
         }
     }
@@ -4147,6 +4178,38 @@ impl<'a> Worker<'a> {
                     Ok(())
                 }
             }
+            AdminCommand::ArmExclusiveSteering { per_rank, reply } => {
+                let result = self.handle_arm_exclusive_steering(executor, per_rank);
+                let fatal = result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|error| matches!(error, Error::Execution(_)));
+                if fatal && let Some(health) = self.worker_health {
+                    health.store(false, Ordering::Release);
+                }
+                let _ = reply.send(result.clone());
+                if fatal {
+                    result
+                } else {
+                    Ok(())
+                }
+            }
+            AdminCommand::DisarmExclusiveSteering { per_rank, reply } => {
+                let result = self.handle_disarm_exclusive_steering(executor, per_rank);
+                let fatal = result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|error| matches!(error, Error::Execution(_)));
+                if fatal && let Some(health) = self.worker_health {
+                    health.store(false, Ordering::Release);
+                }
+                let _ = reply.send(result.clone());
+                if fatal {
+                    result
+                } else {
+                    Ok(())
+                }
+            }
         }
     }
 
@@ -4225,6 +4288,13 @@ impl<'a> Worker<'a> {
         })
     }
 
+    fn has_active_observatory_probe(&self) -> bool {
+        self.active
+            .iter()
+            .flatten()
+            .any(|active| active.incoming.prompt.observatory_probe)
+    }
+
     fn handle_set_tap_enable<E: RuntimeExecutor>(
         &mut self,
         executor: &mut E,
@@ -4276,7 +4346,7 @@ impl<'a> Worker<'a> {
         let was_armed = self.observatory_probe_armed;
         self.observatory_probe_armed = true;
         let result = (|| -> Result<()> {
-            while self.has_active_user_scored_prefill() {
+            while self.has_active_user_scored_prefill() || self.has_active_observatory_probe() {
                 if self.stop.load(Ordering::Acquire) {
                     return Err(Error::admission(
                         AdmissionError::Unavailable,
@@ -4348,13 +4418,127 @@ impl<'a> Worker<'a> {
             ));
         }
         let drain_res = self.drain_in_flight_frames(executor);
-        let upload_res = if drain_res.is_ok() {
+        let reap_res = if drain_res.is_ok() {
+            self.drain_and_reap().map(|_| ())
+        } else {
+            Ok(())
+        };
+        let upload_res = if drain_res.is_ok() && reap_res.is_ok() {
             executor.upload_rank_buffers(per_rank)
         } else {
             Ok(())
         };
         self.observatory_probe_armed = false;
         drain_res?;
+        reap_res?;
+        upload_res
+    }
+
+    fn handle_arm_exclusive_steering<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+        per_rank: Vec<Vec<crate::execution::OwnedUpload>>,
+    ) -> Result<()> {
+        if self.sleeping_level().is_some() {
+            return Err(Error::admission(
+                AdmissionError::Conflict,
+                "cannot arm exclusive steering while server is sleeping",
+            ));
+        }
+        let was_armed = self.exclusive_steering_armed;
+        // Block new non-exclusive admissions immediately, while letting existing active slots
+        // make progress if every slot is currently full so the incoming exclusive request can
+        // never deadlock waiting for a slot.
+        self.exclusive_steering_armed = true;
+        let result = (|| -> Result<()> {
+            while !self.scheduler.has_available_slot() {
+                if self.stop.load(Ordering::Acquire) {
+                    return Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "native model runtime is stopping",
+                    ));
+                }
+                let std::ops::ControlFlow::Continue(mut progress) = self.drain_and_reap()? else {
+                    return Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "native model runtime is stopping",
+                    ));
+                };
+                while let Some(completion) = executor.poll()? {
+                    if self.scheduler.is_diffusion_submission(completion.fence) {
+                        self.complete_diffusion(completion)?;
+                    } else {
+                        let kind = executor.manifest().graphs[completion.graph_index].kind;
+                        self.complete_with_executor(kind, completion, Some(executor))?;
+                    }
+                    progress = true;
+                }
+                progress |= self.poll_kv_migration(executor)?;
+                progress |= self.publish()?;
+                progress |= self.service_store()?;
+                let (step, planned) = self.plan_unified()?;
+                progress |= planned;
+                if let Some(step) = step {
+                    let submitted = match step {
+                        crate::scheduler::UnifiedPlan::Text(text_plan) => {
+                            self.submit(executor, &text_plan)?
+                        }
+                        crate::scheduler::UnifiedPlan::Diffusion(diff_plan) => {
+                            self.submit_diffusion(executor, &diff_plan)?
+                        }
+                    };
+                    progress |= submitted;
+                }
+                if progress {
+                    self.update_metrics();
+                } else if executor.outstanding() > 0 {
+                    if !executor.park() {
+                        std::hint::spin_loop();
+                        thread::yield_now();
+                    }
+                } else {
+                    thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            self.scheduler.set_exclusive_steering_mode(true);
+            self.drain_in_flight_frames(executor)?;
+            executor.upload_rank_buffers(per_rank)
+        })();
+        if result.is_err() && !was_armed {
+            self.exclusive_steering_armed = false;
+            self.scheduler.set_exclusive_steering_mode(false);
+        }
+        result
+    }
+
+    fn handle_disarm_exclusive_steering<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+        per_rank: Vec<Vec<crate::execution::OwnedUpload>>,
+    ) -> Result<()> {
+        if self.sleeping_level().is_some() {
+            self.exclusive_steering_armed = false;
+            self.scheduler.set_exclusive_steering_mode(false);
+            return Err(Error::admission(
+                AdmissionError::Conflict,
+                "cannot disarm exclusive steering while server is sleeping",
+            ));
+        }
+        let drain_res = self.drain_in_flight_frames(executor);
+        let reap_res = if drain_res.is_ok() {
+            self.drain_and_reap().map(|_| ())
+        } else {
+            Ok(())
+        };
+        let upload_res = if drain_res.is_ok() && reap_res.is_ok() {
+            executor.upload_rank_buffers(per_rank)
+        } else {
+            Ok(())
+        };
+        self.exclusive_steering_armed = false;
+        self.scheduler.set_exclusive_steering_mode(false);
+        drain_res?;
+        reap_res?;
         upload_res
     }
 
@@ -4567,14 +4751,28 @@ impl<'a> Worker<'a> {
                         bytes: u.bytes.as_slice(),
                     })
                     .collect();
-                let fence = executor
-                    .submit_step(resume_idx, &uploads, true, true)?
-                    .ok_or_else(|| {
-                        Error::execution(
-                            ExecutionError::Worker,
-                            "executor refused drained observatory projection Resume submission",
-                        )
-                    })?;
+                let expected_fence = executor.next_fence()?;
+                let staged_grammar_hint = if let Some(controller) = &self.grammar_delivery
+                    && executor.manifest().graphs[resume_idx].grammar_delivery
+                {
+                    controller.stage_step_hint(expected_fence.0, 0);
+                    true
+                } else {
+                    false
+                };
+                let submitted = executor.submit_step(resume_idx, &uploads, true, true);
+                if staged_grammar_hint
+                    && !matches!(submitted, Ok(Some(returned)) if returned == expected_fence)
+                    && let Some(controller) = &self.grammar_delivery
+                {
+                    controller.clear_step_hint(expected_fence.0);
+                }
+                let fence = submitted?.ok_or_else(|| {
+                    Error::execution(
+                        ExecutionError::Worker,
+                        "executor refused drained observatory projection Resume submission",
+                    )
+                })?;
                 loop {
                     if let Some(completion) = executor.poll()? {
                         if completion.fence == fence {
@@ -5810,6 +6008,9 @@ impl<'a> Worker<'a> {
     }
 
     fn try_admit_one_diffusion(&mut self) -> Result<bool> {
+        if self.exclusive_steering_armed {
+            return Ok(false);
+        }
         let Some(omni) = self.omni.as_mut() else {
             return Ok(false);
         };
@@ -5870,7 +6071,11 @@ impl<'a> Worker<'a> {
                 .any(|active| active.incoming.prompt.observatory_probe);
             let probe_blocks_user_scored = self.observatory_probe_armed || active_obs_probe;
             let user_scored_active = self.has_active_user_scored_prefill();
+            let exclusive_steering = self.exclusive_steering_armed;
             let eligible = |incoming: &Incoming| {
+                if exclusive_steering && !incoming.prompt.observatory_flags.exclusive_steering {
+                    return false;
+                }
                 let needs_scored = incoming.prompt_scored < incoming.prompt_score_end;
                 if incoming.prompt.observatory_probe && (active_obs_probe || user_scored_active) {
                     return false;
@@ -6054,8 +6259,16 @@ impl<'a> Worker<'a> {
             if self.scheduler.request(handle)?.phase == RequestPhase::Inbound {
                 self.store_in_flight = true;
             }
-            if incoming.fanout_leader.is_some() {
+            if incoming.fanout_leader.is_some()
+                || incoming.prompt.observatory_flags.capture_prompt_endpoint
+            {
                 self.scheduler.require_prompt_endpoint_checkpoint(handle)?;
+            }
+            if incoming.prompt.observatory_flags.disable_speculation {
+                self.scheduler.set_disable_speculation(handle, true)?;
+            }
+            if incoming.prompt.observatory_flags.exclusive_steering {
+                self.scheduler.set_observatory_exclusive(handle, true)?;
             }
             if incoming.prompt.defer_uneconomical_anchor {
                 self.scheduler.set_defer_uneconomical_anchor(handle)?;
@@ -6122,6 +6335,7 @@ impl<'a> Worker<'a> {
             let copy_disabled = incoming.prompt.logprobs
                 || !incoming.prompt.logprob_token_ids.is_empty()
                 || incoming.prompt.prompt_logprobs
+                || incoming.prompt.observatory_flags.disable_speculation
                 || incoming.one_shot_mask.is_some()
                 || incoming.prompt.grammar.is_some()
                 || incoming.prompt.tml_guard.is_some();
@@ -6205,7 +6419,7 @@ impl<'a> Worker<'a> {
                         }),
                         held_logprobs: VecDeque::new(),
                         in_thinking: super::observatory::compute_in_thinking(
-                            &incoming.prompt.tokens,
+                            &incoming.prompt.tokens[..consumed.min(incoming.prompt.tokens.len())],
                             self.think_delimiters.0,
                             self.think_delimiters.1,
                         ),
@@ -6644,6 +6858,53 @@ impl<'a> Worker<'a> {
         let mut burst_counts = [0u32; crate::execution::REQUEST_LANES];
         for token in &generated {
             burst_counts[token.request.slot as usize] += 1;
+        }
+        // Keep `active.in_thinking` synchronized on every text-forward step so mid-generation
+        // live-tap subscriptions observe accurate reasoning state immediately.
+        if kind.is_text_forward()
+            && (self.think_delimiters.0.is_some() || self.think_delimiters.1.is_some())
+        {
+            let (think_start, think_end) = self.think_delimiters;
+            for (row, lane) in measured_step.lanes.iter().enumerate() {
+                let slot = lane.request.slot as usize;
+                let record = &completion.records[slot];
+                if !matches!(record.status, 1 | 2) || record.error_code != 0 {
+                    continue;
+                }
+                let Some(active) = self.active[slot]
+                    .as_mut()
+                    .filter(|a| a.request == lane.request)
+                else {
+                    continue;
+                };
+                if measured_step.lane_kind(row).is_prefill() {
+                    let start_pos = lane.start_position as usize;
+                    let end_pos = (record.consumed_tokens.max(0) as usize)
+                        .min(active.incoming.prompt.tokens.len());
+                    if end_pos > start_pos {
+                        for &tok in &active.incoming.prompt.tokens[start_pos..end_pos] {
+                            if think_start == Some(tok) {
+                                active.in_thinking = true;
+                            } else if think_end == Some(tok) {
+                                active.in_thinking = false;
+                            }
+                        }
+                    }
+                }
+            }
+            for token in &generated {
+                let slot = token.request.slot as usize;
+                if let Some(active) = self.active[slot]
+                    .as_mut()
+                    .filter(|a| a.request == token.request)
+                {
+                    if think_start == Some(token.token) {
+                        active.in_thinking = true;
+                    } else if think_end == Some(token.token) {
+                        active.in_thinking = false;
+                    }
+                }
+            }
         }
         // Single relaxed atomic check: zero extra syncs, D2H readbacks, or allocations when
         // no live-tap subscriber is connected.
@@ -7445,11 +7706,12 @@ impl<'a> Worker<'a> {
                         );
                         if user_stop {
                             let handle = request.request;
-                            let is_obs_probe = request.incoming.prompt.observatory_probe;
+                            let suppress_idle = request.incoming.prompt.observatory_probe
+                                || request.incoming.prompt.observatory_flags.suppress_tap_hub_idle;
                             let finished_pos = (prompt_tokens + generated_tokens as usize) as i32;
                             self.scheduler.cancel(handle)?;
                             self.clear_active_slot(slot);
-                            if !is_obs_probe {
+                            if !suppress_idle {
                                 self.maybe_emit_tap_idle(finished_pos);
                             }
                             progress = true;
@@ -7457,13 +7719,14 @@ impl<'a> Worker<'a> {
                         }
                     }
                     let handle = request.request;
-                    let is_obs_probe = request.incoming.prompt.observatory_probe;
+                    let suppress_idle = request.incoming.prompt.observatory_probe
+                        || request.incoming.prompt.observatory_flags.suppress_tap_hub_idle;
                     let finished_pos = (request.carried.prompt_tokens.unwrap_or(prompt_tokens)
                         + request.carried.generated_tokens as usize
                         + generated as usize) as i32;
                     self.scheduler.finish(handle)?;
                     self.clear_active_slot(slot);
-                    if !is_obs_probe {
+                    if !suppress_idle {
                         self.maybe_emit_tap_idle(finished_pos);
                     }
                     progress = true;
@@ -7635,15 +7898,10 @@ impl<'a> Worker<'a> {
         generated: &[crate::scheduler::GeneratedToken],
     ) -> Result<()> {
         let seq_bytes = executor.read_rank0_buffer("obs_tap_written_seq", 0, 8)?;
-        if seq_bytes.len() != 8 {
-            return Ok(());
-        }
-        let written_seq = i64::from_le_bytes(seq_bytes[0..8].try_into().unwrap());
-        if written_seq != completion.fence.0 as i64 {
-            return Ok(());
-        }
+        let has_valid_tap = seq_bytes.len() == 8
+            && i64::from_le_bytes(seq_bytes[0..8].try_into().unwrap())
+                == completion.fence.0 as i64;
         let row_bytes = tap_geom.row_bytes();
-        let (think_start, think_end) = self.think_delimiters;
         for (row, lane) in step.lanes.iter().enumerate() {
             if row >= tap_geom.request_capacity {
                 break;
@@ -7654,54 +7912,52 @@ impl<'a> Worker<'a> {
                 continue;
             }
             let Some(active) = self.active[slot]
-                .as_mut()
+                .as_ref()
                 .filter(|a| a.request == lane.request)
             else {
                 continue;
             };
             let is_probe = active.incoming.prompt.observatory_probe;
+            let suppress_prefill = active.incoming.prompt.observatory_flags.suppress_tap_hub_prefill;
             let has_recorder = active.incoming.prompt.tap_recorder.is_some();
             if is_probe && !has_recorder {
                 continue;
             }
-            let bf16 = executor.read_rank0_buffer("obs_tap_buf", row * row_bytes, row_bytes)?;
-            if bf16.len() != row_bytes {
-                continue;
-            }
+            let bf16 = if has_valid_tap {
+                let raw =
+                    executor.read_rank0_buffer("obs_tap_buf", row * row_bytes, row_bytes)?;
+                (raw.len() == row_bytes).then_some(raw)
+            } else {
+                None
+            };
             let step_tokens: Vec<u32> = generated
                 .iter()
                 .filter(|t| t.request == lane.request)
                 .map(|t| t.token)
                 .collect();
             let eff_temp = active.incoming.prompt.sampling.temperature;
+            let in_thinking = active.in_thinking;
             let lane_kind = step.lane_kind(row);
             if lane_kind.is_prefill() {
                 let start_pos = lane.start_position as usize;
                 let end_pos = (record.consumed_tokens.max(0) as usize)
                     .min(active.incoming.prompt.tokens.len());
-                if end_pos > start_pos {
-                    for &tok in &active.incoming.prompt.tokens[start_pos..end_pos] {
-                        if think_start == Some(tok) {
-                            active.in_thinking = true;
-                        } else if think_end == Some(tok) {
-                            active.in_thinking = false;
-                        }
-                    }
-                    if !is_probe {
-                        let chunk_ids: Vec<i32> = active.incoming.prompt.tokens
-                            [start_pos..end_pos]
-                            .iter()
-                            .map(|&t| t as i32)
-                            .collect();
-                        self.tap_hub.emit_tokens(
-                            super::observatory::TapPhase::Prefill,
-                            start_pos as i32,
-                            &chunk_ids,
-                        );
-                    }
+                if end_pos > start_pos && !is_probe && !suppress_prefill {
+                    let chunk_ids: Vec<i32> = active.incoming.prompt.tokens[start_pos..end_pos]
+                        .iter()
+                        .map(|&t| t as i32)
+                        .collect();
+                    self.tap_hub.emit_tokens(
+                        super::observatory::TapPhase::Prefill,
+                        start_pos as i32,
+                        &chunk_ids,
+                    );
                 }
                 if step_tokens.is_empty() {
-                    if !is_probe {
+                    if !is_probe
+                        && !suppress_prefill
+                        && let Some(ref tap_bytes) = bf16
+                    {
                         let last_pos = end_pos.saturating_sub(1);
                         let last_tok = active
                             .incoming
@@ -7712,7 +7968,7 @@ impl<'a> Worker<'a> {
                             .map_or(-1, |t| t as i32);
                         let reserved = super::observatory::pack_tap_meta(
                             eff_temp,
-                            active.in_thinking,
+                            in_thinking,
                             0.0,
                         );
                         self.tap_hub.emit_tap_bf16(
@@ -7724,42 +7980,22 @@ impl<'a> Worker<'a> {
                             0,
                             0,
                             reserved,
-                            &bf16,
+                            tap_bytes,
                         );
                     }
                     continue;
                 }
             }
             if !step_tokens.is_empty() {
-                for &tok in &step_tokens {
-                    if think_start == Some(tok) {
-                        active.in_thinking = true;
-                    } else if think_end == Some(tok) {
-                        active.in_thinking = false;
-                    }
-                }
-                if let Some(rec) = &active.incoming.prompt.tap_recorder {
+                if let Some(ref tap_bytes) = bf16
+                    && let Some(rec) = &active.incoming.prompt.tap_recorder
+                {
                     rec.lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .extend_from_slice(&bf16);
+                        .extend_from_slice(tap_bytes);
                 }
                 if !is_probe {
-                    let (spec_accepted, spec_width, accept_pct) =
-                        if matches!(lane_kind, GraphKind::Speculative | GraphKind::Mixed)
-                            && lane.tokens > 1
-                        {
-                            let w = lane.tokens.min(u16::MAX as usize) as u16;
-                            let a = step_tokens.len().min(u16::MAX as usize) as u16;
-                            let pct = if w > 0 {
-                                100.0 * (a as f32) / (w as f32)
-                            } else {
-                                0.0
-                            };
-                            (a, w, pct)
-                        } else {
-                            (0, 0, 0.0)
-                        };
-                    let live_pos = self
+                    let start_pos = self
                         .scheduler
                         .request(lane.request)
                         .map(|live| {
@@ -7770,28 +8006,49 @@ impl<'a> Worker<'a> {
                                     as usize
                         })
                         .unwrap_or(0);
-                    let reserved = super::observatory::pack_tap_meta(
-                        eff_temp,
-                        active.in_thinking,
-                        accept_pct,
-                    );
-                    self.tap_hub.emit_tap_bf16(
-                        super::observatory::TapPhase::Decode,
-                        tap_geom.num_taps as u16,
-                        tap_geom.hidden_dim as u16,
-                        step_tokens[0] as i32,
-                        live_pos as i32,
-                        spec_accepted,
-                        spec_width,
-                        reserved,
-                        &bf16,
-                    );
+                    let end_pos = start_pos + step_tokens.len() - 1;
+                    // Emit ITOK before ITAP with `pos = end_pos` so stream consumers compute
+                    // exact per-token positions (`end_pos - (num_tokens - 1 - i)`).
                     let tok_i32: Vec<i32> = step_tokens.iter().map(|&t| t as i32).collect();
                     self.tap_hub.emit_tokens(
                         super::observatory::TapPhase::Decode,
-                        live_pos as i32,
+                        end_pos as i32,
                         &tok_i32,
                     );
+                    if let Some(ref tap_bytes) = bf16 {
+                        let (spec_accepted, spec_width) =
+                            if matches!(lane_kind, GraphKind::Speculative | GraphKind::Mixed)
+                                && lane.tokens > 1
+                            {
+                                let w = lane
+                                    .tokens
+                                    .saturating_sub(1)
+                                    .min(u16::MAX as usize) as u16;
+                                let a = step_tokens
+                                    .len()
+                                    .saturating_sub(1)
+                                    .min(u16::MAX as usize) as u16;
+                                (a, w)
+                            } else {
+                                (0, 0)
+                            };
+                        let reserved = super::observatory::pack_tap_meta(
+                            eff_temp,
+                            in_thinking,
+                            0.0,
+                        );
+                        self.tap_hub.emit_tap_bf16(
+                            super::observatory::TapPhase::Decode,
+                            tap_geom.num_taps as u16,
+                            tap_geom.hidden_dim as u16,
+                            step_tokens[0] as i32,
+                            start_pos as i32,
+                            spec_accepted,
+                            spec_width,
+                            reserved,
+                            tap_bytes,
+                        );
+                    }
                 }
             }
         }
@@ -7799,7 +8056,7 @@ impl<'a> Worker<'a> {
     }
 
     fn retire(&mut self, stopped: &[RequestHandle]) -> Result<()> {
-        let mut any_non_probe = false;
+        let mut any_emit_idle = false;
         let mut last_pos = 0i32;
         for &handle in stopped {
             let slot = handle.slot as usize;
@@ -7809,8 +8066,10 @@ impl<'a> Worker<'a> {
                 .and_then(Option::as_ref)
                 .filter(|a| a.request == handle)
             {
-                if !active.incoming.prompt.observatory_probe {
-                    any_non_probe = true;
+                if !active.incoming.prompt.observatory_probe
+                    && !active.incoming.prompt.observatory_flags.suppress_tap_hub_idle
+                {
+                    any_emit_idle = true;
                     last_pos = (active.incoming.prompt.tokens.len()
                         + active.carried.generated_tokens as usize) as i32;
                 }
@@ -7828,7 +8087,7 @@ impl<'a> Worker<'a> {
             &mut self.admissions,
             &mut self.preparing_image,
         );
-        if res.is_ok() && any_non_probe {
+        if res.is_ok() && any_emit_idle {
             self.maybe_emit_tap_idle(last_pos);
         }
         res
@@ -9800,6 +10059,7 @@ mod tests {
                 overlay_digest: Default::default(),
                 overlay_lease: None,
                 observatory_probe: false,
+                observatory_flags: Default::default(),
                 tap_recorder: None,
             },
             derived_cache_salt: None,

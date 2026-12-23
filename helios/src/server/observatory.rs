@@ -70,8 +70,29 @@ pub const TAP_TOKEN_HEADER_V1_BYTES: usize = 24;
 
 /// Maximum request body size for binary/vector observatory admin uploads (32 MiB).
 const MAX_OBSERVATORY_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum FP32 payload size emitted by `pool: "all_tokens"` multi-window extraction (128 MiB).
+const MAX_EXTRACT_OUTPUT_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum token IDs packed into a single `ITOK` packet when chunking long prefills.
+const MAX_ITOK_TOKENS_PER_PACKET: usize = 4096;
 /// Bounded broadcast channel depth for live `ITAP`/`ITOK` frames.
 const TAP_BROADCAST_CAPACITY: usize = 512;
+
+/// Per-prompt observatory execution controls carried on [`Prompt`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ObservatoryPromptFlags {
+    /// Restrict speculative decode proposal width to 1 token (and disable copy drafting)
+    /// so recorded live taps remain 1:1 aligned with emitted tokens.
+    pub(crate) disable_speculation: bool,
+    /// Allow this prompt to admit and execute while exclusive dynamic steering is armed.
+    pub(crate) exclusive_steering: bool,
+    /// Suppress `TapPhase::Prefill` (`ITAP` + `ITOK`) broadcasts on `TapHub`.
+    pub(crate) suppress_tap_hub_prefill: bool,
+    /// Suppress `TapPhase::Idle` broadcasts on `TapHub` when this prompt finishes.
+    pub(crate) suppress_tap_hub_idle: bool,
+    /// Force prompt-end GPU checkpoint publication even when `checkpoint_extra_work_fraction`
+    /// is zero (used to hand off impulse-branch KV at `prefix_ids.len()` cleanly).
+    pub(crate) capture_prompt_endpoint: bool,
+}
 
 // ---------------------------------------------------------------------------
 // Exported Observatory Buffer Geometry Auto-Discovery
@@ -568,29 +589,40 @@ impl TapHub {
     /// Subscribe to the live framed `ITAP`/`ITOK` stream, enabling `obs_tap_enable = [1]` on
     /// `0 -> 1`. Dropping the returned [`TapSubscription`] automatically disables GPU taps on
     /// `1 -> 0`.
+    ///
+    /// Runs toggle acquisition, GPU upload, and `TapSubscription` construction inside an
+    /// uncancellable task so dropping the caller's future mid-await immediately drops the
+    /// constructed subscription and rolls `obs_tap_enable` back to `[0]`.
     pub(crate) async fn subscribe(
         self: &Arc<Self>,
         runtime: Arc<ModelRuntime>,
     ) -> Result<TapSubscription> {
-        let _guard = self.toggle_mu.lock().await;
-        let rx = self.tx.subscribe();
-        self.subscribers.fetch_add(1, Ordering::AcqRel);
-        if !self.enabled_on_gpu.load(Ordering::Acquire) {
-            let rt = Arc::clone(&runtime);
-            let res = tokio::task::spawn_blocking(move || rt.set_tap_enable(true))
-                .await
-                .map_err(|e| Error::from(format!("tap enable task failed: {e}")))?;
-            if let Err(err) = res {
-                self.subscribers.fetch_sub(1, Ordering::AcqRel);
-                return Err(err);
+        let hub = Arc::clone(self);
+        let (tx, rx_oneshot) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let res = async {
+                let _guard = hub.toggle_mu.lock().await;
+                let rx = hub.tx.subscribe();
+                if !hub.enabled_on_gpu.load(Ordering::Acquire) {
+                    let rt = Arc::clone(&runtime);
+                    tokio::task::spawn_blocking(move || rt.set_tap_enable(true))
+                        .await
+                        .map_err(|e| Error::from(format!("tap enable task failed: {e}")))??;
+                    hub.enabled_on_gpu.store(true, Ordering::Release);
+                }
+                hub.subscribers.fetch_add(1, Ordering::AcqRel);
+                Ok::<TapSubscription, Error>(TapSubscription {
+                    hub: Arc::clone(&hub),
+                    runtime,
+                    rx,
+                })
             }
-            self.enabled_on_gpu.store(true, Ordering::Release);
-        }
-        Ok(TapSubscription {
-            hub: Arc::clone(self),
-            runtime,
-            rx,
-        })
+            .await;
+            let _ = tx.send(res);
+        });
+        rx_oneshot
+            .await
+            .map_err(|_| Error::from("tap subscribe task terminated unexpectedly"))?
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -649,16 +681,21 @@ impl TapHub {
         if !self.is_active() || token_ids.is_empty() {
             return;
         }
-        let count = token_ids.len().min(u16::MAX as usize);
-        let header = TapTokenHeaderV1 {
-            phase,
-            num_tokens: count as u16,
-            pos,
-            timestamp_us: self.timestamp_us(),
-        };
-        let _ = self
-            .tx
-            .send(encode_framed_tap_tokens(&header, &token_ids[..count]));
+        for (chunk_idx, chunk) in token_ids.chunks(MAX_ITOK_TOKENS_PER_PACKET).enumerate() {
+            let chunk_pos = match phase {
+                TapPhase::Prefill => {
+                    pos.saturating_add((chunk_idx * MAX_ITOK_TOKENS_PER_PACKET) as i32)
+                }
+                _ => pos,
+            };
+            let header = TapTokenHeaderV1 {
+                phase,
+                num_tokens: chunk.len() as u16,
+                pos: chunk_pos,
+                timestamp_us: self.timestamp_us(),
+            };
+            let _ = self.tx.send(encode_framed_tap_tokens(&header, chunk));
+        }
     }
 }
 
@@ -750,13 +787,16 @@ impl ObservatoryState {
 }
 
 /// RAII cleanup guard that unconditionally clears `obs_probe_enable = [0]`,
-/// `obs_patch_enable = [0]`, and `obs_patch_meta = [0; 5]` on drop (including client disconnect).
+/// `obs_patch_enable = [0]`, and `obs_patch_meta = [0; 5]` (when armed) and/or disarms
+/// exclusive dynamic steering (restoring base `obs_steer_*` buffers) on drop or explicit reset.
 struct ProbeResetGuard {
     runtime: Arc<ModelRuntime>,
     reset_probe: bool,
     reset_patch: bool,
-    armed: bool,
+    probe_armed: bool,
+    restore_steering: Option<Vec<Vec<OwnedUpload>>>,
     probe_lock: Option<tokio::sync::OwnedMutexGuard<()>>,
+    steer_lock: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 impl ProbeResetGuard {
@@ -770,9 +810,34 @@ impl ProbeResetGuard {
             runtime,
             reset_probe,
             reset_patch,
-            armed: reset_probe || reset_patch,
+            probe_armed: reset_probe || reset_patch,
+            restore_steering: None,
             probe_lock: Some(probe_lock),
+            steer_lock: None,
         }
+    }
+
+    fn with_exclusive_steering(
+        runtime: Arc<ModelRuntime>,
+        reset_probe: bool,
+        reset_patch: bool,
+        restore_steering: Option<Vec<Vec<OwnedUpload>>>,
+        probe_lock: tokio::sync::OwnedMutexGuard<()>,
+        steer_lock: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Self {
+        Self {
+            runtime,
+            reset_probe,
+            reset_patch,
+            probe_armed: reset_probe || reset_patch,
+            restore_steering,
+            probe_lock: Some(probe_lock),
+            steer_lock: Some(steer_lock),
+        }
+    }
+
+    fn arm_exclusive_steering_restore(&mut self, base_uploads: Vec<Vec<OwnedUpload>>) {
+        self.restore_steering = Some(base_uploads);
     }
 
     fn build_reset_uploads(&self) -> Vec<Vec<OwnedUpload>> {
@@ -803,85 +868,43 @@ impl ProbeResetGuard {
     }
 
     async fn reset_now(mut self) -> Result<()> {
-        if !self.armed {
-            return Ok(());
-        }
-        self.armed = false;
-        let per_rank = self.build_reset_uploads();
-        let rt = Arc::clone(&self.runtime);
-        let res = tokio::task::spawn_blocking(move || rt.disarm_observatory_probe(per_rank))
-            .await
-            .map_err(|e| Error::from(format!("observatory probe reset task failed: {e}")))?;
+        let disarm_probe = self.probe_armed;
+        self.probe_armed = false;
+        let restore_steering = self.restore_steering.take();
+        let probe_res = if disarm_probe {
+            let per_rank = self.build_reset_uploads();
+            let rt = Arc::clone(&self.runtime);
+            tokio::task::spawn_blocking(move || rt.disarm_observatory_probe(per_rank))
+                .await
+                .map_err(|e| Error::from(format!("observatory probe reset task failed: {e}")))?
+        } else {
+            Ok(())
+        };
+        let steer_res = if let Some(base_uploads) = restore_steering {
+            let rt = Arc::clone(&self.runtime);
+            tokio::task::spawn_blocking(move || rt.disarm_exclusive_steering(base_uploads))
+                .await
+                .map_err(|e| Error::from(format!("exclusive steering restore task failed: {e}")))?
+        } else {
+            Ok(())
+        };
+        drop(self.steer_lock.take());
         drop(self.probe_lock.take());
-        res
+        probe_res?;
+        steer_res
     }
 }
 
 impl Drop for ProbeResetGuard {
     fn drop(&mut self) {
-        if !self.armed {
+        let disarm_probe = self.probe_armed;
+        self.probe_armed = false;
+        let restore_steering = self.restore_steering.take();
+        if !disarm_probe && restore_steering.is_none() {
             return;
         }
-        self.armed = false;
-        let per_rank = self.build_reset_uploads();
+        let probe_uploads = disarm_probe.then(|| self.build_reset_uploads());
         let rt = Arc::clone(&self.runtime);
-        let probe_lock = self.probe_lock.take();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let _lock = probe_lock;
-                let _ =
-                    tokio::task::spawn_blocking(move || rt.disarm_observatory_probe(per_rank))
-                        .await;
-            });
-        } else {
-            let _lock = probe_lock;
-            let _ = rt.disarm_observatory_probe(per_rank);
-        }
-    }
-}
-
-/// RAII restore guard for temporary sculpt-pin dynamic steering overlays in `/branch_steer`.
-struct SteeringRestoreGuard {
-    state: Arc<HttpState>,
-    runtime: Arc<ModelRuntime>,
-    base_spec: SteeringRequest,
-    armed: bool,
-    probe_lock: Option<tokio::sync::OwnedMutexGuard<()>>,
-    steer_lock: Option<tokio::sync::OwnedMutexGuard<()>>,
-}
-
-impl SteeringRestoreGuard {
-    async fn restore_now(mut self) -> Result<()> {
-        if !self.armed {
-            return Ok(());
-        }
-        self.armed = false;
-        let state = Arc::clone(&self.state);
-        let rt = Arc::clone(&self.runtime);
-        let base = self.base_spec.clone();
-        let res = tokio::task::spawn_blocking(move || {
-            state
-                .overlays
-                .apply_steering_spec(base, &|uploads| rt.upload_rank_buffers(uploads))
-                .map(|_| ())
-        })
-        .await
-        .map_err(|e| Error::from(format!("branch_steer restore task failed: {e}")))?;
-        drop(self.steer_lock.take());
-        drop(self.probe_lock.take());
-        res
-    }
-}
-
-impl Drop for SteeringRestoreGuard {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        self.armed = false;
-        let state = Arc::clone(&self.state);
-        let rt = Arc::clone(&self.runtime);
-        let base = self.base_spec.clone();
         let probe_lock = self.probe_lock.take();
         let steer_lock = self.steer_lock.take();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -889,18 +912,24 @@ impl Drop for SteeringRestoreGuard {
                 let _probe = probe_lock;
                 let _steer = steer_lock;
                 let _ = tokio::task::spawn_blocking(move || {
-                    let _ = state
-                        .overlays
-                        .apply_steering_spec(base, &|uploads| rt.upload_rank_buffers(uploads));
+                    if let Some(uploads) = probe_uploads {
+                        let _ = rt.disarm_observatory_probe(uploads);
+                    }
+                    if let Some(base_uploads) = restore_steering {
+                        let _ = rt.disarm_exclusive_steering(base_uploads);
+                    }
                 })
                 .await;
             });
         } else {
             let _probe = probe_lock;
             let _steer = steer_lock;
-            let _ = state
-                .overlays
-                .apply_steering_spec(base, &|uploads| rt.upload_rank_buffers(uploads));
+            if let Some(uploads) = probe_uploads {
+                let _ = rt.disarm_observatory_probe(uploads);
+            }
+            if let Some(base_uploads) = restore_steering {
+                let _ = rt.disarm_exclusive_steering(base_uploads);
+            }
         }
     }
 }
@@ -1156,6 +1185,7 @@ fn build_observatory_prompt(
         overlay_digest,
         overlay_lease,
         observatory_probe,
+        observatory_flags: ObservatoryPromptFlags::default(),
         tap_recorder,
     }
 }
@@ -1224,9 +1254,18 @@ fn feature_unavailable(message: &str) -> Response {
 pub(super) fn admin_router(state: Arc<HttpState>) -> Router {
     Router::new()
         .route("/admin/observatory/info", get(get_info))
-        .route("/admin/observatory/tokenize", post(post_tokenize))
-        .route("/admin/observatory/detokenize", post(post_detokenize))
-        .route("/admin/observatory/render_chat", post(post_render_chat))
+        .route(
+            "/admin/observatory/tokenize",
+            post(post_tokenize.layer(DefaultBodyLimit::max(MAX_OBSERVATORY_BODY_BYTES))),
+        )
+        .route(
+            "/admin/observatory/detokenize",
+            post(post_detokenize.layer(DefaultBodyLimit::max(MAX_OBSERVATORY_BODY_BYTES))),
+        )
+        .route(
+            "/admin/observatory/render_chat",
+            post(post_render_chat.layer(DefaultBodyLimit::max(MAX_OBSERVATORY_BODY_BYTES))),
+        )
         .route(
             "/admin/observatory/project_logits",
             post(
@@ -1340,6 +1379,11 @@ async fn get_info(State(state): State<Arc<HttpState>>) -> Response {
         "probe_max_tokens": geom.probe.as_ref().map_or(0, |p| p.probe_max_tokens),
         "logprob_token_id_capacity": model_cfg.logprob_token_id_capacity,
         "scored_prefill_enabled": geom.scored_prefill_enabled,
+        "vision_enabled": state
+            .capabilities
+            .input_modalities
+            .contains(&crate::model::Modality::Image),
+        "speculative_enabled": !model_cfg.speculative_widths.is_empty(),
         "max_sequence_tokens": model_cfg.limits.max_sequence_tokens,
         "request_capacity": model_cfg.limits.request_capacity(),
         "tap_subscribers": state.observatory.tap_hub().subscriber_count(),
@@ -1765,50 +1809,6 @@ impl ReadoutKind {
     }
 }
 
-fn pool_bf16_window(
-    raw_bf16: &[u8],
-    win_len: usize,
-    hidden_dim: usize,
-    pool: PoolKind,
-    pos_start: usize,
-    out_f32: &mut Vec<f32>,
-) {
-    match pool {
-        PoolKind::AllTokens => {
-            out_f32.reserve(win_len * hidden_dim);
-            for chunk in raw_bf16[..win_len * hidden_dim * 2].chunks_exact(2) {
-                out_f32.push(bf16_le_to_f32(chunk[0], chunk[1]));
-            }
-        }
-        PoolKind::Last => {
-            let base = (win_len - 1) * hidden_dim * 2;
-            out_f32.reserve(hidden_dim);
-            for chunk in raw_bf16[base..base + hidden_dim * 2].chunks_exact(2) {
-                out_f32.push(bf16_le_to_f32(chunk[0], chunk[1]));
-            }
-        }
-        PoolKind::Mean | PoolKind::MeanNoBos => {
-            let start = if pool == PoolKind::MeanNoBos && pos_start == 0 && win_len > 1 {
-                1
-            } else {
-                0
-            };
-            let count = (win_len - start) as f64;
-            let mut acc = vec![0.0_f64; hidden_dim];
-            for t in start..win_len {
-                let row = &raw_bf16[t * hidden_dim * 2..(t + 1) * hidden_dim * 2];
-                for (d, chunk) in row.chunks_exact(2).enumerate() {
-                    acc[d] += f64::from(bf16_le_to_f32(chunk[0], chunk[1]));
-                }
-            }
-            out_f32.reserve(hidden_dim);
-            for sum in acc {
-                out_f32.push((sum / count) as f32);
-            }
-        }
-    }
-}
-
 async fn post_extract(State(state): State<Arc<HttpState>>, body: Bytes) -> Response {
     let runtime = match state.overlay_runtime() {
         Ok(rt) => Arc::clone(rt),
@@ -1931,6 +1931,33 @@ async fn post_extract(State(state): State<Arc<HttpState>>, body: Bytes) -> Respo
         }
     }
 
+    let effective_layers: Vec<usize> = if req.layers.is_empty() {
+        vec![probe_geom.num_layers - 1]
+    } else {
+        req.layers.clone()
+    };
+    let hidden_dim = probe_geom.hidden_dim;
+    let probe_max = probe_geom.probe_max_tokens;
+    if pool == PoolKind::AllTokens {
+        let total_items: usize = token_lists
+            .iter()
+            .map(|list| list.len() - req.pos_start)
+            .sum();
+        let total_bytes = total_items
+            .checked_mul(effective_layers.len())
+            .and_then(|n| n.checked_mul(hidden_dim))
+            .and_then(|n| n.checked_mul(4))
+            .unwrap_or(usize::MAX);
+        if total_bytes > MAX_EXTRACT_OUTPUT_BYTES {
+            return admin_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "all_tokens extract output ({total_bytes} bytes) exceeds limit ({MAX_EXTRACT_OUTPUT_BYTES} bytes)"
+                ),
+            );
+        }
+    }
+
     let (core_params, overlay_digest, overlay_lease) = match resolve_obs_core_parameters(
         &state,
         model_cfg,
@@ -1941,11 +1968,6 @@ async fn post_extract(State(state): State<Arc<HttpState>>, body: Bytes) -> Respo
         Err(err) => return map_overlay_error(err),
     };
 
-    let effective_layers: Vec<usize> = if req.layers.is_empty() {
-        vec![probe_geom.num_layers - 1]
-    } else {
-        req.layers.clone()
-    };
     let capture_final = readout == ReadoutKind::Final
         && effective_layers
             .iter()
@@ -1961,11 +1983,12 @@ async fn post_extract(State(state): State<Arc<HttpState>>, body: Bytes) -> Respo
     let reset_guard =
         ProbeResetGuard::new(Arc::clone(&runtime), true, req.suppress_steering, probe_lock);
 
+    let initial_pos_start = req.pos_start as i32;
     let mut setup_uploads = vec![
         OwnedUpload {
             buffer: "obs_probe_pos_start".to_owned(),
             offset: 0,
-            bytes: (req.pos_start as i32).to_le_bytes().to_vec(),
+            bytes: initial_pos_start.to_le_bytes().to_vec(),
         },
         OwnedUpload {
             buffer: "obs_probe_layer_mask".to_owned(),
@@ -2009,73 +2032,231 @@ async fn post_extract(State(state): State<Arc<HttpState>>, body: Bytes) -> Respo
         return map_overlay_error(err);
     }
 
+    let mut last_pos_start = initial_pos_start;
     let mut out_f32: Vec<f32> = Vec::new();
     let mut token_counts: Vec<usize> = Vec::with_capacity(token_lists.len());
-    let hidden_dim = probe_geom.hidden_dim;
-    let layer_stride_bytes = probe_geom.probe_max_tokens * hidden_dim * 2;
+    let mut all_token_ids: Vec<u32> = Vec::new();
+    let layer_stride_bytes = probe_max * hidden_dim * 2;
+    let num_eff_layers = effective_layers.len();
 
     for tokens in token_lists {
-        let win_len = (tokens.len() - req.pos_start).min(probe_geom.probe_max_tokens);
-        token_counts.push(win_len);
-        let salt = state.observatory.next_ephemeral_salt(state.run, "extract");
-        let prompt = build_observatory_prompt(
-            tokens,
-            core_params.clone(),
-            overlay_digest,
-            overlay_lease.clone(),
-            greedy_sampling(model_cfg),
-            0,
-            true,
-            true,
-            PrefixCacheWritePolicy::NoStore,
-            Some(salt),
-            true,
-            Vec::new(),
-            false,
-            Vec::new(),
-            Vec::new(),
-            None,
-        );
-        if let Err(err) = run_prompt_to_completion(&runtime, prompt).await {
-            let _ = reset_guard.reset_now().await;
-            return map_overlay_error(err);
+        let covered_tokens = tokens.len() - req.pos_start;
+        token_counts.push(covered_tokens);
+        if pool == PoolKind::AllTokens {
+            all_token_ids.extend_from_slice(&tokens[req.pos_start..]);
         }
 
-        let read_bytes = win_len * hidden_dim * 2;
-        for &l in &effective_layers {
-            let (buf_name, offset) =
-                if readout == ReadoutKind::Final && l == probe_geom.num_layers - 1 {
-                    ("obs_probe_final".to_owned(), 0usize)
-                } else {
-                    ("obs_probe_layers".to_owned(), l * layer_stride_bytes)
-                };
-            let rt_read = Arc::clone(&runtime);
-            let raw_bf16 = match tokio::task::spawn_blocking(move || {
-                rt_read.read_rank0_buffer(buf_name, offset, read_bytes)
-            })
-            .await
-            {
-                Ok(Ok(b)) => b,
-                Ok(Err(err)) => {
+        // Build exact per-prompt capture windows `(win_start, win_len)`.
+        let windows: Vec<(usize, usize)> = if pool == PoolKind::Last {
+            let win_start = if covered_tokens > probe_max {
+                tokens.len() - 1
+            } else {
+                req.pos_start
+            };
+            vec![(win_start, tokens.len() - win_start)]
+        } else {
+            let mut ws = Vec::new();
+            let mut cur = req.pos_start;
+            while cur < tokens.len() {
+                let len = (tokens.len() - cur).min(probe_max);
+                ws.push((cur, len));
+                cur += len;
+            }
+            ws
+        };
+
+        let mut mean_acc: Vec<Vec<f64>> = if matches!(pool, PoolKind::Mean | PoolKind::MeanNoBos) {
+            (0..num_eff_layers)
+                .map(|_| vec![0.0_f64; hidden_dim])
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut mean_count = 0usize;
+        let skip_bos = pool == PoolKind::MeanNoBos && req.pos_start == 0 && tokens.len() > 1;
+
+        for (win_start, win_len) in windows {
+            let desired_start = win_start as i32;
+            if desired_start != last_pos_start {
+                let per_rank_pos = replicated_uploads(
+                    runtime.world_size(),
+                    vec![OwnedUpload {
+                        buffer: "obs_probe_pos_start".to_owned(),
+                        offset: 0,
+                        bytes: desired_start.to_le_bytes().to_vec(),
+                    }],
+                );
+                let rt_pos = Arc::clone(&runtime);
+                if let Err(err) = tokio::task::spawn_blocking(move || {
+                    rt_pos.upload_rank_buffers(per_rank_pos)
+                })
+                .await
+                .map_err(|e| Error::from(format!("extract pos_start update failed: {e}")))
+                .and_then(|r| r)
+                {
                     let _ = reset_guard.reset_now().await;
                     return map_overlay_error(err);
                 }
-                Err(err) => {
-                    let _ = reset_guard.reset_now().await;
-                    return admin_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("extract readback task failed: {err}"),
-                    );
-                }
-            };
-            pool_bf16_window(
-                &raw_bf16,
-                win_len,
-                hidden_dim,
-                pool,
-                req.pos_start,
-                &mut out_f32,
+                last_pos_start = desired_start;
+            }
+
+            let salt = state.observatory.next_ephemeral_salt(state.run, "extract");
+            let prompt = build_observatory_prompt(
+                tokens.clone(),
+                core_params.clone(),
+                overlay_digest,
+                overlay_lease.clone(),
+                greedy_sampling(model_cfg),
+                0,
+                true,
+                true,
+                PrefixCacheWritePolicy::NoStore,
+                Some(salt),
+                true,
+                Vec::new(),
+                false,
+                Vec::new(),
+                Vec::new(),
+                None,
             );
+            if let Err(err) = run_prompt_to_completion(&runtime, prompt).await {
+                let _ = reset_guard.reset_now().await;
+                return map_overlay_error(err);
+            }
+
+            match pool {
+                PoolKind::Last => {
+                    let row_offset = (win_len - 1) * hidden_dim * 2;
+                    let row_bytes = hidden_dim * 2;
+                    for &l in &effective_layers {
+                        let (buf_name, offset) =
+                            if readout == ReadoutKind::Final && l == probe_geom.num_layers - 1 {
+                                ("obs_probe_final".to_owned(), row_offset)
+                            } else {
+                                (
+                                    "obs_probe_layers".to_owned(),
+                                    l * layer_stride_bytes + row_offset,
+                                )
+                            };
+                        let rt_read = Arc::clone(&runtime);
+                        let raw_bf16 = match tokio::task::spawn_blocking(move || {
+                            rt_read.read_rank0_buffer(buf_name, offset, row_bytes)
+                        })
+                        .await
+                        {
+                            Ok(Ok(b)) => b,
+                            Ok(Err(err)) => {
+                                let _ = reset_guard.reset_now().await;
+                                return map_overlay_error(err);
+                            }
+                            Err(err) => {
+                                let _ = reset_guard.reset_now().await;
+                                return admin_error(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    format!("extract readback task failed: {err}"),
+                                );
+                            }
+                        };
+                        out_f32.reserve(hidden_dim);
+                        for chunk in raw_bf16.chunks_exact(2) {
+                            out_f32.push(bf16_le_to_f32(chunk[0], chunk[1]));
+                        }
+                    }
+                }
+                PoolKind::Mean | PoolKind::MeanNoBos => {
+                    let read_bytes = win_len * hidden_dim * 2;
+                    let local_start = if skip_bos && win_start == 0 { 1 } else { 0 };
+                    mean_count += win_len.saturating_sub(local_start);
+                    for (li, &l) in effective_layers.iter().enumerate() {
+                        let (buf_name, offset) =
+                            if readout == ReadoutKind::Final && l == probe_geom.num_layers - 1 {
+                                ("obs_probe_final".to_owned(), 0usize)
+                            } else {
+                                ("obs_probe_layers".to_owned(), l * layer_stride_bytes)
+                            };
+                        let rt_read = Arc::clone(&runtime);
+                        let raw_bf16 = match tokio::task::spawn_blocking(move || {
+                            rt_read.read_rank0_buffer(buf_name, offset, read_bytes)
+                        })
+                        .await
+                        {
+                            Ok(Ok(b)) => b,
+                            Ok(Err(err)) => {
+                                let _ = reset_guard.reset_now().await;
+                                return map_overlay_error(err);
+                            }
+                            Err(err) => {
+                                let _ = reset_guard.reset_now().await;
+                                return admin_error(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    format!("extract readback task failed: {err}"),
+                                );
+                            }
+                        };
+                        let acc = &mut mean_acc[li];
+                        for t in local_start..win_len {
+                            let row = &raw_bf16[t * hidden_dim * 2..(t + 1) * hidden_dim * 2];
+                            for (d, chunk) in row.chunks_exact(2).enumerate() {
+                                acc[d] += f64::from(bf16_le_to_f32(chunk[0], chunk[1]));
+                            }
+                        }
+                    }
+                }
+                PoolKind::AllTokens => {
+                    // Read all requested layers for this window, then interleave into
+                    // token-major `[T, num_layers, hidden_dim]` layout.
+                    let read_bytes = win_len * hidden_dim * 2;
+                    let mut per_layer_raw: Vec<Vec<u8>> = Vec::with_capacity(num_eff_layers);
+                    for &l in &effective_layers {
+                        let (buf_name, offset) =
+                            if readout == ReadoutKind::Final && l == probe_geom.num_layers - 1 {
+                                ("obs_probe_final".to_owned(), 0usize)
+                            } else {
+                                ("obs_probe_layers".to_owned(), l * layer_stride_bytes)
+                            };
+                        let rt_read = Arc::clone(&runtime);
+                        let raw_bf16 = match tokio::task::spawn_blocking(move || {
+                            rt_read.read_rank0_buffer(buf_name, offset, read_bytes)
+                        })
+                        .await
+                        {
+                            Ok(Ok(b)) => b,
+                            Ok(Err(err)) => {
+                                let _ = reset_guard.reset_now().await;
+                                return map_overlay_error(err);
+                            }
+                            Err(err) => {
+                                let _ = reset_guard.reset_now().await;
+                                return admin_error(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    format!("extract readback task failed: {err}"),
+                                );
+                            }
+                        };
+                        per_layer_raw.push(raw_bf16);
+                    }
+                    out_f32.reserve(win_len * num_eff_layers * hidden_dim);
+                    for t in 0..win_len {
+                        let row_start = t * hidden_dim * 2;
+                        let row_end = row_start + hidden_dim * 2;
+                        for raw_bf16 in &per_layer_raw {
+                            for chunk in raw_bf16[row_start..row_end].chunks_exact(2) {
+                                out_f32.push(bf16_le_to_f32(chunk[0], chunk[1]));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if matches!(pool, PoolKind::Mean | PoolKind::MeanNoBos) {
+            let denom = mean_count.max(1) as f64;
+            out_f32.reserve(num_eff_layers * hidden_dim);
+            for acc in mean_acc {
+                for sum in acc {
+                    out_f32.push((sum / denom) as f32);
+                }
+            }
         }
     }
 
@@ -2083,16 +2264,44 @@ async fn post_extract(State(state): State<Arc<HttpState>>, body: Bytes) -> Respo
         return map_overlay_error(err);
     }
 
+    let token_texts: Option<Vec<String>> = if pool == PoolKind::AllTokens {
+        let frontend = Arc::clone(&state.frontend);
+        let ids_for_text = all_token_ids.clone();
+        match tokio::task::spawn_blocking(move || {
+            ids_for_text
+                .into_iter()
+                .map(|id| frontend.decode(&[id], false))
+                .collect::<Result<Vec<_>>>()
+        })
+        .await
+        {
+            Ok(Ok(texts)) => Some(texts),
+            Ok(Err(err)) => return map_overlay_error(err),
+            Err(err) => {
+                return admin_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("extract token_texts decode failed: {err}"),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
     let payload = encode_f32_le(&out_f32);
-    let header_json = json!({
-        "num_prompts": token_counts.len(),
-        "layers": effective_layers,
-        "pool": req.pool,
-        "readout": req.readout,
-        "hidden_dim": hidden_dim,
-        "token_counts": token_counts,
-        "f32_count": out_f32.len(),
-    });
+    let mut header_map = Map::new();
+    header_map.insert("num_prompts".to_owned(), json!(token_counts.len()));
+    header_map.insert("layers".to_owned(), json!(effective_layers));
+    header_map.insert("pool".to_owned(), json!(req.pool));
+    header_map.insert("readout".to_owned(), json!(req.readout));
+    header_map.insert("hidden_dim".to_owned(), json!(hidden_dim));
+    header_map.insert("token_counts".to_owned(), json!(token_counts));
+    header_map.insert("f32_count".to_owned(), json!(out_f32.len()));
+    if let Some(texts) = token_texts {
+        header_map.insert("token_ids".to_owned(), json!(all_token_ids));
+        header_map.insert("token_texts".to_owned(), json!(texts));
+    }
+    let header_json = Value::Object(header_map);
     match build_framed_binary(&header_json, &[&payload]) {
         Ok(resp) => resp,
         Err(err) => map_overlay_error(err),
@@ -2675,7 +2884,49 @@ async fn post_patchscope(State(state): State<Arc<HttpState>>, body: Bytes) -> Re
     };
 
     let probe_lock = Arc::clone(&state.observatory.probe_mu).lock_owned().await;
-    let reset_guard = ProbeResetGuard::new(Arc::clone(&runtime), false, true, probe_lock);
+    // When live dynamic steering is non-empty and `suppress_steering` is requested, also zero
+    // `obs_steer_*` under an exclusive steering fence so decode steps `1..max_tokens-1` stay
+    // steering-free without disturbing concurrent production traffic.
+    let (mut reset_guard, exclusive_steer_pair) =
+        if req.suppress_steering && state.overlays.has_active_steering() {
+            let steer_lock = Arc::clone(state.overlays.mutation_lock()).lock_owned().await;
+            if state.overlays.has_active_steering() {
+                let base_spec = state.overlays.snapshot_steering();
+                let base_uploads = match state.overlays.pack_steering_spec_uploads(base_spec) {
+                    Ok(u) => u,
+                    Err(err) => return map_overlay_error(err),
+                };
+                let zero_uploads = match state
+                    .overlays
+                    .pack_steering_spec_uploads(SteeringRequest::default())
+                {
+                    Ok(u) => u,
+                    Err(err) => return map_overlay_error(err),
+                };
+                (
+                    ProbeResetGuard::with_exclusive_steering(
+                        Arc::clone(&runtime),
+                        false,
+                        true,
+                        None,
+                        probe_lock,
+                        steer_lock,
+                    ),
+                    Some((zero_uploads, base_uploads)),
+                )
+            } else {
+                drop(steer_lock);
+                (
+                    ProbeResetGuard::new(Arc::clone(&runtime), false, true, probe_lock),
+                    None,
+                )
+            }
+        } else {
+            (
+                ProbeResetGuard::new(Arc::clone(&runtime), false, true, probe_lock),
+                None,
+            )
+        };
 
     let patch_meta = [
         req.inject_layer as i32,
@@ -2720,9 +2971,34 @@ async fn post_patchscope(State(state): State<Arc<HttpState>>, body: Bytes) -> Re
         return map_overlay_error(err);
     }
 
-    let stop_sequences: Vec<Vec<u32>> = req.stop_ids.into_iter().map(|id| vec![id]).collect();
+    let exclusive_steering_active = if let Some((zero_uploads, base_uploads)) = exclusive_steer_pair
+    {
+        reset_guard.arm_exclusive_steering_restore(base_uploads);
+        let rt_steer = Arc::clone(&runtime);
+        if let Err(err) =
+            tokio::task::spawn_blocking(move || rt_steer.arm_exclusive_steering(zero_uploads))
+                .await
+                .map_err(|e| Error::from(format!("patchscope steering suppress failed: {e}")))
+                .and_then(|r| r)
+        {
+            let _ = reset_guard.reset_now().await;
+            return map_overlay_error(err);
+        }
+        true
+    } else {
+        false
+    };
+
+    let (think_start_id, _) = resolve_think_token_ids(&state.frontend, model_cfg);
+    let mut stop_ids = req.stop_ids;
+    if let Some(tid) = think_start_id
+        && !stop_ids.contains(&tid)
+    {
+        stop_ids.push(tid);
+    }
+    let stop_sequences: Vec<Vec<u32>> = stop_ids.into_iter().map(|id| vec![id]).collect();
     let salt = state.observatory.next_ephemeral_salt(state.run, "patchscope");
-    let prompt = build_observatory_prompt(
+    let mut prompt = build_observatory_prompt(
         tokens,
         core_params,
         overlay_digest,
@@ -2740,19 +3016,30 @@ async fn post_patchscope(State(state): State<Arc<HttpState>>, body: Bytes) -> Re
         Vec::new(),
         None,
     );
+    prompt.observatory_flags.exclusive_steering = exclusive_steering_active;
     let gen_res = run_prompt_to_completion(&runtime, prompt).await;
     if let Err(err) = reset_guard.reset_now().await {
         return map_overlay_error(err);
     }
-    let (token_ids, _, _, _) = match gen_res {
+    let (mut token_ids, _, _, _) = match gen_res {
         Ok(res) => res,
         Err(err) => return map_overlay_error(err),
     };
+    while token_ids
+        .last()
+        .is_some_and(|id| model_cfg.eos_token_ids.contains(id))
+    {
+        token_ids.pop();
+    }
 
     let frontend = Arc::clone(&state.frontend);
     let ids_for_decode = token_ids.clone();
-    let text = match tokio::task::spawn_blocking(move || frontend.decode(&ids_for_decode, false))
-        .await
+    let text = match tokio::task::spawn_blocking(move || {
+        frontend
+            .decode(&ids_for_decode, true)
+            .map(|t| t.trim_start_matches('\n').to_owned())
+    })
+    .await
     {
         Ok(Ok(t)) => t,
         Ok(Err(err)) => return map_overlay_error(err),
@@ -2922,7 +3209,7 @@ async fn post_decisions(State(state): State<Arc<HttpState>>, body: Bytes) -> Res
                 Vec::new(),
                 false,
                 Vec::new(),
-                vec![req.prefix_ids.len()],
+                Vec::new(),
                 None,
             );
             if let Ok(mut anchor_gen) = runtime.prefill_anchor(anchor_prompt) {
@@ -3442,12 +3729,12 @@ fn split_reasoning_and_text(
     let reasoning = if reasoning_ids.is_empty() {
         String::new()
     } else {
-        frontend.decode(&reasoning_ids, false)?
+        frontend.decode(&reasoning_ids, true)?
     };
     let text = if text_ids.is_empty() {
         String::new()
     } else {
-        frontend.decode(&text_ids, false)?
+        frontend.decode(&text_ids, true)?
     };
     Ok((reasoning, text))
 }
@@ -3528,32 +3815,69 @@ async fn post_branch_steer(State(state): State<Arc<HttpState>>, body: Bytes) -> 
         Ok(s) => s,
         Err(err) => return map_overlay_error(err),
     };
-
-    let restore_guard = SteeringRestoreGuard {
-        state: Arc::clone(&state),
-        runtime: Arc::clone(&runtime),
-        base_spec: base_spec.clone(),
-        armed: true,
-        probe_lock: Some(probe_lock),
-        steer_lock: Some(steer_lock),
+    let base_uploads = match state.overlays.pack_steering_spec_uploads(base_spec) {
+        Ok(u) => u,
+        Err(err) => return map_overlay_error(err),
+    };
+    let branch_uploads = match state.overlays.pack_steering_spec_uploads(branch_spec) {
+        Ok(u) => u,
+        Err(err) => return map_overlay_error(err),
     };
 
-    // Upload base + temporary pins.
-    {
-        let st_apply = Arc::clone(&state);
-        let rt_apply = Arc::clone(&runtime);
-        if let Err(err) = tokio::task::spawn_blocking(move || {
-            st_apply
-                .overlays
-                .apply_steering_spec(branch_spec, &|uploads| rt_apply.upload_rank_buffers(uploads))
-                .map(|_| ())
-        })
-        .await
-        .map_err(|e| Error::from(format!("branch_steer apply task failed: {e}")))
-        .and_then(|r| r)
-        {
-            let _ = restore_guard.restore_now().await;
-            return map_overlay_error(err);
+    let (core_params, overlay_digest, overlay_lease) = match resolve_obs_core_parameters(
+        &state,
+        model_cfg,
+        req.lora_slot,
+        req.lora_scale,
+    ) {
+        Ok(b) => b,
+        Err(err) => return map_overlay_error(err),
+    };
+
+    let branch_pos = req.prefix_ids.len();
+    let branch_salt = state.observatory.next_ephemeral_salt(state.run, "branch");
+
+    // Step 1 (causal prefix anchor under `base_spec`): anchor `[0..N-1]` before arming temporary
+    // branch pins so prefix tokens `[0..N-2]` are never perturbed by `branch_spec`, and `p1`
+    // prefills only the final token `N-1` (always non-row-sharded).
+    if branch_pos > 1 {
+        let mut anchor_prompt = build_observatory_prompt(
+            req.prefix_ids[..branch_pos - 1].to_vec(),
+            core_params.clone(),
+            overlay_digest,
+            overlay_lease.clone(),
+            greedy_sampling(model_cfg),
+            0,
+            false,
+            false,
+            PrefixCacheWritePolicy::Default,
+            Some(branch_salt.clone()),
+            true,
+            Vec::new(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        anchor_prompt.observatory_flags = ObservatoryPromptFlags {
+            disable_speculation: false,
+            exclusive_steering: false,
+            suppress_tap_hub_prefill: true,
+            suppress_tap_hub_idle: true,
+            capture_prompt_endpoint: true,
+        };
+        let mut anchor_gen = match runtime.prefill_anchor(anchor_prompt) {
+            Ok(g) => g,
+            Err(err) => return map_overlay_error(err),
+        };
+        while let Some(ev) = anchor_gen.events.recv().await {
+            match ev {
+                GenerationEvent::Finished { .. } => break,
+                GenerationEvent::AdmissionRejected(err) | GenerationEvent::Error(err) => {
+                    return map_overlay_error(err);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -3565,10 +3889,7 @@ async fn post_branch_steer(State(state): State<Arc<HttpState>>, body: Bytes) -> 
             .await
         {
             Ok(sub) => Some(sub),
-            Err(err) => {
-                let _ = restore_guard.restore_now().await;
-                return map_overlay_error(err);
-            }
+            Err(err) => return map_overlay_error(err),
         }
     } else {
         None
@@ -3576,26 +3897,42 @@ async fn post_branch_steer(State(state): State<Arc<HttpState>>, body: Bytes) -> 
     let recorder: Option<Arc<Mutex<Vec<u8>>>> =
         req.capture_taps.then(|| Arc::new(Mutex::new(Vec::new())));
 
-    let (core_params, overlay_digest, overlay_lease) = match resolve_obs_core_parameters(
-        &state,
-        model_cfg,
-        req.lora_slot,
-        req.lora_scale,
-    ) {
-        Ok(b) => b,
-        Err(err) => {
+    // Step 2: arm exclusive steering directly on `obs_steer_*` without mutating
+    // `OverlayManager.live.dynamic_steering_digest`.
+    let restore_guard = ProbeResetGuard::with_exclusive_steering(
+        Arc::clone(&runtime),
+        false,
+        false,
+        Some(base_uploads),
+        probe_lock,
+        steer_lock,
+    );
+    {
+        let rt_apply = Arc::clone(&runtime);
+        if let Err(err) =
+            tokio::task::spawn_blocking(move || rt_apply.arm_exclusive_steering(branch_uploads))
+                .await
+                .map_err(|e| Error::from(format!("branch_steer arm task failed: {e}")))
+                .and_then(|r| r)
+        {
             drop(tap_sub);
-            let _ = restore_guard.restore_now().await;
+            let _ = restore_guard.reset_now().await;
             return map_overlay_error(err);
         }
-    };
+    }
 
-    let branch_pos = req.prefix_ids.len();
-    let generated_tokens: Vec<u32> = if req.mode == "impulse" {
-        let salt1 = state
-            .observatory
-            .next_ephemeral_salt(state.run, "branch-imp1");
-        let p1 = build_observatory_prompt(
+    let mut generated_tokens: Vec<u32> = if req.mode == "impulse" {
+        let p1_boundaries = if branch_pos > 1 {
+            vec![branch_pos - 1]
+        } else {
+            Vec::new()
+        };
+        let p2_boundaries = if branch_pos > 1 {
+            vec![branch_pos - 1, branch_pos]
+        } else {
+            vec![branch_pos]
+        };
+        let mut p1 = build_observatory_prompt(
             req.prefix_ids.clone(),
             core_params.clone(),
             overlay_digest,
@@ -3604,25 +3941,32 @@ async fn post_branch_steer(State(state): State<Arc<HttpState>>, body: Bytes) -> 
             1,
             false,
             false,
-            PrefixCacheWritePolicy::NoStore,
-            Some(salt1),
+            PrefixCacheWritePolicy::Default,
+            Some(branch_salt.clone()),
             false,
             Vec::new(),
             false,
             Vec::new(),
-            Vec::new(),
+            p1_boundaries,
             recorder.clone(),
         );
+        p1.observatory_flags = ObservatoryPromptFlags {
+            disable_speculation: req.capture_taps,
+            exclusive_steering: true,
+            suppress_tap_hub_prefill: true,
+            suppress_tap_hub_idle: req.max_tokens > 1,
+            capture_prompt_endpoint: true,
+        };
         let first_tokens = match run_prompt_to_completion(&runtime, p1).await {
             Ok((toks, _, _, _)) => toks,
             Err(err) => {
                 drop(tap_sub);
-                let _ = restore_guard.restore_now().await;
+                let _ = restore_guard.reset_now().await;
                 return map_overlay_error(err);
             }
         };
-        // Restore base steering immediately before decoding remaining tokens.
-        if let Err(err) = restore_guard.restore_now().await {
+        // Disarm exclusive steering and restore base `obs_steer_*` before decoding remaining tokens.
+        if let Err(err) = restore_guard.reset_now().await {
             drop(tap_sub);
             return map_overlay_error(err);
         }
@@ -3632,41 +3976,33 @@ async fn post_branch_steer(State(state): State<Arc<HttpState>>, body: Bytes) -> 
         if first_tokens.is_empty() || hit_eos || req.max_tokens <= 1 {
             first_tokens
         } else {
-            let (_, base_digest, base_lease) = match resolve_obs_core_parameters(
-                &state,
-                model_cfg,
-                req.lora_slot,
-                req.lora_scale,
-            ) {
-                Ok(b) => b,
-                Err(err) => {
-                    drop(tap_sub);
-                    return map_overlay_error(err);
-                }
-            };
             let mut cont_ids = req.prefix_ids.clone();
             cont_ids.extend_from_slice(&first_tokens);
-            let salt2 = state
-                .observatory
-                .next_ephemeral_salt(state.run, "branch-imp2");
-            let p2 = build_observatory_prompt(
+            let mut p2 = build_observatory_prompt(
                 cont_ids,
                 core_params,
-                base_digest,
-                base_lease,
+                overlay_digest,
+                overlay_lease,
                 sampling,
                 req.max_tokens - 1,
                 false,
                 false,
                 PrefixCacheWritePolicy::NoStore,
-                Some(salt2),
+                Some(branch_salt),
                 false,
                 Vec::new(),
                 false,
                 Vec::new(),
-                Vec::new(),
+                p2_boundaries,
                 recorder.clone(),
             );
+            p2.observatory_flags = ObservatoryPromptFlags {
+                disable_speculation: req.capture_taps,
+                exclusive_steering: false,
+                suppress_tap_hub_prefill: true,
+                suppress_tap_hub_idle: false,
+                capture_prompt_endpoint: false,
+            };
             match run_prompt_to_completion(&runtime, p2).await {
                 Ok((mut rest, _, _, _)) => {
                     let mut all = first_tokens;
@@ -3680,8 +4016,12 @@ async fn post_branch_steer(State(state): State<Arc<HttpState>>, body: Bytes) -> 
             }
         }
     } else {
-        let salt = state.observatory.next_ephemeral_salt(state.run, "branch");
-        let p = build_observatory_prompt(
+        let boundaries = if branch_pos > 1 {
+            vec![branch_pos - 1]
+        } else {
+            Vec::new()
+        };
+        let mut p = build_observatory_prompt(
             req.prefix_ids.clone(),
             core_params,
             overlay_digest,
@@ -3691,16 +4031,23 @@ async fn post_branch_steer(State(state): State<Arc<HttpState>>, body: Bytes) -> 
             false,
             false,
             PrefixCacheWritePolicy::NoStore,
-            Some(salt),
+            Some(branch_salt),
             false,
             Vec::new(),
             false,
             Vec::new(),
-            Vec::new(),
+            boundaries,
             recorder.clone(),
         );
+        p.observatory_flags = ObservatoryPromptFlags {
+            disable_speculation: req.capture_taps,
+            exclusive_steering: true,
+            suppress_tap_hub_prefill: true,
+            suppress_tap_hub_idle: false,
+            capture_prompt_endpoint: false,
+        };
         let res = run_prompt_to_completion(&runtime, p).await;
-        if let Err(err) = restore_guard.restore_now().await {
+        if let Err(err) = restore_guard.reset_now().await {
             drop(tap_sub);
             return map_overlay_error(err);
         }
@@ -3713,6 +4060,13 @@ async fn post_branch_steer(State(state): State<Arc<HttpState>>, body: Bytes) -> 
         }
     };
     drop(tap_sub);
+
+    while generated_tokens
+        .last()
+        .is_some_and(|id| model_cfg.eos_token_ids.contains(id))
+    {
+        generated_tokens.pop();
+    }
 
     let (think_start, think_end) = resolve_think_token_ids(&state.frontend, model_cfg);
     let start_in_thinking = compute_in_thinking(&req.prefix_ids, think_start, think_end);
@@ -3739,8 +4093,13 @@ async fn post_branch_steer(State(state): State<Arc<HttpState>>, body: Bytes) -> 
         }
     };
 
+    let row_bytes = geom.tap.as_ref().map_or(0, TapBufferGeometry::row_bytes);
     let taps_b64 = recorder.map(|rec| {
-        let bytes = rec.lock().unwrap_or_else(|e| e.into_inner());
+        let mut bytes = rec.lock().unwrap_or_else(|e| e.into_inner());
+        let expected_len = generated_tokens.len().saturating_mul(row_bytes);
+        if bytes.len() > expected_len {
+            bytes.truncate(expected_len);
+        }
         base64::engine::general_purpose::STANDARD.encode(&*bytes)
     });
     let num_taps = geom.tap.as_ref().map_or(0, |t| t.num_taps);
@@ -4056,12 +4415,22 @@ mod tests {
         assert_eq!(i32::from_le_bytes(framed_tok[32..36].try_into().unwrap()), 20);
     }
 
+    #[derive(Clone, Debug)]
+    struct MockStepObs {
+        kind: GraphKind,
+        q_len: usize,
+        steer_flags: [i32; 2],
+        steer_add_mask: Vec<i32>,
+        restore_consumed: Vec<i64>,
+    }
+
     #[derive(Default)]
     struct MockObsTelemetry {
         rank0_store: HashMap<String, Vec<u8>>,
         upload_history: Vec<Vec<Vec<OwnedUpload>>>,
         read_counts: HashMap<String, usize>,
         submit_log: Vec<(GraphKind, bool)>,
+        step_observations: Vec<MockStepObs>,
         proj_chunks_executed: usize,
         fail_proj_on_chunk: Option<usize>,
         scored_prefills_seen: usize,
@@ -4070,6 +4439,12 @@ mod tests {
         last_patch_meta_armed: Option<[i32; 5]>,
         /// Optional scripted decode token sequence (terminated by EOS = 2).
         decode_script: Vec<i64>,
+        /// Optional cap on emitted tokens per Speculative step (for testing partial draft acceptance).
+        speculative_emit_cap: Option<usize>,
+        /// Simulate row-sharded prefill that skips writing `obs_tap_written_seq` on Prefill graphs.
+        skip_tap_write_on_prefill: bool,
+        /// Deterministically engage `hold_all` right after a completion emits this token ID.
+        pause_after_token: Option<i64>,
     }
 
     struct MockObservatoryExecutor {
@@ -4084,6 +4459,7 @@ mod tests {
         slot_consumed: Vec<i64>,
         slot_generated: Vec<i64>,
         hold_scored: Arc<AtomicBool>,
+        hold_all: Arc<AtomicBool>,
         telemetry: Arc<Mutex<MockObsTelemetry>>,
     }
 
@@ -4156,6 +4532,13 @@ mod tests {
             let kind = self.manifest.graphs[graph].kind;
             let mut tel = self.telemetry.lock().unwrap();
             tel.submit_log.push((kind, blocks_following));
+            let obs_steer_flags = [
+                Self::read_i32_store(&tel.rank0_store, "obs_steer_flags", 0),
+                Self::read_i32_store(&tel.rank0_store, "obs_steer_flags", 1),
+            ];
+            let obs_steer_add_mask: Vec<i32> = (0..self.num_layers)
+                .map(|l| Self::read_i32_store(&tel.rank0_store, "obs_steer_add_mask", l))
+                .collect();
 
             // Observatory Resume projection path (`obs_proj_enable == 1` + `live_rows == [0]`).
             if kind == GraphKind::Resume
@@ -4238,6 +4621,17 @@ mod tests {
             let expected_consumed = find_i64s("state_expected_consumed");
             let lp_req = find_i32s("logprob_requested");
             let lp_counts = find_i32s("logprob_token_id_counts");
+            tel.step_observations.push(MockStepObs {
+                kind,
+                q_len: query_lengths.first().copied().unwrap_or(0).max(0) as usize,
+                steer_flags: obs_steer_flags,
+                steer_add_mask: obs_steer_add_mask,
+                restore_consumed: if kind == GraphKind::Restore {
+                    expected_consumed.clone()
+                } else {
+                    Vec::new()
+                },
+            });
             let slots = self.manifest.request_capacity();
             let mut records = vec![CompletionRecord::default(); slots];
             let mut comp_logprobs: Option<Vec<Vec<Option<TokenLogprobs>>>> = None;
@@ -4251,6 +4645,7 @@ mod tests {
                 let s = slot_i32 as usize;
                 let generation = row_gens.get(row_idx).copied().unwrap_or(0);
                 let mut token_id = -1_i64;
+                let mut token_vector: Option<crate::execution::TokenVector> = None;
                 match kind {
                     GraphKind::Init => {
                         self.slot_consumed[s] = 0;
@@ -4288,6 +4683,40 @@ mod tests {
                         }
                         active_rows.push((row_idx, s, 1));
                     }
+                    GraphKind::Speculative => {
+                        let q = query_lengths.get(row_idx).copied().unwrap_or(1).max(1) as usize;
+                        if sample_enabled.get(row_idx).copied().unwrap_or(0) != 0 {
+                            let emit_cap = tel.speculative_emit_cap.unwrap_or(q).min(q).max(1);
+                            let mut emitted = Vec::with_capacity(emit_cap);
+                            for _ in 0..emit_cap {
+                                let step_idx = self.slot_generated[s] as usize;
+                                let tok = tel.decode_script.get(step_idx).copied().unwrap_or(2);
+                                self.slot_generated[s] += 1;
+                                self.slot_consumed[s] += 1;
+                                emitted.push(tok);
+                                if tok == 2 {
+                                    break;
+                                }
+                            }
+                            token_id = *emitted.last().unwrap();
+                            let mut padded = vec![-1_i64; 16];
+                            for (i, &t) in emitted.iter().enumerate() {
+                                padded[i] = t;
+                            }
+                            token_vector = Some(crate::execution::TokenVector {
+                                emitted_count: emitted.len() as i64,
+                                offered_drafts: (q.saturating_sub(1)) as i64,
+                                accepted_drafts: (emitted.len().saturating_sub(1)) as i64,
+                                draft_cache_consumed: self.slot_consumed[s].saturating_sub(1).max(0),
+                                verification_width: self.manifest.graphs[graph].token_capacity as i64,
+                                tokens: padded,
+                                ..crate::execution::TokenVector::default()
+                            });
+                        } else {
+                            self.slot_consumed[s] += 1;
+                        }
+                        active_rows.push((row_idx, s, q));
+                    }
                     _ => {}
                 }
                 if token_id >= 0 && lp_req.get(s).copied().unwrap_or(0) != 0 {
@@ -4324,7 +4753,7 @@ mod tests {
                     status: if token_id == 2 { 2 } else { 1 },
                     error_code: 0,
                     reserved: 0,
-                    vector: None,
+                    vector: token_vector,
                 };
             }
 
@@ -4439,6 +4868,7 @@ mod tests {
             }
 
             // Live tap capture when `obs_tap_enable == 1` on text forward graphs.
+            let skip_prefill_tap = tel.skip_tap_write_on_prefill && kind.is_prefill();
             if matches!(
                 kind,
                 GraphKind::Prefill
@@ -4447,7 +4877,8 @@ mod tests {
                     | GraphKind::Decode
                     | GraphKind::Speculative
                     | GraphKind::Mixed
-            ) && Self::read_i32_store(&tel.rank0_store, "obs_tap_enable", 0) != 0
+            ) && !skip_prefill_tap
+                && Self::read_i32_store(&tel.rank0_store, "obs_tap_enable", 0) != 0
             {
                 tel.rank0_store.insert(
                     "obs_tap_written_seq".to_owned(),
@@ -4484,13 +4915,26 @@ mod tests {
             Ok(Some(fence))
         }
         fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            if self.hold_all.load(Ordering::Acquire) {
+                return Ok(None);
+            }
             if let Some(front) = self.outstanding.front()
                 && self.manifest.graphs[front.graph_index].kind == GraphKind::ScoredPrefill
                 && self.hold_scored.load(Ordering::Acquire)
             {
                 return Ok(None);
             }
-            Ok(self.outstanding.pop_front())
+            let comp = self.outstanding.pop_front();
+            if let Some(ref c) = comp {
+                let mut tel = self.telemetry.lock().unwrap();
+                if let Some(target_tok) = tel.pause_after_token
+                    && c.records.iter().any(|r| r.token_id == target_tok)
+                {
+                    tel.pause_after_token = None;
+                    self.hold_all.store(true, Ordering::Release);
+                }
+            }
+            Ok(comp)
         }
         fn park(&self) -> bool {
             std::thread::sleep(Duration::from_millis(1));
@@ -4575,6 +5019,23 @@ mod tests {
         Arc<Mutex<MockObsTelemetry>>,
         Arc<AtomicBool>,
     ) {
+        let (state, runtime, telemetry, hold_scored, _hold_all) =
+            test_observatory_fixture_ext(world_size, with_obs_buffers, with_lp_token_ids, None);
+        (state, runtime, telemetry, hold_scored)
+    }
+
+    fn test_observatory_fixture_ext(
+        world_size: usize,
+        with_obs_buffers: bool,
+        with_lp_token_ids: bool,
+        spec_width: Option<usize>,
+    ) -> (
+        Arc<HttpState>,
+        Arc<ModelRuntime>,
+        Arc<Mutex<MockObsTelemetry>>,
+        Arc<AtomicBool>,
+        Arc<AtomicBool>,
+    ) {
         use crate::execution::{
             InputBinding, LOGPROB_FIELDS, MAX_LOGPROB_TOKEN_IDS, MAX_TOP_LOGPROBS, PROMPT_FIELDS,
         };
@@ -4619,17 +5080,40 @@ mod tests {
             sampling_ranges: Default::default(),
             sampling_defaults: SamplingParameters::default(),
             max_new_tokens: 64,
-            speculative_widths: vec![],
-            speculative_fixed_width: None,
+            speculative_widths: match spec_width {
+                Some(w) => vec![1, w],
+                None => vec![],
+            },
+            speculative_fixed_width: spec_width,
             speculative_token_capacity: 64,
             decode_weight_bytes: 0,
             device_pages: None,
         };
-        // Drop Speculative graphs to keep deterministic single-token decode in tests.
-        config
-            .contract
-            .graphs
-            .retain(|g| g.kind != crate::model::contract::GraphOperation::Speculative);
+        if let Some(w) = spec_width {
+            // Speculative-only decode core: retain width 1 and width `w` Speculative graphs and
+            // drop plain Decode so both multi-token speculation and `disable_speculation` (width 1)
+            // are exercised through the real scheduler.
+            config.contract.graphs.retain(|g| {
+                if g.kind == crate::model::contract::GraphOperation::Decode {
+                    return false;
+                }
+                if g.kind == crate::model::contract::GraphOperation::Speculative {
+                    let parsed_w = g
+                        .graph
+                        .rsplit('-')
+                        .next()
+                        .and_then(|s| s.parse::<usize>().ok());
+                    return parsed_w == Some(1) || parsed_w == Some(w);
+                }
+                true
+            });
+        } else {
+            // Drop Speculative graphs to keep deterministic single-token decode in tests.
+            config
+                .contract
+                .graphs
+                .retain(|g| g.kind != crate::model::contract::GraphOperation::Speculative);
+        }
         // Add a batch-1 ScoredPrefill graph cloned from Prefill-1-1.
         let mut scored_graph = config
             .contract
@@ -4834,8 +5318,10 @@ mod tests {
         );
         let telemetry = Arc::new(Mutex::new(MockObsTelemetry::default()));
         let hold_scored = Arc::new(AtomicBool::new(false));
+        let hold_all = Arc::new(AtomicBool::new(false));
         let tel_clone = Arc::clone(&telemetry);
         let hold_clone = Arc::clone(&hold_scored);
+        let hold_all_clone = Arc::clone(&hold_all);
         let runtime = Arc::new(
             ModelRuntime::start_with_executor(
                 manifest.clone(),
@@ -4859,6 +5345,7 @@ mod tests {
                         slot_consumed: vec![0; cap],
                         slot_generated: vec![0; cap],
                         hold_scored: hold_clone,
+                        hold_all: hold_all_clone,
                         telemetry: tel_clone,
                     })
                 },
@@ -4931,7 +5418,7 @@ mod tests {
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
         });
-        (state, runtime, telemetry, hold_scored)
+        (state, runtime, telemetry, hold_scored, hold_all)
     }
 
     fn http_request_bytes(
@@ -5471,6 +5958,8 @@ mod tests {
         assert_eq!(info["probe_max_tokens"], 32);
         assert_eq!(info["logprob_token_id_capacity"], 128);
         assert_eq!(info["scored_prefill_enabled"], true);
+        assert_eq!(info["vision_enabled"], false);
+        assert_eq!(info["speculative_enabled"], false);
         assert_eq!(info["bos_id"], 1);
         assert_eq!(info["think_start_id"], 120);
         assert_eq!(info["think_end_id"], 121);
@@ -5701,7 +6190,8 @@ mod tests {
         .await;
         assert_eq!(status, 200);
         let ps: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(ps["token_ids"], json!([65, 66, 2]));
+        assert_eq!(ps["token_ids"], json!([65, 66]));
+        assert_eq!(ps["text"], "AB");
         {
             let tel = telemetry.lock().unwrap();
             let uploaded = tel.last_patch_vec_uploaded.as_ref().unwrap();
@@ -5826,14 +6316,14 @@ mod tests {
         assert_eq!(status, 200);
         let bs: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(bs["branch_pos"], 2);
-        assert_eq!(bs["token_ids"], json!([120, 65, 121, 66, 2]));
+        assert_eq!(bs["token_ids"], json!([120, 65, 121, 66]));
         assert_eq!(bs["reasoning"], "A");
-        assert!(bs["text"].as_str().unwrap().starts_with('B'));
+        assert_eq!(bs["text"], "B");
         let taps_b64 = bs["taps_b64"].as_str().unwrap();
         let taps_raw = base64::engine::general_purpose::STANDARD
             .decode(taps_b64)
             .unwrap();
-        assert_eq!(taps_raw.len(), 5 * 8 * 8 * 2);
+        assert_eq!(taps_raw.len(), 4 * 8 * 8 * 2);
         // Base steering must be restored to 0 on layer 1!
         assert_eq!(
             MockObservatoryExecutor::read_i32_store(
@@ -5953,5 +6443,839 @@ mod tests {
             );
         }
         server_task2.abort();
+    }
+
+    #[tokio::test]
+    async fn speculative_itok_precedes_itap_with_exact_positions_and_zero_reserved_accept_byte() {
+        let (state, runtime, telemetry, _hold_scored, _hold_all) =
+            test_observatory_fixture_ext(1, true, false, Some(4));
+        {
+            let mut tel = telemetry.lock().unwrap();
+            // Token 0 emitted on prefill (`65`); then speculative width-4 step emits 3 tokens
+            // (`66, 67, 68`), then EOS (`2`).
+            tel.decode_script = vec![65, 66, 67, 68, 2];
+            tel.speculative_emit_cap = Some(3);
+        }
+
+        let mut sub = state
+            .observatory
+            .tap_hub()
+            .subscribe(Arc::clone(&runtime))
+            .await
+            .unwrap();
+
+        let prompt = build_observatory_prompt(
+            vec![1, 70, 71],
+            Default::default(),
+            OverlayDigest::default(),
+            None,
+            greedy_sampling(runtime.config()),
+            6,
+            false,
+            false,
+            PrefixCacheWritePolicy::NoStore,
+            None,
+            false,
+            Vec::new(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        let (toks, _, _, _) = run_prompt_to_completion(&runtime, prompt).await.unwrap();
+        assert_eq!(toks, vec![65, 66, 67, 68, 2]);
+
+        // Collect all framed packets until TapPhase::Idle.
+        #[derive(Debug)]
+        enum Ev {
+            Itok { phase: u16, num_tokens: u16, pos: i32, ids: Vec<i32> },
+            Itap {
+                phase: u16,
+                token_id: i32,
+                pos: i32,
+                spec_accepted: u16,
+                spec_width: u16,
+                reserved: u32,
+            },
+        }
+        let mut events = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let Ok(Ok(frame)) = tokio::time::timeout(Duration::from_millis(200), sub.recv()).await
+            else {
+                break;
+            };
+            let flen = u32::from_le_bytes(frame[0..4].try_into().unwrap()) as usize;
+            let pkt = &frame[4..4 + flen];
+            if &pkt[0..4] == b"ITOK" {
+                let phase = u16::from_le_bytes(pkt[6..8].try_into().unwrap());
+                let num_tokens = u16::from_le_bytes(pkt[8..10].try_into().unwrap());
+                let pos = i32::from_le_bytes(pkt[12..16].try_into().unwrap());
+                let ids: Vec<i32> = pkt[TAP_TOKEN_HEADER_V1_BYTES..]
+                    .chunks_exact(4)
+                    .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+                events.push(Ev::Itok {
+                    phase,
+                    num_tokens,
+                    pos,
+                    ids,
+                });
+            } else if &pkt[0..4] == b"ITAP" {
+                let phase = u16::from_le_bytes(pkt[6..8].try_into().unwrap());
+                let token_id = i32::from_le_bytes(pkt[16..20].try_into().unwrap());
+                let pos = i32::from_le_bytes(pkt[20..24].try_into().unwrap());
+                let spec_accepted = u16::from_le_bytes(pkt[24..26].try_into().unwrap());
+                let spec_width = u16::from_le_bytes(pkt[26..28].try_into().unwrap());
+                let reserved = u32::from_le_bytes(pkt[28..32].try_into().unwrap());
+                let is_idle = phase == TapPhase::Idle as u16;
+                events.push(Ev::Itap {
+                    phase,
+                    token_id,
+                    pos,
+                    spec_accepted,
+                    spec_width,
+                    reserved,
+                });
+                if is_idle {
+                    break;
+                }
+            }
+        }
+        drop(sub);
+
+        // Locate the speculative 3-token Decode step (`ids == [66, 67, 68]`, start_pos = 4).
+        let itok_idx = events
+            .iter()
+            .position(|ev| {
+                matches!(
+                    ev,
+                    Ev::Itok { phase, num_tokens: 3, ids, .. }
+                        if *phase == TapPhase::Decode as u16 && ids == &[66, 67, 68]
+                )
+            })
+            .expect("expected 3-token speculative Decode ITOK");
+        let itap_idx = events
+            .iter()
+            .position(|ev| {
+                matches!(
+                    ev,
+                    Ev::Itap { phase, token_id: 66, .. } if *phase == TapPhase::Decode as u16
+                )
+            })
+            .expect("expected speculative Decode ITAP for first emitted token 66");
+        assert!(
+            itok_idx < itap_idx,
+            "Decode ITOK must be emitted BEFORE ITAP; events={events:?}"
+        );
+        match &events[itok_idx] {
+            Ev::Itok { pos, .. } => assert_eq!(*pos, 6, "ITOK.pos must equal start_pos + 2"),
+            _ => unreachable!(),
+        }
+        match &events[itap_idx] {
+            Ev::Itap {
+                pos,
+                spec_accepted,
+                spec_width,
+                reserved,
+                ..
+            } => {
+                assert_eq!(*pos, 4, "ITAP.pos must equal start_pos");
+                assert_eq!(*spec_accepted, 2, "3 emitted tokens => 2 accepted drafts");
+                assert_eq!(*spec_width, 3, "lane.tokens=4 => spec_width=3 drafts");
+                assert_eq!(
+                    (*reserved >> 16) & 0xFF,
+                    0,
+                    "reserved bits 16..23 must stay 0 (not acceptance pct)"
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[tokio::test]
+    async fn branch_steer_causal_prefix_impulse_kv_concurrent_user_isolation_and_tap_alignment() {
+        // Use a speculative-only width-4 core to simultaneously verify `disable_speculation`
+        // keeps `taps_b64` 1:1 aligned with emitted tokens!
+        let (state, runtime, telemetry, _hold_scored, _hold_all) =
+            test_observatory_fixture_ext(1, true, false, Some(4));
+
+        // Mount both overlays admin routes (/admin/steering) and observatory admin routes.
+        let app = super::super::overlays::admin_router(state.clone()).merge(admin_router(state.clone()));
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let listener = crate::server::listener::HttpListener::with_limits(tcp, false, 32);
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<crate::server::listener::PeerAddr>(),
+            )
+            .await;
+        });
+
+        // Verify /info reflects speculative_enabled=true on speculative core.
+        let (status, _, body) = http_req(addr, "GET", "/admin/observatory/info", None, &[]).await;
+        assert_eq!(status, 200);
+        let info: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(info["speculative_enabled"], true);
+
+        // Configure live base steering on layer 0 via POST /admin/steering.
+        let base_steer = serde_json::to_vec(&json!({
+            "additives": [{
+                "layer": 0,
+                "mode": "plain",
+                "vector": [0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                "scale": 1.0
+            }]
+        }))
+        .unwrap();
+        let (status, _, _) = http_req(
+            addr,
+            "POST",
+            "/admin/steering",
+            Some("application/json"),
+            &base_steer,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let base_digest_before = state
+            .overlays
+            .acquire_request_binding(runtime.config(), &CoreParameters::new())
+            .unwrap()
+            .0;
+        assert!(base_digest_before.dynamic_steering_digest.is_some());
+
+        // Subscribe an external live TapHub listener to verify branch_steer suppresses Prefill
+        // and mid-impulse Idle frames while still emitting Decode taps.
+        let mut live_sub = state
+            .observatory
+            .tap_hub()
+            .subscribe(Arc::clone(&runtime))
+            .await
+            .unwrap();
+
+        {
+            let mut tel = telemetry.lock().unwrap();
+            tel.step_observations.clear();
+            tel.decode_script = vec![65, 66, 67, 2];
+        }
+
+        // Run an impulse branch_steer with 4-token prefix (`[1, 70, 71, 72]`, N=4) and pin on layer 1.
+        // Concurrently submit a normal user prompt during the call to verify user requests never
+        // see the branch pin and never observe a mutated `dynamic_steering_digest`.
+        let bs_req = serde_json::to_vec(&json!({
+            "prefix_ids": [1, 70, 71, 72],
+            "pins": [{
+                "kind": "additive",
+                "layer": 1,
+                "mode": "plain",
+                "vector": [0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                "scale": 1.0
+            }],
+            "mode": "impulse",
+            "max_tokens": 4,
+            "temperature": 0.0,
+            "capture_taps": true
+        }))
+        .unwrap();
+        let user_rt = Arc::clone(&runtime);
+        let user_prompt = build_observatory_prompt(
+            vec![1, 80, 81],
+            Default::default(),
+            base_digest_before,
+            None,
+            greedy_sampling(runtime.config()),
+            1,
+            false,
+            false,
+            PrefixCacheWritePolicy::NoStore,
+            None,
+            false,
+            Vec::new(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        let (branch_res, user_res) = tokio::join!(
+            http_req(
+                addr,
+                "POST",
+                "/admin/observatory/branch_steer",
+                Some("application/json"),
+                &bs_req
+            ),
+            run_prompt_to_completion(&user_rt, user_prompt)
+        );
+        let _ = user_res.unwrap();
+        let (status, _, body) = branch_res;
+        assert_eq!(status, 200);
+        let bs: Value = serde_json::from_slice(&body).unwrap();
+        // `p1` generates `65`; `p2` generates `65, 66, 67` (3 tokens, max_tokens=4 => 4 total tokens).
+        let tok_ids = bs["token_ids"].as_array().unwrap();
+        assert_eq!(tok_ids.len(), 4);
+        let taps_raw = base64::engine::general_purpose::STANDARD
+            .decode(bs["taps_b64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            taps_raw.len(),
+            tok_ids.len() * 8 * 8 * 2,
+            "capture_taps must stay 1:1 aligned with token_ids even on speculative core"
+        );
+
+        // Live OverlayManager dynamic_steering_digest MUST remain identical to base steering.
+        let base_digest_after = state
+            .overlays
+            .acquire_request_binding(runtime.config(), &CoreParameters::new())
+            .unwrap()
+            .0;
+        assert_eq!(base_digest_after, base_digest_before);
+
+        // Verify causal step trace:
+        // 1) Prefix anchor [0..3] (q_len=3) ran under base_spec (`add_mask[0]==1, add_mask[1]==0`).
+        // 2) `p1` restored 3 tokens, ran q_len=1 (token N-1) under branch_spec (`add_mask[1]==1`).
+        // 3) `p2` restored 4 tokens (reusing post-impulse KV at N=4!) and ran under base_spec (`add_mask[1]==0`).
+        // 4) NO multi-token request with q_len >= 2 ever ran under `add_mask[1]==1`!
+        {
+            let tel = telemetry.lock().unwrap();
+            assert!(
+                tel.step_observations.iter().any(|s| s.kind.is_prefill()
+                    && s.q_len == 3
+                    && s.steer_add_mask[0] == 1
+                    && s.steer_add_mask[1] == 0),
+                "prefix [0..N-1] must prefill under base_spec; steps={:?}",
+                tel.step_observations
+            );
+            assert!(
+                tel.step_observations
+                    .iter()
+                    .any(|s| s.kind == GraphKind::Restore && s.restore_consumed.contains(&3)),
+                "p1 must restore anchored [0..N-1] (3 tokens); steps={:?}",
+                tel.step_observations
+            );
+            assert!(
+                tel.step_observations.iter().any(|s| s.kind.is_prefill()
+                    && s.q_len == 1
+                    && s.steer_add_mask[0] == 1
+                    && s.steer_add_mask[1] == 1),
+                "p1 must run token N-1 (q_len=1) under branch_spec; steps={:?}",
+                tel.step_observations
+            );
+            assert!(
+                tel.step_observations
+                    .iter()
+                    .any(|s| s.kind == GraphKind::Restore && s.restore_consumed.contains(&4)),
+                "impulse p2 must restore post-impulse KV at N=4; steps={:?}",
+                tel.step_observations
+            );
+            assert!(
+                !tel.step_observations.iter().any(|s| s.kind.is_prefill()
+                    && s.q_len > 1
+                    && s.steer_add_mask[1] == 1),
+                "no multi-token prefill (including concurrent user requests) may run under branch_spec; steps={:?}",
+                tel.step_observations
+            );
+            assert_eq!(
+                MockObservatoryExecutor::read_i32_store(&tel.rank0_store, "obs_steer_add_mask", 0),
+                1,
+                "base layer-0 steering must remain intact"
+            );
+            assert_eq!(
+                MockObservatoryExecutor::read_i32_store(&tel.rank0_store, "obs_steer_add_mask", 1),
+                0,
+                "temporary layer-1 pin must be restored to 0"
+            );
+        }
+
+        // Verify live TapHub subscriber received NO Prefill packets for the branch and at most 1 Idle
+        // after branch completion (no mid-impulse Idle between p1 and p2).
+        let mut saw_decode_itap = false;
+        let mut idle_count = 0usize;
+        while let Ok(Ok(frame)) =
+            tokio::time::timeout(Duration::from_millis(50), live_sub.recv()).await
+        {
+            let flen = u32::from_le_bytes(frame[0..4].try_into().unwrap()) as usize;
+            let pkt = &frame[4..4 + flen];
+            let phase = u16::from_le_bytes(pkt[6..8].try_into().unwrap());
+            if &pkt[0..4] == b"ITAP" {
+                if phase == TapPhase::Decode as u16 {
+                    saw_decode_itap = true;
+                } else if phase == TapPhase::Idle as u16 {
+                    idle_count += 1;
+                }
+            }
+        }
+        assert!(saw_decode_itap);
+        assert!(
+            idle_count <= 2,
+            "branch_steer must not emit spurious mid-impulse Idle packets (saw {idle_count})"
+        );
+        drop(live_sub);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn patchscope_strips_eos_stops_on_think_and_suppresses_steering_across_all_decode_steps()
+    {
+        let (state, _runtime, telemetry, _hold_scored, _hold_all) =
+            test_observatory_fixture_ext(1, true, false, None);
+        let app =
+            super::super::overlays::admin_router(state.clone()).merge(admin_router(state.clone()));
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let listener = crate::server::listener::HttpListener::with_limits(tcp, false, 32);
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<crate::server::listener::PeerAddr>(),
+            )
+            .await;
+        });
+
+        // Arm live base dynamic steering on layer 0 + ablation.
+        let steer_body = serde_json::to_vec(&json!({
+            "additives": [{
+                "layer": 0,
+                "mode": "plain",
+                "vector": [0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                "scale": 1.0
+            }],
+            "ablations": [{
+                "direction": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                "layer_start": 0,
+                "layer_end": 1,
+                "stream_mask": 15,
+                "betas": [1.0, 1.0, 1.0, 1.0]
+            }]
+        }))
+        .unwrap();
+        let (status, _, _) = http_req(
+            addr,
+            "POST",
+            "/admin/steering",
+            Some("application/json"),
+            &steer_body,
+        )
+        .await;
+        assert_eq!(status, 200);
+
+        // 1) Multi-token patchscope with leading newline (10), "AB" (65, 66), and trailing EOS (2).
+        {
+            let mut tel = telemetry.lock().unwrap();
+            tel.step_observations.clear();
+            tel.decode_script = vec![10, 65, 66, 2];
+        }
+        let ps_req = serde_json::to_vec(&json!({
+            "prefix_ids": [1, 70],
+            "placeholder_id": 71,
+            "suffix_ids": [72],
+            "residual": [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0],
+            "inject_layer": 1,
+            "max_tokens": 6,
+            "suppress_steering": true
+        }))
+        .unwrap();
+        let (status, _, body) = http_req(
+            addr,
+            "POST",
+            "/admin/observatory/patchscope",
+            Some("application/json"),
+            &ps_req,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let ps: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(ps["token_ids"], json!([10, 65, 66]));
+        assert_eq!(ps["text"], "AB", "leading newline and trailing <eos> must be stripped");
+        {
+            let tel = telemetry.lock().unwrap();
+            let fwd_steps: Vec<&MockStepObs> = tel
+                .step_observations
+                .iter()
+                .filter(|s| matches!(s.kind, GraphKind::ScoredPrefill | GraphKind::Decode))
+                .collect();
+            assert!(
+                fwd_steps.len() >= 3,
+                "expected ScoredPrefill + multiple Decode steps; got {fwd_steps:?}"
+            );
+            for step in &fwd_steps {
+                assert_eq!(
+                    step.steer_flags, [0, 0],
+                    "obs_steer_flags must be [0, 0] across EVERY patchscope step ({step:?})"
+                );
+            }
+            // Base steering must be fully restored after patchscope finishes.
+            assert_eq!(
+                MockObservatoryExecutor::read_i32_store(&tel.rank0_store, "obs_steer_flags", 0),
+                1
+            );
+            assert_eq!(
+                MockObservatoryExecutor::read_i32_store(&tel.rank0_store, "obs_steer_flags", 1),
+                1
+            );
+            assert_eq!(
+                MockObservatoryExecutor::read_i32_store(&tel.rank0_store, "obs_steer_add_mask", 0),
+                1
+            );
+            assert_eq!(
+                MockObservatoryExecutor::read_i32_store(&tel.rank0_store, "obs_patch_enable", 0),
+                0
+            );
+        }
+
+        // 2) Patchscope automatically stops on `<think>` (token 120).
+        {
+            let mut tel = telemetry.lock().unwrap();
+            tel.decode_script = vec![65, 120, 66, 2];
+        }
+        let (status, _, body) = http_req(
+            addr,
+            "POST",
+            "/admin/observatory/patchscope",
+            Some("application/json"),
+            &ps_req,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let ps2: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(ps2["token_ids"], json!([65]));
+        assert_eq!(ps2["text"], "A");
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn tap_hub_subscribe_async_cancellation_rolls_back_gpu_enable_cleanly() {
+        let (state, runtime, telemetry, _hold_scored, hold_all) =
+            test_observatory_fixture_ext(1, true, false, None);
+
+        // Hold an in-flight frame so `set_tap_enable(true)` blocks in `drain_in_flight_frames`.
+        hold_all.store(true, Ordering::Release);
+        let inflight_prompt = build_observatory_prompt(
+            vec![1, 65, 66],
+            Default::default(),
+            OverlayDigest::default(),
+            None,
+            greedy_sampling(runtime.config()),
+            1,
+            false,
+            false,
+            PrefixCacheWritePolicy::NoStore,
+            None,
+            false,
+            Vec::new(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        let mut inflight_gen = runtime.generate(inflight_prompt).unwrap();
+        // Give the worker thread a moment to submit the held frame.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let hub = Arc::clone(state.observatory.tap_hub());
+        let rt_sub = Arc::clone(&runtime);
+        let sub_task = tokio::spawn(async move { hub.subscribe(rt_sub).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Abort the caller mid-await while `set_tap_enable(true)` is still waiting on the frame.
+        sub_task.abort();
+        let _ = sub_task.await;
+
+        // Release the held frame so the uncancellable subscribe task completes, drops the
+        // returned TapSubscription immediately, and rolls `obs_tap_enable` back to 0.
+        hold_all.store(false, Ordering::Release);
+        while let Some(ev) = inflight_gen.events.recv().await {
+            if matches!(ev, GenerationEvent::Finished { .. }) {
+                break;
+            }
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if state.observatory.tap_hub().subscriber_count() == 0
+                && !state.observatory.tap_hub().enabled_on_gpu()
+                && MockObservatoryExecutor::read_i32_store(
+                    &telemetry.lock().unwrap().rank0_store,
+                    "obs_tap_enable",
+                    0,
+                ) == 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(state.observatory.tap_hub().subscriber_count(), 0);
+        assert!(!state.observatory.tap_hub().enabled_on_gpu());
+        assert_eq!(
+            MockObservatoryExecutor::read_i32_store(
+                &telemetry.lock().unwrap().rank0_store,
+                "obs_tap_enable",
+                0
+            ),
+            0,
+            "aborted subscribe() must roll obs_tap_enable back to 0"
+        );
+    }
+
+    #[tokio::test]
+    async fn extract_multi_window_above_probe_max_tokens_and_token_major_all_tokens_layout() {
+        // Fixture has probe_max_tokens = 32, hidden_dim = 8, num_layers = 4.
+        // Build a 48-token prompt (`> 32`) to force 2 capture windows (`0..32`, `32..48`).
+        let (state, _runtime, _telemetry, _hold) = test_observatory_fixture(1, true, false);
+        let app = admin_router(state.clone());
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let listener = crate::server::listener::HttpListener::with_limits(tcp, false, 16);
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<crate::server::listener::PeerAddr>(),
+            )
+            .await;
+        });
+
+        let mut prompt48 = vec![1u32];
+        for i in 1..48u32 {
+            prompt48.push(65 + (i % 26));
+        }
+
+        // 1) pool = "last" MUST capture token 47 (not clamped token 31!).
+        let req_last = serde_json::to_vec(&json!({
+            "token_id_lists": [prompt48],
+            "layers": [1, 3],
+            "pool": "last",
+            "readout": "final",
+            "pos_start": 0
+        }))
+        .unwrap();
+        let (status, _, body) = http_req(
+            addr,
+            "POST",
+            "/admin/observatory/extract",
+            Some("application/json"),
+            &req_last,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let (hdr, floats) = parse_framed_binary(&body);
+        assert_eq!(hdr["token_counts"], json!([48]));
+        assert_eq!(floats.len(), 2 * 8);
+        // Mock layer 1 at pos=47, d=0: 1*0.25 + 47*0.5 = 23.75.
+        assert!((floats[0] - 23.75).abs() < 0.1, "got {}", floats[0]);
+        // Mock final (layer 3) at pos=47, d=0: 10.0 + 47*0.5 = 33.5.
+        assert!((floats[8] - 33.5).abs() < 0.2, "got {}", floats[8]);
+
+        // 2) pool = "mean_no_bos" MUST average exact positions 1..48 across both windows.
+        let req_mean = serde_json::to_vec(&json!({
+            "token_id_lists": [prompt48],
+            "layers": [1, 3],
+            "pool": "mean_no_bos",
+            "readout": "final",
+            "pos_start": 0
+        }))
+        .unwrap();
+        let (status, _, body) = http_req(
+            addr,
+            "POST",
+            "/admin/observatory/extract",
+            Some("application/json"),
+            &req_mean,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let (hdr, floats) = parse_framed_binary(&body);
+        assert_eq!(hdr["token_counts"], json!([48]));
+        assert_eq!(floats.len(), 2 * 8);
+        // Mean of positions 1..=47 is 24.0 -> layer 1 d=0 = 0.25 + 24.0*0.5 = 12.25; final d=0 = 22.0.
+        assert!((floats[0] - 12.25).abs() < 0.1, "got {}", floats[0]);
+        assert!((floats[8] - 22.0).abs() < 0.15, "got {}", floats[8]);
+
+        // 3) pool = "all_tokens" MUST emit exact token-major `[48, 2, 8]` + token_ids & token_texts.
+        let req_all = serde_json::to_vec(&json!({
+            "token_id_lists": [prompt48],
+            "layers": [1, 3],
+            "pool": "all_tokens",
+            "readout": "final",
+            "pos_start": 0
+        }))
+        .unwrap();
+        let (status, _, body) = http_req(
+            addr,
+            "POST",
+            "/admin/observatory/extract",
+            Some("application/json"),
+            &req_all,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let (hdr, floats) = parse_framed_binary(&body);
+        assert_eq!(hdr["token_counts"], json!([48]));
+        assert_eq!(hdr["token_ids"].as_array().unwrap().len(), 48);
+        assert_eq!(hdr["token_texts"].as_array().unwrap().len(), 48);
+        assert_eq!(floats.len(), 48 * 2 * 8);
+        // Check token-major indexing `[t, li, d]`:
+        // t=0, li=0 (layer 1), d=0 -> 0.25; t=0, li=1 (final), d=0 -> 10.0.
+        assert!((floats[0] - 0.25).abs() < 0.05);
+        assert!((floats[8] - 10.0).abs() < 0.05);
+        // t=47 (second window!), li=0 (layer 1), d=0 -> 23.75; t=47, li=1 (final), d=0 -> 33.5.
+        let t47_base = 47 * 2 * 8;
+        assert!((floats[t47_base] - 23.75).abs() < 0.1);
+        assert!((floats[t47_base + 8] - 33.5).abs() < 0.2);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn unconditional_in_thinking_mid_stream_subscribe_and_row_sharded_prefill_itok() {
+        let (state, runtime, telemetry, _hold_scored, hold_all) =
+            test_observatory_fixture_ext(1, true, false, None);
+
+        // Part A: Row-sharded prefill (no `obs_tap_written_seq` write on Prefill) MUST still emit
+        // Prefill ITOK without emitting a stale Prefill ITAP.
+        {
+            let mut tel = telemetry.lock().unwrap();
+            tel.skip_tap_write_on_prefill = true;
+            tel.decode_script = vec![65, 2];
+        }
+        let mut sub = state
+            .observatory
+            .tap_hub()
+            .subscribe(Arc::clone(&runtime))
+            .await
+            .unwrap();
+        let p_prefill = build_observatory_prompt(
+            vec![1, 70, 71, 72],
+            Default::default(),
+            OverlayDigest::default(),
+            None,
+            greedy_sampling(runtime.config()),
+            2,
+            false,
+            false,
+            PrefixCacheWritePolicy::NoStore,
+            None,
+            false,
+            Vec::new(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        let _ = run_prompt_to_completion(&runtime, p_prefill).await.unwrap();
+
+        let mut saw_prefill_itok = false;
+        let mut saw_prefill_itap = false;
+        let mut saw_decode_itap = false;
+        while let Ok(Ok(frame)) = tokio::time::timeout(Duration::from_millis(200), sub.recv()).await
+        {
+            let flen = u32::from_le_bytes(frame[0..4].try_into().unwrap()) as usize;
+            let pkt = &frame[4..4 + flen];
+            let phase = u16::from_le_bytes(pkt[6..8].try_into().unwrap());
+            if &pkt[0..4] == b"ITOK" && phase == TapPhase::Prefill as u16 {
+                saw_prefill_itok = true;
+            } else if &pkt[0..4] == b"ITAP" {
+                if phase == TapPhase::Prefill as u16 {
+                    saw_prefill_itap = true;
+                } else if phase == TapPhase::Decode as u16 {
+                    saw_decode_itap = true;
+                } else if phase == TapPhase::Idle as u16 {
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_prefill_itok,
+            "row-sharded prefill without obs_tap_written_seq must still emit ITOK"
+        );
+        assert!(
+            !saw_prefill_itap,
+            "row-sharded prefill without obs_tap_written_seq must NOT emit stale Prefill ITAP"
+        );
+        assert!(saw_decode_itap, "subsequent Decode step must emit ITAP");
+        drop(sub);
+
+        // Wait for subscriber drop cleanup to reset `obs_tap_enable = 0`.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.observatory.tap_hub().enabled_on_gpu() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!state.observatory.tap_hub().enabled_on_gpu());
+
+        // Part B: Mid-generation subscribe after `<think>` (120) was emitted while 0 subscribers
+        // were connected MUST immediately report `in_thinking == true` on the very next ITAP.
+        {
+            let mut tel = telemetry.lock().unwrap();
+            tel.skip_tap_write_on_prefill = false;
+            tel.pause_after_token = Some(120);
+            // Step 0 (prefill) emits `<think>` (120) while 0 subscribers are connected and
+            // deterministically engages `hold_all` before Step 1 completes.
+            tel.decode_script = vec![120, 65, 66, 67, 2];
+        }
+        let p_mid = build_observatory_prompt(
+            vec![1, 70],
+            Default::default(),
+            OverlayDigest::default(),
+            None,
+            greedy_sampling(runtime.config()),
+            5,
+            false,
+            false,
+            PrefixCacheWritePolicy::NoStore,
+            None,
+            false,
+            Vec::new(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        let mut stream_gen = runtime.generate(p_mid).unwrap();
+        // Wait for `<think>` (120) while 0 subscribers are connected (`hold_all` is already armed).
+        let first = stream_gen.events.recv().await.unwrap();
+        assert!(matches!(first, GenerationEvent::Token(120)));
+
+        // Subscribe mid-stream (release hold_all after a tiny delay so `set_tap_enable(true)`
+        // drains Step 1 and attaches before remaining decode tokens 66, 67, 2 execute).
+        let hold_rel = Arc::clone(&hold_all);
+        let rel_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            hold_rel.store(false, Ordering::Release);
+        });
+        let mut sub2 = state
+            .observatory
+            .tap_hub()
+            .subscribe(Arc::clone(&runtime))
+            .await
+            .unwrap();
+        let _ = rel_task.await;
+
+        while let Some(ev) = stream_gen.events.recv().await {
+            if matches!(ev, GenerationEvent::Finished { .. }) {
+                break;
+            }
+        }
+
+        let mut saw_thinking_on_decode = false;
+        while let Ok(Ok(frame)) =
+            tokio::time::timeout(Duration::from_millis(200), sub2.recv()).await
+        {
+            let flen = u32::from_le_bytes(frame[0..4].try_into().unwrap()) as usize;
+            let pkt = &frame[4..4 + flen];
+            if &pkt[0..4] == b"ITAP" {
+                let phase = u16::from_le_bytes(pkt[6..8].try_into().unwrap());
+                let reserved = u32::from_le_bytes(pkt[28..32].try_into().unwrap());
+                if phase == TapPhase::Decode as u16 && (reserved & 0x4000_0000) != 0 {
+                    saw_thinking_on_decode = true;
+                }
+                if phase == TapPhase::Idle as u16 {
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_thinking_on_decode,
+            "mid-stream TapHub subscriber must see in_thinking=true from unconditional tracking"
+        );
+        drop(sub2);
     }
 }

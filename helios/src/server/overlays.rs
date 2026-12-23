@@ -2169,6 +2169,36 @@ impl OverlayManager {
         &self.mutation_lock
     }
 
+    pub(super) fn has_active_steering(&self) -> bool {
+        self.live
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .dynamic_steering_digest
+            .is_some()
+    }
+
+    /// Validate and pack per-rank dynamic steering uploads without mutating the live
+    /// `dynamic_steering_digest` or `base_steering` state used by queued user requests.
+    pub(super) fn pack_steering_spec_uploads(
+        &self,
+        spec: SteeringRequest,
+    ) -> Result<Vec<Vec<OwnedUpload>>> {
+        let Some(geom) = self.geometry.steering.as_ref() else {
+            return Err(Error::admission(
+                AdmissionError::Feature,
+                "dynamic steering overlay buffers are not exported in this model core",
+            ));
+        };
+        let normalized = if spec.clear {
+            SteeringRequest::default()
+        } else {
+            spec
+        };
+        let (uploads, _, _) =
+            pack_steering_uploads(normalized, geom, self.geometry.world_size)?;
+        Ok(uploads)
+    }
+
     /// Pack and upload a dynamic steering specification across all ranks, updating live digest
     /// and stored base specification atomically. Caller must hold [`Self::mutation_lock`].
     pub(super) fn apply_steering_spec(
@@ -5874,6 +5904,7 @@ mod tests {
                 overlay_digest: OverlayDigest::default(),
                 overlay_lease: None,
                 observatory_probe: false,
+                observatory_flags: Default::default(),
                 tap_recorder: None,
             };
             let mut generation = runtime.generate(prompt).unwrap();

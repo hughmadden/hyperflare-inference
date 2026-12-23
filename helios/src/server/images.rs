@@ -4011,6 +4011,7 @@ mod tests {
             overlay_digest: Default::default(),
             overlay_lease: None,
             observatory_probe: false,
+            observatory_flags: Default::default(),
             tap_recorder: None,
         };
         let mut text_gens = runtime

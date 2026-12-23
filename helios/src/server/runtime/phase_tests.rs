@@ -251,6 +251,7 @@ impl Fixture {
             overlay_digest: Default::default(),
             overlay_lease: None,
             observatory_probe: false,
+            observatory_flags: Default::default(),
             tap_recorder: None,
         }
     }
@@ -15719,7 +15720,9 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
                 }
                 AdminCommand::SetTapEnable { reply, .. }
                 | AdminCommand::ArmObservatoryProbe { reply, .. }
-                | AdminCommand::DisarmObservatoryProbe { reply, .. } => {
+                | AdminCommand::DisarmObservatoryProbe { reply, .. }
+                | AdminCommand::ArmExclusiveSteering { reply, .. }
+                | AdminCommand::DisarmExclusiveSteering { reply, .. } => {
                     let _ = reply.send(Ok(()));
                 }
             }
@@ -16094,7 +16097,9 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
                 }
                 AdminCommand::SetTapEnable { reply, .. }
                 | AdminCommand::ArmObservatoryProbe { reply, .. }
-                | AdminCommand::DisarmObservatoryProbe { reply, .. } => {
+                | AdminCommand::DisarmObservatoryProbe { reply, .. }
+                | AdminCommand::ArmExclusiveSteering { reply, .. }
+                | AdminCommand::DisarmExclusiveSteering { reply, .. } => {
                     let _ = reply.send(Ok(()));
                 }
             }
@@ -16587,7 +16592,9 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
                 }
                 AdminCommand::SetTapEnable { reply, .. }
                 | AdminCommand::ArmObservatoryProbe { reply, .. }
-                | AdminCommand::DisarmObservatoryProbe { reply, .. } => {
+                | AdminCommand::DisarmObservatoryProbe { reply, .. }
+                | AdminCommand::ArmExclusiveSteering { reply, .. }
+                | AdminCommand::DisarmExclusiveSteering { reply, .. } => {
                     let _ = reply.send(Ok(()));
                 }
             }
@@ -16915,7 +16922,9 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
                 }
                 AdminCommand::SetTapEnable { reply, .. }
                 | AdminCommand::ArmObservatoryProbe { reply, .. }
-                | AdminCommand::DisarmObservatoryProbe { reply, .. } => {
+                | AdminCommand::DisarmObservatoryProbe { reply, .. }
+                | AdminCommand::ArmExclusiveSteering { reply, .. }
+                | AdminCommand::DisarmExclusiveSteering { reply, .. } => {
                     let _ = reply.send(Ok(()));
                 }
             }
@@ -18399,7 +18408,9 @@ impl ControlledWakeHarness {
                     }
                     AdminCommand::SetTapEnable { reply, .. }
                     | AdminCommand::ArmObservatoryProbe { reply, .. }
-                    | AdminCommand::DisarmObservatoryProbe { reply, .. } => {
+                    | AdminCommand::DisarmObservatoryProbe { reply, .. }
+                    | AdminCommand::ArmExclusiveSteering { reply, .. }
+                    | AdminCommand::DisarmExclusiveSteering { reply, .. } => {
                         let _ = reply.send(Ok(()));
                     }
                 }
@@ -21617,6 +21628,7 @@ async fn prefill_anchor_completes_with_finish_reason_stop_zero_output_and_full_p
         overlay_digest: Default::default(),
         overlay_lease: None,
         observatory_probe: false,
+        observatory_flags: Default::default(),
         tap_recorder: None,
     };
 
