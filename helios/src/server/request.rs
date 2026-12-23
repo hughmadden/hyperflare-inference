@@ -737,6 +737,7 @@ fn prepare_inference_inner(
             overlay_digest: crate::cache::OverlayDigest::default(),
             overlay_lease: None,
             observatory_probe: false,
+            observatory_flags: Default::default(),
             tap_recorder: None,
         },
         output,

@@ -1464,6 +1464,7 @@ async fn handle_speech(
         overlay_digest,
         overlay_lease,
         observatory_probe: false,
+        observatory_flags: Default::default(),
         tap_recorder: None,
     };
 
@@ -1904,6 +1905,7 @@ mod tests {
             overlay_digest: Default::default(),
             overlay_lease: None,
             observatory_probe: false,
+            observatory_flags: Default::default(),
             tap_recorder: None,
         };
 
