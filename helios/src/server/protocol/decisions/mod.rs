@@ -10,7 +10,7 @@ mod adapter;
 use crate::server::{GenerationEvent, HttpState, Prompt, http, inference, protocol, request};
 use crate::{AdmissionError, Error, ExecutionError, Result};
 use axum::{
-    Extension, Json,
+    Json,
     extract::{FromRequest, Multipart, Request, State},
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -143,7 +143,6 @@ fn parse_systemone(
 
 pub(in crate::server) async fn generate(
     State(state): State<Arc<HttpState>>,
-    Extension(ingress): Extension<Arc<OwnedSemaphorePermit>>,
     request: Request,
 ) -> Response {
     if let Err(error) = state.text_runtime() {
@@ -163,14 +162,23 @@ pub(in crate::server) async fn generate(
         );
     }
     let admin_authorized = crate::server::overlays::is_admin_authorized_request(&request);
+    let caller_owner = crate::security::CallerOwner::from_headers(
+        request.headers(),
+        state.owner_header.as_ref(),
+    );
     let images_enabled = request
         .headers()
         .get("typesafe-danger-zone-images")
         .is_some_and(|value| value == "true");
     let cache_write_policy = http::parse_cache_control_write_policy(request.headers());
+    // Item 7: read the bounded request body BEFORE taking an admission slot.
     let raw = match read_raw_body(state.max_body_bytes, request).await {
         Ok(value) => value,
         Err(response) => return response,
+    };
+    let ingress = match crate::server::admit_generation_with_wake(&state).await {
+        Ok(permit) => permit,
+        Err((status, message)) => return http::error(protocol::Protocol::Chat, status, message),
     };
     let permit = match state.frontend_slots.clone().acquire_owned().await {
         Ok(permit) => permit,
@@ -281,6 +289,7 @@ pub(in crate::server) async fn generate(
             &questions,
             &assets,
             locked_core_parameters.as_ref(),
+            &caller_owner,
         )
         .map_err(|error| {
             let error = match error {
@@ -459,7 +468,7 @@ async fn read_raw_body(limit: usize, request: Request) -> std::result::Result<Ra
         .to_owned();
     let (parts, body) = request.into_parts();
     let bytes = match tokio::time::timeout(
-        std::time::Duration::from_secs(60),
+        std::time::Duration::from_secs(30),
         axum::body::to_bytes(body, limit),
     )
     .await
@@ -543,6 +552,16 @@ async fn decode_raw_body(
         .await
         .map_err(|error| http::error(protocol::Protocol::Chat, StatusCode::BAD_REQUEST, error))?
     {
+        // Reject duplicate Content-Disposition or Content-Type headers per part (Item 26).
+        if field.headers().get_all(axum::http::header::CONTENT_DISPOSITION).iter().count() > 1
+            || field.headers().get_all(axum::http::header::CONTENT_TYPE).iter().count() > 1
+        {
+            return Err(http::error(
+                protocol::Protocol::Chat,
+                StatusCode::BAD_REQUEST,
+                "multipart part contains duplicate Content-Disposition or Content-Type headers",
+            ));
+        }
         let name = field.name().unwrap_or("").to_owned();
         let mime = field.content_type().unwrap_or("").to_owned();
         if name.is_empty()
@@ -628,8 +647,16 @@ fn image_assets(
     if !assets.is_empty() && !enabled {
         return Err("assets require TypeSafe-Danger-Zone-Images: true".into());
     }
+    if assets.len() > crate::security::MAX_IMAGES_PER_REQUEST {
+        return Err(format!(
+            "assets exceed maximum of {} images per request",
+            crate::security::MAX_IMAGES_PER_REQUEST
+        )
+        .into());
+    }
     let mut result = Map::new();
     let mut reference_bytes = 0;
+    let mut total_image_bytes: usize = 0;
     for (reference, asset) in assets {
         reference_bytes += reference.len();
         if reference.trim().is_empty() || reference.len() > 1024 || reference_bytes > 65536 {
@@ -653,8 +680,9 @@ fn image_assets(
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(data)
             .map_err(|_| Error::from("invalid image base64"))?;
-        if bytes.len() > limit {
-            return Err("image exceeds the request body limit".into());
+        total_image_bytes = total_image_bytes.saturating_add(bytes.len());
+        if bytes.len() > limit || total_image_bytes > limit {
+            return Err("images exceed the request body limit".into());
         }
         let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
             "image/png"
@@ -861,6 +889,7 @@ fn prepare_questions(
     questions: &[Question],
     assets: &Map<String, Value>,
     locked_core_parameters: Option<&crate::model::CoreParameters>,
+    caller_owner: &crate::security::CallerOwner,
 ) -> Result<Vec<Prompt>> {
     let (model, grammar) = state.text_runtime()?;
     let config = model.config();
@@ -946,6 +975,10 @@ fn prepare_questions(
                 continue;
             }
             decoded.request.options.logprobs.as_mut().unwrap().ids = ids;
+            decoded.request.options.cache_salt = crate::security::combine_owner_cache_salt(
+                caller_owner.cache_salt_bytes(),
+                decoded.request.options.cache_salt.as_deref(),
+            );
             if let Some(locked) = locked_core_parameters {
                 decoded.request.options.core_parameters = locked.clone();
             }

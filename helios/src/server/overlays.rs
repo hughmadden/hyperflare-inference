@@ -5294,20 +5294,24 @@ fn pack_lexotomy_uploads(
 // Loopback-gated fail-closed HTTP admin router
 // ---------------------------------------------------------------------------
 
+fn peer_is_loopback(extensions: &axum::http::Extensions) -> bool {
+    if let Some(ConnectInfo(super::listener::PeerAddr(addr))) =
+        extensions.get::<ConnectInfo<super::listener::PeerAddr>>()
+    {
+        return addr.ip().to_canonical().is_loopback();
+    }
+    extensions
+        .get::<ConnectInfo<std::net::SocketAddr>>()
+        .is_some_and(|ConnectInfo(addr)| addr.ip().to_canonical().is_loopback())
+}
+
 /// True when request extensions indicate a loopback peer (`127.0.0.1` / `::1`) on a
 /// listener that explicitly allows admin controls (`AdminListenerEnabled(true)`).
 pub(super) fn is_admin_authorized_extensions(extensions: &axum::http::Extensions) -> bool {
     let listener_allows = extensions
         .get::<super::AdminListenerEnabled>()
         .is_some_and(|flag| flag.0);
-    if !listener_allows {
-        return false;
-    }
-    extensions
-        .get::<ConnectInfo<super::listener::PeerAddr>>()
-        .is_some_and(|ConnectInfo(super::listener::PeerAddr(addr))| {
-            addr.ip().to_canonical().is_loopback()
-        })
+    listener_allows && peer_is_loopback(extensions)
 }
 
 /// True when `request` arrived from a loopback peer (`127.0.0.1` / `::1`) on a listener
@@ -5370,19 +5374,38 @@ pub(super) fn validate_client_lab_controls_with_images(
 
 /// Middleware rejecting any request whose TCP peer address is not loopback (`127.0.0.1` / `::1`).
 pub(super) async fn require_loopback_peer(request: Request, next: Next) -> Response {
-    let is_loopback = request
-        .extensions()
-        .get::<ConnectInfo<super::listener::PeerAddr>>()
-        .is_some_and(|ConnectInfo(super::listener::PeerAddr(addr))| {
-            addr.ip().to_canonical().is_loopback()
-        });
-    if !is_loopback {
+    if !peer_is_loopback(request.extensions()) {
         return admin_error(
             StatusCode::FORBIDDEN,
             "overlay admin endpoints accept loopback connections only",
         );
     }
     next.run(request).await
+}
+
+pub(super) fn parse_admin_json<T: serde::de::DeserializeOwned>(
+    body: &[u8],
+    context: &str,
+) -> std::result::Result<T, Response> {
+    if let Err((status, message)) =
+        crate::security::validate_json_safety(body, crate::security::MAX_JSON_NESTING_DEPTH)
+    {
+        return Err(admin_error(status, message));
+    }
+    serde_json::from_slice(body).map_err(|err| {
+        admin_error(StatusCode::BAD_REQUEST, format!("invalid {context}: {err}"))
+    })
+}
+
+fn parse_admin_json_error<T: serde::de::DeserializeOwned>(body: &[u8], context: &str) -> Result<T> {
+    if let Err((_, message)) =
+        crate::security::validate_json_safety(body, crate::security::MAX_JSON_NESTING_DEPTH)
+    {
+        return Err(Error::admission(AdmissionError::Invalid, message));
+    }
+    serde_json::from_slice(body).map_err(|err| {
+        Error::admission(AdmissionError::Invalid, format!("invalid {context}: {err}"))
+    })
 }
 
 pub(super) fn admin_error(status: StatusCode, message: impl std::fmt::Display) -> Response {
@@ -5465,7 +5488,8 @@ pub(super) fn admin_router(state: Arc<HttpState>) -> Router {
             ),
         )
         .with_state(state.clone())
-        .route_layer(middleware::from_fn_with_state(state, super::authorize))
+        .route_layer(middleware::from_fn_with_state(state.clone(), super::admit_control))
+        .route_layer(middleware::from_fn_with_state(state, super::admin_authorize))
         .route_layer(middleware::from_fn(require_loopback_peer))
 }
 
@@ -5634,20 +5658,11 @@ async fn parse_post_lora_request(
             }
             match field_name.as_str() {
                 "metadata" => {
-                    metadata = Some(serde_json::from_slice(&data).map_err(|e| {
-                        Error::admission(
-                            AdmissionError::Invalid,
-                            format!("invalid multipart metadata JSON: {e}"),
-                        )
-                    })?);
+                    metadata = Some(parse_admin_json_error(&data, "multipart metadata JSON")?);
                 }
                 "adapter_config" => {
-                    adapter_config_field = Some(serde_json::from_slice(&data).map_err(|e| {
-                        Error::admission(
-                            AdmissionError::Invalid,
-                            format!("invalid adapter_config JSON: {e}"),
-                        )
-                    })?);
+                    adapter_config_field =
+                        Some(parse_admin_json_error(&data, "adapter_config JSON")?);
                 }
                 "name" => {
                     name_field = Some(
@@ -5727,12 +5742,10 @@ async fn parse_post_lora_request(
                     }
                 }
                 "allowed_scales" => {
-                    allowed_scales_field = Some(serde_json::from_slice(&data).map_err(|e| {
-                        Error::admission(
-                            AdmissionError::Invalid,
-                            format!("invalid multipart allowed_scales JSON array: {e}"),
-                        )
-                    })?);
+                    allowed_scales_field = Some(parse_admin_json_error(
+                        &data,
+                        "multipart allowed_scales JSON array",
+                    )?);
                 }
                 other => {
                     return Err(Error::admission(
@@ -5804,12 +5817,7 @@ async fn parse_post_lora_request(
                 format!("failed to read LoRA JSON body: {e}"),
             )
         })?;
-    let payload: PostLoraJson = serde_json::from_slice(&raw).map_err(|e| {
-        Error::admission(
-            AdmissionError::Invalid,
-            format!("invalid LoRA JSON payload: {e}"),
-        )
-    })?;
+    let payload: PostLoraJson = parse_admin_json_error(&raw, "LoRA JSON payload")?;
     drop(raw);
     let extra_alias_params = ExtraAliasParams {
         span_lora_slot: payload.span_lora_slot,
@@ -5957,14 +5965,9 @@ async fn patch_lora(
         Ok(rt) => Arc::clone(rt),
         Err(err) => return map_overlay_error(err),
     };
-    let payload: PatchLoraJson = match serde_json::from_slice(&body) {
+    let payload: PatchLoraJson = match parse_admin_json(&body, "PATCH /admin/loras payload") {
         Ok(p) => p,
-        Err(err) => {
-            return admin_error(
-                StatusCode::BAD_REQUEST,
-                format!("invalid PATCH /admin/loras payload: {err}"),
-            );
-        }
+        Err(resp) => return resp,
     };
     let model_cfg = model_runtime.config();
     if let Err(err) = validate_lora_scale(model_cfg, payload.scale) {
@@ -6221,14 +6224,9 @@ async fn post_steering_inner(
             "dynamic steering overlay buffers are not exported in this model core",
         );
     }
-    let mut spec: SteeringRequest = match serde_json::from_slice(&body) {
+    let mut spec: SteeringRequest = match parse_admin_json(&body, "POST /admin/steering JSON") {
         Ok(spec) => spec,
-        Err(err) => {
-            return admin_error(
-                StatusCode::BAD_REQUEST,
-                format!("invalid POST /admin/steering JSON: {err}"),
-            );
-        }
+        Err(resp) => return resp,
     };
     if let Some(p) = path_profile {
         if let Some(body_p) = spec.profile
@@ -6360,15 +6358,11 @@ async fn post_router_bias_inner(
             "hot MoE router bias buffers (obs_router_bias_*) are not exported in this model core",
         );
     }
-    let mut spec: RouterBiasRequest = match serde_json::from_slice(&body) {
-        Ok(spec) => spec,
-        Err(err) => {
-            return admin_error(
-                StatusCode::BAD_REQUEST,
-                format!("invalid POST /admin/router_bias JSON: {err}"),
-            );
-        }
-    };
+    let mut spec: RouterBiasRequest =
+        match parse_admin_json(&body, "POST /admin/router_bias JSON") {
+            Ok(spec) => spec,
+            Err(resp) => return resp,
+        };
     if let Some(p) = path_profile {
         if let Some(body_p) = spec.profile
             && body_p != p
@@ -6474,15 +6468,11 @@ async fn post_engram_overlay(
         Ok(rt) => Arc::clone(rt),
         Err(err) => return map_overlay_error(err),
     };
-    let spec: EngramOverlayRequest = match serde_json::from_slice(&body) {
-        Ok(spec) => spec,
-        Err(err) => {
-            return admin_error(
-                StatusCode::BAD_REQUEST,
-                format!("invalid POST /admin/engram_overlay JSON: {err}"),
-            );
-        }
-    };
+    let spec: EngramOverlayRequest =
+        match parse_admin_json(&body, "POST /admin/engram_overlay JSON") {
+            Ok(spec) => spec,
+            Err(resp) => return resp,
+        };
     let _guard = state.overlays.mutation_lock.lock().await;
     let state_for_blocking = Arc::clone(&state);
     let runtime_for_blocking = Arc::clone(&model_runtime);
@@ -6548,14 +6538,9 @@ async fn post_lexotomy(
             "dynamic lexotomy overlay buffers are not exported in this model core",
         );
     };
-    let spec: LexotomyRequest = match serde_json::from_slice(&body) {
+    let spec: LexotomyRequest = match parse_admin_json(&body, "POST /admin/lexotomy JSON") {
         Ok(spec) => spec,
-        Err(err) => {
-            return admin_error(
-                StatusCode::BAD_REQUEST,
-                format!("invalid POST /admin/lexotomy JSON: {err}"),
-            );
-        }
+        Err(resp) => return resp,
     };
     let (uploads, entries) =
         match pack_lexotomy_uploads(spec, &geom, state.overlays.geometry.world_size) {
@@ -7818,16 +7803,22 @@ mod tests {
         (config, manifest, frontend)
     }
 
-    fn http_request_raw(
+    const TEST_ADMIN_KEY: &str = "test-admin-secret-key";
+
+    fn http_request_raw_with_auth(
         addr: std::net::SocketAddr,
         method: &str,
         path: &str,
         content_type: Option<&str>,
+        auth_header: Option<&str>,
         body: &[u8],
     ) -> (u16, Value) {
         let mut sock = TcpStream::connect(addr).unwrap();
         sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+        if let Some(auth) = auth_header {
+            req.push_str(&format!("Authorization: {auth}\r\n"));
+        }
         if let Some(ct) = content_type {
             req.push_str(&format!("Content-Type: {ct}\r\n"));
         }
@@ -7849,6 +7840,17 @@ mod tests {
             .unwrap();
         let json: Value = serde_json::from_str(rest).unwrap_or_else(|_| json!({ "raw": rest }));
         (status, json)
+    }
+
+    fn http_request_raw(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        content_type: Option<&str>,
+        body: &[u8],
+    ) -> (u16, Value) {
+        let auth = format!("Bearer {TEST_ADMIN_KEY}");
+        http_request_raw_with_auth(addr, method, path, content_type, Some(&auth), body)
     }
 
     #[tokio::test]
@@ -7963,12 +7965,20 @@ mod tests {
             images: None,
             frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             ingress_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            control_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            telemetry_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            ws_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            ws_local_cache_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             max_body_bytes: 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: super::super::run_id(),
             ids: Default::default(),
             api_key: None,
+            admin_api_key: Some(TEST_ADMIN_KEY.to_owned()),
+            allow_unauthenticated_admin: false,
+            owner_header: None,
+            enable_grpc_continuations: false,
             videos: None,
             voice_store: None,
             responses: Arc::new(super::super::responses::ResponseStore::default()),
@@ -8927,12 +8937,20 @@ mod tests {
             images: None,
             frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             ingress_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            control_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            telemetry_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            ws_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            ws_local_cache_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             max_body_bytes: 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: super::super::run_id(),
             ids: Default::default(),
             api_key: None,
+            admin_api_key: Some(TEST_ADMIN_KEY.to_owned()),
+            allow_unauthenticated_admin: false,
+            owner_header: None,
+            enable_grpc_continuations: false,
             videos: None,
             voice_store: None,
             responses: Arc::new(super::super::responses::ResponseStore::default()),
@@ -9340,12 +9358,20 @@ mod tests {
             images: None,
             frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             ingress_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            control_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            telemetry_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            ws_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            ws_local_cache_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             max_body_bytes: 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: super::super::run_id(),
             ids: Default::default(),
             api_key: None,
+            admin_api_key: Some(TEST_ADMIN_KEY.to_owned()),
+            allow_unauthenticated_admin: false,
+            owner_header: None,
+            enable_grpc_continuations: false,
             videos: None,
             voice_store: None,
             responses: Arc::new(super::super::responses::ResponseStore::default()),
@@ -10066,12 +10092,20 @@ mod tests {
             images: None,
             frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             ingress_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            control_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            telemetry_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            ws_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            ws_local_cache_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             max_body_bytes: 2 * 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: super::super::run_id(),
             ids: Default::default(),
             api_key: None,
+            admin_api_key: Some(TEST_ADMIN_KEY.to_owned()),
+            allow_unauthenticated_admin: false,
+            owner_header: None,
+            enable_grpc_continuations: false,
             videos: None,
             voice_store: None,
             responses: Arc::new(super::super::responses::ResponseStore::default()),
@@ -12053,5 +12087,175 @@ mod tests {
             ("blocks.2.attn.linears.wq_a.lora_B.weight", "F32", &[12, rank], &f32_bytes(&b_peft)),
         ]);
         assert!(parse_and_validate_safetensors(&st_hybrid, Some(&cfg), lora_geom).is_err());
+    }
+
+    #[tokio::test]
+    async fn admin_overlay_routes_enforce_admin_authorize_fail_closed_and_json_safety() {
+        let (base_state, runtime, _, _, _, _) = build_lab_v1_test_harness(2, 2, 4, 16);
+
+        let build_state_with_keys = |api_key: Option<&str>, admin_key: Option<&str>| {
+            Arc::new(HttpState {
+                first_response: Arc::clone(&base_state.first_response),
+                log_to_stderr: false,
+                runtime: base_state.runtime.clone(),
+                capabilities: Arc::clone(&base_state.capabilities),
+                frontend: Arc::clone(&base_state.frontend),
+                images: None,
+                frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+                ingress_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+                control_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+                telemetry_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+                ws_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+                ws_local_cache_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                max_body_bytes: 2 * 1024 * 1024,
+                frontend_capacity: 2,
+                ingress_capacity: 8,
+                run: super::super::run_id(),
+                ids: Default::default(),
+                api_key: api_key.map(str::to_owned),
+                admin_api_key: admin_key.map(str::to_owned),
+                allow_unauthenticated_admin: false,
+                owner_header: None,
+                enable_grpc_continuations: false,
+                videos: None,
+                voice_store: None,
+                responses: Arc::new(super::super::responses::ResponseStore::default()),
+                continuations: Arc::new(super::super::continuations::ContinuationStore::default()),
+                served_names: Vec::new(),
+                thinking_token_budget: None,
+                context_hint: String::new(),
+                capacity_hint: String::new(),
+                response_model: base_state.response_model.clone(),
+                aliases: Arc::clone(&base_state.aliases),
+                overlays: Arc::clone(&base_state.overlays),
+                observatory: Arc::clone(&base_state.observatory),
+                started: Instant::now(),
+                generated: Mutex::new(VecDeque::new()),
+                accepting: Mutex::new(true),
+                sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+                sleep_on_idle: None,
+                sleep_on_idle_level: crate::execution::IdleSleepLevel::Level1,
+                wake_on_request: false,
+                last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+                shutdown_tx: tokio::sync::watch::channel(false).0,
+                admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+                in_flight_wake: Mutex::new(None),
+                chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
+            })
+        };
+
+        let routes: [(&str, &str, &[u8]); 5] = [
+            ("GET", "/admin/loras", b""),
+            ("GET", "/admin/steering", b""),
+            ("GET", "/admin/router_bias", b""),
+            ("GET", "/admin/engram_overlay", b""),
+            ("GET", "/admin/lexotomy", b""),
+        ];
+
+        // 1) Configured serving key + dedicated admin key: unauth -> 401, serving key -> 401, admin key -> 200.
+        let authed_state = build_state_with_keys(Some("serving-key"), Some("dedicated-admin-key"));
+        let tcp1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = tcp1.local_addr().unwrap();
+        let listener1 = super::super::listener::HttpListener::new(tcp1);
+        let app1 = admin_router(authed_state);
+        let task1 = tokio::spawn(super::super::listener::serve_http(
+            listener1,
+            app1,
+            std::future::pending::<()>(),
+        ));
+
+        for (method, path, body) in routes {
+            let (st_noauth, _) = tokio::task::spawn_blocking(move || {
+                http_request_raw_with_auth(addr1, method, path, None, None, body)
+            })
+            .await
+            .unwrap();
+            assert_eq!(st_noauth, 401, "expected 401 unauth on {method} {path}");
+
+            let (st_serving, _) = tokio::task::spawn_blocking(move || {
+                http_request_raw_with_auth(
+                    addr1,
+                    method,
+                    path,
+                    None,
+                    Some("Bearer serving-key"),
+                    body,
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                st_serving, 401,
+                "expected 401 serving key rejected on {method} {path}"
+            );
+
+            let (st_admin, _) = tokio::task::spawn_blocking(move || {
+                http_request_raw_with_auth(
+                    addr1,
+                    method,
+                    path,
+                    None,
+                    Some("Bearer dedicated-admin-key"),
+                    body,
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(st_admin, 200, "expected 200 admin key on {method} {path}");
+        }
+
+        // Deeply nested JSON on POST /admin/steering is rejected by validate_json_safety before serde parse.
+        let deep_json = format!(
+            "{}0{}",
+            "[".repeat(crate::security::MAX_JSON_NESTING_DEPTH + 16),
+            "]".repeat(crate::security::MAX_JSON_NESTING_DEPTH + 16),
+        );
+        let (st_deep, body_deep) = tokio::task::spawn_blocking(move || {
+            http_request_raw_with_auth(
+                addr1,
+                "POST",
+                "/admin/steering",
+                Some("application/json"),
+                Some("Bearer dedicated-admin-key"),
+                deep_json.as_bytes(),
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(st_deep, 400, "deep JSON must fail closed: {body_deep}");
+        task1.abort();
+
+        // 2) No admin key configured + allow_unauthenticated_admin=false -> fail-closed 403 on all routes.
+        let unset_state = build_state_with_keys(Some("serving-key"), None);
+        let tcp2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = tcp2.local_addr().unwrap();
+        let listener2 = super::super::listener::HttpListener::new(tcp2);
+        let app2 = admin_router(unset_state);
+        let task2 = tokio::spawn(super::super::listener::serve_http(
+            listener2,
+            app2,
+            std::future::pending::<()>(),
+        ));
+
+        for (method, path, body) in routes {
+            let (st_unset, _) = tokio::task::spawn_blocking(move || {
+                http_request_raw_with_auth(
+                    addr2,
+                    method,
+                    path,
+                    None,
+                    Some("Bearer serving-key"),
+                    body,
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                st_unset, 403,
+                "expected fail-closed 403 when admin key unset on {method} {path}"
+            );
+        }
+        task2.abort();
+        let _ = runtime.close();
     }
 }

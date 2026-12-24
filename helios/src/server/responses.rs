@@ -8,11 +8,11 @@
 //! handlers for `/v1/responses/{id}`.
 
 use super::{HttpState, http, inference, protocol::Protocol};
-use crate::frontend::RenderedPrefix;
+use crate::{frontend::RenderedPrefix, security::CallerOwner};
 use axum::{
     Json,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
@@ -39,6 +39,8 @@ pub(super) struct CachedResponse {
     pub id: String,
     /// Resolved response model / alias that produced this response.
     pub model: String,
+    /// Caller owner scope required to read, continue, or delete this entry (N1).
+    pub owner: CallerOwner,
     /// Canonical conversation items through this response's output, excluding
     /// top-level `instructions` (which remain per-request).
     pub conversation: Vec<inference::Message>,
@@ -51,9 +53,28 @@ pub(super) struct CachedResponse {
 }
 
 impl CachedResponse {
+    #[cfg(test)]
     pub fn new(
         id: String,
         model: String,
+        conversation: Vec<inference::Message>,
+        prefix: Option<Arc<RenderedPrefix>>,
+        response: Option<Value>,
+    ) -> Self {
+        Self::new_with_owner(
+            id,
+            model,
+            CallerOwner::Unauthenticated,
+            conversation,
+            prefix,
+            response,
+        )
+    }
+
+    pub fn new_with_owner(
+        id: String,
+        model: String,
+        owner: CallerOwner,
         conversation: Vec<inference::Message>,
         prefix: Option<Arc<RenderedPrefix>>,
         response: Option<Value>,
@@ -67,6 +88,7 @@ impl CachedResponse {
         Self {
             id,
             model,
+            owner,
             conversation,
             prefix,
             response,
@@ -157,6 +179,7 @@ impl ResponseStoreInner {
         tick
     }
 
+    #[cfg(test)]
     fn is_expired(&self, last_accessed: Instant, now: Instant) -> bool {
         now.saturating_duration_since(last_accessed) >= self.ttl
     }
@@ -225,12 +248,23 @@ impl ResponseStore {
         self.insert_at(entry, Instant::now())
     }
 
+    #[cfg(test)]
     pub fn get(&self, id: &str) -> Option<Arc<CachedResponse>> {
         self.get_at(id, Instant::now())
     }
 
+    pub fn get_for_owner(&self, id: &str, caller: &CallerOwner) -> Option<Arc<CachedResponse>> {
+        self.get_for_owner_at(id, caller, Instant::now())
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn delete(&self, id: &str) -> bool {
         self.delete_at(id, Instant::now())
+    }
+
+    pub fn delete_for_owner(&self, id: &str, caller: &CallerOwner) -> bool {
+        self.delete_for_owner_at(id, caller, Instant::now())
     }
 
     pub(crate) fn insert_at(&self, entry: Arc<CachedResponse>, now: Instant) -> bool {
@@ -261,6 +295,7 @@ impl ResponseStore {
         true
     }
 
+    #[cfg(test)]
     pub(crate) fn get_at(&self, id: &str, now: Instant) -> Option<Arc<CachedResponse>> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let ttl = inner.ttl;
@@ -281,12 +316,59 @@ impl ResponseStore {
         }
     }
 
+    pub(crate) fn get_for_owner_at(
+        &self,
+        id: &str,
+        caller: &CallerOwner,
+        now: Instant,
+    ) -> Option<Arc<CachedResponse>> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let ttl = inner.ttl;
+        let access_tick = inner.next_tick;
+        match inner.entries.get_mut(id) {
+            None => None,
+            Some(slot) if now.saturating_duration_since(slot.last_accessed) >= ttl => {
+                inner.remove_entry(id);
+                None
+            }
+            Some(slot) if !caller.owns(&slot.value.owner) => None,
+            Some(slot) => {
+                slot.last_accessed = now;
+                slot.access_tick = access_tick;
+                let value = slot.value.clone();
+                inner.next_tick = access_tick.wrapping_add(1);
+                Some(value)
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn delete_at(&self, id: &str, now: Instant) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(removed) = inner.remove_entry(id) else {
             return false;
         };
         !inner.is_expired(removed.last_accessed, now)
+    }
+
+    pub(crate) fn delete_for_owner_at(
+        &self,
+        id: &str,
+        caller: &CallerOwner,
+        now: Instant,
+    ) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let ttl = inner.ttl;
+        match inner.entries.get(id) {
+            None => return false,
+            Some(slot) if now.saturating_duration_since(slot.last_accessed) >= ttl => {
+                inner.remove_entry(id);
+                return false;
+            }
+            Some(slot) if !caller.owns(&slot.value.owner) => return false,
+            Some(_) => {}
+        }
+        inner.remove_entry(id).is_some()
     }
 
     #[cfg(test)]
@@ -307,13 +389,15 @@ fn not_found(id: &str) -> Response {
 /// Handler for `GET /v1/responses/{id}`.
 pub(super) async fn retrieve(
     State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
     if let Err(failure) = state.text_runtime() {
         let (status, body) = http::failure_body(&state, Protocol::Responses, failure);
         return (status, Json(body)).into_response();
     }
-    if let Some(cached) = state.responses.get(&id)
+    let caller = CallerOwner::from_headers(&headers, state.owner_header.as_ref());
+    if let Some(cached) = state.responses.get_for_owner(&id, &caller)
         && let Some(response) = cached.response.as_ref()
     {
         return Json(response).into_response();
@@ -324,13 +408,15 @@ pub(super) async fn retrieve(
 /// Handler for `DELETE /v1/responses/{id}`.
 pub(super) async fn delete(
     State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
     if let Err(failure) = state.text_runtime() {
         let (status, body) = http::failure_body(&state, Protocol::Responses, failure);
         return (status, Json(body)).into_response();
     }
-    if !state.responses.delete(&id) {
+    let caller = CallerOwner::from_headers(&headers, state.owner_header.as_ref());
+    if !state.responses.delete_for_owner(&id, &caller) {
         return not_found(&id);
     }
     Json(json!({

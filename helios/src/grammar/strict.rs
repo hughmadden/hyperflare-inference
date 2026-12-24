@@ -235,6 +235,12 @@ pub(crate) fn validate_strict_tool_schema_with_raw(
         }
     }
 
+    crate::security::validate_schema_refs_and_patterns(
+        schema,
+        crate::security::MAX_SCHEMA_REF_HOPS,
+        crate::security::MAX_SCHEMA_PATTERN_BYTES,
+    )
+    .map_err(grammar_err)?;
     check_unguarded_ref_cycles(tool_name, schema)?;
     compiler.compile_json_schema_text(schema)
 }
@@ -766,6 +772,12 @@ fn validate_strict_node(
                     "strict tool {tool_name:?} schema {path}/pattern must be a nonempty string"
                 ))
             })?;
+            if pat.len() > crate::security::MAX_SCHEMA_PATTERN_BYTES {
+                return Err(grammar_err(format!(
+                    "strict tool {tool_name:?} schema {path}/pattern exceeds maximum length of {} bytes",
+                    crate::security::MAX_SCHEMA_PATTERN_BYTES
+                )));
+            }
             if !seen_patterns.contains(pat) {
                 compiler.compile_text("regex", &unanchored_regex(pat))?;
                 seen_patterns.insert(pat.to_owned());
@@ -2656,6 +2668,12 @@ impl GrammarCompiler {
                     }
                     let mut nodes = 0;
                     validate_schema_nodes(schema, "$", 0, &mut nodes)?;
+                    crate::security::validate_schema_refs_and_patterns(
+                        schema,
+                        crate::security::MAX_SCHEMA_REF_HOPS,
+                        crate::security::MAX_SCHEMA_PATTERN_BYTES,
+                    )
+                    .map_err(grammar_err)?;
                     let mut g = schema::grammar(schema.clone()).grammars.remove(0);
                     g.name = Some("answer".into());
                     subgrammars.push(g);
@@ -2708,25 +2726,34 @@ impl GrammarCompiler {
                 ToolConstraint::CustomGrammar {
                     syntax: "regex",
                     source,
-                } => serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "name": { "const": tool.name },
-                        "args": {
-                            "type": "object",
-                            "properties": {
-                                "input": {
-                                    "type": "string",
-                                    "pattern": anchored_full_string_regex(source),
-                                }
-                            },
-                            "required": ["input"],
-                            "additionalProperties": false,
-                        }
-                    },
-                    "required": ["name", "args"],
-                    "additionalProperties": false,
-                }),
+                } => {
+                    if source.len() > crate::security::MAX_SCHEMA_PATTERN_BYTES {
+                        return Err(grammar_err(format!(
+                            "custom regex grammar for tool {:?} exceeds maximum length of {} bytes",
+                            tool.name,
+                            crate::security::MAX_SCHEMA_PATTERN_BYTES
+                        )));
+                    }
+                    serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "name": { "const": tool.name },
+                            "args": {
+                                "type": "object",
+                                "properties": {
+                                    "input": {
+                                        "type": "string",
+                                        "pattern": anchored_full_string_regex(source),
+                                    }
+                                },
+                                "required": ["input"],
+                                "additionalProperties": false,
+                            }
+                        },
+                        "required": ["name", "args"],
+                        "additionalProperties": false,
+                    })
+                }
                 ToolConstraint::CustomGrammar { .. } => serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -2910,17 +2937,26 @@ impl GrammarCompiler {
                 ToolConstraint::CustomGrammar {
                     syntax: "regex",
                     source,
-                } => Some(serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "input": {
-                            "type": "string",
-                            "pattern": anchored_full_string_regex(source),
-                        }
-                    },
-                    "required": ["input"],
-                    "additionalProperties": false,
-                })),
+                } => {
+                    if source.len() > crate::security::MAX_SCHEMA_PATTERN_BYTES {
+                        return Err(grammar_err(format!(
+                            "custom regex grammar for tool {:?} exceeds maximum length of {} bytes",
+                            tool.name,
+                            crate::security::MAX_SCHEMA_PATTERN_BYTES
+                        )));
+                    }
+                    Some(serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "input": {
+                                "type": "string",
+                                "pattern": anchored_full_string_regex(source),
+                            }
+                        },
+                        "required": ["input"],
+                        "additionalProperties": false,
+                    }))
+                }
                 ToolConstraint::CustomGrammar { .. } => Some(serde_json::json!({
                     "type": "object",
                     "properties": {

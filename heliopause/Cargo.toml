@@ -51,3 +51,7 @@ windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Sys
 
 [dev-dependencies]
 helios-core = { package = "flare-helios", path = "../helios", features = ["runtime-core", "test-tools"] }
+
+[patch.crates-io]
+simdutf8 = { git = "https://github.com/rusticstuff/simdutf8.git", rev = "1890235e87c59a44d45efa6a44fcf9b7166183d4" }
+image-webp = { path = "../third_party/image-webp" }

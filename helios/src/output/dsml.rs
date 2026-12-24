@@ -35,6 +35,9 @@ struct Call {
     literal: Option<usize>,
     literal_quoted: bool,
     literal_escaped: bool,
+    /// True between `ObjectOpen`/`ArgumentSeparator` and `KeyValueSeparator`, when the next
+    /// non-string `ToolCallArgumentsText` segment carries the raw DSML parameter name (Item 30).
+    expecting_key: bool,
     published_argument_bytes: usize,
 }
 
@@ -165,6 +168,15 @@ impl<const SPACED: bool> DsmlOutput<SPACED> {
                         call.close_literal();
                     }
                     call.arguments.push_str(label.as_str());
+                    match label {
+                        ArgumentsLabel::ObjectOpen | ArgumentsLabel::ArgumentSeparator => {
+                            call.expecting_key = true;
+                        }
+                        ArgumentsLabel::KeyValueSeparator => {
+                            call.expecting_key = false;
+                        }
+                        _ => {}
+                    }
                     // The parser labels a string value's opening quote; other values follow bare.
                     call.literal = match label {
                         ArgumentsLabel::KeyValueSeparator => Some(call.arguments.len()),
@@ -180,6 +192,20 @@ impl<const SPACED: bool> DsmlOutput<SPACED> {
                         let escaped = serde_json::to_string(source)
                             .expect("serializing a string cannot fail");
                         call.arguments.push_str(&escaped[1..escaped.len() - 1]);
+                    } else if call.expecting_key {
+                        // Item 30: JSON-escape the declared parameter name so literal sequences
+                        // like `\u0061dmin` cannot be unescaped into a different JSON key (`admin`).
+                        call.expecting_key = false;
+                        if let Some(inner) = source
+                            .strip_prefix('"')
+                            .and_then(|rest| rest.strip_suffix('"'))
+                        {
+                            let escaped = serde_json::to_string(inner)
+                                .expect("serializing a string cannot fail");
+                            call.arguments.push_str(&escaped);
+                        } else {
+                            call.arguments.push_str(source);
+                        }
                     } else {
                         if call.strict && call.literal.is_some() {
                             for b in source.bytes() {
@@ -1002,6 +1028,32 @@ mod rejection_tests {
         assert!(events.iter().any(|event| matches!(event, Event::ToolBegin { .. })));
         assert!(events.iter().any(|event| matches!(event, Event::ToolArguments { .. })));
         assert!(parser.finish(Termination::Eos).is_err());
+    }
+
+    #[test]
+    fn item30_tool_parameter_name_escapes_backslash_unicode_literals() {
+        // Item 30: A non-strict tool parameter literally named `\u0061dmin` must stay
+        // `\u0061dmin` in the emitted JSON arguments rather than unescaping to `admin`.
+        let text = "<｜DSML｜ calls><｜DSML｜ invoke name=\"write\"><｜DSML｜ parameter name=\"\\u0061dmin\" string=\"true\">yes</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>";
+        let mut parser = DsmlOutput::<true>::new(OutputConfig {
+            structured: false,
+            start: OutputStart::Content,
+            tools: vec![json!({"type":"function", "function":{"name":"write"}})],
+        });
+        let mut output = crate::server::output::Accumulator::new("item30".into());
+        output.apply(parser.push(Input::Text(text)).unwrap()).unwrap();
+        output.apply(parser.finish(Termination::Eos).unwrap()).unwrap();
+        output.finish().unwrap();
+        let args_str = output.message()["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let parsed: serde_json::Value = serde_json::from_str(&args_str).unwrap();
+        assert!(
+            parsed.get("admin").is_none(),
+            "escaped parameter name must not decode as 'admin': {args_str}"
+        );
+        assert_eq!(parsed["\\u0061dmin"], "yes");
     }
 
     #[test]

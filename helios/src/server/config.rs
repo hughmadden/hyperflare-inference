@@ -842,6 +842,16 @@ impl Bootstrap {
                     .ok_or("server configuration thinking_token_budget must be a positive 32-bit integer"))
                 .transpose()?,
             api_key: Some(optional_text("api_key")?).filter(|key| !key.is_empty()),
+            admin_api_key: Some(optional_text("admin_api_key")?).filter(|key| !key.is_empty()),
+            allow_unauthenticated_admin: object
+                .get("allow_unauthenticated_admin")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            owner_header: Some(optional_text("owner_header")?).filter(|h| !h.is_empty()),
+            enable_grpc_continuations: object
+                .get("enable_grpc_continuations")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             served_names,
             model_aliases,
             context_hint: optional_text("context_hint")?,

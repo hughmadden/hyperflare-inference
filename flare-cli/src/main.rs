@@ -265,6 +265,20 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let key = configuration
         .api_key_with_home(args.api_key_file.as_deref(), Some(&home))
         .map_err(|error| error.to_string())?;
+    let admin_key_file_env = std::env::var_os("FLARE_ADMIN_API_KEY_FILE").map(std::path::PathBuf::from);
+    let admin_key_file = args
+        .admin_api_key_file
+        .as_deref()
+        .or(admin_key_file_env.as_deref());
+    let admin_key = configuration
+        .admin_api_key_with_home(admin_key_file, Some(&home))
+        .map_err(|error| error.to_string())?;
+    let owner_header = args
+        .owner_header
+        .clone()
+        .or_else(|| configuration.server.owner_header.clone());
+    let enable_grpc_continuations = args.enable_grpc_continuations
+        || configuration.server.enable_grpc_continuations.unwrap_or(false);
     let core_parameter_defaults = args.core_parameter_defaults();
     let mut progress = StartupProgress::stderr();
     #[cfg(unix)]
@@ -543,6 +557,13 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         );
     }
     config["api_key"] = key.into();
+    if !admin_key.is_empty() {
+        config["admin_api_key"] = admin_key.into();
+    }
+    if let Some(header) = owner_header.filter(|h| !h.trim().is_empty()) {
+        config["owner_header"] = header.into();
+    }
+    config["enable_grpc_continuations"] = enable_grpc_continuations.into();
     config["thinking_token_budget"] = serde_json::json!(configuration.thinking_token_budget());
     if let Some(dir) = &args.video_dir {
         config["video_dir"] = dir.to_string_lossy().into_owned().into();

@@ -48,7 +48,7 @@ use super::{
     GenerationEvent, HttpState, ModelRuntime, Prompt,
     overlays::{
         AblationInput, AdditiveInput, OverlaySlotLease, SteeringRequest, admin_error,
-        map_overlay_error, require_loopback_peer,
+        map_overlay_error, parse_admin_json, require_loopback_peer,
     },
 };
 
@@ -1471,7 +1471,8 @@ pub(super) fn admin_router(state: Arc<HttpState>) -> Router {
         )
         .route("/admin/observatory/taps/stream", get(get_taps_stream))
         .with_state(state.clone())
-        .route_layer(middleware::from_fn_with_state(state, super::authorize))
+        .route_layer(middleware::from_fn_with_state(state.clone(), super::admit_control))
+        .route_layer(middleware::from_fn_with_state(state, super::admin_authorize))
         .route_layer(middleware::from_fn(require_loopback_peer))
 }
 
@@ -1594,14 +1595,9 @@ fn default_true() -> bool {
 }
 
 async fn post_tokenize(State(state): State<Arc<HttpState>>, body: Bytes) -> Response {
-    let req: TokenizeRequest = match serde_json::from_slice(&body) {
+    let req: TokenizeRequest = match parse_admin_json(&body, "tokenize payload") {
         Ok(r) => r,
-        Err(e) => {
-            return admin_error(
-                StatusCode::BAD_REQUEST,
-                format!("invalid tokenize payload: {e}"),
-            );
-        }
+        Err(resp) => return resp,
     };
     let frontend = Arc::clone(&state.frontend);
     let result = tokio::task::spawn_blocking(move || {
@@ -1652,14 +1648,9 @@ struct DetokenizeRequest {
 }
 
 async fn post_detokenize(State(state): State<Arc<HttpState>>, body: Bytes) -> Response {
-    let req: DetokenizeRequest = match serde_json::from_slice(&body) {
+    let req: DetokenizeRequest = match parse_admin_json(&body, "detokenize payload") {
         Ok(r) => r,
-        Err(e) => {
-            return admin_error(
-                StatusCode::BAD_REQUEST,
-                format!("invalid detokenize payload: {e}"),
-            );
-        }
+        Err(resp) => return resp,
     };
     let frontend = Arc::clone(&state.frontend);
     let result = tokio::task::spawn_blocking(move || {
@@ -1707,14 +1698,9 @@ struct RenderChatRequest {
 }
 
 async fn post_render_chat(State(state): State<Arc<HttpState>>, body: Bytes) -> Response {
-    let req: RenderChatRequest = match serde_json::from_slice(&body) {
+    let req: RenderChatRequest = match parse_admin_json(&body, "render_chat payload") {
         Ok(r) => r,
-        Err(e) => {
-            return admin_error(
-                StatusCode::BAD_REQUEST,
-                format!("invalid render_chat payload: {e}"),
-            );
-        }
+        Err(resp) => return resp,
     };
     let frontend = Arc::clone(&state.frontend);
     let model_cfg = state.runtime.config().clone();
@@ -1900,14 +1886,9 @@ async fn post_project_logits(State(state): State<Arc<HttpState>>, request: Reque
         }
         out
     } else {
-        let parsed: ProjectLogitsJson = match serde_json::from_slice(&raw) {
+        let parsed: ProjectLogitsJson = match parse_admin_json(&raw, "project_logits JSON") {
             Ok(p) => p,
-            Err(e) => {
-                return admin_error(
-                    StatusCode::BAD_REQUEST,
-                    format!("invalid project_logits JSON: {e}"),
-                );
-            }
+            Err(resp) => return resp,
         };
         if parsed.vectors.is_empty() {
             return admin_error(
@@ -2082,14 +2063,9 @@ async fn post_extract(State(state): State<Arc<HttpState>>, body: Bytes) -> Respo
         );
     }
 
-    let req: ExtractRequest = match serde_json::from_slice(&body) {
+    let req: ExtractRequest = match parse_admin_json(&body, "extract payload") {
         Ok(r) => r,
-        Err(e) => {
-            return admin_error(
-                StatusCode::BAD_REQUEST,
-                format!("invalid extract payload: {e}"),
-            );
-        }
+        Err(resp) => return resp,
     };
     let pool = match PoolKind::parse(&req.pool) {
         Ok(p) => p,
@@ -2689,14 +2665,9 @@ async fn post_patched_forward(State(state): State<Arc<HttpState>>, body: Bytes) 
         );
     }
 
-    let req: PatchedForwardRequest = match serde_json::from_slice(&body) {
+    let req: PatchedForwardRequest = match parse_admin_json(&body, "patched_forward payload") {
         Ok(r) => r,
-        Err(e) => {
-            return admin_error(
-                StatusCode::BAD_REQUEST,
-                format!("invalid patched_forward payload: {e}"),
-            );
-        }
+        Err(resp) => return resp,
     };
     let patch_mode = match parse_patch_mode(&req.patch_mode) {
         Ok(m) => m,
@@ -3143,14 +3114,9 @@ async fn post_patchscope(State(state): State<Arc<HttpState>>, body: Bytes) -> Re
         );
     }
 
-    let req: PatchscopeRequest = match serde_json::from_slice(&body) {
+    let req: PatchscopeRequest = match parse_admin_json(&body, "patchscope payload") {
         Ok(r) => r,
-        Err(e) => {
-            return admin_error(
-                StatusCode::BAD_REQUEST,
-                format!("invalid patchscope payload: {e}"),
-            );
-        }
+        Err(resp) => return resp,
     };
     if let Some(num_layers) = geom.num_layers()
         && req.inject_layer >= num_layers
@@ -3455,14 +3421,9 @@ async fn post_decisions(State(state): State<Arc<HttpState>>, body: Bytes) -> Res
         Ok(rt) => Arc::clone(rt),
         Err(err) => return map_overlay_error(err),
     };
-    let req: DecisionsRequest = match serde_json::from_slice(&body) {
+    let req: DecisionsRequest = match parse_admin_json(&body, "decisions payload") {
         Ok(r) => r,
-        Err(e) => {
-            return admin_error(
-                StatusCode::BAD_REQUEST,
-                format!("invalid decisions payload: {e}"),
-            );
-        }
+        Err(resp) => return resp,
     };
     if req.questions.is_empty() {
         return admin_error(
@@ -3887,11 +3848,9 @@ async fn post_nll(State(state): State<Arc<HttpState>>, body: Bytes) -> Response 
             "ScoredPrefill graphs are not exported in this model core",
         );
     }
-    let req: NllRequest = match serde_json::from_slice(&body) {
+    let req: NllRequest = match parse_admin_json(&body, "nll payload") {
         Ok(r) => r,
-        Err(e) => {
-            return admin_error(StatusCode::BAD_REQUEST, format!("invalid nll payload: {e}"));
-        }
+        Err(resp) => return resp,
     };
     let model_cfg = runtime.config();
     if let Err(err) = validate_token_ids(
@@ -4203,14 +4162,9 @@ async fn post_branch_steer(State(state): State<Arc<HttpState>>, body: Bytes) -> 
         Ok(rt) => Arc::clone(rt),
         Err(err) => return map_overlay_error(err),
     };
-    let req: BranchSteerRequest = match serde_json::from_slice(&body) {
+    let req: BranchSteerRequest = match parse_admin_json(&body, "branch_steer payload") {
         Ok(r) => r,
-        Err(e) => {
-            return admin_error(
-                StatusCode::BAD_REQUEST,
-                format!("invalid branch_steer payload: {e}"),
-            );
-        }
+        Err(resp) => return resp,
     };
     if !matches!(req.mode.as_str(), "sustained" | "impulse") {
         return admin_error(
@@ -5906,12 +5860,20 @@ mod tests {
             images: None,
             frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             ingress_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            control_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            telemetry_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            ws_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            ws_local_cache_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             max_body_bytes: 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 16,
             run: super::super::run_id(),
             ids: Default::default(),
             api_key: None,
+            admin_api_key: Some(TEST_OBS_ADMIN_KEY.to_owned()),
+            allow_unauthenticated_admin: false,
+            owner_header: None,
+            enable_grpc_continuations: false,
             videos: None,
             voice_store: None,
             responses: Arc::new(super::super::responses::ResponseStore::default()),
@@ -5940,16 +5902,22 @@ mod tests {
         (state, runtime, telemetry, hold_scored, hold_all)
     }
 
-    fn http_request_bytes(
+    const TEST_OBS_ADMIN_KEY: &str = "test-observatory-admin-key";
+
+    fn http_request_bytes_with_auth(
         addr: std::net::SocketAddr,
         method: &str,
         path: &str,
         content_type: Option<&str>,
+        auth_header: Option<&str>,
         body: &[u8],
     ) -> (u16, HashMap<String, String>, Vec<u8>) {
         let mut sock = TcpStream::connect(addr).unwrap();
         sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+        if let Some(auth) = auth_header {
+            req.push_str(&format!("Authorization: {auth}\r\n"));
+        }
         if let Some(ct) = content_type {
             req.push_str(&format!("Content-Type: {ct}\r\n"));
         }
@@ -5980,6 +5948,44 @@ mod tests {
         }
         let body_bytes = resp[split + 4..].to_vec();
         (status, headers, body_bytes)
+    }
+
+    fn http_request_bytes(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        content_type: Option<&str>,
+        body: &[u8],
+    ) -> (u16, HashMap<String, String>, Vec<u8>) {
+        let auth = format!("Bearer {TEST_OBS_ADMIN_KEY}");
+        http_request_bytes_with_auth(addr, method, path, content_type, Some(&auth), body)
+    }
+
+    async fn http_req_with_auth(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        content_type: Option<&str>,
+        auth_header: Option<&str>,
+        body: &[u8],
+    ) -> (u16, HashMap<String, String>, Vec<u8>) {
+        let method = method.to_owned();
+        let path = path.to_owned();
+        let content_type = content_type.map(str::to_owned);
+        let auth_header = auth_header.map(str::to_owned);
+        let body = body.to_vec();
+        tokio::task::spawn_blocking(move || {
+            http_request_bytes_with_auth(
+                addr,
+                &method,
+                &path,
+                content_type.as_deref(),
+                auth_header.as_deref(),
+                &body,
+            )
+        })
+        .await
+        .unwrap()
     }
 
     async fn http_req(
@@ -6147,7 +6153,10 @@ mod tests {
         let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         sock.write_all(
-            b"GET /admin/observatory/taps/stream HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            format!(
+                "GET /admin/observatory/taps/stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TEST_OBS_ADMIN_KEY}\r\n\r\n"
+            )
+            .as_bytes(),
         )
         .await
         .unwrap();
@@ -8101,12 +8110,20 @@ mod tests {
             images: Some(processor),
             frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             ingress_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            control_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            telemetry_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            ws_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            ws_local_cache_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             max_body_bytes: 2 * 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: super::super::run_id(),
             ids: Default::default(),
             api_key: None,
+            admin_api_key: Some(TEST_OBS_ADMIN_KEY.to_owned()),
+            allow_unauthenticated_admin: false,
+            owner_header: None,
+            enable_grpc_continuations: false,
             videos: None,
             voice_store: None,
             responses: Arc::new(super::super::responses::ResponseStore::default()),
@@ -8417,12 +8434,20 @@ mod tests {
             images: None,
             frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             ingress_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            control_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            telemetry_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            ws_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            ws_local_cache_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             max_body_bytes: 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: super::super::run_id(),
             ids: Default::default(),
             api_key: None,
+            admin_api_key: Some(TEST_OBS_ADMIN_KEY.to_owned()),
+            allow_unauthenticated_admin: false,
+            owner_header: None,
+            enable_grpc_continuations: false,
             videos: None,
             voice_store: None,
             responses: Arc::new(super::super::responses::ResponseStore::default()),
@@ -8650,7 +8675,10 @@ mod tests {
         let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         sock.write_all(
-            b"GET /admin/observatory/taps/stream HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            format!(
+                "GET /admin/observatory/taps/stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TEST_OBS_ADMIN_KEY}\r\n\r\n"
+            )
+            .as_bytes(),
         )
         .await
         .unwrap();
@@ -8703,6 +8731,139 @@ mod tests {
             "dropping idle taps stream client must release obs_tap_enable -> 0"
         );
         server_task.abort();
+        let _ = runtime.close();
+    }
+
+    #[tokio::test]
+    async fn observatory_admin_routes_enforce_admin_authorize_fail_closed_and_json_safety() {
+        let (base_state, runtime, _tel, _hold) = test_observatory_fixture(1, true, false);
+        let clone_with_keys = |api_key: Option<&str>, admin_key: Option<&str>| {
+            Arc::new(HttpState {
+                first_response: Arc::clone(&base_state.first_response),
+                log_to_stderr: false,
+                runtime: base_state.runtime.clone(),
+                capabilities: Arc::clone(&base_state.capabilities),
+                frontend: Arc::clone(&base_state.frontend),
+                images: None,
+                frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+                ingress_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+                control_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+                telemetry_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+                ws_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+                ws_local_cache_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                max_body_bytes: 1024 * 1024,
+                frontend_capacity: 2,
+                ingress_capacity: 8,
+                run: super::super::run_id(),
+                ids: Default::default(),
+                api_key: api_key.map(str::to_owned),
+                admin_api_key: admin_key.map(str::to_owned),
+                allow_unauthenticated_admin: false,
+                owner_header: None,
+                enable_grpc_continuations: false,
+                videos: None,
+                voice_store: None,
+                responses: Arc::new(super::super::responses::ResponseStore::default()),
+                continuations: Arc::new(super::super::continuations::ContinuationStore::default()),
+                served_names: Vec::new(),
+                thinking_token_budget: None,
+                context_hint: String::new(),
+                capacity_hint: String::new(),
+                response_model: base_state.response_model.clone(),
+                aliases: Arc::clone(&base_state.aliases),
+                overlays: Arc::clone(&base_state.overlays),
+                observatory: Arc::clone(&base_state.observatory),
+                started: Instant::now(),
+                generated: Mutex::new(VecDeque::new()),
+                accepting: Mutex::new(true),
+                sleep_paused_admission: AtomicBool::new(false),
+                sleep_on_idle: None,
+                sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+                wake_on_request: false,
+                last_activity_ms: Default::default(),
+                shutdown_tx: tokio::sync::watch::channel(false).0,
+                admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+                in_flight_wake: Mutex::new(None),
+                chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
+            })
+        };
+
+        // 1) Configured serving key + dedicated admin key: unauth -> 401, serving key -> 401, admin key -> 200.
+        let authed = clone_with_keys(Some("serving-key"), Some("obs-admin-key"));
+        let tcp1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = tcp1.local_addr().unwrap();
+        let listener1 = crate::server::listener::HttpListener::with_limits(tcp1, false, 16);
+        let task1 = tokio::spawn(crate::server::listener::serve_http(
+            listener1,
+            admin_router(authed),
+            std::future::pending::<()>(),
+        ));
+
+        let (st_unauth, _, _) =
+            http_req_with_auth(addr1, "GET", "/admin/observatory/info", None, None, b"").await;
+        assert_eq!(st_unauth, 401);
+
+        let (st_serving, _, _) = http_req_with_auth(
+            addr1,
+            "GET",
+            "/admin/observatory/info",
+            None,
+            Some("Bearer serving-key"),
+            b"",
+        )
+        .await;
+        assert_eq!(st_serving, 401);
+
+        let (st_admin, _, _) = http_req_with_auth(
+            addr1,
+            "GET",
+            "/admin/observatory/info",
+            None,
+            Some("Bearer obs-admin-key"),
+            b"",
+        )
+        .await;
+        assert_eq!(st_admin, 200);
+
+        // Pre-parse JSON depth safety on POST /admin/observatory/tokenize.
+        let deep_json = format!(
+            "{}0{}",
+            "[".repeat(crate::security::MAX_JSON_NESTING_DEPTH + 16),
+            "]".repeat(crate::security::MAX_JSON_NESTING_DEPTH + 16),
+        );
+        let (st_deep, _, _) = http_req_with_auth(
+            addr1,
+            "POST",
+            "/admin/observatory/tokenize",
+            Some("application/json"),
+            Some("Bearer obs-admin-key"),
+            deep_json.as_bytes(),
+        )
+        .await;
+        assert_eq!(st_deep, 400);
+        task1.abort();
+
+        // 2) No admin key configured -> fail-closed 403.
+        let unset = clone_with_keys(Some("serving-key"), None);
+        let tcp2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = tcp2.local_addr().unwrap();
+        let listener2 = crate::server::listener::HttpListener::with_limits(tcp2, false, 16);
+        let task2 = tokio::spawn(crate::server::listener::serve_http(
+            listener2,
+            admin_router(unset),
+            std::future::pending::<()>(),
+        ));
+        let (st_unset, _, _) = http_req_with_auth(
+            addr2,
+            "GET",
+            "/admin/observatory/info",
+            None,
+            Some("Bearer serving-key"),
+            b"",
+        )
+        .await;
+        assert_eq!(st_unset, 403);
+        task2.abort();
         let _ = runtime.close();
     }
 }

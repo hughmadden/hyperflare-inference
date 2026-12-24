@@ -5432,6 +5432,10 @@ fn http_state_for_manifest(
         images: None,
         frontend_slots: Arc::new(Semaphore::new(1)),
         ingress_slots: Arc::new(Semaphore::new(4)),
+        control_slots: Arc::new(Semaphore::new(16)),
+        telemetry_slots: Arc::new(Semaphore::new(16)),
+        ws_slots: Arc::new(Semaphore::new(8)),
+        ws_local_cache_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
@@ -5444,6 +5448,10 @@ fn http_state_for_manifest(
         run: crate::server::run_id(),
         ids: Default::default(),
         api_key,
+        admin_api_key: None,
+        allow_unauthenticated_admin: false,
+        owner_header: None,
+        enable_grpc_continuations: false,
         videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -5503,13 +5511,6 @@ fn server_snapshot_and_request_drain_preserve_pause_resume_state() {
 async fn images_generations_on_text_core_returns_unsupported_feature() {
     let (sender, _receiver) = mpsc::sync_channel(4);
     let state = http_state(sender, None);
-    let ingress = Arc::new(
-        state
-            .ingress_slots
-            .clone()
-            .try_acquire_owned()
-            .unwrap(),
-    );
     let request = axum::http::Request::builder()
         .method("POST")
         .uri("/v1/images/generations")
@@ -5520,7 +5521,6 @@ async fn images_generations_on_text_core_returns_unsupported_feature() {
         .unwrap();
     let response = super::super::images::generate(
         axum::extract::State(state),
-        axum::Extension(ingress),
         request,
     )
     .await;
@@ -5672,17 +5672,16 @@ async fn http_generation_request_observed(
     Arc<super::super::HttpState>,
 ) {
     use super::super::http;
-    use axum::{Extension, extract::State};
+    use axum::extract::State;
     let (sender, receiver) = mpsc::sync_channel(4);
     let state = http_state_for(Fixture::new(), sender, None, served_names);
-    let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
     let request = axum::http::Request::builder()
         .method("POST")
         .uri(path)
         .header("content-type", "application/json")
         .body(axum::body::Body::from(body.to_string()))
         .unwrap();
-    let response = tokio::spawn(http::generate(State(state.clone()), Extension(ingress), request));
+    let response = tokio::spawn(http::generate(State(state.clone()), request));
     let incoming = tokio::task::spawn_blocking(move || {
         receiver
             .recv_timeout(std::time::Duration::from_secs(5))
@@ -5811,7 +5810,7 @@ async fn unread_http_stream_preserves_all_tokens_and_its_terminal_event() {
 
 #[tokio::test]
 async fn disabled_parallel_calls_complete_http_and_stop_decoding() {
-    use axum::{Extension, extract::State};
+    use axum::extract::State;
     use crate::model::contract::{ToolParser, ToolParserKind};
     use serde_json::{Value, json};
     for path in ["/v1/chat/completions", "/v1/messages", "/v1/responses"] {
@@ -5846,11 +5845,10 @@ async fn disabled_parallel_calls_complete_http_and_stop_decoding() {
                 body["tools"] = json!([{"type":"function","name":"lookup","parameters":{
                     "type":"object","properties":{"n":{"type":"string"}}}}]);
             }
-            let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
             let request = axum::http::Request::builder().method("POST").uri(path)
                 .header("content-type", "application/json").header("anthropic-version", "2023-06-01")
                 .body(axum::body::Body::from(body.to_string())).unwrap();
-            let response = tokio::spawn(super::super::http::generate(State(state.clone()), Extension(ingress), request));
+            let response = tokio::spawn(super::super::http::generate(State(state.clone()), request));
             let mut incoming = tokio::task::spawn_blocking(move || {
                 receiver
                     .recv_timeout(std::time::Duration::from_secs(5))
@@ -5959,7 +5957,7 @@ async fn disabled_parallel_calls_complete_http_and_stop_decoding() {
 
 #[tokio::test]
 async fn responses_http_generate_echoes_tools_and_text_format_across_lifecycle() {
-    use axum::{Extension, extract::State};
+    use axum::extract::State;
     use serde_json::{Value, json};
 
     let json_schema_format = json!({
@@ -6027,14 +6025,13 @@ async fn responses_http_generate_echoes_tools_and_text_format_across_lifecycle()
         (state, receiver)
     };
     let send = |state: Arc<super::super::HttpState>, body: Value| async move {
-        let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
         let request = axum::http::Request::builder()
             .method("POST")
             .uri("/v1/responses")
             .header("content-type", "application/json")
             .body(axum::body::Body::from(body.to_string()))
             .unwrap();
-        super::super::http::generate(State(state), Extension(ingress), request).await
+        super::super::http::generate(State(state), request).await
     };
 
     // Invalid text.format returns HTTP 400 without admitting work to the model queue.
@@ -6205,7 +6202,7 @@ async fn responses_http_generate_echoes_tools_and_text_format_across_lifecycle()
 
 #[tokio::test]
 async fn paused_http_bodies_preserve_output_and_completion_for_every_protocol() {
-    use axum::{Extension, extract::State};
+    use axum::extract::State;
     use futures_util::StreamExt;
     use serde_json::json;
     for (path, mut body, terminal) in [
@@ -6237,7 +6234,6 @@ async fn paused_http_bodies_preserve_output_and_completion_for_every_protocol() 
         let state = http_state_for(fixture, sender, None, &[]);
         body["model"] = json!("qwen-worker-phases");
         body["stream"] = json!(true);
-        let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
         let request = axum::http::Request::builder()
             .method("POST")
             .uri(path)
@@ -6246,7 +6242,7 @@ async fn paused_http_bodies_preserve_output_and_completion_for_every_protocol() 
             .body(axum::body::Body::from(body.to_string()))
             .unwrap();
         let response =
-            super::super::http::generate(State(state.clone()), Extension(ingress), request).await;
+            super::super::http::generate(State(state.clone()), request).await;
         assert_eq!(response.status(), axum::http::StatusCode::OK, "{path}");
         let incoming = receiver.try_recv().unwrap().into_text().remove(0);
         incoming.notify_admission(Ok(()));
@@ -6307,7 +6303,7 @@ async fn paused_http_bodies_preserve_output_and_completion_for_every_protocol() 
 #[tokio::test]
 async fn http_operator_thinking_budget_defaults_and_request_overrides() {
     use super::super::http;
-    use axum::{Extension, extract::State};
+    use axum::extract::State;
     use serde_json::json;
     for path in [
         "/v1/chat/completions",
@@ -6334,7 +6330,6 @@ async fn http_operator_thinking_budget_defaults_and_request_overrides() {
             } else if path != "/v1/completions" {
                 body["thinking_token_budget"] = json!(explicit);
             }
-            let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
             let request = axum::http::Request::builder()
                 .method("POST")
                 .uri(path)
@@ -6342,7 +6337,7 @@ async fn http_operator_thinking_budget_defaults_and_request_overrides() {
                 .header("anthropic-version", "2023-06-01")
                 .body(axum::body::Body::from(body.to_string()))
                 .unwrap();
-            let response = tokio::spawn(http::generate(State(state), Extension(ingress), request));
+            let response = tokio::spawn(http::generate(State(state), request));
             let incoming = tokio::task::spawn_blocking(move || {
                 receiver
                     .recv_timeout(std::time::Duration::from_secs(5))
@@ -10935,7 +10930,6 @@ async fn http_preparation_failures_preserve_typed_error_codes_and_protocol_envel
         encoding: Option<&str>,
         payload: String,
     ) -> (axum::http::StatusCode, serde_json::Value) {
-        let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
         let mut builder = axum::http::Request::builder()
             .method("POST")
             .uri(path)
@@ -10949,7 +10943,6 @@ async fn http_preparation_failures_preserve_typed_error_codes_and_protocol_envel
         let request = builder.body(axum::body::Body::from(payload)).unwrap();
         let response = super::super::http::generate(
             axum::extract::State(state),
-            axum::Extension(ingress),
             request,
         )
         .await;
@@ -12494,8 +12487,7 @@ async fn send_http_generate(
     path: &str,
     body: serde_json::Value,
 ) -> tokio::task::JoinHandle<axum::response::Response> {
-    use axum::{Extension, extract::State};
-    let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
+    use axum::extract::State;
     let request = axum::http::Request::builder()
         .method("POST")
         .uri(path)
@@ -12505,7 +12497,6 @@ async fn send_http_generate(
         .unwrap();
     tokio::spawn(super::super::http::generate(
         State(state.clone()),
-        Extension(ingress),
         request,
     ))
 }
@@ -12514,7 +12505,6 @@ async fn send_http_generate(
 async fn tokenize_matches_prepared_chat_prompt() {
     use crate::model::contract::{ToolParser, ToolParserKind};
     use axum::{
-        Extension,
         body::{Body, to_bytes},
         extract::State,
         http::{Request, StatusCode},
@@ -12559,7 +12549,6 @@ async fn tokenize_matches_prepared_chat_prompt() {
     for (body, expected_count) in cases {
         let response = super::super::tokenize::handle(
             State(state.clone()),
-            Extension(Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap())),
             Request::post("/tokenize")
                 .body(Body::from(body.to_string()))
                 .unwrap(),
@@ -12591,7 +12580,7 @@ async fn tokenize_matches_prepared_chat_prompt() {
 
 #[tokio::test]
 async fn tokenize_continuation_and_strict_tool_validation() {
-    use axum::{Extension, body::{Body, to_bytes}, extract::State, http::{Request, StatusCode}};
+    use axum::{body::{Body, to_bytes}, extract::State, http::{Request, StatusCode}};
     use crate::model::contract::{ToolParser, ToolParserKind};
     let mut alphabet = tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
         .into_iter().filter(|ch| !matches!(ch, 'a' | 'b' | 'c' | 'd' | 'x'))
@@ -12629,7 +12618,6 @@ async fn tokenize_continuation_and_strict_tool_validation() {
     for (body, expected) in cases {
         let response = super::super::tokenize::handle(
             State(state.clone()),
-            Extension(Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap())),
             Request::post("/tokenize").body(Body::from(body.to_string())).unwrap(),
         ).await;
         let status = response.status();
@@ -12646,7 +12634,7 @@ async fn tokenize_continuation_and_strict_tool_validation() {
 
 #[tokio::test]
 async fn tokenize_chat_rejects_special_tokens_even_with_bos_template() {
-    use axum::{Extension, body::{Body, to_bytes}, extract::State, http::{Request, StatusCode}};
+    use axum::{body::{Body, to_bytes}, extract::State, http::{Request, StatusCode}};
     for bos in [false, true] {
         let fixture = Fixture::with_template_and_bos(
             b"{% mark %}{{ messages[0].content }}", &["<eos>"], &[], bos,
@@ -12657,9 +12645,8 @@ async fn tokenize_chat_rejects_special_tokens_even_with_bos_template() {
         let call = |body: serde_json::Value| {
             let state = state.clone();
             async move {
-                let ingress = Extension(Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap()));
                 super::super::tokenize::handle(
-                    State(state), ingress,
+                    State(state),
                     Request::post("/tokenize").body(Body::from(body.to_string())).unwrap(),
                 ).await
             }
@@ -12696,7 +12683,7 @@ async fn tokenize_chat_rejects_special_tokens_even_with_bos_template() {
 
 #[tokio::test]
 async fn tokenize_caps_over_context_prompts_and_enforces_rejected_tokens() {
-    use axum::{Extension, body::{Body, to_bytes}, extract::State, http::{Request, StatusCode}};
+    use axum::{body::{Body, to_bytes}, extract::State, http::{Request, StatusCode}};
     let mut fixture = Fixture::with_template(b"{% mark %}{{ messages[0].content }}", &["<eos>"], &[]);
     fixture.config.limits.max_sequence_tokens = 1;
     // Fixture vocabulary: a=0, b=1, c=2, d=3, x=4.
@@ -12713,7 +12700,6 @@ async fn tokenize_caps_over_context_prompts_and_enforces_rejected_tokens() {
     for (body, expected, message) in cases {
         let response = super::super::tokenize::handle(
             State(state.clone()),
-            Extension(Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap())),
             Request::post("/tokenize").body(Body::from(body)).unwrap(),
         ).await;
         assert_eq!(response.status(), expected, "{body}");
@@ -13350,7 +13336,7 @@ async fn http_normal_completion_and_multichoice_output_failure_accounting() {
 
 #[tokio::test]
 async fn continuous_usage_streams_report_reused_prompt_tokens_and_preserve_messages() {
-    use axum::{Extension, extract::State};
+    use axum::extract::State;
     use serde_json::{Value, json};
 
     fn parse_sse_json(text: &str) -> Vec<(Option<String>, Value)> {
@@ -13425,7 +13411,6 @@ async fn continuous_usage_streams_report_reused_prompt_tokens_and_preserve_messa
         body: Value,
         samples: &[u32],
     ) -> (Vec<(Option<String>, Value)>, Vec<u64>) {
-        let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
         let request = axum::http::Request::builder()
             .method("POST")
             .uri(path)
@@ -13435,7 +13420,6 @@ async fn continuous_usage_streams_report_reused_prompt_tokens_and_preserve_messa
             .unwrap();
         let response = tokio::spawn(super::super::http::generate(
             State(state.clone()),
-            Extension(ingress),
             request,
         ));
         let mut incoming = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -13771,7 +13755,7 @@ async fn completions_continuous_usage_tracks_staggered_first_choice_readiness() 
 
 #[tokio::test]
 async fn chat_continuous_usage_preserves_initial_cached_tokens_across_preemption() {
-    use axum::{Extension, extract::State};
+    use axum::extract::State;
     use serde_json::{Value, json};
 
     // Exercise both an initial prefix hit (13) and an initial prefix miss (0)
@@ -13818,8 +13802,6 @@ async fn chat_continuous_usage_preserves_initial_cached_tokens_across_preemption
             fence += 1;
         }
         assert!(worker.publish().unwrap());
-
-        let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
         let request = axum::http::Request::builder()
             .method("POST")
             .uri("/v1/chat/completions")
@@ -13836,7 +13818,6 @@ async fn chat_continuous_usage_preserves_initial_cached_tokens_across_preemption
             .unwrap();
         let response = tokio::spawn(super::super::http::generate(
             State(state.clone()),
-            Extension(ingress),
             request,
         ));
         let mut incoming = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -15792,6 +15773,10 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         images: None,
         frontend_slots: Arc::new(Semaphore::new(1)),
         ingress_slots: Arc::new(Semaphore::new(4)),
+        control_slots: Arc::new(Semaphore::new(16)),
+        telemetry_slots: Arc::new(Semaphore::new(16)),
+        ws_slots: Arc::new(Semaphore::new(8)),
+        ws_local_cache_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
@@ -15804,6 +15789,10 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         run: crate::server::run_id(),
         ids: Default::default(),
         api_key: Some("secret-admin-key".into()),
+        admin_api_key: Some("secret-admin-key".into()),
+        allow_unauthenticated_admin: false,
+        owner_header: None,
+        enable_grpc_continuations: false,
         videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -16172,6 +16161,10 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         images: None,
         frontend_slots: Arc::new(Semaphore::new(1)),
         ingress_slots: Arc::new(Semaphore::new(4)),
+        control_slots: Arc::new(Semaphore::new(16)),
+        telemetry_slots: Arc::new(Semaphore::new(16)),
+        ws_slots: Arc::new(Semaphore::new(8)),
+        ws_local_cache_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
@@ -16184,6 +16177,10 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         run: crate::server::run_id(),
         ids: Default::default(),
         api_key: None,
+        admin_api_key: None,
+        allow_unauthenticated_admin: true,
+        owner_header: None,
+        enable_grpc_continuations: false,
         videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -16670,12 +16667,20 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
         images: None,
         frontend_slots: Arc::new(Semaphore::new(4)),
         ingress_slots: Arc::new(Semaphore::new(4)),
+        control_slots: Arc::new(Semaphore::new(16)),
+        telemetry_slots: Arc::new(Semaphore::new(16)),
+        ws_slots: Arc::new(Semaphore::new(8)),
+        ws_local_cache_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         max_body_bytes: 65536,
         frontend_capacity: 4,
         ingress_capacity: 4,
         run: crate::server::run_id(),
         ids: Default::default(),
         api_key: None,
+        admin_api_key: None,
+        allow_unauthenticated_admin: true,
+        owner_header: None,
+        enable_grpc_continuations: false,
         videos: None,
         voice_store: None,
         responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -17022,12 +17027,20 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
         images: None,
         frontend_slots: Arc::new(Semaphore::new(4)),
         ingress_slots: Arc::new(Semaphore::new(4)),
+        control_slots: Arc::new(Semaphore::new(16)),
+        telemetry_slots: Arc::new(Semaphore::new(16)),
+        ws_slots: Arc::new(Semaphore::new(8)),
+        ws_local_cache_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         max_body_bytes: 65536,
         frontend_capacity: 4,
         ingress_capacity: 4,
         run: crate::server::run_id(),
         ids: Default::default(),
         api_key: None,
+        admin_api_key: None,
+        allow_unauthenticated_admin: true,
+        owner_header: None,
+        enable_grpc_continuations: false,
         videos: None,
         voice_store: None,
         responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -17228,12 +17241,20 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
         images: None,
         frontend_slots: Arc::new(Semaphore::new(4)),
         ingress_slots: Arc::new(Semaphore::new(4)),
+        control_slots: Arc::new(Semaphore::new(16)),
+        telemetry_slots: Arc::new(Semaphore::new(16)),
+        ws_slots: Arc::new(Semaphore::new(8)),
+        ws_local_cache_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         max_body_bytes: 65536,
         frontend_capacity: 4,
         ingress_capacity: 4,
         run: crate::server::run_id(),
         ids: Default::default(),
         api_key: None,
+        admin_api_key: None,
+        allow_unauthenticated_admin: true,
+        owner_header: None,
+        enable_grpc_continuations: false,
         videos: None,
         voice_store: None,
         responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -17854,12 +17875,20 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
         images: None,
         frontend_slots: Arc::new(Semaphore::new(4)),
         ingress_slots: Arc::new(Semaphore::new(4)),
+        control_slots: Arc::new(Semaphore::new(16)),
+        telemetry_slots: Arc::new(Semaphore::new(16)),
+        ws_slots: Arc::new(Semaphore::new(8)),
+        ws_local_cache_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         max_body_bytes: 65536,
         frontend_capacity: 4,
         ingress_capacity: 4,
         run: crate::server::run_id(),
         ids: Default::default(),
         api_key: None,
+        admin_api_key: None,
+        allow_unauthenticated_admin: true,
+        owner_header: None,
+        enable_grpc_continuations: false,
         videos: None,
         voice_store: None,
         responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -18496,12 +18525,20 @@ impl ControlledWakeHarness {
             images: None,
             frontend_slots: Arc::new(Semaphore::new(4)),
             ingress_slots: Arc::new(Semaphore::new(4)),
+            control_slots: Arc::new(Semaphore::new(16)),
+            telemetry_slots: Arc::new(Semaphore::new(16)),
+            ws_slots: Arc::new(Semaphore::new(8)),
+            ws_local_cache_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             max_body_bytes: 65536,
             frontend_capacity: 4,
             ingress_capacity: 4,
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            admin_api_key: None,
+            allow_unauthenticated_admin: true,
+            owner_header: None,
+            enable_grpc_continuations: false,
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -19109,7 +19146,7 @@ async fn restore_sleep_paused_admission_preserves_flag_while_sleep_transitioning
 #[tokio::test]
 async fn http_sampling_clamps_record_only_after_admission_and_once_per_request() {
     use super::super::http;
-    use axum::{Extension, extract::State, http::StatusCode};
+    use axum::{extract::State, http::StatusCode};
 
     let clamp_counts = |state: &Arc<super::super::HttpState>| -> Vec<u64> {
         let (model, _) = state.text_runtime().unwrap();
@@ -19144,7 +19181,6 @@ async fn http_sampling_clamps_record_only_after_admission_and_once_per_request()
         let (sender, receiver) = mpsc::sync_channel(4);
         let state = http_state_for(Fixture::new(), sender, None, &[]);
         drop(receiver);
-        let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
         let body = serde_json::json!({
             "model": "qwen-worker-phases",
             "prompt": "a",
@@ -19159,7 +19195,7 @@ async fn http_sampling_clamps_record_only_after_admission_and_once_per_request()
             .header("content-type", "application/json")
             .body(axum::body::Body::from(body.to_string()))
             .unwrap();
-        let resp = http::generate(State(state.clone()), Extension(ingress), req).await;
+        let resp = http::generate(State(state.clone()), req).await;
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(clamp_counts(&state), vec![0; 7]);
     }
@@ -19221,7 +19257,6 @@ async fn http_sampling_clamps_record_only_after_admission_and_once_per_request()
         assert_eq!(clamp_counts(&state), vec![1, 0, 1, 0, 0, 0, 0]);
 
         // Follow-up zero-limit completion on the same server leaves counters untouched.
-        let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
         let zero_body = serde_json::json!({
             "model": "qwen-worker-phases",
             "prompt": "a",
@@ -19236,7 +19271,7 @@ async fn http_sampling_clamps_record_only_after_admission_and_once_per_request()
             .header("content-type", "application/json")
             .body(axum::body::Body::from(zero_body.to_string()))
             .unwrap();
-        let zero_resp = http::generate(State(state.clone()), Extension(ingress), zero_req).await;
+        let zero_resp = http::generate(State(state.clone()), zero_req).await;
         assert_eq!(zero_resp.status(), StatusCode::OK);
         assert_eq!(clamp_counts(&state), vec![1, 0, 1, 0, 0, 0, 0]);
     }
@@ -19353,7 +19388,7 @@ async fn http_sampling_clamps_record_only_after_admission_and_once_per_request()
 
 #[tokio::test]
 async fn chat_multi_choice_http_buffered_streaming_observation_and_prompt_logprobs() {
-    use axum::{Extension, extract::State};
+    use axum::extract::State;
     use serde_json::{Value, json};
 
     // 1. Buffered Chat n = 3 with seed advancement, token observation, and sibling reuse.
@@ -19633,7 +19668,6 @@ async fn chat_multi_choice_http_buffered_streaming_observation_and_prompt_logpro
     let (sender, receiver) = mpsc::sync_channel(4);
     let state = http_state_for_manifest(scored_fixture, Some(scored_manifest), sender, None, &[]);
     assert!(state.capabilities.prompt_logprobs);
-    let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
     let req = axum::http::Request::builder()
         .method("POST")
         .uri("/v1/chat/completions")
@@ -19651,7 +19685,6 @@ async fn chat_multi_choice_http_buffered_streaming_observation_and_prompt_logpro
         .unwrap();
     let response = tokio::spawn(super::super::http::generate(
         State(state.clone()),
-        Extension(ingress),
         req,
     ));
     let incoming = tokio::task::spawn_blocking(move || {
@@ -19703,7 +19736,7 @@ async fn chat_multi_choice_http_buffered_streaming_observation_and_prompt_logpro
 
 #[tokio::test]
 async fn chat_multi_choice_parallel_tool_limit_isolates_per_choice() {
-    use axum::{Extension, extract::State};
+    use axum::extract::State;
     use crate::model::contract::{ToolParser, ToolParserKind};
     use serde_json::{Value, json};
 
@@ -19752,7 +19785,6 @@ async fn chat_multi_choice_parallel_tool_limit_isolates_per_choice() {
                 "parameters": {"type": "object", "properties": {"n": {"type": "string"}}}
             }}],
         });
-        let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
         let request = axum::http::Request::builder()
             .method("POST")
             .uri("/v1/chat/completions")
@@ -19762,7 +19794,6 @@ async fn chat_multi_choice_parallel_tool_limit_isolates_per_choice() {
         let response = tokio::spawn(async move {
             let response = super::super::http::generate(
                 State(state.clone()),
-                Extension(ingress),
                 request,
             )
             .await;
@@ -23385,7 +23416,10 @@ pub(in crate::server) fn grpc_alias_test_state(
     fixture.config.contract = crate::model::testing::metadata();
     enable_steering_core_parameter(&mut fixture.config);
     let (sender, _receiver) = mpsc::sync_channel(4);
-    http_state_with_aliases(fixture, sender, aliases)
+    let state = http_state_with_aliases(fixture, sender, aliases);
+    let mut owned = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("fresh state has single owner"));
+    owned.enable_grpc_continuations = true;
+    Arc::new(owned)
 }
 
 fn http_json_request(
@@ -24102,5 +24136,174 @@ async fn hybrid_model_alias_enforces_allowlist_defaults_locked_keys_and_prefix_i
             );
         }
     }
+    serving.abort();
+}
+
+#[tokio::test]
+async fn security_hardening_regression_suite() {
+    use axum::http::header::HeaderName;
+    use std::io::{Read, Write};
+
+    let raw_http = |addr: std::net::SocketAddr, req: String| async move {
+        tokio::task::spawn_blocking(move || {
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            let _ = stream.read_to_string(&mut resp);
+            let (head, payload) = resp.split_once("\r\n\r\n").unwrap_or((&resp, ""));
+            let status: u16 = head
+                .lines()
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            (status, payload.to_owned())
+        })
+        .await
+        .unwrap()
+    };
+
+    let build_state = |admin_key: Option<String>| {
+        let (sender, _receiver) = mpsc::sync_channel(4);
+        let base = http_state_for(Fixture::new(), sender, Some("serving-key".into()), &[]);
+        let mut inner = Arc::try_unwrap(base).ok().unwrap();
+        inner.admin_api_key = admin_key;
+        inner.allow_unauthenticated_admin = false;
+        inner.owner_header = Some(HeaderName::from_static("x-flare-owner"));
+        inner.enable_grpc_continuations = false;
+        inner.ingress_slots = Arc::new(tokio::sync::Semaphore::new(2));
+        inner.ingress_capacity = 2;
+        Arc::new(inner)
+    };
+
+    // 1. Item 1 (fail-closed when no admin_api_key is configured): 403 even with serving key!
+    {
+        let state = build_state(None);
+        let app = super::super::router(state, &[], 65536);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (code, _) = raw_http(
+            addr,
+            "POST /v1/cache/reset HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer serving-key\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+        ).await;
+        assert_eq!(code, 403, "admin route must fail closed (403) when admin key is unset");
+        serving.abort();
+    }
+
+    // 2. Full hardened router with separate admin_api_key + X-Flare-Owner + gRPC disabled
+    let state = build_state(Some("admin-only-key".into()));
+    let app = super::super::router(state.clone(), &[], 65536);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    // Item 1: serving key rejected (401) on admin routes, admin key accepted (200)
+    let (code, _) = raw_http(
+        addr,
+        "GET /v1/sleep HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer serving-key\r\nConnection: close\r\n\r\n".into(),
+    ).await;
+    assert_eq!(code, 401, "serving key must never authorize admin routes");
+    let (code, _) = raw_http(
+        addr,
+        "GET /v1/sleep HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer admin-only-key\r\nConnection: close\r\n\r\n".into(),
+    ).await;
+    assert_eq!(code, 200, "dedicated admin key must authorize /v1/sleep");
+
+    // N1: Stored response owner isolation (owner A gets 200, owner B & anon get 404)
+    let mut h_alice = axum::http::HeaderMap::new();
+    h_alice.insert("x-flare-owner", "alice".parse().unwrap());
+    let alice_owner = crate::security::CallerOwner::from_headers(
+        &h_alice,
+        state.owner_header.as_ref(),
+    );
+    let resp_id = crate::security::random_id("resp-");
+    assert_eq!(resp_id.len(), 37);
+    let cached = crate::server::responses::CachedResponse::new_with_owner(
+        resp_id.clone(),
+        "test-model".into(),
+        alice_owner,
+        vec![],
+        None,
+        Some(serde_json::json!({"id": resp_id, "object": "response", "status": "completed"})),
+    );
+    state.responses.insert(Arc::new(cached));
+
+    let (code_bob, _) = raw_http(
+        addr,
+        format!("GET /v1/responses/{resp_id} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer serving-key\r\nX-Flare-Owner: bob\r\nConnection: close\r\n\r\n"),
+    ).await;
+    assert_eq!(code_bob, 404, "Bob must not read Alice's stored response");
+
+    let (code_anon, _) = raw_http(
+        addr,
+        format!("DELETE /v1/responses/{resp_id} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer serving-key\r\nConnection: close\r\n\r\n"),
+    ).await;
+    assert_eq!(code_anon, 404, "Anonymous caller must not delete Alice's stored response");
+
+    let (code_alice, _) = raw_http(
+        addr,
+        format!("GET /v1/responses/{resp_id} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer serving-key\r\nX-Flare-Owner: alice\r\nConnection: close\r\n\r\n"),
+    ).await;
+    assert_eq!(code_alice, 200, "Alice must read her own stored response");
+
+    let (code_del, _) = raw_http(
+        addr,
+        format!("DELETE /v1/responses/{resp_id} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer serving-key\r\nX-Flare-Owner: alice\r\nConnection: close\r\n\r\n"),
+    ).await;
+    assert_eq!(code_del, 200, "Alice must delete her own stored response");
+
+    // N2: /v1/audio/speech fails immediately for non-speech model even if ingress slots are full
+    let _p1 = state.ingress_slots.clone().try_acquire_owned().unwrap();
+    let _p2 = state.ingress_slots.clone().try_acquire_owned().unwrap();
+    let (code_speech, _) = raw_http(
+        addr,
+        "POST /v1/audio/speech HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer serving-key\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".into(),
+    ).await;
+    assert_eq!(code_speech, 400, "/v1/audio/speech must refuse before admission on non-speech core");
+    drop(_p1);
+    drop(_p2);
+
+    // N6: gRPC ContinuationService unmounted by default -> 404
+    let (code_grpc, _) = raw_http(
+        addr,
+        "POST /flare.helios.continuations.v1.ContinuationService/GetCapabilities HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer serving-key\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+    ).await;
+    assert_eq!(code_grpc, 404, "gRPC routes must not be mounted when disabled");
+
+    // N9/N10: RawValue private marker & deep nesting -> 400
+    let raw_payload = r#"{"model":"test-model","messages":[{"role":"user","content":"hi"}],"n":{"$serde_json::private::RawValue":"2"}}"#;
+    let (code_raw, _) = raw_http(
+        addr,
+        format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer serving-key\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{raw_payload}", raw_payload.len()),
+    ).await;
+    assert_eq!(code_raw, 400, "RawValue marker must be rejected with 400");
+
+    let esc_payload = r#"{"model":"test-model","messages":[{"role":"user","content":"hi"}],"n":{"\u0024serde_json::private::RawValue":"2"}}"#;
+    let (code_esc, _) = raw_http(
+        addr,
+        format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer serving-key\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{esc_payload}", esc_payload.len()),
+    ).await;
+    assert_eq!(code_esc, 400, "Unicode-escaped RawValue marker must be rejected with 400");
+
+    let deep_payload = format!("{}{}", "[".repeat(65), "]".repeat(65));
+    let (code_deep, _) = raw_http(
+        addr,
+        format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer serving-key\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{deep_payload}", deep_payload.len()),
+    ).await;
+    assert_eq!(code_deep, 400, "JSON nesting > 64 must be rejected with 400");
+
+    // Item 12: Content-Encoding: br rejected with 415
+    let (code_br, _) = raw_http(
+        addr,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer serving-key\r\nContent-Type: application/json\r\nContent-Encoding: br\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".into(),
+    ).await;
+    assert_eq!(code_br, 415, "Brotli Content-Encoding must be rejected with 415");
+
     serving.abort();
 }

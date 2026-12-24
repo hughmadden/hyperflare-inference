@@ -3,7 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-use axum::serve::Listener;
+use axum::{Router, serve::Listener};
+use hyper_util::{
+    rt::{TokioExecutor, TokioIo, TokioTimer},
+    server::conn::auto,
+    service::TowerToHyperService,
+};
 use std::{
     future::Future,
     io::{self, IoSlice},
@@ -14,11 +19,26 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
     time::Sleep,
 };
+
+/// Maximum time allowed for an HTTP/1.1 client to transmit complete request headers
+/// (applies to initial protocol detection, initial headers, and idle keep-alive intervals).
+pub(super) const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Interval between server-initiated HTTP/2 PING frames on idle connections.
+pub(super) const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Maximum time an HTTP/2 peer may take to acknowledge a server PING frame before closing.
+pub(super) const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Maximum concurrent HTTP/2 streams per connection (N3).
+pub(super) const HTTP2_MAX_CONCURRENT_STREAMS: u32 = 64;
+
+const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 #[cfg(test)]
 const DEFAULT_MAX_CONNECTIONS: usize = 256;
@@ -248,6 +268,9 @@ pub(super) struct HttpListener {
     log_to_stderr: bool,
     connections: Arc<Semaphore>,
     write_timeout: Duration,
+    header_read_timeout: Duration,
+    http2_keep_alive_interval: Duration,
+    http2_keep_alive_timeout: Duration,
 }
 
 impl HttpListener {
@@ -261,11 +284,23 @@ impl HttpListener {
         log_to_stderr: bool,
         max_connections: usize,
     ) -> Self {
+        Self::with_timeout(listener, log_to_stderr, max_connections, HEADER_READ_TIMEOUT)
+    }
+
+    pub(super) fn with_timeout(
+        listener: TcpListener,
+        log_to_stderr: bool,
+        max_connections: usize,
+        header_read_timeout: Duration,
+    ) -> Self {
         Self {
             listener,
             log_to_stderr,
             connections: Arc::new(Semaphore::new(max_connections.max(1))),
             write_timeout: DEFAULT_WRITE_TIMEOUT,
+            header_read_timeout,
+            http2_keep_alive_interval: HTTP2_KEEP_ALIVE_INTERVAL,
+            http2_keep_alive_timeout: HTTP2_KEEP_ALIVE_TIMEOUT,
         }
     }
 
@@ -337,6 +372,155 @@ impl Listener for HttpListener {
     fn local_addr(&self) -> io::Result<Self::Addr> {
         self.listener.local_addr()
     }
+}
+
+/// Replays bytes already read during bounded HTTP/1.1 vs HTTP/2 protocol detection
+/// before delegating subsequent reads and all writes to the underlying `TrackedStream`.
+struct PrefixedStream {
+    prefix: [u8; H2_PREFACE.len()],
+    offset: usize,
+    len: usize,
+    inner: TrackedStream,
+}
+
+impl AsyncRead for PrefixedStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.offset < self.len {
+            let remaining = self.len - self.offset;
+            let to_copy = remaining.min(buf.remaining());
+            buf.put_slice(&self.prefix[self.offset..self.offset + to_copy]);
+            self.offset += to_copy;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for PrefixedStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+async fn read_protocol_preface(
+    mut stream: TrackedStream,
+    timeout: Duration,
+    close_rx: &mut watch::Receiver<()>,
+) -> Option<PrefixedStream> {
+    let mut prefix = [0u8; H2_PREFACE.len()];
+    let mut len = 0usize;
+    let deadline = tokio::time::Instant::now() + timeout;
+    while len < H2_PREFACE.len() {
+        let read = tokio::select! {
+            _ = close_rx.changed() => return None,
+            _ = tokio::time::sleep_until(deadline) => return None,
+            result = stream.read(&mut prefix[len..]) => result,
+        };
+        let Ok(n) = read else {
+            return None;
+        };
+        if n == 0 {
+            return None;
+        }
+        len += n;
+        if !H2_PREFACE.starts_with(&prefix[..len]) {
+            break;
+        }
+    }
+    Some(PrefixedStream {
+        prefix,
+        offset: 0,
+        len,
+        inner: stream,
+    })
+}
+
+/// Serves an Axum `Router` over `HttpListener` with bounded HTTP/1.1 header/idle
+/// timeouts (Item 6), HTTP/2 PING keep-alive deadlines, and a per-connection
+/// HTTP/2 `max_concurrent_streams` cap (N3).
+pub(super) async fn serve_http<F>(
+    mut listener: HttpListener,
+    router: Router,
+    shutdown: F,
+) -> io::Result<()>
+where
+    F: Future<Output = ()> + Send,
+{
+    let (close_tx, close_rx) = watch::channel(());
+    let mut shutdown = std::pin::pin!(shutdown);
+    let header_read_timeout = listener.header_read_timeout;
+    let mut builder = auto::Builder::new(TokioExecutor::new());
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(header_read_timeout);
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .keep_alive_interval(listener.http2_keep_alive_interval)
+        .keep_alive_timeout(listener.http2_keep_alive_timeout)
+        .max_concurrent_streams(HTTP2_MAX_CONCURRENT_STREAMS);
+    loop {
+        let (stream, peer) = tokio::select! {
+            _ = &mut shutdown => break,
+            accepted = listener.accept() => accepted,
+        };
+        let builder = builder.clone();
+        let router = router
+            .clone()
+            .layer(axum::Extension(axum::extract::ConnectInfo(peer)))
+            .layer(axum::Extension(axum::extract::ConnectInfo(PeerAddr(peer))));
+        let mut close_rx = close_rx.clone();
+        tokio::spawn(async move {
+            let Some(prefixed) =
+                read_protocol_preface(stream, header_read_timeout, &mut close_rx).await
+            else {
+                return;
+            };
+            let service = TowerToHyperService::new(router);
+            let conn = builder.serve_connection_with_upgrades(TokioIo::new(prefixed), service);
+            let mut conn = std::pin::pin!(conn);
+            tokio::select! {
+                _ = conn.as_mut() => {}
+                _ = close_rx.changed() => {
+                    conn.as_mut().graceful_shutdown();
+                    let _ = conn.as_mut().await;
+                }
+            }
+        });
+    }
+    drop(close_rx);
+    let _ = close_tx.send(());
+    close_tx.closed().await;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -597,6 +781,37 @@ mod tests {
 
         drop(healthy);
         drop(stalled);
+        let _ = stop_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+    }
+
+    #[tokio::test]
+    async fn serve_http_preserves_connect_info_peer_addr() {
+        use axum::{extract::ConnectInfo, routing::get};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/peer",
+            get(|ConnectInfo(addr): ConnectInfo<SocketAddr>| async move { addr.ip().to_string() }),
+        );
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve_http(HttpListener::new(listener), app, async move {
+            let _ = stop_rx.await;
+        }));
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client
+            .write_all(b"GET /peer HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let text = String::from_utf8_lossy(&buf);
+        assert!(text.starts_with("HTTP/1.1 200 OK"), "unexpected response: {text:?}");
+        assert!(text.ends_with("127.0.0.1"), "expected loopback ConnectInfo, got: {text:?}");
         let _ = stop_tx.send(());
         let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
     }

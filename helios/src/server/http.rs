@@ -80,6 +80,21 @@ fn rejection_details(state: &HttpState, failure: Error) -> (StatusCode, String) 
 }
 pub(super) type DecodedJsonBody<'a> = std::result::Result<(Value, Cow<'a, [u8]>), (StatusCode, String)>;
 
+pub(super) async fn read_bounded_body(
+    body: axum::body::Body,
+    limit: usize,
+    timeout: std::time::Duration,
+) -> std::result::Result<axum::body::Bytes, (StatusCode, String)> {
+    match tokio::time::timeout(timeout, axum::body::to_bytes(body, limit)).await {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(e)) => Err((StatusCode::PAYLOAD_TOO_LARGE, e.to_string())),
+        Err(_) => Err((
+            StatusCode::REQUEST_TIMEOUT,
+            "request body read timed out".into(),
+        )),
+    }
+}
+
 pub(super) fn decode_json_body<'a>(bytes: &'a [u8], encoding: &str, limit: usize) -> DecodedJsonBody<'a> {
     let invalid = |e: std::io::Error| {
         (
@@ -93,19 +108,20 @@ pub(super) fn decode_json_body<'a>(bytes: &'a [u8], encoding: &str, limit: usize
             "decoded request exceeds body limit".into(),
         )
     };
+    let deadline = std::time::Duration::from_secs(3);
     let reader: Option<Box<dyn Read + '_>> = match encoding {
         name if name.is_empty() || name.eq_ignore_ascii_case("identity") => None,
         name if name.eq_ignore_ascii_case("gzip") => {
-            Some(Box::new(flate2::read::MultiGzDecoder::new(bytes)))
+            let bounded = crate::security::DeadlineSliceReader::new(bytes, deadline);
+            Some(Box::new(flate2::read::MultiGzDecoder::new(bounded)))
         }
         name if name.eq_ignore_ascii_case("deflate") => {
-            Some(Box::new(flate2::read::ZlibDecoder::new(bytes)))
-        }
-        name if name.eq_ignore_ascii_case("br") => {
-            Some(Box::new(brotli::Decompressor::new(bytes, 4096)))
+            let bounded = crate::security::DeadlineSliceReader::new(bytes, deadline);
+            Some(Box::new(flate2::read::ZlibDecoder::new(bounded)))
         }
         name if name.eq_ignore_ascii_case("zstd") => {
-            let mut reader = zstd::stream::read::Decoder::new(bytes).map_err(invalid)?;
+            let bounded = crate::security::DeadlineSliceReader::new(bytes, deadline);
+            let mut reader = zstd::stream::read::Decoder::new(bounded).map_err(invalid)?;
             reader.window_log_max(25).map_err(invalid)?;
             Some(Box::new(reader))
         }
@@ -124,17 +140,11 @@ pub(super) fn decode_json_body<'a>(bytes: &'a [u8], encoding: &str, limit: usize
             Cow::Borrowed(bytes)
         }
         Some(reader) => {
-            let mut buf = Vec::with_capacity(bytes.len().min(limit));
-            reader
-                .take((limit as u64).saturating_add(1))
-                .read_to_end(&mut buf)
-                .map_err(invalid)?;
-            if buf.len() > limit {
-                return Err(too_large());
-            }
+            let buf = crate::security::read_decompressed_bounded(reader, limit, deadline)?;
             Cow::Owned(buf)
         }
     };
+    crate::security::validate_json_safety(&decoded, crate::security::MAX_JSON_NESTING_DEPTH)?;
     let body = serde_json::from_slice(&decoded).map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
@@ -279,6 +289,7 @@ fn splice_responses_conversation(
 fn finalize_cached_response(
     id: &str,
     model: &str,
+    owner: crate::security::CallerOwner,
     capture_state: bool,
     store_response: bool,
     encoder: &Encoder,
@@ -292,9 +303,10 @@ fn finalize_cached_response(
         push_or_merge_message(canonical_conversation, assistant);
     }
     let response = store_response.then(|| encoder.response());
-    Some(Arc::new(CachedResponse::new(
+    Some(Arc::new(CachedResponse::new_with_owner(
         id.to_owned(),
         model.to_owned(),
+        owner,
         std::mem::take(canonical_conversation),
         prefix,
         response,
@@ -387,6 +399,7 @@ pub(super) struct GenerationIngress {
     pub(super) encoding: String,
     pub(super) cache_write_policy: crate::cache::PrefixCacheWritePolicy,
     pub(super) admin_authorized: bool,
+    pub(super) owner: crate::security::CallerOwner,
     pub(super) ingress: Arc<OwnedSemaphorePermit>,
     pub(super) ws_local_cache: Option<Arc<CachedResponse>>,
     pub(super) admitted_at: Instant,
@@ -404,6 +417,7 @@ pub(super) async fn start_generation(
         encoding,
         cache_write_policy,
         admin_authorized,
+        owner,
         ingress,
         ws_local_cache,
         admitted_at,
@@ -426,6 +440,7 @@ pub(super) async fn start_generation(
     };
     let prepare_state = state.clone();
     let preparation_ingress = ingress.clone();
+    let prepare_owner = owner.clone();
     let preparation = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let _ingress = preparation_ingress;
@@ -454,6 +469,10 @@ pub(super) async fn start_generation(
             decoded.request.options.core_parameters = locked;
         }
         decoded.request.options.cache_write_policy = cache_write_policy;
+        decoded.request.options.cache_salt = crate::security::combine_owner_cache_salt(
+            prepare_owner.cache_salt_bytes(),
+            decoded.request.options.cache_salt.as_deref(),
+        );
         if is_websocket {
             decoded.stream = true;
         }
@@ -464,9 +483,9 @@ pub(super) async fn start_generation(
             if let Some(prev_id) = decoded.previous_response_id.as_deref() {
                 let found = ws_local_cache
                     .as_ref()
-                    .filter(|entry| entry.id == prev_id)
+                    .filter(|entry| entry.id == prev_id && prepare_owner.owns(&entry.owner))
                     .cloned()
-                    .or_else(|| prepare_state.responses.get(prev_id))
+                    .or_else(|| prepare_state.responses.get_for_owner(prev_id, &prepare_owner))
                     .ok_or_else(|| PreparationError::PreviousResponseNotFound(prev_id.to_owned()))?;
                 let delta = match std::mem::replace(
                     &mut decoded.request.input,
@@ -719,11 +738,7 @@ pub(super) async fn start_generation(
         Protocol::Messages => "msg",
         Protocol::Responses => "resp",
     };
-    let id = format!(
-        "{prefix}-{:016x}-{}",
-        state.run,
-        state.ids.fetch_add(1, Ordering::Relaxed)
-    );
+    let id = crate::security::random_id(&format!("{prefix}-"));
     let (model, _) = match state.text_runtime() {
         Ok(pair) => pair,
         Err(e) => {
@@ -919,6 +934,7 @@ pub(super) async fn start_generation(
                         && let Some(cached) = finalize_cached_response(
                             &id,
                             &response_model,
+                            owner.clone(),
                             capture_state,
                             store_response,
                             &encoder,
@@ -1100,6 +1116,7 @@ pub(super) async fn start_generation(
                         cached_ready = finalize_cached_response(
                             &id,
                             &response_model,
+                            owner.clone(),
                             capture_state,
                             store_response,
                             &encoder,
@@ -1184,38 +1201,24 @@ pub(super) async fn start_generation(
 
 pub(super) async fn generate(
     State(state): State<Arc<HttpState>>,
-    Extension(ingress): Extension<Arc<OwnedSemaphorePermit>>,
     request: Request,
 ) -> Response {
-    let admitted_at = request.extensions().get::<super::AdmittedAt>().map(|at| at.0).unwrap_or_else(Instant::now);
-    let mut first_response = state.first_response.observe(admitted_at, state.runtime.metrics_handle());
     let ingress_ns = observation::monotonic_ns();
     let protocol = Protocol::from_path(request.uri().path());
     let count = request.uri().path() == "/v1/messages/count_tokens";
     state.runtime.metrics().http_requests[protocol.request_metric(count)]
         .fetch_add(1, Ordering::Relaxed);
     if let Err(failure) = state.text_runtime() {
-        let id = format!(
-            "err-{:016x}-{}",
-            state.run,
-            state.ids.fetch_add(1, Ordering::Relaxed)
-        );
+        let id = crate::security::random_id("err-");
         return rejection(&state, protocol, &id, "admission", failure);
     }
 
-    if protocol == Protocol::Messages
-        && request
+    let anthropic_version_ok = protocol != Protocol::Messages
+        || request
             .headers()
             .get("anthropic-version")
             .and_then(|v| v.to_str().ok())
-            != Some("2023-06-01")
-    {
-        return error(
-            protocol,
-            StatusCode::BAD_REQUEST,
-            "anthropic-version must be 2023-06-01",
-        );
-    }
+            == Some("2023-06-01");
     let admin_authorized = super::overlays::is_admin_authorized_request(&request);
     let encoding = request
         .headers()
@@ -1228,22 +1231,37 @@ pub(super) async fn generate(
     } else {
         parse_cache_control_write_policy(request.headers())
     };
-    let bytes = match tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        axum::body::to_bytes(request.into_body(), state.max_body_bytes),
+    let owner = crate::security::CallerOwner::from_headers(
+        request.headers(),
+        state.owner_header.as_ref(),
+    );
+    // Read and size-bound the body BEFORE taking a generation admission permit (Item 7).
+    let bytes = match read_bounded_body(
+        request.into_body(),
+        state.max_body_bytes,
+        std::time::Duration::from_secs(30),
     )
     .await
     {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(e)) => return error(protocol, StatusCode::PAYLOAD_TOO_LARGE, e),
-        Err(_) => {
-            return error(
-                protocol,
-                StatusCode::REQUEST_TIMEOUT,
-                "request body read timed out",
-            );
-        }
+        Ok(bytes) => bytes,
+        Err((status, message)) => return error(protocol, status, message),
     };
+    let ingress = match super::admit_generation_with_wake(&state).await {
+        Ok(permit) => permit,
+        Err((status, message)) => return error(protocol, status, message),
+    };
+    let _activity_guard = super::ActivityTouchGuard(state.clone());
+    if !anthropic_version_ok {
+        return error(
+            protocol,
+            StatusCode::BAD_REQUEST,
+            "anthropic-version must be 2023-06-01",
+        );
+    }
+    let admitted_at = Instant::now();
+    let mut first_response = state
+        .first_response
+        .observe(admitted_at, state.runtime.metrics_handle());
     let StartedGeneration {
         id,
         streaming,
@@ -1261,6 +1279,7 @@ pub(super) async fn generate(
             encoding,
             cache_write_policy,
             admin_authorized,
+            owner,
             ingress,
             ws_local_cache: None,
             admitted_at,
@@ -1378,15 +1397,9 @@ mod tests {
         let mut deflate =
             flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         deflate.write_all(body).unwrap();
-        let mut brotli = Vec::new();
-        {
-            let mut writer = brotli::CompressorWriter::new(&mut brotli, 4096, 5, 22);
-            writer.write_all(body).unwrap();
-        }
         for (encodings, data) in [
             (["gzip", "GZip"], gzip.finish().unwrap()),
             (["deflate", "Deflate"], deflate.finish().unwrap()),
-            (["br", "BR"], brotli),
             (
                 ["zstd", "Zstd"],
                 zstd::stream::encode_all(&body[..], 1).unwrap(),
@@ -1405,10 +1418,13 @@ mod tests {
                 );
             }
         }
-        assert_eq!(
-            decode_body(b"{}", "unknown", 100).unwrap_err().0,
-            StatusCode::UNSUPPORTED_MEDIA_TYPE
-        );
+        for rejected in ["br", "BR", "unknown"] {
+            assert_eq!(
+                decode_body(b"{}", rejected, 100).unwrap_err().0,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Content-Encoding: {rejected} must be rejected"
+            );
+        }
         assert_eq!(
             decode_body(b"not gzip", "gzip", 100).unwrap_err().0,
             StatusCode::BAD_REQUEST

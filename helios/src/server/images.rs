@@ -13,7 +13,7 @@ use std::{
 };
 
 use axum::{
-    Extension, Json,
+    Json,
     extract::{FromRequest, Multipart, Request, State},
     http::{StatusCode, header},
     response::{
@@ -781,16 +781,11 @@ pub(super) fn rejection(state: &HttpState, id: &str, stage: &str, failure: Error
 /// Handler for `POST /v1/images/generations`.
 pub(super) async fn generate(
     State(state): State<Arc<HttpState>>,
-    Extension(ingress): Extension<Arc<OwnedSemaphorePermit>>,
     request: Request,
 ) -> Response {
     state.runtime.metrics().http_requests[super::metrics::Metrics::HTTP_REQUEST_IMAGES_GENERATIONS]
         .fetch_add(1, Ordering::Relaxed);
-    let id = format!(
-        "img-{:016x}-{}",
-        state.run,
-        state.ids.fetch_add(1, Ordering::Relaxed)
-    );
+    let id = crate::security::random_id("img-");
     if let Err(failure) = state.supports_diffusion() {
         return rejection(&state, &id, "admission", failure);
     }
@@ -801,8 +796,15 @@ pub(super) async fn generate(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
+    // Item 7: read bounded body BEFORE taking an admission slot.
     let bytes = match read_request_body(request.into_body(), state.max_body_bytes).await {
         Ok(bytes) => bytes,
+        Err((status, message)) => {
+            return with_request_id(http::error(Protocol::Chat, status, message), &id);
+        }
+    };
+    let ingress = match super::admit_generation_with_wake(&state).await {
+        Ok(permit) => permit,
         Err((status, message)) => {
             return with_request_id(http::error(Protocol::Chat, status, message), &id);
         }
@@ -1226,6 +1228,15 @@ async fn parse_multipart_edit_payload(
             format!("malformed multipart field: {error}"),
         )
     })? {
+        // Reject duplicate Content-Disposition or Content-Type headers per part (Item 26).
+        if field.headers().get_all(header::CONTENT_DISPOSITION).iter().count() > 1
+            || field.headers().get_all(header::CONTENT_TYPE).iter().count() > 1
+        {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "multipart part contains duplicate Content-Disposition or Content-Type headers",
+            ));
+        }
         let name = field.name().unwrap_or("").to_owned();
         let content_type = field.content_type().map(str::to_owned);
         match name.as_str() {
@@ -1336,6 +1347,11 @@ async fn parse_multipart_edit_payload(
                 })?;
                 let trimmed = text.trim();
                 if !trimmed.is_empty() {
+                    crate::security::validate_json_safety(
+                        trimmed.as_bytes(),
+                        crate::security::MAX_JSON_NESTING_DEPTH,
+                    )
+                    .map_err(|(_, msg)| Error::admission(AdmissionError::Invalid, msg))?;
                     let parsed: Value = serde_json::from_str(trimmed).map_err(|_| {
                         Error::admission(
                             AdmissionError::Invalid,
@@ -1596,16 +1612,11 @@ struct PreparedEditInputs {
 /// Handler for `POST /v1/images/edits`.
 pub(super) async fn edit(
     State(state): State<Arc<HttpState>>,
-    Extension(ingress): Extension<Arc<OwnedSemaphorePermit>>,
     request: Request,
 ) -> Response {
     state.runtime.metrics().http_requests[super::metrics::Metrics::HTTP_REQUEST_IMAGES_EDITS]
         .fetch_add(1, Ordering::Relaxed);
-    let id = format!(
-        "img-{:016x}-{}",
-        state.run,
-        state.ids.fetch_add(1, Ordering::Relaxed)
-    );
+    let id = crate::security::random_id("img-");
     let processor = match state.supports_image_editing() {
         Ok(processor) => processor.clone(),
         Err(failure) => return rejection(&state, &id, "admission", failure),
@@ -1640,8 +1651,15 @@ pub(super) async fn edit(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
+    // Item 7: read bounded body BEFORE taking an admission slot.
     let bytes = match read_request_body(body, state.max_body_bytes).await {
         Ok(bytes) => bytes,
+        Err((status, message)) => {
+            return with_request_id(http::error(Protocol::Chat, status, message), &id);
+        }
+    };
+    let ingress = match super::admit_generation_with_wake(&state).await {
+        Ok(permit) => permit,
         Err((status, message)) => {
             return with_request_id(http::error(Protocol::Chat, status, message), &id);
         }
@@ -2387,12 +2405,20 @@ mod tests {
             images: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(ingress_permits)),
+            control_slots: Arc::new(Semaphore::new(16)),
+            telemetry_slots: Arc::new(Semaphore::new(16)),
+            ws_slots: Arc::new(Semaphore::new(8)),
+            ws_local_cache_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             max_body_bytes: 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            admin_api_key: None,
+            allow_unauthenticated_admin: true,
+            owner_header: None,
+            enable_grpc_continuations: false,
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -4152,12 +4178,20 @@ mod tests {
             images: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
+            control_slots: Arc::new(Semaphore::new(16)),
+            telemetry_slots: Arc::new(Semaphore::new(16)),
+            ws_slots: Arc::new(Semaphore::new(8)),
+            ws_local_cache_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             max_body_bytes: 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            admin_api_key: None,
+            allow_unauthenticated_admin: true,
+            owner_header: None,
+            enable_grpc_continuations: false,
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -4703,12 +4737,20 @@ mod tests {
             images: Some(image_processor),
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
+            control_slots: Arc::new(Semaphore::new(16)),
+            telemetry_slots: Arc::new(Semaphore::new(16)),
+            ws_slots: Arc::new(Semaphore::new(8)),
+            ws_local_cache_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             max_body_bytes: 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            admin_api_key: None,
+            allow_unauthenticated_admin: true,
+            owner_header: None,
+            enable_grpc_continuations: false,
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -5399,12 +5441,20 @@ mod tests {
             images: Some(image_processor),
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
+            control_slots: Arc::new(Semaphore::new(16)),
+            telemetry_slots: Arc::new(Semaphore::new(16)),
+            ws_slots: Arc::new(Semaphore::new(8)),
+            ws_local_cache_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             max_body_bytes: 4 * 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            admin_api_key: None,
+            allow_unauthenticated_admin: true,
+            owner_header: None,
+            enable_grpc_continuations: false,
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -5846,12 +5896,20 @@ mod tests {
             images: Some(image_processor),
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
+            control_slots: Arc::new(Semaphore::new(16)),
+            telemetry_slots: Arc::new(Semaphore::new(16)),
+            ws_slots: Arc::new(Semaphore::new(8)),
+            ws_local_cache_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             max_body_bytes: 4 * 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            admin_api_key: None,
+            allow_unauthenticated_admin: true,
+            owner_header: None,
+            enable_grpc_continuations: false,
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -6186,12 +6244,20 @@ mod tests {
             images: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
+            control_slots: Arc::new(Semaphore::new(16)),
+            telemetry_slots: Arc::new(Semaphore::new(16)),
+            ws_slots: Arc::new(Semaphore::new(8)),
+            ws_local_cache_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             max_body_bytes: 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            admin_api_key: None,
+            allow_unauthenticated_admin: true,
+            owner_header: None,
+            enable_grpc_continuations: false,
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -6375,12 +6441,20 @@ mod tests {
             images: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
+            control_slots: Arc::new(Semaphore::new(16)),
+            telemetry_slots: Arc::new(Semaphore::new(16)),
+            ws_slots: Arc::new(Semaphore::new(8)),
+            ws_local_cache_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             max_body_bytes: 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            admin_api_key: None,
+            allow_unauthenticated_admin: true,
+            owner_header: None,
+            enable_grpc_continuations: false,
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -6785,12 +6859,20 @@ mod tests {
             images: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
+            control_slots: Arc::new(Semaphore::new(16)),
+            telemetry_slots: Arc::new(Semaphore::new(16)),
+            ws_slots: Arc::new(Semaphore::new(8)),
+            ws_local_cache_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             max_body_bytes: 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            admin_api_key: None,
+            allow_unauthenticated_admin: true,
+            owner_header: None,
+            enable_grpc_continuations: false,
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -7039,12 +7121,20 @@ mod tests {
             images: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
+            control_slots: Arc::new(Semaphore::new(16)),
+            telemetry_slots: Arc::new(Semaphore::new(16)),
+            ws_slots: Arc::new(Semaphore::new(8)),
+            ws_local_cache_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             max_body_bytes: 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            admin_api_key: None,
+            allow_unauthenticated_admin: true,
+            owner_header: None,
+            enable_grpc_continuations: false,
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -7297,12 +7387,20 @@ mod tests {
             images: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
             ingress_slots: Arc::new(Semaphore::new(8)),
+            control_slots: Arc::new(Semaphore::new(16)),
+            telemetry_slots: Arc::new(Semaphore::new(16)),
+            ws_slots: Arc::new(Semaphore::new(8)),
+            ws_local_cache_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             max_body_bytes: 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            admin_api_key: None,
+            allow_unauthenticated_admin: true,
+            owner_header: None,
+            enable_grpc_continuations: false,
             videos: None,
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),

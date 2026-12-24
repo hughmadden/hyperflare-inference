@@ -206,6 +206,11 @@ fn convert_message(msg: ConversationMessage) -> std::result::Result<inference::M
                 let (arguments, arguments_source) = if tc.arguments_json.is_empty() {
                     (json!({}), None)
                 } else {
+                    crate::security::validate_json_safety(
+                        tc.arguments_json.as_bytes(),
+                        crate::security::MAX_JSON_NESTING_DEPTH,
+                    )
+                    .map_err(|(_, msg)| Status::invalid_argument(msg))?;
                     let parsed: Value = serde_json::from_str(&tc.arguments_json).map_err(|e| {
                         Status::invalid_argument(format!(
                             "invalid tool_call arguments_json for {:?}: {e}",
@@ -271,6 +276,11 @@ fn convert_tools(defs: Vec<ToolDefinition>) -> std::result::Result<Vec<inference
         let (parameters, raw_parameters, declared_parameters) = if def.parameters_json.is_empty() {
             (json!({"type":"object","properties":{}}), None, false)
         } else {
+            crate::security::validate_json_safety(
+                def.parameters_json.as_bytes(),
+                crate::security::MAX_JSON_NESTING_DEPTH,
+            )
+            .map_err(|(_, msg)| Status::invalid_argument(msg))?;
             let parsed: Value = serde_json::from_str(&def.parameters_json).map_err(|e| {
                 Status::invalid_argument(format!(
                     "invalid parameters_json for tool {:?}: {e}",
@@ -358,6 +368,11 @@ fn convert_answer_constraint(
         }
         proto::answer_constraint::Constraint::JsonObject(false) => Ok(None),
         proto::answer_constraint::Constraint::JsonSchema(raw) => {
+            crate::security::validate_json_safety(
+                raw.as_bytes(),
+                crate::security::MAX_JSON_NESTING_DEPTH,
+            )
+            .map_err(|(_, msg)| Status::invalid_argument(msg))?;
             let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
                 Status::invalid_argument(format!("invalid answer_constraint json_schema: {e}"))
             })?;
@@ -396,12 +411,8 @@ fn convert_core_parameters(
     map.into_iter().collect()
 }
 
-fn next_continuation_id(state: &HttpState) -> String {
-    format!(
-        "cont-{:016x}-{}",
-        state.run,
-        state.ids.fetch_add(1, Ordering::Relaxed)
-    )
+fn next_continuation_id(_state: &HttpState) -> String {
+    crate::security::random_id("cont-")
 }
 
 struct ActivityGuard<'a>(&'a HttpState);
