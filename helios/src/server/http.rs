@@ -70,7 +70,6 @@ struct PendingTrace {
     span_lora_slot: Option<i32>,
     steer_profile: Option<i32>,
     router_profile: Option<i32>,
-    spec_start: super::traces::SpeculativeCounterSnapshot,
     first_token_at: Option<Instant>,
 }
 
@@ -93,11 +92,7 @@ fn commit_request_trace(
     let ttft_ms = pending
         .first_token_at
         .map(|t| t.saturating_duration_since(admitted_at).as_secs_f64() * 1000.0);
-    let spec_delta = state
-        .runtime
-        .metrics()
-        .speculative_counter_snapshot()
-        .delta_since(pending.spec_start);
+    let spec_delta = encoder.trace_speculative_stats();
     let timestamp_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -802,7 +797,6 @@ pub(super) async fn start_generation(
             span_lora_slot: opt_i32_param(&first_prompt.core_parameters, "span_lora_slot"),
             steer_profile: opt_i32_param(&first_prompt.core_parameters, "steer_profile"),
             router_profile: opt_i32_param(&first_prompt.core_parameters, "router_profile"),
-            spec_start: state.runtime.metrics().speculative_counter_snapshot(),
             first_token_at: None,
         })
     } else {
@@ -1356,8 +1350,9 @@ pub(super) async fn generate(
             .get("anthropic-version")
             .and_then(|v| v.to_str().ok())
             == Some("2023-06-01");
-    let admin_authorized = super::overlays::is_admin_authorized_request(&request);
-    let trace_enabled = !count
+    let admin_authorized = super::overlays::is_admin_authorized_request(&state, &request);
+    let trace_enabled = admin_authorized
+        && !count
         && matches!(protocol, Protocol::Chat | Protocol::Completions)
         && super::traces::wants_trace(request.headers());
     let encoding = request

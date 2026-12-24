@@ -50,7 +50,7 @@ use super::{
         LayerStatsAccumulator, MAX_COVARIANCE_PROJ_K, MAX_KNOCKOUT_RANDOM,
         MAX_TEACHER_FORCED_TOP_K, MAX_TEACHER_FORCED_WORST_K, evaluate_teacher_forced,
         normalize_unit_l2, resolve_score_positions, sample_orthogonal_unit_directions,
-        summarize_knockout,
+        sanitize_target_logprob, summarize_knockout,
     },
     overlays::{
         AblationInput, AdditiveInput, OverlaySlotLease, SteeringRequest, admin_error,
@@ -1601,11 +1601,17 @@ async fn get_info(State(state): State<Arc<HttpState>>) -> Response {
             "teacher_forced_eval".to_owned(),
             json!(geom.scored_prefill_enabled),
         );
-        obj.insert("layer_stats".to_owned(), json!(true));
+        obj.insert(
+            "layer_stats".to_owned(),
+            json!(geom.scored_prefill_enabled && geom.probe.is_some()),
+        );
         obj.insert("traces".to_owned(), json!(true));
         obj.insert(
             "knockout_eval".to_owned(),
-            json!(geom.scored_prefill_enabled),
+            json!(
+                geom.scored_prefill_enabled
+                    && (state.overlays.steering_geometry().is_some() || geom.patch.is_some())
+            ),
         );
     }
     Json(info).into_response()
@@ -1859,6 +1865,8 @@ struct ProjectLogitsJson {
 }
 
 async fn post_project_logits(State(state): State<Arc<HttpState>>, request: Request) -> Response {
+    state.touch_activity();
+    let _activity_guard = super::ActivityTouchGuard(Arc::clone(&state));
     let runtime = match state.overlay_runtime() {
         Ok(rt) => Arc::clone(rt),
         Err(err) => return map_overlay_error(err),
@@ -2082,6 +2090,8 @@ impl ReadoutKind {
 }
 
 async fn post_extract(State(state): State<Arc<HttpState>>, body: Bytes) -> Response {
+    state.touch_activity();
+    let _activity_guard = super::ActivityTouchGuard(Arc::clone(&state));
     let runtime = match state.overlay_runtime() {
         Ok(rt) => Arc::clone(rt),
         Err(err) => return map_overlay_error(err),
@@ -2679,6 +2689,8 @@ fn parse_patch_mode(raw: &str) -> Result<i32> {
 }
 
 async fn post_patched_forward(State(state): State<Arc<HttpState>>, body: Bytes) -> Response {
+    state.touch_activity();
+    let _activity_guard = super::ActivityTouchGuard(Arc::clone(&state));
     let runtime = match state.overlay_runtime() {
         Ok(rt) => Arc::clone(rt),
         Err(err) => return map_overlay_error(err),
@@ -3132,6 +3144,8 @@ fn default_patch_scale() -> f32 {
 }
 
 async fn post_patchscope(State(state): State<Arc<HttpState>>, body: Bytes) -> Response {
+    state.touch_activity();
+    let _activity_guard = super::ActivityTouchGuard(Arc::clone(&state));
     let started = Instant::now();
     let runtime = match state.overlay_runtime() {
         Ok(rt) => Arc::clone(rt),
@@ -3451,6 +3465,8 @@ struct DecisionQuestionInput {
 }
 
 async fn post_decisions(State(state): State<Arc<HttpState>>, body: Bytes) -> Response {
+    state.touch_activity();
+    let _activity_guard = super::ActivityTouchGuard(Arc::clone(&state));
     let started = Instant::now();
     let runtime = match state.overlay_runtime() {
         Ok(rt) => Arc::clone(rt),
@@ -3874,6 +3890,8 @@ fn default_one_usize() -> usize {
 }
 
 async fn post_nll(State(state): State<Arc<HttpState>>, body: Bytes) -> Response {
+    state.touch_activity();
+    let _activity_guard = super::ActivityTouchGuard(Arc::clone(&state));
     let runtime = match state.overlay_runtime() {
         Ok(rt) => Arc::clone(rt),
         Err(err) => return map_overlay_error(err),
@@ -3974,7 +3992,11 @@ async fn post_nll(State(state): State<Arc<HttpState>>, body: Bytes) -> Response 
             if pos >= start_pos
                 && let Some(val) = maybe_val
             {
-                nll_sum -= f64::from(val.value.logprob);
+                let lp = match sanitize_target_logprob(val.value.logprob) {
+                    Ok(lp) => lp,
+                    Err(msg) => return admin_error(StatusCode::INTERNAL_SERVER_ERROR, msg),
+                };
+                nll_sum -= lp;
                 scored_tokens += 1;
             }
         }
@@ -4083,6 +4105,16 @@ fn default_branch_max_tokens() -> u32 {
     256
 }
 
+#[inline]
+fn all_streams_mask(num_streams: usize) -> u32 {
+    let clamped = num_streams.min(32);
+    if clamped == 0 {
+        0
+    } else {
+        u32::MAX >> (32 - clamped)
+    }
+}
+
 fn merge_branch_pins(
     base: &SteeringRequest,
     pins: Vec<BranchSteerPin>,
@@ -4109,7 +4141,7 @@ fn merge_branch_pins(
                 .or(pin.layer)
                 .unwrap_or_else(|| num_layers.saturating_sub(1));
             let betas = pin.betas.unwrap_or_else(|| vec![pin.scale; num_streams]);
-            let stream_mask = pin.stream_mask.unwrap_or((1u32 << num_streams) - 1);
+            let stream_mask = pin.stream_mask.unwrap_or_else(|| all_streams_mask(num_streams));
             merged.ablations.push(AblationInput {
                 direction,
                 layer_start: l_start,
@@ -4193,6 +4225,8 @@ fn split_reasoning_and_text(
 }
 
 async fn post_branch_steer(State(state): State<Arc<HttpState>>, body: Bytes) -> Response {
+    state.touch_activity();
+    let _activity_guard = super::ActivityTouchGuard(Arc::clone(&state));
     let runtime = match state.overlay_runtime() {
         Ok(rt) => Arc::clone(rt),
         Err(err) => return map_overlay_error(err),
@@ -4619,6 +4653,7 @@ async fn post_branch_steer(State(state): State<Arc<HttpState>>, body: Bytes) -> 
 // ---------------------------------------------------------------------------
 
 async fn get_taps_stream(State(state): State<Arc<HttpState>>) -> Response {
+    state.touch_activity();
     let runtime = match state.overlay_runtime() {
         Ok(rt) => Arc::clone(rt),
         Err(err) => return map_overlay_error(err),
@@ -4637,12 +4672,15 @@ async fn get_taps_stream(State(state): State<Arc<HttpState>>) -> Response {
         Ok(s) => s,
         Err(err) => return map_overlay_error(err),
     };
+    let stream_state = Arc::clone(&state);
     let stream = async_stream::stream! {
+        let _activity_guard = super::ActivityTouchGuard(Arc::clone(&stream_state));
         let mut sub = sub;
         let keepalive = Bytes::from_static(&[0u8; 4]);
         loop {
             match tokio::time::timeout(std::time::Duration::from_secs(2), sub.recv()).await {
                 Ok(Ok(frame)) => {
+                    stream_state.touch_activity();
                     yield Ok::<Bytes, std::io::Error>(Bytes::copy_from_slice(&frame));
                 }
                 Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
@@ -4795,7 +4833,7 @@ fn mean_nll_from_logprobs(
     let mut scored = 0usize;
     for (&pos, val) in by_pos {
         if pos >= start_pos {
-            nll_sum -= f64::from(val.value.logprob);
+            nll_sum -= sanitize_target_logprob(val.value.logprob)?;
             scored += 1;
         }
     }
@@ -4866,6 +4904,8 @@ struct TeacherForcedEvalRequest {
 }
 
 async fn post_teacher_forced_eval(State(state): State<Arc<HttpState>>, body: Bytes) -> Response {
+    state.touch_activity();
+    let _activity_guard = super::ActivityTouchGuard(Arc::clone(&state));
     let runtime = match state.overlay_runtime() {
         Ok(rt) => Arc::clone(rt),
         Err(err) => return map_overlay_error(err),
@@ -4964,16 +5004,37 @@ async fn post_teacher_forced_eval(State(state): State<Arc<HttpState>>, body: Byt
         None => None,
     };
 
-    match evaluate_teacher_forced(
-        &positions,
-        &base_by_pos,
-        cand_by_pos.as_ref(),
-        top_k,
-        req.include_per_token,
-        worst_k,
-    ) {
-        Ok(summary) => Json(summary).into_response(),
-        Err(msg) => admin_error(StatusCode::INTERNAL_SERVER_ERROR, msg),
+    let frontend = Arc::clone(&state.frontend);
+    let include_per_token = req.include_per_token;
+    match tokio::task::spawn_blocking(move || {
+        let mut decoded = std::collections::HashMap::<u32, String>::new();
+        evaluate_teacher_forced(
+            &positions,
+            &base_by_pos,
+            cand_by_pos.as_ref(),
+            top_k,
+            include_per_token,
+            worst_k,
+            |tok_id| {
+                decoded
+                    .entry(tok_id)
+                    .or_insert_with(|| {
+                        frontend
+                            .decode(&[tok_id], false)
+                            .unwrap_or_else(|_| tok_id.to_string())
+                    })
+                    .clone()
+            },
+        )
+    })
+    .await
+    {
+        Ok(Ok(summary)) => Json(summary).into_response(),
+        Ok(Err(msg)) => admin_error(StatusCode::INTERNAL_SERVER_ERROR, msg),
+        Err(err) => admin_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("teacher_forced_eval reduction task failed: {err}"),
+        ),
     }
 }
 
@@ -5061,6 +5122,8 @@ async fn read_probe_window_layers_f32(
 }
 
 async fn post_layer_stats(State(state): State<Arc<HttpState>>, body: Bytes) -> Response {
+    state.touch_activity();
+    let _activity_guard = super::ActivityTouchGuard(Arc::clone(&state));
     let runtime = match state.overlay_runtime() {
         Ok(rt) => Arc::clone(rt),
         Err(err) => return map_overlay_error(err),
@@ -5437,14 +5500,33 @@ async fn post_layer_stats(State(state): State<Arc<HttpState>>, body: Bytes) -> R
     }
 
     let layers: Vec<_> = accs.into_iter().map(LayerStatsAccumulator::finish).collect();
-    Json(json!({
+    let mut payload = json!({
         "num_prompts": token_counts.len(),
         "token_counts": token_counts,
         "hidden_dim": hidden_dim,
         "readout": req.readout,
-        "layers": layers,
-    }))
-    .into_response()
+        "layers": &layers,
+    });
+    if cand_arm.is_some() {
+        let comparison: Vec<Value> = layers
+            .iter()
+            .filter_map(|s| {
+                let c = s.compare.as_ref()?;
+                Some(json!({
+                    "layer": s.layer,
+                    "rel_l2_drift": c.rel_l2_drift,
+                    "cosine": c.cosine_similarity,
+                    "cosine_similarity": c.cosine_similarity,
+                    "rms_ratio": c.rms_ratio,
+                    "max_token_rel_l2": c.max_token_rel_l2,
+                }))
+            })
+            .collect();
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("comparison".to_owned(), Value::Array(comparison));
+        }
+    }
+    Json(payload).into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -5490,6 +5572,8 @@ struct KnockoutEvalRequest {
 }
 
 async fn post_knockout_eval(State(state): State<Arc<HttpState>>, body: Bytes) -> Response {
+    state.touch_activity();
+    let _activity_guard = super::ActivityTouchGuard(Arc::clone(&state));
     let runtime = match state.overlay_runtime() {
         Ok(rt) => Arc::clone(rt),
         Err(err) => return map_overlay_error(err),
@@ -5682,7 +5766,7 @@ async fn post_knockout_eval(State(state): State<Arc<HttpState>>, body: Bytes) ->
             steer_lock,
         );
 
-        let stream_mask = (1u32 << steer_geom.num_streams) - 1;
+        let stream_mask = all_streams_mask(steer_geom.num_streams);
         let betas = vec![1.0_f32; steer_geom.num_streams];
         let mut all_nlls = Vec::with_capacity(1 + random_dirs.len());
 
@@ -5757,20 +5841,30 @@ async fn post_knockout_eval(State(state): State<Arc<HttpState>>, body: Bytes) ->
         let random_nlls = all_nlls[1..].to_vec();
         (baseline_nll, scored_tokens, target_nll, random_nlls)
     } else {
+        let max_causal_pos = req.token_ids.len() - 2;
         let tok_pos = match req.patch_pos {
-            Some(p) if p < 0 => (req.token_ids.len() - 1) as i32,
-            Some(p) if (p as usize) < req.token_ids.len() => p,
+            Some(p) if p < 0 => max_causal_pos as i32,
+            Some(p) if (p as usize) <= max_causal_pos => p,
             Some(p) => {
                 return admin_error(
                     StatusCode::BAD_REQUEST,
                     format!(
-                        "knockout_eval patch_pos {p} out of range 0..{}",
-                        req.token_ids.len()
+                        "knockout_eval patch_pos {p} must be < token_ids length - 1 ({}) so the patched hidden state causally predicts at least one token",
+                        req.token_ids.len() - 1
                     ),
                 );
             }
-            None => (req.token_ids.len() - 1) as i32,
+            None => max_causal_pos as i32,
         };
+        if start_pos > (tok_pos as usize) + 1 {
+            return admin_error(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "knockout_eval start_pos {start_pos} must be <= patch_pos + 1 ({}) so the patched position's next-token prediction is scored",
+                    (tok_pos as usize) + 1
+                ),
+            );
+        }
         let probe_lock = Arc::clone(&state.observatory.probe_mu).lock_owned().await;
 
         let base_lp = match run_scored_prefill_logprobs(
@@ -10415,10 +10509,15 @@ mod tests {
         let same: Value = serde_json::from_slice(&body_same).unwrap();
         assert_eq!(same["scored_tokens"], 4);
         assert!(same.get("per_token").is_none());
-        assert_eq!(same["compare"]["mean_kl_fwd"], 0.0);
-        assert_eq!(same["compare"]["mean_kl_rev"], 0.0);
-        assert_eq!(same["compare"]["mean_jsd"], 0.0);
-        assert_eq!(same["compare"]["top1_flip_count"], 0);
+        assert!(same.get("compare").is_none());
+        assert_eq!(same["comparison"]["kl_fwd_mean"], 0.0);
+        assert_eq!(same["comparison"]["kl_rev_mean"], 0.0);
+        assert_eq!(same["comparison"]["jsd_mean"], 0.0);
+        assert_eq!(same["comparison"]["kl_fwd_p95"], 0.0);
+        assert_eq!(same["comparison"]["rank_shift_mean"], 0.0);
+        assert_eq!(same["comparison"]["top1_flips"], 0);
+        assert_eq!(same["comparison"]["top5_flips"], 0);
+        assert!(same["comparison"].get("per_token_kl_fwd").is_none());
 
         // 2. teacher_forced_eval with differing compare_arm (steering_scale=1.0) => KL>0, JSD>0, flips, sorted worst_positions.
         let tfe_diff_req = serde_json::to_vec(&json!({
@@ -10442,15 +10541,29 @@ mod tests {
         let diff: Value = serde_json::from_slice(&body_diff).unwrap();
         assert_eq!(diff["scored_tokens"], 4);
         assert_eq!(diff["per_token"].as_array().unwrap().len(), 4);
-        assert!(diff["compare"]["mean_kl_fwd"].as_f64().unwrap() > 0.0);
-        assert!(diff["compare"]["mean_kl_rev"].as_f64().unwrap() > 0.0);
-        assert!(diff["compare"]["mean_jsd"].as_f64().unwrap() > 0.0);
-        assert!(diff["compare"]["top1_flip_count"].as_u64().unwrap() >= 1);
-        let worst = diff["compare"]["worst_positions"].as_array().unwrap();
+        assert!(diff["comparison"]["kl_fwd_mean"].as_f64().unwrap() > 0.0);
+        assert!(diff["comparison"]["kl_rev_mean"].as_f64().unwrap() > 0.0);
+        assert!(diff["comparison"]["jsd_mean"].as_f64().unwrap() > 0.0);
+        assert!(diff["comparison"]["kl_fwd_p95"].as_f64().unwrap() > 0.0);
+        assert!(diff["comparison"]["rank_shift_mean"].as_f64().unwrap() >= 0.0);
+        assert!(diff["comparison"]["top1_flips"].as_u64().unwrap() >= 1);
+        assert_eq!(
+            diff["comparison"]["per_token_kl_fwd"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+        let worst = diff["comparison"]["worst_positions"].as_array().unwrap();
         assert_eq!(worst.len(), 2);
         assert!(worst[0]["kl_fwd"].as_f64().unwrap() >= worst[1]["kl_fwd"].as_f64().unwrap());
+        assert!(worst[0]["position"].as_u64().unwrap() >= 1);
+        assert!(!worst[0]["base_top5"].as_array().unwrap().is_empty());
+        assert!(!worst[0]["cand_top5"].as_array().unwrap().is_empty());
+        assert!(worst[0]["base_top5"][0]["token"].is_string());
+        assert!(worst[0]["base_top5"][0]["prob"].as_f64().unwrap() > 0.0);
 
-        // 3. POST /admin/observatory/layer_stats: identical compare_arm => 0 drift, cosine=1, symmetric PSD projected Gram.
+        // 3. POST /admin/observatory/layer_stats: identical compare_arm => 0 drift, cosine=1, symmetric PSD projected Gram, top-level comparison array.
         let ls_same_req = serde_json::to_vec(&json!({
             "token_ids": [1, 65, 66, 67, 68, 69],
             "layers": [0, 2],
@@ -10477,6 +10590,13 @@ mod tests {
         assert_eq!(layers_same[0]["token_count"], 6);
         assert_eq!(layers_same[0]["compare"]["rel_l2_drift"], 0.0);
         assert!((layers_same[0]["compare"]["cosine_similarity"].as_f64().unwrap() - 1.0).abs() < 1e-12);
+        let cmp_same = ls_same["comparison"].as_array().unwrap();
+        assert_eq!(cmp_same.len(), 2);
+        assert_eq!(cmp_same[0]["layer"], 0);
+        assert_eq!(cmp_same[1]["layer"], 2);
+        assert_eq!(cmp_same[0]["rel_l2_drift"], 0.0);
+        assert!((cmp_same[0]["cosine"].as_f64().unwrap() - 1.0).abs() < 1e-12);
+        assert!((cmp_same[0]["cosine_similarity"].as_f64().unwrap() - 1.0).abs() < 1e-12);
         let gram = layers_same[1]["covariance"]["gram"].as_array().unwrap();
         assert_eq!(gram.len(), 2);
         let g01 = gram[0][1].as_f64().unwrap();
@@ -10484,7 +10604,7 @@ mod tests {
         assert_eq!(g01, g10);
         assert!(gram[0][0].as_f64().unwrap() > 0.0);
 
-        // 4. POST /admin/observatory/layer_stats with differing compare_arm => positive drift.
+        // 4. POST /admin/observatory/layer_stats with differing compare_arm => positive drift in both layers[] and comparison[].
         let ls_diff_req = serde_json::to_vec(&json!({
             "token_ids": [1, 65, 66, 67],
             "layers": [1],
@@ -10502,6 +10622,11 @@ mod tests {
         assert_eq!(st_ls_diff, 200, "{}", String::from_utf8_lossy(&body_ls_diff));
         let ls_diff: Value = serde_json::from_slice(&body_ls_diff).unwrap();
         assert!(ls_diff["layers"][0]["compare"]["rel_l2_drift"].as_f64().unwrap() > 0.0);
+        let cmp_diff = ls_diff["comparison"].as_array().unwrap();
+        assert_eq!(cmp_diff.len(), 1);
+        assert_eq!(cmp_diff[0]["layer"], 1);
+        assert!(cmp_diff[0]["rel_l2_drift"].as_f64().unwrap() > 0.0);
+        assert_eq!(cmp_diff[0]["cosine"], cmp_diff[0]["cosine_similarity"]);
 
         // 5. POST /admin/observatory/knockout_eval end-to-end: e_0 target direction yields large positive delta_nll & causal_ratio,
         // orthogonal random controls stay near zero, deterministic across runs, and obs_steer_flags resets cleanly to [0, 0].
@@ -10574,5 +10699,270 @@ mod tests {
 
         server_task.abort();
         let _ = runtime.close();
+    }
+
+    #[tokio::test]
+    async fn observatory_capability_flags_patch_knockout_bounds_and_sleep_conflict_guard() {
+        let with_empty_overlays = |base: &Arc<HttpState>| {
+            Arc::new(HttpState {
+                first_response: Arc::clone(&base.first_response),
+                log_to_stderr: false,
+                runtime: base.runtime.clone(),
+                capabilities: Arc::clone(&base.capabilities),
+                frontend: Arc::clone(&base.frontend),
+                images: None,
+                frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+                ingress_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+                control_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+                telemetry_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+                ws_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+                ws_local_cache_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                max_body_bytes: 1024 * 1024,
+                frontend_capacity: 2,
+                ingress_capacity: 8,
+                run: super::super::run_id(),
+                ids: Default::default(),
+                api_key: None,
+                admin_api_key: Some(TEST_OBS_ADMIN_KEY.to_owned()),
+                allow_unauthenticated_admin: false,
+                owner_header: None,
+                enable_grpc_continuations: false,
+                videos: None,
+                voice_store: None,
+                responses: Arc::new(super::super::responses::ResponseStore::default()),
+                continuations: Arc::new(super::super::continuations::ContinuationStore::default()),
+                served_names: Vec::new(),
+                thinking_token_budget: None,
+                context_hint: String::new(),
+                capacity_hint: String::new(),
+                response_model: base.response_model.clone(),
+                aliases: Arc::clone(&base.aliases),
+                overlays: Arc::new(
+                    OverlayManager::new(OverlayGeometry::default(), None, || Ok(None)).unwrap(),
+                ),
+                observatory: Arc::clone(&base.observatory),
+                started: Instant::now(),
+                generated: Mutex::new(VecDeque::new()),
+                accepting: Mutex::new(true),
+                sleep_paused_admission: AtomicBool::new(false),
+                sleep_on_idle: None,
+                sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+                wake_on_request: false,
+                last_activity_ms: Default::default(),
+                shutdown_tx: tokio::sync::watch::channel(false).0,
+                admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+                in_flight_wake: Mutex::new(None),
+                chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
+                traces: Arc::new(super::super::traces::TraceStore::default()),
+            })
+        };
+
+        // 1a. Core WITHOUT obs_probe_*/obs_patch_* (but WITH obs_steer_*) reports
+        //     layer_stats=false and knockout_eval=true.
+        let (no_obs_state, no_obs_rt, _, _) = test_observatory_fixture(1, false, false);
+        let tcp_no = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_no = tcp_no.local_addr().unwrap();
+        let listener_no = crate::server::listener::HttpListener::with_limits(tcp_no, false, 16);
+        let task_no = tokio::spawn(crate::server::listener::serve_http(
+            listener_no,
+            admin_router(no_obs_state.clone()),
+            std::future::pending::<()>(),
+        ));
+        let (st_no, _, body_no) =
+            http_req(addr_no, "GET", "/admin/observatory/info", None, b"").await;
+        assert_eq!(st_no, 200);
+        let info_no: Value = serde_json::from_slice(&body_no).unwrap();
+        assert_eq!(info_no["layer_stats"], false);
+        assert_eq!(info_no["knockout_eval"], true);
+        task_no.abort();
+
+        // 1b. Core WITHOUT obs_probe_*, obs_patch_*, AND obs_steer_* reports BOTH
+        //     layer_stats=false and knockout_eval=false.
+        let bare_state = with_empty_overlays(&no_obs_state);
+        let tcp_bare = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_bare = tcp_bare.local_addr().unwrap();
+        let listener_bare = crate::server::listener::HttpListener::with_limits(tcp_bare, false, 16);
+        let task_bare = tokio::spawn(crate::server::listener::serve_http(
+            listener_bare,
+            admin_router(bare_state),
+            std::future::pending::<()>(),
+        ));
+        let (st_bare, _, body_bare) =
+            http_req(addr_bare, "GET", "/admin/observatory/info", None, b"").await;
+        assert_eq!(st_bare, 200);
+        let info_bare: Value = serde_json::from_slice(&body_bare).unwrap();
+        assert_eq!(info_bare["layer_stats"], false);
+        assert_eq!(info_bare["knockout_eval"], false);
+        task_bare.abort();
+        let _ = no_obs_rt.close();
+
+        // 2. Patch-only core (obs_patch_* present, obs_steer_* absent):
+        //    - patch_pos=None defaults to len-2 (causally active state predicting token_ids[len-1])
+        //    - patch_pos=len-1 is rejected with 400
+        //    - start_pos > patch_pos + 1 is rejected with 400
+        let (patch_base, patch_rt, patch_tel, _) = test_observatory_fixture(1, true, false);
+        let patch_state = with_empty_overlays(&patch_base);
+        let tcp_p = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_p = tcp_p.local_addr().unwrap();
+        let listener_p = crate::server::listener::HttpListener::with_limits(tcp_p, false, 16);
+        let task_p = tokio::spawn(crate::server::listener::serve_http(
+            listener_p,
+            admin_router(patch_state.clone()),
+            std::future::pending::<()>(),
+        ));
+
+        let ko_default = serde_json::to_vec(&json!({
+            "token_ids": [1, 65, 66, 67, 68],
+            "start_pos": 1,
+            "layer": 1,
+            "direction": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "n_random": 2,
+            "seed": 7
+        }))
+        .unwrap();
+        let (st_def, _, body_def) = http_req(
+            addr_p,
+            "POST",
+            "/admin/observatory/knockout_eval",
+            Some("application/json"),
+            &ko_default,
+        )
+        .await;
+        assert_eq!(st_def, 200, "{}", String::from_utf8_lossy(&body_def));
+        {
+            let tel = patch_tel.lock().unwrap();
+            let patched_pos: Vec<i32> = tel
+                .upload_history
+                .iter()
+                .flat_map(|per_rank| per_rank.iter().flatten())
+                .filter(|u| u.buffer == "obs_patch_meta" && u.bytes.len() == 20)
+                .map(|u| {
+                    [
+                        i32::from_le_bytes(u.bytes[0..4].try_into().unwrap()),
+                        i32::from_le_bytes(u.bytes[4..8].try_into().unwrap()),
+                        i32::from_le_bytes(u.bytes[8..12].try_into().unwrap()),
+                        i32::from_le_bytes(u.bytes[12..16].try_into().unwrap()),
+                        i32::from_le_bytes(u.bytes[16..20].try_into().unwrap()),
+                    ]
+                })
+                .filter(|m| m[3] == 3)
+                .map(|m| m[2])
+                .collect();
+            assert!(!patched_pos.is_empty());
+            assert!(
+                patched_pos.iter().all(|&p| p == 3),
+                "default patch_pos for len=5 must be 3 (len-2), got {patched_pos:?}"
+            );
+            assert_eq!(tel.last_patch_meta_armed, Some([1, 1, 3, 3, 0]));
+        }
+
+        // patch_pos == len - 1 (4) is causally inert -> 400.
+        let ko_inert = serde_json::to_vec(&json!({
+            "token_ids": [1, 65, 66, 67, 68],
+            "start_pos": 1,
+            "patch_pos": 4,
+            "layer": 1,
+            "direction": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "n_random": 1,
+            "seed": 7
+        }))
+        .unwrap();
+        let (st_inert, _, _) = http_req(
+            addr_p,
+            "POST",
+            "/admin/observatory/knockout_eval",
+            Some("application/json"),
+            &ko_inert,
+        )
+        .await;
+        assert_eq!(st_inert, 400);
+
+        // start_pos (2) > patch_pos + 1 (1) -> 400.
+        let ko_start = serde_json::to_vec(&json!({
+            "token_ids": [1, 65, 66, 67, 68],
+            "start_pos": 2,
+            "patch_pos": 0,
+            "layer": 1,
+            "direction": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "n_random": 1,
+            "seed": 7
+        }))
+        .unwrap();
+        let (st_start, _, _) = http_req(
+            addr_p,
+            "POST",
+            "/admin/observatory/knockout_eval",
+            Some("application/json"),
+            &ko_start,
+        )
+        .await;
+        assert_eq!(st_start, 400);
+
+        // 3. GPU sleep must fail closed with AdmissionError::Conflict while observatory_probe_armed
+        //    or exclusive_steering_armed is true.
+        let rt_sleep = Arc::clone(&patch_rt);
+        tokio::task::spawn_blocking(move || {
+            rt_sleep.arm_observatory_probe(vec![Vec::new()]).unwrap();
+            let err = rt_sleep
+                .sleep(
+                    crate::execution::SleepLevel::Level1,
+                    Duration::from_secs(1),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Admission(AdmissionError::Conflict(_))),
+                "expected Conflict while observatory_probe_armed, got {err:?}"
+            );
+            rt_sleep.disarm_observatory_probe(vec![Vec::new()]).unwrap();
+
+            let after_probe = rt_sleep
+                .sleep(
+                    crate::execution::SleepLevel::Level1,
+                    Duration::from_secs(1),
+                )
+                .unwrap_err();
+            assert!(
+                !matches!(after_probe, Error::Admission(AdmissionError::Conflict(_))),
+                "sleep must not return Conflict after disarming observatory probe, got {after_probe:?}"
+            );
+
+            rt_sleep.arm_exclusive_steering(vec![Vec::new()]).unwrap();
+            let err_steer = rt_sleep
+                .sleep(
+                    crate::execution::SleepLevel::Level1,
+                    Duration::from_secs(1),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err_steer, Error::Admission(AdmissionError::Conflict(_))),
+                "expected Conflict while exclusive_steering_armed, got {err_steer:?}"
+            );
+            rt_sleep
+                .disarm_exclusive_steering(vec![Vec::new()])
+                .unwrap();
+
+            let after_steer = rt_sleep
+                .sleep(
+                    crate::execution::SleepLevel::Level1,
+                    Duration::from_secs(1),
+                )
+                .unwrap_err();
+            assert!(
+                !matches!(after_steer, Error::Admission(AdmissionError::Conflict(_))),
+                "sleep must not return Conflict after disarming exclusive steering, got {after_steer:?}"
+            );
+        })
+        .await
+        .unwrap();
+
+        // 4. all_streams_mask handles full 32-stream width without shift overflow.
+        assert_eq!(all_streams_mask(0), 0);
+        assert_eq!(all_streams_mask(1), 1);
+        assert_eq!(all_streams_mask(4), 0b1111);
+        assert_eq!(all_streams_mask(32), u32::MAX);
+        assert_eq!(all_streams_mask(64), u32::MAX);
+
+        task_p.abort();
+        let _ = patch_rt.close();
     }
 }

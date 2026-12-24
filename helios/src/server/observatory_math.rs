@@ -5,8 +5,9 @@
  */
 
 //! Pure mathematical and statistical reducers for server-side observatory evaluation:
-//! - Teacher-forced logprob divergence (`KL`, reverse `KL`, `JSD`, truncated entropy,
-//!   exact rank / top-1 / top-5 accuracy & flip rates, worst-KL positions).
+//! - Teacher-forced logprob divergence (`KL`, reverse `KL`, `JSD`, Schur-concave
+//!   truncated entropy, exact rank / top-1 / top-5 accuracy & flip rates, worst-KL
+//!   positions with top-5 candidate summaries).
 //! - Online per-layer activation statistics, cross-arm drift/cosine, and bounded
 //!   covariance / sketched Gram matrices (`P H^T H P^T`).
 //! - Deterministic `SplitMix64` Box-Muller orthogonal random directions and knockout
@@ -29,6 +30,19 @@ use crate::execution::PromptLogprobs;
 pub(super) const MAX_TEACHER_FORCED_TOP_K: usize = crate::execution::MAX_TOP_LOGPROBS;
 /// Maximum `worst_k` positions returned by `POST /admin/observatory/teacher_forced_eval`.
 pub(super) const MAX_TEACHER_FORCED_WORST_K: usize = 100;
+/// Lower clamp for finite NLL calculation when a target token has `-INFINITY` logprob.
+pub(super) const MIN_CLAMPED_TARGET_LOGPROB: f64 = -100.0;
+/// Probability floor applied to each union + tail bucket in `kl_div_top_k` / `jsd_top_k`.
+const DIST_PROB_FLOOR: f64 = 1e-15;
+
+/// Validate and clamp a target token logprob so `NaN` fails closed while `-INFINITY`
+/// clamps cleanly to [`MIN_CLAMPED_TARGET_LOGPROB`] (never serializing JSON `null`).
+pub(super) fn sanitize_target_logprob(lp: f32) -> Result<f64, String> {
+    if lp.is_nan() {
+        return Err("target logprob is NaN".to_owned());
+    }
+    Ok(f64::from(lp).clamp(MIN_CLAMPED_TARGET_LOGPROB, 0.0))
+}
 
 /// Extract up to `top_k` `(token_id, logprob)` pairs from a `PromptLogprobs` entry,
 /// falling back to the scored target `(token, logprob)` if `value.top` is empty.
@@ -41,146 +55,203 @@ pub(super) fn effective_top(val: &PromptLogprobs, top_k: usize) -> Vec<(u32, f32
     }
 }
 
-/// Build normalized `(p_prob, q_prob, log_p, log_q)` arrays over `union(p_top, q_top)`
-/// with dynamic tail floor `min(min(p_top), min(q_top)) - 1.0`.
-///
-/// Using a dynamic floor strictly below every observed logprob guarantees Gibbs
-/// non-negativity (`KL >= 0`) and finite log-sum-exp normalization on the shared support.
-fn union_normalized_distributions(
+/// Convert one side's observed top-K logprobs into an explicit `|U| + 1` probability
+/// vector preserving residual tail mass outside the observed support:
+/// - Rejects `NaN`; allows `-INFINITY` (`p_obs = 0.0`).
+/// - Renormalizes observed probabilities only when `obs_sum > 1.0`.
+/// - Assigns `p_miss = min(min_obs_p * exp(-1), rem / (n_miss + 1))` to union keys
+///   absent from this side and places `tail_mass = max(0, rem - n_miss * p_miss)` into
+///   the explicit residual tail bucket.
+/// - Floors every bucket at `1e-15` and normalizes to sum `1.0`.
+fn build_side_distribution(
+    top: &[(u32, f32)],
+    union_keys: &[u32],
+) -> Option<Vec<f64>> {
+    let mut map = BTreeMap::new();
+    let mut obs_sum = 0.0_f64;
+    for &(tok, lp) in top {
+        if lp.is_nan() {
+            return None;
+        }
+        let p = f64::from(lp).min(0.0).exp();
+        map.insert(tok, p);
+    }
+    for &p in map.values() {
+        obs_sum += p;
+    }
+    if obs_sum > 1.0 {
+        for p in map.values_mut() {
+            *p /= obs_sum;
+        }
+        obs_sum = 1.0;
+    }
+    let rem = (1.0 - obs_sum).max(0.0);
+    let min_obs_p = map
+        .values()
+        .copied()
+        .filter(|&p| p > 0.0)
+        .fold(f64::INFINITY, f64::min);
+    let min_obs_p = if min_obs_p.is_finite() { min_obs_p } else { 0.0 };
+
+    let n_miss = union_keys.iter().filter(|k| !map.contains_key(k)).count();
+    let p_miss = (min_obs_p * (-1.0_f64).exp()).min(rem / ((n_miss + 1) as f64));
+    let tail_mass = (rem - (n_miss as f64) * p_miss).max(0.0);
+
+    let mut probs = Vec::with_capacity(union_keys.len() + 1);
+    let mut total = 0.0_f64;
+    for tok in union_keys {
+        let raw = map.get(tok).copied().unwrap_or(p_miss);
+        let floored = raw.max(DIST_PROB_FLOOR);
+        total += floored;
+        probs.push(floored);
+    }
+    let tail_floored = tail_mass.max(DIST_PROB_FLOOR);
+    total += tail_floored;
+    probs.push(tail_floored);
+
+    for p in &mut probs {
+        *p /= total;
+    }
+    Some(probs)
+}
+
+fn union_tail_distributions(
     p_top: &[(u32, f32)],
     q_top: &[(u32, f32)],
-) -> Option<Vec<(f64, f64, f64, f64)>> {
+) -> Option<(Vec<f64>, Vec<f64>)> {
     if p_top.is_empty() || q_top.is_empty() {
         return None;
     }
-    let mut p_map = BTreeMap::new();
-    let mut q_map = BTreeMap::new();
-    let mut min_obs = f64::INFINITY;
+    let mut keys = BTreeSet::new();
     for &(tok, lp) in p_top {
-        let v = f64::from(lp);
-        if !v.is_finite() {
+        if lp.is_nan() {
             return None;
         }
-        if v < min_obs {
-            min_obs = v;
-        }
-        p_map.insert(tok, v);
+        keys.insert(tok);
     }
     for &(tok, lp) in q_top {
-        let v = f64::from(lp);
-        if !v.is_finite() {
+        if lp.is_nan() {
             return None;
         }
-        if v < min_obs {
-            min_obs = v;
-        }
-        q_map.insert(tok, v);
+        keys.insert(tok);
     }
-    let floor = min_obs - 1.0;
-
-    let mut union_keys = BTreeSet::new();
-    union_keys.extend(p_map.keys().copied());
-    union_keys.extend(q_map.keys().copied());
-
-    let mut p_raw = Vec::with_capacity(union_keys.len());
-    let mut q_raw = Vec::with_capacity(union_keys.len());
-    let mut pm = f64::NEG_INFINITY;
-    let mut qm = f64::NEG_INFINITY;
-    for tok in union_keys {
-        let pv = p_map.get(&tok).copied().unwrap_or(floor);
-        let qv = q_map.get(&tok).copied().unwrap_or(floor);
-        if pv > pm {
-            pm = pv;
-        }
-        if qv > qm {
-            qm = qv;
-        }
-        p_raw.push(pv);
-        q_raw.push(qv);
-    }
-
-    let pz = p_raw.iter().map(|&v| (v - pm).exp()).sum::<f64>().ln() + pm;
-    let qz = q_raw.iter().map(|&v| (v - qm).exp()).sum::<f64>().ln() + qm;
-
-    let mut out = Vec::with_capacity(p_raw.len());
-    for (pv, qv) in p_raw.into_iter().zip(q_raw) {
-        let log_p = pv - pz;
-        let log_q = qv - qz;
-        out.push((log_p.exp(), log_q.exp(), log_p, log_q));
-    }
-    Some(out)
+    let union_keys: Vec<u32> = keys.into_iter().collect();
+    let p_dist = build_side_distribution(p_top, &union_keys)?;
+    let q_dist = build_side_distribution(q_top, &union_keys)?;
+    Some((p_dist, q_dist))
 }
 
-/// Exact Gibbs-nonnegative `KL(P || Q)` over `union(p_top, q_top)` with dynamic floor
-/// `min(min(p_top), min(q_top)) - 1.0`.
+/// Exact Gibbs-nonnegative `KL(P || Q)` over `union(p_top, q_top)` plus explicit
+/// residual tail mass (`|U| + 1` support).
 pub(super) fn kl_div_top_k(p_top: &[(u32, f32)], q_top: &[(u32, f32)]) -> f64 {
-    let Some(dist) = union_normalized_distributions(p_top, q_top) else {
+    let Some((p_dist, q_dist)) = union_tail_distributions(p_top, q_top) else {
         return f64::NAN;
     };
-    let kl: f64 = dist
+    let kl: f64 = p_dist
         .iter()
-        .map(|&(p, _, log_p, log_q)| p * (log_p - log_q))
+        .zip(q_dist.iter())
+        .map(|(&p, &q)| {
+            if p == q {
+                0.0
+            } else {
+                p * (p.ln() - q.ln())
+            }
+        })
         .sum();
     if kl.is_finite() { kl.max(0.0) } else { kl }
 }
 
 /// Exact symmetric Jensen-Shannon divergence `JSD(P, Q)` (in nats) over the same
-/// union-support dynamic-floor distributions as [`kl_div_top_k`].
+/// residual-tail-preserving `|U| + 1` support as [`kl_div_top_k`].
 pub(super) fn jsd_top_k(p_top: &[(u32, f32)], q_top: &[(u32, f32)]) -> f64 {
-    let Some(dist) = union_normalized_distributions(p_top, q_top) else {
+    let Some((p_dist, q_dist)) = union_tail_distributions(p_top, q_top) else {
         return f64::NAN;
     };
-    let jsd: f64 = dist
+    let jsd: f64 = p_dist
         .iter()
-        .map(|&(p, q, log_p, log_q)| {
-            if log_p == log_q {
-                return 0.0;
-            }
-            let m = 0.5 * (p + q);
-            if m <= 0.0 {
+        .zip(q_dist.iter())
+        .map(|(&p, &q)| {
+            if p == q {
                 0.0
             } else {
+                let m = 0.5 * (p + q);
                 let log_m = m.ln();
-                let term_p = if p > 0.0 { p * (log_p - log_m) } else { 0.0 };
-                let term_q = if q > 0.0 { q * (log_q - log_m) } else { 0.0 };
-                0.5 * (term_p + term_q)
+                0.5 * (p * (p.ln() - log_m) + q * (q.ln() - log_m))
             }
         })
         .sum();
     if jsd.is_finite() { jsd.max(0.0) } else { jsd }
 }
 
-/// Truncated Shannon entropy `H(p_t)` (in nats) over observed top-k probabilities plus
-/// a clamped tail probability bucket `tail = max(0, 1 - sum_i p_i)`.
+/// Monotone Schur-concave lower bound on Shannon entropy `H(p_t)` (in nats) over
+/// observed top-K probabilities, splitting residual tail mass into chunks of size
+/// `p_min = min positive observed p_i` so uniform high-vocabulary distributions retain
+/// accurate entropy instead of collapsing tail mass into a single atom.
 pub(super) fn truncated_entropy(top: &[(u32, f32)]) -> f64 {
     if top.is_empty() {
         return 0.0;
     }
     let mut probs: Vec<f64> = Vec::with_capacity(top.len());
-    let mut sum = 0.0_f64;
+    let mut obs_sum = 0.0_f64;
     for &(_, lp) in top {
-        let p = f64::from(lp).exp().clamp(0.0, 1.0);
-        sum += p;
+        if lp.is_nan() {
+            return f64::NAN;
+        }
+        let p = f64::from(lp).min(0.0).exp();
+        obs_sum += p;
         probs.push(p);
     }
-    let tail = if sum > 1.0 {
+    let tail = if obs_sum > 1.0 {
         for p in &mut probs {
-            *p /= sum;
+            *p /= obs_sum;
         }
         0.0
     } else {
-        (1.0 - sum).clamp(0.0, 1.0)
+        (1.0 - obs_sum).max(0.0)
     };
     let mut h = 0.0_f64;
-    for p in probs {
+    let mut p_min = f64::INFINITY;
+    for &p in &probs {
         if p > 0.0 {
             h -= p * p.ln();
+            if p > DIST_PROB_FLOOR && p < p_min {
+                p_min = p;
+            }
         }
     }
-    if tail > 0.0 {
-        h -= tail * tail.ln();
+    if tail > DIST_PROB_FLOOR {
+        if p_min.is_finite() && p_min > DIST_PROB_FLOOR {
+            let full = (tail / p_min).floor();
+            let rem = (tail - full * p_min).max(0.0);
+            if full > 0.0 {
+                h -= full * p_min * p_min.ln();
+            }
+            if rem > DIST_PROB_FLOOR {
+                h -= rem * rem.ln();
+            }
+        } else {
+            h -= tail * tail.ln();
+        }
     }
     h.max(0.0)
+}
+
+/// Linearly interpolated quantile (`q in [0.0, 1.0]`) over finite values (matches NumPy).
+fn quantile_linear(values: &[f64], q: f64) -> f64 {
+    let mut sorted: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    sorted.sort_by(f64::total_cmp);
+    let n = sorted.len();
+    if n == 1 {
+        return sorted[0];
+    }
+    let idx = q.clamp(0.0, 1.0) * ((n - 1) as f64);
+    let lo = idx.floor() as usize;
+    let hi = idx.ceil() as usize;
+    let frac = idx - (lo as f64);
+    sorted[lo] + frac * (sorted[hi] - sorted[lo])
 }
 
 /// Resolve and validate sorted unique scored prompt positions (`>= 1`) from `start_pos`
@@ -230,6 +301,12 @@ pub(super) fn resolve_score_positions(
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub(super) struct TopTokenProb {
+    pub token: String,
+    pub prob: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub(super) struct TeacherForcedTokenRecord {
     pub pos: usize,
     pub token_id: u32,
@@ -262,35 +339,30 @@ pub(super) struct TeacherForcedTokenRecord {
 
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct TeacherForcedWorstPos {
-    pub pos: usize,
+    pub position: usize,
     pub token_id: u32,
     pub kl_fwd: f64,
     pub kl_rev: f64,
     pub jsd: f64,
-    pub delta_nll: f64,
-    pub base_rank: u32,
-    pub cand_rank: u32,
-    pub base_top1: u32,
-    pub cand_top1: u32,
+    pub base_top5: Vec<TopTokenProb>,
+    pub cand_top5: Vec<TopTokenProb>,
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct TeacherForcedCompareSummary {
-    pub cand_mean_nll: f64,
+    pub kl_fwd_mean: f64,
+    pub kl_rev_mean: f64,
+    pub jsd_mean: f64,
+    pub kl_fwd_p95: f64,
+    pub rank_shift_mean: f64,
     pub delta_nll: f64,
-    pub cand_mean_entropy: f64,
-    pub cand_mean_rank: f64,
-    pub cand_top1_acc: f64,
-    pub cand_top5_acc: f64,
-    pub mean_kl_fwd: f64,
-    pub mean_kl_rev: f64,
-    pub mean_jsd: f64,
-    pub max_kl_fwd: f64,
-    pub top1_flip_count: usize,
     pub top1_flip_rate: f64,
-    pub top5_flip_count: usize,
     pub top5_flip_rate: f64,
+    pub top1_flips: usize,
+    pub top5_flips: usize,
     pub worst_positions: Vec<TeacherForcedWorstPos>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub per_token_kl_fwd: Option<Vec<f64>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -303,7 +375,7 @@ pub(super) struct TeacherForcedEvalSummary {
     pub top1_acc: f64,
     pub top5_acc: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub compare: Option<TeacherForcedCompareSummary>,
+    pub comparison: Option<TeacherForcedCompareSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub per_token: Option<Vec<TeacherForcedTokenRecord>>,
 }
@@ -331,6 +403,26 @@ fn top1_token(val: &PromptLogprobs) -> u32 {
     val.value.top.first().map_or(val.value.token, |&(t, _)| t)
 }
 
+fn format_top5(
+    top: &[(u32, f32)],
+    decode_token: &mut impl FnMut(u32) -> String,
+) -> Vec<TopTokenProb> {
+    let mut entries: Vec<(u32, f64)> = top
+        .iter()
+        .filter(|&&(_, lp)| !lp.is_nan())
+        .map(|&(tok, lp)| (tok, f64::from(lp).min(0.0).exp()))
+        .collect();
+    entries.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    entries.truncate(5);
+    entries
+        .into_iter()
+        .map(|(tok, prob)| TopTokenProb {
+            token: decode_token(tok),
+            prob,
+        })
+        .collect()
+}
+
 /// Pure teacher-forced summary reducer over scored `PromptLogprobs` maps keyed by prompt position.
 pub(super) fn evaluate_teacher_forced(
     positions: &[usize],
@@ -339,6 +431,7 @@ pub(super) fn evaluate_teacher_forced(
     top_k: usize,
     include_per_token: bool,
     worst_k: usize,
+    mut decode_token: impl FnMut(u32) -> String,
 ) -> Result<TeacherForcedEvalSummary, String> {
     let eff_top_k = top_k.clamp(1, MAX_TEACHER_FORCED_TOP_K);
     let eff_worst_k = worst_k.min(MAX_TEACHER_FORCED_WORST_K);
@@ -350,34 +443,47 @@ pub(super) fn evaluate_teacher_forced(
     let mut top5_hits = 0usize;
 
     let mut cand_nll_sum = 0.0_f64;
-    let mut cand_ent_sum = 0.0_f64;
-    let mut cand_rank_sum = 0.0_f64;
-    let mut cand_top1_hits = 0usize;
-    let mut cand_top5_hits = 0usize;
     let mut kl_fwd_sum = 0.0_f64;
     let mut kl_rev_sum = 0.0_f64;
     let mut jsd_sum = 0.0_f64;
-    let mut max_kl_fwd = 0.0_f64;
+    let mut rank_shift_sum = 0.0_f64;
     let mut top1_flips = 0usize;
     let mut top5_flips = 0usize;
 
     let mut scored_tokens = 0usize;
     let mut per_token = include_per_token.then(|| Vec::with_capacity(positions.len()));
-    let mut worst_candidates: Vec<TeacherForcedWorstPos> =
-        if cand_by_pos.is_some() {
-            Vec::with_capacity(positions.len())
-        } else {
-            Vec::new()
-        };
+    let mut all_kl_fwd = if cand_by_pos.is_some() {
+        Vec::with_capacity(positions.len())
+    } else {
+        Vec::new()
+    };
+    struct WorstCandidate {
+        position: usize,
+        token_id: u32,
+        kl_fwd: f64,
+        kl_rev: f64,
+        jsd: f64,
+        base_top: Vec<(u32, f32)>,
+        cand_top: Vec<(u32, f32)>,
+    }
+    let mut worst_candidates: Vec<WorstCandidate> = if cand_by_pos.is_some() {
+        Vec::with_capacity(positions.len())
+    } else {
+        Vec::new()
+    };
 
     for &pos in positions {
         let Some(base) = base_by_pos.get(&pos) else {
             continue;
         };
         let base_top = effective_top(base, eff_top_k);
-        let base_lp = f64::from(base.value.logprob);
+        let base_lp = sanitize_target_logprob(base.value.logprob)
+            .map_err(|e| format!("base arm at position {pos}: {e}"))?;
         let base_nll = -base_lp;
         let base_ent = truncated_entropy(&base_top);
+        if !base_ent.is_finite() {
+            return Err(format!("non-finite base entropy at position {pos}"));
+        }
         let base_t1 = top1_token(base);
         let base_hit1 = is_top1(base);
         let base_hit5 = is_top5(base);
@@ -394,11 +500,14 @@ pub(super) fn evaluate_teacher_forced(
                 format!("compare_arm missing scored logprob at position {pos}")
             })?;
             let cand_top = effective_top(cand, eff_top_k);
-            let cand_lp = f64::from(cand.value.logprob);
+            let cand_lp = sanitize_target_logprob(cand.value.logprob)
+                .map_err(|e| format!("compare_arm at position {pos}: {e}"))?;
             let cand_nll = -cand_lp;
             let cand_ent = truncated_entropy(&cand_top);
+            if !cand_ent.is_finite() {
+                return Err(format!("non-finite compare_arm entropy at position {pos}"));
+            }
             let cand_t1 = top1_token(cand);
-            let cand_hit1 = is_top1(cand);
             let cand_hit5 = is_top5(cand);
 
             let kl_fwd = kl_div_top_k(&base_top, &cand_top);
@@ -408,34 +517,27 @@ pub(super) fn evaluate_teacher_forced(
                 return Err(format!("non-finite divergence at position {pos}"));
             }
             let delta_nll = cand_nll - base_nll;
+            let rank_shift = (i64::from(cand.rank) - i64::from(base.rank)).unsigned_abs() as f64;
             let t1_flip = base_t1 != cand_t1;
             let t5_flip = base_hit5 != cand_hit5;
 
             cand_nll_sum += cand_nll;
-            cand_ent_sum += cand_ent;
-            cand_rank_sum += f64::from(cand.rank);
-            cand_top1_hits += usize::from(cand_hit1);
-            cand_top5_hits += usize::from(cand_hit5);
             kl_fwd_sum += kl_fwd;
             kl_rev_sum += kl_rev;
             jsd_sum += jsd;
-            if kl_fwd > max_kl_fwd {
-                max_kl_fwd = kl_fwd;
-            }
+            rank_shift_sum += rank_shift;
+            all_kl_fwd.push(kl_fwd);
             top1_flips += usize::from(t1_flip);
             top5_flips += usize::from(t5_flip);
 
-            worst_candidates.push(TeacherForcedWorstPos {
-                pos,
+            worst_candidates.push(WorstCandidate {
+                position: pos,
                 token_id: base.value.token,
                 kl_fwd,
                 kl_rev,
                 jsd,
-                delta_nll,
-                base_rank: base.rank,
-                cand_rank: cand.rank,
-                base_top1: base_t1,
-                cand_top1: cand_t1,
+                base_top,
+                cand_top,
             });
 
             if let Some(list) = per_token.as_mut() {
@@ -488,30 +590,40 @@ pub(super) fn evaluate_teacher_forced(
     let denom = scored_tokens as f64;
     let mean_nll = nll_sum / denom;
 
-    let compare = if cand_by_pos.is_some() {
+    let comparison = if cand_by_pos.is_some() {
         worst_candidates.sort_by(|a, b| {
             b.kl_fwd
                 .total_cmp(&a.kl_fwd)
-                .then_with(|| a.pos.cmp(&b.pos))
+                .then_with(|| a.position.cmp(&b.position))
         });
         worst_candidates.truncate(eff_worst_k);
+        let worst_positions: Vec<TeacherForcedWorstPos> = worst_candidates
+            .into_iter()
+            .map(|c| TeacherForcedWorstPos {
+                position: c.position,
+                token_id: c.token_id,
+                kl_fwd: c.kl_fwd,
+                kl_rev: c.kl_rev,
+                jsd: c.jsd,
+                base_top5: format_top5(&c.base_top, &mut decode_token),
+                cand_top5: format_top5(&c.cand_top, &mut decode_token),
+            })
+            .collect();
         let cand_mean_nll = cand_nll_sum / denom;
+        let kl_fwd_p95 = quantile_linear(&all_kl_fwd, 0.95);
         Some(TeacherForcedCompareSummary {
-            cand_mean_nll,
+            kl_fwd_mean: kl_fwd_sum / denom,
+            kl_rev_mean: kl_rev_sum / denom,
+            jsd_mean: jsd_sum / denom,
+            kl_fwd_p95,
+            rank_shift_mean: rank_shift_sum / denom,
             delta_nll: cand_mean_nll - mean_nll,
-            cand_mean_entropy: cand_ent_sum / denom,
-            cand_mean_rank: cand_rank_sum / denom,
-            cand_top1_acc: (cand_top1_hits as f64) / denom,
-            cand_top5_acc: (cand_top5_hits as f64) / denom,
-            mean_kl_fwd: kl_fwd_sum / denom,
-            mean_kl_rev: kl_rev_sum / denom,
-            mean_jsd: jsd_sum / denom,
-            max_kl_fwd,
-            top1_flip_count: top1_flips,
             top1_flip_rate: (top1_flips as f64) / denom,
-            top5_flip_count: top5_flips,
             top5_flip_rate: (top5_flips as f64) / denom,
-            worst_positions: worst_candidates,
+            top1_flips,
+            top5_flips,
+            worst_positions,
+            per_token_kl_fwd: include_per_token.then_some(all_kl_fwd),
         })
     } else {
         None
@@ -525,7 +637,7 @@ pub(super) fn evaluate_teacher_forced(
         mean_rank: rank_sum / denom,
         top1_acc: (top1_hits as f64) / denom,
         top5_acc: (top5_hits as f64) / denom,
-        compare,
+        comparison,
         per_token,
     })
 }
@@ -969,7 +1081,8 @@ pub(super) struct KnockoutSummary {
     pub z_score: f64,
 }
 
-/// Compute exact knockout causal selectivity metrics from baseline, target, and random NLLs.
+/// Compute exact knockout causal selectivity metrics using Bessel-corrected sample
+/// standard deviation (`n - 1` denominator for `n > 1`) and magnitude-safe `causal_ratio`.
 pub(super) fn summarize_knockout(
     baseline_nll: f64,
     target_nll: f64,
@@ -979,6 +1092,11 @@ pub(super) fn summarize_knockout(
     let random_delta_nlls: Vec<f64> = random_nlls.iter().map(|&nll| nll - baseline_nll).collect();
     let count = random_delta_nlls.len().max(1) as f64;
     let random_mean = random_delta_nlls.iter().sum::<f64>() / count;
+    let var_denom = if random_delta_nlls.len() > 1 {
+        (random_delta_nlls.len() - 1) as f64
+    } else {
+        1.0
+    };
     let variance = random_delta_nlls
         .iter()
         .map(|&d| {
@@ -986,9 +1104,9 @@ pub(super) fn summarize_knockout(
             diff * diff
         })
         .sum::<f64>()
-        / count;
+        / var_denom;
     let random_std = variance.max(0.0).sqrt();
-    let causal_ratio = target_delta_nll / random_mean.max(1e-9);
+    let causal_ratio = target_delta_nll / random_mean.abs().max(1e-9);
     let z_score = (target_delta_nll - random_mean) / random_std.max(1e-9);
     KnockoutSummary {
         baseline_nll,
@@ -1019,7 +1137,7 @@ mod tests {
     }
 
     #[test]
-    fn kl_div_satisfies_gibbs_inequality_zero_identity_and_dynamic_floor() {
+    fn kl_div_preserves_residual_tail_mass_gibbs_inequality_and_neg_inf() {
         let p = vec![(1, -0.2_f32), (2, -2.0), (3, -4.0)];
         let q = vec![(1, -0.5_f32), (2, -1.2), (4, -3.0)];
         assert_eq!(kl_div_top_k(&p, &p), 0.0);
@@ -1031,17 +1149,25 @@ mod tests {
         assert!(kl_qp > 0.0 && kl_qp.is_finite(), "kl_qp={kl_qp}");
         assert!((kl_pq - kl_qp).abs() > 1e-6, "KL should be asymmetric");
 
-        // Exact hand-verified dynamic floor = min(-4.0, -3.0) - 1.0 = -5.0.
-        let p_raw = [f64::from(-0.2_f32), f64::from(-2.0_f32), f64::from(-4.0_f32), -5.0_f64];
-        let q_raw = [f64::from(-0.5_f32), f64::from(-1.2_f32), -5.0_f64, f64::from(-3.0_f32)];
-        let pz = p_raw.iter().map(|v| v.exp()).sum::<f64>().ln();
-        let qz = q_raw.iter().map(|v| v.exp()).sum::<f64>().ln();
-        let expected: f64 = p_raw
-            .iter()
-            .zip(q_raw.iter())
-            .map(|(&pv, &qv)| (pv - pz).exp() * ((pv - pz) - (qv - qz)))
-            .sum();
-        assert!((kl_pq - expected).abs() < 1e-12);
+        // [P1-1] Residual tail mass test: single-token support with huge tail mass shift.
+        let p_tail = vec![(1, -2.302585_f32)]; // p_1 ~= 0.1, tail ~= 0.9
+        let q_tail = vec![(1, -0.01005_f32)]; // q_1 ~= 0.99, tail ~= 0.01
+        let kl_tail = kl_div_top_k(&p_tail, &q_tail);
+        assert!(
+            kl_tail > 1.0 && kl_tail.is_finite(),
+            "residual tail mass divergence must exceed 1.0 nats, got {kl_tail}"
+        );
+
+        // [P1-1] -INFINITY entries in observed top-k must never fail or return NaN.
+        let p_inf = vec![(1, -0.2_f32), (2, f32::NEG_INFINITY)];
+        let q_inf = vec![(1, -0.5_f32), (2, -3.0)];
+        let kl_inf = kl_div_top_k(&p_inf, &q_inf);
+        let jsd_inf = jsd_top_k(&p_inf, &q_inf);
+        assert!(kl_inf.is_finite() && kl_inf >= 0.0, "kl_inf={kl_inf}");
+        assert!(jsd_inf.is_finite() && jsd_inf >= 0.0, "jsd_inf={jsd_inf}");
+
+        // NaN still fails closed as NaN.
+        assert!(kl_div_top_k(&[(1, f32::NAN)], &q).is_nan());
     }
 
     #[test]
@@ -1056,23 +1182,33 @@ mod tests {
     }
 
     #[test]
-    fn truncated_entropy_handles_delta_uniform_and_tail_clamping() {
+    fn truncated_entropy_schur_concave_bound_handles_uniform_128k_and_nan() {
         let delta = vec![(1, 0.0_f32)];
         assert!(truncated_entropy(&delta).abs() < 1e-12);
 
-        let lp = -(4.0_f64.ln()) as f32;
-        let uniform4 = vec![(1, lp), (2, lp), (3, lp), (4, lp)];
+        let lp4 = -(4.0_f64.ln()) as f32;
+        let uniform4 = vec![(1, lp4), (2, lp4), (3, lp4), (4, lp4)];
         assert!((truncated_entropy(&uniform4) - 4.0_f64.ln()).abs() < 1e-5);
 
-        // Two tokens of prob 0.25 each => tail mass 0.5 => H = -2*(0.25 ln 0.25) - 0.5 ln 0.5.
-        let half_lp = (0.25_f64.ln()) as f32;
-        let partial = vec![(1, half_lp), (2, half_lp)];
-        let expected = -2.0 * 0.25 * 0.25_f64.ln() - 0.5 * 0.5_f64.ln();
-        assert!((truncated_entropy(&partial) - expected).abs() < 1e-5);
+        // [P1-2] Uniform 128k distribution observed at top-20 recovers exact ln(128000)!
+        let vocab = 128_000.0_f64;
+        let lp_u = -(vocab.ln()) as f32;
+        let top20: Vec<(u32, f32)> = (0..20).map(|i| (i, lp_u)).collect();
+        let h_u = truncated_entropy(&top20);
+        assert!(
+            (h_u - vocab.ln()).abs() < 1e-3,
+            "expected Schur-concave entropy ~= ln(128000)={}, got {h_u}",
+            vocab.ln()
+        );
+
+        // NaN guarded cleanly.
+        assert!(truncated_entropy(&[(1, f32::NAN)]).is_nan());
+        // -inf treated as zero probability.
+        assert!(truncated_entropy(&[(1, 0.0), (2, f32::NEG_INFINITY)]).abs() < 1e-12);
     }
 
     #[test]
-    fn evaluate_teacher_forced_tracks_ranks_flips_and_worst_k_ordering() {
+    fn evaluate_teacher_forced_matches_flare_lab_contract_and_clamps_neg_inf() {
         let mut base = BTreeMap::new();
         let mut cand = BTreeMap::new();
 
@@ -1087,31 +1223,45 @@ mod tests {
 
         // Pos 3: large shift -> largest KL, top1 flips AND target drops out of top5 (rank 2 -> 9).
         base.insert(3, make_plp(20, -0.8, 2, vec![(21, -0.3), (20, -0.8)]));
-        cand.insert(3, make_plp(20, -5.0, 9, vec![(22, -0.1), (23, -2.5)]));
+        cand.insert(3, make_plp(20, f32::NEG_INFINITY, 9, vec![(22, -0.1), (23, -2.5)]));
 
         let positions = vec![1, 2, 3];
-        let same = evaluate_teacher_forced(&positions, &base, Some(&base), 20, false, 2).unwrap();
-        assert!(same.per_token.is_none());
-        let same_cmp = same.compare.as_ref().unwrap();
-        assert_eq!(same_cmp.mean_kl_fwd, 0.0);
-        assert_eq!(same_cmp.mean_kl_rev, 0.0);
-        assert_eq!(same_cmp.mean_jsd, 0.0);
-        assert_eq!(same_cmp.delta_nll, 0.0);
-        assert_eq!(same_cmp.top1_flip_count, 0);
-        assert_eq!(same_cmp.top5_flip_count, 0);
+        let decode = |id: u32| format!("tok_{id}");
 
-        let diff = evaluate_teacher_forced(&positions, &base, Some(&cand), 20, true, 2).unwrap();
+        let same =
+            evaluate_teacher_forced(&positions, &base, Some(&base), 20, false, 2, decode).unwrap();
+        assert!(same.per_token.is_none());
+        let same_cmp = same.comparison.as_ref().unwrap();
+        assert!(same_cmp.per_token_kl_fwd.is_none());
+        assert_eq!(same_cmp.kl_fwd_mean, 0.0);
+        assert_eq!(same_cmp.kl_rev_mean, 0.0);
+        assert_eq!(same_cmp.jsd_mean, 0.0);
+        assert_eq!(same_cmp.kl_fwd_p95, 0.0);
+        assert_eq!(same_cmp.rank_shift_mean, 0.0);
+        assert_eq!(same_cmp.delta_nll, 0.0);
+        assert_eq!(same_cmp.top1_flips, 0);
+        assert_eq!(same_cmp.top5_flips, 0);
+
+        let diff =
+            evaluate_teacher_forced(&positions, &base, Some(&cand), 20, true, 2, decode).unwrap();
         assert_eq!(diff.scored_tokens, 3);
         assert_eq!(diff.per_token.as_ref().unwrap().len(), 3);
         assert!((diff.top1_acc - 2.0 / 3.0).abs() < 1e-12);
         assert!((diff.top5_acc - 1.0).abs() < 1e-12);
-        let cmp = diff.compare.as_ref().unwrap();
-        assert_eq!(cmp.top1_flip_count, 2);
-        assert_eq!(cmp.top5_flip_count, 1);
+        let cmp = diff.comparison.as_ref().unwrap();
+        assert!(cmp.delta_nll.is_finite(), "neg-inf target logprob must clamp cleanly");
+        assert_eq!(cmp.top1_flips, 2);
+        assert_eq!(cmp.top5_flips, 1);
+        assert!((cmp.rank_shift_mean - (0.0 + 1.0 + 7.0) / 3.0).abs() < 1e-12);
+        assert_eq!(cmp.per_token_kl_fwd.as_ref().unwrap().len(), 3);
         assert_eq!(cmp.worst_positions.len(), 2);
-        assert_eq!(cmp.worst_positions[0].pos, 3);
-        assert_eq!(cmp.worst_positions[1].pos, 2);
+        assert_eq!(cmp.worst_positions[0].position, 3);
+        assert_eq!(cmp.worst_positions[1].position, 2);
+        assert_eq!(cmp.worst_positions[0].base_top5[0].token, "tok_21");
+        assert_eq!(cmp.worst_positions[0].cand_top5[0].token, "tok_22");
         assert!(cmp.worst_positions[0].kl_fwd > cmp.worst_positions[1].kl_fwd);
+        assert!(cmp.kl_fwd_p95 >= cmp.worst_positions[1].kl_fwd);
+        assert!(cmp.kl_fwd_p95 <= cmp.worst_positions[0].kl_fwd + 1e-12);
     }
 
     #[test]
@@ -1144,19 +1294,16 @@ mod tests {
         let summary = acc.finish();
         let cmp = summary.compare.as_ref().unwrap();
         assert!(cmp.cosine_similarity.abs() < 1e-12, "orthogonal vectors have cosine 0");
-        // ||c - b|| = sqrt(2) * ||b|| for equal-norm orthogonal vectors.
         assert!((cmp.rel_l2_drift - std::f64::consts::SQRT_2).abs() < 1e-6);
         assert!((cmp.rms_ratio - 1.0).abs() < 1e-12);
 
         let cov = summary.covariance.as_ref().unwrap();
         assert_eq!(cov.gram_dim, Some(2));
         let gram = cov.gram.as_ref().unwrap();
-        // z_0 = [3, 4], z_1 = [6, -8] => G = [[9+36, 12-48], [12-48, 16+64]] = [[45, -36], [-36, 80]].
         assert_eq!(gram[0][1], gram[1][0], "Gram matrix must be symmetric");
         assert!((gram[0][0] - 45.0).abs() < 1e-12);
         assert!((gram[0][1] - (-36.0)).abs() < 1e-12);
         assert!((gram[1][1] - 80.0).abs() < 1e-12);
-        // PSD check across arbitrary vectors v: v^T G v >= 0.
         for &(v0, v1) in &[(1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (1.0, -2.0), (0.8, 0.6)] {
             let quad = v0 * v0 * gram[0][0] + 2.0 * v0 * v1 * gram[0][1] + v1 * v1 * gram[1][1];
             assert!(quad >= -1e-12, "Gram matrix must be PSD: {quad}");
@@ -1175,7 +1322,7 @@ mod tests {
     }
 
     #[test]
-    fn knockout_random_directions_are_deterministic_orthogonal_unit_and_summary_exact() {
+    fn knockout_random_directions_are_deterministic_orthogonal_unit_and_bessel_summary_exact() {
         let dir = normalize_unit_l2(&[3.0, -4.0, 2.0, 1.0, -5.0, 0.5, 2.5, -1.5]).unwrap();
         let norm_u = dir.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>().sqrt();
         assert!((norm_u - 1.0).abs() < 1e-6);
@@ -1194,12 +1341,18 @@ mod tests {
             assert!(dot.abs() < 1e-6, "r[{i}] dot u={dot}");
         }
 
+        // [P1-4] Bessel-corrected sample std (n-1 = 3) and abs(random_mean) causal_ratio.
         let summary = summarize_knockout(2.0, 3.0, &[2.1, 2.3, 2.2, 2.2]);
         assert!((summary.target_delta_nll - 1.0).abs() < 1e-12);
         assert!((summary.random_mean - 0.2).abs() < 1e-12);
-        let expected_std = (0.005_f64).sqrt();
+        let expected_std = (0.02_f64 / 3.0).sqrt();
         assert!((summary.random_std - expected_std).abs() < 1e-12);
         assert!((summary.causal_ratio - 5.0).abs() < 1e-9);
         assert!((summary.z_score - (0.8 / expected_std)).abs() < 1e-9);
+
+        // Negative random_mean uses abs() rather than clamping to 1e-9.
+        let neg_summary = summarize_knockout(2.0, 3.0, &[1.8, 1.8]);
+        assert!((neg_summary.random_mean - (-0.2)).abs() < 1e-12);
+        assert!((neg_summary.causal_ratio - 5.0).abs() < 1e-9);
     }
 }

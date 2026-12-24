@@ -251,6 +251,9 @@ pub(crate) struct RequestTimings {
     pub last_token_ns: Option<u64>,
     pub offered_drafts: u64,
     pub accepted_drafts: u64,
+    pub draft_rounds: u64,
+    pub verification_graphs: u64,
+    pub verification_gpu_ns: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -905,6 +908,14 @@ impl Incoming {
         let mut timings = self.timings.get();
         timings.offered_drafts = timings.offered_drafts.saturating_add(offered);
         timings.accepted_drafts = timings.accepted_drafts.saturating_add(accepted);
+        timings.draft_rounds = timings.draft_rounds.saturating_add(1);
+        self.timings.set(timings);
+    }
+
+    fn record_verification_graph(&self, gpu_ns: u64) {
+        let mut timings = self.timings.get();
+        timings.verification_graphs = timings.verification_graphs.saturating_add(1);
+        timings.verification_gpu_ns = timings.verification_gpu_ns.saturating_add(gpu_ns);
         self.timings.set(timings);
     }
 
@@ -5141,6 +5152,12 @@ impl<'a> Worker<'a> {
         level: crate::execution::SleepLevel,
         timeout: std::time::Duration,
     ) -> Result<SleepReport> {
+        if self.observatory_probe_armed || self.exclusive_steering_armed {
+            return Err(Error::admission(
+                AdmissionError::Conflict,
+                "cannot enter GPU sleep while an observatory probe or exclusive steering pass is armed",
+            ));
+        }
         let controller = self
             .sleep_controller
             .lock()
@@ -7204,6 +7221,18 @@ impl<'a> Worker<'a> {
                         .min(lane.tokens as u64);
                 } else if record.generated_tokens > live.generated_tokens as i64 {
                     verification_rounds += 1;
+                    if kind == GraphKind::Speculative
+                        && let Some(active) = self.active(lane.request)
+                    {
+                        let step_gpu_ns = completion
+                            .timing
+                            .gpu_ns
+                            .into_iter()
+                            .flatten()
+                            .max()
+                            .unwrap_or(0);
+                        active.incoming.record_verification_graph(step_gpu_ns);
+                    }
                     if let Some(vector) = record.vector.as_ref() {
                         let offered =
                             (vector.offered_drafts as usize).min(lane.tokens.saturating_sub(1));

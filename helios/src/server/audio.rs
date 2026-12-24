@@ -1208,7 +1208,7 @@ pub(super) async fn create_speech(
     if let Err(error) = require_audio_speech(&state) {
         return error_response(&error);
     }
-    let admin_authorized = super::overlays::is_admin_authorized_request(&request);
+    let admin_authorized = super::overlays::is_admin_authorized_request(&state, &request);
     let cache_write_policy = super::http::parse_cache_control_write_policy(request.headers());
     let owner = crate::security::CallerOwner::from_headers(
         request.headers(),
@@ -4311,10 +4311,59 @@ mod tests {
             let _ = axum::serve(pub_listener, pub_app).await;
         });
 
+        let adm_state = Arc::new(HttpState {
+            first_response: Arc::clone(&srv.state.first_response),
+            log_to_stderr: false,
+            runtime: srv.state.runtime.clone(),
+            capabilities: Arc::clone(&srv.state.capabilities),
+            frontend: Arc::clone(&srv.state.frontend),
+            images: None,
+            frontend_slots: Arc::clone(&srv.state.frontend_slots),
+            ingress_slots: Arc::clone(&srv.state.ingress_slots),
+            control_slots: Arc::clone(&srv.state.control_slots),
+            telemetry_slots: Arc::clone(&srv.state.telemetry_slots),
+            ws_slots: Arc::clone(&srv.state.ws_slots),
+            ws_local_cache_bytes: Arc::clone(&srv.state.ws_local_cache_bytes),
+            max_body_bytes: srv.state.max_body_bytes,
+            frontend_capacity: srv.state.frontend_capacity,
+            ingress_capacity: srv.state.ingress_capacity,
+            run: srv.state.run,
+            ids: AtomicU64::new(1),
+            api_key: Some("audio-serving-key".to_owned()),
+            admin_api_key: Some("audio-admin-key".to_owned()),
+            allow_unauthenticated_admin: false,
+            owner_header: None,
+            enable_grpc_continuations: false,
+            videos: None,
+            voice_store: srv.state.voice_store.clone(),
+            responses: Arc::clone(&srv.state.responses),
+            continuations: Arc::clone(&srv.state.continuations),
+            served_names: srv.state.served_names.clone(),
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model: srv.state.response_model.clone(),
+            started: srv.state.started,
+            generated: Mutex::new(std::collections::VecDeque::new()),
+            accepting: Mutex::new(true),
+            sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: AtomicU64::new(0),
+            shutdown_tx: tokio::sync::watch::channel(false).0,
+            admin_lock: Arc::clone(&srv.state.admin_lock),
+            in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            traces: Arc::clone(&srv.state.traces),
+            aliases: Arc::clone(&srv.state.aliases),
+            overlays: Arc::clone(&srv.state.overlays),
+            observatory: Arc::clone(&srv.state.observatory),
+        });
         let adm_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let adm_addr = adm_tcp.local_addr().unwrap();
         let adm_listener = super::super::listener::HttpListener::new(adm_tcp);
-        let adm_app = super::super::router(srv.state.clone(), &[], 1024 * 1024)
+        let adm_app = super::super::router(adm_state, &[], 1024 * 1024)
             .layer(axum::Extension(super::super::AdminListenerEnabled(true)))
             .into_make_service_with_connect_info::<super::super::listener::PeerAddr>();
         let adm_task = tokio::spawn(async move {
@@ -4366,7 +4415,7 @@ mod tests {
         .await;
         assert_eq!(st, 200);
 
-        // Loopback admin listener accepts privileged lab core_parameters on /v1/audio/speech.
+        // Regular serving key on loopback admin listener MUST still be rejected with 403.
         let admin_body = serde_json::to_vec(&json!({
             "model": "tts-alias",
             "input": "hello admin",
@@ -4374,11 +4423,28 @@ mod tests {
             "core_parameters": {"steer_profile": 0.0},
         }))
         .unwrap();
+        let (st_serving, _, _) = http_call(
+            adm_addr,
+            "POST",
+            "/v1/audio/speech",
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", "Bearer audio-serving-key"),
+            ],
+            &admin_body,
+        )
+        .await;
+        assert_eq!(st_serving, 403, "serving key on loopback must not escalate to admin");
+
+        // Loopback admin listener with dedicated admin key accepts privileged lab core_parameters.
         let (st, _, resp) = http_call(
             adm_addr,
             "POST",
             "/v1/audio/speech",
-            &[("Content-Type", "application/json")],
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", "Bearer audio-admin-key"),
+            ],
             &admin_body,
         )
         .await;

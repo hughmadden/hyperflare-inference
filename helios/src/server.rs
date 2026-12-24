@@ -2292,7 +2292,7 @@ fn error_code(failure: &Error) -> &'static str {
     }
 }
 
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+pub(super) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     left.len() == right.len()
         && left
             .iter()
@@ -2361,7 +2361,7 @@ async fn authorize(State(state): State<Arc<HttpState>>, request: Request, next: 
                 .into_iter()
                 .chain(anthropic)
                 .all(|v| constant_time_eq(v, key.as_bytes()));
-        if !valid {
+        if !valid && !overlays::is_admin_authorized_request(&state, &request) {
             if request
                 .headers()
                 .get(header::CONTENT_TYPE)

@@ -77,16 +77,7 @@ pub(super) fn overlay_digest_hex(digest: OverlayDigest) -> String {
     hex_32(&out)
 }
 
-/// Point-in-time snapshot of runtime speculative counters captured at request start/end
-/// when `X-Flare-Trace: 1` is set.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct SpeculativeCounterSnapshot {
-    pub verification_graphs: u64,
-    pub accepted_draft_tokens: u64,
-    pub draft_request_rounds: u64,
-    pub verification_gpu_ns: u64,
-}
-
+/// Per-request speculative execution summary attached to a [`RequestTraceRecord`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct SpeculativeDelta {
     pub verification_graphs_delta: u64,
@@ -96,26 +87,19 @@ pub(super) struct SpeculativeDelta {
     pub mean_accept_len: f64,
 }
 
-impl SpeculativeCounterSnapshot {
-    pub(super) fn delta_since(self, before: Self) -> SpeculativeDelta {
-        let verification_graphs_delta = self
-            .verification_graphs
-            .saturating_sub(before.verification_graphs);
-        let accepted_draft_tokens_delta = self
-            .accepted_draft_tokens
-            .saturating_sub(before.accepted_draft_tokens);
-        let draft_request_rounds_delta = self
-            .draft_request_rounds
-            .saturating_sub(before.draft_request_rounds);
-        let verification_gpu_ns_delta = self
-            .verification_gpu_ns
-            .saturating_sub(before.verification_gpu_ns);
+impl SpeculativeDelta {
+    pub(super) fn from_counts(
+        verification_graphs_delta: u64,
+        accepted_draft_tokens_delta: u64,
+        draft_request_rounds_delta: u64,
+        verification_gpu_ns_delta: u64,
+    ) -> Self {
         let mean_accept_len = if draft_request_rounds_delta > 0 {
             (accepted_draft_tokens_delta as f64) / (draft_request_rounds_delta as f64)
         } else {
             0.0
         };
-        SpeculativeDelta {
+        Self {
             verification_graphs_delta,
             accepted_draft_tokens_delta,
             draft_request_rounds_delta,
@@ -377,26 +361,14 @@ mod tests {
 
     #[test]
     fn speculative_counter_delta_computes_exact_mean_accept_len() {
-        let before = SpeculativeCounterSnapshot {
-            verification_graphs: 10,
-            accepted_draft_tokens: 20,
-            draft_request_rounds: 8,
-            verification_gpu_ns: 1_000_000,
-        };
-        let after = SpeculativeCounterSnapshot {
-            verification_graphs: 14,
-            accepted_draft_tokens: 29,
-            draft_request_rounds: 11,
-            verification_gpu_ns: 2_250_000,
-        };
-        let delta = after.delta_since(before);
+        let delta = SpeculativeDelta::from_counts(4, 9, 3, 1_250_000);
         assert_eq!(delta.verification_graphs_delta, 4);
         assert_eq!(delta.accepted_draft_tokens_delta, 9);
         assert_eq!(delta.draft_request_rounds_delta, 3);
         assert_eq!(delta.verification_gpu_ns_delta, 1_250_000);
         assert!((delta.mean_accept_len - 3.0).abs() < 1e-12);
 
-        let zero_delta = before.delta_since(before);
+        let zero_delta = SpeculativeDelta::from_counts(0, 0, 0, 0);
         assert_eq!(zero_delta.mean_accept_len, 0.0);
     }
 }

@@ -707,8 +707,11 @@ impl ContinuationService for ContinuationsGrpc {
         request: Request<CreateContinuationRequest>,
     ) -> std::result::Result<Response<proto::ContinuationInfo>, Status> {
         self.ensure_enabled()?;
-        let admin_authorized =
-            super::overlays::is_admin_authorized_extensions(request.extensions());
+        let admin_authorized = super::overlays::is_admin_authorized_grpc(
+            &self.state,
+            request.extensions(),
+            request.metadata(),
+        );
         let req = request.into_inner();
         let (model, _) = self
             .state
@@ -822,8 +825,11 @@ impl ContinuationService for ContinuationsGrpc {
         request: Request<Streaming<AppendRequest>>,
     ) -> std::result::Result<Response<AppendResponse>, Status> {
         self.ensure_enabled()?;
-        let admin_authorized =
-            super::overlays::is_admin_authorized_extensions(request.extensions());
+        let admin_authorized = super::overlays::is_admin_authorized_grpc(
+            &self.state,
+            request.extensions(),
+            request.metadata(),
+        );
         let started = Instant::now();
         let (model, _) = self
             .state
@@ -1041,8 +1047,11 @@ impl ContinuationService for ContinuationsGrpc {
             .state
             .text_runtime()
             .map_err(|e| map_error_to_status(&e))?;
-        let admin_authorized =
-            super::overlays::is_admin_authorized_extensions(request.extensions());
+        let admin_authorized = super::overlays::is_admin_authorized_grpc(
+            &self.state,
+            request.extensions(),
+            request.metadata(),
+        );
 
         let inbound = request.into_inner();
         let state = self.state.clone();

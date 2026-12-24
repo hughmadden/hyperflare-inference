@@ -161,7 +161,7 @@ pub(in crate::server) async fn generate(
             "decisions accepts text-only JSON input",
         );
     }
-    let admin_authorized = crate::server::overlays::is_admin_authorized_request(&request);
+    let admin_authorized = crate::server::overlays::is_admin_authorized_request(&state, &request);
     let caller_owner = crate::security::CallerOwner::from_headers(
         request.headers(),
         state.owner_header.as_ref(),

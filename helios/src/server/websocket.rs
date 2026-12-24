@@ -90,7 +90,8 @@ pub(super) async fn responses_websocket(
     extensions: axum::http::Extensions,
     upgrade: std::result::Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
-    let admin_authorized = super::overlays::is_admin_authorized_extensions(&extensions);
+    let admin_authorized =
+        super::overlays::is_admin_authorized_headers(&state, &extensions, &headers);
     responses_websocket_inner(
         state,
         headers,

@@ -1045,6 +1045,7 @@ fn discover_steering_geometry(buffers: &[BufferDescriptor]) -> Result<Option<Ste
             || hidden_size == 0
             || num_layers == 0
             || num_streams == 0
+            || num_streams > 32
             || meta.shape != [max_ablate, 4]
             || betas.shape != [max_ablate, num_streams]
             || add_plain.shape != [num_layers, num_streams, hidden_size]
@@ -1107,6 +1108,7 @@ fn discover_steering_geometry(buffers: &[BufferDescriptor]) -> Result<Option<Ste
         || hidden_size == 0
         || num_layers == 0
         || num_streams == 0
+        || num_streams > 32
         || dirs.shape != [num_profiles, max_ablate, hidden_size]
         || meta.shape != [num_profiles, max_ablate, 4]
         || betas.shape != [num_profiles, max_ablate, num_streams]
@@ -1640,18 +1642,14 @@ pub fn parse_and_validate_safetensors(
             ),
         ));
     }
-    let header_str = std::str::from_utf8(&bytes[8..data_start]).map_err(|_| {
+    let _ = std::str::from_utf8(&bytes[8..data_start]).map_err(|_| {
         Error::admission(
             AdmissionError::Invalid,
             "safetensors header is not valid UTF-8",
         )
     })?;
-    let header_json: Value = serde_json::from_str(header_str).map_err(|e| {
-        Error::admission(
-            AdmissionError::Invalid,
-            format!("safetensors header is not valid JSON: {e}"),
-        )
-    })?;
+    let header_json: Value =
+        parse_admin_json_error(&bytes[8..data_start], "safetensors header JSON")?;
     let header_obj = header_json.as_object().ok_or_else(|| {
         Error::admission(
             AdmissionError::Invalid,
@@ -3384,12 +3382,10 @@ impl OverlayManager {
                 Some(cfg_path) => {
                     let cfg_bytes =
                         read_bounded_file(&cfg_path, MAX_SAFETENSORS_HEADER_BYTES, "adapter_config.json")?;
-                    Some(serde_json::from_slice::<AdapterConfig>(&cfg_bytes).map_err(|e| {
-                        Error::admission(
-                            AdmissionError::Invalid,
-                            format!("invalid adapter_config.json: {e}"),
-                        )
-                    })?)
+                    Some(parse_admin_json_error::<AdapterConfig>(
+                        &cfg_bytes,
+                        "adapter_config.json",
+                    )?)
                 }
                 None => None,
             };
@@ -5305,19 +5301,59 @@ fn peer_is_loopback(extensions: &axum::http::Extensions) -> bool {
         .is_some_and(|ConnectInfo(addr)| addr.ip().to_canonical().is_loopback())
 }
 
+/// True when `auth_header` satisfies the dedicated admin authentication policy:
+/// constant-time `Bearer <admin_api_key>` when configured, or explicit
+/// `allow_unauthenticated_admin` when no admin key is configured (fail-closed otherwise).
+pub(super) fn has_valid_admin_auth(state: &HttpState, auth_header: Option<&[u8]>) -> bool {
+    if let Some(admin_key) = &state.admin_api_key {
+        let bearer = auth_header.and_then(|value| value.strip_prefix(b"Bearer "));
+        return bearer.is_some_and(|v| super::constant_time_eq(v, admin_key.as_bytes()));
+    }
+    state.allow_unauthenticated_admin
+}
+
 /// True when request extensions indicate a loopback peer (`127.0.0.1` / `::1`) on a
-/// listener that explicitly allows admin controls (`AdminListenerEnabled(true)`).
-pub(super) fn is_admin_authorized_extensions(extensions: &axum::http::Extensions) -> bool {
+/// listener that explicitly allows admin controls (`AdminListenerEnabled(true)`) AND
+/// the caller presented valid dedicated admin credentials.
+pub(super) fn is_admin_authorized_parts(
+    state: &HttpState,
+    extensions: &axum::http::Extensions,
+    auth_header: Option<&[u8]>,
+) -> bool {
     let listener_allows = extensions
         .get::<super::AdminListenerEnabled>()
         .is_some_and(|flag| flag.0);
-    listener_allows && peer_is_loopback(extensions)
+    listener_allows && peer_is_loopback(extensions) && has_valid_admin_auth(state, auth_header)
 }
 
 /// True when `request` arrived from a loopback peer (`127.0.0.1` / `::1`) on a listener
-/// that allows admin controls (matching the exact admin-bind / loopback gate used by `/admin/*`).
-pub(super) fn is_admin_authorized_request(request: &Request) -> bool {
-    is_admin_authorized_extensions(request.extensions())
+/// that allows admin controls AND presented valid dedicated admin credentials.
+pub(super) fn is_admin_authorized_request(state: &HttpState, request: &Request) -> bool {
+    let auth = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .map(|v| v.as_bytes());
+    is_admin_authorized_parts(state, request.extensions(), auth)
+}
+
+/// Header-map variant of [`is_admin_authorized_request`] for WebSocket upgrade handlers.
+pub(super) fn is_admin_authorized_headers(
+    state: &HttpState,
+    extensions: &axum::http::Extensions,
+    headers: &axum::http::HeaderMap,
+) -> bool {
+    let auth = headers.get(header::AUTHORIZATION).map(|v| v.as_bytes());
+    is_admin_authorized_parts(state, extensions, auth)
+}
+
+/// Tonic gRPC variant of [`is_admin_authorized_request`].
+pub(super) fn is_admin_authorized_grpc(
+    state: &HttpState,
+    extensions: &axum::http::Extensions,
+    metadata: &tonic::metadata::MetadataMap,
+) -> bool {
+    let auth = metadata.get("authorization").map(|v| v.as_bytes());
+    is_admin_authorized_parts(state, extensions, auth)
 }
 
 /// Fail-closed gate rejecting client-supplied `untrusted_spans`, `untrusted_image_indices`,
@@ -5849,12 +5885,10 @@ async fn parse_post_lora_request(
                             MAX_SAFETENSORS_HEADER_BYTES,
                             "adapter_config.json",
                         )?;
-                        Some(serde_json::from_slice::<AdapterConfig>(&bytes).map_err(|e| {
-                            Error::admission(
-                                AdmissionError::Invalid,
-                                format!("invalid adapter_config.json: {e}"),
-                            )
-                        })?)
+                        Some(parse_admin_json_error::<AdapterConfig>(
+                            &bytes,
+                            "adapter_config.json",
+                        )?)
                     }
                     (None, None) => None,
                 };
@@ -12321,7 +12355,8 @@ mod tests {
 
         let state = clone_state(Some("serving-key"), Some(TEST_ADMIN_KEY));
         let app = super::super::router(state.clone(), &[], 2 * 1024 * 1024)
-            .merge(super::super::traces::admin_router(state.clone()));
+            .merge(super::super::traces::admin_router(state.clone()))
+            .layer(axum::Extension(super::super::AdminListenerEnabled(true)));
         let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = tcp.local_addr().unwrap();
         let listener = super::super::listener::HttpListener::new(tcp);
@@ -12331,12 +12366,15 @@ mod tests {
             std::future::pending::<()>(),
         ));
 
-        let send_post = |path: &'static str, extra_hdr: Option<&'static str>, payload: Vec<u8>| {
+        let send_post = |path: &'static str,
+                         auth: &'static str,
+                         extra_hdr: Option<&'static str>,
+                         payload: Vec<u8>| {
             tokio::task::spawn_blocking(move || {
                 let mut sock = TcpStream::connect(addr).unwrap();
                 sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
                 let mut req = format!(
-                    "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer serving-key\r\nContent-Type: application/json\r\n"
+                    "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: {auth}\r\nContent-Type: application/json\r\n"
                 );
                 if let Some(h) = extra_hdr {
                     req.push_str(h);
@@ -12368,7 +12406,47 @@ mod tests {
             })
         };
 
-        // 1. Omitting X-Flare-Trace records 0 entries and omits X-Flare-Request-Id.
+        let admin_auth: &'static str = Box::leak(format!("Bearer {TEST_ADMIN_KEY}").into_boxed_str());
+
+        // 0. [P0-1] Regular serving key on loopback AdminListenerEnabled(true) MUST NOT gain
+        //    admin privilege (untrusted_spans rejected with 403), while distinct admin_api_key
+        //    passes authorize AND succeeds with 200!
+        let spoof_spans = serde_json::to_vec(&json!({
+            "model": state.response_model,
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 1,
+            "untrusted_spans": [[0, 1]],
+            "stream": false
+        }))
+        .unwrap();
+        let (st_serving_spoof, _) = send_post(
+            "/v1/chat/completions",
+            "Bearer serving-key",
+            None,
+            spoof_spans.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            st_serving_spoof, 403,
+            "regular serving key on loopback must NOT get admin_authorized=true"
+        );
+        let (st_admin_ok, _) = send_post(
+            "/v1/chat/completions",
+            admin_auth,
+            None,
+            spoof_spans,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            st_admin_ok, 200,
+            "dedicated admin_api_key on loopback must pass authorize and allow lab controls"
+        );
+        assert_eq!(state.traces.len(), 0);
+
+        // 1. [P2-3] Regular serving key with X-Flare-Trace: 1 MUST NOT record traces or return
+        //    X-Flare-Request-Id (prevents non-admin callers from churning the admin TraceStore).
         let body_no_trace = serde_json::to_vec(&json!({
             "model": state.response_model,
             "prompt": "hello",
@@ -12376,14 +12454,27 @@ mod tests {
             "stream": false
         }))
         .unwrap();
-        let (st_no, hdrs_no) = send_post("/v1/completions", None, body_no_trace)
+        let (st_serving_trace, hdrs_serving_trace) = send_post(
+            "/v1/completions",
+            "Bearer serving-key",
+            Some("X-Flare-Trace: 1"),
+            body_no_trace.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st_serving_trace, 200);
+        assert!(!hdrs_serving_trace.contains_key("x-flare-request-id"));
+        assert_eq!(state.traces.len(), 0);
+
+        // Admin key omitting X-Flare-Trace also records 0 entries and omits X-Flare-Request-Id.
+        let (st_no, hdrs_no) = send_post("/v1/completions", admin_auth, None, body_no_trace)
             .await
             .unwrap();
         assert_eq!(st_no, 200);
         assert!(!hdrs_no.contains_key("x-flare-request-id"));
         assert_eq!(state.traces.len(), 0);
 
-        // 2. Setting X-Flare-Trace: 1 on /v1/completions returns X-Flare-Request-Id and records trace.
+        // 2. Admin key with X-Flare-Trace: 1 on /v1/completions returns X-Flare-Request-Id and records trace.
         let body_trace = serde_json::to_vec(&json!({
             "model": state.response_model,
             "prompt": "hello",
@@ -12391,9 +12482,10 @@ mod tests {
             "stream": false
         }))
         .unwrap();
-        let (st_yes, hdrs_yes) = send_post("/v1/completions", Some("X-Flare-Trace: 1"), body_trace)
-            .await
-            .unwrap();
+        let (st_yes, hdrs_yes) =
+            send_post("/v1/completions", admin_auth, Some("X-Flare-Trace: 1"), body_trace)
+                .await
+                .unwrap();
         assert_eq!(st_yes, 200);
         let trace_id = hdrs_yes
             .get("x-flare-request-id")
@@ -12402,7 +12494,7 @@ mod tests {
         assert!(trace_id.starts_with("cmpl-"));
         assert_eq!(state.traces.len(), 1);
 
-        // 3. Streaming /v1/chat/completions with X-Flare-Trace: 1 records trace before stream closes.
+        // 3. Streaming /v1/chat/completions with admin key + X-Flare-Trace: 1 records trace before stream closes.
         let body_chat = serde_json::to_vec(&json!({
             "model": state.response_model,
             "messages": [{"role": "user", "content": "hello"}],
@@ -12410,10 +12502,14 @@ mod tests {
             "stream": true
         }))
         .unwrap();
-        let (st_chat, hdrs_chat) =
-            send_post("/v1/chat/completions", Some("X-Flare-Trace: 1"), body_chat)
-                .await
-                .unwrap();
+        let (st_chat, hdrs_chat) = send_post(
+            "/v1/chat/completions",
+            admin_auth,
+            Some("X-Flare-Trace: 1"),
+            body_chat,
+        )
+        .await
+        .unwrap();
         assert_eq!(st_chat, 200);
         let chat_trace_id = hdrs_chat
             .get("x-flare-request-id")
@@ -12501,5 +12597,67 @@ mod tests {
         unset_task.abort();
         server_task.abort();
         let _ = runtime.close();
+    }
+
+    #[test]
+    fn safetensors_json_depth_guard_and_steering_num_streams_bounds() {
+        // [P2-2] Deeply nested JSON inside a safetensors header fails closed via parse_admin_json_error.
+        let bufs = build_overlay_buffers(2, 2, 8, 1, 0, 8, 4, 2, 8, 4, 4);
+        let geom = OverlayGeometry::discover(&bufs, 1, 128).unwrap();
+        let lora_geom = geom.lora.expect("lora geometry");
+        let depth = crate::security::MAX_JSON_NESTING_DEPTH + 16;
+        let deep_header = format!("{{\"a\":{}0{}}}", "[".repeat(depth), "]".repeat(depth));
+        let mut st_bytes = Vec::with_capacity(8 + deep_header.len());
+        st_bytes.extend_from_slice(&(deep_header.len() as u64).to_le_bytes());
+        st_bytes.extend_from_slice(deep_header.as_bytes());
+        let err = parse_and_validate_safetensors(&st_bytes, None, &lora_geom).unwrap_err();
+        assert!(
+            matches!(err, Error::Admission(AdmissionError::Invalid(_))),
+            "expected AdmissionError::Invalid for deeply nested safetensors header, got {err:?}"
+        );
+
+        // [P2-3] discover_steering_geometry rejects num_streams > 32 (single- and multi-profile)
+        // and accepts num_streams == 32 cleanly.
+        let make_steer_bufs = |profiles: Option<usize>, streams: usize| {
+            let mut v = Vec::new();
+            match profiles {
+                None => {
+                    v.push(make_buffer("obs_steer_flags", Dtype::Int32, vec![2], 0x1000));
+                    v.push(make_buffer("obs_steer_ablate_dirs", Dtype::Float32, vec![2, 4], 0x2000));
+                    v.push(make_buffer("obs_steer_ablate_meta", Dtype::Int32, vec![2, 4], 0x3000));
+                    v.push(make_buffer("obs_steer_ablate_betas", Dtype::Float32, vec![2, streams], 0x4000));
+                    v.push(make_buffer("obs_steer_add_mask", Dtype::Int32, vec![2], 0x5000));
+                    v.push(make_buffer("obs_steer_add_plain", Dtype::Float32, vec![2, streams, 4], 0x6000));
+                    v.push(make_buffer("obs_steer_add_rms", Dtype::Float32, vec![2, streams, 4], 0x7000));
+                }
+                Some(p) => {
+                    v.push(make_buffer("obs_steer_global_active", Dtype::Int32, vec![1], 0x0800));
+                    v.push(make_buffer("obs_steer_flags", Dtype::Int32, vec![p, 2], 0x1000));
+                    v.push(make_buffer("obs_steer_ablate_dirs", Dtype::Float32, vec![p, 2, 4], 0x2000));
+                    v.push(make_buffer("obs_steer_ablate_meta", Dtype::Int32, vec![p, 2, 4], 0x3000));
+                    v.push(make_buffer("obs_steer_ablate_betas", Dtype::Float32, vec![p, 2, streams], 0x4000));
+                    v.push(make_buffer("obs_steer_add_mask", Dtype::Int32, vec![p, 2], 0x5000));
+                    v.push(make_buffer("obs_steer_add_plain", Dtype::Float32, vec![p, 2, streams, 4], 0x6000));
+                    v.push(make_buffer("obs_steer_add_rms", Dtype::Float32, vec![p, 2, streams, 4], 0x7000));
+                }
+            }
+            v
+        };
+        assert_eq!(
+            discover_steering_geometry(&make_steer_bufs(None, 32))
+                .unwrap()
+                .unwrap()
+                .num_streams,
+            32
+        );
+        assert!(discover_steering_geometry(&make_steer_bufs(None, 33)).is_err());
+        assert_eq!(
+            discover_steering_geometry(&make_steer_bufs(Some(4), 32))
+                .unwrap()
+                .unwrap()
+                .num_streams,
+            32
+        );
+        assert!(discover_steering_geometry(&make_steer_bufs(Some(4), 33)).is_err());
     }
 }
