@@ -433,6 +433,14 @@ pub fn align_up_hugetlb_2mb(bytes: usize) -> Option<usize> {
 const HUGETLB_DRIVER_SYMBOL: &str = "nv_get_compound_order";
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_host_hugetlb_force(value: Option<&str>) -> bool {
+    matches!(
+        value.map(str::trim),
+        Some(s) if s.eq_ignore_ascii_case("force")
+    )
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_host_hugetlb_flag(value: Option<&str>) -> bool {
     matches!(
         value.map(str::trim),
@@ -441,6 +449,7 @@ fn parse_host_hugetlb_flag(value: Option<&str>) -> bool {
                 || s.eq_ignore_ascii_case("true")
                 || s.eq_ignore_ascii_case("yes")
                 || s.eq_ignore_ascii_case("on")
+                || s.eq_ignore_ascii_case("force")
     )
 }
 
@@ -464,7 +473,7 @@ fn kallsyms_reader_has_symbol<R: std::io::BufRead>(reader: R, symbol: &str) -> b
 
 #[cfg_attr(not(test), allow(dead_code))]
 fn should_use_host_hugetlb(env_value: Option<&str>, driver_supported: bool) -> bool {
-    parse_host_hugetlb_flag(env_value) && driver_supported
+    parse_host_hugetlb_force(env_value) || (parse_host_hugetlb_flag(env_value) && driver_supported)
 }
 
 #[cfg(target_os = "linux")]
@@ -490,12 +499,16 @@ fn warn_hugetlb_fallback_once(message: &str) {
 }
 
 /// Reports whether opt-in 2 MiB `MAP_HUGETLB` host backing is requested via
-/// `FLARE_HOST_HUGETLB=1` and supported by the loaded NVIDIA kernel driver
-/// (`nv_get_compound_order` present in `/proc/kallsyms`).
+/// `FLARE_HOST_HUGETLB=1` (with `nv_get_compound_order` present in `/proc/kallsyms`)
+/// or `FLARE_HOST_HUGETLB=force` (when a confined AppArmor container cannot read
+/// `/proc/kallsyms` and the host launcher has verified the driver).
 pub fn host_hugetlb_enabled() -> bool {
     #[cfg(target_os = "linux")]
     {
         let value = std::env::var("FLARE_HOST_HUGETLB").ok();
+        if parse_host_hugetlb_force(value.as_deref()) {
+            return true;
+        }
         if !parse_host_hugetlb_flag(value.as_deref()) {
             return false;
         }
@@ -503,7 +516,7 @@ pub fn host_hugetlb_enabled() -> bool {
             true
         } else {
             warn_hugetlb_fallback_once(
-                "FLARE_HOST_HUGETLB=1 requested, but kernel symbol nv_get_compound_order was not found in /proc/kallsyms; falling back to standard anonymous mapping",
+                "FLARE_HOST_HUGETLB=1 requested, but kernel symbol nv_get_compound_order was not readable in /proc/kallsyms (under confined AppArmor, verify on host and set FLARE_HOST_HUGETLB=force); falling back to standard anonymous mapping",
             );
             false
         }
@@ -4483,6 +4496,12 @@ VmFlags: rd wr mr mw me ac hg sd
             assert!(parse_host_hugetlb_flag(on), "expected enable for {on:?}");
             assert!(should_use_host_hugetlb(on, true));
             assert!(!should_use_host_hugetlb(on, false));
+        }
+        for forced in [Some("force"), Some(" FORCE ")] {
+            assert!(parse_host_hugetlb_force(forced));
+            assert!(parse_host_hugetlb_flag(forced));
+            assert!(should_use_host_hugetlb(forced, true));
+            assert!(should_use_host_hugetlb(forced, false));
         }
 
         let kallsyms_with_symbol = "\
