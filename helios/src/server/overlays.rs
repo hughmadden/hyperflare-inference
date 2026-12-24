@@ -4036,7 +4036,7 @@ fn build_lora_aliases(
     Ok(result)
 }
 
-fn hex_32(bytes: &[u8; 32]) -> String {
+pub(super) fn hex_32(bytes: &[u8; 32]) -> String {
     let mut out = String::with_capacity(64);
     for b in bytes {
         use std::fmt::Write as _;
@@ -8003,6 +8003,7 @@ mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
+            traces: Arc::new(super::super::traces::TraceStore::default()),
         });
 
         let app = super::super::router(state.clone(), &[], 1024 * 1024)
@@ -8975,6 +8976,7 @@ mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
+            traces: Arc::new(super::super::traces::TraceStore::default()),
         });
 
         let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -9396,6 +9398,7 @@ mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
+            traces: Arc::new(super::super::traces::TraceStore::default()),
         });
 
         let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -10130,6 +10133,7 @@ mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
+            traces: Arc::new(super::super::traces::TraceStore::default()),
         });
         (state, runtime, rank0_store, upload_log, hold_frame, engram_handle)
     }
@@ -12141,6 +12145,7 @@ mod tests {
                 admin_lock: Arc::new(tokio::sync::Mutex::new(())),
                 in_flight_wake: Mutex::new(None),
                 chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
+            traces: Arc::new(super::super::traces::TraceStore::default()),
             })
         };
 
@@ -12256,6 +12261,245 @@ mod tests {
             );
         }
         task2.abort();
+        let _ = runtime.close();
+    }
+
+    #[tokio::test]
+    async fn x_flare_trace_opt_in_recording_and_admin_traces_security_gates() {
+        let (base_state, runtime, _, _, _, _) = build_lab_v1_test_harness(1, 2, 4, 16);
+        let clone_state = |api_key: Option<&str>, admin_key: Option<&str>| {
+            Arc::new(HttpState {
+                first_response: Arc::clone(&base_state.first_response),
+                log_to_stderr: false,
+                runtime: base_state.runtime.clone(),
+                capabilities: Arc::clone(&base_state.capabilities),
+                frontend: Arc::clone(&base_state.frontend),
+                images: None,
+                frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+                ingress_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+                control_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+                telemetry_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+                ws_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+                ws_local_cache_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                max_body_bytes: 2 * 1024 * 1024,
+                frontend_capacity: 2,
+                ingress_capacity: 8,
+                run: super::super::run_id(),
+                ids: Default::default(),
+                api_key: api_key.map(str::to_owned),
+                admin_api_key: admin_key.map(str::to_owned),
+                allow_unauthenticated_admin: false,
+                owner_header: None,
+                enable_grpc_continuations: false,
+                videos: None,
+                voice_store: None,
+                responses: Arc::new(super::super::responses::ResponseStore::default()),
+                continuations: Arc::new(super::super::continuations::ContinuationStore::default()),
+                served_names: Vec::new(),
+                thinking_token_budget: None,
+                context_hint: String::new(),
+                capacity_hint: String::new(),
+                response_model: base_state.response_model.clone(),
+                aliases: Arc::clone(&base_state.aliases),
+                overlays: Arc::clone(&base_state.overlays),
+                observatory: Arc::clone(&base_state.observatory),
+                started: Instant::now(),
+                generated: Mutex::new(VecDeque::new()),
+                accepting: Mutex::new(true),
+                sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+                sleep_on_idle: None,
+                sleep_on_idle_level: crate::execution::IdleSleepLevel::Level1,
+                wake_on_request: false,
+                last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+                shutdown_tx: tokio::sync::watch::channel(false).0,
+                admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+                in_flight_wake: Mutex::new(None),
+                chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
+                traces: Arc::clone(&base_state.traces),
+            })
+        };
+
+        let state = clone_state(Some("serving-key"), Some(TEST_ADMIN_KEY));
+        let app = super::super::router(state.clone(), &[], 2 * 1024 * 1024)
+            .merge(super::super::traces::admin_router(state.clone()));
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let listener = super::super::listener::HttpListener::new(tcp);
+        let server_task = tokio::spawn(super::super::listener::serve_http(
+            listener,
+            app,
+            std::future::pending::<()>(),
+        ));
+
+        let send_post = |path: &'static str, extra_hdr: Option<&'static str>, payload: Vec<u8>| {
+            tokio::task::spawn_blocking(move || {
+                let mut sock = TcpStream::connect(addr).unwrap();
+                sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let mut req = format!(
+                    "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer serving-key\r\nContent-Type: application/json\r\n"
+                );
+                if let Some(h) = extra_hdr {
+                    req.push_str(h);
+                    req.push_str("\r\n");
+                }
+                req.push_str(&format!("Content-Length: {}\r\n\r\n", payload.len()));
+                sock.write_all(req.as_bytes()).unwrap();
+                sock.write_all(&payload).unwrap();
+                let mut resp = Vec::new();
+                sock.read_to_end(&mut resp).unwrap();
+                let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+                let head = std::str::from_utf8(&resp[..split]).unwrap();
+                let mut lines = head.lines();
+                let status: u16 = lines
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let mut headers = HashMap::new();
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':') {
+                        headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+                    }
+                }
+                (status, headers)
+            })
+        };
+
+        // 1. Omitting X-Flare-Trace records 0 entries and omits X-Flare-Request-Id.
+        let body_no_trace = serde_json::to_vec(&json!({
+            "model": state.response_model,
+            "prompt": "hello",
+            "max_tokens": 2,
+            "stream": false
+        }))
+        .unwrap();
+        let (st_no, hdrs_no) = send_post("/v1/completions", None, body_no_trace)
+            .await
+            .unwrap();
+        assert_eq!(st_no, 200);
+        assert!(!hdrs_no.contains_key("x-flare-request-id"));
+        assert_eq!(state.traces.len(), 0);
+
+        // 2. Setting X-Flare-Trace: 1 on /v1/completions returns X-Flare-Request-Id and records trace.
+        let body_trace = serde_json::to_vec(&json!({
+            "model": state.response_model,
+            "prompt": "hello",
+            "max_tokens": 2,
+            "stream": false
+        }))
+        .unwrap();
+        let (st_yes, hdrs_yes) = send_post("/v1/completions", Some("X-Flare-Trace: 1"), body_trace)
+            .await
+            .unwrap();
+        assert_eq!(st_yes, 200);
+        let trace_id = hdrs_yes
+            .get("x-flare-request-id")
+            .expect("expected X-Flare-Request-Id header")
+            .clone();
+        assert!(trace_id.starts_with("cmpl-"));
+        assert_eq!(state.traces.len(), 1);
+
+        // 3. Streaming /v1/chat/completions with X-Flare-Trace: 1 records trace before stream closes.
+        let body_chat = serde_json::to_vec(&json!({
+            "model": state.response_model,
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 2,
+            "stream": true
+        }))
+        .unwrap();
+        let (st_chat, hdrs_chat) =
+            send_post("/v1/chat/completions", Some("X-Flare-Trace: 1"), body_chat)
+                .await
+                .unwrap();
+        assert_eq!(st_chat, 200);
+        let chat_trace_id = hdrs_chat
+            .get("x-flare-request-id")
+            .expect("expected X-Flare-Request-Id header on streaming chat")
+            .clone();
+        assert!(chat_trace_id.starts_with("chatcmpl-"));
+        assert_eq!(state.traces.len(), 2);
+
+        // 4. GET /admin/traces & GET /admin/traces/{id} enforce admin_authorize (401 unauth, 401 serving key, 200 admin key).
+        for path in [
+            "/admin/traces".to_owned(),
+            format!("/admin/traces/{trace_id}"),
+        ] {
+            let p1 = path.clone();
+            let (st_u, _) = tokio::task::spawn_blocking(move || {
+                http_request_raw_with_auth(addr, "GET", &p1, None, None, b"")
+            })
+            .await
+            .unwrap();
+            assert_eq!(st_u, 401, "expected 401 unauth on {path}");
+            let p2 = path.clone();
+            let (st_s, _) = tokio::task::spawn_blocking(move || {
+                http_request_raw_with_auth(addr, "GET", &p2, None, Some("Bearer serving-key"), b"")
+            })
+            .await
+            .unwrap();
+            assert_eq!(st_s, 401, "expected 401 serving key rejected on {path}");
+        }
+
+        let (st_list, list_json) = tokio::task::spawn_blocking(move || {
+            http_request_raw(addr, "GET", "/admin/traces?limit=10", None, b"")
+        })
+        .await
+        .unwrap();
+        assert_eq!(st_list, 200);
+        assert_eq!(list_json["count"], 2);
+        assert_eq!(list_json["capacity"], 1024);
+        assert_eq!(list_json["traces"][0]["request_id"], chat_trace_id);
+        assert_eq!(list_json["traces"][1]["request_id"], trace_id);
+
+        let get_path = format!("/admin/traces/{trace_id}");
+        let (st_get, rec) = tokio::task::spawn_blocking(move || {
+            http_request_raw(addr, "GET", &get_path, None, b"")
+        })
+        .await
+        .unwrap();
+        assert_eq!(st_get, 200);
+        assert_eq!(rec["request_id"], trace_id);
+        assert_eq!(rec["model"], state.response_model);
+        assert!(rec["prompt_tokens"].as_u64().unwrap() >= 1);
+        assert!(rec["total_ms"].as_f64().unwrap() >= 0.0);
+        assert!(rec["mean_accept_len"].as_f64().unwrap().is_finite());
+
+        let (st_missing, _) = tokio::task::spawn_blocking(move || {
+            http_request_raw(addr, "GET", "/admin/traces/nonexistent-id", None, b"")
+        })
+        .await
+        .unwrap();
+        assert_eq!(st_missing, 404);
+
+        // 5. Fail-closed 403 on /admin/traces when admin_api_key is unset.
+        let unset_state = clone_state(Some("serving-key"), None);
+        let tcp_unset = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_unset = tcp_unset.local_addr().unwrap();
+        let listener_unset = super::super::listener::HttpListener::new(tcp_unset);
+        let unset_task = tokio::spawn(super::super::listener::serve_http(
+            listener_unset,
+            super::super::traces::admin_router(unset_state),
+            std::future::pending::<()>(),
+        ));
+        let (st_unset, _) = tokio::task::spawn_blocking(move || {
+            http_request_raw_with_auth(
+                addr_unset,
+                "GET",
+                "/admin/traces",
+                None,
+                Some("Bearer serving-key"),
+                b"",
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(st_unset, 403);
+
+        unset_task.abort();
+        server_task.abort();
         let _ = runtime.close();
     }
 }

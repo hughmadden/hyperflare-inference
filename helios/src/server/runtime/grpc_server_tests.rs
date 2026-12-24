@@ -264,6 +264,7 @@ async fn spawn_grpc_http_server(
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+        traces: Arc::new(crate::server::traces::TraceStore::default()),
         aliases,
         overlays: crate::server::overlays::OverlayManager::empty(),
         observatory: crate::server::observatory::ObservatoryState::empty(),
@@ -2124,6 +2125,7 @@ async fn grpc_create_continuation_prefill_and_session_enforce_overlay_binding_an
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+        traces: Arc::new(crate::server::traces::TraceStore::default()),
     });
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

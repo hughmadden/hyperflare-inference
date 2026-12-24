@@ -46,6 +46,12 @@ use crate::{
 
 use super::{
     GenerationEvent, HttpState, ModelRuntime, Prompt,
+    observatory_math::{
+        LayerStatsAccumulator, MAX_COVARIANCE_PROJ_K, MAX_KNOCKOUT_RANDOM,
+        MAX_TEACHER_FORCED_TOP_K, MAX_TEACHER_FORCED_WORST_K, evaluate_teacher_forced,
+        normalize_unit_l2, resolve_score_positions, sample_orthogonal_unit_directions,
+        summarize_knockout,
+    },
     overlays::{
         AblationInput, AdditiveInput, OverlaySlotLease, SteeringRequest, admin_error,
         map_overlay_error, parse_admin_json, require_loopback_peer,
@@ -1469,6 +1475,23 @@ pub(super) fn admin_router(state: Arc<HttpState>) -> Router {
                 post_branch_steer.layer(DefaultBodyLimit::max(MAX_OBSERVATORY_BODY_BYTES)),
             ),
         )
+        .route(
+            "/admin/observatory/teacher_forced_eval",
+            post(
+                post_teacher_forced_eval
+                    .layer(DefaultBodyLimit::max(MAX_OBSERVATORY_BODY_BYTES)),
+            ),
+        )
+        .route(
+            "/admin/observatory/layer_stats",
+            post(post_layer_stats.layer(DefaultBodyLimit::max(MAX_OBSERVATORY_BODY_BYTES))),
+        )
+        .route(
+            "/admin/observatory/knockout_eval",
+            post(
+                post_knockout_eval.layer(DefaultBodyLimit::max(MAX_OBSERVATORY_BODY_BYTES)),
+            ),
+        )
         .route("/admin/observatory/taps/stream", get(get_taps_stream))
         .with_state(state.clone())
         .route_layer(middleware::from_fn_with_state(state.clone(), super::admit_control))
@@ -1525,7 +1548,7 @@ async fn get_info(State(state): State<Arc<HttpState>>) -> Response {
         Vec::new()
     };
 
-    Json(json!({
+    let mut info = json!({
         "model_id": model_cfg.model_id,
         "hidden_dim": geom.hidden_dim(),
         "num_layers": geom.num_layers(),
@@ -1572,8 +1595,20 @@ async fn get_info(State(state): State<Arc<HttpState>>) -> Response {
             "engram_overlay": state.overlays.status_engram_overlay_json(),
             "lexotomy": state.overlays.status_lexotomy_json(),
         }
-    }))
-    .into_response()
+    });
+    if let Some(obj) = info.as_object_mut() {
+        obj.insert(
+            "teacher_forced_eval".to_owned(),
+            json!(geom.scored_prefill_enabled),
+        );
+        obj.insert("layer_stats".to_owned(), json!(true));
+        obj.insert("traces".to_owned(), json!(true));
+        obj.insert(
+            "knockout_eval".to_owned(),
+            json!(geom.scored_prefill_enabled),
+        );
+    }
+    Json(info).into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -4633,6 +4668,1230 @@ async fn get_taps_stream(State(state): State<Arc<HttpState>>) -> Response {
     resp
 }
 
+// ---------------------------------------------------------------------------
+// Shared overlay arm overrides & ScoredPrefill helper for Wave 2A endpoints
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OverlayArmOverrides {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    steering_scale: Option<f32>,
+    #[serde(default)]
+    core_parameters: Option<BTreeMap<String, f32>>,
+    #[serde(default)]
+    lora_slot: Option<i32>,
+    #[serde(default)]
+    lora_scale: Option<f32>,
+    #[serde(default)]
+    span_lora_slot: Option<i32>,
+    #[serde(default)]
+    span_lora_scale: Option<f32>,
+    #[serde(default)]
+    steer_profile: Option<i32>,
+    #[serde(default)]
+    router_profile: Option<i32>,
+    #[serde(default)]
+    untrusted_spans: Vec<[u32; 2]>,
+    #[serde(default)]
+    untrusted_image_indices: Vec<usize>,
+}
+
+impl OverlayArmOverrides {
+    fn as_obs_overrides(&self) -> ObsOverlayOverrides<'_> {
+        ObsOverlayOverrides {
+            model: self.model.as_deref(),
+            steering_scale: self.steering_scale,
+            core_parameters: self.core_parameters.as_ref(),
+            lora_slot: self.lora_slot,
+            lora_scale: self.lora_scale,
+            span_lora_slot: self.span_lora_slot,
+            span_lora_scale: self.span_lora_scale,
+            steer_profile: self.steer_profile,
+            router_profile: self.router_profile,
+            untrusted_spans: &self.untrusted_spans,
+            untrusted_image_indices: &self.untrusted_image_indices,
+        }
+    }
+}
+
+struct ResolvedArm {
+    core_params: CoreParameters,
+    overlay_digest: OverlayDigest,
+    overlay_lease: Option<Arc<OverlaySlotLease>>,
+    canonical_spans: Vec<[u32; 2]>,
+}
+
+fn resolve_overlay_arm(
+    state: &HttpState,
+    model_cfg: &ModelConfig,
+    overrides: ObsOverlayOverrides<'_>,
+    min_tokens: usize,
+) -> Result<ResolvedArm> {
+    let (core_params, overlay_digest, overlay_lease, canonical_spans) =
+        resolve_obs_core_parameters(state, model_cfg, overrides)?;
+    super::overlays::validate_untrusted_spans_within(&canonical_spans, min_tokens)?;
+    Ok(ResolvedArm {
+        core_params,
+        overlay_digest,
+        overlay_lease,
+        canonical_spans,
+    })
+}
+
+async fn run_scored_prefill_logprobs(
+    state: &HttpState,
+    runtime: &Arc<ModelRuntime>,
+    token_ids: Vec<u32>,
+    arm: &ResolvedArm,
+    tag: &str,
+    exclusive_probe: bool,
+    exclusive_steering: bool,
+) -> Result<BTreeMap<usize, crate::execution::PromptLogprobs>> {
+    let model_cfg = runtime.config();
+    let salt = state.observatory.next_ephemeral_salt(state.run, tag);
+    let mut prompt = build_observatory_prompt(
+        model_cfg,
+        token_ids,
+        arm.core_params.clone(),
+        arm.overlay_digest,
+        arm.overlay_lease.clone(),
+        greedy_sampling(model_cfg),
+        0,
+        true,
+        exclusive_probe,
+        PrefixCacheWritePolicy::NoStore,
+        Some(salt),
+        true,
+        Vec::new(),
+        false,
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
+    prompt.untrusted_spans = arm.canonical_spans.clone();
+    if exclusive_steering {
+        prompt.observatory_flags.exclusive_steering = true;
+    }
+    let (_, chunks, _, _) = run_prompt_to_completion(runtime, prompt).await?;
+    let mut by_pos = BTreeMap::new();
+    for (chunk_start, values) in chunks {
+        for (offset, maybe_val) in values.into_iter().enumerate() {
+            if let Some(val) = maybe_val {
+                by_pos.insert(chunk_start + offset, val);
+            }
+        }
+    }
+    Ok(by_pos)
+}
+
+fn mean_nll_from_logprobs(
+    by_pos: &BTreeMap<usize, crate::execution::PromptLogprobs>,
+    start_pos: usize,
+) -> std::result::Result<(f64, usize), String> {
+    let mut nll_sum = 0.0_f64;
+    let mut scored = 0usize;
+    for (&pos, val) in by_pos {
+        if pos >= start_pos {
+            nll_sum -= f64::from(val.value.logprob);
+            scored += 1;
+        }
+    }
+    if scored == 0 {
+        return Err("scored zero prompt tokens".to_owned());
+    }
+    Ok((nll_sum / (scored as f64), scored))
+}
+
+fn default_top_k() -> usize {
+    MAX_TEACHER_FORCED_TOP_K
+}
+
+fn default_worst_k() -> usize {
+    20
+}
+
+fn default_knockout_n_random() -> usize {
+    8
+}
+
+fn default_knockout_seed() -> u64 {
+    42
+}
+
+// ---------------------------------------------------------------------------
+// 13. POST /admin/observatory/teacher_forced_eval
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeacherForcedEvalRequest {
+    token_ids: Vec<u32>,
+    #[serde(default = "default_one_usize")]
+    start_pos: usize,
+    #[serde(default)]
+    score_ranges: Option<Vec<[usize; 2]>>,
+    #[serde(default = "default_top_k")]
+    top_k: usize,
+    #[serde(default = "default_true")]
+    include_per_token: bool,
+    #[serde(default = "default_worst_k")]
+    worst_k: usize,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    steering_scale: Option<f32>,
+    #[serde(default)]
+    core_parameters: Option<BTreeMap<String, f32>>,
+    #[serde(default)]
+    lora_slot: Option<i32>,
+    #[serde(default)]
+    lora_scale: Option<f32>,
+    #[serde(default)]
+    span_lora_slot: Option<i32>,
+    #[serde(default)]
+    span_lora_scale: Option<f32>,
+    #[serde(default)]
+    steer_profile: Option<i32>,
+    #[serde(default)]
+    router_profile: Option<i32>,
+    #[serde(default)]
+    untrusted_spans: Vec<[u32; 2]>,
+    #[serde(default)]
+    untrusted_image_indices: Vec<usize>,
+    #[serde(default)]
+    compare_arm: Option<OverlayArmOverrides>,
+}
+
+async fn post_teacher_forced_eval(State(state): State<Arc<HttpState>>, body: Bytes) -> Response {
+    let runtime = match state.overlay_runtime() {
+        Ok(rt) => Arc::clone(rt),
+        Err(err) => return map_overlay_error(err),
+    };
+    if !state.observatory.geometry().scored_prefill_enabled {
+        return feature_unavailable("ScoredPrefill graphs are not exported in this model core");
+    }
+    let req: TeacherForcedEvalRequest =
+        match parse_admin_json(&body, "teacher_forced_eval payload") {
+            Ok(r) => r,
+            Err(resp) => return resp,
+        };
+    let model_cfg = runtime.config();
+    if let Err(err) = validate_token_ids(
+        &req.token_ids,
+        model_cfg.contract.vocabulary,
+        model_cfg.limits.max_sequence_tokens,
+    ) {
+        return map_overlay_error(err);
+    }
+    let positions = match resolve_score_positions(
+        req.token_ids.len(),
+        req.start_pos,
+        req.score_ranges.as_deref(),
+    ) {
+        Ok(p) => p,
+        Err(msg) => return admin_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let top_k = req.top_k.clamp(1, MAX_TEACHER_FORCED_TOP_K);
+    let worst_k = req.worst_k.min(MAX_TEACHER_FORCED_WORST_K);
+
+    let base_arm = match resolve_overlay_arm(
+        &state,
+        model_cfg,
+        ObsOverlayOverrides {
+            model: req.model.as_deref(),
+            steering_scale: req.steering_scale,
+            core_parameters: req.core_parameters.as_ref(),
+            lora_slot: req.lora_slot,
+            lora_scale: req.lora_scale,
+            span_lora_slot: req.span_lora_slot,
+            span_lora_scale: req.span_lora_scale,
+            steer_profile: req.steer_profile,
+            router_profile: req.router_profile,
+            untrusted_spans: &req.untrusted_spans,
+            untrusted_image_indices: &req.untrusted_image_indices,
+        },
+        req.token_ids.len(),
+    ) {
+        Ok(arm) => arm,
+        Err(err) => return map_overlay_error(err),
+    };
+    let cand_arm = match req.compare_arm.as_ref() {
+        Some(cmp) => match resolve_overlay_arm(
+            &state,
+            model_cfg,
+            cmp.as_obs_overrides(),
+            req.token_ids.len(),
+        ) {
+            Ok(arm) => Some(arm),
+            Err(err) => return map_overlay_error(err),
+        },
+        None => None,
+    };
+
+    let base_by_pos = match run_scored_prefill_logprobs(
+        &state,
+        &runtime,
+        req.token_ids.clone(),
+        &base_arm,
+        "tfeval-base",
+        false,
+        false,
+    )
+    .await
+    {
+        Ok(m) => m,
+        Err(err) => return map_overlay_error(err),
+    };
+
+    let cand_by_pos = match cand_arm.as_ref() {
+        Some(arm) => match run_scored_prefill_logprobs(
+            &state,
+            &runtime,
+            req.token_ids,
+            arm,
+            "tfeval-cand",
+            false,
+            false,
+        )
+        .await
+        {
+            Ok(m) => Some(m),
+            Err(err) => return map_overlay_error(err),
+        },
+        None => None,
+    };
+
+    match evaluate_teacher_forced(
+        &positions,
+        &base_by_pos,
+        cand_by_pos.as_ref(),
+        top_k,
+        req.include_per_token,
+        worst_k,
+    ) {
+        Ok(summary) => Json(summary).into_response(),
+        Err(msg) => admin_error(StatusCode::INTERNAL_SERVER_ERROR, msg),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 14. POST /admin/observatory/layer_stats
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LayerStatsRequest {
+    #[serde(default)]
+    prompts: Option<Vec<String>>,
+    #[serde(default)]
+    token_id_lists: Option<Vec<Vec<u32>>>,
+    #[serde(default)]
+    token_ids: Option<Vec<u32>>,
+    #[serde(default)]
+    layers: Vec<usize>,
+    #[serde(default = "default_readout")]
+    readout: String,
+    #[serde(default)]
+    pos_start: usize,
+    #[serde(default)]
+    suppress_steering: bool,
+    #[serde(default)]
+    covariance_layers: Vec<usize>,
+    #[serde(default)]
+    covariance_proj: Option<Vec<Vec<f32>>>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    steering_scale: Option<f32>,
+    #[serde(default)]
+    core_parameters: Option<BTreeMap<String, f32>>,
+    #[serde(default)]
+    lora_slot: Option<i32>,
+    #[serde(default)]
+    lora_scale: Option<f32>,
+    #[serde(default)]
+    span_lora_slot: Option<i32>,
+    #[serde(default)]
+    span_lora_scale: Option<f32>,
+    #[serde(default)]
+    steer_profile: Option<i32>,
+    #[serde(default)]
+    router_profile: Option<i32>,
+    #[serde(default)]
+    untrusted_spans: Vec<[u32; 2]>,
+    #[serde(default)]
+    untrusted_image_indices: Vec<usize>,
+    #[serde(default)]
+    compare_arm: Option<OverlayArmOverrides>,
+}
+
+async fn read_probe_window_layers_f32(
+    runtime: &Arc<ModelRuntime>,
+    effective_layers: &[usize],
+    readout: ReadoutKind,
+    num_layers: usize,
+    layer_stride_bytes: usize,
+    win_len: usize,
+    hidden_dim: usize,
+) -> Result<Vec<Vec<f32>>> {
+    let read_bytes = win_len * hidden_dim * 2;
+    let mut out = Vec::with_capacity(effective_layers.len());
+    for &l in effective_layers {
+        let (buf_name, offset) = if readout == ReadoutKind::Final && l == num_layers - 1 {
+            ("obs_probe_final".to_owned(), 0usize)
+        } else {
+            ("obs_probe_layers".to_owned(), l * layer_stride_bytes)
+        };
+        let rt_read = Arc::clone(runtime);
+        let raw_bf16 = tokio::task::spawn_blocking(move || {
+            rt_read.read_rank0_buffer(buf_name, offset, read_bytes)
+        })
+        .await
+        .map_err(|e| Error::from(format!("layer_stats readback task failed: {e}")))??;
+        let mut floats = Vec::with_capacity(win_len * hidden_dim);
+        for chunk in raw_bf16.chunks_exact(2) {
+            floats.push(bf16_le_to_f32(chunk[0], chunk[1]));
+        }
+        out.push(floats);
+    }
+    Ok(out)
+}
+
+async fn post_layer_stats(State(state): State<Arc<HttpState>>, body: Bytes) -> Response {
+    let runtime = match state.overlay_runtime() {
+        Ok(rt) => Arc::clone(rt),
+        Err(err) => return map_overlay_error(err),
+    };
+    let geom = state.observatory.geometry();
+    let Some(probe_geom) = geom.probe.clone() else {
+        return feature_unavailable(
+            "observatory probe buffers (obs_probe_*) are not exported in this model core",
+        );
+    };
+    if !geom.scored_prefill_enabled {
+        return feature_unavailable("ScoredPrefill graphs are not exported in this model core");
+    }
+
+    let req: LayerStatsRequest = match parse_admin_json(&body, "layer_stats payload") {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let readout = match ReadoutKind::parse(&req.readout) {
+        Ok(r) => r,
+        Err(err) => return map_overlay_error(err),
+    };
+    if req.suppress_steering && geom.patch.is_none() {
+        return feature_unavailable(
+            "suppress_steering requires exported obs_patch_* buffers in this model core",
+        );
+    }
+
+    let hidden_dim = probe_geom.hidden_dim;
+    let probe_max = probe_geom.probe_max_tokens;
+    for &l in req.layers.iter().chain(req.covariance_layers.iter()) {
+        if l >= probe_geom.num_layers {
+            return admin_error(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "layer_stats layer {l} exceeds exported num_layers {}",
+                    probe_geom.num_layers
+                ),
+            );
+        }
+    }
+
+    let (cov_proj_flat, cov_proj_k): (Option<Vec<f32>>, Option<usize>) =
+        match req.covariance_proj.as_ref() {
+            None => (None, None),
+            Some(rows) => {
+                if rows.is_empty() || rows.len() > MAX_COVARIANCE_PROJ_K {
+                    return admin_error(
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "covariance_proj row count {} must be in 1..={MAX_COVARIANCE_PROJ_K}",
+                            rows.len()
+                        ),
+                    );
+                }
+                let mut flat = Vec::with_capacity(rows.len() * hidden_dim);
+                for (r_idx, row) in rows.iter().enumerate() {
+                    if row.len() != hidden_dim {
+                        return admin_error(
+                            StatusCode::BAD_REQUEST,
+                            format!(
+                                "covariance_proj[{r_idx}] length {} does not match hidden_dim {hidden_dim}",
+                                row.len()
+                            ),
+                        );
+                    }
+                    if row.iter().any(|v| !v.is_finite()) {
+                        return admin_error(
+                            StatusCode::BAD_REQUEST,
+                            format!("covariance_proj[{r_idx}] contains non-finite value"),
+                        );
+                    }
+                    flat.extend_from_slice(row);
+                }
+                (Some(flat), Some(rows.len()))
+            }
+        };
+
+    let input_variants = usize::from(req.prompts.is_some())
+        + usize::from(req.token_id_lists.is_some())
+        + usize::from(req.token_ids.is_some());
+    if input_variants != 1 {
+        return admin_error(
+            StatusCode::BAD_REQUEST,
+            "layer_stats requires exactly one of `prompts`, `token_id_lists`, or `token_ids`",
+        );
+    }
+    let token_lists: Vec<Vec<u32>> = if let Some(prompts) = req.prompts {
+        if prompts.is_empty() {
+            return admin_error(StatusCode::BAD_REQUEST, "prompts must be non-empty");
+        }
+        let frontend = Arc::clone(&state.frontend);
+        match tokio::task::spawn_blocking(move || {
+            prompts
+                .into_iter()
+                .map(|p| frontend.encode(&p, true))
+                .collect::<Result<Vec<_>>>()
+        })
+        .await
+        {
+            Ok(Ok(lists)) => lists,
+            Ok(Err(err)) => return map_overlay_error(err),
+            Err(err) => {
+                return admin_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("layer_stats tokenize task failed: {err}"),
+                );
+            }
+        }
+    } else if let Some(lists) = req.token_id_lists {
+        if lists.is_empty() {
+            return admin_error(StatusCode::BAD_REQUEST, "token_id_lists must be non-empty");
+        }
+        lists
+    } else {
+        vec![req.token_ids.unwrap()]
+    };
+
+    let model_cfg = runtime.config();
+    for (idx, list) in token_lists.iter().enumerate() {
+        if let Err(err) = validate_token_ids(
+            list,
+            model_cfg.contract.vocabulary,
+            model_cfg.limits.max_sequence_tokens,
+        ) {
+            return admin_error(StatusCode::BAD_REQUEST, format!("prompt[{idx}]: {err}"));
+        }
+        if req.pos_start >= list.len() {
+            return admin_error(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "prompt[{idx}] length {} is not greater than pos_start {}",
+                    list.len(),
+                    req.pos_start
+                ),
+            );
+        }
+    }
+
+    let cov_set: BTreeSet<usize> = req.covariance_layers.iter().copied().collect();
+    let effective_layers: Vec<usize> = if req.layers.is_empty() {
+        (0..probe_geom.num_layers).collect()
+    } else {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for &l in req.layers.iter().chain(req.covariance_layers.iter()) {
+            if seen.insert(l) {
+                out.push(l);
+            }
+        }
+        out
+    };
+
+    let min_tokens = token_lists.iter().map(Vec::len).min().unwrap_or(0);
+    let base_arm = match resolve_overlay_arm(
+        &state,
+        model_cfg,
+        ObsOverlayOverrides {
+            model: req.model.as_deref(),
+            steering_scale: req.steering_scale,
+            core_parameters: req.core_parameters.as_ref(),
+            lora_slot: req.lora_slot,
+            lora_scale: req.lora_scale,
+            span_lora_slot: req.span_lora_slot,
+            span_lora_scale: req.span_lora_scale,
+            steer_profile: req.steer_profile,
+            router_profile: req.router_profile,
+            untrusted_spans: &req.untrusted_spans,
+            untrusted_image_indices: &req.untrusted_image_indices,
+        },
+        min_tokens,
+    ) {
+        Ok(arm) => arm,
+        Err(err) => return map_overlay_error(err),
+    };
+    let cand_arm = match req.compare_arm.as_ref() {
+        Some(cmp) => match resolve_overlay_arm(&state, model_cfg, cmp.as_obs_overrides(), min_tokens)
+        {
+            Ok(arm) => Some(arm),
+            Err(err) => return map_overlay_error(err),
+        },
+        None => None,
+    };
+
+    let capture_final = readout == ReadoutKind::Final
+        && effective_layers
+            .iter()
+            .any(|&l| l == probe_geom.num_layers - 1);
+    let mut layer_mask = vec![0i32; probe_geom.num_layers];
+    for &l in &effective_layers {
+        if !(readout == ReadoutKind::Final && l == probe_geom.num_layers - 1) {
+            layer_mask[l] = 1;
+        }
+    }
+
+    let probe_lock = Arc::clone(&state.observatory.probe_mu).lock_owned().await;
+    let reset_guard =
+        ProbeResetGuard::new(Arc::clone(&runtime), true, req.suppress_steering, probe_lock);
+
+    let initial_pos_start = req.pos_start as i32;
+    let mut setup_uploads = vec![
+        OwnedUpload {
+            buffer: "obs_probe_pos_start".to_owned(),
+            offset: 0,
+            bytes: initial_pos_start.to_le_bytes().to_vec(),
+        },
+        OwnedUpload {
+            buffer: "obs_probe_layer_mask".to_owned(),
+            offset: 0,
+            bytes: layer_mask.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        },
+        OwnedUpload {
+            buffer: "obs_probe_capture_final".to_owned(),
+            offset: 0,
+            bytes: i32::from(capture_final).to_le_bytes().to_vec(),
+        },
+        OwnedUpload {
+            buffer: "obs_probe_enable".to_owned(),
+            offset: 0,
+            bytes: 1i32.to_le_bytes().to_vec(),
+        },
+    ];
+    if req.suppress_steering {
+        setup_uploads.push(OwnedUpload {
+            buffer: "obs_patch_enable".to_owned(),
+            offset: 0,
+            bytes: 0i32.to_le_bytes().to_vec(),
+        });
+        setup_uploads.push(OwnedUpload {
+            buffer: "obs_patch_meta".to_owned(),
+            offset: 0,
+            bytes: [0i32, -1, -1, 0, 1]
+                .into_iter()
+                .flat_map(i32::to_le_bytes)
+                .collect(),
+        });
+    }
+    let per_rank = replicated_uploads(runtime.world_size(), setup_uploads);
+    let rt_setup = Arc::clone(&runtime);
+    if let Err(err) = tokio::task::spawn_blocking(move || rt_setup.arm_observatory_probe(per_rank))
+        .await
+        .map_err(|e| Error::from(format!("layer_stats setup task failed: {e}")))
+        .and_then(|r| r)
+    {
+        let _ = reset_guard.reset_now().await;
+        return map_overlay_error(err);
+    }
+
+    let mut accs: Vec<LayerStatsAccumulator> = effective_layers
+        .iter()
+        .map(|&layer| {
+            let cov = cov_set.contains(&layer);
+            LayerStatsAccumulator::new(layer, hidden_dim, cand_arm.is_some(), cov, cov_proj_k)
+        })
+        .collect();
+
+    let mut last_pos_start = initial_pos_start;
+    let layer_stride_bytes = probe_max * hidden_dim * 2;
+    let mut token_counts = Vec::with_capacity(token_lists.len());
+
+    for tokens in token_lists {
+        token_counts.push(tokens.len() - req.pos_start);
+        let mut cur = req.pos_start;
+        while cur < tokens.len() {
+            let win_len = (tokens.len() - cur).min(probe_max);
+            let desired_start = cur as i32;
+            if desired_start != last_pos_start {
+                let per_rank_pos = replicated_uploads(
+                    runtime.world_size(),
+                    vec![OwnedUpload {
+                        buffer: "obs_probe_pos_start".to_owned(),
+                        offset: 0,
+                        bytes: desired_start.to_le_bytes().to_vec(),
+                    }],
+                );
+                let rt_pos = Arc::clone(&runtime);
+                if let Err(err) =
+                    tokio::task::spawn_blocking(move || rt_pos.upload_rank_buffers(per_rank_pos))
+                        .await
+                        .map_err(|e| Error::from(format!("layer_stats pos_start update failed: {e}")))
+                        .and_then(|r| r)
+                {
+                    let _ = reset_guard.reset_now().await;
+                    return map_overlay_error(err);
+                }
+                last_pos_start = desired_start;
+            }
+
+            if let Err(err) = run_scored_prefill_logprobs(
+                &state,
+                &runtime,
+                tokens.clone(),
+                &base_arm,
+                "lstats-base",
+                true,
+                false,
+            )
+            .await
+            {
+                let _ = reset_guard.reset_now().await;
+                return map_overlay_error(err);
+            }
+            let base_layers = match read_probe_window_layers_f32(
+                &runtime,
+                &effective_layers,
+                readout,
+                probe_geom.num_layers,
+                layer_stride_bytes,
+                win_len,
+                hidden_dim,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = reset_guard.reset_now().await;
+                    return map_overlay_error(err);
+                }
+            };
+
+            let cand_layers = if let Some(arm) = cand_arm.as_ref() {
+                if let Err(err) = run_scored_prefill_logprobs(
+                    &state,
+                    &runtime,
+                    tokens.clone(),
+                    arm,
+                    "lstats-cand",
+                    true,
+                    false,
+                )
+                .await
+                {
+                    let _ = reset_guard.reset_now().await;
+                    return map_overlay_error(err);
+                }
+                match read_probe_window_layers_f32(
+                    &runtime,
+                    &effective_layers,
+                    readout,
+                    probe_geom.num_layers,
+                    layer_stride_bytes,
+                    win_len,
+                    hidden_dim,
+                )
+                .await
+                {
+                    Ok(v) => Some(v),
+                    Err(err) => {
+                        let _ = reset_guard.reset_now().await;
+                        return map_overlay_error(err);
+                    }
+                }
+            } else {
+                None
+            };
+
+            // Reduce `[win_len, L, D]` immediately in Rust before advancing to the next window.
+            for (li, acc) in accs.iter_mut().enumerate() {
+                let base_buf = &base_layers[li];
+                let cand_buf = cand_layers.as_ref().map(|v| v[li].as_slice());
+                for t in 0..win_len {
+                    let start = t * hidden_dim;
+                    let end = start + hidden_dim;
+                    let c_row = cand_buf.map(|buf| &buf[start..end]);
+                    acc.push_token(&base_buf[start..end], c_row, cov_proj_flat.as_deref());
+                }
+            }
+            cur += win_len;
+        }
+    }
+
+    if let Err(err) = reset_guard.reset_now().await {
+        return map_overlay_error(err);
+    }
+
+    let layers: Vec<_> = accs.into_iter().map(LayerStatsAccumulator::finish).collect();
+    Json(json!({
+        "num_prompts": token_counts.len(),
+        "token_counts": token_counts,
+        "hidden_dim": hidden_dim,
+        "readout": req.readout,
+        "layers": layers,
+    }))
+    .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// 15. POST /admin/observatory/knockout_eval
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KnockoutEvalRequest {
+    token_ids: Vec<u32>,
+    #[serde(default = "default_one_usize")]
+    start_pos: usize,
+    layer: usize,
+    direction: Vec<f32>,
+    #[serde(default = "default_knockout_n_random")]
+    n_random: usize,
+    #[serde(default = "default_knockout_seed")]
+    seed: u64,
+    #[serde(default)]
+    patch_pos: Option<i32>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    steering_scale: Option<f32>,
+    #[serde(default)]
+    core_parameters: Option<BTreeMap<String, f32>>,
+    #[serde(default)]
+    lora_slot: Option<i32>,
+    #[serde(default)]
+    lora_scale: Option<f32>,
+    #[serde(default)]
+    span_lora_slot: Option<i32>,
+    #[serde(default)]
+    span_lora_scale: Option<f32>,
+    #[serde(default)]
+    steer_profile: Option<i32>,
+    #[serde(default)]
+    router_profile: Option<i32>,
+    #[serde(default)]
+    untrusted_spans: Vec<[u32; 2]>,
+    #[serde(default)]
+    untrusted_image_indices: Vec<usize>,
+}
+
+async fn post_knockout_eval(State(state): State<Arc<HttpState>>, body: Bytes) -> Response {
+    let runtime = match state.overlay_runtime() {
+        Ok(rt) => Arc::clone(rt),
+        Err(err) => return map_overlay_error(err),
+    };
+    let geom = state.observatory.geometry();
+    if !geom.scored_prefill_enabled {
+        return feature_unavailable("ScoredPrefill graphs are not exported in this model core");
+    }
+    let req: KnockoutEvalRequest = match parse_admin_json(&body, "knockout_eval payload") {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let model_cfg = runtime.config();
+    if let Err(err) = validate_token_ids(
+        &req.token_ids,
+        model_cfg.contract.vocabulary,
+        model_cfg.limits.max_sequence_tokens,
+    ) {
+        return map_overlay_error(err);
+    }
+    if req.token_ids.len() < 2 {
+        return admin_error(
+            StatusCode::BAD_REQUEST,
+            "knockout_eval requires at least 2 tokens",
+        );
+    }
+    let start_pos = req.start_pos.max(1);
+    if start_pos >= req.token_ids.len() {
+        return admin_error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "knockout_eval start_pos {} must be less than token_ids length {}",
+                req.start_pos,
+                req.token_ids.len()
+            ),
+        );
+    }
+    if !(1..=MAX_KNOCKOUT_RANDOM).contains(&req.n_random) {
+        return admin_error(
+            StatusCode::BAD_REQUEST,
+            format!("knockout_eval n_random must be in 1..={MAX_KNOCKOUT_RANDOM}"),
+        );
+    }
+
+    let use_patch_path = req.patch_pos.is_some() || state.overlays.steering_geometry().is_none();
+    let (num_layers, hidden_dim) = if use_patch_path {
+        let Some(patch_geom) = geom.patch.as_ref() else {
+            return feature_unavailable(
+                "knockout_eval requires exported obs_steer_* or obs_patch_* buffers in this model core",
+            );
+        };
+        let n_layers = geom
+            .num_layers()
+            .or_else(|| state.overlays.steering_geometry().map(|g| g.num_layers))
+            .unwrap_or(0);
+        (n_layers, patch_geom.hidden_dim)
+    } else {
+        let steer_geom = state.overlays.steering_geometry().unwrap();
+        (steer_geom.num_layers, steer_geom.hidden_size)
+    };
+    if num_layers == 0 || req.layer >= num_layers {
+        return admin_error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "knockout_eval layer {} out of range for num_layers {num_layers}",
+                req.layer
+            ),
+        );
+    }
+    if req.direction.len() != hidden_dim {
+        return admin_error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "knockout_eval direction length {} does not match hidden_dim {hidden_dim}",
+                req.direction.len()
+            ),
+        );
+    }
+    let unit_dir = match normalize_unit_l2(&req.direction) {
+        Ok(u) => u,
+        Err(msg) => return admin_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let random_dirs = match sample_orthogonal_unit_directions(&unit_dir, req.n_random, req.seed) {
+        Ok(dirs) => dirs,
+        Err(msg) => return admin_error(StatusCode::BAD_REQUEST, msg),
+    };
+
+    let base_arm = match resolve_overlay_arm(
+        &state,
+        model_cfg,
+        ObsOverlayOverrides {
+            model: req.model.as_deref(),
+            steering_scale: req.steering_scale,
+            core_parameters: req.core_parameters.as_ref(),
+            lora_slot: req.lora_slot,
+            lora_scale: req.lora_scale,
+            span_lora_slot: req.span_lora_slot,
+            span_lora_scale: req.span_lora_scale,
+            steer_profile: req.steer_profile,
+            router_profile: req.router_profile,
+            untrusted_spans: &req.untrusted_spans,
+            untrusted_image_indices: &req.untrusted_image_indices,
+        },
+        req.token_ids.len(),
+    ) {
+        Ok(arm) => arm,
+        Err(err) => return map_overlay_error(err),
+    };
+
+    let (baseline_nll, scored_tokens, target_nll, random_nlls) = if !use_patch_path {
+        let steer_geom = state.overlays.steering_geometry().unwrap().clone();
+        let target_profile = match req.steer_profile {
+            Some(p) if p < 0 => {
+                return admin_error(
+                    StatusCode::BAD_REQUEST,
+                    "knockout_eval steer_profile must be >= 0",
+                );
+            }
+            Some(p) if (p as usize) >= steer_geom.num_profiles => {
+                return admin_error(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "knockout_eval steer_profile {p} exceeds exported num_profiles {}",
+                        steer_geom.num_profiles
+                    ),
+                );
+            }
+            Some(p) => p as usize,
+            None => 0,
+        };
+
+        let probe_lock = Arc::clone(&state.observatory.probe_mu).lock_owned().await;
+        let steer_lock = Arc::clone(state.overlays.mutation_lock()).lock_owned().await;
+
+        let mut base_spec = state.overlays.snapshot_steering_profile(target_profile);
+        base_spec.profile = Some(target_profile);
+        if base_spec.ablations.len() >= steer_geom.max_ablate {
+            return admin_error(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "steering profile {target_profile} already holds maximum {} ablations",
+                    steer_geom.max_ablate
+                ),
+            );
+        }
+        let base_uploads = match state.overlays.pack_steering_spec_uploads(base_spec.clone()) {
+            Ok(u) => u,
+            Err(err) => return map_overlay_error(err),
+        };
+
+        // Pass 0: unperturbed baseline NLL under caller's exact overlay configuration.
+        let base_lp = match run_scored_prefill_logprobs(
+            &state,
+            &runtime,
+            req.token_ids.clone(),
+            &base_arm,
+            "ko-base",
+            false,
+            false,
+        )
+        .await
+        {
+            Ok(m) => m,
+            Err(err) => return map_overlay_error(err),
+        };
+        let (baseline_nll, scored_tokens) = match mean_nll_from_logprobs(&base_lp, start_pos) {
+            Ok(v) => v,
+            Err(msg) => return admin_error(StatusCode::INTERNAL_SERVER_ERROR, msg),
+        };
+
+        // Ensure multi-profile cores select `target_profile` during knockout passes.
+        let mut ko_arm = ResolvedArm {
+            core_params: base_arm.core_params.clone(),
+            overlay_digest: base_arm.overlay_digest,
+            overlay_lease: base_arm.overlay_lease.clone(),
+            canonical_spans: base_arm.canonical_spans.clone(),
+        };
+        if model_cfg.contract.core_parameter("steer_profile").is_some() {
+            ko_arm
+                .core_params
+                .insert("steer_profile".to_owned(), target_profile as f32);
+        }
+
+        let restore_guard = ProbeResetGuard::with_exclusive_steering(
+            Arc::clone(&runtime),
+            false,
+            false,
+            Some(base_uploads),
+            probe_lock,
+            steer_lock,
+        );
+
+        let stream_mask = (1u32 << steer_geom.num_streams) - 1;
+        let betas = vec![1.0_f32; steer_geom.num_streams];
+        let mut all_nlls = Vec::with_capacity(1 + random_dirs.len());
+
+        for (pass_idx, dir) in std::iter::once(unit_dir).chain(random_dirs).enumerate() {
+            let mut ko_spec = base_spec.clone();
+            ko_spec.clear = false;
+            ko_spec.profile = Some(target_profile);
+            ko_spec.ablations.push(AblationInput {
+                direction: dir,
+                layer_start: req.layer,
+                layer_end: req.layer,
+                stream_mask,
+                positive_only: false,
+                untrusted_only: false,
+                trusted_only: false,
+                betas: betas.clone(),
+            });
+            let ko_uploads = match state.overlays.pack_steering_spec_uploads(ko_spec) {
+                Ok(u) => u,
+                Err(err) => {
+                    let _ = restore_guard.reset_now().await;
+                    return map_overlay_error(err);
+                }
+            };
+            let rt_up = Arc::clone(&runtime);
+            let arm_res = tokio::task::spawn_blocking(move || {
+                if pass_idx == 0 {
+                    rt_up.arm_exclusive_steering(ko_uploads)
+                } else {
+                    rt_up.upload_rank_buffers(ko_uploads)
+                }
+            })
+            .await
+            .map_err(|e| Error::from(format!("knockout_eval upload task failed: {e}")))
+            .and_then(|r| r);
+            if let Err(err) = arm_res {
+                let _ = restore_guard.reset_now().await;
+                return map_overlay_error(err);
+            }
+
+            let pass_lp = match run_scored_prefill_logprobs(
+                &state,
+                &runtime,
+                req.token_ids.clone(),
+                &ko_arm,
+                "ko-pass",
+                false,
+                true,
+            )
+            .await
+            {
+                Ok(m) => m,
+                Err(err) => {
+                    let _ = restore_guard.reset_now().await;
+                    return map_overlay_error(err);
+                }
+            };
+            let (nll, _) = match mean_nll_from_logprobs(&pass_lp, start_pos) {
+                Ok(v) => v,
+                Err(msg) => {
+                    let _ = restore_guard.reset_now().await;
+                    return admin_error(StatusCode::INTERNAL_SERVER_ERROR, msg);
+                }
+            };
+            all_nlls.push(nll);
+        }
+
+        if let Err(err) = restore_guard.reset_now().await {
+            return map_overlay_error(err);
+        }
+        let target_nll = all_nlls[0];
+        let random_nlls = all_nlls[1..].to_vec();
+        (baseline_nll, scored_tokens, target_nll, random_nlls)
+    } else {
+        let tok_pos = match req.patch_pos {
+            Some(p) if p < 0 => (req.token_ids.len() - 1) as i32,
+            Some(p) if (p as usize) < req.token_ids.len() => p,
+            Some(p) => {
+                return admin_error(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "knockout_eval patch_pos {p} out of range 0..{}",
+                        req.token_ids.len()
+                    ),
+                );
+            }
+            None => (req.token_ids.len() - 1) as i32,
+        };
+        let probe_lock = Arc::clone(&state.observatory.probe_mu).lock_owned().await;
+
+        let base_lp = match run_scored_prefill_logprobs(
+            &state,
+            &runtime,
+            req.token_ids.clone(),
+            &base_arm,
+            "ko-patch-base",
+            true,
+            false,
+        )
+        .await
+        {
+            Ok(m) => m,
+            Err(err) => return map_overlay_error(err),
+        };
+        let (baseline_nll, scored_tokens) = match mean_nll_from_logprobs(&base_lp, start_pos) {
+            Ok(v) => v,
+            Err(msg) => return admin_error(StatusCode::INTERNAL_SERVER_ERROR, msg),
+        };
+
+        let reset_guard = ProbeResetGuard::new(Arc::clone(&runtime), false, true, probe_lock);
+        let mut all_nlls = Vec::with_capacity(1 + random_dirs.len());
+        let patch_meta = [req.layer as i32, req.layer as i32, tok_pos, 3, 0];
+
+        for (pass_idx, dir) in std::iter::once(unit_dir).chain(random_dirs).enumerate() {
+            let uploads = vec![
+                OwnedUpload {
+                    buffer: "obs_patch_meta".to_owned(),
+                    offset: 0,
+                    bytes: patch_meta.into_iter().flat_map(i32::to_le_bytes).collect(),
+                },
+                OwnedUpload {
+                    buffer: "obs_patch_params".to_owned(),
+                    offset: 0,
+                    bytes: [1.0_f32, 1.0_f32]
+                        .into_iter()
+                        .flat_map(f32::to_le_bytes)
+                        .collect(),
+                },
+                OwnedUpload {
+                    buffer: "obs_patch_vec".to_owned(),
+                    offset: 0,
+                    bytes: encode_f32_le(&dir),
+                },
+                OwnedUpload {
+                    buffer: "obs_patch_enable".to_owned(),
+                    offset: 0,
+                    bytes: 1i32.to_le_bytes().to_vec(),
+                },
+            ];
+            let per_rank = replicated_uploads(runtime.world_size(), uploads);
+            let rt_up = Arc::clone(&runtime);
+            let arm_res = tokio::task::spawn_blocking(move || {
+                if pass_idx == 0 {
+                    rt_up.arm_observatory_probe(per_rank)
+                } else {
+                    rt_up.upload_rank_buffers(per_rank)
+                }
+            })
+            .await
+            .map_err(|e| Error::from(format!("knockout_eval patch upload task failed: {e}")))
+            .and_then(|r| r);
+            if let Err(err) = arm_res {
+                let _ = reset_guard.reset_now().await;
+                return map_overlay_error(err);
+            }
+
+            let pass_lp = match run_scored_prefill_logprobs(
+                &state,
+                &runtime,
+                req.token_ids.clone(),
+                &base_arm,
+                "ko-patch-pass",
+                true,
+                false,
+            )
+            .await
+            {
+                Ok(m) => m,
+                Err(err) => {
+                    let _ = reset_guard.reset_now().await;
+                    return map_overlay_error(err);
+                }
+            };
+            let (nll, _) = match mean_nll_from_logprobs(&pass_lp, start_pos) {
+                Ok(v) => v,
+                Err(msg) => {
+                    let _ = reset_guard.reset_now().await;
+                    return admin_error(StatusCode::INTERNAL_SERVER_ERROR, msg);
+                }
+            };
+            all_nlls.push(nll);
+        }
+
+        if let Err(err) = reset_guard.reset_now().await {
+            return map_overlay_error(err);
+        }
+        let target_nll = all_nlls[0];
+        let random_nlls = all_nlls[1..].to_vec();
+        (baseline_nll, scored_tokens, target_nll, random_nlls)
+    };
+
+    let summary = summarize_knockout(baseline_nll, target_nll, &random_nlls);
+    Json(json!({
+        "layer": req.layer,
+        "scored_tokens": scored_tokens,
+        "n_random": req.n_random,
+        "seed": req.seed,
+        "baseline_nll": summary.baseline_nll,
+        "target_nll": summary.target_nll,
+        "target_delta_nll": summary.target_delta_nll,
+        "random_delta_nlls": summary.random_delta_nlls,
+        "random_mean": summary.random_mean,
+        "random_std": summary.random_std,
+        "causal_ratio": summary.causal_ratio,
+        "z_score": summary.z_score,
+    }))
+    .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5237,20 +6496,72 @@ mod tests {
                 tel.scored_prefill_saw_probe_armed.push(probe_on || patch_on);
 
                 let targets = find_i32s("prompt_target_tokens");
+                let steer_shift = steering_scale.unwrap_or(0.0);
+                // When exclusive dynamic ablation is armed, compute causal NLL penalty from the
+                // active ablation direction's projection onto canonical signal direction e_0 (plus
+                // tiny isotropic variance on e_1 so orthogonal controls have non-zero variance).
+                let ablate_penalty: f32 = if obs_steer_flags[0] > 0 {
+                    let slot_idx = (obs_steer_flags[0] as usize).saturating_sub(1);
+                    let row_off = slot_idx * self.hidden_dim * 4;
+                    if let Some(dir_bytes) = tel
+                        .rank0_store
+                        .get("obs_steer_ablate_dirs")
+                        .and_then(|b| b.get(row_off..row_off + self.hidden_dim * 4))
+                    {
+                        let u0 = f32::from_le_bytes(dir_bytes[0..4].try_into().unwrap());
+                        let u1 = if self.hidden_dim > 1 {
+                            f32::from_le_bytes(dir_bytes[4..8].try_into().unwrap())
+                        } else {
+                            0.0
+                        };
+                        1.5 * u0 * u0 + 0.05 * u1 * u1
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
                 let mut plps = Vec::with_capacity(targets.len());
-                for &t in &targets {
+                for (pos_idx, &t) in targets.iter().enumerate() {
                     if t < 0 {
                         plps.push(None);
                     } else {
                         let tok = t as u32;
-                        let lp = -0.5_f32 - 0.1_f32 * ((tok % 5) as f32);
+                        let base_lp = -0.5_f32 - 0.1_f32 * ((tok % 5) as f32);
+                        let alt1 = ((tok + 1) % (self.vocab_size as u32)).max(1);
+                        let alt2 = ((tok + 2) % (self.vocab_size as u32)).max(1);
+                        let (lp, rank, top) = if steer_shift.abs() > 1e-6 {
+                            let scale = steer_shift.abs();
+                            let shifted_lp = base_lp - scale * (0.25 + 0.15 * ((pos_idx % 3) as f32));
+                            let alt1_lp = -0.25_f32;
+                            let alt2_lp = -2.2_f32;
+                            if pos_idx % 2 == 0 {
+                                let mut pairs = vec![(alt1, alt1_lp), (tok, shifted_lp), (alt2, alt2_lp)];
+                                pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                                let r = pairs.iter().position(|&(id, _)| id == tok).unwrap_or(1) as u32 + 1;
+                                (shifted_lp, r, pairs)
+                            } else {
+                                let mut pairs = vec![(tok, shifted_lp), (alt1, shifted_lp - 0.4), (alt2, alt2_lp)];
+                                pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                                (shifted_lp, 1, pairs)
+                            }
+                        } else {
+                            let eff_lp = base_lp - ablate_penalty;
+                            let alt1_lp = eff_lp - 0.7;
+                            let alt2_lp = eff_lp - 1.5;
+                            (
+                                eff_lp,
+                                1,
+                                vec![(tok, eff_lp), (alt1, alt1_lp), (alt2, alt2_lp)],
+                            )
+                        };
                         plps.push(Some(PromptLogprobs {
                             value: TokenLogprobs {
                                 token: tok,
                                 logprob: lp,
-                                top: Vec::new(),
+                                top,
                             },
-                            rank: 0,
+                            rank,
                         }));
                     }
                 }
@@ -5301,7 +6612,10 @@ mod tests {
                             let win = pos - pos_start;
                             let mut row_vals = vec![0.0_f32; self.hidden_dim];
                             for (d, slot_val) in row_vals.iter_mut().enumerate() {
-                                let mut v = (l as f32) * 0.25 + (pos as f32) * 0.5 + (d as f32) * 0.125;
+                                let mut v = (l as f32) * 0.25
+                                    + (pos as f32) * 0.5
+                                    + (d as f32) * 0.125
+                                    + steer_shift * 0.35;
                                 if patch_on
                                     && (l as i32) >= patch_meta[0]
                                     && (l as i32) <= patch_meta[1]
@@ -5898,6 +7212,7 @@ mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
+            traces: Arc::new(super::super::traces::TraceStore::default()),
         });
         (state, runtime, telemetry, hold_scored, hold_all)
     }
@@ -8148,6 +9463,7 @@ mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
+            traces: Arc::new(super::super::traces::TraceStore::default()),
         });
 
         let app = admin_router(img_state);
@@ -8472,6 +9788,7 @@ mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
+            traces: Arc::new(super::super::traces::TraceStore::default()),
         });
 
         let app = admin_router(state);
@@ -8785,6 +10102,7 @@ mod tests {
                 admin_lock: Arc::new(tokio::sync::Mutex::new(())),
                 in_flight_wake: Mutex::new(None),
                 chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
+            traces: Arc::new(super::super::traces::TraceStore::default()),
             })
         };
 
@@ -8864,6 +10182,397 @@ mod tests {
         .await;
         assert_eq!(st_unset, 403);
         task2.abort();
+        let _ = runtime.close();
+    }
+
+    #[tokio::test]
+    async fn wave2a_teacher_forced_eval_layer_stats_and_knockout_eval_end_to_end() {
+        use crate::model::contract::{CoreParameter, CoreParameterRange, InputIndexing, ValueSource};
+
+        let (base_state, base_rt, _, _) = test_observatory_fixture(1, true, false);
+        let mut cfg = base_rt.config().clone();
+        cfg.contract.core_parameters.push(CoreParameter {
+            name: "steering_scale".into(),
+            default_value: 0.0,
+            range: Some(CoreParameterRange { min: 0.0, max: 1.0 }),
+        });
+        for graph in &mut cfg.contract.graphs {
+            if matches!(
+                graph.kind,
+                crate::model::contract::GraphOperation::Prefill
+                    | crate::model::contract::GraphOperation::TerminalPrefill
+                    | crate::model::contract::GraphOperation::ScoredPrefill
+                    | crate::model::contract::GraphOperation::Decode
+                    | crate::model::contract::GraphOperation::Resume
+            ) {
+                let mut binding = crate::model::testing::binding(
+                    "request_steering_scale",
+                    ValueSource::CoreParameter,
+                    InputIndexing::RequestRow,
+                    0,
+                    0,
+                );
+                binding.parameter = "steering_scale".into();
+                graph.inputs.push(binding);
+            }
+        }
+        let mut manifest = crate::model::testing::manifest(&cfg);
+        let chunk_size = cfg.limits.prefill_chunk_size;
+        let req_slots = cfg.limits.request_capacity();
+        if let Some(pt) = manifest
+            .buffers
+            .iter_mut()
+            .find(|b| b.name == "prompt_target_tokens")
+        {
+            pt.dtype = Dtype::Int32;
+            pt.shape = vec![chunk_size];
+            pt.strides = vec![1];
+            pt.nbytes = chunk_size * 4;
+        }
+        for graph in &mut manifest.graphs {
+            if graph.kind == GraphKind::ScoredPrefill {
+                graph.token_capacity = chunk_size;
+            }
+            for b in &mut graph.input_bindings {
+                if b.buffer_name == "prompt_target_tokens" {
+                    b.nbytes = chunk_size * 4;
+                }
+            }
+        }
+        let mut next_addr = manifest
+            .buffers
+            .iter()
+            .map(|b| b.address + b.nbytes)
+            .max()
+            .unwrap_or(0x10000)
+            .next_multiple_of(4096);
+        let mut extra_bufs = vec![buf_desc(
+            "prompt_logprobs",
+            Dtype::Int32,
+            vec![2, chunk_size, crate::execution::PROMPT_FIELDS],
+        )];
+        extra_bufs.extend(build_steering_buffers(4, 4, 8));
+        extra_bufs.extend(build_observatory_buffers(req_slots, 4, 32, 8, 128));
+        for buf in &mut extra_bufs {
+            buf.address = next_addr;
+            next_addr = (next_addr + buf.nbytes).next_multiple_of(4096);
+        }
+        manifest.buffers.extend(extra_bufs);
+        for (i, graph) in manifest.graphs.iter_mut().enumerate() {
+            graph.handle = i + 1;
+            graph.estimated_duration_ns = match graph.kind {
+                GraphKind::Snapshot | GraphKind::Restore => 10,
+                _ => 10_000,
+            };
+        }
+        let telemetry = Arc::new(Mutex::new(MockObsTelemetry::default()));
+        let tel_clone = telemetry.clone();
+        let manifest_clone = manifest.clone();
+        let runtime = Arc::new(
+            ModelRuntime::start_with_executor(
+                manifest.clone(),
+                cfg.clone(),
+                16,
+                16,
+                base_state.frontend.clone(),
+                crate::scheduler::PolicyConfig::default(),
+                crate::scheduler::DiffusionPolicyConfig::default(),
+                move |_| {
+                    Ok(MockObservatoryExecutor {
+                        manifest: manifest_clone,
+                        world_size: 1,
+                        num_layers: 4,
+                        probe_max_tokens: 32,
+                        hidden_dim: 8,
+                        vocab_size: 128,
+                        next_fence: 1,
+                        outstanding: VecDeque::new(),
+                        slot_consumed: vec![0; req_slots],
+                        slot_generated: vec![0; req_slots],
+                        hold_scored: Arc::new(AtomicBool::new(false)),
+                        hold_all: Arc::new(AtomicBool::new(false)),
+                        telemetry: tel_clone,
+                    })
+                },
+            )
+            .unwrap(),
+        );
+        let capabilities = Arc::new(
+            crate::model::CoreCapabilities::from_contract(&cfg.contract, &manifest).unwrap(),
+        );
+        let aliases = Arc::new(RwLock::new(models::ModelAliases::new(
+            cfg.clone(),
+            capabilities.clone(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        )));
+        let overlay_geom = OverlayGeometry::discover(
+            runtime.manifest_buffers(),
+            runtime.world_size(),
+            cfg.contract.vocabulary,
+        )
+        .unwrap();
+        let overlays = Arc::new(OverlayManager::new(overlay_geom, None, || Ok(None)).unwrap());
+        let obs_geom = ObservatoryGeometry::discover(
+            runtime.manifest_buffers(),
+            runtime.max_resume_batch(),
+            runtime.has_scored_prefill(),
+        )
+        .unwrap();
+        let observatory = ObservatoryState::new(obs_geom, Arc::clone(runtime.tap_hub()));
+        let state = Arc::new(HttpState {
+            first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
+            log_to_stderr: false,
+            runtime: super::super::ServingRuntime::Text {
+                model: runtime.clone(),
+                grammar: None,
+            },
+            capabilities,
+            frontend: base_state.frontend.clone(),
+            images: None,
+            frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            ingress_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            control_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            telemetry_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            ws_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            ws_local_cache_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_body_bytes: 1024 * 1024,
+            frontend_capacity: 2,
+            ingress_capacity: 8,
+            run: super::super::run_id(),
+            ids: Default::default(),
+            api_key: None,
+            admin_api_key: Some(TEST_OBS_ADMIN_KEY.to_owned()),
+            allow_unauthenticated_admin: false,
+            owner_header: None,
+            enable_grpc_continuations: false,
+            videos: None,
+            voice_store: None,
+            responses: Arc::new(super::super::responses::ResponseStore::default()),
+            continuations: Arc::new(super::super::continuations::ContinuationStore::default()),
+            served_names: Vec::new(),
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model: cfg.model_id.clone(),
+            aliases,
+            overlays,
+            observatory,
+            started: Instant::now(),
+            generated: Mutex::new(VecDeque::new()),
+            accepting: Mutex::new(true),
+            sleep_paused_admission: AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: Default::default(),
+            shutdown_tx: tokio::sync::watch::channel(false).0,
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
+            traces: Arc::new(super::super::traces::TraceStore::default()),
+        });
+        let _ = base_rt.close();
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let listener = crate::server::listener::HttpListener::with_limits(tcp, false, 16);
+        let server_task = tokio::spawn(crate::server::listener::serve_http(
+            listener,
+            admin_router(state.clone()),
+            std::future::pending::<()>(),
+        ));
+
+        // 0. GET /admin/observatory/info exposes all Wave 2A capability flags.
+        let (st_info, _, info_body) =
+            http_req(addr, "GET", "/admin/observatory/info", None, b"").await;
+        assert_eq!(st_info, 200);
+        let info: Value = serde_json::from_slice(&info_body).unwrap();
+        assert_eq!(info["teacher_forced_eval"], true);
+        assert_eq!(info["layer_stats"], true);
+        assert_eq!(info["traces"], true);
+        assert_eq!(info["knockout_eval"], true);
+
+        // 1. POST /admin/observatory/teacher_forced_eval: identical compare_arm => KL=0, JSD=0, 0 flips.
+        let tfe_same_req = serde_json::to_vec(&json!({
+            "token_ids": [1, 65, 66, 67, 68],
+            "start_pos": 1,
+            "top_k": 10,
+            "include_per_token": false,
+            "worst_k": 3,
+            "compare_arm": {}
+        }))
+        .unwrap();
+        let (st_same, _, body_same) = http_req(
+            addr,
+            "POST",
+            "/admin/observatory/teacher_forced_eval",
+            Some("application/json"),
+            &tfe_same_req,
+        )
+        .await;
+        assert_eq!(st_same, 200, "{}", String::from_utf8_lossy(&body_same));
+        let same: Value = serde_json::from_slice(&body_same).unwrap();
+        assert_eq!(same["scored_tokens"], 4);
+        assert!(same.get("per_token").is_none());
+        assert_eq!(same["compare"]["mean_kl_fwd"], 0.0);
+        assert_eq!(same["compare"]["mean_kl_rev"], 0.0);
+        assert_eq!(same["compare"]["mean_jsd"], 0.0);
+        assert_eq!(same["compare"]["top1_flip_count"], 0);
+
+        // 2. teacher_forced_eval with differing compare_arm (steering_scale=1.0) => KL>0, JSD>0, flips, sorted worst_positions.
+        let tfe_diff_req = serde_json::to_vec(&json!({
+            "token_ids": [1, 65, 66, 67, 68],
+            "score_ranges": [[1, 5]],
+            "top_k": 10,
+            "include_per_token": true,
+            "worst_k": 2,
+            "compare_arm": { "steering_scale": 1.0 }
+        }))
+        .unwrap();
+        let (st_diff, _, body_diff) = http_req(
+            addr,
+            "POST",
+            "/admin/observatory/teacher_forced_eval",
+            Some("application/json"),
+            &tfe_diff_req,
+        )
+        .await;
+        assert_eq!(st_diff, 200, "{}", String::from_utf8_lossy(&body_diff));
+        let diff: Value = serde_json::from_slice(&body_diff).unwrap();
+        assert_eq!(diff["scored_tokens"], 4);
+        assert_eq!(diff["per_token"].as_array().unwrap().len(), 4);
+        assert!(diff["compare"]["mean_kl_fwd"].as_f64().unwrap() > 0.0);
+        assert!(diff["compare"]["mean_kl_rev"].as_f64().unwrap() > 0.0);
+        assert!(diff["compare"]["mean_jsd"].as_f64().unwrap() > 0.0);
+        assert!(diff["compare"]["top1_flip_count"].as_u64().unwrap() >= 1);
+        let worst = diff["compare"]["worst_positions"].as_array().unwrap();
+        assert_eq!(worst.len(), 2);
+        assert!(worst[0]["kl_fwd"].as_f64().unwrap() >= worst[1]["kl_fwd"].as_f64().unwrap());
+
+        // 3. POST /admin/observatory/layer_stats: identical compare_arm => 0 drift, cosine=1, symmetric PSD projected Gram.
+        let ls_same_req = serde_json::to_vec(&json!({
+            "token_ids": [1, 65, 66, 67, 68, 69],
+            "layers": [0, 2],
+            "covariance_layers": [2],
+            "covariance_proj": [
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            ],
+            "compare_arm": {}
+        }))
+        .unwrap();
+        let (st_ls_same, _, body_ls_same) = http_req(
+            addr,
+            "POST",
+            "/admin/observatory/layer_stats",
+            Some("application/json"),
+            &ls_same_req,
+        )
+        .await;
+        assert_eq!(st_ls_same, 200, "{}", String::from_utf8_lossy(&body_ls_same));
+        let ls_same: Value = serde_json::from_slice(&body_ls_same).unwrap();
+        let layers_same = ls_same["layers"].as_array().unwrap();
+        assert_eq!(layers_same.len(), 2);
+        assert_eq!(layers_same[0]["token_count"], 6);
+        assert_eq!(layers_same[0]["compare"]["rel_l2_drift"], 0.0);
+        assert!((layers_same[0]["compare"]["cosine_similarity"].as_f64().unwrap() - 1.0).abs() < 1e-12);
+        let gram = layers_same[1]["covariance"]["gram"].as_array().unwrap();
+        assert_eq!(gram.len(), 2);
+        let g01 = gram[0][1].as_f64().unwrap();
+        let g10 = gram[1][0].as_f64().unwrap();
+        assert_eq!(g01, g10);
+        assert!(gram[0][0].as_f64().unwrap() > 0.0);
+
+        // 4. POST /admin/observatory/layer_stats with differing compare_arm => positive drift.
+        let ls_diff_req = serde_json::to_vec(&json!({
+            "token_ids": [1, 65, 66, 67],
+            "layers": [1],
+            "compare_arm": { "steering_scale": 1.0 }
+        }))
+        .unwrap();
+        let (st_ls_diff, _, body_ls_diff) = http_req(
+            addr,
+            "POST",
+            "/admin/observatory/layer_stats",
+            Some("application/json"),
+            &ls_diff_req,
+        )
+        .await;
+        assert_eq!(st_ls_diff, 200, "{}", String::from_utf8_lossy(&body_ls_diff));
+        let ls_diff: Value = serde_json::from_slice(&body_ls_diff).unwrap();
+        assert!(ls_diff["layers"][0]["compare"]["rel_l2_drift"].as_f64().unwrap() > 0.0);
+
+        // 5. POST /admin/observatory/knockout_eval end-to-end: e_0 target direction yields large positive delta_nll & causal_ratio,
+        // orthogonal random controls stay near zero, deterministic across runs, and obs_steer_flags resets cleanly to [0, 0].
+        let ko_req = serde_json::to_vec(&json!({
+            "token_ids": [1, 65, 66, 67],
+            "start_pos": 1,
+            "layer": 1,
+            "direction": [2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "n_random": 6,
+            "seed": 42
+        }))
+        .unwrap();
+        let (st_ko1, _, body_ko1) = http_req(
+            addr,
+            "POST",
+            "/admin/observatory/knockout_eval",
+            Some("application/json"),
+            &ko_req,
+        )
+        .await;
+        assert_eq!(st_ko1, 200, "{}", String::from_utf8_lossy(&body_ko1));
+        let ko1: Value = serde_json::from_slice(&body_ko1).unwrap();
+        assert_eq!(ko1["scored_tokens"], 3);
+        assert_eq!(ko1["n_random"], 6);
+        assert_eq!(ko1["random_delta_nlls"].as_array().unwrap().len(), 6);
+        assert!(
+            (ko1["target_delta_nll"].as_f64().unwrap() - 1.5).abs() < 1e-4,
+            "expected target_delta_nll ~1.5, got {ko1}"
+        );
+        assert!(ko1["random_mean"].as_f64().unwrap() < 0.06, "got {ko1}");
+        assert!(ko1["causal_ratio"].as_f64().unwrap() > 25.0, "got {ko1}");
+        assert!(ko1["z_score"].as_f64().unwrap() > 20.0, "got {ko1}");
+
+        // Exact determinism across repeated identical seed calls.
+        let (st_ko2, _, body_ko2) = http_req(
+            addr,
+            "POST",
+            "/admin/observatory/knockout_eval",
+            Some("application/json"),
+            &ko_req,
+        )
+        .await;
+        assert_eq!(st_ko2, 200);
+        let ko2: Value = serde_json::from_slice(&body_ko2).unwrap();
+        assert_eq!(ko1, ko2);
+
+        // Steering buffers restored cleanly to idle [0, 0] after knockout_eval.
+        {
+            let tel = telemetry.lock().unwrap();
+            assert_eq!(
+                MockObservatoryExecutor::read_i32_store(&tel.rank0_store, "obs_steer_flags", 0),
+                0
+            );
+            assert_eq!(
+                MockObservatoryExecutor::read_i32_store(&tel.rank0_store, "obs_steer_flags", 1),
+                0
+            );
+        }
+
+        // Negative auth gate on all 3 new endpoints.
+        for path in [
+            "/admin/observatory/teacher_forced_eval",
+            "/admin/observatory/layer_stats",
+            "/admin/observatory/knockout_eval",
+        ] {
+            let (st_unauth, _, _) =
+                http_req_with_auth(addr, "POST", path, Some("application/json"), None, b"{}").await;
+            assert_eq!(st_unauth, 401, "expected 401 unauth on {path}");
+        }
+
+        server_task.abort();
         let _ = runtime.close();
     }
 }

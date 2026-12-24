@@ -21,6 +21,7 @@ mod metrics;
 mod models;
 mod observation;
 pub mod observatory;
+mod observatory_math;
 pub mod overlays;
 mod process;
 pub(crate) mod output;
@@ -33,6 +34,7 @@ mod runtime;
 mod stops;
 mod audio;
 mod tokenize;
+mod traces;
 mod videos;
 mod websocket;
 #[cfg(feature = "runtime-core")]
@@ -468,6 +470,7 @@ struct HttpState {
     /// detached wake task and cancelling any caller never drops admission restoration.
     in_flight_wake: Mutex<Option<AutoWakeReceiver>>,
     chat_prefixes: Mutex<http::ChatPrefixCache>,
+    traces: Arc<traces::TraceStore>,
 }
 
 type AutoWakeResult = std::result::Result<(), (StatusCode, String)>;
@@ -1047,6 +1050,7 @@ impl Server {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(http::ChatPrefixCache::default()),
+            traces: Arc::new(traces::TraceStore::default()),
         });
         let server_state = state.clone();
         let (ready_tx, ready_rx) =
@@ -1136,7 +1140,8 @@ impl Server {
                     if mount_admin_on_main {
                         main_router = main_router
                             .merge(overlays::admin_router(state.clone()))
-                            .merge(observatory::admin_router(state.clone()));
+                            .merge(observatory::admin_router(state.clone()))
+                            .merge(traces::admin_router(state.clone()));
                     }
                     main_router = main_router.layer(Extension(AdminListenerEnabled(mount_admin_on_main)));
                     let listener = listener::HttpListener::with_limits(
@@ -1166,6 +1171,7 @@ impl Server {
                         .route_layer(middleware::from_fn(overlays::require_loopback_peer))
                         .merge(overlays::admin_router(state.clone()))
                         .merge(observatory::admin_router(state.clone()))
+                        .merge(traces::admin_router(state.clone()))
                         .layer(Extension(AdminListenerEnabled(true)));
                         tokio::spawn(listener::serve_http(
                             admin_listener,

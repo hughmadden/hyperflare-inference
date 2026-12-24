@@ -887,6 +887,26 @@ impl Metrics {
         snapshot
     }
 
+    /// Lock-free snapshot of runtime speculative counters for opt-in request tracing.
+    pub(super) fn speculative_counter_snapshot(&self) -> super::traces::SpeculativeCounterSnapshot {
+        let mut verification_graphs = 0u64;
+        let mut verification_gpu_ns = 0u64;
+        for widths in &self.speculative {
+            for counts in widths {
+                verification_graphs =
+                    verification_graphs.saturating_add(counts.rounds.load(Ordering::Relaxed));
+                verification_gpu_ns =
+                    verification_gpu_ns.saturating_add(counts.gpu_ns.load(Ordering::Relaxed));
+            }
+        }
+        super::traces::SpeculativeCounterSnapshot {
+            verification_graphs,
+            accepted_draft_tokens: self.accepted_drafts.load(Ordering::Relaxed),
+            draft_request_rounds: self.draft_rounds.load(Ordering::Relaxed),
+            verification_gpu_ns,
+        }
+    }
+
     pub fn replay_completed(&self, completed_at_ns: u64, timing: crate::execution::ExecutionTiming, prefill: u64) {
         let raw = timing.gpu_ns.into_iter().flatten().max().unwrap_or(0);
         self.replay_gpu_ns.fetch_add(raw, Ordering::Relaxed);

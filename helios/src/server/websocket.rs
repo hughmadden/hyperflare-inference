@@ -385,6 +385,7 @@ async fn handle_text_frame(
             cache_write_policy,
             admin_authorized,
             owner: owner.clone(),
+            trace_enabled: false,
             ingress,
             ws_local_cache: local_cache.as_ref().map(|r| r.entry.clone()),
             admitted_at,
