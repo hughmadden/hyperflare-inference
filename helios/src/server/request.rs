@@ -355,7 +355,12 @@ fn prepare_inference_inner(
     } else {
         (frontend.render_chat(&normalized, &options)?, String::new(), None)
     };
-    let images = describe_images(&rendered.image_sources, processor, input_store)?;
+    let images = describe_images_salted(
+        &rendered.image_sources,
+        processor,
+        input_store,
+        opts.cache_salt.as_deref().map(str::as_bytes),
+    )?;
     let no_images = images.is_empty();
     let output = if raw.is_some() {
         None
@@ -1358,6 +1363,46 @@ mod tests {
     }
 
     #[test]
+    fn item2_owner_salt_isolates_input_store_entries() {
+        use crate::frontend::images::{ImageLimits, ImageSettings};
+        use flare_selene::input::{DiskBudget, InputStore};
+        let processor = ImageProcessor::load(
+            ImageSettings::Deepseek4 {},
+            ImageLimits::default(),
+        )
+        .unwrap();
+        let store = InputStore::start(2 << 20, None, DiskBudget::new(0, 0)).unwrap();
+        let source = png_data_url(64, 64);
+        // Owner A populates the InputStore.
+        let _ = describe_images_salted(
+            std::slice::from_ref(&source),
+            Some(&processor),
+            Some(&store),
+            Some(b"owner-alice"),
+        )
+        .unwrap();
+        assert_eq!(processor.preparation_counts().decoded_images, 1);
+        // Same owner A gets a cache hit (no extra decode).
+        let _ = describe_images_salted(
+            std::slice::from_ref(&source),
+            Some(&processor),
+            Some(&store),
+            Some(b"owner-alice"),
+        )
+        .unwrap();
+        assert_eq!(processor.preparation_counts().decoded_images, 1);
+        // Distinct owner B must NOT share owner A's InputStore entry (decoded_images increments).
+        let _ = describe_images_salted(
+            std::slice::from_ref(&source),
+            Some(&processor),
+            Some(&store),
+            Some(b"owner-bob"),
+        )
+        .unwrap();
+        assert_eq!(processor.preparation_counts().decoded_images, 2);
+    }
+
+    #[test]
     fn omitted_output_limit_uses_remaining_context_and_explicit_limits_win() {
         let limit = |value: Value, configured, prompt| {
             output_limit(value.as_object().unwrap(), configured, prompt, 262144)
@@ -2097,10 +2142,20 @@ fn parse_image_data_url(url: &str) -> Option<(&str, crate::frontend::images::Ima
     Some((data, encoding))
 }
 
+#[cfg(test)]
 fn describe_images(
     sources: &[String],
     processor: Option<&ImageProcessor>,
     input_store: Option<&flare_selene::input::InputStore>,
+) -> Result<Vec<crate::frontend::images::ImageInput>> {
+    describe_images_salted(sources, processor, input_store, None)
+}
+
+fn describe_images_salted(
+    sources: &[String],
+    processor: Option<&ImageProcessor>,
+    input_store: Option<&flare_selene::input::InputStore>,
+    owner_salt: Option<&[u8]>,
 ) -> Result<Vec<crate::frontend::images::ImageInput>> {
     use crate::frontend::images::{ImageDescription, ImageInput};
     use std::sync::Arc;
@@ -2111,73 +2166,122 @@ fn describe_images(
     let mut images = Vec::new();
     let mut image_patches = 0usize;
     let mut overrun = None;
-    for (index, url) in sources.iter().enumerate() {
+    if sources.len() > crate::security::MAX_IMAGES_PER_REQUEST {
+        return Err(Error::admission(
+            AdmissionError::Image,
+            format!(
+                "request contains {} images, exceeding the maximum of {} images per request",
+                sources.len(),
+                crate::security::MAX_IMAGES_PER_REQUEST
+            ),
+        ));
+    }
+    let mut parsed_entries: Vec<(crate::frontend::images::ImageEncoding, Vec<u8>)> =
+        Vec::with_capacity(sources.len());
+    if !sources.is_empty() {
         let processor = processor.ok_or_else(|| {
             Error::admission(
                 AdmissionError::Feature,
                 "prepared model does not support image inputs",
             )
         })?;
-        processor
-            .check_batch(index + 1, 0)
-            .map_err(|error| error.admission_context(AdmissionError::Image))?;
-        let (data, encoding) = parse_image_data_url(url).ok_or_else(|| {
-            Error::admission(
-                AdmissionError::Image,
-                "image input requires a base64 PNG, JPEG, WebP, or GIF data URL",
-            )
-        })?;
-        let max_b64_bytes = processor.max_encoded_bytes().div_ceil(3).saturating_mul(4);
-        let data_bytes = data.as_bytes();
-        let prefix_len = data_bytes.len().min(max_b64_bytes.saturating_add(1));
-        let stripped;
-        let payload = match data_bytes[..prefix_len]
-            .iter()
-            .position(u8::is_ascii_whitespace)
-        {
-            None => {
-                if data_bytes.len() > max_b64_bytes {
-                    return Err(Error::admission(
-                        AdmissionError::Image,
-                        "encoded image exceeds the configured byte limit",
-                    ));
-                }
-                data_bytes
-            }
-            Some(ws_pos) => {
-                let mut buf = Vec::with_capacity(ws_pos);
-                buf.extend_from_slice(&data_bytes[..ws_pos]);
-                for &byte in &data_bytes[ws_pos + 1..] {
-                    if byte.is_ascii_whitespace() {
-                        continue;
-                    }
-                    if buf.len() >= max_b64_bytes {
+        // Pass 1 (Item 10): Base64-decode, inspect header-only dimensions, and enforce the
+        // total batch & patch budget BEFORE performing any full pixel decode.
+        let mut pre_patches: usize = 0;
+        let mut pre_overrun: Option<crate::frontend::images::ImageOverrun> = None;
+        for (index, url) in sources.iter().enumerate() {
+            processor
+                .check_batch(index + 1, 0)
+                .map_err(|error| error.admission_context(AdmissionError::Image))?;
+            let (data, encoding) = parse_image_data_url(url).ok_or_else(|| {
+                Error::admission(
+                    AdmissionError::Image,
+                    "image input requires a base64 PNG, JPEG, WebP, or GIF data URL",
+                )
+            })?;
+            let max_b64_bytes = processor.max_encoded_bytes().div_ceil(3).saturating_mul(4);
+            let data_bytes = data.as_bytes();
+            let prefix_len = data_bytes.len().min(max_b64_bytes.saturating_add(1));
+            let stripped;
+            let payload = match data_bytes[..prefix_len]
+                .iter()
+                .position(u8::is_ascii_whitespace)
+            {
+                None => {
+                    if data_bytes.len() > max_b64_bytes {
                         return Err(Error::admission(
                             AdmissionError::Image,
                             "encoded image exceeds the configured byte limit",
                         ));
                     }
-                    buf.push(byte);
+                    data_bytes
                 }
-                stripped = buf;
-                stripped.as_slice()
+                Some(ws_pos) => {
+                    let mut buf = Vec::with_capacity(ws_pos);
+                    buf.extend_from_slice(&data_bytes[..ws_pos]);
+                    for &byte in &data_bytes[ws_pos + 1..] {
+                        if byte.is_ascii_whitespace() {
+                            continue;
+                        }
+                        if buf.len() >= max_b64_bytes {
+                            return Err(Error::admission(
+                                AdmissionError::Image,
+                                "encoded image exceeds the configured byte limit",
+                            ));
+                        }
+                        buf.push(byte);
+                    }
+                    stripped = buf;
+                    stripped.as_slice()
+                }
+            };
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(payload)
+                .map_err(|error| {
+                    Error::Admission(AdmissionError::Image(Failure::caused_by(
+                        format!("invalid image base64: {error}"),
+                        error,
+                    )))
+                })?;
+            if bytes.len() > processor.max_encoded_bytes() {
+                return Err(Error::admission(
+                    AdmissionError::Image,
+                    "encoded image exceeds the configured byte limit",
+                ));
             }
-        };
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(payload)
-            .map_err(|error| {
-                Error::Admission(AdmissionError::Image(Failure::caused_by(
-                    format!("invalid image base64: {error}"),
-                    error,
-                )))
+            let (w, h) = processor
+                .peek_dimensions(encoding, &bytes)
+                .map_err(|error| error.admission_context(AdmissionError::Image))?;
+            let geom = processor
+                .geometry(w, h)
+                .map_err(|error| error.admission_context(AdmissionError::Image))?;
+            pre_patches = pre_patches.checked_add(geom.patches).ok_or_else(|| {
+                Error::admission(AdmissionError::Image, "image patch count overflow")
             })?;
-        if bytes.len() > processor.max_encoded_bytes() {
-            return Err(Error::admission(
-                AdmissionError::Image,
-                "encoded image exceeds the configured byte limit",
-            ));
+            if pre_overrun.is_none() && pre_patches > processor.limits().max_total_patches {
+                pre_overrun = Some(crate::frontend::images::ImageOverrun {
+                    ordinal: index + 1,
+                    width: w,
+                    height: h,
+                    tokens: geom.tokens,
+                });
+            }
+            parsed_entries.push((encoding, bytes));
         }
-        let source_key = processor.source_identity(encoding, &bytes);
+        // Check total header-accounted patch budget across all <=64 images BEFORE decoding any pixels (Item 10).
+        processor
+            .check_budget(sources.len(), pre_patches, pre_overrun)
+            .map_err(|error| error.admission_context(AdmissionError::Image))?;
+    }
+
+    for (index, (encoding, bytes)) in parsed_entries.into_iter().enumerate() {
+        let processor = processor.ok_or_else(|| {
+            Error::admission(
+                AdmissionError::Feature,
+                "prepared model does not support image inputs",
+            )
+        })?;
+        let source_key = processor.source_identity_with_salt(encoding, &bytes, owner_salt);
         let _source_guard = input_store.map(|store| store.source_guard(source_key));
         let description = input_store.and_then(|store| {
             let record = store.get_blocking(source_key, false)?;
@@ -2219,6 +2323,8 @@ fn describe_images(
                 height: description.height,
                 tokens: geometry.tokens,
             });
+            // Stop decoding remaining images once budget is exceeded.
+            break;
         }
         if overrun.is_none() {
             images.push(ImageInput {

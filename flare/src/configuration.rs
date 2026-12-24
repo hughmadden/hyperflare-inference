@@ -38,6 +38,10 @@ pub struct Server {
     pub port: Option<std::num::NonZeroU16>,
     pub api_key: Option<String>,
     pub api_key_file: Option<String>,
+    pub admin_api_key: Option<String>,
+    pub admin_api_key_file: Option<String>,
+    pub owner_header: Option<String>,
+    pub enable_grpc_continuations: Option<bool>,
     /// Whether a non-loopback HTTP endpoint is advertised over mDNS. Unset, `flare run`
     /// advertises and the desktop application does not.
     pub advertise: Option<bool>,
@@ -138,6 +142,13 @@ impl Configuration {
         {
             return Err(
                 "server.api_key and server.api_key_file are mutually exclusive; set only one".into(),
+            );
+        }
+        if nonempty(configuration.server.admin_api_key.as_deref()).is_some()
+            && nonempty(configuration.server.admin_api_key_file.as_deref()).is_some()
+        {
+            return Err(
+                "server.admin_api_key and server.admin_api_key_file are mutually exclusive; set only one".into(),
             );
         }
         configuration.scheduler_policy()?;
@@ -294,6 +305,32 @@ impl Configuration {
                 });
         }
         Ok(self.server.api_key.clone().unwrap_or_default())
+    }
+
+    pub fn admin_api_key_with_home(
+        &self,
+        file: Option<&Path>,
+        home: Option<&Path>,
+    ) -> Result<String, Failure> {
+        if let Some(path) = file {
+            return fs::read_to_string(path)
+                .map(|value| value.trim().to_owned())
+                .map_err(|error| {
+                    format!("cannot read admin API key file {}: {error}", path.display()).into()
+                });
+        }
+        if let Some(configured) = nonempty(self.server.admin_api_key_file.as_deref()) {
+            let expanded = match home {
+                Some(h) => expand(h, Path::new(configured.trim())),
+                None => PathBuf::from(configured.trim()),
+            };
+            return fs::read_to_string(&expanded)
+                .map(|value| value.trim().to_owned())
+                .map_err(|error| {
+                    format!("cannot read admin API key file {}: {error}", expanded.display()).into()
+                });
+        }
+        Ok(self.server.admin_api_key.clone().unwrap_or_default())
     }
 
     pub fn scheduler_policy(&self) -> Result<Option<&str>, Failure> {

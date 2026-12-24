@@ -8,14 +8,12 @@
 //! backed by autoregressive `AUDIO_PCM_F32` streaming and a filesystem voice store.
 
 use std::collections::HashMap;
-use std::collections::hash_map::RandomState;
 use std::fs::{self, OpenOptions};
-use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::{
     Extension, Json,
@@ -61,19 +59,18 @@ pub struct VoiceRecord {
 
 #[derive(Default)]
 struct VoiceNameIndex {
-    name_to_id: HashMap<String, String>,
+    name_to_id: HashMap<(Option<String>, String), String>,
     generation: u64,
 }
 
 /// Filesystem-indexed store for uploaded zero-shot voice-cloning references.
 ///
-/// Each voice is persisted as `<dir>/<id>.json` and `<dir>/<id>.wav`.
+/// Each voice is persisted as `<dir>/<id>.json`, `<dir>/<id>.wav`, and an
+/// optional `<dir>/<id>.owner` sidecar.
 pub struct VoiceStore {
     dir: PathBuf,
     max_bytes: u64,
     max_voices: usize,
-    run_nonce: u32,
-    counter: AtomicU64,
     write_lock: Mutex<()>,
     name_index: Mutex<VoiceNameIndex>,
 }
@@ -84,29 +81,17 @@ impl VoiceStore {
     pub fn new(dir: PathBuf) -> Result<Self> {
         fs::create_dir_all(&dir)
             .map_err(|e| Error::from(format!("failed to create audio voices directory: {e}")))?;
-        let mut hasher = RandomState::new().build_hasher();
-        hasher.write_u32(std::process::id());
-        hasher.write_u128(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos()),
-        );
-        let run_nonce = hasher.finish() as u32;
         Ok(Self {
             dir,
             max_bytes: DEFAULT_VOICE_STORE_MAX_BYTES,
             max_voices: DEFAULT_VOICE_STORE_MAX_VOICES,
-            run_nonce,
-            counter: AtomicU64::new(1),
             write_lock: Mutex::new(()),
             name_index: Mutex::new(VoiceNameIndex::default()),
         })
     }
 
     fn next_id(&self) -> String {
-        let now = unix_now_secs();
-        let seq = self.counter.fetch_add(1, Ordering::Relaxed);
-        format!("voice_{now:x}_{:08x}_{seq:04x}", self.run_nonce)
+        crate::security::random_id("voice_")
     }
 
     fn validate_id(id: &str) -> Result<()> {
@@ -148,6 +133,18 @@ impl VoiceStore {
         self.dir.join(format!("{id}.wav"))
     }
 
+    fn owner_path(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{id}.owner"))
+    }
+
+    pub(super) fn owner_of(&self, id: &str) -> crate::security::CallerOwner {
+        let tag = fs::read_to_string(self.owner_path(id))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        crate::security::CallerOwner::from_persistence_tag(tag.as_deref())
+    }
+
     pub fn list(&self) -> Vec<VoiceRecord> {
         let mut out: Vec<VoiceRecord> = self
             .list_on_disk()
@@ -164,8 +161,20 @@ impl VoiceStore {
         self.load_by_id(id)
     }
 
-    /// Resolve a stored reference voice by its generated ID (`voice_...`) or user-chosen name.
+    /// Resolve a stored reference voice by its generated ID (`voice_...`) or user-chosen name
+    /// within the unauthenticated namespace (used by local unit tests).
+    #[cfg(test)]
     pub fn resolve(&self, id_or_name: &str) -> Result<Option<(VoiceRecord, PreparedAudioInput)>> {
+        self.resolve_for_owner(&crate::security::CallerOwner::Unauthenticated, id_or_name)
+    }
+
+    /// Resolve a stored reference voice owned by `owner`, by its generated ID (`voice_...`)
+    /// or user-chosen name (`N1` / `P0-4`).
+    pub fn resolve_for_owner(
+        &self,
+        owner: &crate::security::CallerOwner,
+        id_or_name: &str,
+    ) -> Result<Option<(VoiceRecord, PreparedAudioInput)>> {
         let key = id_or_name.trim();
         if key.is_empty() {
             return Ok(None);
@@ -177,35 +186,40 @@ impl VoiceStore {
             ));
         }
         if Self::validate_id(key).is_ok()
+            && owner.owns(&self.owner_of(key))
             && let Some(found) = self.load_by_id(key)?
         {
             return Ok(Some(found));
         }
 
+        let cache_key = (owner.persistence_tag(), key.to_owned());
         let (cached_id, mut scan_generation) = {
             let index = self.name_index.lock().unwrap_or_else(|e| e.into_inner());
-            (index.name_to_id.get(key).cloned(), index.generation)
+            (index.name_to_id.get(&cache_key).cloned(), index.generation)
         };
         if let Some(id) = cached_id {
-            if let Some(record) = self.read_metadata_by_id(&id)?
+            if owner.owns(&self.owner_of(&id))
+                && let Some(record) = self.read_metadata_by_id(&id)?
                 && record.name == key
                 && let Some(audio) = self.load_audio_by_id(&id)?
             {
                 return Ok(Some((record, audio)));
             }
             let mut index = self.name_index.lock().unwrap_or_else(|e| e.into_inner());
-            if index.name_to_id.get(key).is_some_and(|cur| cur == &id) {
-                index.name_to_id.remove(key);
+            if index.name_to_id.get(&cache_key).is_some_and(|cur| cur == &id) {
+                index.name_to_id.remove(&cache_key);
             }
             scan_generation = index.generation;
         }
 
-        let Some((record, audio)) = self.find_by_name_on_disk(key)? else {
+        let Some((record, audio)) = self.find_by_name_on_disk_for_owner(owner, key)? else {
             return Ok(None);
         };
         let mut index = self.name_index.lock().unwrap_or_else(|e| e.into_inner());
         if index.generation == scan_generation {
-            index.name_to_id.insert(record.name.clone(), record.id.clone());
+            index
+                .name_to_id
+                .insert((owner.persistence_tag(), record.name.clone()), record.id.clone());
         }
         Ok(Some((record, audio)))
     }
@@ -263,7 +277,11 @@ impl VoiceStore {
         Ok(Some((record, audio)))
     }
 
-    fn find_by_name_on_disk(&self, name: &str) -> Result<Option<(VoiceRecord, PreparedAudioInput)>> {
+    fn find_by_name_on_disk_for_owner(
+        &self,
+        owner: &crate::security::CallerOwner,
+        name: &str,
+    ) -> Result<Option<(VoiceRecord, PreparedAudioInput)>> {
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return Ok(None);
         };
@@ -272,7 +290,7 @@ impl VoiceStore {
             let Some(record) = Self::read_indexed_metadata(&path) else {
                 continue;
             };
-            if record.name != name {
+            if record.name != name || !owner.owns(&self.owner_of(&record.id)) {
                 continue;
             }
             if let Some(audio) = self.load_audio_by_id(&record.id)? {
@@ -282,12 +300,17 @@ impl VoiceStore {
         Ok(None)
     }
 
-    fn find_id_by_name_on_disk(&self, name: &str) -> Option<String> {
+    fn find_id_by_name_on_disk_for_owner(
+        &self,
+        owner: &crate::security::CallerOwner,
+        name: &str,
+    ) -> Option<String> {
         let entries = fs::read_dir(&self.dir).ok()?;
         for entry in entries.flatten() {
             let path = entry.path();
             if let Some(record) = Self::read_indexed_metadata(&path)
                 && record.name == name
+                && owner.owns(&self.owner_of(&record.id))
             {
                 return Some(record.id);
             }
@@ -309,8 +332,24 @@ impl VoiceStore {
         Some(record)
     }
 
+    #[cfg(test)]
     pub fn insert(
         &self,
+        name: String,
+        ref_text: Option<String>,
+        audio: &PreparedAudioInput,
+    ) -> Result<VoiceRecord> {
+        self.insert_for_owner(
+            &crate::security::CallerOwner::Unauthenticated,
+            name,
+            ref_text,
+            audio,
+        )
+    }
+
+    pub fn insert_for_owner(
+        &self,
+        owner: &crate::security::CallerOwner,
         name: String,
         ref_text: Option<String>,
         audio: &PreparedAudioInput,
@@ -318,7 +357,12 @@ impl VoiceStore {
         Self::validate_name(&name)?;
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let existing = self.list_on_disk();
-        if existing.iter().any(|r| r.name == name) {
+        // Scope voice name uniqueness to the caller's own namespace so callers cannot
+        // collide with or probe another tenant's voice names (P0-4).
+        if existing
+            .iter()
+            .any(|r| r.name == name && owner.owns(&self.owner_of(&r.id)))
+        {
             return Err(Error::admission(
                 AdmissionError::Invalid,
                 format!("a voice named {name:?} already exists"),
@@ -348,14 +392,18 @@ impl VoiceStore {
         }
         let mut id = self.next_id();
         for _ in 0..16 {
-            if !self.wav_path(&id).exists() && !self.meta_path(&id).exists() {
+            if !self.wav_path(&id).exists()
+                && !self.meta_path(&id).exists()
+                && !self.owner_path(&id).exists()
+            {
                 break;
             }
             id = self.next_id();
         }
         let wav_path = self.wav_path(&id);
         let meta_path = self.meta_path(&id);
-        if wav_path.exists() || meta_path.exists() {
+        let owner_path = self.owner_path(&id);
+        if wav_path.exists() || meta_path.exists() || owner_path.exists() {
             return Err(Error::from("failed to allocate unique voice identifier"));
         }
         let record = VoiceRecord {
@@ -370,20 +418,40 @@ impl VoiceStore {
         };
         let meta_bytes = serde_json::to_vec_pretty(&record)
             .map_err(|e| Error::from(format!("failed to serialize voice metadata: {e}")))?;
+        // Persist `.wav` and `.owner` BEFORE `.json` under `write_lock` so a voice is
+        // never transiently visible as unowned to concurrent readers (P0-4).
         atomic_write(&wav_path, &wav_bytes)?;
+        if let Some(tag) = owner.persistence_tag()
+            && let Err(error) = atomic_write(&owner_path, tag.as_bytes())
+        {
+            remove_voice_file(&wav_path);
+            return Err(error);
+        }
         if let Err(error) = atomic_write(&meta_path, &meta_bytes) {
             remove_voice_file(&wav_path);
+            remove_voice_file(&owner_path);
             return Err(error);
         }
         {
             let mut index = self.name_index.lock().unwrap_or_else(|e| e.into_inner());
             index.generation = index.generation.wrapping_add(1);
-            index.name_to_id.insert(record.name.clone(), record.id.clone());
+            index
+                .name_to_id
+                .insert((owner.persistence_tag(), record.name.clone()), record.id.clone());
         }
         Ok(record)
     }
 
+    #[cfg(test)]
     pub fn delete(&self, id_or_name: &str) -> Result<Option<String>> {
+        self.delete_for_owner(&crate::security::CallerOwner::Unauthenticated, id_or_name)
+    }
+
+    pub fn delete_for_owner(
+        &self,
+        owner: &crate::security::CallerOwner,
+        id_or_name: &str,
+    ) -> Result<Option<String>> {
         if id_or_name.contains('/') || id_or_name.contains('\\') || id_or_name.contains("..") {
             return Err(Error::admission(
                 AdmissionError::Invalid,
@@ -398,17 +466,22 @@ impl VoiceStore {
             ));
         }
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let cache_key = (owner.persistence_tag(), key.to_owned());
         let mut stale_cached_id: Option<String> = None;
         let target_id = if Self::validate_id(key).is_ok()
             && (self.meta_path(key).is_file() || self.wav_path(key).is_file())
+            && owner.owns(&self.owner_of(key))
         {
             key.to_owned()
         } else {
             let cached = {
                 let index = self.name_index.lock().unwrap_or_else(|e| e.into_inner());
-                index.name_to_id.get(key).cloned()
+                index.name_to_id.get(&cache_key).cloned()
             };
             let matched = cached.as_deref().and_then(|id| {
+                if !owner.owns(&self.owner_of(id)) {
+                    return None;
+                }
                 self.read_metadata_by_id(id)
                     .ok()
                     .flatten()
@@ -418,13 +491,13 @@ impl VoiceStore {
             if matched.is_none() {
                 stale_cached_id = cached;
             }
-            match matched.or_else(|| self.find_id_by_name_on_disk(key)) {
+            match matched.or_else(|| self.find_id_by_name_on_disk_for_owner(owner, key)) {
                 Some(id) => id,
                 None => {
                     if let Some(stale) = stale_cached_id {
                         let mut index = self.name_index.lock().unwrap_or_else(|e| e.into_inner());
-                        if index.name_to_id.get(key).is_some_and(|cur| cur == &stale) {
-                            index.name_to_id.remove(key);
+                        if index.name_to_id.get(&cache_key).is_some_and(|cur| cur == &stale) {
+                            index.name_to_id.remove(&cache_key);
                         }
                     }
                     return Ok(None);
@@ -433,6 +506,7 @@ impl VoiceStore {
         };
         let meta_path = self.meta_path(&target_id);
         let wav_path = self.wav_path(&target_id);
+        let owner_path = self.owner_path(&target_id);
         if !meta_path.is_file() && !wav_path.is_file() {
             return Ok(None);
         }
@@ -443,6 +517,7 @@ impl VoiceStore {
         }
         remove_voice_file(&meta_path);
         remove_voice_file(&wav_path);
+        remove_voice_file(&owner_path);
         {
             let mut index = self.name_index.lock().unwrap_or_else(|e| e.into_inner());
             index.generation = index.generation.wrapping_add(1);
@@ -791,6 +866,7 @@ fn decode_and_prepare_reference_audio(
 async fn resolve_stored_voice(
     state: &HttpState,
     speech: Option<&SpeechCapabilities>,
+    owner: &crate::security::CallerOwner,
     id: &str,
     not_found_prefix: &str,
 ) -> Result<(VoiceRecord, PreparedAudioInput)> {
@@ -808,8 +884,9 @@ async fn resolve_stored_voice(
     })?;
     let id_owned = id.to_owned();
     let label = not_found_prefix.to_owned();
+    let owner = owner.clone();
     tokio::task::spawn_blocking(move || {
-        let Some((record, raw_audio)) = store.resolve(&id_owned)? else {
+        let Some((record, raw_audio)) = store.resolve_for_owner(&owner, &id_owned)? else {
             return Err(Error::admission(
                 AdmissionError::Invalid,
                 format!("{label} {id_owned:?} not found"),
@@ -855,13 +932,25 @@ fn error_response(error: &Error) -> Response {
 }
 
 /// `GET /v1/audio/voices`
-pub(super) async fn list_voices(State(state): State<Arc<HttpState>>) -> Response {
+pub(super) async fn list_voices(
+    State(state): State<Arc<HttpState>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
     if let Err(error) = require_audio_speech(&state) {
         return error_response(&error);
     }
+    let caller = crate::security::CallerOwner::from_headers(&headers, state.owner_header.as_ref());
     let speech = state.capabilities.speech.as_ref();
     let uploaded = match state.voice_store.clone() {
-        Some(store) => match tokio::task::spawn_blocking(move || store.list()).await {
+        Some(store) => match tokio::task::spawn_blocking(move || {
+            store
+                .list()
+                .into_iter()
+                .filter(|record| caller.owns(&store.owner_of(&record.id)))
+                .collect::<Vec<_>>()
+        })
+        .await
+        {
             Ok(list) => list,
             Err(e) => return error_response(&Error::from(format!("voice list task failed: {e}"))),
         },
@@ -882,11 +971,13 @@ pub(super) async fn list_voices(State(state): State<Arc<HttpState>>) -> Response
 /// `POST /v1/audio/voices`
 pub(super) async fn create_voice(
     State(state): State<Arc<HttpState>>,
+    headers: axum::http::HeaderMap,
     mut multipart: Multipart,
 ) -> Response {
     if let Err(error) = require_audio_speech(&state) {
         return error_response(&error);
     }
+    let caller = crate::security::CallerOwner::from_headers(&headers, state.owner_header.as_ref());
     let Some(speech) = state
         .capabilities
         .speech
@@ -910,31 +1001,55 @@ pub(super) async fn create_voice(
     let mut audio_bytes: Option<Vec<u8>> = None;
     let mut ref_text: Option<String> = None;
     let mut total_bytes: usize = 0;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
 
     loop {
-        let field = match multipart.next_field().await {
-            Ok(Some(field)) => field,
-            Ok(None) => break,
-            Err(e) => {
+        let field = match tokio::time::timeout_at(deadline, multipart.next_field()).await {
+            Ok(Ok(Some(field))) => field,
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => {
                 return error_response(&Error::admission(
                     AdmissionError::Invalid,
                     format!("invalid multipart form data: {e}"),
                 ));
             }
+            Err(_) => {
+                return super::http::error(
+                    Protocol::Chat,
+                    StatusCode::REQUEST_TIMEOUT,
+                    "multipart voice upload timed out",
+                );
+            }
         };
+        // Reject duplicate Content-Disposition or Content-Type headers per part (Item 26).
+        if field.headers().get_all(axum::http::header::CONTENT_DISPOSITION).iter().count() > 1
+            || field.headers().get_all(axum::http::header::CONTENT_TYPE).iter().count() > 1
+        {
+            return error_response(&Error::admission(
+                AdmissionError::Invalid,
+                "multipart part contains duplicate Content-Disposition or Content-Type headers",
+            ));
+        }
         let Some(field_name) = field.name().map(str::to_owned) else {
             return error_response(&Error::admission(
                 AdmissionError::Invalid,
                 "multipart field is missing a name",
             ));
         };
-        let bytes = match field.bytes().await {
-            Ok(bytes) => bytes,
-            Err(e) => {
+        let bytes = match tokio::time::timeout_at(deadline, field.bytes()).await {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(e)) => {
                 return error_response(&Error::admission(
                     AdmissionError::Invalid,
                     format!("failed reading multipart field {field_name:?}: {e}"),
                 ));
+            }
+            Err(_) => {
+                return super::http::error(
+                    Protocol::Chat,
+                    StatusCode::REQUEST_TIMEOUT,
+                    "multipart voice upload timed out",
+                );
             }
         };
         total_bytes = total_bytes.saturating_add(bytes.len());
@@ -1017,9 +1132,19 @@ pub(super) async fn create_voice(
         ));
     }
 
+    // Acquire control concurrency slot AFTER reading the multipart upload (Item 7 / P2-1).
+    let Ok(_control_permit) = state.control_slots.clone().try_acquire_owned() else {
+        return super::http::error(
+            Protocol::Chat,
+            StatusCode::TOO_MANY_REQUESTS,
+            "control route concurrency limit reached",
+        );
+    };
+
     let inserted = tokio::task::spawn_blocking(move || {
         let prepared = decode_and_prepare_reference_audio(&speech, &wav_bytes)?;
-        store.insert(name, ref_text, &prepared)
+        let record = store.insert_for_owner(&caller, name, ref_text, &prepared)?;
+        Ok::<VoiceRecord, Error>(record)
     })
     .await;
     match inserted {
@@ -1032,6 +1157,7 @@ pub(super) async fn create_voice(
 /// `DELETE /v1/audio/voices/{voice_id}`
 pub(super) async fn delete_voice(
     State(state): State<Arc<HttpState>>,
+    headers: axum::http::HeaderMap,
     AxumPath(voice_id): AxumPath<String>,
 ) -> Response {
     if let Err(error) = require_audio_speech(&state) {
@@ -1043,8 +1169,10 @@ pub(super) async fn delete_voice(
             "custom voice storage is not configured",
         ));
     };
+    let caller = crate::security::CallerOwner::from_headers(&headers, state.owner_header.as_ref());
     let id_for_delete = voice_id.clone();
-    let deleted = tokio::task::spawn_blocking(move || store.delete(&id_for_delete)).await;
+    let deleted = tokio::task::spawn_blocking(move || store.delete_for_owner(&caller, &id_for_delete))
+        .await;
     match deleted {
         Ok(Ok(Some(deleted_id))) => (
             StatusCode::OK,
@@ -1071,22 +1199,39 @@ pub(super) async fn delete_voice(
     }
 }
 
-/// `POST /v1/audio/speech`
+    /// `POST /v1/audio/speech`
 pub(super) async fn create_speech(
     State(state): State<Arc<HttpState>>,
     Extension(model_catalog): Extension<Arc<super::models::ModelCatalog>>,
-    Extension(ingress): Extension<Arc<tokio::sync::OwnedSemaphorePermit>>,
     request: Request,
 ) -> Response {
+    // Reject unsupported models BEFORE reading the request body or acquiring an admission permit (N2).
+    if let Err(error) = require_audio_speech(&state) {
+        return error_response(&error);
+    }
     let cache_write_policy = super::http::parse_cache_control_write_policy(request.headers());
-    let body = match axum::body::to_bytes(request.into_body(), state.max_body_bytes).await {
+    let owner = crate::security::CallerOwner::from_headers(
+        request.headers(),
+        state.owner_header.as_ref(),
+    );
+    let body = match super::http::read_bounded_body(
+        request.into_body(),
+        state.max_body_bytes,
+        Duration::from_secs(30),
+    )
+    .await
+    {
         Ok(bytes) => bytes,
-        Err(e) => {
-            return error_response(
-                &Error::admission(AdmissionError::Invalid, format!("invalid request body: {e}")),
-            );
+        Err((status, message)) => {
+            return super::http::error(Protocol::Chat, status, message);
         }
     };
+    if let Err((status, message)) = crate::security::validate_json_safety(
+        &body,
+        crate::security::MAX_JSON_NESTING_DEPTH,
+    ) {
+        return super::http::error(Protocol::Chat, status, message);
+    }
     let req: SpeechRequest = match serde_json::from_slice(&body) {
         Ok(req) => req,
         Err(e) => {
@@ -1094,6 +1239,10 @@ pub(super) async fn create_speech(
                 &Error::admission(AdmissionError::Invalid, format!("invalid JSON: {e}")),
             );
         }
+    };
+    let ingress = match super::admit_generation_with_wake(&state).await {
+        Ok(permit) => permit,
+        Err((status, message)) => return super::http::error(Protocol::Chat, status, message),
     };
     let mut client_core_parameters = req.core_parameters.clone().unwrap_or_default();
     let speed_is_core_parameter = state
@@ -1124,10 +1273,12 @@ pub(super) async fn create_speech(
             return (status, Json(err_body)).into_response();
         }
     };
+    let _activity_guard = super::ActivityTouchGuard(state.clone());
     match handle_speech(
         state,
         &model_catalog,
         ingress,
+        owner,
         req,
         cache_write_policy,
         locked_core_parameters,
@@ -1160,6 +1311,7 @@ async fn handle_speech(
     state: Arc<HttpState>,
     model_catalog: &super::models::ModelCatalog,
     ingress: Arc<tokio::sync::OwnedSemaphorePermit>,
+    owner: crate::security::CallerOwner,
     req: SpeechRequest,
     cache_write_policy: crate::cache::PrefixCacheWritePolicy,
     locked_core_parameters: Option<CoreParameters>,
@@ -1244,7 +1396,8 @@ async fn handle_speech(
                 "cannot specify both a registered voice and inline ref_audio",
             ));
         }
-        let (record, audio) = resolve_stored_voice(&state, speech, &voice_key, label).await?;
+        let (record, audio) =
+            resolve_stored_voice(&state, speech, &owner, &voice_key, label).await?;
         audio_reference = Some(audio);
         if resolved_ref_text.is_none() {
             resolved_ref_text = record.ref_text;
@@ -1381,13 +1534,11 @@ async fn handle_speech(
         (None, None) => None,
     };
     let encode = |text: &str| {
-        state.frontend.tokenizer().encode(text, true).map_err(|e| {
+        state.frontend.encode(text, true).map_err(|e| {
             Error::admission(AdmissionError::Invalid, format!("tokenization failed: {e}"))
         })
     };
-    let tokens = encode(conditioned.as_deref().unwrap_or(&req.input))?
-        .get_ids()
-        .to_vec();
+    let tokens = encode(conditioned.as_deref().unwrap_or(&req.input))?;
     if tokens.is_empty() {
         return Err(Error::admission(
             AdmissionError::Invalid,
@@ -1443,7 +1594,7 @@ async fn handle_speech(
         grammar: None,
         tml_guard: None,
         ignore_eos: false,
-        cache_salt: None,
+        cache_salt: crate::security::combine_owner_cache_salt(owner.cache_salt_bytes(), None),
         cache_write_policy,
         logprobs: false,
         logprob_token_ids: Vec::new(),
@@ -1821,6 +1972,41 @@ mod tests {
         );
         assert!(store.delete(&record.id).unwrap().is_none());
         assert!(store.list().is_empty());
+
+        // P0-4: Multi-owner isolation — distinct owners can use the same voice name,
+        // get 128-bit random IDs, and cannot resolve or delete each other's voices.
+        let header_name = axum::http::header::HeaderName::from_static("x-flare-owner");
+        let mut h_alice = HeaderMap::new();
+        h_alice.insert(header_name.clone(), "alice".parse().unwrap());
+        let mut h_bob = HeaderMap::new();
+        h_bob.insert(header_name.clone(), "bob".parse().unwrap());
+        let alice = crate::security::CallerOwner::from_headers(&h_alice, Some(&header_name));
+        let bob = crate::security::CallerOwner::from_headers(&h_bob, Some(&header_name));
+
+        let alice_rec = store
+            .insert_for_owner(&alice, "narrator".to_owned(), None, &audio)
+            .unwrap();
+        assert_eq!(alice_rec.id.len(), "voice_".len() + 32);
+        let bob_rec = store
+            .insert_for_owner(&bob, "narrator".to_owned(), None, &audio)
+            .unwrap();
+        assert_ne!(alice_rec.id, bob_rec.id);
+        assert_eq!(
+            store.resolve_for_owner(&alice, "narrator").unwrap().unwrap().0.id,
+            alice_rec.id
+        );
+        assert_eq!(
+            store.resolve_for_owner(&bob, "narrator").unwrap().unwrap().0.id,
+            bob_rec.id
+        );
+        assert!(store.resolve_for_owner(&bob, &alice_rec.id).unwrap().is_none());
+        assert!(store.delete_for_owner(&bob, &alice_rec.id).unwrap().is_none());
+        assert!(store.resolve_for_owner(&alice, &alice_rec.id).unwrap().is_some());
+        assert_eq!(
+            store.delete_for_owner(&alice, &alice_rec.id).unwrap().as_deref(),
+            Some(alice_rec.id.as_str())
+        );
+        assert!(!store.owner_path(&alice_rec.id).exists());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2912,12 +3098,20 @@ mod tests {
                 images: None,
                 frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
                 ingress_slots: Arc::new(tokio::sync::Semaphore::new(ingress_capacity)),
+                control_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+                telemetry_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+                ws_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+                ws_local_cache_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 max_body_bytes,
                 frontend_capacity: 2,
                 ingress_capacity,
                 run: super::super::run_id(),
                 ids: AtomicU64::new(1),
                 api_key: None,
+                admin_api_key: None,
+                allow_unauthenticated_admin: false,
+                owner_header: None,
+                enable_grpc_continuations: false,
                 videos: None,
                 voice_store: Some(store),
                 responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -3856,7 +4050,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .name_to_id
-                .get("narrator")
+                .get(&(None, "narrator".to_owned()))
                 .map(String::as_str),
             Some(r1.id.as_str())
         );
@@ -3869,7 +4063,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .name_to_id
-                .get("narrator")
+                .get(&(None, "narrator".to_owned()))
                 .map(String::as_str),
             Some(r1.id.as_str())
         );
@@ -3885,7 +4079,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .name_to_id
-                .contains_key("narrator"),
+                .contains_key(&(None, "narrator".to_owned())),
             "delete by ID must evict the cached name mapping"
         );
         let r2 = store_a.insert("narrator".into(), None, &audio_v2).unwrap();
@@ -3899,7 +4093,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .name_to_id
-                .get("narrator")
+                .get(&(None, "narrator".to_owned()))
                 .map(String::as_str),
             Some(r2.id.as_str())
         );
@@ -3942,7 +4136,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .name_to_id
-                .contains_key("narrator")
+                .contains_key(&(None, "narrator".to_owned()))
         );
 
         let _ = fs::remove_dir_all(&dir);

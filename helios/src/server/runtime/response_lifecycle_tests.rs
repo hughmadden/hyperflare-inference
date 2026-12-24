@@ -342,7 +342,6 @@ async fn terminal_stream_frames_retain_http_admission_after_native_retirement() 
         for drop_terminal in [false, true] {
             let (sender, receiver) = mpsc::sync_channel(4);
             let state = http_state(sender, None);
-            let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
             let mut body = json!({"model":"qwen-worker-phases", "stream":true,
             "messages":[{"role":"user", "content":"a"}], "max_tokens":2});
             if path == "/v1/completions" {
@@ -360,7 +359,6 @@ async fn terminal_stream_frames_retain_http_admission_after_native_retirement() 
                 .unwrap();
             let response = super::super::super::http::generate(
                 State(state.clone()),
-                Extension(ingress),
                 request,
             )
             .await;

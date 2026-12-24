@@ -229,6 +229,12 @@ impl GrammarCompiler {
             ));
         }
         validate_schema_nodes(schema, "$", 0, &mut 0)?;
+        crate::security::validate_schema_refs_and_patterns(
+            schema,
+            crate::security::MAX_SCHEMA_REF_HOPS,
+            crate::security::MAX_SCHEMA_PATTERN_BYTES,
+        )
+        .map_err(|msg| Error::admission(AdmissionError::Grammar, msg))?;
         self.compile_envelope(schema::grammar(schema.clone()), envelope)
     }
 
@@ -1134,11 +1140,25 @@ fn validate_schema_nodes(
             "$ref" => {
                 if !value
                     .as_str()
-                    .is_some_and(|reference| reference.starts_with('#'))
+                    .is_some_and(|reference| reference == "#" || reference.starts_with("#/"))
                 {
                     return Err(Error::admission(
                         AdmissionError::Grammar,
-                        format!("schema {child} must reference the same document"),
+                        format!("schema {child} must be a local JSON pointer starting with '#/' or '#'"),
+                    ));
+                }
+            }
+            "$anchor" => {
+                return Err(Error::admission(
+                    AdmissionError::Grammar,
+                    format!("schema {child} is not supported"),
+                ));
+            }
+            "$id" | "id" => {
+                if depth > 0 {
+                    return Err(Error::admission(
+                        AdmissionError::Grammar,
+                        format!("nested schema {child} is not supported"),
                     ));
                 }
             }
@@ -1173,7 +1193,7 @@ fn validate_schema_nodes(
             "items" | "additionalItems" | "additionalProperties" => {
                 validate_schema_nodes(value, &child, depth + 1, nodes)?;
             }
-            "$anchor" | "$schema" | "$id" | "id" | "$comment" | "title" | "description"
+            "$schema" | "$comment" | "title" | "description"
             | "default" | "readOnly" | "writeOnly" | "examples" | "contentMediaType"
             | "contentEncoding" | "const" | "enum" | "type" | "minItems" | "maxItems"
             | "required" | "minProperties" | "maxProperties" | "minLength" | "maxLength"

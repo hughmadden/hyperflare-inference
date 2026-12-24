@@ -31,6 +31,7 @@ mod replay;
 #[cfg(feature = "runtime-core")]
 pub mod runtime_core;
 pub mod scheduler;
+pub mod security;
 #[cfg(feature = "server")]
 pub mod server;
 pub mod startup;

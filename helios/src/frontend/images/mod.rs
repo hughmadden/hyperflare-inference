@@ -504,11 +504,29 @@ impl ImageProcessor {
 
     /// Encoded source lookup is separate from semantic prefix identity.
     pub fn source_identity(&self, encoding: ImageEncoding, bytes: &[u8]) -> [u8; 32] {
+        self.source_identity_with_salt(encoding, bytes, None)
+    }
+
+    /// Encoded source lookup salted by caller owner so distinct owners do not
+    /// share cached image descriptors or cache-hit side channels (Item 2).
+    pub fn source_identity_with_salt(
+        &self,
+        encoding: ImageEncoding,
+        bytes: &[u8],
+        owner_salt: Option<&[u8]>,
+    ) -> [u8; 32] {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
         hash.update(b"flare-encoded-image-v1\0");
         hash.update([match encoding { ImageEncoding::Png => 0, ImageEncoding::Jpeg => 1, ImageEncoding::Webp => 2, ImageEncoding::Gif => 3 }]);
         hash.update(self.identity_domain);
+        if let Some(salt) = owner_salt {
+            hash.update([1u8]);
+            hash.update((salt.len() as u64).to_le_bytes());
+            hash.update(salt);
+        } else {
+            hash.update([0u8]);
+        }
         hash.update(bytes);
         hash.finalize().into()
     }
@@ -685,6 +703,8 @@ impl ImageProcessor {
             ))));
         }
         let mut decoder = png::Decoder::new(Cursor::new(bytes));
+        decoder.set_ignore_iccp_chunk(true);
+        decoder.set_ignore_text_chunk(true);
         decoder.set_transformations(png::Transformations::EXPAND);
         decoder.set_limits(png::Limits {
             bytes: self.limits.max_input_pixels.saturating_mul(8),
@@ -700,6 +720,20 @@ impl ImageProcessor {
         if info.animation_control.is_some() {
             return Err(Error::frontend(FrontendError::ImageDecode(Failure::new(
                 "animated PNG is not supported",
+            ))));
+        }
+        // Guard against `png 0.18.1` panic on short/non-multiple-of-3 PLTE under EXPAND (Item 19),
+        // checked after `read_info()` so malformed PNG inputs retain their `png::DecodingError` cause.
+        if let Some(palette) = info.palette.as_deref()
+            && (palette.is_empty() || palette.len() % 3 != 0 || palette.len() > 768)
+        {
+            return Err(Error::frontend(FrontendError::ImageDecode(Failure::new(
+                "invalid PNG PLTE chunk length",
+            ))));
+        }
+        if info.color_type == png::ColorType::Indexed && info.palette.is_none() {
+            return Err(Error::frontend(FrontendError::ImageDecode(Failure::new(
+                "indexed PNG is missing PLTE chunk",
             ))));
         }
         let source_gray = info.color_type == png::ColorType::Grayscale;
@@ -892,6 +926,9 @@ impl ImageProcessor {
                 "encoded image exceeds the configured byte limit",
             ))));
         }
+        crate::security::validate_webp_header(bytes, self.limits.max_input_pixels).map_err(
+            |msg| Error::frontend(FrontendError::ImageDecode(Failure::new(msg))),
+        )?;
         let error = |e| {
             Error::frontend(FrontendError::ImageDecode(Failure::caused_by(
                 format!("invalid WebP: {e}"),
@@ -935,6 +972,7 @@ impl ImageProcessor {
                     | Profile::MaxSidePatchMerge(_)
             )
             .then(|| decoded.chunks_exact(4).map(|pixel| pixel[3]).collect());
+            drop(decoded);
             (rgb, alpha)
         } else {
             (decoded, None)
@@ -942,6 +980,26 @@ impl ImageProcessor {
         let mut image = RgbImage::new(width as usize, height as usize, rgb)?;
         image.alpha = alpha;
         Ok(orientation::orient(image, orientation))
+    }
+
+    /// Fast header-only dimension inspection without decoding pixels (Item 10).
+    pub fn peek_dimensions(&self, encoding: ImageEncoding, bytes: &[u8]) -> Result<(usize, usize)> {
+        if bytes.len() > self.limits.max_encoded_bytes {
+            return Err(Error::frontend(FrontendError::Input(Failure::new(
+                "encoded image exceeds the configured byte limit",
+            ))));
+        }
+        let (w, h) = match encoding {
+            ImageEncoding::Png => crate::security::validate_png_header_and_palette(bytes),
+            ImageEncoding::Jpeg => crate::security::peek_jpeg_dimensions(bytes),
+            ImageEncoding::Webp => {
+                crate::security::validate_webp_header(bytes, self.limits.max_input_pixels)
+            }
+            ImageEncoding::Gif => crate::security::peek_gif_dimensions(bytes),
+        }
+        .map_err(|msg| Error::frontend(FrontendError::ImageDecode(Failure::new(msg))))?;
+        self.check_input_extent(w as usize, h as usize)?;
+        Ok((w as usize, h as usize))
     }
 
     /// Decodes the first frame of a non-animated GIF as Pillow's RGB and RGBA conversions do.
@@ -1263,6 +1321,47 @@ mod tests {
         assert!(RgbImage::new(0, 1, vec![]).is_err());
         assert!(RgbImage::new(2, 2, vec![0; 11]).is_err());
         assert!(RgbImage::new(usize::MAX, 2, vec![]).is_err());
+    }
+
+    #[test]
+    fn short_png_palette_returns_error_without_panic() {
+        // Item 19 + P0-3: A valid-CRC indexed PNG whose PLTE chunk length is 4 (not a multiple
+        // of 3) passes `png::Decoder::read_info()` in png 0.18.1 and previously panicked in
+        // `create_rgba_palette` during `next_frame()`. Must return `Err(ImageDecode)`.
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc: u32 = 0xffff_ffff;
+            for &b in bytes {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                }
+            }
+            !crc
+        }
+        fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(data);
+            let mut body = Vec::with_capacity(4 + data.len());
+            body.extend_from_slice(tag);
+            body.extend_from_slice(data);
+            out.extend_from_slice(&crc32(&body).to_be_bytes());
+        }
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        // 1x1 8-bit indexed PNG (color_type=3)
+        push_chunk(&mut png, b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 3, 0, 0, 0]);
+        // 4-byte PLTE (accepted by png 0.18.1 `3..=768` check, panics under EXPAND)
+        push_chunk(&mut png, b"PLTE", &[0xff, 0x00, 0x00, 0x00]);
+        // Valid zlib-compressed 1x1 scanline `[0, 0]` (filter=0, index=0)
+        push_chunk(&mut png, b"IDAT", &[0x78, 0x9c, 0x63, 0x60, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01]);
+        push_chunk(&mut png, b"IEND", &[]);
+
+        let processor = processor(ImageLimits::default());
+        let err = processor
+            .decode_png(&png)
+            .expect_err("4-byte PLTE indexed PNG must return error instead of panicking");
+        assert!(matches!(err, Error::Frontend(FrontendError::ImageDecode(_))));
     }
 
     #[test]

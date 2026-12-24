@@ -10,6 +10,7 @@
 use super::{
     HttpState, admit_generation_with_wake, http, protocol::Protocol, responses::CachedResponse,
 };
+use crate::security::CallerOwner;
 use axum::{
     extract::{
         State,
@@ -22,13 +23,58 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::{
     sync::{Arc, atomic::Ordering},
-    time::Instant,
+    time::{Duration, Instant},
 };
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, watch};
 
 /// Maximum memory retained in a single WebSocket connection's 1-entry cache for
 /// `store: false` responses.
 const WEBSOCKET_LOCAL_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Global cap across all active WebSocket connections' `store: false` local caches (256 MiB).
+const WEBSOCKET_GLOBAL_LOCAL_CACHE_BYTES: usize = 256 * 1024 * 1024;
+/// Bound per-frame and per-message tungstenite allocations (Item 9).
+const WEBSOCKET_MAX_FRAME_BYTES: usize = 1024 * 1024;
+const WEBSOCKET_MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+const WEBSOCKET_READ_BUFFER_BYTES: usize = 8 * 1024;
+/// Close idle WebSocket connections after 60 s ping / 30 s pong.
+const WEBSOCKET_IDLE_PING_TIMEOUT: Duration = Duration::from_secs(60);
+const WEBSOCKET_PONG_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct LocalCacheReservation {
+    global: Arc<std::sync::atomic::AtomicUsize>,
+    bytes: usize,
+    entry: Arc<CachedResponse>,
+}
+
+impl Drop for LocalCacheReservation {
+    fn drop(&mut self) {
+        self.global.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+impl LocalCacheReservation {
+    fn try_new(
+        global: Arc<std::sync::atomic::AtomicUsize>,
+        entry: Arc<CachedResponse>,
+        local_max_bytes: usize,
+    ) -> Option<Self> {
+        let bytes = entry.estimated_bytes;
+        if bytes > local_max_bytes {
+            return None;
+        }
+        let mut cur = global.load(Ordering::Acquire);
+        loop {
+            let next = cur.checked_add(bytes)?;
+            if next > WEBSOCKET_GLOBAL_LOCAL_CACHE_BYTES {
+                return None;
+            }
+            match global.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Self { global, bytes, entry }),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
 
 pub(super) fn non_websocket_error() -> Response {
     http::error(
@@ -56,6 +102,7 @@ pub(super) async fn responses_websocket_with_cache_limit(
         return non_websocket_error();
     };
     let cache_write_policy = http::parse_cache_control_write_policy(&headers);
+    let owner = CallerOwner::from_headers(&headers, state.owner_header.as_ref());
     if let Err(failure) = state.text_runtime() {
         let (status, body) = http::failure_body(&state, Protocol::Responses, failure);
         return (status, axum::Json(body)).into_response();
@@ -67,10 +114,21 @@ pub(super) async fn responses_websocket_with_cache_limit(
             "prepared model runtime is unavailable",
         );
     }
-    let limit = state.max_body_bytes;
-    ws.max_message_size(limit)
-        .max_frame_size(limit)
-        .on_upgrade(move |socket| serve_socket(state, socket, local_max_bytes, cache_write_policy))
+    let Ok(ws_permit) = state.ws_slots.clone().try_acquire_owned() else {
+        return http::error(
+            Protocol::Responses,
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many active WebSocket connections",
+        );
+    };
+    let msg_limit = state.max_body_bytes.min(WEBSOCKET_MAX_MESSAGE_BYTES);
+    let frame_limit = msg_limit.min(WEBSOCKET_MAX_FRAME_BYTES);
+    ws.max_message_size(msg_limit)
+        .max_frame_size(frame_limit)
+        .read_buffer_size(WEBSOCKET_READ_BUFFER_BYTES)
+        .on_upgrade(move |socket| {
+            serve_socket(state, socket, ws_permit, local_max_bytes, cache_write_policy, owner)
+        })
 }
 
 fn ws_error_event(status: StatusCode, mut body: Value) -> Value {
@@ -93,26 +151,46 @@ async fn send_ws_error(socket: &mut WebSocket, status: StatusCode, body: Value) 
 async fn serve_socket(
     state: Arc<HttpState>,
     mut socket: WebSocket,
+    _ws_permit: OwnedSemaphorePermit,
     local_max_bytes: usize,
     cache_write_policy: crate::cache::PrefixCacheWritePolicy,
+    owner: CallerOwner,
 ) {
     let mut shutdown = state.shutdown_tx.subscribe();
-    let mut local_cache: Option<Arc<CachedResponse>> = None;
+    let mut local_cache: Option<LocalCacheReservation> = None;
+    let mut awaiting_pong = false;
     loop {
         if *shutdown.borrow() {
             let _ = socket.send(Message::Close(None)).await;
             break;
         }
+        let idle_wait = if awaiting_pong {
+            WEBSOCKET_PONG_TIMEOUT
+        } else {
+            WEBSOCKET_IDLE_PING_TIMEOUT
+        };
         let next = tokio::select! {
             _ = shutdown.changed() => {
                 let _ = socket.send(Message::Close(None)).await;
                 break;
+            }
+            _ = tokio::time::sleep(idle_wait) => {
+                if awaiting_pong {
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
+                if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+                awaiting_pong = true;
+                continue;
             }
             message = socket.recv() => message,
         };
         let Some(Ok(message)) = next else {
             break;
         };
+        awaiting_pong = false;
         match message {
             Message::Text(text) => {
                 if !handle_text_frame(
@@ -122,6 +200,7 @@ async fn serve_socket(
                     &mut local_cache,
                     local_max_bytes,
                     cache_write_policy,
+                    &owner,
                     text.into(),
                 )
                 .await
@@ -158,20 +237,46 @@ async fn handle_text_frame(
     state: &Arc<HttpState>,
     socket: &mut WebSocket,
     shutdown: &mut watch::Receiver<bool>,
-    local_cache: &mut Option<Arc<CachedResponse>>,
+    local_cache: &mut Option<LocalCacheReservation>,
     local_max_bytes: usize,
     cache_write_policy: crate::cache::PrefixCacheWritePolicy,
+    owner: &CallerOwner,
     raw_bytes: axum::body::Bytes,
 ) -> bool {
-    let parsed: Value = match serde_json::from_slice(&raw_bytes) {
-        Ok(value) => value,
+    // Admit BEFORE parsing the JSON frame and parse off the HTTP runtime threads (Item 8).
+    let ingress = match admit_generation_with_wake(state).await {
+        Ok(permit) => permit,
+        Err((status, message)) => {
+            return send_ws_error(socket, status, Protocol::Responses.error(status, message)).await;
+        }
+    };
+    let parse_bytes = raw_bytes.clone();
+    let parsed_result = tokio::task::spawn_blocking(move || {
+        crate::security::validate_json_safety(
+            &parse_bytes,
+            crate::security::MAX_JSON_NESTING_DEPTH,
+        )?;
+        let parsed: Value = serde_json::from_slice(&parse_bytes).map_err(|error| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("invalid JSON WebSocket frame: {error}"),
+            )
+        })?;
+        Ok::<Value, (StatusCode, String)>(parsed)
+    })
+    .await;
+    let parsed = match parsed_result {
+        Ok(Ok(value)) => value,
+        Ok(Err((status, message))) => {
+            return send_ws_error(socket, status, Protocol::Responses.error(status, message)).await;
+        }
         Err(error) => {
             return send_ws_error(
                 socket,
-                StatusCode::BAD_REQUEST,
+                StatusCode::INTERNAL_SERVER_ERROR,
                 Protocol::Responses.error(
-                    StatusCode::BAD_REQUEST,
-                    format!("invalid JSON WebSocket frame: {error}"),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("WebSocket JSON parse task failed: {error}"),
                 ),
             )
             .await;
@@ -224,12 +329,6 @@ async fn handle_text_frame(
         )
         .await;
     }
-    let ingress = match admit_generation_with_wake(state).await {
-        Ok(permit) => permit,
-        Err((status, message)) => {
-            return send_ws_error(socket, status, Protocol::Responses.error(status, message)).await;
-        }
-    };
     struct TouchActivityOnDrop<'a>(&'a HttpState);
     impl Drop for TouchActivityOnDrop<'_> {
         fn drop(&mut self) {
@@ -252,8 +351,9 @@ async fn handle_text_frame(
             bytes: raw_bytes,
             encoding: "identity".into(),
             cache_write_policy,
+            owner: owner.clone(),
             ingress,
-            ws_local_cache: local_cache.clone(),
+            ws_local_cache: local_cache.as_ref().map(|r| r.entry.clone()),
             admitted_at,
             ingress_ns,
         },
@@ -317,12 +417,15 @@ async fn handle_text_frame(
                                 // `store: true` entries belong exclusively to `state.responses` so
                                 // deletion, expiration, and eviction invalidate chaining on this
                                 // socket; clear any prior connection-local `store: false` entry.
-                                if cached.response.is_none()
-                                    && cached.estimated_bytes <= local_max_bytes
-                                {
-                                    *local_cache = Some(cached);
-                                } else {
-                                    *local_cache = None;
+                                // Drop any prior reservation before reserving the replacement so
+                                // global memory accounting stays exact.
+                                *local_cache = None;
+                                if cached.response.is_none() {
+                                    *local_cache = LocalCacheReservation::try_new(
+                                        state.ws_local_cache_bytes.clone(),
+                                        cached,
+                                        local_max_bytes,
+                                    );
                                 }
                             }
                             while !matches!(
@@ -374,10 +477,12 @@ async fn handle_text_frame(
                         }
                     }
                     Some(Ok(Message::Text(mid_text))) => {
-                        let is_cancel = serde_json::from_str::<Value>(mid_text.as_str())
-                            .ok()
-                            .and_then(|v| v.get("type").and_then(Value::as_str).map(|t| t == "response.cancel"))
-                            .unwrap_or(false);
+                        let is_cancel = mid_text.len() <= 4096
+                            && crate::security::validate_json_safety(mid_text.as_bytes(), 8).is_ok()
+                            && serde_json::from_str::<Value>(mid_text.as_str())
+                                .ok()
+                                .and_then(|v| v.get("type").and_then(Value::as_str).map(|t| t == "response.cancel"))
+                                .unwrap_or(false);
                         if is_cancel {
                             drop(delivery);
                             let cancelled = json!({

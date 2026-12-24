@@ -188,10 +188,90 @@ fn store_path(given: Option<&Path>) -> Result<PathBuf> {
     }
 }
 fn load_store(path: &Path) -> Result<Store> {
-    let bytes = match fs::read_to_string(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Store::default()),
-        Err(error) => return Err(error.into()),
+    let bytes = {
+        #[cfg(unix)]
+        {
+            use std::io::Read;
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+                && let Ok(pmeta) = fs::metadata(parent)
+            {
+                let pmode = pmeta.mode();
+                if (pmode & 0o002) != 0 && (pmode & 0o1000) == 0 {
+                    return Err(format!(
+                        "trust store parent directory {} must not be world-writable without sticky bit (mode {:04o})",
+                        parent.display(),
+                        pmode & 0o7777
+                    )
+                    .into());
+                }
+            }
+            let mut file = match fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Store::default()),
+                Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+                    return Err(format!(
+                        "trust store {} must be a regular file, not a symlink",
+                        path.display()
+                    )
+                    .into());
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let meta = file.metadata()?;
+            if !meta.file_type().is_file() {
+                return Err(format!(
+                    "trust store {} must be a regular file, not a directory or special file",
+                    path.display()
+                )
+                .into());
+            }
+            let mode = meta.mode();
+            if (mode & 0o002) != 0 {
+                return Err(format!(
+                    "trust store {} must not be world-writable (mode {:04o})",
+                    path.display(),
+                    mode & 0o7777
+                )
+                .into());
+            }
+            let owner = meta.uid();
+            let euid = unsafe { libc::geteuid() };
+            if owner != euid && owner != 0 {
+                return Err(format!(
+                    "trust store {} must be owned by current user ({euid}) or root (got uid {owner})",
+                    path.display()
+                )
+                .into());
+            }
+            let mut buf = String::new();
+            file.read_to_string(&mut buf)?;
+            buf
+        }
+        #[cfg(not(unix))]
+        {
+            let meta = match fs::symlink_metadata(path) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Store::default()),
+                Err(error) => return Err(error.into()),
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(format!(
+                    "trust store {} must be a regular file, not a symlink or directory",
+                    path.display()
+                )
+                .into());
+            }
+            match fs::read_to_string(path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Store::default()),
+                Err(error) => return Err(error.into()),
+            }
+        }
     };
     let store: Store = toml::from_str(&bytes)?;
     if store.imported.len() > 256 {
@@ -962,6 +1042,41 @@ mod tests {
             val_msg,
             "cannot resolve home directory for UID 65432: missing; specify --trust-store"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn item22_load_store_rejects_symlink_and_world_writable_files() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = std::env::temp_dir().join(format!(
+            "flare-trust-sec-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.toml");
+        fs::write(&real, "trusted = []\n").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(load_store(&real).is_ok());
+
+        // Symlink trust store must be rejected.
+        let link = dir.join("link.toml");
+        symlink(&real, &link).unwrap();
+        let err = load_store(&link).err().expect("symlink must be rejected").to_string();
+        assert!(err.contains("symlink"), "expected symlink error, got: {err}");
+
+        // World-writable trust store must be rejected.
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o666)).unwrap();
+        let err = load_store(&real).err().expect("world-writable must be rejected").to_string();
+        assert!(
+            err.contains("world-writable"),
+            "expected world-writable error, got: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 
