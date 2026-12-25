@@ -15,6 +15,7 @@ pub(crate) mod layouts;
 mod mimo;
 mod glm;
 mod area_budget;
+mod bailing;
 mod moonvit;
 mod orientation;
 mod conditioned;
@@ -318,6 +319,7 @@ pub enum ImageSettings {
     PaddedGrid {},
     AreaBudget(AreaBudgetImageSettings),
     MaxSidePatchMerge(MaxSidePatchMergeImageSettings),
+    Bailing(BailingImageSettings),
 }
 
 /// The text that stands for an image in a RADIO prompt.
@@ -346,6 +348,7 @@ impl ImageSettings {
             Self::PaddedGrid {} => ImagePreparationKind::PaddedGrid,
             Self::AreaBudget(_) => ImagePreparationKind::AreaBudget,
             Self::MaxSidePatchMerge(_) => ImagePreparationKind::MaxSidePatchMerge,
+            Self::Bailing(_) => ImagePreparationKind::Bailing,
         }
     }
 }
@@ -366,6 +369,18 @@ pub struct QwenImageSettings {
     pub position_side: usize,
     pub image_token_id: u32,
     pub video_token_id: u32,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BailingImageSettings {
+    pub min_pixels: usize,
+    pub max_pixels: usize,
+    pub position_side: usize,
+    pub image_token_id: u32,
+    pub video_token_id: u32,
+    pub image_mean: [f32; 3],
+    pub image_std: [f32; 3],
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -425,6 +440,7 @@ enum Profile {
     PaddedGrid,
     AreaBudget(area_budget::Processor),
     MaxSidePatchMerge(max_side_patch_merge::Processor),
+    Bailing(bailing::BailingProcessor),
 }
 
 impl ImageProcessor {
@@ -466,6 +482,9 @@ impl ImageProcessor {
             ImageSettings::PatchMerge(settings) => Profile::PatchMerge(patch_merge::Processor::load(settings, limits)?),
             ImageSettings::Qwen(settings) => {
                 Profile::Qwen(qwen::QwenProcessor::load(&settings, limits)?)
+            }
+            ImageSettings::Bailing(settings) => {
+                Profile::Bailing(bailing::BailingProcessor::load(&settings, limits)?)
             }
         };
         Ok(Self { limits, profile, identity_domain, counts: Default::default(), decoded_budget })
@@ -572,6 +591,7 @@ impl ImageProcessor {
             Profile::PaddedGrid => ImagePreparationKind::PaddedGrid,
             Profile::AreaBudget(_) => ImagePreparationKind::AreaBudget,
             Profile::MaxSidePatchMerge(_) => ImagePreparationKind::MaxSidePatchMerge,
+            Profile::Bailing(_) => ImagePreparationKind::Bailing,
         }
     }
 
@@ -595,6 +615,7 @@ impl ImageProcessor {
         }
         match &self.profile {
             Profile::Qwen(profile) => profile.patches.pixel_width(),
+            Profile::Bailing(profile) => profile.patches.pixel_width(),
             Profile::MiMo(profile) => profile.pixel_width(),
             Profile::PatchMerge(profile) => profile.patches.pixel_width(),
             Profile::AreaBudget(processor) => processor.patch_features(),
@@ -1138,11 +1159,13 @@ impl ImageProcessor {
             Profile::PaddedGrid => padded_grid::geometry(self.limits, width, height),
             Profile::AreaBudget(profile) => profile.geometry(width, height),
             Profile::MaxSidePatchMerge(profile) => profile.geometry(width, height),
+            Profile::Bailing(profile) => profile.patches.geometry(width, height),
         }
     }
     pub fn resized_rgb(&self, image: &RgbImage) -> Result<(ImageGeometry, Vec<u8>)> {
         match &self.profile {
             Profile::Qwen(profile) => profile.patches.resized_rgb(image),
+            Profile::Bailing(profile) => profile.patches.resized_rgb(image),
             Profile::MiMo(profile) => profile.resized_rgb(image),
             Profile::PatchMerge(profile) => profile.patches.resized_rgb(image),
             Profile::DeepSeek4 => deepseek4::resized_rgb(self.limits, image),
@@ -1175,6 +1198,7 @@ impl ImageProcessor {
             Profile::PaddedGrid => padded_grid::process(self.limits, images),
             Profile::AreaBudget(profile) => profile.process(images),
             Profile::MaxSidePatchMerge(profile) => profile.process(images),
+            Profile::Bailing(profile) => profile.process(images),
         }
     }
     pub fn expand_prompt(
@@ -1185,6 +1209,7 @@ impl ImageProcessor {
     ) -> Result<ImagePrompt> {
         match &self.profile {
             Profile::Qwen(profile) => profile.expand_prompt(frontend, prompt_token_ids, images),
+            Profile::Bailing(profile) => profile.expand_prompt(frontend, prompt_token_ids, images),
             Profile::PatchMerge(profile) => {
                 profile.envelope.expand(frontend, prompt_token_ids, images)
             }
@@ -1213,7 +1238,9 @@ pub(super) fn fixed_patch_features(
 ) -> Option<usize> {
     use crate::model::contract::ImagePreparationKind;
     match kind {
-        ImagePreparationKind::Qwen | ImagePreparationKind::Mimo => Some(1536),
+        ImagePreparationKind::Qwen
+        | ImagePreparationKind::Mimo
+        | ImagePreparationKind::Bailing => Some(1536),
         ImagePreparationKind::Deepseek
         | ImagePreparationKind::DeepseekRowMajor
         | ImagePreparationKind::Moonvit
@@ -1386,6 +1413,10 @@ mod tests {
         let settings = [
             ImageSettings::Qwen(QwenImageSettings { min_pixels: 65536, max_pixels: 16777216,
                 position_side: 48, image_token_id: 248056, video_token_id: 248057 }),
+            ImageSettings::Bailing(BailingImageSettings { min_pixels: 4096, max_pixels: 4_194_304,
+                position_side: 48, image_token_id: 157157, video_token_id: 156909,
+                image_mean: [0.48145466, 0.4578275, 0.40821073],
+                image_std: [0.26862954, 0.26130258, 0.27577711] }),
             ImageSettings::Mimo(MimoImageSettings { min_pixels: 65536, max_pixels: 16777216,
                 image_mean: [0.5; 3], image_std: [0.5; 3] }),
             ImageSettings::Deepseek4 {},

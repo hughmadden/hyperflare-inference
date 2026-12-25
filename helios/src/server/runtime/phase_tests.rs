@@ -5084,7 +5084,7 @@ fn exercise_text_preemption(
         &incoming.prompt.data,
     )
     .unwrap();
-    let metadata = crate::model::prompt_metadata(&mut incoming.prompt.data);
+    let metadata = crate::model::prompt_metadata(&fixture.config, &mut incoming.prompt.data);
     if let Some(positions) = metadata.positions {
         assert_eq!(positions.last(), Some(&[history_len as i64 - 1; 3]));
     }

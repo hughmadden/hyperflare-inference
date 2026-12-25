@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+pub(crate) mod bailing;
 pub(crate) mod deepseek;
 pub(crate) mod mimo;
 pub(crate) mod glm;

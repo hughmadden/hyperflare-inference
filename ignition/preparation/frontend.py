@@ -45,6 +45,7 @@ IMAGE_PROFILES = frozenset({
     "mimo",
     "area_budget",
     "max_side_patch_merge",
+    "bailing",
 })
 
 _EMPTY_IMAGE_PROFILES = frozenset({"padded_grid", "glm", "radio", "moonvit", "deepseek4"})
@@ -292,6 +293,41 @@ def _validate_image_payload(profile: str, payload: Mapping[str, Any]) -> dict[st
         if len(set(tokens.values())) != 3:
             raise ValueError("max_side_patch_merge image tokens must be distinct")
         result.update(tokens)
+        return result
+    if profile == "bailing":
+        expected_keys = {
+            "min_pixels",
+            "max_pixels",
+            "position_side",
+            "image_token_id",
+            "video_token_id",
+            "image_mean",
+            "image_std",
+        }
+        if set(payload) != expected_keys:
+            raise ValueError("unsupported bailing image payload fields")
+        min_pixels = _validate_positive_int(payload["min_pixels"], "resize area")
+        max_pixels = _validate_positive_int(payload["max_pixels"], "resize area")
+        if min_pixels > max_pixels:
+            raise ValueError("unsupported image processor resize area")
+        image_token_id = _validate_uint32(payload["image_token_id"], "image_token_id")
+        video_token_id = _validate_uint32(payload["video_token_id"], "video_token_id")
+        if image_token_id == video_token_id:
+            raise ValueError("bailing image_token_id and video_token_id must be distinct")
+        result = {
+            "min_pixels": min_pixels,
+            "max_pixels": max_pixels,
+            "position_side": _validate_positive_int(payload["position_side"], "position_side"),
+            "image_token_id": image_token_id,
+            "video_token_id": video_token_id,
+        }
+        for key in ("image_mean", "image_std"):
+            values = payload[key]
+            if (not isinstance(values, (list, tuple)) or len(values) != 3
+                    or any(type(v) not in (int, float) or not math.isfinite(v) for v in values)
+                    or (key == "image_std" and any(v <= 0 for v in values))):
+                raise ValueError(f"unsupported image processor {key}")
+            result[key] = [float(v) for v in values]
         return result
     raise ValueError("unsupported image preprocessing profile")
 

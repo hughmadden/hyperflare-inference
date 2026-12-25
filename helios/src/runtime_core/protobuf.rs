@@ -222,6 +222,12 @@ pub(super) fn frontend_settings_for(
                     "position_side": config.position_side, "image_token_id": config.image_token_id,
                     "video_token_id": config.video_token_id,
                 }}),
+                Profile::Bailing(config) => serde_json::json!({"bailing": {
+                    "min_pixels": config.min_pixels, "max_pixels": config.max_pixels,
+                    "position_side": config.position_side, "image_token_id": config.image_token_id,
+                    "video_token_id": config.video_token_id,
+                    "image_mean": config.image_mean, "image_std": config.image_std,
+                }}),
                 Profile::Mimo(config) => serde_json::json!({"mimo": {
                     "min_pixels": config.min_pixels, "max_pixels": config.max_pixels,
                     "image_mean": config.image_mean, "image_std": config.image_std,
@@ -1262,6 +1268,56 @@ mod tests {
             )
             .unwrap();
             assert_eq!(processor.geometry(672, 672).unwrap().tokens, 256);
+        }
+    }
+
+    #[test]
+    fn serialized_bailing_profile_selects_only_image_preparation() {
+        // Field 13 adds the Bailing profile without changing any preceding profile tag.
+        let encoded = wire::FrontendSettings {
+            tokenizer: Some(wire::TokenizerSettings::default()),
+            image: Some(wire::ImageSettings {
+                profile: Some(wire::image_settings::Profile::Bailing(
+                    wire::BailingImageSettings {
+                        min_pixels: 4096,
+                        max_pixels: 4_194_304,
+                        position_side: 48,
+                        image_token_id: 157157,
+                        video_token_id: 156909,
+                        image_mean: vec![0.48145466, 0.4578275, 0.40821073],
+                        image_std: vec![0.26862954, 0.26130258, 0.27577711],
+                    },
+                )),
+            }),
+            eos_token_ids: vec![156892, 156895],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let decoded = wire::FrontendSettings::decode(encoded.as_slice()).unwrap();
+        let json = frontend_settings(decoded).unwrap();
+        assert_eq!(json["image"]["bailing"]["min_pixels"], 4096);
+        assert_eq!(json["image"]["bailing"]["max_pixels"], 4_194_304);
+        assert_eq!(json["image"]["bailing"]["position_side"], 48);
+        assert_eq!(json["image"]["bailing"]["image_token_id"], 157157);
+        assert_eq!(json["image"]["bailing"]["video_token_id"], 156909);
+        assert_eq!(json["prompt_encoder"], 0);
+        #[cfg(feature = "server")]
+        {
+            let frontend: crate::frontend::FrontendSettings = serde_json::from_value(json).unwrap();
+            let settings = frontend.image.unwrap();
+            assert_eq!(
+                settings.preparation_kind(),
+                crate::model::contract::ImagePreparationKind::Bailing
+            );
+            let processor = crate::frontend::images::ImageProcessor::load(
+                settings,
+                crate::frontend::images::ImageLimits {
+                    patches_per_feature: 4,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(processor.geometry(96, 64).unwrap().tokens, 6);
         }
     }
 

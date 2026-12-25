@@ -616,6 +616,8 @@ pub(super) fn vision_json(
         match profile {
             Profile::Qwen(c) => json!({"profile": "qwen", "min_pixels": c.min_pixels, "max_pixels": c.max_pixels,
                 "position_side": c.position_side, "image_token_id": c.image_token_id, "video_token_id": c.video_token_id}),
+            Profile::Bailing(c) => json!({"profile": "bailing", "min_pixels": c.min_pixels, "max_pixels": c.max_pixels,
+                "position_side": c.position_side, "image_token_id": c.image_token_id, "video_token_id": c.video_token_id}),
             Profile::Mimo(c) => json!({"profile": "mimo", "min_pixels": c.min_pixels, "max_pixels": c.max_pixels}),
             Profile::DeepseekRowMajor(c) => json!({"profile": "deepseek_row_major", "min_pixels": c.min_pixels,
                 "max_tokens": c.max_tokens, "max_width_height_ratio": c.max_width_height_ratio}),

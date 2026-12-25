@@ -687,6 +687,7 @@ fn slice<'a>(
     let integer = |v: &Value<'_>, default| match v {
         Value::None => Ok(default),
         Value::Int(v) => Ok(*v),
+        Value::UInt(v) => i64::try_from(*v).map_err(|_| Error::new("slice index overflow")),
         _ => Err(Error::new("slice indices must be integers")),
     };
     let step = integer(&step, 1)?;
@@ -934,6 +935,7 @@ fn filter<'a>(
             | "sort"
             | "unique"
             | "list"
+            | "map"
             | "first"
             | "last"
             | "join"
@@ -1157,6 +1159,82 @@ fn filter_value<'a>(
             Ok(Value::annotated(text, notes))
         }
         "list" => Ok(Value::list(v.iter()?)),
+        "map" => {
+            let attr_kw = kw.iter().find(|(k, _)| *k == "attribute").map(|(_, v)| v);
+            if let Some(attr) = attr_kw {
+                if !args.is_empty() {
+                    return Err(Error::new(
+                        "map accepts either a filter name or attribute=, not both",
+                    ));
+                }
+                if kw
+                    .iter()
+                    .any(|(k, _)| !matches!(*k, "attribute" | "default"))
+                {
+                    return Err(Error::new(
+                        "map(attribute=...) accepts only attribute and default keyword arguments",
+                    ));
+                }
+                let default = kw.iter().find(|(k, _)| *k == "default").map(|(_, v)| v);
+                let items = v.iter()?;
+                let mut out = Vec::with_capacity(items.len());
+                if let Some(path) = attr.as_str() {
+                    if path.is_empty() {
+                        return Err(Error::new("map attribute must be nonempty"));
+                    }
+                    for item in items {
+                        let mut current = item;
+                        for segment in path.split('.') {
+                            if matches!(current, Value::Undefined) {
+                                break;
+                            }
+                            let next = current.attr(segment);
+                            current = if matches!(next, Value::Undefined) {
+                                if let Ok(index) = segment.parse::<i64>() {
+                                    current.index(&Value::Int(index))
+                                } else {
+                                    next
+                                }
+                            } else {
+                                next
+                            };
+                        }
+                        if matches!(current, Value::Undefined)
+                            && let Some(fallback) = default
+                        {
+                            out.push(fallback.clone());
+                        } else {
+                            out.push(current);
+                        }
+                    }
+                } else if let Some(index) = attr.integer() {
+                    for item in items {
+                        let current = item.index(&Value::Int(index));
+                        if matches!(current, Value::Undefined)
+                            && let Some(fallback) = default
+                        {
+                            out.push(fallback.clone());
+                        } else {
+                            out.push(current);
+                        }
+                    }
+                } else {
+                    return Err(Error::new("map attribute must be a string or integer"));
+                }
+                Ok(Value::list(out))
+            } else {
+                let filter_name = args
+                    .first()
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| Error::new("map requires a filter name or attribute"))?;
+                let items = v.iter()?;
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(filter(filter_name, item, &args[1..], kw, track_hints)?);
+                }
+                Ok(Value::list(out))
+            }
+        }
         "first" => Ok(v.index(&Value::Int(0))),
         "last" => Ok(v.index(&Value::Int(-1))),
         "int" => Ok(Value::Int(
@@ -1219,6 +1297,35 @@ fn method_value<'a>(
             _ => Err(Error::new(format!("unknown map method {name}"))),
         };
     }
+    if matches!(v, Value::Array(_) | Value::List(_)) {
+        if !kw.is_empty() {
+            return Err(Error::new(format!(
+                "sequence method {name} does not accept keyword arguments"
+            )));
+        }
+        let items = v.iter()?;
+        return match name {
+            "count" => {
+                if args.len() != 1 {
+                    return Err(Error::new("count requires one argument"));
+                }
+                let count = items.iter().filter(|item| item.equals(&args[0])).count();
+                Ok(Value::Int(count as i64))
+            }
+            "index" => {
+                if args.is_empty() || args.len() > 3 {
+                    return Err(Error::new("index requires one to three arguments"));
+                }
+                let (start, stop) = sequence_bounds(items.len(), args.get(1), args.get(2))?;
+                let found = items[start..stop]
+                    .iter()
+                    .position(|item| item.equals(&args[0]))
+                    .ok_or_else(|| Error::new("value is not in list"))?;
+                Ok(Value::Int((start + found) as i64))
+            }
+            _ => Err(Error::new(format!("unknown sequence method {name}"))),
+        };
+    }
     let text = v
         .as_str()
         .ok_or_else(|| Error::new(format!("unknown method {name}")))?;
@@ -1272,9 +1379,73 @@ fn method_value<'a>(
             Ok(Value::list(parts))
         }
         "replace" | "lower" | "upper" | "capitalize" => filter(name, v, args, kw, false),
+        "count" => {
+            if !kw.is_empty() || args.is_empty() || args.len() > 3 {
+                return Err(Error::new("count requires one to three positional arguments"));
+            }
+            let needle = argument(0)?;
+            let char_len = text.chars().count();
+            let (start, stop) = sequence_bounds(char_len, args.get(1), args.get(2))?;
+            let sub = char_slice(text, start, stop);
+            let count = if needle.is_empty() {
+                (stop - start) + 1
+            } else {
+                sub.matches(needle).count()
+            };
+            Ok(Value::Int(count as i64))
+        }
+        "index" => {
+            if !kw.is_empty() || args.is_empty() || args.len() > 3 {
+                return Err(Error::new("index requires one to three positional arguments"));
+            }
+            let needle = argument(0)?;
+            let char_len = text.chars().count();
+            let (start, stop) = sequence_bounds(char_len, args.get(1), args.get(2))?;
+            let sub = char_slice(text, start, stop);
+            let byte_pos = sub
+                .find(needle)
+                .ok_or_else(|| Error::new("substring not found"))?;
+            Ok(Value::Int((start + sub[..byte_pos].chars().count()) as i64))
+        }
         "format" => format_string(&v, text, args, kw),
         _ => Err(Error::new(format!("unknown string method {name}"))),
     }
+}
+
+fn sequence_bounds(
+    len: usize,
+    start: Option<&Value<'_>>,
+    stop: Option<&Value<'_>>,
+) -> Result<(usize, usize)> {
+    let n = len as i64;
+    let resolve = |arg: Option<&Value<'_>>, default: i64| -> Result<usize> {
+        let Some(val) = arg else {
+            return Ok(default as usize);
+        };
+        if matches!(val, Value::None) {
+            return Ok(default as usize);
+        }
+        let raw = val
+            .integer()
+            .ok_or_else(|| Error::new("slice indices must be integers"))?;
+        let adjusted = if raw < 0 { raw.saturating_add(n) } else { raw };
+        Ok(adjusted.clamp(0, n) as usize)
+    };
+    let start = resolve(start, 0)?;
+    let stop = resolve(stop, n)?.max(start);
+    Ok((start, stop))
+}
+
+fn char_slice(text: &str, start: usize, stop: usize) -> &str {
+    let byte_start = text
+        .char_indices()
+        .nth(start)
+        .map_or(text.len(), |(byte, _)| byte);
+    let byte_stop = text
+        .char_indices()
+        .nth(stop)
+        .map_or(text.len(), |(byte, _)| byte);
+    &text[byte_start..byte_stop]
 }
 
 fn format_string<'a>(

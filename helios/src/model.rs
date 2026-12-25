@@ -587,7 +587,16 @@ pub fn validate_continuation_prompt_data(
         || (positions == 0 && !data.positions.is_empty())
         || (positions == 3
             && (data.positions.len() != tokens.len()
-                || data.positions.iter().flatten().any(|p| *p < 0)))
+                || if config.contract.frontend.image_layout
+                    == Some(contract::ImageLayoutKind::Bailing)
+                {
+                    // Bailing centers spatial (h, w) MRoPE coordinates around each image's
+                    // temporal position `t`, so spatial axes can be negative near prompt start
+                    // while the temporal axis `p[0]` remains nonnegative.
+                    data.positions.iter().any(|p| p[0] < 0)
+                } else {
+                    data.positions.iter().flatten().any(|p| *p < 0)
+                }))
         || (!data.vision_token_indices.is_empty()
             && (data.vision_token_indices.len() != tokens.len()
                 || data
@@ -692,11 +701,16 @@ pub fn validate_continuation_prompt_data(
 }
 
 #[cfg(feature = "server")]
-pub fn prompt_metadata(data: &mut PromptData) -> admission::PromptMetadataMut<'_> {
+pub fn prompt_metadata<'a>(
+    config: &ModelConfig,
+    data: &'a mut PromptData,
+) -> admission::PromptMetadataMut<'a> {
     admission::PromptMetadataMut {
         positions: (!data.positions.is_empty()).then_some(&mut data.positions),
         vision_token_indices: (!data.vision_token_indices.is_empty())
             .then_some(&mut data.vision_token_indices),
+        temporal_only_positions: config.contract.frontend.image_layout
+            == Some(contract::ImageLayoutKind::Bailing),
     }
 }
 

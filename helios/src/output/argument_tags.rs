@@ -934,4 +934,125 @@ mod tests {
         .unwrap();
         assert_eq!(args["text"].as_str().unwrap(), repeated);
     }
+
+    #[test]
+    fn ling33_bailing_glm_argument_tags_and_think_tags_output_pipeline() {
+        use crate::model::contract::{
+            FrontendContract, ReasoningParser, ReasoningParserKind, ToolParser, ToolParserKind,
+        };
+        use crate::output::pipeline::{OutputConfig as PipelineConfig, OutputPipeline};
+
+        let tools = vec![
+            json!({"type":"function", "function": {
+                "name":"get_weather",
+                "parameters":{"type":"object", "properties":{
+                    "city":{"type":"string"},
+                    "days":{"type":"integer"},
+                    "meta":{"type":"object"}
+                }}
+            }}),
+            json!({"type":"function", "function": {
+                "name":"get_time",
+                "parameters":{"type":"object", "properties":{}}
+            }}),
+        ];
+        let syntax = FrontendContract {
+            tools: Some(ToolParser {
+                kind: ToolParserKind::GlmArgumentTags,
+                wrapping_newlines: 0,
+                tag_separator: String::new(),
+                open: String::new(),
+                close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
+            }),
+            reasoning: Some(ReasoningParser {
+                kind: ReasoningParserKind::ThinkTags,
+                open: "<think>".into(),
+                close: "</think>".into(),
+                wrapping_newlines: 0,
+                terminal_markers: vec!["<tool_call>".into()],
+            }),
+            image_preparation: None,
+            image_layout: None,
+            rejected_tokens: vec![],
+            position_dimensions: 3,
+            assistant_marker: "<role>ASSISTANT</role>".into(),
+            message_end_markers: vec!["<|role_end|>".into()],
+            prefix_boundary: None,
+            image_tokens: None,
+            speech: None,
+        };
+
+        // Multiline Ling-3.3-flash output: <think> already open in generation prompt, followed by
+        // reasoning, </think>, multiline <tool_call> with Unicode JSON/typed args, and zero-arg call.
+        let text = "Check Sydney weather and time.\n</think>Calling tools now.\n<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Sydney</arg_value>\n<arg_key>days</arg_key>\n<arg_value>3</arg_value>\n<arg_key>meta</arg_key>\n<arg_value>{\"unit\": \"°C\"}</arg_value>\n</tool_call>\n<tool_call>get_time\n</tool_call>";
+        for split in text
+            .char_indices()
+            .map(|(index, _)| index)
+            .chain([text.len()])
+        {
+            let mut pipeline = OutputPipeline::new(PipelineConfig {
+                syntax: syntax.clone(),
+                control_tokens: vec![],
+                content: OutputConfig {
+                    structured: false,
+                    start: crate::output::tagged::OutputStart::Reasoning,
+                    tools: tools.clone(),
+                },
+            });
+            let mut output = Accumulator::new("ling33-think-on".into());
+            output
+                .apply(pipeline.push(Input::Text(&text[..split])).unwrap())
+                .unwrap();
+            output
+                .apply(pipeline.push(Input::Text(&text[split..])).unwrap())
+                .unwrap();
+            output
+                .apply(pipeline.finish(Termination::Eos).unwrap())
+                .unwrap();
+            output.finish().unwrap();
+            let msg = output.message();
+            assert_eq!(msg["reasoning_content"], "Check Sydney weather and time.\n");
+            assert_eq!(msg["content"], "Calling tools now.\n\n");
+            let calls = msg["tool_calls"].as_array().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0]["function"]["name"], "get_weather");
+            let args0: Value =
+                serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                args0,
+                json!({"city": "Sydney", "days": 3, "meta": {"unit": "°C"}})
+            );
+            assert_eq!(calls[1]["function"]["name"], "get_time");
+            assert_eq!(calls[1]["function"]["arguments"], "{}");
+        }
+
+        // Thinking-off mode (OutputStart::Content after `<think></think>`): direct tool call.
+        let no_think = "<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Tokyo</arg_value>\n</tool_call>";
+        let mut pipeline = OutputPipeline::new(PipelineConfig {
+            syntax,
+            control_tokens: vec![],
+            content: OutputConfig {
+                structured: false,
+                start: crate::output::tagged::OutputStart::Content,
+                tools,
+            },
+        });
+        let mut output = Accumulator::new("ling33-think-off".into());
+        output
+            .apply(pipeline.push(Input::Text(no_think)).unwrap())
+            .unwrap();
+        output
+            .apply(pipeline.finish(Termination::Eos).unwrap())
+            .unwrap();
+        output.finish().unwrap();
+        let msg = output.message();
+        assert!(msg["reasoning_content"].is_null());
+        assert_eq!(msg["tool_calls"][0]["function"]["name"], "get_weather");
+        assert_eq!(
+            msg["tool_calls"][0]["function"]["arguments"],
+            r#"{"city":"Tokyo"}"#
+        );
+    }
 }

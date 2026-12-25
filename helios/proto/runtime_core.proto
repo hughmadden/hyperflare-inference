@@ -565,6 +565,7 @@ enum ImagePreparationKind {
   PADDED_GRID_IMAGE_PREPARATION = 10;
   AREA_BUDGET_IMAGE_PREPARATION = 11;
   MAX_SIDE_PATCH_MERGE_IMAGE_PREPARATION = 12;
+  BAILING_IMAGE_PREPARATION = 13;
 }
 enum ImageLayoutKind {
   IMAGE_LAYOUT_UNSPECIFIED = 0;
@@ -579,6 +580,7 @@ enum ImageLayoutKind {
   BRACKETED_IMAGE_LAYOUT = 9;
   CLASS_TOKEN_IMAGE_LAYOUT = 10;
   ROW_BROKEN_IMAGE_LAYOUT = 11;
+  BAILING_IMAGE_LAYOUT = 12;
 }
 message ToolParser {
   ToolParserKind kind = 1;
@@ -719,7 +721,17 @@ message ImageSettings {
     Empty padded_grid = 10;
     AreaBudgetImageSettings area_budget = 11;
     MaxSidePatchMergeImageSettings max_side_patch_merge = 12;
+    BailingImageSettings bailing = 13;
   }
+}
+message BailingImageSettings {
+  uint64 min_pixels = 1;
+  uint64 max_pixels = 2;
+  uint32 position_side = 3;
+  uint32 image_token_id = 4;
+  uint32 video_token_id = 5;
+  repeated float image_mean = 6;
+  repeated float image_std = 7;
 }
 message MaxSidePatchMergeImageSettings {
   uint32 patch_size = 1;

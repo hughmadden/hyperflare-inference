@@ -75,6 +75,9 @@ pub fn prepare_image_inputs(
         Some(ImageLayoutKind::Qwen) => crate::frontend::images::layouts::qwen::prepare_input(
             frontend, processor, rendered, &images,
         )?,
+        Some(ImageLayoutKind::Bailing) => crate::frontend::images::layouts::bailing::prepare_input(
+            frontend, processor, rendered, &images,
+        )?,
         Some(ImageLayoutKind::Moonvit) => crate::frontend::images::layouts::moonvit::prepare_input(
             frontend, processor, rendered, &images,
         )?,
@@ -555,8 +558,8 @@ mod tests {
 
     #[test]
     fn every_image_layout_describes_history_larger_than_the_feature_window() {
-        use crate::frontend::images::{DeepseekRowMajorImageSettings, ImageSettings,
-            MaxSidePatchMergeImageSettings, MimoImageSettings, QwenImageSettings};
+        use crate::frontend::images::{BailingImageSettings, DeepseekRowMajorImageSettings,
+            ImageSettings, MaxSidePatchMergeImageSettings, MimoImageSettings, QwenImageSettings};
         use crate::model::contract::{ImageSpan, ImageTokenLayout};
         let frontend = image_frontend();
         let token = |text: &str| frontend.encode(text, false).unwrap()[0];
@@ -564,6 +567,12 @@ mod tests {
             (ImageLayoutKind::Qwen, ImageSettings::Qwen(QwenImageSettings {
                 min_pixels: 4096, max_pixels: 65536, position_side: 48,
                 image_token_id: token("<|image_pad|>"), video_token_id: token("<|video_pad|>"),
+            }), "<|image_pad|>", 4),
+            (ImageLayoutKind::Bailing, ImageSettings::Bailing(BailingImageSettings {
+                min_pixels: 4096, max_pixels: 65536, position_side: 48,
+                image_token_id: token("<|image_pad|>"), video_token_id: token("<|video_pad|>"),
+                image_mean: [0.48145466, 0.4578275, 0.40821073],
+                image_std: [0.26862954, 0.26130258, 0.27577711],
             }), "<|image_pad|>", 4),
             (ImageLayoutKind::Mimo, ImageSettings::Mimo(MimoImageSettings {
                 min_pixels: 4096, max_pixels: 65536, image_mean: [0.5; 3], image_std: [0.5; 3],
@@ -599,7 +608,12 @@ mod tests {
             };
             let syntax = &mut config.contract.frontend;
             syntax.image_layout = Some(layout);
-            syntax.position_dimensions = if layout == ImageLayoutKind::Qwen { 3 } else { 0 };
+            syntax.position_dimensions =
+                if matches!(layout, ImageLayoutKind::Qwen | ImageLayoutKind::Bailing) {
+                    3
+                } else {
+                    0
+                };
             syntax.rejected_tokens.clear();
             syntax.image_tokens = Some(ImageTokenLayout {
                 feature_token: match layout { ImageLayoutKind::Deepseek => 1002,
@@ -1475,5 +1489,138 @@ mod tests {
         for (event, input) in prepared.conditioning.iter().zip(&prepared.conditioned_inputs) {
             assert_eq!(event.position, (input.token_span.start + 1) as u64);
         }
+    }
+
+    #[test]
+    fn bailing_centered_mrope_negative_spatial_coords_and_ling33_output_start() {
+        use crate::frontend::images::{BailingImageSettings, ImageLimits, ImageSettings};
+        use crate::model::contract::{
+            ImagePreparationKind, ImageTokenLayout, ReasoningParser, ReasoningParserKind,
+            ToolParser, ToolParserKind,
+        };
+
+        let frontend = image_frontend();
+        let img_tok = frontend.encode("<|image_pad|>", false).unwrap()[0];
+        let vid_tok = frontend.encode("<|video_pad|>", false).unwrap()[0];
+        let mut config = super::super::tests::config();
+        config.limits.max_sequence_tokens = 8192;
+        config.limits.prefill_chunk_size = 4096;
+        config.contract.vocabulary = 1000;
+        config.contract.input_vocabulary = 1000;
+        config.contract.vision = crate::model::VisionCapabilities {
+            feature_slots: 2,
+            features_per_request: 1024,
+            max_images: 2,
+            patches_per_feature: 4,
+            patch_capacities: vec![4096],
+            patch_features: 0,
+        };
+        config.contract.frontend.image_preparation = Some(ImagePreparationKind::Bailing);
+        config.contract.frontend.image_layout = Some(ImageLayoutKind::Bailing);
+        config.contract.frontend.position_dimensions = 3;
+        config.contract.frontend.rejected_tokens.clear();
+        config.contract.frontend.image_tokens = Some(ImageTokenLayout {
+            feature_token: img_tok,
+            span: None,
+        });
+
+        let processor = ImageProcessor::load(
+            ImageSettings::Bailing(BailingImageSettings {
+                min_pixels: 4096,
+                max_pixels: 4_194_304,
+                position_side: 48,
+                image_token_id: img_tok,
+                video_token_id: vid_tok,
+                image_mean: [0.48145466, 0.4578275, 0.40821073],
+                image_std: [0.26862954, 0.26130258, 0.27577711],
+            }),
+            ImageLimits {
+                max_patches_per_image: 4096,
+                max_total_patches: 4096,
+                patches_per_feature: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Short 1-token prefix + 128x192 image (llm 6x4 -> h_offset=2 -> y=0 gives h = -1!).
+        let text = "<|vision_start|><|image_pad|><|vision_end|>hi".to_string();
+        let rendered = RenderedPrompt {
+            message_boundaries: Vec::new(),
+            token_ids: frontend.encode(&text, false).unwrap(),
+            text,
+            image_sources: vec![],
+            image_checkpoint_hints: vec![],
+            ordinary: vec![],
+        };
+        let image = RgbImage::new(128, 192, vec![64; 128 * 192 * 3]).unwrap();
+        let prepared = prepare_input(&config, &frontend, Some(&processor), &rendered, vec![image])
+            .expect("Bailing centered MRoPE with negative spatial coords must validate cleanly");
+        assert!(prepared.data.positions.iter().any(|p| p[1] < 0));
+        assert!(prepared.data.positions.iter().all(|p| p[0] >= 0));
+        // Materializing conditioned input must pass valid_processed (including interpolation tables).
+        let materialized = prepared.conditioned_inputs[0].materialize().unwrap();
+        assert_eq!(materialized.interpolation_indices.len(), 96);
+        assert_eq!(materialized.interpolation_weights.len(), 96);
+
+        // Negative temporal coordinate p[0] must still be rejected for Bailing.
+        let mut bad_t = prepared.data.clone();
+        bad_t.positions[0][0] = -1;
+        assert!(super::super::validate_prompt_data(&config, &prepared.tokens, &bad_t).is_err());
+
+        // Qwen layout must still reject negative spatial coordinates.
+        let mut qwen_cfg = config.clone();
+        qwen_cfg.contract.frontend.image_layout = Some(ImageLayoutKind::Qwen);
+        assert!(
+            super::super::validate_prompt_data(&qwen_cfg, &prepared.tokens, &prepared.data).is_err()
+        );
+
+        // Verify prepare_output_state on Ling-3.3-flash prompts (thinking on vs off).
+        config.contract.frontend.assistant_marker = "<role>ASSISTANT</role>".into();
+        config.contract.frontend.message_end_markers = vec!["<|role_end|>".into()];
+        config.contract.frontend.tools = Some(ToolParser {
+            kind: ToolParserKind::GlmArgumentTags,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
+        });
+        config.contract.frontend.reasoning = Some(ReasoningParser {
+            kind: ReasoningParserKind::ThinkTags,
+            open: "<think>".into(),
+            close: "</think>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec!["<tool_call>".into()],
+        });
+        let options = json!({"add_generation_prompt": true}).as_object().unwrap().clone();
+        let on_prompt = RenderedPrompt {
+            message_boundaries: Vec::new(),
+            token_ids: vec![1, 2],
+            text: "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>hi<|role_end|><role>ASSISTANT</role>\n<think>".into(),
+            image_sources: vec![],
+            image_checkpoint_hints: vec![],
+            ordinary: vec![],
+        };
+        let (on_out, on_closed) =
+            prepare_output_state(&config, &frontend, &on_prompt, &[], &options, false, &[])
+                .unwrap();
+        assert_eq!(on_out.content.start, crate::output::tagged::OutputStart::Reasoning);
+        assert!(!on_closed);
+
+        let off_prompt = RenderedPrompt {
+            message_boundaries: Vec::new(),
+            token_ids: vec![1, 2],
+            text: "<role>SYSTEM</role>detailed thinking off<|role_end|><role>HUMAN</role>hi<|role_end|><role>ASSISTANT</role>\n<think></think>".into(),
+            image_sources: vec![],
+            image_checkpoint_hints: vec![],
+            ordinary: vec![],
+        };
+        let (off_out, off_closed) =
+            prepare_output_state(&config, &frontend, &off_prompt, &[], &options, false, &[])
+                .unwrap();
+        assert_eq!(off_out.content.start, crate::output::tagged::OutputStart::Content);
+        assert!(off_closed);
     }
 }

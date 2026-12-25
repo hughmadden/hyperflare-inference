@@ -36,6 +36,7 @@ pub(crate) fn pixel_row_width(
     }
     let prep = match kind {
         ImageLayoutKind::Qwen => ImagePreparationKind::Qwen,
+        ImageLayoutKind::Bailing => ImagePreparationKind::Bailing,
         ImageLayoutKind::Mimo => ImagePreparationKind::Mimo,
         ImageLayoutKind::Deepseek => ImagePreparationKind::Deepseek,
         ImageLayoutKind::DeepseekRowMajor => ImagePreparationKind::DeepseekRowMajor,
@@ -82,6 +83,7 @@ pub(crate) fn tensor_layout(
         ) => (Int32, 1),
         (
             ImageLayoutKind::Qwen
+            | ImageLayoutKind::Bailing
             | ImageLayoutKind::Moonvit
             | ImageLayoutKind::Step
             | ImageLayoutKind::Radio
@@ -90,6 +92,7 @@ pub(crate) fn tensor_layout(
         ) => (Int64, patches * 4),
         (
             ImageLayoutKind::Qwen
+            | ImageLayoutKind::Bailing
             | ImageLayoutKind::Moonvit
             | ImageLayoutKind::Step
             | ImageLayoutKind::Radio
@@ -126,7 +129,7 @@ pub(crate) fn prepare(
     match config.contract.frontend.image_layout
         .ok_or("image layout is not prepared")? {
         ImageLayoutKind::Bracketed => bracketed(config, handle, images, image, destination_feature_offset),
-        ImageLayoutKind::Qwen | ImageLayoutKind::Glm => qwen(config, handle, images, image, destination_feature_offset),
+        ImageLayoutKind::Qwen | ImageLayoutKind::Bailing | ImageLayoutKind::Glm => qwen(config, handle, images, image, destination_feature_offset),
         ImageLayoutKind::Mimo => mimo(config, handle, images, image, destination_feature_offset),
         ImageLayoutKind::Deepseek | ImageLayoutKind::DeepseekRowMajor => deepseek(config, handle, images, image, destination_feature_offset),
         ImageLayoutKind::Moonvit | ImageLayoutKind::Radio => spatial_merge(config, handle, images, image, destination_feature_offset),
@@ -689,9 +692,9 @@ fn row_broken(
 mod tests {
     use super::*;
     use crate::frontend::images::{
-        AreaBudgetImageSettings, DeepseekRowMajorImageSettings, ImageGeometry, ImageLimits,
-        ImageProcessor, ImageSettings, MaxSidePatchMergeImageSettings, MimoImageSettings,
-        PatchMergeImageSettings, QwenImageSettings,
+        AreaBudgetImageSettings, BailingImageSettings, DeepseekRowMajorImageSettings,
+        ImageGeometry, ImageLimits, ImageProcessor, ImageSettings, MaxSidePatchMergeImageSettings,
+        MimoImageSettings, PatchMergeImageSettings, QwenImageSettings,
     };
 
     fn bracketed_config(patches_per_feature: usize, patch_features: usize) -> ModelConfig {
@@ -940,6 +943,21 @@ mod tests {
                 4,
                 588,
             ),
+            (
+                ImageSettings::Bailing(BailingImageSettings {
+                    min_pixels: 4096,
+                    max_pixels: 4_194_304,
+                    position_side: 48,
+                    image_token_id: 157157,
+                    video_token_id: 156909,
+                    image_mean: [0.48145466, 0.4578275, 0.40821073],
+                    image_std: [0.26862954, 0.26130258, 0.27577711],
+                }),
+                ImageLimits::default(),
+                ImageLayoutKind::Bailing,
+                4,
+                0,
+            ),
         ];
         for (settings, limits, layout, patches_per_feature, patch_features) in cases {
             let processor = ImageProcessor::load(settings, limits).unwrap();
@@ -1051,5 +1069,88 @@ mod tests {
             Err(err) => err.to_string(),
         };
         assert!(pos_err.contains("vision position extent"), "{pos_err}");
+    }
+
+    #[test]
+    fn bailing_upload_emits_qwen3_vit_tensor_abi() {
+        let settings = ImageSettings::Bailing(BailingImageSettings {
+            min_pixels: 4096,
+            max_pixels: 4_194_304,
+            position_side: 48,
+            image_token_id: 157157,
+            video_token_id: 156909,
+            image_mean: [0.48145466, 0.4578275, 0.40821073],
+            image_std: [0.26862954, 0.26130258, 0.27577711],
+        });
+        let processor = ImageProcessor::load(
+            settings,
+            ImageLimits {
+                patches_per_feature: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // 96x64 -> grid (1, 4, 6) -> 24 patches, 6 merged features.
+        let img = crate::frontend::images::RgbImage::new(96, 64, vec![64; 96 * 64 * 3]).unwrap();
+        let processed = processor.process(&[img]).unwrap();
+
+        let mut config =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        config.contract.frontend.image_layout = Some(ImageLayoutKind::Bailing);
+        config.contract.vision = VisionCapabilities {
+            feature_slots: 1,
+            features_per_request: 1024,
+            max_images: 4,
+            patches_per_feature: 4,
+            patch_capacities: vec![4096],
+            patch_features: 1536,
+        };
+        let handle = RequestHandle {
+            slot: 0,
+            generation: 1,
+        };
+        let batch = prepare(&config, handle, &processed, 0, 5).unwrap();
+
+        assert_eq!(
+            tensor_layout(ImageLayoutKind::Bailing, &config.contract.vision, "vision_pixel_values", 24).unwrap(),
+            (Dtype::Float32, 24 * 1536)
+        );
+        assert_eq!(
+            tensor_layout(ImageLayoutKind::Bailing, &config.contract.vision, "vision_position_ids", 24).unwrap(),
+            (Dtype::Int64, 48)
+        );
+        assert_eq!(
+            tensor_layout(ImageLayoutKind::Bailing, &config.contract.vision, "vision_interpolation_indices", 24).unwrap(),
+            (Dtype::Int64, 96)
+        );
+        assert_eq!(
+            tensor_layout(ImageLayoutKind::Bailing, &config.contract.vision, "vision_interpolation_weights", 24).unwrap(),
+            (Dtype::Float32, 96)
+        );
+        assert_eq!(
+            tensor_layout(ImageLayoutKind::Bailing, &config.contract.vision, "vision_cu_seqlens", 24).unwrap(),
+            (Dtype::Int32, 2)
+        );
+
+        let uploads = batch.uploads();
+        let bytes = |name: &str| -> &[u8] {
+            &uploads
+                .iter()
+                .find(|entry| entry.buffer == name)
+                .unwrap_or_else(|| panic!("missing upload {name}"))
+                .bytes
+        };
+        assert_eq!(bytes("vision_pixel_values").len(), 24 * 1536 * 4);
+        assert_eq!(bytes("vision_position_ids").len(), 24 * 2 * 8);
+        assert_eq!(bytes("vision_interpolation_indices").len(), 24 * 4 * 8);
+        assert_eq!(bytes("vision_interpolation_weights").len(), 24 * 4 * 4);
+        let cu: Vec<i32> = bytes("vision_cu_seqlens")
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(cu, vec![0, 24]);
+        let num_patches = i32::from_le_bytes(bytes("vision_num_patches")[..4].try_into().unwrap());
+        let offset = i32::from_le_bytes(bytes("vision_feature_offset")[..4].try_into().unwrap());
+        assert_eq!((num_patches, offset), (24, 5));
     }
 }

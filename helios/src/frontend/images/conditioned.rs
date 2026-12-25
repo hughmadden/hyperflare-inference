@@ -197,7 +197,12 @@ impl PreparedImageInput {
         let patches = self.geometry.patches;
         let interpolation = matches!(
             self.processor.profile,
-            Profile::Qwen(_) | Profile::Moonvit | Profile::Step | Profile::Radio | Profile::PaddedGrid
+            Profile::Qwen(_)
+                | Profile::Bailing(_)
+                | Profile::Moonvit
+                | Profile::Step
+                | Profile::Radio
+                | Profile::PaddedGrid
         );
         let sequences = if matches!(self.processor.profile, Profile::Step) {
             let local = self.geometry.grid_thw[1] * self.geometry.grid_thw[2];
@@ -331,8 +336,8 @@ impl ImageProcessor {
 mod tests {
     use super::*;
     use crate::frontend::images::{
-        DeepseekRowMajorImageSettings, ImageLimits, ImageSettings, MimoImageSettings,
-        PatchMergeImageSettings, QwenImageSettings,
+        BailingImageSettings, DeepseekRowMajorImageSettings, ImageLimits, ImageSettings,
+        MimoImageSettings, PatchMergeImageSettings, QwenImageSettings,
     };
 
     fn settings() -> Vec<ImageSettings> {
@@ -375,6 +380,15 @@ mod tests {
                 patch_size: 16,
                 pooling_kernel_size: 3,
                 max_soft_tokens: 280,
+            }),
+            ImageSettings::Bailing(BailingImageSettings {
+                min_pixels: 4096,
+                max_pixels: 4_194_304,
+                position_side: 48,
+                image_token_id: 157157,
+                video_token_id: 156909,
+                image_mean: [0.48145466, 0.4578275, 0.40821073],
+                image_std: [0.26862954, 0.26130258, 0.27577711],
             }),
         ]
     }

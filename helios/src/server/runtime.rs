@@ -8333,7 +8333,7 @@ impl<'a> Worker<'a> {
         if let Some(grammar) = reclaimed_grammar {
             incoming.prompt.grammar = Some(grammar);
         }
-        crate::model::prompt_metadata(&mut incoming.prompt.data)
+        crate::model::prompt_metadata(self.config, &mut incoming.prompt.data)
             .extend_text(incoming.prompt.tokens.len(), tokens.len())?;
         incoming.prompt.tokens = tokens;
         incoming.prompt.max_new_tokens = remaining;

@@ -961,3 +961,541 @@ fn string_format_supports_positional_keyword_escapes_and_provenance() {
         1
     );
 }
+
+#[test]
+fn map_filter_and_sequence_count_index_methods() {
+    let ctx = json!({
+        "items": [
+            {"id": "c1", "nested": {"k": "v1"}},
+            {},
+            {"id": null, "nested": {"k": "v2"}},
+            {"id": 0},
+            {"id": false}
+        ],
+        "nums": [10, 20, 10, 30, 20],
+        "words": ["Alpha", "BETA", "gAmMa"],
+        "text": "αβγαβ",
+        "pairs": [["a", "b"], ["c", "d"]]
+    });
+
+    // map(attribute=..., default=...) replaces only Undefined, preserving None/0/false.
+    let compiled = CompiledTemplate::compile(
+        "{{ items | map(attribute='id', default='DEF') | list | tojson }}",
+    )
+    .unwrap();
+    assert_eq!(
+        compiled.render(ctx.as_object().unwrap(), &[]).unwrap().text,
+        r#"["c1", "DEF", null, 0, false]"#
+    );
+
+    // Dotted attribute path & integer attribute index.
+    let dotted = CompiledTemplate::compile(
+        "{{ items | map(attribute='nested.k', default='-') | list | tojson }}|{{ pairs | map(attribute=1) | list | tojson }}",
+    )
+    .unwrap();
+    assert_eq!(
+        dotted.render(ctx.as_object().unwrap(), &[]).unwrap().text,
+        r#"["v1", "-", "v2", "-", "-"]|["b", "d"]"#
+    );
+
+    // Filter-name forwarding in map().
+    let filtered = CompiledTemplate::compile(
+        "{{ words | map('lower') | list | tojson }}|{{ ['a', 'b'] | map('replace', 'a', 'z') | list | tojson }}",
+    )
+    .unwrap();
+    assert_eq!(
+        filtered.render(ctx.as_object().unwrap(), &[]).unwrap().text,
+        r#"["alpha", "beta", "gamma"]|["z", "b"]"#
+    );
+
+    // list.count, list.index with optional start/stop and negative bounds.
+    let seq = CompiledTemplate::compile(
+        "{{ nums.count(10) }},{{ nums.count(99) }},{{ nums.index(20) }},{{ nums.index(20, 2) }},{{ nums.index(10, -4, -1) }}",
+    )
+    .unwrap();
+    assert_eq!(
+        seq.render(ctx.as_object().unwrap(), &[]).unwrap().text,
+        "2,0,1,4,2"
+    );
+
+    // str.count and str.index on multi-byte Unicode strings (char indices, not bytes).
+    let str_ops = CompiledTemplate::compile(
+        "{{ text.count('αβ') }},{{ text.count('αβ', 1) }},{{ text.count('') }},{{ text.index('γ') }},{{ text.index('α', 1) }}",
+    )
+    .unwrap();
+    assert_eq!(
+        str_ops.render(ctx.as_object().unwrap(), &[]).unwrap().text,
+        "2,1,6,2,3"
+    );
+
+    // Provenance: map(attribute=...) preserves request ordinary ranges while keeping template default non-ordinary.
+    let prov = CompiledTemplate::compile(
+        "{%- for x in items | map(attribute='id', default='<ctrl>') | list -%}[{{ x }}]{%- endfor -%}",
+    )
+    .unwrap();
+    let rendered = prov.render(ctx.as_object().unwrap(), &[]).unwrap();
+    assert_eq!(rendered.text, "[c1][<ctrl>][None][0][False]");
+    let c1_start = rendered.text.find("c1").unwrap();
+    assert!(crate::frontend::within_ordinary(&rendered.ordinary, c1_start, c1_start + 2));
+    let ctrl_start = rendered.text.find("<ctrl>").unwrap();
+    assert!(!crate::frontend::overlaps_ordinary(
+        &rendered.ordinary,
+        ctrl_start,
+        ctrl_start + "<ctrl>".len()
+    ));
+
+    // Error cases fail cleanly without panicking.
+    for bad in [
+        "{{ items | map }}",
+        "{{ items | map('lower', attribute='id') }}",
+        "{{ items | map(attribute='id', unknown=1) }}",
+        "{{ items | map(attribute='') }}",
+        "{{ nums.count() }}",
+        "{{ nums.index(999) }}",
+        "{{ nums.index(10, 3) }}",
+        "{{ text.index('missing') }}",
+    ] {
+        let compiled = CompiledTemplate::compile(bad).unwrap();
+        assert!(
+            compiled.render(ctx.as_object().unwrap(), &[]).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn ling33_bailing_v3_chat_template_full_rendering() {
+    // Exact inclusionAI/Ling-3.3-flash chat_template.jinja.
+    const TEMPLATE: &str = r##"{#- Bailing V3 unified chat template -#}
+{#- Supports: multimodal content, enable_thinking, preserved thinking, tool calling, add_vision_id -#}
+
+{#- ==================== thinking normalization ==================== -#}
+{%- if enable_thinking is not defined %}
+    {%- set enable_thinking = true %}
+{%- endif %}
+{%- if enable_thinking %}
+    {%- set thinking_instruction = 'detailed thinking on' %}
+{%- else %}
+    {%- set thinking_instruction = 'detailed thinking off' %}
+{%- endif %}
+
+{#- ==================== preserved thinking normalization ==================== -#}
+{%- if preserve_thinking is not defined %}
+    {%- set preserve_thinking = true %}
+{%- endif %}
+
+{#- ==================== vision / video counters ==================== -#}
+{%- set image_count = namespace(value=0) %}
+{%- set video_count = namespace(value=0) %}
+
+{#- ==================== render_content macro ==================== -#}
+{%- macro render_content(content, do_vision_count, is_system_content=false) %}
+    {%- if content is string %}
+        {{- content }}
+    {%- elif content is iterable and content is not mapping %}
+        {%- for item in content %}
+            {%- set item_type = item.type if item.type is defined else '' %}
+            {%- if item_type == 'image' or (not item_type and ('image' in item or 'image_url' in item)) %}
+                {%- if do_vision_count %}
+                    {%- set image_count.value = image_count.value + 1 %}
+                {%- endif %}
+                {%- if add_vision_id is defined and add_vision_id %}
+                    {{- 'Picture ' ~ image_count.value ~ ': ' }}
+                {%- endif %}
+                {{- '<|vision_start|><|image_pad|><|vision_end|>' }}
+            {%- elif item_type == 'video' or (not item_type and 'video' in item) %}
+                {%- if do_vision_count %}
+                    {%- set video_count.value = video_count.value + 1 %}
+                {%- endif %}
+                {%- if add_vision_id is defined and add_vision_id %}
+                    {{- 'Video ' ~ video_count.value ~ ': ' }}
+                {%- endif %}
+                {{- '<|video_start|><|video_pad|><|video_end|>' }}
+            {%- elif item_type == 'text' or (not item_type and 'text' in item) %}
+                {{- item.text }}
+            {%- else %}
+                {{- raise_exception('Unexpected item type in content list: each item must have type image/video/text.') }}
+            {%- endif %}
+        {%- endfor %}
+    {%- elif content is none or content is undefined %}
+        {{- '' }}
+    {%- else %}
+        {{- raise_exception('Unexpected content type: expected string, list, or none.') }}
+    {%- endif %}
+{%- endmacro %}
+
+{#- ==================== messages guard ==================== -#}
+{%- if not messages %}
+    {{- raise_exception('No messages provided.') }}
+{%- endif %}
+
+{#- ==================== system message ==================== -#}
+{{- '<role>SYSTEM</role>' }}
+{%- set has_thinking_instruction = false %}
+{%- if messages[0].role == 'system' %}
+    {%- set system_content = render_content(messages[0].content, false, true) %}
+    {%- if 'detailed thinking on' in system_content or 'detailed thinking off' in system_content %}
+        {%- set has_thinking_instruction = true %}
+    {%- endif %}
+    {{- system_content }}
+    {%- if (tools or not has_thinking_instruction) and system_content and system_content[-1] != '\n' %}
+        {{- '\n' }}
+    {%- endif %}
+{%- endif %}
+{%- if tools %}
+    {{- "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>" }}
+    {%- for tool in tools %}
+        {{- "\n" }}
+        {{- tool | tojson }}
+    {%- endfor %}
+    {{- "\n</tools>\n\nIf none of the functions can be used, point it out. If the given question lacks the parameters required by the function, also point it out.\nIf you need to use a function, for each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n<arg_key>{arg-key-2}</arg_key>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\n" }}
+{%- endif %}
+{%- if not has_thinking_instruction %}
+    {{- thinking_instruction }}
+{%- endif %}
+{{- '<|role_end|>' }}
+
+{#- ==================== multi_step_tool: find last real user query ==================== -#}
+{%- set ns = namespace(multi_step_tool=true, last_query_index=messages|length - 1) %}
+{%- for message in messages[::-1] %}
+    {%- set index = (messages|length - 1) - loop.index0 %}
+    {%- if ns.multi_step_tool and message.role == "user" %}
+        {%- set user_content = render_content(message.content, false) %}
+        {%- if not(user_content.startswith('<tool_response>') and user_content.endswith('</tool_response>')) %}
+            {%- set ns.multi_step_tool = false %}
+            {%- set ns.last_query_index = index %}
+        {%- endif %}
+    {%- endif %}
+{%- endfor %}
+
+{#- ==================== message loop ==================== -#}
+{%- set tool_batch = namespace(start=0, contents=[]) %}
+{%- for message in messages %}
+    {%- if message.role == "user" %}
+        {%- set content = render_content(message.content, true) %}
+        {{- '<role>HUMAN</role>' + content + '<|role_end|>' }}
+    {%- elif message.role == "system" %}
+        {%- if not loop.first %}
+            {%- set content = render_content(message.content, true, true) %}
+            {{- '<role>SYSTEM</role>' + content + '<|role_end|>' }}
+        {%- endif %}
+    {%- elif message.role == "assistant" %}
+        {%- set content = render_content(message.content, true) %}
+        {%- set reasoning_content = '' %}
+        {%- if message.reasoning_content is string and message.reasoning_content != '' %}
+            {%- set reasoning_content = message.reasoning_content %}
+        {%- else %}
+            {%- if '</think>' in content %}
+                {%- set reasoning_content = content.split('</think>')[0].rstrip('\n').split('<think>')[-1].lstrip('\n') %}
+                {%- set content = content.split('</think>')[-1].lstrip('\n') %}
+            {%- endif %}
+        {%- endif %}
+        {%- set content = content.rstrip('\n') if message.tool_calls else content %}
+        {%- if preserve_thinking or loop.index0 > ns.last_query_index %}
+            {%- if reasoning_content != '' %}
+                {{- '<role>ASSISTANT</role>' + '\n<think>' + reasoning_content.strip('\n') + '</think>' + content.lstrip('\n') }}
+            {%- else %}
+                {{- '<role>ASSISTANT</role>\n<think></think>' + content }}
+            {%- endif %}
+        {%- else %}
+            {{- '<role>ASSISTANT</role>\n<think></think>' + content }}
+        {%- endif %}
+        {%- if message.tool_calls %}
+            {%- for tool_call in message.tool_calls %}
+                {%- if (loop.first and content) or (not loop.first) %}
+                    {{- '\n' }}
+                {%- endif %}
+                {%- set tc = tool_call %}
+                {%- if tool_call.function %}
+                    {%- set tc = tool_call.function %}
+                {%- endif %}
+                {{- '<tool_call>' + tc.name }}
+                {%- set _args = tc.arguments %}
+                {%- for k, v in _args.items() %}
+                    {{- '\n<arg_key>' + k + '</arg_key>' }}
+                    {{- '\n<arg_value>' }}
+                    {%- if v is string %}
+                        {{- v }}
+                    {%- else %}
+                        {{- v | tojson(ensure_ascii=False) }}
+                    {%- endif %}
+                    {{- '</arg_value>' }}
+                {%- endfor %}
+                {{- '\n</tool_call>' }}
+            {%- endfor %}
+        {%- endif %}
+        {{- '<|role_end|>' }}
+    {%- elif message.role == "tool" %}
+        {%- if loop.first or (messages[loop.index0 - 1].role != "tool") %}
+            {%- set tool_batch.start = loop.index0 %}
+            {%- set tool_batch.contents = [] %}
+            {{- '<role>OBSERVATION</role>' }}
+        {%- endif %}
+        {%- set content = render_content(message.content, true) %}
+        {%- set tool_batch.contents = tool_batch.contents + [content] %}
+        {%- if loop.last or (messages[loop.index0 + 1].role != "tool") %}
+            {%- set responses = tool_batch.contents %}
+            {%- set previous = messages[tool_batch.start - 1] if tool_batch.start > 0 else none %}
+            {%- if responses|length > 1 and previous and previous.role == "assistant" and previous.tool_calls %}
+                {%- set call_ids = previous.tool_calls | map(attribute='id', default='') | list %}
+                {%- set result_ids = messages[tool_batch.start:loop.index] | map(attribute='tool_call_id', default='') | list %}
+                {%- if call_ids|length == result_ids|length and call_ids != result_ids %}
+                    {#- Positional responses require a complete one-to-one match to the immediately preceding calls. -#}
+                    {%- set ordered = namespace(contents=[], valid=true) %}
+                    {%- for call_id in call_ids %}
+                        {%- if (call_id is not integer and (call_id is not string or not call_id))
+                            or call_ids.count(call_id) != 1 or result_ids.count(call_id) != 1 %}
+                            {%- set ordered.valid = false %}
+                        {%- else %}
+                            {%- set result_index = result_ids.index(call_id) %}
+                            {%- set result_id = result_ids[result_index] %}
+                            {%- set response = responses[result_index] %}
+                            {#- Keep media placeholders aligned with payloads collected before rendering. -#}
+                            {%- if (result_id is not string and result_id is not integer)
+                                or '<|image_pad|>' in response or '<|video_pad|>' in response %}
+                                {%- set ordered.valid = false %}
+                            {%- endif %}
+                            {%- set ordered.contents = ordered.contents + [response] %}
+                        {%- endif %}
+                    {%- endfor %}
+                    {%- if ordered.valid %}
+                        {%- set responses = ordered.contents %}
+                    {%- endif %}
+                {%- endif %}
+            {%- endif %}
+            {%- for response in responses %}
+                {{- '\n<tool_response>\n' }}
+                {{- response }}
+                {{- '\n</tool_response>' }}
+            {%- endfor %}
+            {{- '<|role_end|>' }}
+        {%- endif %}
+    {%- else %}
+        {%- set content = render_content(message.content, true) %}
+        {{- '<role>' + message.role + '</role>' + content + '<|role_end|>' }}
+    {%- endif %}
+{%- endfor %}
+
+{#- ==================== generation prompt ==================== -#}
+{%- if add_generation_prompt %}
+    {{- '<role>ASSISTANT</role>' }}
+    {%- if enable_thinking %}
+        {{- '\n<think>' }}
+    {%- else %}
+        {{- '\n<think></think>' }}
+    {%- endif %}
+{%- endif %}"##;
+
+    let compiled = CompiledTemplate::compile(TEMPLATE).unwrap();
+
+    // 1. Basic think on
+    let r = compiled
+        .render(
+            json!({"messages": [{"role": "user", "content": "Hello"}], "add_generation_prompt": true})
+                .as_object()
+                .unwrap(),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        r.text,
+        "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>Hello<|role_end|><role>ASSISTANT</role>\n<think>"
+    );
+
+    // 2. System message + enable_thinking=false
+    let r = compiled
+        .render(
+            json!({
+                "messages": [
+                    {"role": "system", "content": "You are helpful."},
+                    {"role": "user", "content": "Hello"}
+                ],
+                "enable_thinking": false,
+                "add_generation_prompt": true
+            })
+            .as_object()
+            .unwrap(),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        r.text,
+        "<role>SYSTEM</role>You are helpful.\ndetailed thinking off<|role_end|><role>HUMAN</role>Hello<|role_end|><role>ASSISTANT</role>\n<think></think>"
+    );
+
+    // 3. Explicit thinking instruction in system message avoids duplicate line
+    let r = compiled
+        .render(
+            json!({
+                "messages": [
+                    {"role": "system", "content": "Be concise.\ndetailed thinking off"},
+                    {"role": "user", "content": "Hi"}
+                ],
+                "enable_thinking": true,
+                "add_generation_prompt": true
+            })
+            .as_object()
+            .unwrap(),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        r.text,
+        "<role>SYSTEM</role>Be concise.\ndetailed thinking off<|role_end|><role>HUMAN</role>Hi<|role_end|><role>ASSISTANT</role>\n<think>"
+    );
+
+    // 4. preserve_thinking=false drops earlier turn reasoning while keeping post-last-query reasoning
+    let r = compiled
+        .render(
+            json!({
+                "messages": [
+                    {"role": "user", "content": "Q1"},
+                    {"role": "assistant", "reasoning_content": "old thought", "content": "A1"},
+                    {"role": "user", "content": "Q2"},
+                    {"role": "assistant", "content": "<think>\nrecent thought\n</think>\nA2"}
+                ],
+                "preserve_thinking": false,
+                "add_generation_prompt": true
+            })
+            .as_object()
+            .unwrap(),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        r.text,
+        "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>Q1<|role_end|><role>ASSISTANT</role>\n<think></think>A1<|role_end|><role>HUMAN</role>Q2<|role_end|><role>ASSISTANT</role>\n<think>recent thought</think>A2<|role_end|><role>ASSISTANT</role>\n<think>"
+    );
+
+    // 5. Tools + assistant tool calls (Unicode ensure_ascii=False) + multi-tool tool_call_id reordering
+    let r = compiled
+        .render(
+            json!({
+                "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}],
+                "messages": [
+                    {"role": "system", "content": "Use tools."},
+                    {"role": "user", "content": "Weather in Sydney and Tokyo?"},
+                    {
+                        "role": "assistant",
+                        "reasoning_content": "Need both cities.",
+                        "content": "",
+                        "tool_calls": [
+                            {"id": "call_1", "function": {"name": "get_weather", "arguments": {"city": "Sydney", "meta": {"unit": "°C"}}}},
+                            {"id": "call_2", "function": {"name": "get_weather", "arguments": {"city": "Tokyo", "days": 3}}}
+                        ]
+                    },
+                    {"role": "tool", "tool_call_id": "call_2", "content": "Tokyo: 18C"},
+                    {"role": "tool", "tool_call_id": "call_1", "content": "Sydney: 24C"}
+                ],
+                "add_generation_prompt": true
+            })
+            .as_object()
+            .unwrap(),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        r.text,
+        "<role>SYSTEM</role>Use tools.\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}}}}\n</tools>\n\nIf none of the functions can be used, point it out. If the given question lacks the parameters required by the function, also point it out.\nIf you need to use a function, for each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n<arg_key>{arg-key-2}</arg_key>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\ndetailed thinking on<|role_end|><role>HUMAN</role>Weather in Sydney and Tokyo?<|role_end|><role>ASSISTANT</role>\n<think>Need both cities.</think><tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Sydney</arg_value>\n<arg_key>meta</arg_key>\n<arg_value>{\"unit\": \"°C\"}</arg_value>\n</tool_call>\n<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Tokyo</arg_value>\n<arg_key>days</arg_key>\n<arg_value>3</arg_value>\n</tool_call><|role_end|><role>OBSERVATION</role>\n<tool_response>\nSydney: 24C\n</tool_response>\n<tool_response>\nTokyo: 18C\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think>"
+    );
+
+    // 6. Tool response containing <|image_pad|> preserves original positional order
+    let r = compiled
+        .render(
+            json!({
+                "messages": [
+                    {"role": "user", "content": "Inspect"},
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {"id": "c1", "function": {"name": "f", "arguments": {}}},
+                            {"id": "c2", "function": {"name": "g", "arguments": {}}}
+                        ]
+                    },
+                    {"role": "tool", "tool_call_id": "c2", "content": [{"type": "image"}, {"type": "text", "text": "img2"}]},
+                    {"role": "tool", "tool_call_id": "c1", "content": "txt1"}
+                ],
+                "add_generation_prompt": true
+            })
+            .as_object()
+            .unwrap(),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        r.text,
+        "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>Inspect<|role_end|><role>ASSISTANT</role>\n<think></think><tool_call>f\n</tool_call>\n<tool_call>g\n</tool_call><|role_end|><role>OBSERVATION</role>\n<tool_response>\n<|vision_start|><|image_pad|><|vision_end|>img2\n</tool_response>\n<tool_response>\ntxt1\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think>"
+    );
+
+    // 7. Multimodal image items + add_vision_id + ordinary provenance check
+    let r = compiled
+        .render(
+            json!({
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "image"},
+                        {"type": "text", "text": "Compare with "},
+                        {"image_url": "ignored"},
+                        {"type": "text", "text": " carefully."}
+                    ]
+                }],
+                "add_vision_id": true,
+                "add_generation_prompt": true
+            })
+            .as_object()
+            .unwrap(),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        r.text,
+        "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>Picture 1: <|vision_start|><|image_pad|><|vision_end|>Compare with Picture 2: <|vision_start|><|image_pad|><|vision_end|> carefully.<|role_end|><role>ASSISTANT</role>\n<think>"
+    );
+    let vision_tag = "<|vision_start|><|image_pad|><|vision_end|>";
+    let first_tag = r.text.find(vision_tag).unwrap();
+    assert!(!crate::frontend::overlaps_ordinary(
+        &r.ordinary,
+        first_tag,
+        first_tag + vision_tag.len()
+    ));
+    let compare_at = r.text.find("Compare with ").unwrap();
+    assert!(crate::frontend::within_ordinary(
+        &r.ordinary,
+        compare_at,
+        compare_at + "Compare with ".len()
+    ));
+
+    // 8. User text spoofing <|image_pad|> stays inside ordinary ranges
+    let spoof = compiled
+        .render(
+            json!({
+                "messages": [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "literal <|image_pad|>"}]}],
+                "add_generation_prompt": true
+            })
+            .as_object()
+            .unwrap(),
+            &[],
+        )
+        .unwrap();
+    let real_pad = spoof.text.find("<|image_pad|>").unwrap();
+    let literal_pad = spoof.text.rfind("<|image_pad|>").unwrap();
+    assert!(literal_pad > real_pad);
+    assert!(!crate::frontend::overlaps_ordinary(
+        &spoof.ordinary,
+        real_pad,
+        real_pad + "<|image_pad|>".len()
+    ));
+    assert!(crate::frontend::within_ordinary(
+        &spoof.ordinary,
+        literal_pad,
+        literal_pad + "<|image_pad|>".len()
+    ));
+
+    // 9. Empty messages triggers raise_exception
+    let err = compiled
+        .render(json!({"messages": []}).as_object().unwrap(), &[])
+        .unwrap_err();
+    assert!(err.message.contains("No messages provided."), "{err}");
+}

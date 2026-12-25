@@ -18,6 +18,9 @@ use crate::{
 pub struct PromptMetadataMut<'a> {
     pub positions: Option<&'a mut Vec<[i64; 3]>>,
     pub vision_token_indices: Option<&'a mut Vec<i32>>,
+    /// When true (`ImageLayoutKind::Bailing` centered 3D MRoPE), continuation text advances from
+    /// the temporal axis `last[0] + 1` rather than `max(last[0], last[1], last[2]) + 1`.
+    pub temporal_only_positions: bool,
 }
 
 #[cfg(feature = "server")]
@@ -36,7 +39,13 @@ impl PromptMetadataMut<'_> {
             .positions
             .as_ref()
             .and_then(|positions| positions.last())
-            .and_then(|position| position.iter().max().copied())
+            .and_then(|position| {
+                if self.temporal_only_positions {
+                    Some(position[0])
+                } else {
+                    position.iter().max().copied()
+                }
+            })
             .unwrap_or(-1)
             .checked_add(1)
             .ok_or("text continuation position overflow")?;
@@ -288,10 +297,73 @@ mod continuation_tests {
         PromptMetadataMut {
             positions: Some(&mut positions),
             vision_token_indices: Some(&mut indices),
+            ..Default::default()
         }
         .extend_text(3, 5)
         .unwrap();
         assert_eq!(indices, [-1, 128, 129, -1, -1]);
         assert_eq!(positions, [[0; 3], [1, 4, 2], [2, 4, 3], [5; 3], [6; 3]]);
+    }
+
+    #[test]
+    fn bailing_image_ending_continuation_advances_from_temporal_axis_while_qwen_uses_axis_max() {
+        use crate::model::{PromptData, contract::ImageLayoutKind};
+
+        // Direct PromptMetadataMut check with image-ending bottom-right position [5, 8, 9]
+        // (H=8, W=9 > T=5).
+        let mut bailing_pos = vec![[4, 4, 4], [5, 8, 9]];
+        let mut bailing_idx = vec![-1, 0];
+        PromptMetadataMut {
+            positions: Some(&mut bailing_pos),
+            vision_token_indices: Some(&mut bailing_idx),
+            temporal_only_positions: true,
+        }
+        .extend_text(2, 4)
+        .unwrap();
+        assert_eq!(bailing_pos, [[4, 4, 4], [5, 8, 9], [6, 6, 6], [7, 7, 7]]);
+        assert_eq!(bailing_idx, [-1, 0, -1, -1]);
+
+        let mut qwen_pos = vec![[4, 4, 4], [5, 8, 9]];
+        let mut qwen_idx = vec![-1, 0];
+        PromptMetadataMut {
+            positions: Some(&mut qwen_pos),
+            vision_token_indices: Some(&mut qwen_idx),
+            temporal_only_positions: false,
+        }
+        .extend_text(2, 4)
+        .unwrap();
+        assert_eq!(qwen_pos, [[4, 4, 4], [5, 8, 9], [10, 10, 10], [11, 11, 11]]);
+        assert_eq!(qwen_idx, [-1, 0, -1, -1]);
+
+        // Also verify crate::model::prompt_metadata selects the layout mode from ModelConfig.
+        let mut bailing_cfg = crate::model::tests::config();
+        bailing_cfg.contract.frontend.image_layout = Some(ImageLayoutKind::Bailing);
+        let mut bailing_data = PromptData {
+            positions: vec![[4, 4, 4], [5, 8, 9]],
+            vision_token_indices: vec![-1, 0],
+            ..Default::default()
+        };
+        crate::model::prompt_metadata(&bailing_cfg, &mut bailing_data)
+            .extend_text(2, 4)
+            .unwrap();
+        assert_eq!(
+            bailing_data.positions,
+            [[4, 4, 4], [5, 8, 9], [6, 6, 6], [7, 7, 7]]
+        );
+
+        let mut qwen_cfg = crate::model::tests::config();
+        qwen_cfg.contract.frontend.image_layout = Some(ImageLayoutKind::Qwen);
+        let mut qwen_data = PromptData {
+            positions: vec![[4, 4, 4], [5, 8, 9]],
+            vision_token_indices: vec![-1, 0],
+            ..Default::default()
+        };
+        crate::model::prompt_metadata(&qwen_cfg, &mut qwen_data)
+            .extend_text(2, 4)
+            .unwrap();
+        assert_eq!(
+            qwen_data.positions,
+            [[4, 4, 4], [5, 8, 9], [10, 10, 10], [11, 11, 11]]
+        );
     }
 }
