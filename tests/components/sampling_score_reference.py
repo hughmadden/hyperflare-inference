@@ -24,7 +24,7 @@ def scores_reference(Logits, Scores, Slots, Epochs, Live, Generation, Status, Co
     frequency = tl.load(Params + slot * 6 + 5, valid, other=0.)
     x = tl.where(counts > 0, tl.where(x > 0., x / repetition, x * repetition) - presence, x)
     x = x - frequency * counts
-    x = x / tl.where(valid, temperature, 1.)
+    x = x / tl.where(valid & (temperature > 0.), temperature, 1.)
     enabled = tl.load(GrammarEnabled + slot, valid, other=0)
     bits = tl.load(Grammar + slot * WORDS + token // 32, valid & (token < V), other=0).to(tl.uint32)
     allowed = (enabled == 0) | ((bits >> (token % 32)) & 1 != 0)

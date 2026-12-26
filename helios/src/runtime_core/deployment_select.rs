@@ -4886,7 +4886,7 @@ mod tests {
                 codec_layout: None,
             },
             graphs: vec![if speculating {
-                GraphContract {
+                GraphContract { copy_proposals: None,
                     graph: "spec".into(),
                     kind: GraphOperation::Speculative,
                     inputs: vec![ValueBinding {
@@ -4907,7 +4907,7 @@ mod tests {
                     outputs: vec![],
                 }
             } else {
-                GraphContract {
+                GraphContract { copy_proposals: None,
                     graph: "decode".into(),
                     kind: GraphOperation::Decode,
                     inputs: vec![ValueBinding {

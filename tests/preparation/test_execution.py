@@ -513,3 +513,197 @@ def test_prepared_model_rejects_packed_prefill_exceeding_prefill_chunk_size():
             memory_report={},
             session=None,
         )
+
+
+def test_graph_signature_copy_proposals_validation_and_wire_serialization(monkeypatch):
+    ordinary = GraphSignature("decode", 1, 8)
+    hybrid = GraphSignature(
+        "speculative", 1, 16, copy_proposals_supported=True, stochastic_copy_exact=True
+    )
+    copy_only = GraphSignature(
+        "speculative", 1, 16, copy_proposals_supported=True, copy_only=True
+    )
+    mixed = GraphSignature(
+        "mixed",
+        2,
+        4,
+        ("prefill_row",),
+        speculation_enabled=True,
+        prefill_capacity=64,
+        copy_proposals_supported=True,
+        stochastic_copy_exact=True,
+    )
+    assert not ordinary.copy_proposals_supported
+    assert not hybrid.copy_only
+    assert hybrid.stochastic_copy_exact
+    assert copy_only.copy_proposals_supported and copy_only.copy_only
+    assert mixed.copy_proposals_supported and mixed.stochastic_copy_exact
+
+    for invalid, error in (
+        (
+            lambda: GraphSignature("decode", 1, 8, copy_proposals_supported=True),
+            ValueError,
+        ),
+        (
+            lambda: GraphSignature("speculative", 1, 1, copy_proposals_supported=True),
+            ValueError,
+        ),
+        (
+            lambda: GraphSignature("speculative", 1, 16, copy_only=True),
+            ValueError,
+        ),
+        (
+            lambda: GraphSignature(
+                "speculative", 1, 16, copy_proposals_supported=True, copy_only=True,
+                confidence_width=15,
+            ),
+            ValueError,
+        ),
+        (
+            lambda: GraphSignature(
+                "mixed", 2, 4, ("prefill_row",), speculation_enabled=True,
+                prefill_capacity=64, copy_proposals_supported=True, copy_only=True,
+            ),
+            ValueError,
+        ),
+        (
+            lambda: GraphSignature("speculative", 1, 16, stochastic_copy_exact=True),
+            ValueError,
+        ),
+        (
+            lambda: GraphSignature("speculative", 1, 16, copy_proposals_supported=1),
+            TypeError,
+        ),
+        (
+            lambda: GraphSignature(
+                "speculative", 1, 16, copy_proposals_supported=True, copy_only="yes"
+            ),
+            TypeError,
+        ),
+        (
+            lambda: GraphSignature(
+                "speculative", 1, 16, copy_proposals_supported=True,
+                stochastic_copy_exact=0,
+            ),
+            TypeError,
+        ),
+    ):
+        with pytest.raises(error):
+            invalid()
+
+    buffers = dict(_execution().buffers)
+    buffers["prefill_row"] = _tensor("int32", (1,))
+    signatures = {
+        "decode": GraphSignature("decode", 1, 1, ("tokens",)),
+        "verify": hybrid,
+        "copy-only": copy_only,
+        "mixed": mixed,
+    }
+    execution = _execution(
+        graphs=dict.fromkeys(signatures, object()),
+        signatures=signatures,
+        buffers=buffers,
+    )
+    spans = [(4096, 4), (8192, 8), (12288, 2048), (16384, 128), (20480, 1), (24576, 4)]
+    monkeypatch.setattr(
+        execution, "_validate_resources", lambda: (9, [11, 12, 13, 14], spans)
+    )
+    graphs = {graph["name"]: graph for graph in execution.manifest()["graphs"]}
+    assert "copy_proposals" not in graphs["decode"]
+    assert graphs["verify"]["copy_proposals"] == {
+        "copy_only": False,
+        "stochastic_exact": True,
+    }
+    assert graphs["copy-only"]["copy_proposals"] == {
+        "copy_only": True,
+        "stochastic_exact": False,
+    }
+    assert graphs["mixed"]["copy_proposals"] == {
+        "copy_only": False,
+        "stochastic_exact": True,
+    }
+
+
+def test_copy_only_maintains_draft_cursor_contract_emission():
+    from google.protobuf.json_format import ParseDict
+    from ignition.preparation import contract, runtime_core_pb2
+
+    with pytest.raises(TypeError):
+        GraphSignature(
+            "speculative", 1, 16, speculation_enabled=True,
+            copy_proposals_supported=True, copy_only=True,
+            maintains_draft_cursor=1,
+        )
+    with pytest.raises(ValueError):
+        GraphSignature("decode", 1, 1, maintains_draft_cursor=True)
+    with pytest.raises(ValueError):
+        GraphSignature(
+            "speculative", 1, 16, copy_proposals_supported=True, copy_only=True,
+            maintains_draft_cursor=True,
+        )
+    with pytest.raises(ValueError):
+        GraphSignature(
+            "mixed", 2, 1, ("prefill_row",), speculation_enabled=False,
+            prefill_capacity=64, maintains_draft_cursor=True,
+        )
+
+    cursor = {
+        "state": {"buffer": "draft_kv", "offset": 0, "stride": 64, "nbytes": 64},
+        "lag_tokens": 1,
+    }
+    signatures = {
+        "neural": GraphSignature("speculative", 1, 6, speculation_enabled=True),
+        "copy-stateless": GraphSignature(
+            "speculative", 1, 16, speculation_enabled=True,
+            copy_proposals_supported=True, copy_only=True,
+        ),
+        "copy-cursor": GraphSignature(
+            "speculative", 1, 32, speculation_enabled=True,
+            copy_proposals_supported=True, copy_only=True,
+            maintains_draft_cursor=True,
+        ),
+        "hybrid-no-cursor": GraphSignature(
+            "speculative", 1, 6, speculation_enabled=True,
+            copy_proposals_supported=True, maintains_draft_cursor=False,
+        ),
+    }
+    with pytest.raises(ValueError, match="requires a draft cursor"):
+        contract.graph_contracts(
+            {"copy-cursor": signatures["copy-cursor"]},
+            {"speculative": {}},
+            continuation=None,
+            cursor=None,
+        )
+
+    emitted_list = contract.graph_contracts(
+        signatures,
+        {"speculative": {}},
+        continuation=None,
+        cursor=cursor,
+    )
+    parsed = ParseDict(
+        {"version": 3, "graphs": emitted_list},
+        runtime_core_pb2.ModelContract(),
+    )
+    parsed_by_name = {graph.graph: graph for graph in parsed.graphs}
+    assert parsed_by_name["copy-cursor"].HasField("draft_cursor")
+    assert parsed_by_name["copy-cursor"].draft_cursor.state.buffer == "draft_kv"
+    assert parsed_by_name["copy-cursor"].draft_cursor.state.offset == 0
+    assert parsed_by_name["copy-cursor"].draft_cursor.state.stride == 64
+    assert parsed_by_name["copy-cursor"].draft_cursor.state.nbytes == 64
+    assert parsed_by_name["copy-cursor"].draft_cursor.lag_tokens == 1
+    assert not parsed_by_name["copy-stateless"].HasField("draft_cursor")
+
+    emitted = {entry["graph"]: entry for entry in emitted_list}
+    assert emitted["neural"]["draft_cursor"] == cursor
+    assert emitted["copy-stateless"]["draft_cursor"] is None
+    assert emitted["copy-stateless"]["copy_proposals"] == {
+        "copy_only": True,
+        "stochastic_exact": False,
+    }
+    assert emitted["copy-cursor"]["draft_cursor"] == cursor
+    assert emitted["copy-cursor"]["copy_proposals"] == {
+        "copy_only": True,
+        "stochastic_exact": False,
+    }
+    assert emitted["hybrid-no-cursor"]["draft_cursor"] is None

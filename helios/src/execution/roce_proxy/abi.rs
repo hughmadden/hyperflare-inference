@@ -98,6 +98,7 @@ impl RoceSeqAbi {
     }
 
     /// Control-page byte offsets for this ABI.
+    #[cfg_attr(not(feature = "roce"), allow(dead_code))]
     #[inline]
     pub(crate) const fn ctrl_offsets(self) -> &'static RoceCtrlOffsets {
         match self {
@@ -108,6 +109,7 @@ impl RoceSeqAbi {
 }
 
 /// Byte offsets of control-page fields for a given [`RoceSeqAbi`].
+#[cfg_attr(not(feature = "roce"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RoceCtrlOffsets {
     pub seq: usize,
@@ -123,6 +125,7 @@ pub(crate) struct RoceCtrlOffsets {
     pub credit: usize,
 }
 
+#[cfg_attr(not(feature = "roce"), allow(dead_code))]
 const CTRL_OFFSETS_V14: RoceCtrlOffsets = RoceCtrlOffsets {
     seq: CTRL_SEQ * 4,
     error: CTRL_ERROR * 4,
@@ -137,6 +140,7 @@ const CTRL_OFFSETS_V14: RoceCtrlOffsets = RoceCtrlOffsets {
     credit: CTRL_CREDIT * 4,
 };
 
+#[cfg_attr(not(feature = "roce"), allow(dead_code))]
 const CTRL_OFFSETS_V15: RoceCtrlOffsets = RoceCtrlOffsets {
     seq: CTRL15_SEQ,
     error: CTRL15_ERROR,

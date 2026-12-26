@@ -153,7 +153,16 @@ def _lookup_compact(source: torch.Tensor, weight: torch.Tensor, scales: torch.Te
                     timings: torch.Tensor, frame: torch.Tensor, barrier_input: torch.Tensor,
                     barrier_output: torch.Tensor, interval: int, barrier: int,
                     rows: int, event: int) -> None:
+    if hashes.ndim != 2 or hashes.dtype != torch.int64:
+        raise ValueError("flare::staged_engram_compact requires int64 hashes [tokens, heads]")
     tokens, heads = hashes.shape
+    _validate_staged_heads(heads)
+    if rows < 1:
+        raise ValueError("flare::staged_engram_compact requires positive table rows")
+    if count.shape != (1,) or count.dtype != torch.int32:
+        raise ValueError("flare::staged_engram_compact requires an int32 count [1]")
+    if out.shape != (tokens, heads * 256) or out.dtype != torch.bfloat16:
+        raise ValueError("flare::staged_engram_compact requires bfloat16 output [tokens, heads * 256]")
     if (
         weight.ndim != 2
         or weight.dtype != torch.uint8
@@ -174,15 +183,15 @@ def _lookup_compact(source: torch.Tensor, weight: torch.Tensor, scales: torch.Te
             f"flare::staged_engram_compact requires 8-byte uint8 E8M0 scales with >= {tokens * heads} rows, "
             f"got shape {tuple(scales.shape)} {scales.dtype}"
         )
+    # Both kernels use flat offsets. Only alignment can fall back to scalar loads.
+    for name, tensor in (("weight", weight), ("scales", scales), ("hashes", hashes), ("count", count), ("out", out)):
+        if not tensor.is_contiguous() or tensor.device != source.device:
+            raise ValueError(f"flare::staged_engram_compact requires contiguous {name} on {source.device}")
     wait_for_readiness(source, event, timings, frame, interval, barrier_input, barrier_output, barrier)
     if tokens:
         weight_fp8 = weight.view(torch.float8_e4m3fn)
         if (
-            weight.is_contiguous()
-            and scales.is_contiguous()
-            and hashes.is_contiguous()
-            and out.is_contiguous()
-            and (weight.data_ptr() & 15) == 0
+            (weight.data_ptr() & 15) == 0
             and (scales.data_ptr() & 15) == 0
             and (out.data_ptr() & 15) == 0
         ):

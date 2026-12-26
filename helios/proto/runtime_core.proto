@@ -503,6 +503,15 @@ message OutputBinding {
   bool default_variant = 4;
 }
 message TunedBinding { string buffer = 1; string tuning_graph = 2; }
+message CopyProposalCapability {
+  // True when this speculative graph verifies host copy drafts directly without neural
+  // proposals (`generate_proposals=False`, point-mass / copy-only verifier).
+  bool copy_only = 1;
+  // True when this graph performs exact coupled or point-mass verification of host copy drafts
+  // under positive-temperature stochastic sampling (`T > 0`). When false, host copy offers are
+  // restricted to greedy (`T <= 0`) requests.
+  bool stochastic_exact = 2;
+}
 message GraphContract {
   string graph = 1;
   repeated ValueBinding inputs = 2;
@@ -516,6 +525,9 @@ message GraphContract {
   GraphOperation kind = 8;
   repeated TunedBinding tuned_bindings = 9;
   repeated OutputBinding outputs = 10;
+  // Authoritative active copy-proposal capability for this graph. Absent on legacy cores,
+  // which retain neutral-sentinel packing even when `COPY_TOKEN_*` inputs are bound.
+  CopyProposalCapability copy_proposals = 11;
 }
 enum ToolParserKind {
   TOOL_PARSER_UNSPECIFIED = 0;
@@ -1113,6 +1125,9 @@ message ExecutionGraph {
   repeated OutputReadback output_bindings = 16;
   // True when this graph publishes grammar proposals and awaits `Execution.grammar_delivery.ready_event`.
   bool grammar_delivery = 17;
+  // Authoritative active copy-proposal capability matching `GraphContract.copy_proposals`.
+  // Absent on legacy cores so selection and serving preserve neutral-sentinel behavior.
+  CopyProposalCapability copy_proposals = 18;
 }
 message OutputReadback {
   string buffer_name = 1;

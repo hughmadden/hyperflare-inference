@@ -563,6 +563,11 @@ pub(super) struct Metrics {
     checkpoint_extra_work_ns: AtomicU64,
     checkpoint_anchor_guards: AtomicU64,
     pub(super) copyout_headroom_deferrals: AtomicU64,
+    copy_offers: AtomicU64,
+    copy_offered_tokens: AtomicU64,
+    copy_accepted_tokens: AtomicU64,
+    copy_copy_only_rounds: AtomicU64,
+    copy_hybrid_rounds: AtomicU64,
     active_requests: AtomicU64,
     free_slots: AtomicU64,
     retiring_slots: AtomicU64,
@@ -995,6 +1000,14 @@ impl Metrics {
         self.active_requests.store(active as u64, Ordering::Relaxed);
         self.free_slots.store(free as u64, Ordering::Relaxed);
         self.retiring_slots.store(retiring as u64, Ordering::Relaxed);
+    }
+
+    pub fn copy(&self, stats: crate::scheduler::CopyStats) {
+        self.copy_offers.store(stats.steps, Ordering::Relaxed);
+        self.copy_offered_tokens.store(stats.offered_drafts, Ordering::Relaxed);
+        self.copy_accepted_tokens.store(stats.accepted_drafts, Ordering::Relaxed);
+        self.copy_copy_only_rounds.store(stats.copy_only_rounds, Ordering::Relaxed);
+        self.copy_hybrid_rounds.store(stats.hybrid_rounds, Ordering::Relaxed);
     }
 
     pub fn scheduler(&self, stats: SchedulerStats) {
@@ -1448,6 +1461,7 @@ impl Metrics {
         for (name, kind, value) in [
             ("host_cache_background_gate_wait_nanoseconds_total", "counter", gate_stats.background_wait_ns),
             ("host_cache_background_gate_quanta_total", "counter", gate_stats.background_quanta),
+            ("host_cache_capture_payload_bytes_total", "counter", gate_stats.background_payload_bytes),
             ("host_cache_background_batch_bytes", "gauge", gate_stats.background_batch_bytes),
         ] {
             let _ = writeln!(text, "# TYPE flare_{name} {kind}\nflare_{name} {value}");
@@ -1531,6 +1545,38 @@ impl Metrics {
         ] {
             let _ = writeln!(text, "# HELP flare_{name} {help}\n# TYPE flare_{name} counter\nflare_{name} {}",
                              count.load(Ordering::Relaxed));
+        }
+        for (name, help, value) in [
+            (
+                "flare_copy_offers_total",
+                "Host copy-drafting offers recorded by the scheduler.",
+                self.copy_offers.load(Ordering::Relaxed),
+            ),
+            (
+                "flare_copy_offered_tokens_total",
+                "Draft tokens offered to copy-drafting graphs.",
+                self.copy_offered_tokens.load(Ordering::Relaxed),
+            ),
+            (
+                "flare_copy_accepted_tokens_total",
+                "Draft tokens accepted by copy-drafting verification.",
+                self.copy_accepted_tokens.load(Ordering::Relaxed),
+            ),
+            (
+                "flare_copy_copy_only_rounds_total",
+                "Completed copy-only graph rounds.",
+                self.copy_copy_only_rounds.load(Ordering::Relaxed),
+            ),
+            (
+                "flare_copy_hybrid_rounds_total",
+                "Completed hybrid copy/neural graph rounds.",
+                self.copy_hybrid_rounds.load(Ordering::Relaxed),
+            ),
+        ] {
+            let _ = writeln!(
+                text,
+                "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}"
+            );
         }
         text.push_str("# HELP flare_http_requests_total HTTP generation or token-count requests by API, before request validation.\n# TYPE flare_http_requests_total counter\n");
         for (api, count) in [
@@ -2267,7 +2313,19 @@ impl Metrics {
             "Fraction of total KV pool pages held or reserved by active requests ((flare_request_kv_pages + flare_reserved_kv_pages) / flare_total_kv_pages).",
             kv_usage_ratio,
         );
+        render_process_vm_swap_bytes(&mut text, flare_eos::process_vm_swap_bytes());
         text
+    }
+}
+
+fn render_process_vm_swap_bytes(text: &mut String, vm_swap_bytes: Option<u64>) {
+    if let Some(bytes) = vm_swap_bytes {
+        let _ = writeln!(
+            text,
+            "# HELP flare_process_vm_swap_bytes Swapped-out anonymous process memory reported by Linux /proc/self/status VmSwap in bytes.\n\
+             # TYPE flare_process_vm_swap_bytes gauge\n\
+             flare_process_vm_swap_bytes {bytes}"
+        );
     }
 }
 
@@ -3543,6 +3601,33 @@ fn core_capacity_sizes_metrics_to_declared_draft_depth() {
 
 #[cfg(test)]
 #[test]
+fn copy_stats_render_prometheus_counters() {
+    let metrics = Metrics::new(0, 0, 0, 16);
+    metrics.copy(crate::scheduler::CopyStats {
+        steps: 5,
+        offered_drafts: 120,
+        accepted_drafts: 90,
+        full_accepts: 3,
+        copy_only_rounds: 2,
+        hybrid_rounds: 3,
+    });
+    let text = metrics.render();
+    for line in [
+        "flare_copy_offers_total 5",
+        "flare_copy_offered_tokens_total 120",
+        "flare_copy_accepted_tokens_total 90",
+        "flare_copy_copy_only_rounds_total 2",
+        "flare_copy_hybrid_rounds_total 3",
+    ] {
+        assert!(
+            text.lines().any(|value| value == line),
+            "missing {line} in metrics output"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn copy_gate_metrics_render_live_stats_when_attached() {
     let gate = std::sync::Arc::new(
         crate::offload::CopyEngineGate::with_background_batch_bytes(Some(8 << 20)).unwrap(),
@@ -3668,4 +3753,51 @@ fn grammar_readiness_wait_renders_separately_from_embedding_readiness_wait() {
     let rendered = metrics.render();
     assert!(rendered.contains("flare_replay_readiness_wait_nanoseconds_total 15\n"));
     assert!(rendered.contains("flare_grammar_readiness_wait_nanoseconds_total 42\n"));
+
+}
+
+#[cfg(test)]
+#[test]
+fn engram_and_process_vm_swap_bytes_gauge_renders_live_and_sampled() {
+    let mut zero = String::new();
+    render_process_vm_swap_bytes(&mut zero, Some(0));
+    assert!(zero.contains(
+        "# HELP flare_process_vm_swap_bytes Swapped-out anonymous process memory reported by Linux /proc/self/status VmSwap in bytes.\n"
+    ));
+    assert!(zero.contains("# TYPE flare_process_vm_swap_bytes gauge\n"));
+    assert!(zero.contains("flare_process_vm_swap_bytes 0\n"));
+
+    let mut swapped = String::new();
+    render_process_vm_swap_bytes(&mut swapped, Some(262_144));
+    assert!(swapped.contains("flare_process_vm_swap_bytes 262144\n"));
+
+    let mut absent = String::new();
+    render_process_vm_swap_bytes(&mut absent, None);
+    assert!(absent.is_empty());
+
+    let metrics = Metrics::new(0, 0, 0, 16);
+    let rendered = metrics.render();
+    assert_eq!(
+        rendered
+            .lines()
+            .filter(|line| line.starts_with("flare_process_vm_swap_bytes "))
+            .count()
+            <= 1,
+        true
+    );
+    #[cfg(target_os = "linux")]
+    if flare_eos::process_vm_swap_bytes().is_some() {
+        assert!(rendered.contains("# TYPE flare_process_vm_swap_bytes gauge\n"));
+        assert_eq!(
+            rendered
+                .lines()
+                .filter(|line| line.starts_with("flare_process_vm_swap_bytes "))
+                .count(),
+            1
+        );
+    } else {
+        assert!(!rendered.contains("flare_process_vm_swap_bytes"));
+    }
+    #[cfg(not(target_os = "linux"))]
+    assert!(!rendered.contains("flare_process_vm_swap_bytes"));
 }

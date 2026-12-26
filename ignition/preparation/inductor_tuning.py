@@ -14,7 +14,10 @@ from dataclasses import replace
 from pathlib import Path
 
 import torch
+from b12x.preparation import types as lifecycle
 
+from .compilation import _preserve_forward_error
+from .core_storage import guard_cuda_backing
 from .device_binding import (_device_source, _filter_static_autotuners, _freeze_tuning_winners,
                              _iter_triton_assignments)
 
@@ -80,13 +83,13 @@ def _selected(tuner):
 
 
 def _cubin_location(result):
-    from torch._inductor.runtime.triton_heuristics import (
-        GPU_KERNEL_BIN_EXTS,
-        StaticTritonCompileResult,
-        _resolve_load_device,
-        triton_cache_dir,
-        triton_hash_to_path_key,
-    )
+    import torch._inductor.runtime.triton_heuristics as _th
+
+    GPU_KERNEL_BIN_EXTS = _th.GPU_KERNEL_BIN_EXTS
+    StaticTritonCompileResult = _th.StaticTritonCompileResult
+    triton_cache_dir = _th.triton_cache_dir
+    triton_hash_to_path_key = _th.triton_hash_to_path_key
+    resolve_load_device = getattr(_th, "_resolve_load_device", None)
 
     kernel = result.kernel
     if isinstance(result, StaticTritonCompileResult):
@@ -97,12 +100,23 @@ def _cubin_location(result):
         if device_type not in GPU_KERNEL_BIN_EXTS:
             raise ValueError(f"unsupported static Triton kernel device_type {device_type!r}")
         binary_ext = GPU_KERNEL_BIN_EXTS[device_type]
+        if resolve_load_device is not None:
+            cache_device = resolve_load_device(compile_meta.get("device"), device_type)
+        else:
+            raw_device = compile_meta.get("device")
+            if raw_device is None:
+                cache_device = (
+                    torch.cuda.current_device()
+                    if device_type == "cuda" and torch.cuda.is_initialized()
+                    else 0
+                )
+            else:
+                cache_device = raw_device
+        kernel_stem = kernel.name[:150]
         return os.path.join(
-            triton_cache_dir(
-                _resolve_load_device(compile_meta.get("device"), device_type)
-            ),
+            triton_cache_dir(cache_device),
             triton_hash_to_path_key(kernel.hash),
-            f"{kernel.name[:150]}{binary_ext}",
+            f"{kernel_stem}{binary_ext}",
         )
     path = getattr(kernel, "cubin_path", None)
     if not path:
@@ -337,8 +351,6 @@ class InductorSelections:
                     delattr(tuner, name)
 
     def _warm_bounds(self, bounds, run_fn, warmup, *, variant_tag, before_run=None):
-        from .aot import BindingMismatch
-
         bounds = tuple(bounds)
         combined_bindings = {}
         per_bound_was_frozen = []
@@ -358,18 +370,32 @@ class InductorSelections:
             if variant in variants and variants[variant] != identities:
                 raise RuntimeError(f"equivalent compiled forward variant {variant!r} has different Inductor kernels")
             variants[variant] = identities
-        failure = None
-        try:
-            with warmup(), self._tuning(combined_bindings, frozen=was_all_frozen):
-                if before_run is not None:
-                    before_run()
-                run_fn()
-            torch.cuda.current_stream(self.device).synchronize()
-        except Exception as error:
-            if self.coordinator is None and isinstance(error, BindingMismatch):
+
+        def run_once(frozen):
+            try:
+                with (_preserve_forward_error() as invoke, warmup(), guard_cuda_backing(self, bounds, run_fn),
+                      self._tuning(combined_bindings, frozen=frozen)):
+                    if before_run is not None:
+                        before_run()
+                    invoke(run_fn)
+                with guard_cuda_backing(self, bounds, run_fn):
+                    torch.cuda.current_stream(self.device).synchronize()
+            except BaseException as error:
+                # The transient pool can fail its own fence after dispatch has
+                # returned, before the compiled catalog owns these executables.
+                if lifecycle.cuda_work_quarantined():
+                    lifecycle.quarantine_cuda_work(self, bounds, run_fn)
+                # Report the same failure epoch to peers without replacing the
+                # local error and its auxiliary-stream cleanup diagnostics.
+                if isinstance(error, Exception) and self.coordinator is not None:
+                    try:
+                        self._check(f"{type(error).__name__}: {error}")
+                    except Exception as status:
+                        error.add_note(str(status))
                 raise
-            failure = f"{type(error).__name__}: {error}"
-        self._check(failure)
+            self._check(None)
+
+        run_once(was_all_frozen)
         reconciled_identities = self._reconcile_identities(combined_bindings)
         local_bound_modified = tuple(
             (not was_frozen) or installed or bool(identities & reconciled_identities)
@@ -383,18 +409,7 @@ class InductorSelections:
             for index in range(len(bounds))
         )
         if any(any_bound_modified):
-            failure = None
-            try:
-                with warmup(), self._tuning(combined_bindings, frozen=True):
-                    if before_run is not None:
-                        before_run()
-                    run_fn()
-                torch.cuda.current_stream(self.device).synchronize()
-            except Exception as error:
-                if self.coordinator is None and isinstance(error, BindingMismatch):
-                    raise
-                failure = f"{type(error).__name__}: {error}"
-            self._check(failure)
+            run_once(True)
         actual, failure = {}, None
         try:
             for identity, _, tuner in combined_bindings.values():

@@ -625,7 +625,7 @@ mod tests {
                 page_tables: vec![],
             },
             graphs: vec![
-                GraphContract {
+                GraphContract { copy_proposals: None,
                     graph: "encode".into(),
                     kind: GraphOperation::DiffusionEncode,
                     inputs: encode_inputs,
@@ -637,7 +637,7 @@ mod tests {
                     tuned_bindings: vec![],
                     outputs: vec![],
                 },
-                GraphContract {
+                GraphContract { copy_proposals: None,
                     graph: "decode".into(),
                     kind: GraphOperation::DiffusionDecode,
                     inputs: vec![],

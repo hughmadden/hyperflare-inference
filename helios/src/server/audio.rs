@@ -1603,6 +1603,7 @@ async fn handle_speech(
     drop(req.input);
     let prompt = Prompt {
         tokens,
+        prediction_tokens: Vec::new(),
         message_boundaries: Vec::new(),
         data: PromptData {
             language_index,
@@ -2074,6 +2075,7 @@ mod tests {
     fn prompt_cache_salt_separates_raw_and_speech_namespaces_and_chunks_pcm() {
         let base_prompt = |cache_salt: Option<&str>, audio: Option<PreparedAudioInput>| Prompt {
             tokens: vec![1, 2, 3],
+            prediction_tokens: Vec::new(),
             message_boundaries: vec![],
             data: PromptData {
                 audio_reference: audio,
@@ -2802,7 +2804,7 @@ mod tests {
         }
         let mut manifest = crate::model::testing::manifest(&cfg);
         if voice_cloning {
-            cfg.contract.graphs.push(GraphContract {
+            cfg.contract.graphs.push(GraphContract { copy_proposals: None,
                 graph: "audio_encode".into(),
                 kind: GraphOperation::AudioEncode,
                 state_rows_per_request: 1,

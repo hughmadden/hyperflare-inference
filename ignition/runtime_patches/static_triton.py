@@ -5,10 +5,12 @@
 
 from contextlib import contextmanager
 from functools import cached_property
+import inspect
 import os
 from pathlib import Path
 import sys
 import tempfile
+import textwrap
 import threading
 
 from . import _replace
@@ -535,6 +537,10 @@ def _cuda_getstate(self):
 
     state = StaticallyLaunchedTritonKernel.__getstate__(self)
     state.pop("_attributes_launcher", None)
+    if "functions" in state:
+        state["functions"] = {}
+    if "modules" in state:
+        state["modules"] = {}
     return state
 
 
@@ -548,18 +554,36 @@ def replacements():
         StaticTritonCompileResult,
     )
 
-    initialize = _replace(StaticallyLaunchedTritonKernel.__init__, (
-        (
-            '    self.tensordesc_meta = getattr(kernel.metadata, "tensordesc_meta", None)\n'
-            '    self._has_tensordesc = False\n',
-            '    self.tensordesc_meta = getattr(kernel.metadata, "tensordesc_meta", None)\n'
-            '    self.launch_cooperative_grid = getattr(kernel.metadata, "launch_cooperative_grid", False)\n'
-            '    self.launch_pdl = getattr(kernel.metadata, "launch_pdl", False)\n'
-            '    from ignition.runtime_patches.static_triton import _declared_cooperative_grid_policy\n'
-            '    self.cooperative_grid_policy, self.cooperative_min_compute_sms = _declared_cooperative_grid_policy(kernel)\n'
-            '    self._has_tensordesc = False\n',
-        ),
-    ), allow_applied=True)
+    init_source = textwrap.dedent(inspect.getsource(StaticallyLaunchedTritonKernel.__init__))
+    if 'self._has_tensordesc = False\n' in init_source:
+        init_edits = (
+            (
+                '    self.tensordesc_meta = getattr(kernel.metadata, "tensordesc_meta", None)\n'
+                '    self._has_tensordesc = False\n',
+                '    self.tensordesc_meta = getattr(kernel.metadata, "tensordesc_meta", None)\n'
+                '    self.launch_cooperative_grid = getattr(kernel.metadata, "launch_cooperative_grid", False)\n'
+                '    self.launch_pdl = getattr(kernel.metadata, "launch_pdl", False)\n'
+                '    from ignition.runtime_patches.static_triton import _declared_cooperative_grid_policy\n'
+                '    self.cooperative_grid_policy, self.cooperative_min_compute_sms = _declared_cooperative_grid_policy(kernel)\n'
+                '    self._has_tensordesc = False\n',
+            ),
+        )
+    else:
+        init_edits = (
+            (
+                '    # pyrefly: ignore [missing-attribute]\n'
+                '    self.arg_tys = self.arg_ty_from_signature(kernel.src)\n',
+                '    self.tensordesc_meta = getattr(kernel.metadata, "tensordesc_meta", None)\n'
+                '    self.launch_cooperative_grid = getattr(kernel.metadata, "launch_cooperative_grid", False)\n'
+                '    self.launch_pdl = getattr(kernel.metadata, "launch_pdl", False)\n'
+                '    from ignition.runtime_patches.static_triton import _declared_cooperative_grid_policy\n'
+                '    self.cooperative_grid_policy, self.cooperative_min_compute_sms = _declared_cooperative_grid_policy(kernel)\n'
+                '    self._has_tensordesc = False\n'
+                '    # pyrefly: ignore [missing-attribute]\n'
+                '    self.arg_tys = self.arg_ty_from_signature(kernel.src)\n',
+            ),
+        )
+    initialize = _replace(StaticallyLaunchedTritonKernel.__init__, init_edits, allow_applied=True)
     argument_types = _replace(StaticallyLaunchedTritonKernel.arg_ty_from_signature, (
         (
             '    self.full_constexprs = constants\n'
@@ -572,36 +596,91 @@ def replacements():
             '    # Despite requiring them to be passed in, the triton CUDA launcher\n',
         ),
     ), allow_applied=True)
-    run = _replace(StaticallyLaunchedTritonKernel.run, (
-        (
-            '    # Get rid of constants before passing to cubin launcher\n'
-            '\n'
-            '    if self._has_tensordesc:\n',
-            '    # Get rid of constants before passing to cubin launcher\n'
-            '\n'
-            '    cooperative = getattr(self, "launch_cooperative_grid", False)\n'
-            '    pdl = getattr(self, "launch_pdl", False)\n'
-            '    if cooperative or pdl:\n'
-            '        self._run_launch_attributes(function, grid_x, grid_y, grid_z, stream, args,\n'
-            '                                    cooperative, pdl)\n'
-            '        return\n'
-            '\n'
-            '    if self._has_tensordesc:\n',
-        ),
-    ), allow_applied=True)
-    fast_launcher = _replace(CachingAutotuner._build_fast_launcher, (
-        (
-            '        kernel = runner.__self__\n'
-            '        # compile-on-one-rank kernels keep their loaded handles per device, so\n',
-            '        kernel = runner.__self__\n'
-            '        # The fast launch ABI cannot retain cooperative or PDL launch attributes.\n'
-            '        if getattr(kernel, "launch_cooperative_grid", False) or getattr(\n'
-            '            kernel, "launch_pdl", False\n'
-            '        ):\n'
-            '            return None\n'
-            '        # compile-on-one-rank kernels keep their loaded handles per device, so\n',
-        ),
-    ), allow_applied=True)
+    run_source = textwrap.dedent(inspect.getsource(StaticallyLaunchedTritonKernel.run))
+    if 'if self._has_tensordesc:\n' in run_source:
+        run_edits = (
+            (
+                '    # Get rid of constants before passing to cubin launcher\n'
+                '\n'
+                '    if self._has_tensordesc:\n',
+                '    # Get rid of constants before passing to cubin launcher\n'
+                '\n'
+                '    cooperative = getattr(self, "launch_cooperative_grid", False)\n'
+                '    pdl = getattr(self, "launch_pdl", False)\n'
+                '    if cooperative or pdl:\n'
+                '        self._run_launch_attributes(function, grid_x, grid_y, grid_z, stream, args,\n'
+                '                                    cooperative, pdl)\n'
+                '        return\n'
+                '\n'
+                '    if self._has_tensordesc:\n',
+            ),
+        )
+    else:
+        run_edits = (
+            (
+                '    if self.function is None:\n'
+                '        raise AssertionError("load_kernel() must be called before run()")\n',
+                '    function = (\n'
+                '        self.functions[self._current_device()]\n'
+                '        if getattr(self, "device_agnostic", False)\n'
+                '        else self.function\n'
+                '    )\n'
+                '    if function is None:\n'
+                '        raise AssertionError("load_kernel() must be called before run()")\n',
+            ),
+            (
+                '    # Get rid of constants before passing to cubin launcher\n'
+                '\n'
+                '    arg_tys = self.arg_tys\n',
+                '    # Get rid of constants before passing to cubin launcher\n'
+                '\n'
+                '    cooperative = getattr(self, "launch_cooperative_grid", False)\n'
+                '    pdl = getattr(self, "launch_pdl", False)\n'
+                '    if cooperative or pdl:\n'
+                '        self._run_launch_attributes(function, grid_x, grid_y, grid_z, stream, args,\n'
+                '                                    cooperative, pdl)\n'
+                '        return\n'
+                '\n'
+                '    arg_tys = self.arg_tys\n',
+            ),
+            (
+                '    self.C_impl._launch_kernel(\n'
+                '        self.function,\n',
+                '    self.C_impl._launch_kernel(\n'
+                '        function,\n',
+            ),
+        )
+    run = _replace(StaticallyLaunchedTritonKernel.run, run_edits, allow_applied=True)
+    fast_source = textwrap.dedent(inspect.getsource(CachingAutotuner._build_fast_launcher))
+    if '# compile-on-one-rank kernels keep their loaded handles per device, so\n' in fast_source:
+        fast_edits = (
+            (
+                '        kernel = runner.__self__\n'
+                '        # compile-on-one-rank kernels keep their loaded handles per device, so\n',
+                '        kernel = runner.__self__\n'
+                '        # The fast launch ABI cannot retain cooperative or PDL launch attributes.\n'
+                '        if getattr(kernel, "launch_cooperative_grid", False) or getattr(\n'
+                '            kernel, "launch_pdl", False\n'
+                '        ):\n'
+                '            return None\n'
+                '        # compile-on-one-rank kernels keep their loaded handles per device, so\n',
+            ),
+        )
+    else:
+        fast_edits = (
+            (
+                '        kernel = runner.__self__\n'
+                '        cu_function = kernel.function\n',
+                '        kernel = runner.__self__\n'
+                '        # The fast launch ABI cannot retain cooperative or PDL launch attributes.\n'
+                '        if getattr(kernel, "launch_cooperative_grid", False) or getattr(\n'
+                '            kernel, "launch_pdl", False\n'
+                '        ):\n'
+                '            return None\n'
+                '        cu_function = kernel.function\n',
+            ),
+        )
+    fast_launcher = _replace(CachingAutotuner._build_fast_launcher, fast_edits, allow_applied=True)
     can_launch = _replace(StaticTritonCompileResult.can_statically_launch, (
         ('@staticmethod\n', ''),
         (
@@ -641,22 +720,173 @@ def replacements():
             '        self.cubin_path = filepath  # pyre-ignore\n',
         ),
     ), allow_applied=True)
-    agnostic_cubin_path = _replace(StaticallyLaunchedTritonKernel._agnostic_cubin_path, (
+    from torch._higher_order_ops import triton_kernel_wrap
+
+    analyze_access = _replace(triton_kernel_wrap.analyze_kernel_access.fn, (
         (
-            '    os.makedirs(os.path.dirname(self.cubin_path), exist_ok=True)\n'
-            '    with open(self.cubin_path, "wb") as f:\n'
-            '        f.write(self.cubin_raw)\n',
-            '    from ignition.runtime_patches.static_triton import write_cubin_atomic\n'
+            '@MemoizeWithCycleCheck\n',
+            '',
+        ),
+        (
+            '    def _find_arg_access_count(\n'
+            '        initial_stack: list[Param | Intermediate],\n'
+            '        skip_loads: bool,\n'
+            '    ) -> dict[int, int]:\n'
+            '        """DFS traversal to find argument indices that are accessed (and how many times they are accessed)."""\n'
+            '        access_count = dict()\n'
+            '        stack = initial_stack[:]\n'
             '\n'
-            '    write_cubin_atomic(self.cubin_path, self.cubin_raw)\n',
+            '        while stack:\n'
+            '            arg = stack.pop()\n'
+            '\n'
+            '            if isinstance(arg, Param):\n'
+            '                if arg.idx >= num_args:\n'
+            '                    continue\n'
+            '                if tensor_arg_indices is not None and arg.idx not in tensor_arg_indices:\n'
+            '                    continue\n'
+            '                if arg.idx not in access_count:\n'
+            '                    access_count[arg.idx] = 1\n'
+            '                else:\n'
+            '                    access_count[arg.idx] += 1\n'
+            '            elif isinstance(arg, Intermediate) and not arg.fake():\n'
+            '                for op in ops[arg]:\n'
+            '                    if skip_loads and op.name == "tt.load":\n'
+            '                        continue\n'
+            '                    if op.name in POINTER_ONLY_OPS:\n'
+            '                        stack.append(op.args[0])\n'
+            '                    else:\n'
+            '                        stack.extend(op.args)\n'
+            '\n'
+            '        return access_count\n',
+            '    def _find_arg_access_count(\n'
+            '        initial_stack: list[Param | Intermediate],\n'
+            '        skip_loads: bool,\n'
+            '    ) -> dict[int, int]:\n'
+            '        """Linear-time DAG traversal (clamped at 2) to find accessed argument indices."""\n'
+            '        if not skip_loads:\n'
+            '            access_count: dict[int, int] = {}\n'
+            '            visited: set[Intermediate] = set()\n'
+            '            stack = initial_stack[:]\n'
+            '            while stack:\n'
+            '                arg = stack.pop()\n'
+            '                if isinstance(arg, Param):\n'
+            '                    if arg.idx >= num_args:\n'
+            '                        continue\n'
+            '                    if tensor_arg_indices is not None and arg.idx not in tensor_arg_indices:\n'
+            '                        continue\n'
+            '                    access_count[arg.idx] = 1\n'
+            '                elif isinstance(arg, Intermediate) and not arg.fake():\n'
+            '                    if arg in visited:\n'
+            '                        continue\n'
+            '                    visited.add(arg)\n'
+            '                    for op in ops[arg]:\n'
+            '                        if op.name in POINTER_ONLY_OPS:\n'
+            '                            stack.append(op.args[0])\n'
+            '                        else:\n'
+            '                            stack.extend(op.args)\n'
+            '            return access_count\n'
+            '\n'
+            '        def _children(node: Intermediate):\n'
+            '            out = []\n'
+            '            for op in ops[node]:\n'
+            '                if op.name == "tt.load":\n'
+            '                    continue\n'
+            '                if op.name in POINTER_ONLY_OPS:\n'
+            '                    out.append(op.args[0])\n'
+            '                else:\n'
+            '                    out.extend(op.args)\n'
+            '            return out\n'
+            '\n'
+            '        memo: dict[Intermediate, dict[int, int]] = {}\n'
+            '        visiting: set[Intermediate] = set()\n'
+            '        cyclic: set[Intermediate] = set()\n'
+            '        for root in initial_stack:\n'
+            '            if not (isinstance(root, Intermediate) and not root.fake()) or root in memo:\n'
+            '                continue\n'
+            '            dfs: list[tuple[Intermediate, bool]] = [(root, False)]\n'
+            '            while dfs:\n'
+            '                node, expanded = dfs.pop()\n'
+            '                if expanded:\n'
+            '                    visiting.discard(node)\n'
+            '                    if node in memo:\n'
+            '                        continue\n'
+            '                    counts: dict[int, int] = {}\n'
+            '                    for child in _children(node):\n'
+            '                        if isinstance(child, Param):\n'
+            '                            if child.idx >= num_args:\n'
+            '                                continue\n'
+            '                            if tensor_arg_indices is not None and child.idx not in tensor_arg_indices:\n'
+            '                                continue\n'
+            '                            prev = counts.get(child.idx, 0)\n'
+            '                            counts[child.idx] = 2 if prev >= 1 else 1\n'
+            '                        elif isinstance(child, Intermediate) and not child.fake():\n'
+            '                            sub = memo.get(child)\n'
+            '                            if sub:\n'
+            '                                for idx, cnt in sub.items():\n'
+            '                                    prev = counts.get(idx, 0)\n'
+            '                                    nxt = prev + cnt\n'
+            '                                    counts[idx] = 2 if nxt >= 2 else nxt\n'
+            '                    if node in cyclic:\n'
+            '                        for idx in counts:\n'
+            '                            counts[idx] = 2\n'
+            '                    memo[node] = counts\n'
+            '                else:\n'
+            '                    if node in memo:\n'
+            '                        continue\n'
+            '                    if node in visiting:\n'
+            '                        cyclic.add(node)\n'
+            '                        continue\n'
+            '                    visiting.add(node)\n'
+            '                    dfs.append((node, True))\n'
+            '                    for child in _children(node):\n'
+            '                        if isinstance(child, Intermediate) and not child.fake():\n'
+            '                            if child in visiting:\n'
+            '                                cyclic.add(child)\n'
+            '                            elif child not in memo:\n'
+            '                                dfs.append((child, False))\n'
+            '\n'
+            '        access_count = {}\n'
+            '        for arg in initial_stack:\n'
+            '            if isinstance(arg, Param):\n'
+            '                if arg.idx >= num_args:\n'
+            '                    continue\n'
+            '                if tensor_arg_indices is not None and arg.idx not in tensor_arg_indices:\n'
+            '                    continue\n'
+            '                prev = access_count.get(arg.idx, 0)\n'
+            '                access_count[arg.idx] = 2 if prev >= 1 else 1\n'
+            '            elif isinstance(arg, Intermediate) and not arg.fake():\n'
+            '                for idx, cnt in memo.get(arg, {}).items():\n'
+            '                    prev = access_count.get(idx, 0)\n'
+            '                    nxt = prev + cnt\n'
+            '                    access_count[idx] = 2 if nxt >= 2 else nxt\n'
+            '\n'
+            '        if cyclic:\n'
+            '            seen: set[Intermediate] = set()\n'
+            '            q: list[Param | Intermediate] = list(cyclic)\n'
+            '            while q:\n'
+            '                arg = q.pop()\n'
+            '                if isinstance(arg, Param):\n'
+            '                    if arg.idx >= num_args:\n'
+            '                        continue\n'
+            '                    if tensor_arg_indices is not None and arg.idx not in tensor_arg_indices:\n'
+            '                        continue\n'
+            '                    access_count[arg.idx] = 2\n'
+            '                elif isinstance(arg, Intermediate) and not arg.fake():\n'
+            '                    if arg in seen:\n'
+            '                        continue\n'
+            '                    seen.add(arg)\n'
+            '                    q.extend(_children(arg))\n'
+            '\n'
+            '        return access_count\n',
         ),
     ), allow_applied=True)
-    return [
+
+    items = [
+        (triton_kernel_wrap.analyze_kernel_access, 'fn', analyze_access),
         (StaticallyLaunchedTritonKernel, '__init__', initialize),
         (StaticallyLaunchedTritonKernel, 'arg_ty_from_signature', argument_types),
         (StaticallyLaunchedTritonKernel, 'run', run),
         (StaticallyLaunchedTritonKernel, 'reload_cubin_from_raw', reload_from_raw),
-        (StaticallyLaunchedTritonKernel, '_agnostic_cubin_path', agnostic_cubin_path),
         (StaticallyLaunchedCudaKernel, '_attributes_launcher', cached_property(_attributes_launcher)),
         (StaticallyLaunchedCudaKernel, '_run_launch_attributes', _run_launch_attributes),
         (StaticallyLaunchedCudaKernel, '__getstate__', _cuda_getstate),
@@ -664,3 +894,16 @@ def replacements():
         (StaticTritonCompileResult, 'can_statically_launch', staticmethod(can_launch)),
         (StaticTritonCompileResult, 'reload_cubin_path', reload_path),
     ]
+    if hasattr(StaticallyLaunchedTritonKernel, '_agnostic_cubin_path'):
+        agnostic_cubin_path = _replace(StaticallyLaunchedTritonKernel._agnostic_cubin_path, (
+            (
+                '    os.makedirs(os.path.dirname(self.cubin_path), exist_ok=True)\n'
+                '    with open(self.cubin_path, "wb") as f:\n'
+                '        f.write(self.cubin_raw)\n',
+                '    from ignition.runtime_patches.static_triton import write_cubin_atomic\n'
+                '\n'
+                '    write_cubin_atomic(self.cubin_path, self.cubin_raw)\n',
+            ),
+        ), allow_applied=True)
+        items.insert(4, (StaticallyLaunchedTritonKernel, '_agnostic_cubin_path', agnostic_cubin_path))
+    return items

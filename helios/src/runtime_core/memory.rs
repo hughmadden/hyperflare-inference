@@ -1755,6 +1755,188 @@ pub(super) fn pinned_device_extra_kv_bytes(
         })
 }
 
+/// Exact physical host-VMM bytes required for `snapshots` unaliased continuation snapshot rows
+/// past `execution` on `core`, matching `Layout::new_host_snapshots`.
+pub(super) fn host_snapshot_row_bytes(
+    core: &Core,
+    execution: u64,
+    snapshots: u64,
+) -> Result<u64> {
+    if snapshots == 0 {
+        return Ok(0);
+    }
+    let total_rows = execution
+        .checked_add(snapshots)
+        .ok_or_else(|| invalid("snapshot row count overflows continuation extent"))?;
+    let fixed = bytes(core, 0, execution)?;
+    let full = bytes(core, 0, total_rows)?;
+    Ok(full.saturating_sub(fixed))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HostVmmSnapshotPlan {
+    pub(super) active: bool,
+    pub(super) snapshot_rows: u64,
+    pub(super) host_bytes_total: u64,
+    pub(super) device_page_table_bytes: u64,
+    pub(super) reason: &'static str,
+}
+
+/// Plan unaliased host-VMM snapshot row capacity across local `cores`, failing closed to the
+/// existing aliased layout whenever disabled, unsupported by `host_vmm_properties()`, or
+/// constrained by available host RAM.
+pub(super) fn plan_host_vmm_snapshots(
+    cores: &[Core],
+    execution: u64,
+    computed_snapshots: u64,
+    config: super::cache_memory::HostVmmSnapshotConfig,
+    capable: bool,
+    host_ram_available: u64,
+) -> Result<HostVmmSnapshotPlan> {
+    if !config.enabled {
+        return Ok(HostVmmSnapshotPlan {
+            active: false,
+            snapshot_rows: computed_snapshots,
+            host_bytes_total: 0,
+            device_page_table_bytes: 0,
+            reason: "disabled",
+        });
+    }
+    if !capable || cores.is_empty() {
+        return Ok(HostVmmSnapshotPlan {
+            active: false,
+            snapshot_rows: computed_snapshots,
+            host_bytes_total: 0,
+            device_page_table_bytes: 0,
+            reason: "unsupported",
+        });
+    }
+    let mut max_virtual = u32::MAX as u64 - execution;
+    for core in cores {
+        let row = core
+            .allocations
+            .iter()
+            .find_map(|a| a.sizing.as_ref().filter(|s| s.capacity == 0))
+            .ok_or_else(|| invalid("model requires continuation-row allocation"))?;
+        if row.maximum < execution {
+            return Err(invalid(
+                "continuation virtual extent cannot hold execution state and prefix cache",
+            ));
+        }
+        max_virtual = max_virtual.min(row.maximum - execution);
+    }
+    if max_virtual == 0 {
+        return Ok(HostVmmSnapshotPlan {
+            active: false,
+            snapshot_rows: 0,
+            host_bytes_total: 0,
+            device_page_table_bytes: 0,
+            reason: "no_virtual_rows",
+        });
+    }
+    let target_rows = if config.explicit_rows {
+        max_virtual.min(config.max_rows)
+    } else {
+        let base = if computed_snapshots > 0 {
+            computed_snapshots
+        } else {
+            max_virtual
+        };
+        base.min(max_virtual).min(config.max_rows)
+    };
+    if target_rows == 0 {
+        return Ok(HostVmmSnapshotPlan {
+            active: false,
+            snapshot_rows: computed_snapshots,
+            host_bytes_total: 0,
+            device_page_table_bytes: 0,
+            reason: "disabled",
+        });
+    }
+    let host_ram_budget = if config.explicit_rows {
+        host_ram_available
+    } else {
+        host_ram_available / 2
+    };
+    let total_host_bytes_for = |snapshots: u64| -> Result<u64> {
+        cores.iter().try_fold(0u64, |acc, core| {
+            let need = host_snapshot_row_bytes(core, execution, snapshots)?;
+            acc.checked_add(need)
+                .ok_or_else(|| invalid("host VMM snapshot footprint overflow"))
+        })
+    };
+    let mut lo = 0u64;
+    let mut hi = target_rows;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if total_host_bytes_for(mid)? <= host_ram_budget {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 {
+        return Ok(HostVmmSnapshotPlan {
+            active: false,
+            snapshot_rows: computed_snapshots,
+            host_bytes_total: 0,
+            device_page_table_bytes: 0,
+            reason: "insufficient_host_ram",
+        });
+    }
+    Ok(HostVmmSnapshotPlan {
+        active: true,
+        snapshot_rows: lo,
+        host_bytes_total: total_host_bytes_for(lo)?,
+        device_page_table_bytes: 0,
+        reason: "active",
+    })
+}
+
+/// Bounded host-RAM reservation kept away from `HOST_POOL` (`async_transfers`) when
+/// `--pool-ram` is unset and `kv_cache_extend == Off` so `plan_host_vmm_snapshots` is not
+/// starved to zero rows.
+fn host_vmm_snapshot_host_ram_reserve(
+    cores: &[Core],
+    execution: u64,
+    config: super::cache_memory::HostVmmSnapshotConfig,
+    capable: bool,
+    discrete_avail: u64,
+) -> Result<u64> {
+    if !config.enabled || !capable || cores.is_empty() || discrete_avail == 0 {
+        return Ok(0);
+    }
+    let mut max_virtual = u32::MAX as u64 - execution;
+    for core in cores {
+        let row = core
+            .allocations
+            .iter()
+            .find_map(|a| a.sizing.as_ref().filter(|s| s.capacity == 0))
+            .ok_or_else(|| invalid("model requires continuation-row allocation"))?;
+        if row.maximum < execution {
+            return Ok(0);
+        }
+        max_virtual = max_virtual.min(row.maximum - execution);
+    }
+    let max_rows = max_virtual.min(config.max_rows);
+    if max_rows == 0 {
+        return Ok(0);
+    }
+    let max_bytes = cores.iter().try_fold(0u64, |acc, core| {
+        let need = host_snapshot_row_bytes(core, execution, max_rows)?;
+        acc.checked_add(need)
+            .ok_or_else(|| invalid("host VMM snapshot footprint overflow"))
+    })?;
+    if config.explicit_rows {
+        Ok(max_bytes.min(discrete_avail))
+    } else {
+        // `plan_host_vmm_snapshots` spends at most half of remaining free host RAM when
+        // rows are not explicitly pinned; reserve up to 2x `max_bytes` capped at half of
+        // `discrete_avail` so both host-VMM snapshots and `HOST_POOL` retain capacity.
+        Ok(max_bytes.saturating_mul(2).min(discrete_avail / 2))
+    }
+}
+
 /// Maximum shared snapshot rows aliasable onto `total_pages` of KV backing across `cores`.
 fn snapshot_rows_for_pages(cores: &[Core], execution: u64, total_pages: u64) -> Result<u64> {
     let mut cached = u32::MAX as u64 - execution;
@@ -1839,13 +2021,14 @@ pub(super) struct HostKvPlan {
 /// `ceil(max_dev(kv_owners * peak_host_kv + sum(peak_host_kv.min(cap))) / 256)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct HostPtBudget {
-    per_dev_loads: Vec<(u64, Vec<u64>)>,
+    per_dev_loads: Vec<(u64, u64, Vec<u64>)>,
 }
 
 impl HostPtBudget {
     pub(super) fn uniform(kv_readers: u64) -> Self {
+        let readers = kv_readers.max(1);
         Self {
-            per_dev_loads: vec![(kv_readers.max(1), Vec::new())],
+            per_dev_loads: vec![(readers, readers, Vec::new())],
         }
     }
 
@@ -1856,7 +2039,7 @@ impl HostPtBudget {
         let max_mapped = self
             .per_dev_loads
             .iter()
-            .map(|(kv_owners, row_caps)| {
+            .map(|(kv_owners, _, row_caps)| {
                 let kv_bytes = peak_host_kv.saturating_mul(*kv_owners);
                 let row_bytes = row_caps
                     .iter()
@@ -1868,15 +2051,33 @@ impl HostPtBudget {
         max_mapped.div_ceil(256)
     }
 
+    /// GPU MMU page-table VRAM overhead (`~4 MiB/GiB`) for unaliased host-VMM snapshot rows.
+    pub(super) fn snapshot_pt_bytes(&self, peak_host_snapshots: u64) -> u64 {
+        if peak_host_snapshots == 0 {
+            return 0;
+        }
+        let max_mapped = self
+            .per_dev_loads
+            .iter()
+            .map(|&(_, row_owners, _)| peak_host_snapshots.saturating_mul(row_owners))
+            .max()
+            .unwrap_or(0);
+        let effective = if max_mapped > 0 {
+            max_mapped
+        } else {
+            peak_host_snapshots
+        };
+        effective.div_ceil(256)
+    }
+
     fn max_slope(&self) -> u64 {
         self.per_dev_loads
             .iter()
-            .map(|(kv_owners, row_caps)| kv_owners.saturating_add(row_caps.len() as u64))
+            .map(|(kv_owners, _, row_caps)| kv_owners.saturating_add(row_caps.len() as u64))
             .max()
             .unwrap_or(1)
             .max(1)
     }
-
 }
 
 /// Compute the per-GPU incoming host-VMM page-table budget across spillable KV planes and
@@ -1899,6 +2100,8 @@ fn incoming_host_pt_budget_from_maps(
     execution: u64,
 ) -> HostPtBudget {
     let mut kv_owners_by_dev: std::collections::HashMap<i32, std::collections::HashSet<usize>> =
+        std::collections::HashMap::new();
+    let mut row_owners_by_dev: std::collections::HashMap<i32, std::collections::HashSet<usize>> =
         std::collections::HashMap::new();
     let mut row_caps_by_dev: std::collections::HashMap<
         i32,
@@ -1941,7 +2144,14 @@ fn incoming_host_pt_budget_from_maps(
                 for dev in mapped_devs() {
                     kv_owners_by_dev.entry(dev).or_default().insert(owner_idx);
                 }
-            } else if sizing.capacity == 0 && sizing.maximum > execution && largest_kv > 0 {
+            } else if sizing.capacity == 0 && sizing.maximum > execution {
+                let devs = mapped_devs();
+                for &dev in &devs {
+                    row_owners_by_dev.entry(dev).or_default().insert(owner_idx);
+                }
+                if largest_kv == 0 {
+                    continue;
+                }
                 let row_align = (alloc.alignment as u64).max(1);
                 let row_bytes = sizing.unit_bytes;
                 let has_eligible_spillable = core.allocations.iter().any(|a| {
@@ -1974,7 +2184,7 @@ fn incoming_host_pt_budget_from_maps(
                 if max_alias_bytes == 0 {
                     continue;
                 }
-                for dev in mapped_devs() {
+                for dev in devs {
                     let entry = row_caps_by_dev
                         .entry(dev)
                         .or_default()
@@ -1987,6 +2197,7 @@ fn incoming_host_pt_budget_from_maps(
     }
     let all_devs: std::collections::HashSet<i32> = kv_owners_by_dev
         .keys()
+        .chain(row_owners_by_dev.keys())
         .chain(row_caps_by_dev.keys())
         .copied()
         .collect();
@@ -1997,11 +2208,12 @@ fn incoming_host_pt_budget_from_maps(
         .into_iter()
         .map(|dev| {
             let kv = kv_owners_by_dev.get(&dev).map_or(0, |s| s.len() as u64);
+            let row_owners = row_owners_by_dev.get(&dev).map_or(0, |s| s.len() as u64);
             let rows = row_caps_by_dev
                 .get(&dev)
                 .map(|m| m.values().copied().collect())
                 .unwrap_or_default();
-            (kv, rows)
+            (kv, row_owners, rows)
         })
         .collect();
     HostPtBudget { per_dev_loads }
@@ -3600,6 +3812,279 @@ pub(super) fn capacities(
     Ok((execution + cached, low, cached))
 }
 
+struct CachePlanRequest<'a> {
+    zero_kv: bool,
+    active: u64,
+    width: u64,
+    page_tokens: u64,
+    page_width: u64,
+    virtual_pages: u64,
+    ceiling: Option<PageLimit>,
+    auto_floor_pages: u64,
+    extend: KvCacheExtend,
+    host_ram_available: u64,
+    local_ranks: usize,
+    host_pt_budget: &'a HostPtBudget,
+    host_vmm_supported: bool,
+    host_vmm_snapshot_cfg: super::cache_memory::HostVmmSnapshotConfig,
+    host_vmm_snapshots_capable: bool,
+    cluster_world: Option<usize>,
+}
+
+struct ResolvedCachePlan {
+    local_rows: u64,
+    local_pages: u64,
+    rows: u64,
+    pages: u64,
+    local_device_pages: u64,
+    cluster_device_pages: u64,
+    host_kv_plan: HostKvPlan,
+    host_vmm_snapshot_plan: HostVmmSnapshotPlan,
+}
+
+/// Resolve local KV + host-VMM snapshot capacities, reserve GPU page-table VRAM (`~4 MiB/GiB`)
+/// for active host-VMM snapshot mappings, unanimously agree host-VMM snapshot activation across
+/// multi-host clusters before proposing row counts, and negotiate final `(rows, pages)`.
+fn resolve_cache_plan(
+    cores: &[Core],
+    available: &[u64],
+    replicated_allocs: &std::collections::HashSet<String>,
+    req: CachePlanRequest<'_>,
+    capture_reserve: impl Fn(usize, u64) -> Option<u64>,
+    snapshot_host_ram_budget: impl Fn(u64) -> Result<u64>,
+    agree: &mut dyn super::model::CacheAgreement,
+) -> Result<ResolvedCachePlan> {
+    let execution = execution_row_count(req.active, req.width)?;
+    let solve_for_vram = |vram: &[u64]| -> Result<HostKvPlan> {
+        let (local_rows, local_device_pages, _) = capacities(
+            cores,
+            vram,
+            req.active,
+            req.width,
+            req.page_tokens,
+            req.ceiling,
+            &capture_reserve,
+        )?;
+        if !req.zero_kv && req.extend != KvCacheExtend::Off {
+            converge_host_kv_plan(
+                cores,
+                vram,
+                replicated_allocs,
+                HostKvPlanRequest {
+                    extend: req.extend,
+                    initial_device_pages: local_device_pages,
+                    initial_rows: local_rows,
+                    active: req.active,
+                    width: req.width,
+                    page_tokens: req.page_tokens,
+                    page_width: req.page_width,
+                    virtual_pages: req.virtual_pages,
+                    ceiling: req.ceiling,
+                    auto_floor_pages: req.auto_floor_pages,
+                    host_ram_available: req.host_ram_available,
+                    local_ranks: req.local_ranks,
+                    host_pt_budget: req.host_pt_budget.clone(),
+                    host_vmm_supported: req.host_vmm_supported,
+                },
+                &capture_reserve,
+            )
+        } else {
+            Ok(HostKvPlan {
+                device_pages: local_device_pages,
+                host_pages: 0,
+                total_rows: local_rows,
+                host_bytes_per_rank: 0,
+                cluster_host_bytes: 0,
+                device_page_table_bytes: 0,
+                limiting: None,
+            })
+        }
+    };
+
+    let base_kv_plan = solve_for_vram(available)?;
+    let base_local_rows = base_kv_plan.total_rows;
+
+    let snapshot_bytes_for_rows = |snapshot_rows: u64| -> Result<(u64, u64)> {
+        let mut total = 0u64;
+        let mut peak = 0u64;
+        for core in cores {
+            let need = host_snapshot_row_bytes(core, execution, snapshot_rows)?;
+            total = total
+                .checked_add(need)
+                .ok_or_else(|| invalid("host VMM snapshot footprint overflow"))?;
+            peak = peak.max(need);
+        }
+        Ok((total, peak))
+    };
+
+    let (local_snapshot_plan, active_kv_plan) = if req.zero_kv {
+        (
+            HostVmmSnapshotPlan {
+                active: false,
+                snapshot_rows: 0,
+                host_bytes_total: 0,
+                device_page_table_bytes: 0,
+                reason: "zero_kv",
+            },
+            None,
+        )
+    } else {
+        let base_snapshot_host_ram =
+            if req.host_vmm_snapshots_capable && req.host_vmm_snapshot_cfg.enabled {
+                snapshot_host_ram_budget(base_kv_plan.cluster_host_bytes)?
+            } else {
+                0
+            };
+        let mut plan = plan_host_vmm_snapshots(
+            cores,
+            execution,
+            base_local_rows.saturating_sub(execution),
+            req.host_vmm_snapshot_cfg,
+            req.host_vmm_snapshots_capable,
+            base_snapshot_host_ram,
+        )?;
+        let mut budgeted_kv_plan = None;
+        if plan.active {
+            let try_with_rows = |snapshot_rows: u64| -> Result<Option<(HostKvPlan, u64, u64)>> {
+                let (host_total, peak_host) = snapshot_bytes_for_rows(snapshot_rows)?;
+                let pt_bytes = req.host_pt_budget.snapshot_pt_bytes(peak_host);
+                let vram_after_pt: Vec<u64> = available
+                    .iter()
+                    .map(|&budget| budget.saturating_sub(pt_bytes))
+                    .collect();
+                let Ok(kv_plan) = solve_for_vram(&vram_after_pt) else {
+                    return Ok(None);
+                };
+                let avail_host = snapshot_host_ram_budget(kv_plan.cluster_host_bytes)?;
+                let ram_budget = if req.host_vmm_snapshot_cfg.explicit_rows {
+                    avail_host
+                } else {
+                    avail_host / 2
+                };
+                if host_total <= ram_budget {
+                    Ok(Some((kv_plan, host_total, pt_bytes)))
+                } else {
+                    Ok(None)
+                }
+            };
+            if let Some((kv_plan, host_total, pt_bytes)) = try_with_rows(plan.snapshot_rows)? {
+                plan.host_bytes_total = host_total;
+                plan.device_page_table_bytes = pt_bytes;
+                budgeted_kv_plan = Some(kv_plan);
+            } else {
+                let mut lo = 0u64;
+                let mut hi = plan.snapshot_rows.saturating_sub(1);
+                let mut best: Option<(u64, HostKvPlan, u64, u64)> = None;
+                while lo < hi {
+                    let mid = lo + (hi - lo).div_ceil(2);
+                    if let Some((kv_plan, host_total, pt_bytes)) = try_with_rows(mid)? {
+                        best = Some((mid, kv_plan, host_total, pt_bytes));
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                if let Some((rows, kv_plan, host_total, pt_bytes)) = best {
+                    plan = HostVmmSnapshotPlan {
+                        active: true,
+                        snapshot_rows: rows,
+                        host_bytes_total: host_total,
+                        device_page_table_bytes: pt_bytes,
+                        reason: "active",
+                    };
+                    budgeted_kv_plan = Some(kv_plan);
+                } else {
+                    plan = HostVmmSnapshotPlan {
+                        active: false,
+                        snapshot_rows: base_local_rows.saturating_sub(execution),
+                        host_bytes_total: 0,
+                        device_page_table_bytes: 0,
+                        reason: "insufficient_vram_page_tables",
+                    };
+                }
+            }
+        }
+        (plan, budgeted_kv_plan)
+    };
+
+    // Unanimously agree host-VMM snapshot activation across multi-host ranks BEFORE overriding
+    // `local_rows`, so any rank that cannot activate host-VMM snapshots forces every host back
+    // to aliased rows bounded by `snapshot_rows_for_pages(agreed_pages)`.
+    let agreed_active = if req.zero_kv {
+        false
+    } else if let Some(world) = req.cluster_world {
+        agree.all_ranks_accept(local_snapshot_plan.active, world)?
+    } else {
+        local_snapshot_plan.active
+    };
+
+    let (host_kv_plan, host_vmm_snapshot_plan, local_rows) = if agreed_active {
+        let kv_plan = active_kv_plan.expect("agreed active host-VMM plan must have budgeted KV");
+        let rows = execution
+            .checked_add(local_snapshot_plan.snapshot_rows)
+            .ok_or_else(|| invalid("host VMM snapshot row count overflow"))?;
+        (kv_plan, local_snapshot_plan, rows)
+    } else {
+        let reason = if local_snapshot_plan.active {
+            "cluster_fallback"
+        } else {
+            local_snapshot_plan.reason
+        };
+        (
+            base_kv_plan,
+            HostVmmSnapshotPlan {
+                active: false,
+                snapshot_rows: base_local_rows.saturating_sub(execution),
+                host_bytes_total: 0,
+                device_page_table_bytes: 0,
+                reason,
+            },
+            base_local_rows,
+        )
+    };
+    let local_pages = host_kv_plan.device_pages + host_kv_plan.host_pages;
+    // Fewer pages only shrink KV, and fewer rows only shrink snapshot slots, so the smallest
+    // capacity any rank can back fits every rank.
+    let (rows, pages) = agree.caches((local_rows, local_pages))?;
+    let local_device_pages = host_kv_plan.device_pages.min(pages);
+    let cluster_device_pages = agree.device_pages(local_device_pages)?.min(pages);
+    Ok(ResolvedCachePlan {
+        local_rows,
+        local_pages,
+        rows,
+        pages,
+        local_device_pages,
+        cluster_device_pages,
+        host_kv_plan,
+        host_vmm_snapshot_plan,
+    })
+}
+
+fn merged_snapshot_pages(
+    layouts: &[super::cache_memory::Layout],
+    snapshots: usize,
+) -> Vec<std::ops::Range<u32>> {
+    let mut aliases = vec![u32::MAX..0; snapshots];
+    for layout in layouts {
+        for (union, range) in aliases.iter_mut().zip(&layout.aliases) {
+            if !range.is_empty() {
+                union.start = union.start.min(range.start);
+                union.end = union.end.max(range.end);
+            }
+        }
+    }
+    for range in &mut aliases {
+        if range.start >= range.end {
+            *range = 0..0;
+        }
+    }
+    if aliases.iter().all(|r| r.is_empty()) {
+        Vec::new()
+    } else {
+        aliases
+    }
+}
+
 impl NativeModel {
     /// Refuse an occupied limit smaller than the known fixed model storage before loading it.
     pub(super) unsafe fn check_memory_limit(
@@ -4185,17 +4670,58 @@ impl NativeModel {
                 .as_ref()
                 .is_some_and(|exec| !exec.async_transfers.is_empty())
         });
+        let host_vmm_snapshot_cfg = super::cache_memory::HostVmmSnapshotConfig::from_env();
+        let need_host_vmm_probe = !zero_kv
+            && (options.kv_cache_extend != KvCacheExtend::Off || host_vmm_snapshot_cfg.enabled);
+        let host_vmm_granularities: Vec<Option<u64>> = if need_host_vmm_probe {
+            self.ranks
+                .iter()
+                .map(|rank| {
+                    if rank.memory_class.is_unified() {
+                        return None;
+                    }
+                    unsafe { super::host::host_vmm_properties(&rank.driver, rank.device) }
+                        .ok()
+                        .flatten()
+                        .map(|(_, gran)| gran as u64)
+                })
+                .collect()
+        } else {
+            vec![None; self.ranks.len()]
+        };
+        let host_vmm_snapshots_capable = !zero_kv
+            && !self.ranks.is_empty()
+            && self
+                .ranks
+                .iter()
+                .zip(cores.iter())
+                .zip(&host_vmm_granularities)
+                .all(|((rank, core), gran)| {
+                    let Some(gran) = *gran else {
+                        return false;
+                    };
+                    let mut saw_state_rows = false;
+                    let aligned = core
+                        .allocations
+                        .iter()
+                        .filter(|a| a.sizing.as_ref().is_some_and(|s| s.capacity == 0))
+                        .all(|a| {
+                            saw_state_rows = true;
+                            (a.alignment as u64) != 0 && (a.alignment as u64).is_multiple_of(gran)
+                        });
+                    !rank.memory_class.is_unified() && saw_state_rows && aligned
+                });
         let used_host_before_async = host_future.saturating_add(pool_host_charge);
         let host_ram_before_async = if host_vmm_supported {
             host_budget_for(used_host_before_async)?
         } else {
             0
         };
+        let execution = 1 + active as u64 * width;
         let min_kv_reserve = if has_async_transfers || !device_pool_names.is_empty() {
-            let execution_rows = 1 + active as u64 * width;
             let mut reserve_vec = Vec::with_capacity(cores.len());
             for core in cores.iter() {
-                let req = row_backing_bytes(core, execution_rows)?
+                let req = row_backing_bytes(core, execution)?
                     .checked_add(bytes(core, 1, minimum_pages)?)
                     .ok_or_else(|| invalid("minimum cache footprint overflow"))?;
                 reserve_vec.push(req);
@@ -4349,6 +4875,19 @@ impl NativeModel {
                 && let Some(plan) = discrete_host_plan
             {
                 discrete_avail = plan.async_host_pool_budget_bytes;
+                if host_vmm_snapshots_capable
+                    && host_vmm_snapshot_cfg.enabled
+                    && options.kv_cache_extend == KvCacheExtend::Off
+                {
+                    let snapshot_share = host_vmm_snapshot_host_ram_reserve(
+                        cores,
+                        execution,
+                        host_vmm_snapshot_cfg,
+                        host_vmm_snapshots_capable,
+                        discrete_avail,
+                    )?;
+                    discrete_avail = discrete_avail.saturating_sub(snapshot_share);
+                }
             }
             let mut caps = Vec::with_capacity(cores.len());
             for (idx, ((avail, rank), core)) in available
@@ -4467,9 +5006,8 @@ impl NativeModel {
         } else {
             Vec::new()
         };
-        let execution = 1 + active as u64 * width;
         // Bound GPU page-table VRAM by the maximum number of owner ranks whose spillable KV
-        // planes and continuation-row aliases map into any single destination GPU.
+        // planes and continuation-row allocations map into any single destination GPU.
         let host_pt_budget = incoming_host_pt_budget(&self.ranks, cores, execution);
         // Size, agree cluster-wide, and map any `Capacity::DEVICE_POOL` allocations before
         // choosing the final KV page count. Reserve the KV target across local ranks and
@@ -4637,57 +5175,48 @@ impl NativeModel {
         let capture_reserve = |rank: usize, pages: u64| -> Option<u64> {
             capture_cost(self.ranks[rank].is_unified(), pages, host_growth)
         };
-        let (mut local_rows, local_device_pages, _) = capacities(
+        let ResolvedCachePlan {
+            local_rows,
+            local_pages,
+            rows,
+            pages,
+            local_device_pages,
+            cluster_device_pages,
+            host_kv_plan,
+            host_vmm_snapshot_plan,
+        } = resolve_cache_plan(
             cores,
             &available,
-            active as u64,
-            width,
-            page_tokens,
-            ceiling,
+            &replicated_kv_allocs,
+            CachePlanRequest {
+                zero_kv,
+                active: active as u64,
+                width,
+                page_tokens,
+                page_width,
+                virtual_pages: extent,
+                ceiling,
+                auto_floor_pages,
+                extend: options.kv_cache_extend,
+                host_ram_available: host_ram_avail,
+                local_ranks: self.ranks.len(),
+                host_pt_budget: &host_pt_budget,
+                host_vmm_supported,
+                host_vmm_snapshot_cfg,
+                host_vmm_snapshots_capable,
+                cluster_world: self.cluster().map(|cluster| cluster.world),
+            },
             capture_reserve,
+            |host_kv_total_bytes| {
+                Ok(host_budget_for(
+                    used_host_before_async
+                        .saturating_add(async_transfer_host_total)
+                        .saturating_add(host_kv_total_bytes),
+                )?
+                .saturating_sub(capture_host_reserve))
+            },
+            agree,
         )?;
-        let host_kv_plan = if !zero_kv && options.kv_cache_extend != KvCacheExtend::Off {
-            converge_host_kv_plan(
-                cores,
-                &available,
-                &replicated_kv_allocs,
-                HostKvPlanRequest {
-                    extend: options.kv_cache_extend,
-                    initial_device_pages: local_device_pages,
-                    initial_rows: local_rows,
-                    active: active as u64,
-                    width,
-                    page_tokens,
-                    page_width,
-                    virtual_pages: extent,
-                    ceiling,
-                    auto_floor_pages,
-                    host_ram_available: host_ram_avail,
-                    local_ranks: self.ranks.len(),
-                    host_pt_budget,
-                    host_vmm_supported,
-                },
-                capture_reserve,
-            )?
-        } else {
-            HostKvPlan {
-                device_pages: local_device_pages,
-                host_pages: 0,
-                total_rows: local_rows,
-                host_bytes_per_rank: 0,
-                cluster_host_bytes: 0,
-                device_page_table_bytes: 0,
-                limiting: None,
-            }
-        };
-        local_rows = host_kv_plan.total_rows;
-        let local_pages = host_kv_plan.device_pages + host_kv_plan.host_pages;
-        // Fewer pages only shrink KV, and fewer rows only the snapshot slots aliased into it, so
-        // the smallest capacity any rank can back fits every rank. Snapshot rows need no
-        // dedicated backing; the alias layout below rejects rows the agreed pages cannot back.
-        let (rows, pages) = agree.caches((local_rows, local_pages))?;
-        let local_device_pages = host_kv_plan.device_pages.min(pages);
-        let cluster_device_pages = agree.device_pages(local_device_pages)?.min(pages);
         let limiting = if let Some(host_limit) =
             host_kv_plan.limiting.filter(|_| local_device_pages < pages)
         {
@@ -4785,19 +5314,28 @@ impl NativeModel {
         } else {
             None
         };
+        let snapshot_suffix = if host_vmm_snapshot_plan.active {
+            if rows == local_rows {
+                format!(
+                    "{} host-VMM snapshot slots ({} MiB host RAM)",
+                    rows - execution,
+                    host_vmm_snapshot_plan.host_bytes_total >> 20
+                )
+            } else {
+                format!("{} host-VMM snapshot slots", rows - execution)
+            }
+        } else {
+            format!("{} shared snapshot slots", rows - execution)
+        };
         if zero_kv {
             summary.push_str(&format!(" · {rows} state rows"));
         } else if local_device_pages < pages {
             summary.push_str(&format!(
-                " · {local_device_pages} VRAM + {} host-RAM KV pages · {} shared snapshot slots",
+                " · {local_device_pages} VRAM + {} host-RAM KV pages · {snapshot_suffix}",
                 pages - local_device_pages,
-                rows - execution
             ));
         } else {
-            summary.push_str(&format!(
-                " · {pages} KV pages · {} shared snapshot slots",
-                rows - execution
-            ));
+            summary.push_str(&format!(" · {pages} KV pages · {snapshot_suffix}"));
         }
         #[cfg(target_os = "linux")]
         let meminfo_warning = if self.ranks.iter().any(|rank| rank.is_unified()) {
@@ -4830,6 +5368,8 @@ impl NativeModel {
                     execution,
                     &limiting,
                     host_ram_avail,
+                    host_vmm_snapshot_plan.active,
+                    host_vmm_snapshot_plan.reason,
                 )?
             }
         };
@@ -4933,6 +5473,8 @@ impl NativeModel {
         execution: u64,
         limiting: &str,
         host_ram_avail: u64,
+        host_vmm_snapshots: bool,
+        host_vmm_snapshot_reason: &str,
     ) -> Result<PendingCapacityPublication> {
         let snapshots = rows - execution;
         // Scheduler page ids count the model contract's tokens per page, which
@@ -4956,16 +5498,24 @@ impl NativeModel {
                         .unwrap()
                         .alignment as u64
                 };
-                super::cache_memory::Layout::new(
-                    geometry,
-                    rows - snapshots,
-                    &geometry
-                        .planes
-                        .iter()
-                        .map(|p| alignment(&p.name))
-                        .collect::<Vec<_>>(),
-                    alignment(&geometry.row.name),
-                )
+                let plane_alignments: Vec<_> =
+                    geometry.planes.iter().map(|p| alignment(&p.name)).collect();
+                let row_alignment = alignment(&geometry.row.name);
+                if host_vmm_snapshots {
+                    super::cache_memory::Layout::new_host_snapshots(
+                        geometry,
+                        rows - snapshots,
+                        &plane_alignments,
+                        row_alignment,
+                    )
+                } else {
+                    super::cache_memory::Layout::new(
+                        geometry,
+                        rows - snapshots,
+                        &plane_alignments,
+                        row_alignment,
+                    )
+                }
             })
             .collect::<Result<Vec<_>>>()?;
         let pinned_planes = cores
@@ -4988,22 +5538,9 @@ impl NativeModel {
                 self.ranks.len(),
             ));
         }
-        let mut aliases = vec![u32::MAX..0; snapshots as usize];
-        for layout in &layouts {
-            for (union, range) in aliases.iter_mut().zip(&layout.aliases) {
-                if !range.is_empty() {
-                    union.start = union.start.min(range.start);
-                    union.end = union.end.max(range.end);
-                }
-            }
-        }
-        for range in &mut aliases {
-            if range.start >= range.end {
-                *range = 0..0;
-            }
-        }
+        let snapshot_pages = merged_snapshot_pages(&layouts, snapshots as usize);
         for geometry in &mut geometry {
-            geometry.snapshot_pages = aliases.clone();
+            geometry.snapshot_pages = snapshot_pages.clone();
         }
         let mut gpu_bytes = 0;
         for core in cores.iter_mut() {
@@ -5128,15 +5665,38 @@ impl NativeModel {
         self.server_config["snapshots"] = snapshots.into();
         self.server_config["pages"] = pages.into();
         self.server_config["device_pages"] = cluster_device_pages.into();
+        let total_host_snapshot_bytes: u64 = layouts.iter().map(|l| l.host_snapshot_bytes()).sum();
+        if host_vmm_snapshots {
+            eprintln!(
+                "host_vmm_snapshots=on rows={snapshots} host_mib={} aliases=0",
+                total_host_snapshot_bytes >> 20,
+            );
+        } else {
+            eprintln!("host_vmm_snapshots=off reason={host_vmm_snapshot_reason}");
+        }
         if total_host_bytes > 0 {
-            phase.finish(format!(
-                "{:.1} GiB VRAM + {:.1} GiB host RAM · {} KV tokens ({} VRAM + {} host RAM) · {snapshots} shared snapshot slots · limited by {limiting}",
-                total_device_bytes as f64 / (1u64 << 30) as f64,
-                total_host_bytes as f64 / (1u64 << 30) as f64,
-                pages * logical_page_tokens,
-                local_device_pages * logical_page_tokens,
-                (pages - local_device_pages) * logical_page_tokens,
-            ));
+            let snapshot_label = if host_vmm_snapshots {
+                "host-VMM snapshot slots"
+            } else {
+                "shared snapshot slots"
+            };
+            if local_device_pages < pages {
+                phase.finish(format!(
+                    "{:.1} GiB VRAM + {:.1} GiB host RAM · {} KV tokens ({} VRAM + {} host RAM) · {snapshots} {snapshot_label} · limited by {limiting}",
+                    total_device_bytes as f64 / (1u64 << 30) as f64,
+                    total_host_bytes as f64 / (1u64 << 30) as f64,
+                    pages * logical_page_tokens,
+                    local_device_pages * logical_page_tokens,
+                    (pages - local_device_pages) * logical_page_tokens,
+                ));
+            } else {
+                phase.finish(format!(
+                    "{:.1} GiB VRAM + {:.1} GiB host RAM · {} KV tokens · {snapshots} {snapshot_label} · limited by {limiting}",
+                    total_device_bytes as f64 / (1u64 << 30) as f64,
+                    total_host_bytes as f64 / (1u64 << 30) as f64,
+                    pages * logical_page_tokens,
+                ));
+            }
         } else {
             phase.finish(format!(
                 "{:.1} GiB · {} KV tokens · {snapshots} shared snapshot slots · limited by {limiting}",
@@ -9474,7 +10034,7 @@ Threads:\t48
         );
 
         let mut video_contract = base_contract;
-        video_contract.graphs.push(crate::model::contract::GraphContract {
+        video_contract.graphs.push(crate::model::contract::GraphContract { copy_proposals: None,
             graph: "decode_video".into(),
             kind: crate::model::contract::GraphOperation::DiffusionDecode,
             inputs: vec![],
@@ -10687,5 +11247,396 @@ Threads:\t48
                 && err.contains("but only 12.00 GiB per rank are available"),
             "unexpected refusal message: {err}"
         );
+    }
+
+    #[test]
+    fn host_vmm_snapshot_plan_caps_rows_bounds_host_ram_and_falls_back_cleanly() {
+        let align = 2usize << 20;
+        let row_bytes = 3u64 << 20;
+        let cores: Vec<Core> = (0..8)
+            .map(|_| split_plane_core(align, row_bytes, 4096, &[("kv", 1 << 20, 4096, false)]))
+            .collect();
+        let execution = 9u64;
+        let default_cfg = super::super::cache_memory::HostVmmSnapshotConfig::default();
+
+        let plan = plan_host_vmm_snapshots(
+            &cores,
+            execution,
+            3000,
+            default_cfg,
+            true,
+            256u64 << 30,
+        )
+        .unwrap();
+        assert!(plan.active);
+        assert_eq!(plan.snapshot_rows, 2048);
+        assert_eq!(plan.reason, "active");
+        let per_rank = host_snapshot_row_bytes(&cores[0], execution, 2048).unwrap();
+        assert_eq!(plan.host_bytes_total, per_rank * 8);
+
+        let ram_bound = plan_host_vmm_snapshots(
+            &cores,
+            execution,
+            2048,
+            default_cfg,
+            true,
+            16u64 << 30,
+        )
+        .unwrap();
+        assert!(ram_bound.active);
+        assert!(ram_bound.snapshot_rows > 0 && ram_bound.snapshot_rows < 400);
+        assert!(ram_bound.host_bytes_total <= (8u64 << 30));
+
+        let oom_fallback = plan_host_vmm_snapshots(
+            &cores,
+            execution,
+            512,
+            default_cfg,
+            true,
+            16u64 << 20,
+        )
+        .unwrap();
+        assert!(!oom_fallback.active);
+        assert_eq!(oom_fallback.snapshot_rows, 512);
+        assert_eq!(oom_fallback.host_bytes_total, 0);
+        assert_eq!(oom_fallback.reason, "insufficient_host_ram");
+
+        let unsupported = plan_host_vmm_snapshots(
+            &cores,
+            execution,
+            512,
+            default_cfg,
+            false,
+            256u64 << 30,
+        )
+        .unwrap();
+        assert!(!unsupported.active);
+        assert_eq!(unsupported.snapshot_rows, 512);
+        assert_eq!(unsupported.reason, "unsupported");
+
+        let disabled_cfg = super::super::cache_memory::HostVmmSnapshotConfig::from_env_values(
+            Some("0"),
+            None,
+        );
+        let disabled = plan_host_vmm_snapshots(
+            &cores,
+            execution,
+            512,
+            disabled_cfg,
+            true,
+            256u64 << 30,
+        )
+        .unwrap();
+        assert!(!disabled.active);
+        assert_eq!(disabled.snapshot_rows, 512);
+        assert_eq!(disabled.reason, "disabled");
+
+        let explicit_cfg = super::super::cache_memory::HostVmmSnapshotConfig::from_env_values(
+            Some("1"),
+            Some("3072"),
+        );
+        let explicit = plan_host_vmm_snapshots(
+            &cores,
+            execution,
+            512,
+            explicit_cfg,
+            true,
+            256u64 << 30,
+        )
+        .unwrap();
+        assert!(explicit.active);
+        assert_eq!(explicit.snapshot_rows, 3072);
+    }
+
+    #[test]
+    fn merged_snapshot_pages_clears_all_empty_host_vmm_aliases() {
+        let align = 2usize << 20;
+        let core = split_plane_core(align, 3 << 20, 4096, &[("kv", 2 << 20, 4096, false)]);
+        let execution = 9u64;
+        let snapshots = 16u64;
+        let geom = cache_geometry(&core, 128, execution + snapshots, 256, None).unwrap();
+
+        let host_layout = super::super::cache_memory::Layout::new_host_snapshots(
+            &geom,
+            execution,
+            &[align as u64],
+            align as u64,
+        )
+        .unwrap();
+        assert_eq!(host_layout.aliases.len(), snapshots as usize);
+        assert!(host_layout.aliases.iter().all(|r| r.is_empty()));
+        assert!(
+            merged_snapshot_pages(&[host_layout], snapshots as usize).is_empty(),
+            "all-empty host-VMM aliases must yield empty geometry.snapshot_pages"
+        );
+
+        let aliased_layout = super::super::cache_memory::Layout::new(
+            &geom,
+            execution,
+            &[align as u64],
+            align as u64,
+        )
+        .unwrap();
+        let merged = merged_snapshot_pages(&[aliased_layout], snapshots as usize);
+        assert_eq!(merged.len(), snapshots as usize);
+        assert!(merged.iter().any(|r| !r.is_empty()));
+    }
+
+    #[test]
+    fn host_vmm_snapshots_unanimously_fall_back_to_aliased_on_mixed_two_host_cluster() {
+        use std::sync::mpsc;
+
+        struct TwoHostAgreement {
+            vote_tx: mpsc::Sender<bool>,
+            vote_rx: mpsc::Receiver<bool>,
+            cap_tx: mpsc::Sender<(u64, u64)>,
+            cap_rx: mpsc::Receiver<(u64, u64)>,
+            dev_tx: mpsc::Sender<u64>,
+            dev_rx: mpsc::Receiver<u64>,
+        }
+
+        impl super::super::model::CacheAgreement for TwoHostAgreement {
+            fn caches(&mut self, local: (u64, u64)) -> Result<(u64, u64)> {
+                self.cap_tx.send(local).unwrap();
+                let peer = self.cap_rx.recv().unwrap();
+                Ok((local.0.min(peer.0), local.1.min(peer.1)))
+            }
+
+            fn device_pages(&mut self, local_device: u64) -> Result<u64> {
+                self.dev_tx.send(local_device).unwrap();
+                let peer = self.dev_rx.recv().unwrap();
+                Ok(local_device.min(peer))
+            }
+
+            fn all_ranks_accept(&mut self, local: bool, _world: usize) -> Result<bool> {
+                self.vote_tx.send(local).unwrap();
+                let peer = self.vote_rx.recv().unwrap();
+                Ok(local && peer)
+            }
+        }
+
+        let align = 2usize << 20;
+        let row_bytes = 3_460_000u64;
+        let kv_page_bytes = 2u64 << 20;
+        let execution = 9u64;
+        let core = split_plane_core(align, row_bytes, 4096, &[("kv", kv_page_bytes, 4096, false)]);
+        let expected_aliased_200 =
+            snapshot_rows_for_pages(std::slice::from_ref(&core), execution, 200).unwrap();
+        let expected_aliased_2000 =
+            snapshot_rows_for_pages(std::slice::from_ref(&core), execution, 2000).unwrap();
+        assert_eq!(expected_aliased_2000, 1212);
+        assert!(expected_aliased_200 < expected_aliased_2000);
+
+        let avail_host0 = row_backing_bytes(&core, execution).unwrap() + bytes(&core, 1, 200).unwrap();
+        let avail_host1 = row_backing_bytes(&core, execution).unwrap() + bytes(&core, 1, 2000).unwrap();
+        let cfg = super::super::cache_memory::HostVmmSnapshotConfig::from_env_values(
+            Some("1"),
+            Some("2048"),
+        );
+
+        let (v0_tx, v1_rx) = mpsc::channel();
+        let (v1_tx, v0_rx) = mpsc::channel();
+        let (c0_tx, c1_rx) = mpsc::channel();
+        let (c1_tx, c0_rx) = mpsc::channel();
+        let (d0_tx, d1_rx) = mpsc::channel();
+        let (d1_tx, d0_rx) = mpsc::channel();
+
+        let mut agree0 = TwoHostAgreement {
+            vote_tx: v0_tx,
+            vote_rx: v0_rx,
+            cap_tx: c0_tx,
+            cap_rx: c0_rx,
+            dev_tx: d0_tx,
+            dev_rx: d0_rx,
+        };
+        let mut agree1 = TwoHostAgreement {
+            vote_tx: v1_tx,
+            vote_rx: v1_rx,
+            cap_tx: c1_tx,
+            cap_rx: c1_rx,
+            dev_tx: d1_tx,
+            dev_rx: d1_rx,
+        };
+
+        let empty_map = std::collections::HashMap::new();
+        let pt_budget = incoming_host_pt_budget_from_maps(
+            &[(0, &empty_map)],
+            std::slice::from_ref(&core),
+            execution,
+        );
+        let replicated = std::collections::HashSet::new();
+
+        let (plan0, plan1) = std::thread::scope(|scope| {
+            let h0 = scope.spawn(|| {
+                resolve_cache_plan(
+                    std::slice::from_ref(&core),
+                    &[avail_host0],
+                    &replicated,
+                    CachePlanRequest {
+                        zero_kv: false,
+                        active: 1,
+                        width: 8,
+                        page_tokens: 128,
+                        page_width: 128,
+                        virtual_pages: 4096,
+                        ceiling: None,
+                        auto_floor_pages: 0,
+                        extend: KvCacheExtend::Off,
+                        host_ram_available: 0,
+                        local_ranks: 1,
+                        host_pt_budget: &pt_budget,
+                        host_vmm_supported: false,
+                        host_vmm_snapshot_cfg: cfg,
+                        host_vmm_snapshots_capable: true,
+                        cluster_world: Some(2),
+                    },
+                    |_, _| Some(0),
+                    |_| Ok(256u64 << 30),
+                    &mut agree0,
+                )
+                .unwrap()
+            });
+            let h1 = scope.spawn(|| {
+                resolve_cache_plan(
+                    std::slice::from_ref(&core),
+                    &[avail_host1],
+                    &replicated,
+                    CachePlanRequest {
+                        zero_kv: false,
+                        active: 1,
+                        width: 8,
+                        page_tokens: 128,
+                        page_width: 128,
+                        virtual_pages: 4096,
+                        ceiling: None,
+                        auto_floor_pages: 0,
+                        extend: KvCacheExtend::Off,
+                        host_ram_available: 0,
+                        local_ranks: 1,
+                        host_pt_budget: &pt_budget,
+                        host_vmm_supported: false,
+                        host_vmm_snapshot_cfg: cfg,
+                        host_vmm_snapshots_capable: false,
+                        cluster_world: Some(2),
+                    },
+                    |_, _| Some(0),
+                    |_| Ok(256u64 << 30),
+                    &mut agree1,
+                )
+                .unwrap()
+            });
+            (h0.join().unwrap(), h1.join().unwrap())
+        });
+
+        assert!(!plan0.host_vmm_snapshot_plan.active);
+        assert_eq!(plan0.host_vmm_snapshot_plan.reason, "cluster_fallback");
+        assert!(!plan1.host_vmm_snapshot_plan.active);
+        assert_eq!(plan1.host_vmm_snapshot_plan.reason, "unsupported");
+        assert_eq!(plan0.pages, 200);
+        assert_eq!(plan1.pages, 200);
+        assert_eq!(plan0.rows, execution + expected_aliased_200);
+        assert_eq!(plan1.rows, execution + expected_aliased_200);
+
+        let geom = cache_geometry(&core, 128, plan0.rows, plan0.pages, None).unwrap();
+        let layout = super::super::cache_memory::Layout::new(
+            &geom,
+            execution,
+            &[align as u64],
+            align as u64,
+        )
+        .unwrap();
+        assert_eq!(layout.aliases.len(), expected_aliased_200 as usize);
+    }
+
+    #[test]
+    fn host_vmm_snapshots_step_down_kv_pages_for_gpu_page_table_vram_under_memory_limit() {
+        let gib = 1u64 << 30;
+        let align = 2usize << 20;
+        let row_bytes = 35u64 << 20;
+        let kv_page_bytes = 2u64 << 20;
+        let execution = 9u64;
+        let core = split_plane_core(align, row_bytes, 4096, &[("kv", kv_page_bytes, 65536, false)]);
+
+        let available = limited_budget(
+            MemorySnapshot {
+                free: 96 * gib,
+                total: 96 * gib,
+            },
+            10 * gib,
+            ServingMemoryBudget::for_device(
+                Some(MemoryLimit::Bytes(90 * gib)),
+                DeviceMemoryClass::Discrete,
+                96 * gib,
+            ),
+            HEADROOM_BYTES,
+            false,
+            0,
+        )
+        .unwrap();
+        assert_eq!(available, 80 * gib);
+
+        let (_, base_pages, _) = capacities(
+            std::slice::from_ref(&core),
+            &[available],
+            1,
+            8,
+            128,
+            None,
+            |_, _| Some(0),
+        )
+        .unwrap();
+        let empty_map = std::collections::HashMap::new();
+        let pt_budget = incoming_host_pt_budget_from_maps(
+            &[(0, &empty_map)],
+            std::slice::from_ref(&core),
+            execution,
+        );
+        let cfg = super::super::cache_memory::HostVmmSnapshotConfig::default();
+        let replicated = std::collections::HashSet::new();
+
+        let mut local_agree = |local: (u64, u64)| -> Result<(u64, u64)> { Ok(local) };
+        let plan = resolve_cache_plan(
+            std::slice::from_ref(&core),
+            &[available],
+            &replicated,
+            CachePlanRequest {
+                zero_kv: false,
+                active: 1,
+                width: 8,
+                page_tokens: 128,
+                page_width: 128,
+                virtual_pages: 65536,
+                ceiling: None,
+                auto_floor_pages: 0,
+                extend: KvCacheExtend::Off,
+                host_ram_available: 0,
+                local_ranks: 1,
+                host_pt_budget: &pt_budget,
+                host_vmm_supported: false,
+                host_vmm_snapshot_cfg: cfg,
+                host_vmm_snapshots_capable: true,
+                cluster_world: None,
+            },
+            |_, _| Some(0),
+            |_| Ok(512 * gib),
+            &mut local_agree,
+        )
+        .unwrap();
+
+        assert!(plan.host_vmm_snapshot_plan.active);
+        assert_eq!(plan.host_vmm_snapshot_plan.snapshot_rows, 2048);
+        let expected_host_bytes = host_snapshot_row_bytes(&core, execution, 2048).unwrap();
+        let expected_pt_bytes = expected_host_bytes.div_ceil(256);
+        assert_eq!(expected_host_bytes, 70 * gib);
+        assert_eq!(expected_pt_bytes, 280u64 << 20);
+        assert_eq!(plan.host_vmm_snapshot_plan.device_page_table_bytes, expected_pt_bytes);
+
+        let base_device_bytes =
+            row_backing_bytes(&core, execution).unwrap() + bytes(&core, 1, base_pages).unwrap();
+        assert!(base_device_bytes + expected_pt_bytes > available);
+        assert!(plan.pages < base_pages);
+        let device_bytes =
+            row_backing_bytes(&core, execution).unwrap() + bytes(&core, 1, plan.pages).unwrap();
+        assert!(device_bytes + expected_pt_bytes <= available);
     }
 }

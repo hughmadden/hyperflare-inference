@@ -1210,6 +1210,7 @@ mod binding_tests {
                     state: vec![],
                     state_rows_per_request: 1,
                     draft_cursor: None,
+                    copy_proposals: None,
                     embedding_tables: vec![],
                     pending_token: None,
                     tuned_bindings: vec![],

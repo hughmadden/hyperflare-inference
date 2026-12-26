@@ -26,6 +26,7 @@ pub struct NativeModel {
     pub(super) server_config: serde_json::Value,
     engram: Vec<(std::sync::Arc<crate::engram::Shared>, usize)>,
     pub(super) offload: flare_selene::offload::Startup,
+    offload_hub: std::sync::Arc<crate::offload::transfer::RankHub>,
     copy_gate: Option<std::sync::Arc<crate::offload::CopyEngineGate>>,
     gpu_codec_cubins: Vec<std::sync::Arc<Vec<u8>>>,
     gpu_codecs: crate::offload::GpuCodecSleepHandle,
@@ -69,6 +70,7 @@ struct LoadCatalog {
     engram: Option<protobuf::wire::Engram>,
     options: LoadOptions,
     prepared_active: usize,
+    had_copy_only: bool,
     #[cfg(target_os = "linux")]
     embedding_table_sharing: Option<crate::engram::SharedResident>,
 }
@@ -813,6 +815,9 @@ impl LoadCatalog {
         }
         server_config["assets"] = assets.into();
         let prepared_active = options.select(&mut cores, &mut server_config)?;
+        let had_copy_only = cores
+            .first()
+            .is_some_and(super::selection::has_copy_only_graphs);
         let catalog = Self {
             core_envelope_digest,
             cores,
@@ -824,6 +829,7 @@ impl LoadCatalog {
             engram: descriptor.engram,
             options,
             prepared_active,
+            had_copy_only,
             #[cfg(target_os = "linux")]
             embedding_table_sharing,
         };
@@ -1424,12 +1430,14 @@ impl NativeModel {
             roce,
             options,
             prepared_active,
+            had_copy_only,
             #[cfg(target_os = "linux")]
             embedding_table_sharing,
             ..
         } = catalog;
         let core_envelope_digest = *core_envelope_digest;
         let prepared_active = *prepared_active;
+        let had_copy_only = *had_copy_only;
         let files = &*files;
         let device_labels = options.device_labels.as_deref().unwrap_or(devices);
         let mut embedding_table_shared =
@@ -1493,6 +1501,7 @@ impl NativeModel {
             server_config: server_config.clone(),
             engram: Vec::new(),
             offload: Default::default(),
+            offload_hub: Default::default(),
             copy_gate: None,
             gpu_codec_cubins,
             gpu_codecs: crate::offload::GpuCodecSleepHandle::default(),
@@ -2028,6 +2037,7 @@ impl NativeModel {
                 }
             }
             let engram_loaded_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let embedding_disk_config = options.embedding_disk_config(any_integrated);
             let mut engram_group_plans = engram_group_plans;
             let spawn_engram_loader = |engram_groups: &mut Vec<(crate::engram::Index, Vec<usize>)>,
                                        group_plans: &mut Vec<Vec<crate::engram::TableStoragePlan>>,
@@ -2035,6 +2045,7 @@ impl NativeModel {
              -> Result<EngramBgGuard> {
                 let workers = options.embedding_workers();
                 let gather_threads = crate::engram::default_gather_threads();
+                let disk_config = embedding_disk_config;
                 let mut mapped_files = std::collections::BTreeMap::new();
                 let mut direct_files = Vec::new();
                 for (index, _) in engram_groups.iter_mut() {
@@ -2113,6 +2124,7 @@ impl NativeModel {
                                                         Some(cancel_ref),
                                                         #[cfg(target_os = "linux")]
                                                         sharing,
+                                                        disk_config,
                                                     )
                                                     .map(|prepared| (ranks, tokens, prepared))
                                                 }),
@@ -2656,6 +2668,13 @@ impl NativeModel {
                     };
                     if slots != prepared_active {
                         model.server_config["max_active"] = slots.into();
+                        if let Some(core) = cores.first() {
+                            super::selection::sync_speculative_token_capacity(
+                                &mut model.server_config,
+                                core,
+                                had_copy_only,
+                            );
+                        }
                         let class_cap = super::policy::automatic_concurrency_ceiling(
                             host_class,
                             options.memory_limit,
@@ -3381,16 +3400,21 @@ impl NativeModel {
     }
 
     fn attach_offload(&mut self, prepared: crate::offload::Preparation) -> Result<String> {
-        let copiers = crate::offload::transfer::Copiers::with_shared_gpu_codecs(
+        let copiers = crate::offload::transfer::Copiers::with_shared_gpu_codecs_and_hub(
             self.gpu_codec_cubins.clone(),
             self.gpu_codecs.shared(),
             self.copy_gate.clone(),
+            self.offload_hub.clone(),
         );
         Ok(self.offload.attach(prepared, &copiers)?)
     }
 
     pub fn copy_gate(&self) -> Option<std::sync::Arc<crate::offload::CopyEngineGate>> {
         self.copy_gate.clone()
+    }
+
+    pub fn offload_hub(&self) -> std::sync::Arc<crate::offload::transfer::RankHub> {
+        self.offload_hub.clone()
     }
 
     fn parallel<F: super::payload::Files>(
@@ -3453,11 +3477,12 @@ impl NativeModel {
                 }
                 manifest.copy_gate = self.copy_gate.clone();
                 manifest.offload = self.offload.binding(index).map(|b| {
-                    crate::offload::Binding::new(
+                    crate::offload::Binding::with_hub(
                         b,
                         self.gpu_codec_cubins.clone(),
                         self.copy_gate.clone(),
                         self.gpu_codecs.clone(),
+                        self.offload_hub.clone(),
                     )
                 });
                 if let Some((shared, delivery_rank)) = self.engram.get(index) {
@@ -4192,6 +4217,7 @@ mod tests {
             core_envelope_digest: [0; 32],
             engram: Vec::new(),
             offload: Default::default(),
+            offload_hub: Default::default(),
             copy_gate: None,
             cluster: None,
             roce: Vec::new(),
@@ -4345,6 +4371,25 @@ mod tests {
         assert_eq!(copy_gate_policy(4, true, true, true), (false, true));
         // Single-rank / multi-host RoCE rank does not enable PCIe peer-access gating.
         assert_eq!(copy_gate_policy(1, false, false, false), (false, false));
+        // W1-P1-04: non-peer topologies (single-rank UMA / all-NVLink without peer-copy nodes)
+        // must keep copy_gate = None so outbound offload retains full 16 MiB BATCH_BYTES quanta
+        // (active-load copyout deferral is driven independently by `self.store.is_some()`).
+        for (ranks, nvlink, peer_copy, peer_access) in [
+            (1, false, false, false),
+            (4, true, false, true),
+        ] {
+            let (_gate_peer, enable_gate) =
+                copy_gate_policy(ranks, nvlink, peer_copy, peer_access);
+            assert!(!enable_gate);
+            assert_eq!(
+                crate::offload::transfer::copy_batch_limit_for_gate(
+                    flare_selene::Direction::Out,
+                    None,
+                ),
+                crate::cuda::BATCH_BYTES,
+                "non-peer topologies must keep 16 MiB outbound batch quanta"
+            );
+        }
     }
 
     #[test]

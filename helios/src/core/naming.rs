@@ -114,7 +114,7 @@ pub const GB300_DEVICES: [u32; 9] = [
 ];
 
 const PCI_PLATFORMS: &[(&str, &[u32])] = &[
-    ("ad102", &[0x2684]),
+    ("ad102", &[0x2684, 0x2685]),
     ("ga100", &GA100_DEVICES),
     ("ga102", &GA102_DEVICES),
     ("ga103", &GA103_DEVICES),
@@ -384,7 +384,9 @@ mod tests {
                 );
             }
         }
-        // Representative literals across Ampere and Blackwell dies.
+        // Representative literals across Ada, Ampere, and Blackwell dies.
+        assert_eq!(platform_from_pci(0x2684_10de), Some("ad102"));
+        assert_eq!(platform_from_pci(0x2685_10de), Some("ad102"));
         assert_eq!(platform_from_pci(0x20b2_10de), Some("ga100"));
         assert_eq!(platform_from_pci(0x2204_10de), Some("ga102"));
         assert_eq!(platform_from_pci(0x2230_10de), Some("ga102"));
@@ -420,6 +422,12 @@ mod tests {
         assert_eq!(platform_from_capability(11, 0), Some("gb10b"));
         assert_eq!(platform_from_capability(12, 1), None);
         assert_eq!(platform_from_capability(8, 6), None);
+    }
+
+    #[test]
+    fn rtx_4090_d_pci_id_selects_ad102() {
+        assert_eq!(platform_from_pci((0x2685 << 16) | 0x10de), Some("ad102"));
+        assert_eq!(platform_from_pci((0x2685 << 16) | 0x1af4), None);
     }
 
     #[test]

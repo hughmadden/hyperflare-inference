@@ -102,6 +102,10 @@ class GraphSignature:
     confidence_width: int = 0
     output_bindings: tuple[OutputReadback, ...] = ()
     grammar_delivery: bool = False
+    copy_proposals_supported: bool = False
+    copy_only: bool = False
+    stochastic_copy_exact: bool = False
+    maintains_draft_cursor: bool | None = None
 
     def __post_init__(self):
         if self.kind not in ("init", "restore", "snapshot", "prefill", "terminal_prefill", "scored_prefill",
@@ -210,6 +214,33 @@ class GraphSignature:
                 or (self.confidence_width and (self.kind != "speculative"
                     or self.confidence_width != self.draft_tokens))):
             raise ValueError("confidence width must equal the producing round's draft depth")
+        for field_name, value in (
+            ("copy_proposals_supported", self.copy_proposals_supported),
+            ("copy_only", self.copy_only),
+            ("stochastic_copy_exact", self.stochastic_copy_exact),
+        ):
+            if type(value) is not bool:
+                raise TypeError(f"graph {field_name} must be a bool")
+        if self.copy_proposals_supported and (
+            self.kind not in ("speculative", "mixed") or self.token_capacity <= 1
+        ):
+            raise ValueError("copy proposals require a speculative or mixed graph wider than one token")
+        if self.copy_only and not (
+            self.copy_proposals_supported
+            and self.kind == "speculative"
+            and self.confidence_width == 0
+        ):
+            raise ValueError("copy-only graphs require supported speculative verification without confidence output")
+        if self.stochastic_copy_exact and not self.copy_proposals_supported:
+            raise ValueError("stochastic exact copy verification requires copy proposals")
+        if self.maintains_draft_cursor is not None and type(self.maintains_draft_cursor) is not bool:
+            raise TypeError("graph maintains_draft_cursor must be a bool or None")
+        if self.maintains_draft_cursor is True and (
+            self.kind not in ("speculative", "mixed") or self.speculation_enabled is not True
+        ):
+            raise ValueError(
+                "maintains_draft_cursor requires a speculation-enabled speculative or mixed graph"
+            )
         if len(set(self.inputs)) != len(self.inputs):
             raise ValueError("graph input names must be unique")
         object.__setattr__(self, "inputs", tuple(field for field in self.inputs
@@ -275,12 +306,14 @@ def set_graph_instantiation_flags(graph, flags: int | None) -> int | None:
     executable so flags such as ``AUTO_FREE_ON_LAUNCH`` are preserved. Passing ``None`` clears
     any explicit override.
     """
+    from .cuda_backing import check_cuda_backing
     from .runtime_core import (
         _validated_executable_instantiation_flags,
         validate_instantiation_flags,
         validate_retained_template,
     )
 
+    check_cuda_backing()
     if flags is None:
         if hasattr(graph, "_flare_instantiation_flags"):
             delattr(graph, "_flare_instantiation_flags")
@@ -821,6 +854,11 @@ class PreparedExecution(PreparedGraphBundle):
                 ]
             if signature.grammar_delivery:
                 graphs[-1]["grammar_delivery"] = True
+            if signature.copy_proposals_supported:
+                graphs[-1]["copy_proposals"] = {
+                    "copy_only": signature.copy_only,
+                    "stochastic_exact": signature.stochastic_copy_exact,
+                }
         abi_version = 6
         return {"abi_version": abi_version, "completion_token_capacity": self.completion_token_capacity,
                 "context": context, "device": self.device,
@@ -900,13 +938,12 @@ class PreparedExecution(PreparedGraphBundle):
             )
         reject_in_process_async_transfers(self.async_transfers)
         import flare_heliopause
-        import torch
 
         with self._handoff_lock:
             if self._consumed:
                 raise RuntimeError("graph bundle has already been consumed by a native worker")
             manifest = self.manifest()
-            torch.cuda.synchronize(self.device)
+            self._synchronize_handoff()
             arguments = {} if peers is None else {"peer_fds": [peer.fileno() for peer in peers]}
             if contract_json is not None:
                 arguments["contract_json"] = contract_json
@@ -922,15 +959,21 @@ class PreparedExecution(PreparedGraphBundle):
             )
         reject_in_process_async_transfers(self.async_transfers)
         import flare_heliopause
-        import torch
 
         with self._handoff_lock:
             if self._consumed:
                 raise RuntimeError("graph bundle has already been consumed by a native worker")
             manifest = self.manifest()
-            torch.cuda.synchronize(self.device)
+            self._synchronize_handoff()
             self._consumed = True
         arguments = {} if contract_json is None else {"contract_json": contract_json}
-        flare_heliopause.serve_tensor_parallel_rank(
-            self, manifest, socket.fileno(), rank, world, **arguments
-        )
+        try:
+            flare_heliopause.serve_tensor_parallel_rank(
+                self, manifest, socket.fileno(), rank, world, **arguments
+            )
+        except BaseException as error:
+            if getattr(error, "resources_retained", False):
+                from b12x.preparation.types import quarantine_cuda_work
+
+                quarantine_cuda_work(self)
+            raise

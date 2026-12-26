@@ -260,17 +260,18 @@ impl SamplingParameters {
             self.frequency_penalty,
         ]
     }
+    pub fn is_stochastic(&self) -> bool {
+        self.temperature > 0.0 && self.top_k != 1
+    }
+
     pub fn validate(&self) -> Result<()> {
-        if self.temperature == 0. {
+        if !self.temperature.is_finite()
+            || self.temperature.is_sign_negative()
+            || (self.temperature > 0. && self.temperature < f32::MIN_POSITIVE)
+        {
             return Err(crate::Error::admission(
                 crate::AdmissionError::Invalid,
-                "temperature=0 is unsupported because greedy decoding incorrectly collapses the model’s probability distribution, and is not appropriate for most use cases",
-            ));
-        }
-        if !self.temperature.is_finite() || self.temperature < f32::MIN_POSITIVE {
-            return Err(crate::Error::admission(
-                crate::AdmissionError::Invalid,
-                "temperature must be a positive normal FP32 value",
+                "temperature must be zero or a positive normal FP32 value",
             ));
         }
         if self.values().iter().any(|value| !value.is_finite())
@@ -312,6 +313,17 @@ impl ModelConfig {
 
     pub fn has_learned_drafts(&self) -> bool {
         !self.speculative_widths.is_empty()
+    }
+
+    pub fn supports_copy_proposals(&self) -> bool {
+        self.contract.graphs.iter().any(|g| g.copy_proposals.is_some())
+    }
+
+    pub fn supports_stochastic_copy_proposals(&self) -> bool {
+        self.contract
+            .graphs
+            .iter()
+            .any(|graph| graph.copy_proposals.is_some_and(|c| c.stochastic_exact))
     }
 }
 
@@ -384,6 +396,98 @@ pub fn scheduler_capabilities(config: &ModelConfig) -> SchedulerCapabilities {
         ),
         core_parameters: config.contract.core_parameters.clone(),
     }
+}
+
+pub fn copy_graphs_with_manifest(
+    config: &ModelConfig,
+    manifest: &ExecutionManifest,
+) -> Result<Vec<crate::scheduler::CopyGraphSpec>> {
+    use contract::{InputIndexing, ValueSource};
+    let mut graphs = Vec::new();
+    for graph in &manifest.graphs {
+        let semantics = config.contract.graph(&graph.name)?;
+        let Some(capability) = semantics.copy_proposals else {
+            continue;
+        };
+        if !matches!(graph.kind, GraphKind::Speculative | GraphKind::Mixed)
+            || graph.token_capacity <= 1
+        {
+            continue;
+        }
+        let Some(copy_ids) = semantics
+            .inputs
+            .iter()
+            .find(|binding| binding.source == ValueSource::CopyTokenIds)
+        else {
+            continue;
+        };
+        if ![
+            ValueSource::CopyTokenCount,
+            ValueSource::CopyConsumedTokens,
+            ValueSource::CopyGeneration,
+        ]
+        .iter()
+        .all(|source| {
+            semantics
+                .inputs
+                .iter()
+                .any(|binding| binding.source == *source)
+        }) {
+            continue;
+        }
+        let max_copy_drafts = match graph.kind {
+            GraphKind::Speculative => {
+                let mut cap = graph.draft_tokens.min(graph.token_capacity.saturating_sub(1));
+                if graph.packed_token_capacity > 0 {
+                    cap = cap.min(graph.packed_token_capacity.saturating_sub(1));
+                }
+                cap
+            }
+            GraphKind::Mixed => {
+                let buffer = manifest.buffer(&copy_ids.buffer)?;
+                let element_bytes = buffer.dtype.size();
+                if element_bytes == 0 || !buffer.nbytes.is_multiple_of(element_bytes) {
+                    continue;
+                }
+                let elements = buffer.nbytes / element_bytes;
+                let rows = match copy_ids.indexing {
+                    InputIndexing::RequestRow | InputIndexing::SubmissionRow => {
+                        manifest.request_capacity()
+                    }
+                    InputIndexing::ActiveRow => graph.batch_capacity,
+                    _ => continue,
+                };
+                if rows == 0 {
+                    continue;
+                }
+                let width = elements / rows;
+                graph.token_capacity.saturating_sub(1).min(width)
+            }
+            _ => continue,
+        };
+        if max_copy_drafts == 0 {
+            continue;
+        }
+        let geometry_drafts = if graph.kind == GraphKind::Mixed {
+            0
+        } else {
+            graph.draft_tokens
+        };
+        graphs.push(crate::scheduler::CopyGraphSpec {
+            geometry: (
+                graph.kind,
+                graph.batch_capacity,
+                geometry_drafts,
+                graph.token_capacity,
+                graph.packed_token_capacity,
+                graph.prefill_capacity,
+            ),
+            copy_only: capability.copy_only,
+            stochastic_copy_exact: capability.stochastic_exact,
+            max_copy_drafts,
+        });
+    }
+    Ok(graphs)
 }
 
 pub fn scheduler_capabilities_with_manifest(

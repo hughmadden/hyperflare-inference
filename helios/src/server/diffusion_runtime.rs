@@ -3568,7 +3568,7 @@ pub(crate) mod tests {
         ];
 
         let graph_contracts = vec![
-            GraphContract {
+            GraphContract { copy_proposals: None,
                 graph: "encode_b1".into(),
                 kind: GraphOperation::DiffusionEncode,
                 inputs: encode_inputs,
@@ -3580,7 +3580,7 @@ pub(crate) mod tests {
                 tuned_bindings: Vec::new(),
                 outputs: Vec::new(),
             },
-            GraphContract {
+            GraphContract { copy_proposals: None,
                 graph: "denoise_b1_16".into(),
                 kind: GraphOperation::DiffusionDenoise,
                 inputs: denoise_inputs.clone(),
@@ -3592,7 +3592,7 @@ pub(crate) mod tests {
                 tuned_bindings: Vec::new(),
                 outputs: Vec::new(),
             },
-            GraphContract {
+            GraphContract { copy_proposals: None,
                 graph: "denoise_b2_16".into(),
                 kind: GraphOperation::DiffusionDenoise,
                 inputs: denoise_inputs.clone(),
@@ -3604,7 +3604,7 @@ pub(crate) mod tests {
                 tuned_bindings: Vec::new(),
                 outputs: Vec::new(),
             },
-            GraphContract {
+            GraphContract { copy_proposals: None,
                 graph: "denoise_b1_32".into(),
                 kind: GraphOperation::DiffusionDenoise,
                 inputs: denoise_inputs,
@@ -3616,7 +3616,7 @@ pub(crate) mod tests {
                 tuned_bindings: Vec::new(),
                 outputs: Vec::new(),
             },
-            GraphContract {
+            GraphContract { copy_proposals: None,
                 graph: "decode_16x16".into(),
                 kind: GraphOperation::DiffusionDecode,
                 inputs: decode_inputs.clone(),
@@ -3633,7 +3633,7 @@ pub(crate) mod tests {
                     default_variant: true,
                 }],
             },
-            GraphContract {
+            GraphContract { copy_proposals: None,
                 graph: "decode_32x16".into(),
                 kind: GraphOperation::DiffusionDecode,
                 inputs: decode_inputs,
@@ -4056,7 +4056,7 @@ pub(crate) mod tests {
             input_bindings: vec![frame_ib, seq_ib],
             tuned_bindings: Vec::new(),
         });
-        config.contract.graphs.push(GraphContract {
+        config.contract.graphs.push(GraphContract { copy_proposals: None,
             graph: "vision_64".into(),
             kind: GraphOperation::Vision,
             inputs: Vec::new(),
@@ -4328,7 +4328,7 @@ pub(crate) mod tests {
             input_bindings: vision_ibs,
             tuned_bindings: Vec::new(),
         });
-        config.contract.graphs.push(GraphContract {
+        config.contract.graphs.push(GraphContract { copy_proposals: None,
             graph: "vision_64".into(),
             kind: GraphOperation::Vision,
             inputs: vision_inputs,
@@ -4440,7 +4440,7 @@ pub(crate) mod tests {
             tuned_bindings: Vec::new(),
         });
         let mut stray_config = no_vis_config.clone();
-        stray_config.contract.graphs.push(GraphContract {
+        stray_config.contract.graphs.push(GraphContract { copy_proposals: None,
             graph: "stray_vision".into(),
             kind: GraphOperation::Vision,
             inputs: Vec::new(),

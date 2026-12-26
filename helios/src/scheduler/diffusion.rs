@@ -917,7 +917,12 @@ impl RequestScheduler {
             stats: SchedulerStats::default(),
             speculative_widths: Vec::new(),
             speculative_fixed_width: None,
+            raw_speculative_shapes: Vec::new(),
             speculative_catalog: Default::default(),
+            copy_graphs: Vec::new(),
+            copy_stats: super::CopyStats::default(),
+            #[cfg(test)]
+            copy_index_builds: 0,
             prefill_catalog: Vec::new(),
             terminal_prefill_catalog: Vec::new(),
             terminal_prefill_window: 0,
@@ -3055,7 +3060,7 @@ mod tests {
             input_bindings: vec![],
             tuned_bindings: vec![],
         }];
-        let mut contract_graphs = vec![GraphContract {
+        let mut contract_graphs = vec![GraphContract { copy_proposals: None,
             graph: "encode_b1_512".into(),
             kind: GraphOperation::DiffusionEncode,
             inputs: vec![],
@@ -3092,7 +3097,7 @@ mod tests {
                         input_bindings: vec![],
                         tuned_bindings: vec![],
                     });
-                    contract_graphs.push(GraphContract {
+                    contract_graphs.push(GraphContract { copy_proposals: None,
                         graph: name,
                         kind: GraphOperation::DiffusionDenoise,
                         inputs: vec![],
@@ -3142,7 +3147,7 @@ mod tests {
                 input_bindings: vec![],
                 tuned_bindings: vec![],
             });
-            contract_graphs.push(GraphContract {
+            contract_graphs.push(GraphContract { copy_proposals: None,
                 graph: name,
                 kind: GraphOperation::DiffusionDecode,
                 inputs: vec![],
@@ -4409,7 +4414,7 @@ mod lifecycle_tests {
                 page_tables: vec![],
             },
             graphs: vec![
-                GraphContract {
+                GraphContract { copy_proposals: None,
                     graph: "encode_b1".into(),
                     kind: GraphOperation::DiffusionEncode,
                     inputs: vec![],
@@ -4421,7 +4426,7 @@ mod lifecycle_tests {
                     tuned_bindings: vec![],
                     outputs: vec![],
                 },
-                GraphContract {
+                GraphContract { copy_proposals: None,
                     graph: "denoise_b1".into(),
                     kind: GraphOperation::DiffusionDenoise,
                     inputs: vec![],
@@ -4433,7 +4438,7 @@ mod lifecycle_tests {
                     tuned_bindings: vec![],
                     outputs: vec![],
                 },
-                GraphContract {
+                GraphContract { copy_proposals: None,
                     graph: "denoise_b2".into(),
                     kind: GraphOperation::DiffusionDenoise,
                     inputs: vec![],
@@ -4445,7 +4450,7 @@ mod lifecycle_tests {
                     tuned_bindings: vec![],
                     outputs: vec![],
                 },
-                GraphContract {
+                GraphContract { copy_proposals: None,
                     graph: "decode_b1".into(),
                     kind: GraphOperation::DiffusionDecode,
                     inputs: vec![],
@@ -5761,7 +5766,7 @@ mod omni_tests {
                 page_tables: vec![],
             },
             graphs: vec![
-                GraphContract {
+                GraphContract { copy_proposals: None,
                     graph: "encode_b1_512".into(),
                     kind: GraphOperation::DiffusionEncode,
                     inputs: vec![ValueBinding {
@@ -5781,7 +5786,7 @@ mod omni_tests {
                     tuned_bindings: vec![],
                     outputs: vec![],
                 },
-                GraphContract {
+                GraphContract { copy_proposals: None,
                     graph: "denoise_p1024_b1".into(),
                     kind: GraphOperation::DiffusionDenoise,
                     inputs: vec![],
@@ -5793,7 +5798,7 @@ mod omni_tests {
                     tuned_bindings: vec![],
                     outputs: vec![],
                 },
-                GraphContract {
+                GraphContract { copy_proposals: None,
                     graph: "decode_512x512".into(),
                     kind: GraphOperation::DiffusionDecode,
                     inputs: vec![],
@@ -5810,7 +5815,7 @@ mod omni_tests {
                         default_variant: true,
                     }],
                 },
-                GraphContract {
+                GraphContract { copy_proposals: None,
                     graph: "vision_64".into(),
                     kind: GraphOperation::Vision,
                     inputs: vec![],
@@ -5822,7 +5827,7 @@ mod omni_tests {
                     tuned_bindings: vec![],
                     outputs: vec![],
                 },
-                GraphContract {
+                GraphContract { copy_proposals: None,
                     graph: "vision_32".into(),
                     kind: GraphOperation::Vision,
                     inputs: vec![],
@@ -6357,7 +6362,7 @@ mod omni_tests {
                 page_tables: vec![],
             },
             graphs: vec![
-                GraphContract {
+                GraphContract { copy_proposals: None,
                     graph: "encode_b1_512".into(),
                     kind: GraphOperation::DiffusionEncode,
                     inputs: vec![ValueBinding {
@@ -6377,7 +6382,7 @@ mod omni_tests {
                     tuned_bindings: vec![],
                     outputs: vec![],
                 },
-                GraphContract {
+                GraphContract { copy_proposals: None,
                     graph: "denoise_p1024_b1".into(),
                     kind: GraphOperation::DiffusionDenoise,
                     inputs: vec![],
@@ -6389,7 +6394,7 @@ mod omni_tests {
                     tuned_bindings: vec![],
                     outputs: vec![],
                 },
-                GraphContract {
+                GraphContract { copy_proposals: None,
                     graph: "decode_512x512".into(),
                     kind: GraphOperation::DiffusionDecode,
                     inputs: vec![],
@@ -6406,7 +6411,7 @@ mod omni_tests {
                         default_variant: true,
                     }],
                 },
-                GraphContract {
+                GraphContract { copy_proposals: None,
                     graph: "vision_64".into(),
                     kind: GraphOperation::Vision,
                     inputs: vec![],

@@ -16,6 +16,48 @@ pub struct ProcessMetrics {
     pub start_time_seconds: Option<f64>,
 }
 
+/// Parse a `proc_pid_status` field reported in `kB`, returning bytes.
+///
+/// The field must be the exact first whitespace token of a line, followed by a
+/// `u64` count, the literal `kB`, and no further tokens.
+pub fn parse_proc_status_kib_bytes(status: &str, field: &str) -> Option<u64> {
+    for line in status.lines() {
+        let mut tokens = line.split_whitespace();
+        if tokens.next() != Some(field) {
+            continue;
+        }
+        let kib = tokens.next()?.parse::<u64>().ok()?;
+        if tokens.next()? != "kB" || tokens.next().is_some() {
+            return None;
+        }
+        return kib.checked_mul(1024);
+    }
+    None
+}
+
+fn process_status_field_bytes(field: &str) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        parse_proc_status_kib_bytes(&status, field)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = field;
+        None
+    }
+}
+
+/// Swapped-out anonymous process memory in bytes from Linux `/proc/self/status` `VmSwap`.
+pub fn process_vm_swap_bytes() -> Option<u64> {
+    process_status_field_bytes("VmSwap:")
+}
+
+/// Locked process memory in bytes from Linux `/proc/self/status` `VmLck`.
+pub fn process_vm_locked_bytes() -> Option<u64> {
+    process_status_field_bytes("VmLck:")
+}
+
 /// Read the current process's resource usage. Non-Linux systems expose none of
 /// the procfs-backed values.
 pub fn process_metrics() -> ProcessMetrics {
@@ -215,6 +257,47 @@ mod tests {
         }
         assert_eq!(parse_boot_time("cpu 1\nbtime invalid\n"), None);
         assert_eq!(parse_boot_time("cpu 1\n"), None);
+    }
+
+    #[test]
+    fn proc_status_kib_fields_parse_valid_zero_missing_malformed_and_overflow() {
+        let status = "Name:\tworker\nVmSwap:\t         256 kB\nVmLck:\t0 kB\n";
+        assert_eq!(parse_proc_status_kib_bytes(status, "VmSwap:"), Some(256 * 1024));
+        assert_eq!(parse_proc_status_kib_bytes(status, "VmLck:"), Some(0));
+        assert_eq!(parse_proc_status_kib_bytes(status, "VmRSS:"), None);
+        for malformed in [
+            "VmSwap: 256 MB\n",
+            "VmSwap: 256 kB extra\n",
+            "VmSwap: bogus kB\n",
+            "VmSwap: 256\n",
+            "XVmSwap: 256 kB\n",
+            "VmSwap 256 kB\n",
+        ] {
+            assert_eq!(
+                parse_proc_status_kib_bytes(malformed, "VmSwap:"),
+                None,
+                "accepted {malformed:?}"
+            );
+        }
+        let overflow = format!("VmSwap: {} kB\n", u64::MAX);
+        assert_eq!(parse_proc_status_kib_bytes(&overflow, "VmSwap:"), None);
+        let boundary_kib = u64::MAX / 1024;
+        let exact = format!("VmSwap: {boundary_kib} kB\n");
+        assert_eq!(
+            parse_proc_status_kib_bytes(&exact, "VmSwap:"),
+            Some(boundary_kib * 1024)
+        );
+        assert_eq!(
+            parse_proc_status_kib_bytes(&format!("VmSwap: {} kB\n", boundary_kib + 1), "VmSwap:"),
+            None
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_process_vm_swap_and_locked_bytes_are_readable() {
+        assert!(process_vm_swap_bytes().is_some());
+        assert!(process_vm_locked_bytes().is_some());
     }
 
     #[test]

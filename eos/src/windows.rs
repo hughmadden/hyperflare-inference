@@ -147,6 +147,23 @@ fn reopen_direct(file: &File, sharing: u32) -> io::Result<File> {
     check_alignment(unsafe { File::from_raw_handle(handle) })
 }
 
+pub const MIN_DIRECT_IO_BLOCK: usize = 512;
+pub const DEFAULT_DIRECT_IO_BLOCK: usize = 4096;
+
+/// Windows unbuffered I/O uses 4096-byte sector alignment.
+pub fn direct_io_alignment(_file: &File) -> usize {
+    DEFAULT_DIRECT_IO_BLOCK
+}
+
+/// Best-effort `mlock` is only implemented for Linux anonymous mappings.
+///
+/// # Safety
+///
+/// The pointer and length are ignored on Windows.
+pub unsafe fn try_mlock_best_effort(_address: usize, _bytes: usize) -> crate::MlockOutcome {
+    crate::MlockOutcome::Unsupported
+}
+
 pub fn release_page_cache(_: &File) {}
 pub fn release_page_cache_range(_: &File, _: u64, _: u64) {}
 

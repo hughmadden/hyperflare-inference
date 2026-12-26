@@ -52,6 +52,12 @@ impl RequestScheduler {
             .filter(|candidate| {
                 candidate.rate.duration_ns != 0
                     && candidate.rate.compare(ordinary.rate).is_gt()
+                    && !self.is_copy_only_speculative(
+                        candidate.batch,
+                        candidate.draft_tokens,
+                        candidate.capacity,
+                        candidate.packed_token_capacity,
+                    )
             })
             .map(|candidate| (candidate, widths(candidate, true)))
             .filter(|(candidate, widths)| eligible_probe(*candidate, widths))
@@ -81,6 +87,12 @@ impl RequestScheduler {
                     && candidate.capacity > 1
                     && candidate.rate.duration_ns != 0
                     && candidate.mask == ordinary.mask
+                    && !self.is_copy_only_speculative(
+                        candidate.batch,
+                        candidate.draft_tokens,
+                        candidate.capacity,
+                        candidate.packed_token_capacity,
+                    )
             })
             .map(|candidate| (candidate, widths(candidate, true)))
             .filter(|(candidate, widths)| eligible_probe(*candidate, widths))

@@ -226,6 +226,7 @@ impl Fixture {
     fn prompt_for(tokens: Vec<u32>, limit: u32, data: PromptData) -> Prompt {
         Prompt {
             tokens,
+            prediction_tokens: vec![],
             message_boundaries: vec![],
             data,
             conditioned_inputs: vec![],
@@ -8012,7 +8013,7 @@ fn model_runtime_close_joins_image_preparation_before_executor_close_and_propaga
         });
         manifest.input_frame_bytes += 16;
     }
-    fixture.config.contract.graphs.push(GraphContract {
+    fixture.config.contract.graphs.push(GraphContract { copy_proposals: None,
         tuned_bindings: vec![],
         graph: "Vision-1-256".into(),
         kind: GraphOperation::Vision,
@@ -8157,6 +8158,7 @@ fn model_runtime_close_joins_image_preparation_before_executor_close_and_propaga
     }
     let prompt = Prompt {
         tokens: tokens.clone(),
+        prediction_tokens: Vec::new(),
         message_boundaries: Vec::new(),
         data: PromptData {
             positions: (0..tokens.len()).map(|i| [i as i64; 3]).collect(),
@@ -8287,7 +8289,7 @@ fn worker_restores_conditioned_windows_with_fresh_generation_and_unchanged_sampl
         });
         manifest.input_frame_bytes += 16;
     }
-    fixture.config.contract.graphs.push(GraphContract { tuned_bindings: vec![],
+    fixture.config.contract.graphs.push(GraphContract { copy_proposals: None, tuned_bindings: vec![],
         graph: "Vision-1-256".into(),
         kind: GraphOperation::Vision,
         inputs: semantic,
@@ -10414,7 +10416,7 @@ fn async_grammar_rekeys_controller_slot_on_conditioned_window_resume() {
         });
         manifest.input_frame_bytes += 16;
     }
-    fixture.config.contract.graphs.push(GraphContract {
+    fixture.config.contract.graphs.push(GraphContract { copy_proposals: None,
         tuned_bindings: vec![],
         graph: "Vision-1-256".into(),
         kind: GraphOperation::Vision,
@@ -22225,6 +22227,7 @@ async fn prefill_anchor_completes_with_finish_reason_stop_zero_output_and_full_p
     let tokens: Vec<u32> = (1..=64).collect();
     let make_prompt = |max_new: u32| Prompt {
         tokens: tokens.clone(),
+        prediction_tokens: Vec::new(),
         message_boundaries: vec![32],
         data: PromptData {
             positions: (0..tokens.len()).map(|i| [i as i64; 3]).collect(),
@@ -23708,4 +23711,1281 @@ async fn security_hardening_regression_suite() {
     assert_eq!(code_br, 415, "Brotli Content-Encoding must be rejected with 415");
 
     serving.abort();
+}
+
+fn completion_from_prediction(
+    worker: &Worker<'_>,
+    step: &ScheduledStep,
+    sequence: u64,
+    prediction: &[u32],
+) -> FrameCompletion {
+    let mut records = vec![CompletionRecord::default(); 4];
+    for (row, lane) in step.lanes.iter().enumerate() {
+        let live = worker.scheduler.request(lane.request).unwrap();
+        let carried = worker
+            .active
+            .get(lane.request.slot as usize)
+            .and_then(Option::as_ref)
+            .map_or(0, |active| active.carried.generated_tokens);
+        let offset = (carried + live.generated_tokens) as usize;
+        let kind = step.lane_kind(row);
+        let generates = match kind {
+            GraphKind::Decode | GraphKind::Resume | GraphKind::Speculative => true,
+            GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill => {
+                lane.start_position + lane.tokens as u64 == live.prompt_tokens as u64
+            }
+            _ => false,
+        };
+        let token = generates
+            .then(|| prediction.get(offset).copied())
+            .flatten();
+        let record = &mut records[lane.request.slot as usize];
+        record.generation = lane.request.generation as i64;
+        record.submission_sequence = sequence as i64;
+        record.status = 1;
+        if kind == GraphKind::Speculative {
+            let remaining = worker
+                .active
+                .get(lane.request.slot as usize)
+                .and_then(Option::as_ref)
+                .map_or(lane.tokens, |active| {
+                    active
+                        .incoming
+                        .prompt
+                        .max_new_tokens
+                        .saturating_sub(live.generated_tokens) as usize
+                });
+            let mut emitted = i64::from(token.is_some());
+            let mut accepted_drafts = 0i64;
+            let mut copy_offered_mask = 0i64;
+            let mut vector_tokens = vec![-1i64; 16];
+            if emitted > 0 && let Some(proposal) = worker.scheduler.copy_proposal(step, lane) {
+                let offered_drafts = lane.tokens.saturating_sub(1);
+                let k = proposal.tokens.len().min(offered_drafts);
+                copy_offered_mask = if k == 0 {
+                    0
+                } else if k >= 63 {
+                    i64::MAX
+                } else {
+                    (1i64 << k) - 1
+                };
+                let matches_prediction = k > 0
+                    && remaining > 0
+                    && prediction.get(offset + k).is_some()
+                    && proposal.tokens.iter().enumerate().all(|(index, &copied)| {
+                        prediction.get(offset + index).copied() == Some(copied as u32)
+                    });
+                if matches_prediction {
+                    let accepted = k.min(remaining.saturating_sub(1));
+                    for index in 0..=accepted {
+                        vector_tokens[index] = i64::from(prediction[offset + index]);
+                    }
+                    emitted = (accepted + 1) as i64;
+                    accepted_drafts = accepted as i64;
+                } else if let Some(token) = token {
+                    vector_tokens[0] = token as i64;
+                }
+            } else if let Some(token) = token {
+                vector_tokens[0] = token as i64;
+            }
+            record.consumed_tokens = live.consumed_tokens as i64 + emitted;
+            record.generated_tokens = live.generated_tokens as i64 + emitted;
+            record.token_id = if emitted == 0 {
+                -1
+            } else {
+                vector_tokens[emitted as usize - 1]
+            };
+            let offered_drafts = if emitted == 0 {
+                0
+            } else {
+                lane.tokens.saturating_sub(1) as i64
+            };
+            record.vector = Some(crate::execution::TokenVector {
+                emitted_count: emitted,
+                offered_drafts,
+                accepted_drafts,
+                copy_offered_mask,
+                model_reserved: -1,
+                draft_cache_consumed: live.consumed_tokens as i64 + emitted - 1,
+                verification_width: step.token_capacity as i64,
+                tokens: vector_tokens,
+            });
+        } else {
+            record.consumed_tokens = (lane.start_position + lane.tokens as u64) as i64;
+            record.generated_tokens = live.generated_tokens as i64 + i64::from(token.is_some());
+            record.token_id = token.map_or(-1, |value| value as i64);
+        }
+    }
+    FrameCompletion {
+        logprobs: None,
+        prompt_logprobs: None,
+        proposal_confidence: None,
+        speculative_survival: None,
+        outputs: Vec::new(),
+        video_outputs: Vec::new(),
+        fence: Fence(sequence),
+        graph_index: 0,
+        timing: Default::default(),
+        records: records.into(),
+    }
+}
+
+#[test]
+fn worker_preemption_preserves_prediction_tokens_and_resumes_copy_drafting() {
+    use crate::model::contract::{
+        CopyProposalCapability, GraphOperation, InputIndexing, ValueSource,
+    };
+    let mut fixture = Fixture::new();
+    fixture.config.speculative_widths = vec![1, 8];
+    for graph in &mut fixture.config.contract.graphs {
+        if graph.kind == GraphOperation::Speculative
+            && graph
+                .graph
+                .rsplit('-')
+                .next()
+                .and_then(|width| width.parse::<usize>().ok())
+                .is_some_and(|width| width > 1)
+        {
+            graph.copy_proposals = Some(CopyProposalCapability {
+                copy_only: false,
+                stochastic_exact: true,
+            });
+            for (name, source) in [
+                ("copy_token_ids", ValueSource::CopyTokenIds),
+                ("copy_token_count", ValueSource::CopyTokenCount),
+                ("copy_expected_consumed", ValueSource::CopyConsumedTokens),
+                ("copy_generation", ValueSource::CopyGeneration),
+            ] {
+                graph.inputs.push(crate::model::testing::binding(
+                    name,
+                    source,
+                    InputIndexing::RequestRow,
+                    0,
+                    0,
+                ));
+            }
+        }
+    }
+    fixture.config.prepared_sequence_tokens = 4096;
+    fixture.config.limits.max_sequence_tokens = 4096;
+    fixture.config.limits.pages = 6;
+    fixture.config.limits.max_active = 2;
+    let page_tokens = crate::model::scheduler_capabilities(&fixture.config).page_tokens;
+    let budget = (page_tokens * 4) as u32;
+    let prediction: Vec<u32> = (0..512).map(|i| ((i % 4) + 1) as u32).collect();
+    let prompt_a: Vec<u32> = (0..60).map(|i| (i % 3) as u32).collect();
+    let prompt_b: Vec<u32> = (0..60).map(|i| ((i + 1) % 3) as u32).collect();
+    let (sender, receiver) = mpsc::channel();
+    let (mut first, mut first_generation) = fixture.incoming(prompt_a, budget);
+    first.prompt.prediction_tokens = prediction.clone();
+    let (mut second, mut second_generation) = fixture.incoming(prompt_b, budget);
+    second.prompt.prediction_tokens = prediction.clone();
+    sender
+        .send(WorkerMessage::Text(vec![first, second]))
+        .unwrap();
+    let manifest = crate::model::testing::manifest(&fixture.config);
+    let copy_graphs = crate::model::copy_graphs_with_manifest(&fixture.config, &manifest).unwrap();
+    let mut worker = fixture.worker(receiver);
+    worker
+        .scheduler
+        .enable_speculation(&fixture.config.speculative_widths)
+        .unwrap();
+    worker.scheduler.configure_copy_graphs(copy_graphs).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.active.iter().flatten().count(), 2);
+
+    let mut sequence = 0u64;
+    while worker.parked.is_empty() {
+        sequence += 1;
+        assert!(
+            sequence < page_tokens as u64 * 32,
+            "page pressure must preempt one request"
+        );
+        let step = worker
+            .plan()
+            .unwrap()
+            .0
+            .expect("page pressure must make progress");
+        worker.reserve_and_pack(&step, Fence(sequence)).unwrap();
+        let frame = completion_from_prediction(&worker, &step, sequence, &prediction);
+        worker.complete(step.kind, frame).unwrap();
+        worker.publish().unwrap();
+        let _ = budget_events(&mut first_generation);
+        let _ = budget_events(&mut second_generation);
+    }
+    assert!(worker.scheduler.stats().preemptions > 0);
+    let (parked_in, parked_state) = worker.parked.front().unwrap();
+    let generated = parked_state.carried.generated_tokens;
+    assert!(generated > 0);
+    assert_eq!(parked_in.prompt.prediction_tokens, prediction);
+    assert_eq!(parked_in.prompt.tokens.len(), 60 + generated as usize);
+    assert_eq!(
+        &parked_in.prompt.tokens[60..],
+        &prediction[..generated as usize]
+    );
+
+    let running = worker
+        .active
+        .iter()
+        .flatten()
+        .map(|active| active.request)
+        .collect::<Vec<_>>();
+    worker.retire(&running).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.parked.is_empty());
+    let readmitted = worker
+        .active
+        .iter()
+        .flatten()
+        .next()
+        .expect("parked request must be readmitted")
+        .request;
+    let mut saw_copy_proposal = false;
+    for _ in 0..64 {
+        let (Some(step), _) = worker.plan().unwrap() else {
+            panic!("readmitted request must make progress");
+        };
+        if step.kind == GraphKind::Speculative {
+            if let Some(lane) = step.lanes.iter().find(|lane| lane.request == readmitted)
+                && let Some(proposal) = worker.scheduler.copy_proposal(&step, lane)
+            {
+                assert!(!proposal.tokens.is_empty());
+                assert_eq!(proposal.generation, readmitted.generation);
+                assert_eq!(
+                    proposal.expected_consumed,
+                    worker.scheduler.request(readmitted).unwrap().consumed_tokens
+                );
+                sequence += 1;
+                worker.reserve_and_pack(&step, Fence(sequence)).unwrap();
+                let frame = completion_from_prediction(&worker, &step, sequence, &prediction);
+                worker.complete(step.kind, frame).unwrap();
+                worker.publish().unwrap();
+                let _ = budget_events(&mut first_generation);
+                let _ = budget_events(&mut second_generation);
+                assert!(worker.scheduler.copy_stats().steps > 0);
+                saw_copy_proposal = true;
+                break;
+            }
+        }
+        sequence += 1;
+        worker.reserve_and_pack(&step, Fence(sequence)).unwrap();
+        let frame = completion_from_prediction(&worker, &step, sequence, &prediction);
+        worker.complete(step.kind, frame).unwrap();
+        worker.publish().unwrap();
+        let _ = budget_events(&mut first_generation);
+        let _ = budget_events(&mut second_generation);
+    }
+    assert!(
+        saw_copy_proposal,
+        "readmission must resume active copy proposals after continuation extension"
+    );
+}
+
+#[test]
+fn copy_gate_defer_active_pct_parser_validates_and_fails_closed() {
+    use std::ffi::OsStr;
+
+    assert_eq!(parse_copy_gate_defer_active_pct(None).unwrap(), 25);
+    assert_eq!(
+        parse_copy_gate_defer_active_pct(Some(OsStr::new("0"))).unwrap(),
+        0
+    );
+    assert_eq!(
+        parse_copy_gate_defer_active_pct(Some(OsStr::new("25"))).unwrap(),
+        25
+    );
+    assert_eq!(
+        parse_copy_gate_defer_active_pct(Some(OsStr::new("100"))).unwrap(),
+        100
+    );
+    assert_eq!(
+        parse_copy_gate_defer_active_pct(Some(OsStr::new(" 40 "))).unwrap(),
+        40
+    );
+
+    for invalid in ["", "   ", "-1", "+25", "101", "256", "abc", "25.5", "25%"] {
+        let err = parse_copy_gate_defer_active_pct(Some(OsStr::new(invalid)))
+            .expect_err(&format!("expected {invalid:?} to fail closed"));
+        assert!(
+            matches!(err, Error::Admission(AdmissionError::Invalid(_))),
+            "unexpected error kind for {invalid:?}: {err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bad_utf8 = OsStr::from_bytes(&[0xff, 0xfe]);
+        assert!(matches!(
+            parse_copy_gate_defer_active_pct(Some(bad_utf8)),
+            Err(Error::Admission(AdmissionError::Invalid(_)))
+        ));
+    }
+}
+
+#[test]
+fn copy_gate_active_deferral_defers_while_active_without_false_urgency_and_flushes_on_idle() {
+    use flare_selene::StoreOutcome::Queued;
+    use std::cell::RefCell;
+
+    struct CopyGateProbeExecutor {
+        manifest: ExecutionManifest,
+        transitions: RefCell<Vec<bool>>,
+    }
+
+    impl RuntimeExecutor for CopyGateProbeExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool {
+            false
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(1))
+        }
+        fn submit_step(
+            &mut self,
+            _: usize,
+            _: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<Fence>> {
+            Ok(None)
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            Ok(None)
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            0
+        }
+        fn has_copy_gate(&self) -> bool {
+            true
+        }
+        fn set_offload_background_urgent(&self, urgent: bool) {
+            self.transitions.borrow_mut().push(urgent);
+        }
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 16;
+    fixture.config.limits.max_sequence_tokens = 256;
+    fixture.config.prepared_sequence_tokens = 256;
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let exec = CopyGateProbeExecutor {
+        manifest: crate::model::testing::manifest(&fixture.config),
+        transitions: RefCell::new(Vec::new()),
+    };
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.extend([Queued, Queued, Queued]);
+    worker.attach_store(Some(Box::new(store)));
+
+    // 1. Seed one idle in-flight outbound capture so `outbound_active && has_pinned_checkpoints()`
+    //    is true, proving active-work deferral never falsely triggers `offload_background_urgent`.
+    let prior = unpinned_checkpoint(&mut worker, 1, 64);
+    assert!(worker.service_store().unwrap());
+    fake_store(&mut worker).outbound_in_flight = 1;
+    worker.store_outbound_in_flight = 1;
+    assert_eq!(pins(&worker, prior), 1);
+    assert_eq!(fake_store(&mut worker).stored.len(), 1);
+
+    // 2. Admit an active request while VRAM still has abundant (>25%) free pages.
+    let (incoming, _generation) = fixture.incoming(vec![2; 65], 4);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.scheduler.active_request_count(), 1);
+
+    // 3. Publish a parent->child checkpoint pair while the request is active.
+    let parent = unpinned_checkpoint(&mut worker, 3, 64);
+    let child = unpinned_checkpoint(&mut worker, 3, 128);
+    assert!(worker.scheduler.free_device_page_count() * 100 > 16 * 25);
+
+    assert!(worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).stored.len(), 1);
+    assert_eq!(pins(&worker, parent), 0);
+    assert_eq!(pins(&worker, child), 0);
+    assert_eq!(worker.deferred_active_copyouts, [parent, child]);
+    assert!(worker.deferred_copyouts.is_empty());
+    assert_eq!(
+        fixture
+            .metrics
+            .copyout_headroom_deferrals
+            .load(Ordering::Relaxed),
+        0
+    );
+
+    // Active-work deferral must NEVER flip copy-gate urgency true.
+    worker.update_offload_gate_urgency(&exec);
+    assert!(!worker.offload_background_urgent);
+    assert!(exec.transitions.borrow().is_empty());
+
+    // Repeated passes while still active must return Ok(false) (no busy-spin).
+    assert!(!worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).stored.len(), 1);
+    assert_eq!(worker.deferred_active_copyouts, [parent, child]);
+
+    // 4. Transition to idle immediately flushes parent then child in topological order.
+    let active_handle = worker.active[0].as_ref().unwrap().request;
+    worker.scheduler.cancel(active_handle).unwrap();
+    worker.clear_active_slot(0);
+    assert_eq!(worker.scheduler.active_request_count(), 0);
+
+    assert!(worker.service_store().unwrap());
+    assert!(worker.deferred_active_copyouts.is_empty());
+    assert_eq!(fake_store(&mut worker).stored.len(), 3);
+    assert_eq!(fake_store(&mut worker).stored[1].id, parent);
+    assert_eq!(fake_store(&mut worker).stored[2].id, child);
+    // Pinning `child` also pins its ancestor `parent` in the radix tree (1 + 1 = 2);
+    // both drop back to 0 once `complete_store` completes both captures below.
+    assert_eq!(pins(&worker, parent), 2);
+    assert_eq!(pins(&worker, child), 1);
+
+    complete_store(&mut worker, prior, true);
+    complete_store(&mut worker, parent, true);
+    complete_store(&mut worker, child, true);
+    worker.service_store().unwrap();
+    assert_eq!(pins(&worker, prior), 0);
+    assert_eq!(pins(&worker, parent), 0);
+    assert_eq!(pins(&worker, child), 0);
+}
+
+#[test]
+fn copy_gate_active_deferral_flushes_at_vram_threshold_and_respects_device_pages() {
+    // Part A: Pure device VRAM boundary (25% of 16 pages = 4 free pages).
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 16;
+    fixture.config.limits.snapshots = 16;
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.copy_gate_defer_active_pct = 25;
+    worker.attach_store(Some(Box::new(FakeStore::new(None))));
+
+    let (incoming, _generation) = fixture.incoming(vec![8; 10], 1);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.scheduler.active_request_count(), 1);
+
+    let mut checkpoints = Vec::new();
+    let mut tok = 10u32;
+    while worker.scheduler.free_device_page_count() > 5 {
+        checkpoints.push(unpinned_checkpoint(&mut worker, tok, 64));
+        tok += 1;
+    }
+    assert_eq!(worker.scheduler.free_device_page_count(), 5);
+    assert!(worker.service_store().unwrap());
+    assert!(fake_store(&mut worker).stored.is_empty());
+    assert_eq!(worker.deferred_active_copyouts, checkpoints);
+
+    // Drop free VRAM to exact 25% threshold (4/16 = 25.0% <= 25%) while active request runs.
+    checkpoints.push(unpinned_checkpoint(&mut worker, tok, 64));
+    assert_eq!(worker.scheduler.free_device_page_count(), 4);
+    assert_eq!(worker.scheduler.active_request_count(), 1);
+
+    assert!(worker.service_store().unwrap());
+    assert!(worker.deferred_active_copyouts.is_empty());
+    let mut stored_ids: Vec<_> = fake_store(&mut worker)
+        .stored
+        .iter()
+        .map(|p| p.id)
+        .collect();
+    let mut expected_ids = checkpoints.clone();
+    stored_ids.sort_by_key(|id| id.value());
+    expected_ids.sort_by_key(|id| id.value());
+    assert_eq!(stored_ids, expected_ids);
+
+    // Part B: Hybrid device VRAM + host VMM pages uses device_page_capacity() / free_device_page_count().
+    let mut fixture2 = Fixture::new();
+    fixture2.config.limits.pages = 16;
+    fixture2.config.limits.snapshots = 16;
+    let (sender2, receiver2) = mpsc::channel();
+    let mut worker2 = fixture2.worker(receiver2);
+    worker2.scheduler.set_device_pages(8);
+    worker2.copy_gate_defer_active_pct = 25;
+    worker2.attach_store(Some(Box::new(FakeStore::new(None))));
+
+    let (incoming2, _generation2) = fixture2.incoming(vec![8; 10], 1);
+    sender2.send(WorkerMessage::Text(vec![incoming2])).unwrap();
+    let _ = worker2.admit().unwrap();
+
+    let mut hybrid_cps = Vec::new();
+    let mut tok2 = 30u32;
+    while worker2.scheduler.free_device_page_count() > 3 {
+        hybrid_cps.push(unpinned_checkpoint(&mut worker2, tok2, 64));
+        tok2 += 1;
+    }
+    assert_eq!(worker2.scheduler.free_device_page_count(), 3);
+    assert!(worker2.service_store().unwrap());
+    assert!(fake_store(&mut worker2).stored.is_empty());
+    assert_eq!(worker2.deferred_active_copyouts, hybrid_cps);
+
+    // 2/8 device VRAM free (25.0%) flushes even though 10/16 total pages (62.5%) are free.
+    hybrid_cps.push(unpinned_checkpoint(&mut worker2, tok2, 64));
+    assert_eq!(worker2.scheduler.free_device_page_count(), 2);
+    assert!(worker2.scheduler.free_page_count() * 100 > 16 * 25);
+    assert!(worker2.service_store().unwrap());
+    assert!(worker2.deferred_active_copyouts.is_empty());
+    assert_eq!(fake_store(&mut worker2).stored.len(), hybrid_cps.len());
+}
+
+#[test]
+fn copy_gate_active_deferral_flushes_on_export_urgency_and_shutdown_drain() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+
+    // Subcase A: Remote export request clears active deferral in the same service_store pass.
+    {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.pages = 16;
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        worker.attach_store(Some(Box::new(FakeStore::new(None))));
+        let (incoming, _gen) = fixture.incoming(vec![9; 10], 1);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let _ = worker.admit().unwrap();
+
+        let cp = unpinned_checkpoint(&mut worker, 1, 64);
+        let cp_key = worker.scheduler.cache().checkpoint(cp).unwrap().prefix();
+        assert!(worker.service_store().unwrap());
+        assert!(fake_store(&mut worker).stored.is_empty());
+        assert_eq!(worker.deferred_active_copyouts, [cp]);
+
+        fake_store(&mut worker)
+            .events
+            .push_back(export_request(42, cp_key, cp.value(), 0));
+        assert!(worker.service_store().unwrap());
+        assert!(worker.exports.contains_key(&flare_selene::ExportId(42)));
+        assert!(worker.deferred_active_copyouts.is_empty());
+        assert_eq!(fake_store(&mut worker).stored.len(), 1);
+        assert_eq!(fake_store(&mut worker).stored[0].id, cp);
+    }
+
+    // Subcase B: Copy-gate urgency flips active deferral off immediately.
+    {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.pages = 16;
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        worker.attach_store(Some(Box::new(FakeStore::new(None))));
+        let (incoming, _gen) = fixture.incoming(vec![9; 10], 1);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let _ = worker.admit().unwrap();
+
+        let cp = unpinned_checkpoint(&mut worker, 2, 64);
+        assert!(worker.service_store().unwrap());
+        assert_eq!(worker.deferred_active_copyouts, [cp]);
+
+        worker.offload_background_urgent = true;
+        assert!(worker.service_store().unwrap());
+        assert!(worker.deferred_active_copyouts.is_empty());
+        assert_eq!(fake_store(&mut worker).stored.len(), 1);
+        assert_eq!(fake_store(&mut worker).stored[0].id, cp);
+    }
+
+    // Subcase C: Shutdown `stop` signal clears active deferral immediately in service_store.
+    {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.pages = 16;
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        worker.attach_store(Some(Box::new(FakeStore::new(None))));
+        let (incoming, _gen) = fixture.incoming(vec![9; 10], 1);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let _ = worker.admit().unwrap();
+
+        let cp = unpinned_checkpoint(&mut worker, 3, 64);
+        assert!(worker.service_store().unwrap());
+        assert_eq!(worker.deferred_active_copyouts, [cp]);
+
+        fixture.stop.store(true, Ordering::Release);
+        assert!(worker.service_store().unwrap());
+        assert!(worker.deferred_active_copyouts.is_empty());
+        assert_eq!(fake_store(&mut worker).stored.len(), 1);
+        assert_eq!(fake_store(&mut worker).stored[0].id, cp);
+    }
+
+    // Subcase D: Shutdown drain helper flushes deferred parent->child in topological order,
+    // and skips children without leaking pins if their parent retries.
+    {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.pages = 16;
+        fixture.config.limits.max_sequence_tokens = 256;
+        fixture.config.prepared_sequence_tokens = 256;
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        worker.drain_store_timeout = std::time::Duration::from_secs(5);
+        let mut store = FakeStore::new(None);
+        store.store_outcomes.extend([Queued, Queued]);
+        worker.attach_store(Some(Box::new(store)));
+        let (incoming, _gen) = fixture.incoming(vec![9; 10], 1);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let _ = worker.admit().unwrap();
+
+        let parent = unpinned_checkpoint(&mut worker, 5, 64);
+        let child = unpinned_checkpoint(&mut worker, 5, 128);
+        assert!(worker.service_store().unwrap());
+        assert_eq!(worker.deferred_active_copyouts, [parent, child]);
+
+        // Reverse stored vector to prove topological sort restores parent-before-child.
+        worker.deferred_active_copyouts.reverse();
+        worker.flush_deferred_active_copyouts_for_shutdown();
+        assert!(worker.deferred_active_copyouts.is_empty());
+        assert_eq!(fake_store(&mut worker).stored.len(), 2);
+        assert_eq!(fake_store(&mut worker).stored[0].id, parent);
+        assert_eq!(fake_store(&mut worker).stored[1].id, child);
+        // Pinning `child` also pins its ancestor `parent` in the radix tree.
+        assert_eq!(pins(&worker, parent), 2);
+        assert_eq!(pins(&worker, child), 1);
+
+        // Parent returning Retry must unpin parent and skip child (no orphan).
+        let parent2 = unpinned_checkpoint(&mut worker, 6, 64);
+        let child2 = unpinned_checkpoint(&mut worker, 6, 128);
+        assert!(worker.service_store().unwrap());
+        assert_eq!(worker.deferred_active_copyouts, [parent2, child2]);
+        fake_store(&mut worker)
+            .store_outcomes
+            .push_back(Retry(StoreReason::Queue));
+        worker.flush_deferred_active_copyouts_for_shutdown();
+        assert!(worker.deferred_active_copyouts.is_empty());
+        assert_eq!(fake_store(&mut worker).stored.len(), 3);
+        assert_eq!(fake_store(&mut worker).stored[2].id, parent2);
+        assert_eq!(pins(&worker, parent2), 0);
+        assert_eq!(pins(&worker, child2), 0);
+    }
+}
+
+#[test]
+fn copy_gate_active_deferral_shutdown_drain_polls_beyond_queue_cap() {
+    use flare_selene::{StoreEvent, StoreOutcome, StoreReason, StoreStats};
+
+    struct BoundedQueueState {
+        in_flight: VecDeque<flare_selene::PublishedCheckpoint>,
+        completed: Vec<crate::cache::CheckpointId>,
+        retry_count: usize,
+    }
+    struct BoundedQueueStore {
+        cap: usize,
+        state: Arc<Mutex<BoundedQueueState>>,
+    }
+    impl flare_selene::HostStore for BoundedQueueStore {
+        fn lookup(
+            &mut self,
+            _: &dyn flare_selene::History,
+            _: u64,
+            _: u64,
+        ) -> Option<flare_selene::HostHit> {
+            None
+        }
+        fn store(
+            &mut self,
+            checkpoint: &flare_selene::PublishedCheckpoint,
+        ) -> flare_selene::Result<StoreOutcome> {
+            let mut st = self.state.lock().unwrap();
+            if st.in_flight.len() >= self.cap {
+                st.retry_count += 1;
+                return Ok(StoreOutcome::Retry(StoreReason::Queue));
+            }
+            st.in_flight.push_back(checkpoint.clone());
+            Ok(StoreOutcome::Queued)
+        }
+        fn fetch(
+            &mut self,
+            _: flare_selene::HostHit,
+            _: flare_selene::InboundTicket,
+        ) -> flare_selene::Result<()> {
+            Err("unused".into())
+        }
+        fn poll(&mut self, events: &mut Vec<StoreEvent>) -> flare_selene::Result<()> {
+            // Complete up to 2 in-flight captures per poll, simulating Selene DiskStore draining.
+            let mut st = self.state.lock().unwrap();
+            for _ in 0..2 {
+                let Some(done) = st.in_flight.pop_front() else {
+                    break;
+                };
+                st.completed.push(done.id);
+                events.push(StoreEvent::Stored {
+                    checkpoint: done.id,
+                    key: done.key,
+                    result: Ok(4096),
+                });
+            }
+            Ok(())
+        }
+        fn stats(&self) -> StoreStats {
+            let st = self.state.lock().unwrap();
+            StoreStats {
+                outbound_in_flight: st.in_flight.len(),
+                ..Default::default()
+            }
+        }
+        fn close(&mut self) -> flare_selene::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 64;
+    fixture.config.limits.snapshots = 64;
+    fixture.config.limits.max_sequence_tokens = 256;
+    fixture.config.prepared_sequence_tokens = 256;
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.copy_gate_defer_active_pct = 25;
+    // Matches `selene::offload::parse_drain_on_shutdown("on")` == Duration::MAX (F4-01).
+    worker.drain_store_timeout = std::time::Duration::MAX;
+    let qstate = Arc::new(Mutex::new(BoundedQueueState {
+        in_flight: VecDeque::new(),
+        completed: Vec::new(),
+        retry_count: 0,
+    }));
+    worker.attach_store(Some(Box::new(BoundedQueueStore {
+        cap: 8,
+        state: qstate.clone(),
+    })));
+    let (incoming, _gen) = fixture.incoming(vec![9; 10], 1);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    let _ = worker.admit().unwrap();
+
+    // Queue 12 deferred active parent->child checkpoints (6 distinct chains of 2),
+    // exceeding Selene's RECORDS_IN_FLIGHT = 8 cap.
+    let mut all_ids = Vec::new();
+    for chain in 0..6u32 {
+        let parent = unpinned_checkpoint(&mut worker, 100 + chain, 64);
+        let child = unpinned_checkpoint(&mut worker, 100 + chain, 128);
+        all_ids.push(parent);
+        all_ids.push(child);
+    }
+    assert!(worker.service_store().unwrap());
+    assert_eq!(worker.deferred_active_copyouts.len(), 12);
+
+    // Shutdown drain must poll completions and enqueue all 12 records (zero drops).
+    worker.flush_deferred_active_copyouts_for_shutdown();
+    assert!(worker.deferred_active_copyouts.is_empty());
+
+    // Finish draining any tail records still in_flight inside BoundedQueueStore.
+    loop {
+        let mut events = Vec::new();
+        let store = worker.store.as_mut().unwrap();
+        store.poll(&mut events).unwrap();
+        if events.is_empty() {
+            break;
+        }
+        for ev in events {
+            if let StoreEvent::Stored { checkpoint, .. } = ev {
+                let _ = worker.scheduler.unpin_checkpoint(checkpoint);
+            }
+        }
+    }
+    let st = qstate.lock().unwrap();
+    assert!(
+        st.retry_count > 0,
+        "test must exercise StoreReason::Queue backpressure"
+    );
+    assert_eq!(st.completed.len(), 12);
+    assert!(st.in_flight.is_empty());
+    let mut got_ids = st.completed.clone();
+    got_ids.sort_by_key(|id| id.value());
+    let mut expected_ids = all_ids.clone();
+    expected_ids.sort_by_key(|id| id.value());
+    assert_eq!(got_ids, expected_ids);
+    for id in all_ids {
+        assert_eq!(pins(&worker, id), 0, "checkpoint {id:?} leaked pin");
+    }
+
+    // Subcase: empty deferred_* vectors MUST still drain newly published final-tick
+    // scheduler publications under `drain_store_timeout == Duration::MAX` (F4-01).
+    drop(st);
+    assert!(worker.deferred_active_copyouts.is_empty());
+    assert!(worker.deferred_copyouts.is_empty());
+    assert!(worker.deferred_stores.is_empty());
+    let final_tick_cp = unpinned_checkpoint(&mut worker, 200, 64);
+    worker.flush_deferred_active_copyouts_for_shutdown();
+    loop {
+        let mut events = Vec::new();
+        let store = worker.store.as_mut().unwrap();
+        store.poll(&mut events).unwrap();
+        if events.is_empty() {
+            break;
+        }
+        for ev in events {
+            if let StoreEvent::Stored { checkpoint, .. } = ev {
+                let _ = worker.scheduler.unpin_checkpoint(checkpoint);
+            }
+        }
+    }
+    let st = qstate.lock().unwrap();
+    assert_eq!(st.completed.len(), 13);
+    assert!(st.completed.contains(&final_tick_cp));
+    assert_eq!(pins(&worker, final_tick_cp), 0);
+}
+
+#[test]
+fn copy_gate_active_deferral_works_without_copy_gate_on_offload_store_and_respects_zero_pct_and_eviction() {
+    // Subcase A (W1-P1-04): Non-peer / UMA / NVLink topologies (`has_copy_gate == false`)
+    // WITH an offload store STILL defer active copyouts while VRAM headroom exceeds threshold
+    // (keeping CopyEngineGate disabled so outbound transfers retain full 16 MiB quanta),
+    // and flush cleanly once idle.
+    {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.pages = 16;
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        worker.attach_store(Some(Box::new(FakeStore::new(None))));
+        let (incoming, _gen) = fixture.incoming(vec![9; 10], 1);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let _ = worker.admit().unwrap();
+
+        let cp = unpinned_checkpoint(&mut worker, 1, 64);
+        assert!(worker.service_store().unwrap());
+        assert_eq!(worker.deferred_active_copyouts, [cp]);
+        assert!(fake_store(&mut worker).stored.is_empty());
+
+        let active_handle = worker.active[0].as_ref().unwrap().request;
+        worker.scheduler.cancel(active_handle).unwrap();
+        worker.clear_active_slot(0);
+        assert!(worker.service_store().unwrap());
+        assert!(worker.deferred_active_copyouts.is_empty());
+        assert_eq!(fake_store(&mut worker).stored.len(), 1);
+        assert_eq!(fake_store(&mut worker).stored[0].id, cp);
+    }
+
+    // Subcase B: `copy_gate_defer_active_pct == 0` disables deferral even with offload store.
+    {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.pages = 16;
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        worker.copy_gate_defer_active_pct = 0;
+        worker.attach_store(Some(Box::new(FakeStore::new(None))));
+        let (incoming, _gen) = fixture.incoming(vec![9; 10], 1);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let _ = worker.admit().unwrap();
+
+        let cp = unpinned_checkpoint(&mut worker, 2, 64);
+        assert!(worker.service_store().unwrap());
+        assert!(worker.deferred_active_copyouts.is_empty());
+        assert_eq!(fake_store(&mut worker).stored.len(), 1);
+        assert_eq!(fake_store(&mut worker).stored[0].id, cp);
+    }
+
+    // Subcase C: `copy_gate_defer_active_pct == 100` never satisfies `free * 100 > total * 100`.
+    {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.pages = 16;
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        worker.copy_gate_defer_active_pct = 100;
+        worker.attach_store(Some(Box::new(FakeStore::new(None))));
+        let (incoming, _gen) = fixture.incoming(vec![9; 10], 1);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let _ = worker.admit().unwrap();
+
+        let cp = unpinned_checkpoint(&mut worker, 3, 64);
+        assert!(worker.service_store().unwrap());
+        assert!(worker.deferred_active_copyouts.is_empty());
+        assert_eq!(fake_store(&mut worker).stored.len(), 1);
+        assert_eq!(fake_store(&mut worker).stored[0].id, cp);
+    }
+
+    // Subcase D: Evicted unpinned deferred checkpoint is cleanly discarded without error.
+    {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.pages = 16;
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        worker.attach_store(Some(Box::new(FakeStore::new(None))));
+        let (incoming, _gen) = fixture.incoming(vec![9; 10], 1);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        let _ = worker.admit().unwrap();
+
+        let cp = unpinned_checkpoint(&mut worker, 4, 64);
+        assert!(worker.service_store().unwrap());
+        assert_eq!(worker.deferred_active_copyouts, [cp]);
+        assert_eq!(pins(&worker, cp), 0);
+
+        let reset = worker.scheduler.reset_prefix_cache().unwrap();
+        assert_eq!(reset.remaining_checkpoints, 0);
+        let active_handle = worker.active[0].as_ref().unwrap().request;
+        worker.scheduler.cancel(active_handle).unwrap();
+        worker.clear_active_slot(0);
+
+        assert!(!worker.service_store().unwrap());
+        assert!(worker.deferred_active_copyouts.is_empty());
+        assert!(fake_store(&mut worker).stored.is_empty());
+    }
+}
+
+#[test]
+fn copy_gate_active_deferral_worker_run_flushes_immediately_on_idle_without_new_request() {
+    use std::time::{Duration, Instant};
+
+    struct CountingStore {
+        stored_ids: Arc<Mutex<Vec<crate::cache::CheckpointId>>>,
+    }
+
+    impl flare_selene::HostStore for CountingStore {
+        fn lookup(
+            &mut self,
+            _: &dyn flare_selene::History,
+            _: u64,
+            _: u64,
+        ) -> Option<flare_selene::HostHit> {
+            None
+        }
+        fn store(
+            &mut self,
+            checkpoint: &flare_selene::PublishedCheckpoint,
+        ) -> flare_selene::Result<flare_selene::StoreOutcome> {
+            self.stored_ids.lock().unwrap().push(checkpoint.id);
+            Ok(flare_selene::StoreOutcome::Present)
+        }
+        fn fetch(
+            &mut self,
+            _: flare_selene::HostHit,
+            _: flare_selene::InboundTicket,
+        ) -> flare_selene::Result<()> {
+            Ok(())
+        }
+        fn poll(&mut self, _: &mut Vec<flare_selene::StoreEvent>) -> flare_selene::Result<()> {
+            Ok(())
+        }
+        fn stats(&self) -> flare_selene::StoreStats {
+            flare_selene::StoreStats::default()
+        }
+        fn close(&mut self) -> flare_selene::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct RunSlotState {
+        consumed: i64,
+        generated: i64,
+        max_new_tokens: i64,
+    }
+
+    struct CopyGateRunExecutor {
+        manifest: ExecutionManifest,
+        next_fence: u64,
+        slots: [Option<RunSlotState>; 4],
+        in_flight: VecDeque<(Fence, usize, Vec<CompletionRecord>)>,
+        hold_decode: Arc<AtomicBool>,
+        decode_seen: Arc<AtomicBool>,
+        urgency_transitions: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl RuntimeExecutor for CopyGateRunExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool {
+            true
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(self.next_fence))
+        }
+        fn submit_step(
+            &mut self,
+            graph: usize,
+            uploads: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<Fence>> {
+            let fence = Fence(self.next_fence);
+            self.next_fence += 1;
+            let kind = self.manifest.graphs[graph].kind;
+            let upload_map: HashMap<&str, &[u8]> = uploads
+                .iter()
+                .filter(|u| u.offset == 0)
+                .map(|u| (u.buffer, u.bytes))
+                .collect();
+            let mut records = vec![CompletionRecord::default(); 4];
+            let (live_rows, slot_bytes, gen_bytes) = if matches!(kind, GraphKind::Init | GraphKind::Restore) {
+                (
+                    i32::from_ne_bytes(upload_map["admission_count"][0..4].try_into().unwrap())
+                        as usize,
+                    upload_map["admission_slots"],
+                    upload_map["admission_generations"],
+                )
+            } else {
+                (
+                    i32::from_ne_bytes(upload_map["live_rows"][0..4].try_into().unwrap()) as usize,
+                    upload_map["row_slot_ids"],
+                    upload_map["row_generations"],
+                )
+            };
+            for r in 0..live_rows {
+                let slot =
+                    i32::from_ne_bytes(slot_bytes[r * 4..r * 4 + 4].try_into().unwrap()) as usize;
+                let generation =
+                    i64::from_ne_bytes(gen_bytes[r * 8..r * 8 + 8].try_into().unwrap());
+                match kind {
+                    GraphKind::Init | GraphKind::Restore => {
+                        let consumed = i64::from_ne_bytes(
+                            upload_map["state_expected_consumed"][r * 8..r * 8 + 8]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        let max_new_tokens = i64::from_ne_bytes(
+                            upload_map["admission_max_new_tokens"][slot * 8..slot * 8 + 8]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        self.slots[slot] = Some(RunSlotState {
+                            consumed,
+                            generated: 0,
+                            max_new_tokens,
+                        });
+                        records[slot] = CompletionRecord {
+                            status: 1,
+                            generation,
+                            submission_sequence: fence.0 as i64,
+                            consumed_tokens: consumed,
+                            generated_tokens: 0,
+                            token_id: -1,
+                            ..Default::default()
+                        };
+                    }
+                    GraphKind::Snapshot => {
+                        let state = self.slots[slot].unwrap();
+                        records[slot] = CompletionRecord {
+                            status: 1,
+                            generation,
+                            submission_sequence: fence.0 as i64,
+                            consumed_tokens: state.consumed,
+                            generated_tokens: state.generated,
+                            token_id: -1,
+                            ..Default::default()
+                        };
+                        if state.generated >= state.max_new_tokens {
+                            self.slots[slot] = None;
+                        }
+                    }
+                    GraphKind::Prefill | GraphKind::TerminalPrefill => {
+                        let qlen = i32::from_ne_bytes(
+                            upload_map["query_lengths"][r * 4..r * 4 + 4]
+                                .try_into()
+                                .unwrap(),
+                        ) as i64;
+                        let sample = i32::from_ne_bytes(
+                            upload_map["sample_enabled"][r * 4..r * 4 + 4]
+                                .try_into()
+                                .unwrap(),
+                        ) != 0;
+                        let state = self.slots[slot].as_mut().unwrap();
+                        state.consumed += qlen;
+                        let token_id = if sample {
+                            state.generated += 1;
+                            0
+                        } else {
+                            -1
+                        };
+                        let finished = sample && state.generated >= state.max_new_tokens;
+                        records[slot] = CompletionRecord {
+                            status: if finished { 2 } else { 1 },
+                            generation,
+                            submission_sequence: fence.0 as i64,
+                            consumed_tokens: state.consumed,
+                            generated_tokens: state.generated,
+                            token_id,
+                            ..Default::default()
+                        };
+                    }
+                    GraphKind::Decode | GraphKind::Resume => {
+                        if kind == GraphKind::Decode {
+                            self.decode_seen.store(true, Ordering::Release);
+                        }
+                        let state = self.slots[slot].as_mut().unwrap();
+                        if kind == GraphKind::Decode {
+                            state.consumed += 1;
+                        }
+                        state.generated += 1;
+                        let finished = state.generated >= state.max_new_tokens;
+                        records[slot] = CompletionRecord {
+                            status: if finished { 2 } else { 1 },
+                            generation,
+                            submission_sequence: fence.0 as i64,
+                            consumed_tokens: state.consumed,
+                            generated_tokens: state.generated,
+                            token_id: 0,
+                            ..Default::default()
+                        };
+                    }
+                    other => panic!("unexpected graph kind {other:?}"),
+                }
+            }
+            self.in_flight.push_back((fence, graph, records));
+            Ok(Some(fence))
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            if let Some((_, graph_index, _)) = self.in_flight.front()
+                && self.manifest.graphs[*graph_index].kind == GraphKind::Decode
+                && self.hold_decode.load(Ordering::Acquire)
+            {
+                return Ok(None);
+            }
+            let Some((fence, graph_index, records)) = self.in_flight.pop_front() else {
+                return Ok(None);
+            };
+            Ok(Some(FrameCompletion {
+                logprobs: None,
+                prompt_logprobs: None,
+                proposal_confidence: None,
+                speculative_survival: None,
+                outputs: Vec::new(),
+                video_outputs: Vec::new(),
+                fence,
+                graph_index,
+                timing: Default::default(),
+                records: records.into(),
+            }))
+        }
+        fn park(&self) -> bool {
+            std::thread::sleep(Duration::from_millis(1));
+            true
+        }
+        fn outstanding(&self) -> usize {
+            self.in_flight.len()
+        }
+        fn has_copy_gate(&self) -> bool {
+            true
+        }
+        fn set_offload_background_urgent(&self, urgent: bool) {
+            self.urgency_transitions.lock().unwrap().push(urgent);
+        }
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+
+    // Subcase A: Last active request completes to idle -> Worker::run flushes immediately
+    // with `sender` still open and no second request arriving.
+    {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.pages = 16;
+        let (sender, receiver) = mpsc::channel();
+        let (incoming, _generation) = fixture.incoming(vec![0; 10], 2);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+
+        let stored_ids = Arc::new(Mutex::new(Vec::new()));
+        let hold_decode = Arc::new(AtomicBool::new(true));
+        let decode_seen = Arc::new(AtomicBool::new(false));
+        let urgency_transitions = Arc::new(Mutex::new(Vec::new()));
+        let (cp_tx, cp_rx) = mpsc::channel();
+
+        let mut executor = CopyGateRunExecutor {
+            manifest: crate::model::testing::manifest(&fixture.config),
+            next_fence: 1,
+            slots: [None; 4],
+            in_flight: VecDeque::new(),
+            hold_decode: hold_decode.clone(),
+            decode_seen: decode_seen.clone(),
+            urgency_transitions: urgency_transitions.clone(),
+        };
+
+        std::thread::scope(|scope| {
+            let stored_clone = stored_ids.clone();
+            let fixture_ref = &fixture;
+            let handle = scope.spawn(move || {
+                let mut worker = fixture_ref.worker(receiver);
+                worker.attach_store(Some(Box::new(CountingStore {
+                    stored_ids: stored_clone,
+                })));
+                let cp = unpinned_checkpoint(&mut worker, 7, 64);
+                cp_tx.send(cp).unwrap();
+                worker.run(&mut executor).unwrap();
+            });
+
+            let cp = cp_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !decode_seen.load(Ordering::Acquire) {
+                assert!(Instant::now() < deadline, "decode step never submitted");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // Allow several ticks while active decode is held: zero stores and zero urgency flips.
+            std::thread::sleep(Duration::from_millis(10));
+            assert!(
+                stored_ids.lock().unwrap().is_empty(),
+                "deferred checkpoint leaked to store while request was actively decoding"
+            );
+            assert!(urgency_transitions.lock().unwrap().is_empty());
+
+            // Release decode so the request finishes to idle; keep `sender` alive!
+            hold_decode.store(false, Ordering::Release);
+            let flush_deadline = Instant::now() + Duration::from_secs(5);
+            while !stored_ids.lock().unwrap().contains(&cp) {
+                assert!(
+                    Instant::now() < flush_deadline,
+                    "deferred checkpoint did not flush immediately on idle transition"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(urgency_transitions.lock().unwrap().is_empty());
+
+            fixture.stop.store(true, Ordering::Release);
+            handle.join().unwrap();
+        });
+        drop(sender);
+    }
+
+    // Subcase B: Last pending request rejected inside admit_waiting -> post-step liveness guard
+    // in Worker::run flushes deferred_active_copyouts immediately without another request.
+    {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.pages = 16;
+        fixture.config.max_top_logprobs = 0;
+        let (sender, receiver) = mpsc::channel();
+        let (mut incoming, _generation) = fixture.incoming(vec![0; 10], 2);
+        incoming.prompt.logprobs = true;
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+
+        let stored_ids = Arc::new(Mutex::new(Vec::new()));
+        let (cp_tx, cp_rx) = mpsc::channel();
+        let mut executor = CopyGateRunExecutor {
+            manifest: crate::model::testing::manifest(&fixture.config),
+            next_fence: 1,
+            slots: [None; 4],
+            in_flight: VecDeque::new(),
+            hold_decode: Arc::new(AtomicBool::new(false)),
+            decode_seen: Arc::new(AtomicBool::new(false)),
+            urgency_transitions: Arc::new(Mutex::new(Vec::new())),
+        };
+
+        std::thread::scope(|scope| {
+            let stored_clone = stored_ids.clone();
+            let fixture_ref = &fixture;
+            let handle = scope.spawn(move || {
+                let mut worker = fixture_ref.worker(receiver);
+                worker.attach_store(Some(Box::new(CountingStore {
+                    stored_ids: stored_clone,
+                })));
+                let cp = unpinned_checkpoint(&mut worker, 7, 64);
+                cp_tx.send(cp).unwrap();
+                worker.run(&mut executor).unwrap();
+            });
+
+            let cp = cp_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let flush_deadline = Instant::now() + Duration::from_secs(5);
+            while !stored_ids.lock().unwrap().contains(&cp) {
+                assert!(
+                    Instant::now() < flush_deadline,
+                    "deferred checkpoint did not flush after last pending request was rejected"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            fixture.stop.store(true, Ordering::Release);
+            handle.join().unwrap();
+        });
+        drop(sender);
+    }
 }
