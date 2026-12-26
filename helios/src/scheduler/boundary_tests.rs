@@ -351,6 +351,7 @@ fn completion_refreshes_restored_parent_without_refreshing_its_ancestors() {
                 key,
                 consumed_tokens: 200,
                 pages,
+                split_child: None,
             }),
         )
         .unwrap();

@@ -134,6 +134,35 @@ impl RequestScheduler {
         }
     }
 
+    /// Partitions offered compaction lineage on `child` when `key` is split back
+    /// out as `ancestor`, moving shallower compacted ancestors onto `ancestor`
+    /// and removing `key` itself.
+    pub(super) fn partition_compacted_ancestors_on_split(
+        &mut self,
+        child: CheckpointId,
+        ancestor: CheckpointId,
+        key: PrefixKey,
+    ) {
+        let Some(keys) = self.compacted_ancestors.get_mut(&child) else {
+            return;
+        };
+        let mut moved = Vec::new();
+        keys.retain(|&candidate| {
+            if candidate.consumed_tokens < key.consumed_tokens {
+                moved.push(candidate);
+                false
+            } else {
+                candidate != key
+            }
+        });
+        if keys.is_empty() {
+            self.compacted_ancestors.remove(&child);
+        }
+        if !moved.is_empty() {
+            self.compacted_ancestors.insert(ancestor, moved);
+        }
+    }
+
     /// Evictions since tracking was enabled or the previous call, oldest first.
     pub fn take_evictions(&mut self) -> Vec<EvictedCheckpoint> {
         std::mem::take(&mut self.evictions)

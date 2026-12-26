@@ -502,13 +502,21 @@ two-step admission (`plan_admission*` -> `admit_planned`). On an inbound hit at
 consumed count `c` with `n` chain pages under GPU ancestor `A`, the scheduler
 reserves resources as if at depth `c`, creates or joins one scheduler-owned
 inbound ticket (`n` pages and one snapshot from free lists, pin on `A`, waiting
-handles), and starts the request in `Inbound`. `finish_inbound(key, success)`
-publishes immediately (`ready_after = completed_fence`) and moves waiters to
-`Restore` (freeing duplicate ticket buffers if the key already exists), or on
-failure (or delayed fence readiness) returns ticket buffers, retires waiters
-cleanly, and returns handles for readmission. Cancelling a waiter leaves the
-ticket running so the restored checkpoint still publishes. `take_publications`
-drains offered checkpoints; `release_after_shutdown` drops tickets.
+handles), and starts the request in `Inbound`. When `c` matches a compacted GPU
+ancestor whose KV pages remain resident inside a ready child checkpoint `B`
+(`PrefixCheckpointCache::find_compacted_map`) and the host store supplies `c`'s
+continuation row (`HostStore::lookup_row_for`, `pages == 0`), the ticket pins
+`B`, reserves zero KV pages and one snapshot slot, and `finish_inbound` calls
+`PrefixCheckpointCache::split_compacted_ancestor` to split `B.tail_pages` in
+place with zero KV page copies while preserving pins, `last_use` fences, GDSF
+cost accounting, and descendant page chains. Otherwise `finish_inbound(key,
+success)` publishes immediately (`ready_after = completed_fence`) and moves
+waiters to `Restore` (freeing duplicate ticket buffers if the key already
+exists), or on failure (or delayed fence readiness) returns ticket buffers,
+retires waiters cleanly, and returns handles for readmission. Cancelling a
+waiter leaves the ticket running so the restored checkpoint still publishes.
+`take_publications` drains offered checkpoints; `release_after_shutdown` drops
+tickets.
 
 ### 2.8 Worker integration
 
@@ -993,6 +1001,9 @@ suppress unprofitable restores and local disk spills.
   by the disk limit; `stored` counts only records that reached disk.
 - Separate-host ranks retain local records on disk only; warm memory is
   unsupported.
+- Pure-GPU serving without an attached host store cannot split compacted GPU
+  ancestors because `PrefixCheckpointCache::compact_ancestor` frees the
+  compacted ancestor's continuation row (`STATE_ROWS`).
 
 ## 6. Designed, not implemented
 
@@ -1004,7 +1015,5 @@ suppress unprofitable restores and local disk spills.
 - **Derived host defaults:** `.prefix-cache` directory beside the core, derived
   memory/disk sizes (disk-only on integrated GPUs), and measured rate seeds,
   gated on Section 4 thresholds.
-- **GPU cache split:** restore a compacted ancestor's row onto its child's
-  resident pages without copying pages.
 - **Page-granular GPU matching** (depends on low-cost row refetch) and
   **speculative continuation prefetch**.

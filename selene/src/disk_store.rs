@@ -4688,6 +4688,16 @@ impl HostStore for DiskStore {
         Some(self.hit(chain))
     }
 
+    fn lookup_row(&mut self, history: &dyn History, key: PrefixKey) -> Option<HostHit> {
+        if history.key_at(key.consumed_tokens) != Some(key) {
+            return None;
+        }
+        let chain = self.index.row_match(&key, |node| node.ready)?;
+        self.stats.lookups += 1;
+        self.stats.hits += 1;
+        Some(self.hit(chain))
+    }
+
     fn store(&mut self, checkpoint: &PublishedCheckpoint) -> Result<StoreOutcome> {
         self.store_excluding(checkpoint, None, None)
     }
@@ -6711,6 +6721,74 @@ mod tests {
         assert!(store.can_fetch(&hit));
         store.fetch(hit, ticket).unwrap();
         assert_eq!(store.stats().inbound_in_flight, RECORDS_IN_FLIGHT);
+    }
+
+    #[test]
+    fn lookup_row_can_fetch_and_fetch_plan_zero_page_row_only_segment() {
+        let geometry = geometry();
+        let directory = directory();
+        let full = history(2000);
+        let root = header(&geometry, &full, 700, None);
+        let child = endpoint_header(&geometry, &full, 1300, Some(700));
+        let records = vec![
+            scanned(&directory, root.clone(), 0, true),
+            scanned(&directory, child.clone(), 1, true),
+        ];
+        let total: u64 = records.iter().map(|record| record.bytes).sum();
+        let (mut store, log) = store_with(records, 2 * total);
+
+        let missing = full.key_at(300).unwrap();
+        assert!(store.lookup_row(&full, missing).is_none());
+        assert_eq!((store.stats().lookups, store.stats().hits), (0, 0));
+
+        let hit = store.lookup_row(&full, child.key).expect("row-only hit");
+        assert_eq!((store.stats().lookups, store.stats().hits), (1, 1));
+        assert_eq!(hit.key, child.key);
+        assert_eq!(hit.consumed_tokens, 1300);
+        assert_eq!(hit.resident_tokens, 1300);
+        assert_eq!(hit.pages, 0);
+        assert_eq!(hit.bytes, ROW_RECORD);
+        assert_eq!(hit.chain.nodes, [child.key]);
+        assert_eq!(hit.chain.skip_pages, child.tail_pages as usize);
+        assert!(store.can_fetch(&hit));
+
+        let ticket = InboundTicket {
+            key: child.key,
+            pages: Vec::new(),
+            slot: StateSlotId(7),
+        };
+        store.fetch(hit.clone(), ticket).unwrap();
+        match &log.borrow().calls[..] {
+            [Call::Fetch { id, plan, ticket }] => {
+                assert_eq!(*id, JobId(1));
+                assert!(ticket.pages.is_empty());
+                assert_eq!(ticket.slot, StateSlotId(7));
+                assert_eq!(
+                    *plan,
+                    [FetchSegment {
+                        path: directory.join(record::file_name(&child.key)),
+                        header: child.clone(),
+                        first_page: child.tail_pages,
+                        pages: 0,
+                        row: true,
+                    }]
+                );
+            }
+            other => panic!("unexpected calls {other:?}"),
+        }
+        assert_eq!(store.index().node(&root.key).unwrap().pins(), 0);
+        assert_eq!(store.index().node(&child.key).unwrap().pins(), 1);
+        let events = complete(
+            &log,
+            TransportEvent::Fetched {
+                id: JobId(1),
+                result: Ok(ROW_RECORD),
+                excluded_wait: Duration::ZERO,
+            },
+            &mut store,
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(store.index().node(&child.key).unwrap().pins(), 0);
     }
 
     #[test]

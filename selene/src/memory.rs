@@ -2334,6 +2334,27 @@ impl Core {
         })
     }
 
+    fn lookup_row(&mut self, history: &dyn History, key: PrefixKey) -> Option<HostHit> {
+        if self.flat || history.key_at(key.consumed_tokens) != Some(key) {
+            return None;
+        }
+        let chain = self.index.row_match(&key, |node| node.ready)?;
+        self.stats.lookups += 1;
+        self.stats.hits += 1;
+        let bytes = self.layout.record_bytes(0);
+        Some(HostHit {
+            key: chain.key,
+            consumed_tokens: chain.consumed_tokens,
+            resident_tokens: chain.resident_tokens,
+            pages: 0,
+            bytes,
+            tier: Tier::Dram,
+            pooled: false,
+            estimated_seconds: bytes as f64 / self.active_inbound_rate.get().max(1.0),
+            chain,
+        })
+    }
+
     fn fetch_chain(&mut self, chain: &Match, ticket: InboundTicket) -> Result<()> {
         if ticket.key != chain.key {
             return Err(invalid(
@@ -4294,6 +4315,10 @@ impl HostStore for MemoryStore {
 
     fn lookup(&mut self, history: &dyn History, resident: u64, before: u64) -> Option<HostHit> {
         self.core.lookup(history, resident, before)
+    }
+
+    fn lookup_row(&mut self, history: &dyn History, key: PrefixKey) -> Option<HostHit> {
+        self.core.lookup_row(history, key)
     }
 
     fn store(&mut self, checkpoint: &PublishedCheckpoint) -> Result<StoreOutcome> {
@@ -9458,6 +9483,48 @@ mod tests {
             store.core.retirement_pinned_slots() * 5 <= 20 * 4,
             "retirement pins must stay bounded at <= 80% of retention capacity"
         );
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn lookup_row_restores_endpoint_row_without_copying_pages() {
+        let (mut store, _) = announced_store(16, 0, false);
+        let chain = history(4 * PT, 7);
+        let root = published(&chain, 2 * PT, None, 10, 1);
+        let child = published(&chain, 4 * PT, Some(2 * PT), 20, 2);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for cp in [&root, &child] {
+            assert_eq!(store.store(cp).unwrap(), StoreOutcome::Queued);
+            poll_until(&mut store, deadline, |e| {
+                matches!(e, StoreEvent::Stored { key, result: Ok(_), .. } if *key == cp.key)
+            });
+        }
+        let missing = chain.key_at(PT).unwrap();
+        assert!(store.lookup_row(&chain, missing).is_none());
+        assert_eq!((store.stats().lookups, store.stats().hits), (0, 0));
+
+        let hit = store
+            .lookup_row(&chain, child.key)
+            .expect("lookup_row must find resident endpoint");
+        assert_eq!((store.stats().lookups, store.stats().hits), (1, 1));
+        assert_eq!(hit.key, child.key);
+        assert_eq!(hit.consumed_tokens, child.key.consumed_tokens);
+        assert_eq!(hit.resident_tokens, child.key.consumed_tokens);
+        assert_eq!(hit.pages, 0);
+        assert_eq!(hit.chain.nodes, vec![child.key]);
+        assert_eq!(hit.chain.skip_pages, 2);
+        assert_eq!(hit.bytes, store.core.layout.record_bytes(0));
+
+        // Fetch restores only the row with zero KV pages.
+        let ticket = InboundTicket {
+            key: child.key,
+            pages: Vec::new(),
+            slot: StateSlotId(9),
+        };
+        store.fetch(hit, ticket).unwrap();
+        poll_until(&mut store, deadline, |e| {
+            matches!(e, StoreEvent::Fetched { key, result: Ok(_), .. } if *key == child.key)
+        });
         store.close().unwrap();
     }
 }

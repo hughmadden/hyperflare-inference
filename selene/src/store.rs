@@ -443,6 +443,20 @@ pub trait HostStore {
     ) -> Option<HostHit> {
         self.lookup(history, resident, before)
     }
+    /// Exact row-only lookup (`pages == 0`) for a compacted GPU ancestor `key`
+    /// whose complete KV pages remain resident in GPU VRAM.
+    fn lookup_row(&mut self, _history: &dyn History, _key: PrefixKey) -> Option<HostHit> {
+        None
+    }
+    /// [`HostStore::lookup_row`] for a request that holds a pool lookup `ticket`.
+    fn lookup_row_for(
+        &mut self,
+        _ticket: Option<&LookupTicket>,
+        history: &dyn History,
+        key: PrefixKey,
+    ) -> Option<HostHit> {
+        self.lookup_row(history, key)
+    }
 }
 
 /// Internal cooperation between local tiers and the pool.

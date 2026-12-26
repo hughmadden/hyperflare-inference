@@ -2421,6 +2421,7 @@ fn fatal_broadcast_preserves_first_failure_and_reaches_pending_and_ingress() {
 struct FakeStore {
     copies: std::collections::HashSet<crate::cache::PrefixKey>,
     hit: Option<flare_selene::HostHit>,
+    row_hit: Option<flare_selene::HostHit>,
     pool_hit: Option<flare_selene::HostHit>,
     reject_fetch: bool,
     max_inbound: Option<usize>,
@@ -2474,6 +2475,7 @@ impl FakeStore {
     fn new(hit: Option<flare_selene::HostHit>) -> Self {
         Self {
             hit,
+            row_hit: None,
             pool_hit: None,
             copies: Default::default(),
             reject_fetch: false,
@@ -2616,6 +2618,15 @@ impl flare_selene::HostStore for FakeStore {
                 && hit.consumed_tokens > resident
                 && hit.consumed_tokens <= history.token_count()
                 && hit.consumed_tokens < before
+        })
+    }
+    fn lookup_row(
+        &mut self,
+        history: &dyn flare_selene::History,
+        key: crate::cache::PrefixKey,
+    ) -> Option<flare_selene::HostHit> {
+        self.row_hit.clone().filter(|hit| {
+            hit.key == key && history.key_at(key.consumed_tokens) == Some(key)
         })
     }
     fn store(
@@ -8964,6 +8975,7 @@ fn unpinned_checkpoint(
                 key,
                 consumed_tokens: end as u64,
                 pages,
+                split_child: None,
             }),
         )
         .unwrap();
@@ -9127,6 +9139,7 @@ fn publication_copy_pins_survive_ancestor_compaction() {
                 key,
                 consumed_tokens: 64,
                 pages: 1,
+                split_child: None,
             }),
         )
         .unwrap();
@@ -25616,4 +25629,81 @@ fn copy_gate_active_deferral_worker_run_flushes_immediately_on_idle_without_new_
         });
         drop(sender);
     }
+}
+
+#[test]
+fn admit_with_host_store_prefers_zero_copy_gpu_cache_split_for_compacted_ancestor() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 256;
+    fixture.config.limits.snapshots = 2;
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    set_measured_prefill_ns(&fixture, &mut worker, 40_000_000);
+
+    // Seed GPU checkpoints A (64 tokens, page 0) -> B (128 tokens, page 1), then seed an
+    // unrelated checkpoint C so snapshot pressure compacts A into B while keeping both of
+    // B's KV pages resident on GPU.
+    let a = unpinned_checkpoint(&mut worker, 7, 64);
+    let b = unpinned_checkpoint(&mut worker, 7, 128);
+    let a_key = worker.scheduler.cache().checkpoint(a).unwrap().prefix();
+    let b_pages_before = worker.scheduler.cache().page_chain(b).unwrap();
+    assert_eq!(b_pages_before.len(), 2);
+
+    let _c = unpinned_checkpoint(&mut worker, 99, 64);
+    assert!(worker.scheduler.cache().checkpoint(a).is_err());
+    assert_eq!(worker.scheduler.cache().page_chain(b).unwrap(), b_pages_before);
+
+    // A diverging branch shares A's 64-token prefix and diverges past token 64.
+    let mut branch_tokens = vec![7u32; 64];
+    branch_tokens.extend(std::iter::repeat_n(500u32, 64));
+    let (incoming, _gen, mut bulk_hit) = incoming_with_hit(&fixture, branch_tokens, 4, 64);
+    assert_eq!(bulk_hit.key, a_key);
+    assert_eq!(bulk_hit.pages, 1);
+    bulk_hit.estimated_seconds = 0.010;
+
+    let mut row_hit = bulk_hit.clone();
+    row_hit.resident_tokens = 64;
+    row_hit.pages = 0;
+    row_hit.bytes = 128;
+    row_hit.estimated_seconds = 0.001;
+    row_hit.chain.resident_tokens = 64;
+    row_hit.chain.pages = 0;
+    row_hit.chain.skip_pages = 1;
+
+    let mut store = FakeStore::new(Some(bulk_hit));
+    store.row_hit = Some(row_hit);
+    worker.attach_store(Some(Box::new(store)));
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+
+    // Must have chosen the row-only GPU cache split (`pages == 0`, empty ticket.pages)
+    // instead of the bulk 1-page host restore!
+    let fetched = &fake_store(&mut worker).fetched;
+    assert_eq!(fetched.len(), 1);
+    assert_eq!(fetched[0].0.pages, 0);
+    assert!(fetched[0].1.pages.is_empty());
+    assert_eq!(worker.scheduler.cache().checkpoint(b).unwrap().pin_count(), 1);
+
+    // Completing the row-only fetch via `StoreEvent::Fetched` splits A back out
+    // of B using B's exact original page 0 and leaves `host_restore_ns` unset so
+    // row-only bytes do not underprice full-tail restore if B is later evicted.
+    let fs = fake_store(&mut worker);
+    fs.store_outcomes
+        .push_back(flare_selene::StoreOutcome::Unprofitable);
+    fs.events.push_back(flare_selene::StoreEvent::Fetched {
+        key: a_key,
+        result: Ok(128),
+    });
+    assert!(worker.service_store().unwrap());
+    let handle = worker.active[0].as_ref().unwrap().request;
+    let live = worker.scheduler.request(handle).unwrap();
+    assert_eq!(live.phase, RequestPhase::Restore);
+    let new_a = live.prefix().unwrap();
+    assert_eq!(
+        worker.scheduler.cache().page_chain(new_a).unwrap(),
+        vec![b_pages_before[0]]
+    );
+    assert_eq!(worker.scheduler.cache().checkpoint(new_a).unwrap().host_restore_ns(), None);
+    assert_eq!(worker.scheduler.cache().checkpoint(b).unwrap().parent(), Some(new_a));
+    assert_eq!(worker.scheduler.cache().page_chain(b).unwrap(), b_pages_before);
 }

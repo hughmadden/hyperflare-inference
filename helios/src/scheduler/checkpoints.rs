@@ -4847,6 +4847,7 @@ mod tests {
                     key: key_in,
                     consumed_tokens: 1024,
                     pages: (1024 - 128) / 64,
+                    split_child: None,
                 }),
             )
             .unwrap();
@@ -7646,6 +7647,7 @@ mod tests {
                         key,
                         consumed_tokens: 512,
                         pages: 8,
+                        split_child: None,
                     }),
                 )
                 .unwrap();

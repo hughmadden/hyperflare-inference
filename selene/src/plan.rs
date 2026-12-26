@@ -108,6 +108,61 @@ impl Plan {
         }
         Ok(())
     }
+
+    /// Validates a row-only plan (`pages == 0`, `resident == end.consumed_tokens`)
+    /// used to restore a compacted GPU ancestor's continuation row onto resident pages.
+    pub fn validate_row(&self, history: &dyn History) -> Result<()> {
+        let part = &self.part;
+        if part.begin_tokens != self.resident
+            || self.resident != part.end.consumed_tokens
+            || part.dest_page != 0
+            || part.pages != 0
+            || !part.row
+            || part.chain.as_slice() != [part.end]
+            || history.key_at(part.end.consumed_tokens) != Some(part.end)
+        {
+            return Err(Error::new("row-only restore source is inconsistent"));
+        }
+        Ok(())
+    }
+}
+
+/// Plans a row-only restore (`pages == 0`) for exact `key` across `candidates`,
+/// picking the closest source level and lowest source id.
+pub fn plan_row(
+    history: &dyn History,
+    identity: &Identity,
+    page_tokens: u64,
+    key: PrefixKey,
+    candidates: &[Candidate],
+) -> Option<Plan> {
+    let request = Request {
+        history,
+        identity,
+        page_tokens,
+        resident: 0,
+        before: u64::MAX,
+    };
+    let source = candidates
+        .iter()
+        .filter(|candidate| candidate.key == key && valid(&request, candidate))
+        .min_by_key(|candidate| (candidate.level as usize, candidate.source.0))?;
+    let endpoint = source.nodes.last()?;
+    Some(Plan {
+        identity: identity.clone(),
+        resident: key.consumed_tokens,
+        part: Part {
+            level: source.level,
+            source: source.source,
+            begin_tokens: key.consumed_tokens,
+            end: key,
+            first_page: endpoint.tail_pages,
+            dest_page: 0,
+            pages: 0,
+            row: true,
+            chain: vec![key],
+        },
+    })
 }
 
 pub fn plan(request: &Request, candidates: &[Candidate]) -> Option<Plan> {
@@ -334,5 +389,28 @@ mod tests {
         let mut bad = p;
         bad.part.pages += 1;
         assert!(bad.validate(&f.history, 16).is_err());
+    }
+    #[test]
+    fn plan_row_selects_closest_source_with_zero_pages_and_endpoint_row() {
+        let f = Fixture::new();
+        let key = f.history.key_at(800).unwrap();
+        let candidates = [
+            f.candidate(Level::RemoteNvme, 3, &[400, 800]),
+            f.candidate(Level::HostDram, 2, &[400, 800]),
+            f.candidate(Level::HostDram, 1, &[400, 800]),
+            f.candidate(Level::HostDram, 0, &[1600]),
+        ];
+        let p = plan_row(&f.history, &f.identity, 16, key, &candidates).unwrap();
+        p.validate_row(&f.history).unwrap();
+        assert_eq!(p.part.source, SourceId(1));
+        assert_eq!(p.part.begin_tokens, 800);
+        assert_eq!(p.pages(), 0);
+        assert_eq!(p.part.first_page, 25); // (800 - 400) / 16
+        assert!(p.part.row);
+        assert_eq!(p.part.chain, [key]);
+        // Non-matching key returns None.
+        let mut wrong = key;
+        wrong.digest[0] ^= 1;
+        assert!(plan_row(&f.history, &f.identity, 16, wrong, &candidates).is_none());
     }
 }

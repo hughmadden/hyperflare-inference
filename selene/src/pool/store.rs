@@ -770,6 +770,95 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
         Some(hit)
     }
 
+    fn lookup_row(&mut self, history: &dyn History, key: PrefixKey) -> Option<HostHit> {
+        self.lookup_row_for(None, history, key)
+    }
+
+    fn lookup_row_for(
+        &mut self,
+        ticket: Option<&LookupTicket>,
+        history: &dyn History,
+        key: PrefixKey,
+    ) -> Option<HostHit> {
+        let local = self.inner.lookup_row(history, key);
+        let Some(ticket) = ticket else {
+            return local;
+        };
+        if ticket.resident() >= key.consumed_tokens {
+            return local;
+        }
+        let LookupState::Ready(answer) = ticket.state() else {
+            return local;
+        };
+        let now = Instant::now();
+        let pool: Vec<_> = answer
+            .candidates
+            .iter()
+            .filter(|c| c.plan.key == key && self.usable(now, c))
+            .cloned()
+            .collect();
+        if pool.is_empty() {
+            return local;
+        }
+        let mut candidates: Vec<_> = pool.iter().map(|c| c.plan.clone()).collect();
+        candidates.extend(local.as_ref().and_then(|hit| self.local_candidate(hit)));
+        let Some(plan) = plan::plan_row(
+            history,
+            &self.identity,
+            self.page_tokens,
+            key,
+            &candidates,
+        ) else {
+            return None;
+        };
+        if plan.part.source == LOCAL {
+            return local;
+        }
+        plan.validate_row(history).ok()?;
+        let candidate = pool
+            .into_iter()
+            .find(|c| c.plan.source == plan.part.source && c.plan.key == plan.endpoint())?;
+        let bytes = self.row_record_bytes;
+        let estimated_seconds = self.active_rates.part_seconds(plan.part.level, bytes);
+        if self.active_rates.is_degraded(plan.part.level)
+            && let Some(local_hit) = local.as_ref()
+            && local_hit.estimated_seconds < estimated_seconds
+        {
+            return local;
+        }
+        let resident = key.consumed_tokens;
+        let hit = HostHit {
+            key,
+            consumed_tokens: key.consumed_tokens,
+            resident_tokens: resident,
+            pages: 0,
+            bytes,
+            tier: candidate.tier,
+            pooled: true,
+            estimated_seconds,
+            chain: Match {
+                key,
+                consumed_tokens: key.consumed_tokens,
+                resident_tokens: resident,
+                nodes: plan.part.chain.clone(),
+                skip_pages: plan.part.first_page,
+                pages: 0,
+            },
+        };
+        if self.plans.len() >= PLANS {
+            self.plans.clear();
+        }
+        self.plans.insert(
+            (hit.key, resident),
+            Planned {
+                plan,
+                local,
+                candidate,
+            },
+        );
+        Some(hit)
+    }
+
     fn begin_lookup(&mut self, history: &dyn History, resident: u64) -> Option<LookupTicket> {
         Some(self.pool.begin_lookup(history, resident))
     }

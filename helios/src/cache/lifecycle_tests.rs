@@ -67,6 +67,7 @@ impl Fixture {
                                 prefix: node.prefix,
                                 bucket: node.bucket,
                                 tail_pages: node.tail_pages.clone(),
+                                compacted_ancestors: node.compacted_ancestors.clone(),
                                 snapshot: node.snapshot,
                                 ready_after: node.ready_after,
                                 ready: node.ready,
@@ -88,7 +89,9 @@ impl Fixture {
                         )
                     })
                     .collect(),
+                nodes_by_depth: cache.nodes_by_depth.clone(),
                 prefixes: cache.prefixes.clone(),
+                compacted_by_bucket: cache.compacted_by_bucket.clone(),
                 owned_pages: cache.owned_pages.clone(),
                 owned_snapshots: cache.owned_snapshots.clone(),
                 retirement: cache.retirement.clone(),
@@ -313,6 +316,51 @@ impl Fixture {
                     "duplicate publication transferred caller snapshot"
                 );
                 self.record_reads(&pages, value);
+            }
+            10 => {
+                let child_node = value as usize;
+                let child_id = self.ids[child_node - 1].unwrap();
+                let parent = self
+                    .cache
+                    .checkpoint(child_id)
+                    .unwrap()
+                    .parent
+                    .map_or(0, |id| self.semantic(id));
+                let parent_pages = if parent == 0 {
+                    vec![]
+                } else {
+                    self.pages(parent)
+                };
+                let endpoint = self.histories[node - 1].token_count();
+                let done = self.cache.completed;
+                let before_pages = self.cache.owned_pages.clone();
+                let result = self
+                    .cache
+                    .split_compacted_ancestor(
+                        child_id,
+                        &self.histories[node - 1],
+                        endpoint,
+                        StateSnapshot {
+                            id: SnapshotId(node as u32 - 1),
+                            consumed_tokens: endpoint,
+                        },
+                        done,
+                        RetentionRole::Endpoint,
+                        0,
+                        true,
+                        CheckpointCost::default(),
+                        true,
+                    )
+                    .unwrap();
+                assert!(matches!(result, PublishResult::Created { ready: true, .. }));
+                assert_eq!(
+                    self.cache.owned_pages, before_pages,
+                    "split must reuse child's resident KV pages without adding new pages"
+                );
+                self.ids[node - 1] = Some(result.id());
+                self.retired[node - 1] = None;
+                self.ready_after[node - 1] = done.0;
+                self.record_reads(&parent_pages, done.0);
             }
             _ => unreachable!(),
         }
@@ -584,6 +632,28 @@ impl Fixture {
                     actions.push([8, node, fence]);
                 }
             }
+            if checkpoint.ready {
+                for &anc in &checkpoint.compacted_ancestors {
+                    let key = anc.key;
+                    if let Some(anc_idx) = (0..self.created).find(|&i| {
+                        self.histories[i].token_count() == key.consumed_tokens
+                            && self.histories[i].key_at(key.consumed_tokens) == Some(key)
+                    }) {
+                        let reclaimed = self.ids[anc_idx]
+                            .is_some_and(|id| !self.cache.nodes.contains_key(&id))
+                            && self.retired[anc_idx].as_ref().is_some_and(|r| {
+                                !self
+                                    .cache
+                                    .retirement
+                                    .iter()
+                                    .any(|pending| pending.checkpoint == r.checkpoint)
+                            });
+                        if reclaimed {
+                            actions.push([10, anc_idx as u64 + 1, node]);
+                        }
+                    }
+                }
+            }
         }
         actions
     }
@@ -609,6 +679,7 @@ fn bounded_cache_ownership_matches_tla() {
     let mut pending_children = 0;
     let mut delayed_retirements = 0;
     let mut duplicate_publications = 0;
+    let mut splits = 0;
     let mut branch_evictions = 0;
     let mut multi_node_branch_evictions = 0;
     while let Some(path) = queue.pop_front() {
@@ -740,6 +811,9 @@ fn bounded_cache_ownership_matches_tla() {
             if action[0] == 8 {
                 duplicate_publications += 1;
             }
+            if action[0] == 10 {
+                splits += 1;
+            }
             edges.insert((before, observed, next.projection()));
             if visited.insert(next.key()) {
                 let mut extended = path.clone();
@@ -750,6 +824,7 @@ fn bounded_cache_ownership_matches_tla() {
     }
     assert!(
         compactions > 0
+            && splits > 0
             && pending_children > 0
             && delayed_retirements > 0
             && duplicate_publications > 0
@@ -760,7 +835,7 @@ fn bounded_cache_ownership_matches_tla() {
         println!("CACHE_OWNERSHIP_EDGE [{before:?},{action:?},{after:?}]");
     }
     println!(
-        "CACHE_OWNERSHIP_COVERAGE states={} edges={} depth={MAX_DEPTH} compactions={compactions} pending_children={pending_children} delayed_retirements={delayed_retirements} duplicate_publications={duplicate_publications} branch_evictions={branch_evictions} multi_node_branch_evictions={multi_node_branch_evictions}",
+        "CACHE_OWNERSHIP_COVERAGE states={} edges={} depth={MAX_DEPTH} compactions={compactions} splits={splits} pending_children={pending_children} delayed_retirements={delayed_retirements} duplicate_publications={duplicate_publications} branch_evictions={branch_evictions} multi_node_branch_evictions={multi_node_branch_evictions}",
         visited.len(),
         edges.len()
     );

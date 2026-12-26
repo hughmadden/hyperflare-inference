@@ -2201,3 +2201,53 @@ fn direct_gpu_put_counts_same_page_deeper_link_and_drains_on_shutdown() {
         "direct GPU shutdown drain must block in wait_events until in-flight direct puts finish"
     );
 }
+
+#[test]
+fn lookup_row_for_plans_and_fetches_row_only_from_pool_candidate() {
+    let mut rig = rig();
+    rig.answer(vec![rig.candidate(Level::HostDram, 1, 0, 0, &[400, 800], 0)]);
+    let key = rig.key(800);
+    let ticket = PoolPort::begin_lookup(&rig.store.pool, &rig.history, 0);
+    let history = rig.history.clone();
+    let hit = rig
+        .store
+        .lookup_row_for(Some(&ticket), &history, key)
+        .expect("pool row-only hit");
+    assert_eq!(hit.key, key);
+    assert_eq!(hit.consumed_tokens, 800);
+    assert_eq!(hit.resident_tokens, 800);
+    assert_eq!(hit.pages, 0);
+    assert!(hit.pooled);
+    assert_eq!(hit.chain.nodes, [key]);
+    assert_eq!(hit.chain.skip_pages, 25); // (800 - 400) / 16
+    assert!(rig.store.can_fetch(&hit));
+
+    let inbound = rig.ticket(&hit);
+    assert!(inbound.pages.is_empty());
+    rig.store.fetch(hit, inbound).unwrap();
+    {
+        let pool = rig.pool.lock().unwrap();
+        assert_eq!(pool.fetches.len(), 1);
+        let fetched_part = &pool.fetches[0].part;
+        assert!(fetched_part.pages.is_empty());
+        assert_eq!(fetched_part.slot, Some(StateSlotId(3)));
+        assert_eq!(fetched_part.part.pages, 0);
+        assert!(fetched_part.part.row);
+        assert_eq!(fetched_part.part.first_page, 25);
+        assert_eq!(fetched_part.part.chain, [key]);
+    }
+    rig.pool.lock().unwrap().events.push(PoolEvent::Fetched {
+        id: 1,
+        result: Ok(4096),
+        excluded_wait: Duration::ZERO,
+    });
+    assert_eq!(fetched(&rig.poll()), [(key, true)]);
+
+    // Non-matching pool candidates skip cloning and fall back to local.
+    let other_key = rig.key(400);
+    assert!(
+        rig.store
+            .lookup_row_for(Some(&ticket), &history, other_key)
+            .is_none()
+    );
+}

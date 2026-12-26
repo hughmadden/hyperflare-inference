@@ -701,6 +701,8 @@ def main():
                  "DisjointFinishAbort"),
                 ("CacheOwnership", "!.nodes[child][6] = Max(U(before, child), Max(U(before, n), R(before, n)))]",
                  "!.nodes[child][6] = U(before, child)]", "InheritedLastUse"),
+                ("CacheOwnership", "before.done, Max(U(before, child), before.done), 0, 0>>,",
+                 "before.done, before.done, 0, 0>>,", "InheritedLastUse"),
                 ("Speculation", "Advance(st, ceiling) == Min(ceiling, Geometry(st)[7])",
                  "Advance(st, ceiling) == ceiling", "PendingUsesPhysicalCapacity"),
                 ("ResponseLifecycle", "rows[r].group = group /\\ Owned(rows[r])",
@@ -1134,6 +1136,10 @@ def main():
             check_mutations(cargo, ROOT / "helios/src/cache.rs", CHECKS[4][1], [
                 ("lost inherited fence", "child.last_use = child.last_use.max(node.last_use).max(node.ready_after);",
                  "child.last_use = child.last_use;", "compaction lost inherited last-use fence"),
+                ("split drops child last_use fence",
+                 "last_use: child_last_use.max(ready_after),",
+                 "last_use: ready_after,",
+                 "compaction lost inherited last-use fence"),
                 ("evict_branch ignores retain_up_to_tokens boundary",
                  "if node.prefix.consumed_tokens > retain_up_to_tokens",
                  "if node.prefix.consumed_tokens >= retain_up_to_tokens",
@@ -1174,6 +1180,57 @@ def main():
                  "        self.cache.pin(checkpoint)?;\n        let count = destinations.len();\n        for &dst in &destinations {\n            let _ = dst;\n        }\n        let pairs = sources\n            .into_iter()\n            .take(count)\n            .zip(destinations)\n            .collect();\n        Ok(Some(KvPageMigrationPlan {\n            checkpoint,\n            pairs,\n            required_fence,\n        }))\n    }\n    /// Completes a device-VRAM-to-host-VMM",
                  "reserved destination still in free_pages"),
             ])
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/cache.rs",
+                "scheduler::tests::concurrent_splits_on_same_child_resolve_transferred_ancestors_without_error",
+                [
+                    ("resolve_split_target stops at direct child instead of walking chain",
+                     "        for ancestor_id in self.chain(child_id)? {",
+                     "        for ancestor_id in [child_id] {",
+                     "concurrent split of transferred ancestor must resolve holder along chain"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::tests::concurrent_splits_on_same_child_resolve_transferred_ancestors_without_error",
+                [
+                    ("finish_inbound skips split target resolution",
+                     "        let resolved_split_child = ticket.split_child.map(|child_id| {\n"
+                     "            self.cache\n"
+                     "                .resolve_split_target(child_id, key)\n"
+                     "                .unwrap_or(child_id)\n"
+                     "        });",
+                     "        let resolved_split_child = ticket.split_child;",
+                     "concurrent split must partition transferred compacted ancestors on resolved holder"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::tests::kv_migration_commit_lenient_handles_concurrent_split_of_migrated_pages",
+                [
+                    ("kv migration lenient commit skips split tail-page check",
+                     "            match self.cache.try_remap_tail_pages(plan.checkpoint, &plan.pairs) {",
+                     "            match self.cache.remap_tail_pages(plan.checkpoint, &plan.pairs).map(|()| true) {",
+                     "lenient migration commit must skip checkpoint whose migrated pages moved in a concurrent split"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::tests::split_admission_succeeds_when_ensure_resources_compacts_lookup_ancestor_under_snapshot_pressure",
+                [
+                    ("split admission touches evicted lookup checkpoint",
+                     "        if touch_lookup\n"
+                     "            && let Some(id) = lookup.checkpoint\n"
+                     "            && self.cache.checkpoint(id).is_ok()\n"
+                     "        {",
+                     "        if let Some(id) = lookup.checkpoint {",
+                     "split admission must succeed when ensure_resources compacts lookup.checkpoint"),
+                ],
+            )
             check_mutations(
                 cargo,
                 ROOT / "helios/src/server/runtime.rs",

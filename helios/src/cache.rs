@@ -8,7 +8,7 @@
 
 mod hash;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use crate::Result;
@@ -74,6 +74,10 @@ const REUSE_PRIORITY_MULTIPLIER: u128 = 4;
 /// when a checkpoint is published before prefill graphs have been measured.
 pub(crate) const FALLBACK_NS_PER_TOKEN: u64 = 125_000;
 
+/// Maximum compacted ancestor keys retained per surviving GPU checkpoint for
+/// zero-copy GPU cache split lookups.
+const MAX_COMPACTED_ANCESTORS_PER_CHECKPOINT: usize = 256;
+
 /// Per-request prefix-cache write ceiling derived from HTTP `Cache-Control`
 /// request directives (RFC 9111 `no-store`) or continuation ephemerality.
 ///
@@ -114,6 +118,12 @@ pub struct CheckpointCost {
     pub host_restore_ns: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CompactedAncestor {
+    key: PrefixKey,
+    bucket: [u8; 16],
+}
+
 #[derive(Clone, Debug)]
 pub struct Checkpoint {
     id: CheckpointId,
@@ -121,6 +131,9 @@ pub struct Checkpoint {
     prefix: PrefixKey,
     bucket: [u8; 16],
     tail_pages: Vec<PageId>,
+    /// Ancestor keys compacted into this checkpoint's `tail_pages`, sorted
+    /// strictly descending by `consumed_tokens`.
+    compacted_ancestors: Vec<CompactedAncestor>,
     snapshot: SnapshotId,
     ready_after: Fence,
     ready: bool,
@@ -213,6 +226,14 @@ pub struct Lookup {
     pub snapshot: Option<SnapshotId>,
 }
 
+/// Compacted ancestor whose complete KV pages remain resident inside a ready
+/// GPU checkpoint's `tail_pages`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompactedMatch {
+    pub child: CheckpointId,
+    pub key: PrefixKey,
+}
+
 /// Logically evicted resources, which are not yet permission to reuse storage.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RetiredResources {
@@ -293,7 +314,14 @@ pub struct PrefixCheckpointCache {
     page_capacity: u32,
     snapshot_capacity: u32,
     nodes: BTreeMap<CheckpointId, Checkpoint>,
+    /// Checkpoints indexed by `(consumed_tokens, id)` so reverse iteration walks
+    /// every subtree bottom-up in O(visited) with zero allocation even after splits
+    /// assign parent IDs above child IDs.
+    nodes_by_depth: BTreeSet<(u64, CheckpointId)>,
     prefixes: HashMap<PrefixKey, CheckpointId>,
+    /// Compacted ancestors indexed by their aligned hash-block bucket digest so
+    /// split lookups probe only matching prefix blocks without scanning `nodes`.
+    compacted_by_bucket: HashMap<[u8; 16], HashSet<(PrefixKey, CheckpointId)>>,
     owned_pages: HashSet<PageId>,
     owned_snapshots: HashSet<SnapshotId>,
     retirement: Vec<RetiredResources>,
@@ -329,7 +357,9 @@ impl PrefixCheckpointCache {
             page_capacity,
             snapshot_capacity,
             nodes: BTreeMap::new(),
+            nodes_by_depth: BTreeSet::new(),
             prefixes: HashMap::new(),
+            compacted_by_bucket: HashMap::new(),
             owned_pages: HashSet::new(),
             owned_snapshots: HashSet::new(),
             retirement: Vec::new(),
@@ -736,6 +766,7 @@ impl PrefixCheckpointCache {
             prefix,
             bucket,
             tail_pages: proposal.tail_pages.clone(),
+            compacted_ancestors: Vec::new(),
             snapshot: proposal.snapshot.id,
             ready_after: proposal.ready_after,
             ready,
@@ -775,6 +806,7 @@ impl PrefixCheckpointCache {
         }
         self.prefixes.insert(prefix, id);
         self.count(&node);
+        self.nodes_by_depth.insert((prefix.consumed_tokens, id));
         self.nodes.insert(id, node);
         Ok(PublishResult::Created { id, ready })
     }
@@ -801,6 +833,402 @@ impl PrefixCheckpointCache {
                 })
             }
         }
+    }
+
+    fn insert_compacted_index(&mut self, child_id: CheckpointId, entries: &[CompactedAncestor]) {
+        for &anc in entries {
+            self.compacted_by_bucket
+                .entry(anc.bucket)
+                .or_default()
+                .insert((anc.key, child_id));
+        }
+    }
+
+    fn remove_compacted_index(&mut self, child_id: CheckpointId, entries: &[CompactedAncestor]) {
+        for &anc in entries {
+            if let Some(bucket) = self.compacted_by_bucket.get_mut(&anc.bucket) {
+                bucket.remove(&(anc.key, child_id));
+                if bucket.is_empty() {
+                    self.compacted_by_bucket.remove(&anc.bucket);
+                }
+            }
+        }
+    }
+
+    /// Deepest compacted ancestor matching `history` strictly above
+    /// `resident_tokens` and strictly below `before` whose KV pages remain
+    /// resident inside a ready GPU checkpoint.
+    #[cfg(test)]
+    pub(crate) fn lookup_compacted(
+        &self,
+        history: &PrefixHistory,
+        resident_tokens: u64,
+        before: u64,
+    ) -> Result<Option<CompactedMatch>> {
+        self.find_compacted_map(history, resident_tokens, before, Some)
+    }
+
+    /// Probes compacted ancestors matching `history` strictly above
+    /// `resident_tokens` and strictly below `before` in descending token order,
+    /// returning the first non-`None` result produced by `accept`.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn find_compacted_map<T>(
+        &self,
+        history: &PrefixHistory,
+        resident_tokens: u64,
+        before: u64,
+        mut accept: impl FnMut(CompactedMatch) -> Option<T>,
+    ) -> Result<Option<T>> {
+        self.history_matches(history)?;
+        if self.compacted_by_bucket.is_empty() {
+            return Ok(None);
+        }
+        let total = history.token_count().min(before.saturating_sub(1));
+        if total <= resident_tokens {
+            return Ok(None);
+        }
+        let block = HASH_BLOCK_TOKENS as u64;
+        let Some(root) = history.key_at(0) else {
+            return Ok(None);
+        };
+        let boundaries = history.aligned_boundaries();
+        let probes = boundaries
+            .iter()
+            .rev()
+            .filter(|boundary| boundary.consumed_tokens <= total)
+            .chain(std::iter::once(&root))
+            .take_while(|boundary| boundary.consumed_tokens + block > resident_tokens);
+        let mut candidates: Vec<(PrefixKey, CheckpointId)> = Vec::new();
+        for boundary in probes {
+            let Some(entries) = self.compacted_by_bucket.get(&boundary.digest) else {
+                continue;
+            };
+            candidates.clear();
+            for &(key, child_id) in entries {
+                if key.consumed_tokens > resident_tokens && key.consumed_tokens <= total {
+                    candidates.push((key, child_id));
+                }
+            }
+            if candidates.is_empty() {
+                continue;
+            }
+            candidates.sort_unstable_by(|a, b| {
+                b.0.consumed_tokens
+                    .cmp(&a.0.consumed_tokens)
+                    .then_with(|| a.0.digest.cmp(&b.0.digest))
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+            let mut last_rejected_key: Option<PrefixKey> = None;
+            for &(key, child_id) in &candidates {
+                if last_rejected_key == Some(key) {
+                    continue;
+                }
+                let Some(node) = self.nodes.get(&child_id) else {
+                    continue;
+                };
+                if !node.ready || node.prefix.consumed_tokens <= key.consumed_tokens {
+                    continue;
+                }
+                if history.key_at(key.consumed_tokens) != Some(key) {
+                    last_rejected_key = Some(key);
+                    continue;
+                }
+                let parent_ok = node.parent.is_none_or(|pid| {
+                    let parent = &self.nodes[&pid];
+                    parent.ready
+                        && parent.prefix.consumed_tokens < key.consumed_tokens
+                        && history.bucket_at(parent.prefix.consumed_tokens) == Some(parent.bucket)
+                        && history.key_at(parent.prefix.consumed_tokens) == Some(parent.prefix)
+                });
+                if !parent_ok {
+                    continue;
+                }
+                if let Some(found) = accept(CompactedMatch {
+                    child: child_id,
+                    key,
+                }) {
+                    return Ok(Some(found));
+                }
+                last_rejected_key = Some(key);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolves the ready checkpoint in `child_id`'s ancestor chain (starting at
+    /// `child_id`) whose `compacted_ancestors` currently holds `prefix`.
+    ///
+    /// When a concurrent split of a deeper compacted ancestor inserts a new
+    /// parent above `child_id`, shallower compacted ancestors transfer onto that
+    /// new parent; walking `self.chain(child_id)` locates the current ready
+    /// holder while the caller's pin on `child_id` keeps every ancestor pinned.
+    pub(crate) fn resolve_split_target(
+        &self,
+        child_id: CheckpointId,
+        prefix: PrefixKey,
+    ) -> Result<CheckpointId> {
+        for ancestor_id in self.chain(child_id)? {
+            let node = &self.nodes[&ancestor_id];
+            if node.prefix.consumed_tokens <= prefix.consumed_tokens {
+                break;
+            }
+            if node.ready
+                && node
+                    .compacted_ancestors
+                    .iter()
+                    .any(|anc| anc.key == prefix)
+            {
+                return Ok(ancestor_id);
+            }
+        }
+        Err("target prefix is not a compacted ancestor of the child checkpoint".into())
+    }
+
+    /// Validates that `child_id` (or a ready ancestor in its chain after a
+    /// concurrent deeper split) holds the compacted ancestor at `consumed_tokens`
+    /// in `history`, returning `(target_id, parent, parent_len, split_pages)`.
+    fn validate_split_target(
+        &self,
+        child_id: CheckpointId,
+        history: &PrefixHistory,
+        consumed_tokens: u64,
+        prefix: PrefixKey,
+    ) -> Result<(CheckpointId, Option<CheckpointId>, u64, usize)> {
+        let child = self.checkpoint(child_id)?;
+        if !child.ready {
+            return Err("cannot split an unready checkpoint".into());
+        }
+        if consumed_tokens >= child.prefix.consumed_tokens {
+            return Err("split endpoint must strictly precede child checkpoint".into());
+        }
+        let target_id = self.resolve_split_target(child_id, prefix)?;
+        let target = &self.nodes[&target_id];
+        let parent = target.parent;
+        let parent_len = if let Some(pid) = parent {
+            let parent_node = self.checkpoint(pid)?;
+            if !parent_node.ready {
+                return Err("split parent checkpoint is not GPU-ready".into());
+            }
+            if history.key_at(parent_node.prefix.consumed_tokens) != Some(parent_node.prefix) {
+                return Err("split parent does not match the supplied prefix history".into());
+            }
+            parent_node.prefix.consumed_tokens
+        } else {
+            0
+        };
+        if consumed_tokens <= parent_len {
+            return Err("split endpoint must strictly follow child's current parent".into());
+        }
+        let split_pages = (consumed_tokens / self.page_tokens as u64
+            - parent_len / self.page_tokens as u64) as usize;
+        if split_pages > target.tail_pages.len() {
+            return Err("split page count exceeds child tail pages".into());
+        }
+        Ok((target_id, parent, parent_len, split_pages))
+    }
+
+    /// Read-only check that `child_id` can be split in place at `consumed_tokens`
+    /// along `history`.
+    pub(crate) fn can_split_compacted_ancestor(
+        &self,
+        child_id: CheckpointId,
+        history: &PrefixHistory,
+        consumed_tokens: u64,
+    ) -> Result<()> {
+        self.history_matches(history)?;
+        if consumed_tokens == 0 {
+            return Err("split endpoint must be positive".into());
+        }
+        let prefix = history
+            .key_at(consumed_tokens)
+            .ok_or("split endpoint must be an existing prefix in the supplied history")?;
+        if self.prefixes.contains_key(&prefix) {
+            return Ok(());
+        }
+        let _ = self.validate_split_target(child_id, history, consumed_tokens, prefix)?;
+        Ok(())
+    }
+
+    /// Splits a compacted ancestor out of `child_id.tail_pages` in place with
+    /// zero KV page copies, binding the restored continuation `snapshot` row to
+    /// the re-created ancestor while preserving pins, `last_use` fences, GDSF
+    /// metadata, and child page chains.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn split_compacted_ancestor(
+        &mut self,
+        child_id: CheckpointId,
+        history: &PrefixHistory,
+        consumed_tokens: u64,
+        snapshot: StateSnapshot,
+        ready_after: Fence,
+        role: RetentionRole,
+        use_epoch: u64,
+        record_existing_hit: bool,
+        cost: CheckpointCost,
+        offloadable: bool,
+    ) -> Result<PublishResult> {
+        self.history_matches(history)?;
+        if ready_after > self.completed {
+            return Err("split checkpoint must be GPU-ready at split time".into());
+        }
+        let prefix = history.key_at(consumed_tokens).ok_or(
+            "split endpoint must be an existing nonempty prefix in the supplied history",
+        )?;
+        let bucket = history.bucket_at(consumed_tokens).ok_or(
+            "split endpoint has no aligned hash-block boundary in the supplied history",
+        )?;
+        if consumed_tokens == 0 || snapshot.consumed_tokens != consumed_tokens {
+            return Err(
+                "snapshot consumed-token length must exactly equal the split endpoint".into(),
+            );
+        }
+        if snapshot.id.0 >= self.snapshot_capacity || self.owned_snapshots.contains(&snapshot.id) {
+            return Err("checkpoint snapshot is out of capacity or already owned".into());
+        }
+        if let Some(id) = self.prefixes.get(&prefix).copied() {
+            let parent_chain = match self.nodes[&id].parent {
+                Some(parent) => self.chain(parent)?,
+                None => Vec::new(),
+            };
+            let existing = self.nodes.get_mut(&id).unwrap();
+            existing.role = existing.role.max(role);
+            existing.prefill_ns = existing.prefill_ns.max(cost.prefill_ns);
+            if let Some(restore_ns) = cost.host_restore_ns {
+                existing.host_restore_ns = Some(
+                    existing
+                        .host_restore_ns
+                        .map_or(restore_ns, |prev| prev.min(restore_ns)),
+                );
+            }
+            let ready = existing.ready;
+            if offloadable {
+                self.mark_offloadable(id)?;
+            }
+            if record_existing_hit {
+                self.touch_hit(id, use_epoch)?;
+            } else {
+                self.touch(id, use_epoch)?;
+            }
+            for ancestor in parent_chain {
+                let node = self.nodes.get_mut(&ancestor).unwrap();
+                node.last_use = node.last_use.max(ready_after);
+                if offloadable {
+                    node.offloadable = true;
+                }
+            }
+            return Ok(PublishResult::Existing { id, ready });
+        }
+        let (target_id, parent, parent_len, split_pages) =
+            self.validate_split_target(child_id, history, consumed_tokens, prefix)?;
+        let parent_chain = match parent {
+            Some(pid) => self.chain(pid)?,
+            None => Vec::new(),
+        };
+        let tail_tokens = consumed_tokens - parent_len;
+        let inherited_reuse = parent.is_some_and(|parent_id| {
+            let parent_node = &self.nodes[&parent_id];
+            self.is_protected(parent_node) && parent_len.saturating_mul(2) >= tail_tokens
+        });
+        let next_id = self
+            .next_id
+            .checked_add(1)
+            .ok_or("checkpoint ID counter exhausted")?;
+        let id = CheckpointId::new(self.next_id);
+        let a_eff_prefill = if cost.prefill_ns > 0 {
+            cost.prefill_ns
+        } else {
+            tail_tokens.saturating_mul(FALLBACK_NS_PER_TOKEN)
+        };
+        let (
+            ancestor_pages,
+            ancestor_compacted,
+            removed_prefix,
+            child_pins,
+            child_last_use,
+            ancestor_offloadable,
+        ) = {
+            let child = self.nodes.get_mut(&target_id).unwrap();
+            let suffix = child.tail_pages.split_off(split_pages);
+            let ancestor_pages = std::mem::replace(&mut child.tail_pages, suffix);
+            let mut ancestor_compacted = Vec::new();
+            let mut removed_prefix = None;
+            child.compacted_ancestors.retain(|&anc| {
+                if anc.key.consumed_tokens < consumed_tokens {
+                    ancestor_compacted.push(anc);
+                    false
+                } else if anc.key == prefix {
+                    removed_prefix = Some(anc);
+                    false
+                } else {
+                    true
+                }
+            });
+            child.parent = Some(id);
+            if child.prefill_ns > 0 {
+                child.prefill_ns = child.prefill_ns.saturating_sub(a_eff_prefill);
+            }
+            (
+                ancestor_pages,
+                ancestor_compacted,
+                removed_prefix,
+                child.pins,
+                child.last_use,
+                offloadable || child.offloadable,
+            )
+        };
+        if let Some(anc) = removed_prefix {
+            self.remove_compacted_index(target_id, std::slice::from_ref(&anc));
+        }
+        self.remove_compacted_index(target_id, &ancestor_compacted);
+        self.insert_compacted_index(id, &ancestor_compacted);
+        if let Some(pid) = parent {
+            let parent_node = self.nodes.get_mut(&pid).unwrap();
+            if parent_node.only_child == Some(target_id) {
+                parent_node.only_child = Some(id);
+            }
+        }
+        for ancestor in parent_chain {
+            let node = self.nodes.get_mut(&ancestor).unwrap();
+            node.last_use = node.last_use.max(ready_after);
+            if ancestor_offloadable {
+                node.offloadable = true;
+            }
+        }
+        let node = Checkpoint {
+            id,
+            parent,
+            prefix,
+            bucket,
+            tail_pages: ancestor_pages,
+            compacted_ancestors: ancestor_compacted,
+            snapshot: snapshot.id,
+            ready_after,
+            ready: true,
+            last_use: child_last_use.max(ready_after),
+            child_count: 1,
+            only_child: Some(target_id),
+            direct_pins: 0,
+            pins: child_pins,
+            accessed: use_epoch,
+            role,
+            preserve_boundary: false,
+            reused: inherited_reuse,
+            prefill_ns: cost.prefill_ns,
+            snapshot_backing_pages: cost.snapshot_backing_pages,
+            host_restore_ns: cost.host_restore_ns,
+            clock_base_l: self.inflation_l,
+            offloadable: ancestor_offloadable,
+        };
+        self.next_id = next_id;
+        self.owned_snapshots.insert(snapshot.id);
+        self.prefixes.insert(prefix, id);
+        // Pages moved 1:1 from ready `target_id` to ready `node` with identical pin state,
+        // so `tail_pages`, `ready_tail_pages`, `pinned_tail_pages`, and
+        // `direct_pinned_checkpoints` remain unchanged.
+        self.ready_checkpoints += 1;
+        self.nodes_by_depth.insert((prefix.consumed_tokens, id));
+        self.nodes.insert(id, node);
+        Ok(PublishResult::Created { id, ready: true })
     }
 
     pub fn page_chain(&self, id: CheckpointId) -> Result<Vec<PageId>> {
@@ -897,7 +1325,8 @@ impl PrefixCheckpointCache {
             HashMap::with_capacity(self.nodes.len());
         let mut subtree_protected: HashMap<CheckpointId, bool> =
             HashMap::with_capacity(self.nodes.len());
-        for node in self.nodes.values().rev() {
+        for &(_, id) in self.nodes_by_depth.iter().rev() {
+            let node = &self.nodes[&id];
             let acc = subtree_accessed
                 .get(&node.id)
                 .copied()
@@ -911,7 +1340,9 @@ impl PrefixCheckpointCache {
                 || self.is_protected(node);
             subtree_protected.insert(node.id, prot);
             if let Some(parent) = node.parent {
-                debug_assert!(parent < node.id);
+                debug_assert!(
+                    self.nodes[&parent].prefix.consumed_tokens < node.prefix.consumed_tokens
+                );
                 let p_acc = subtree_accessed.entry(parent).or_insert(0);
                 *p_acc = (*p_acc).max(acc);
                 let p_prot = subtree_protected.entry(parent).or_insert(false);
@@ -1045,8 +1476,22 @@ impl PrefixCheckpointCache {
         id: CheckpointId,
         swaps: &[(PageId, PageId)],
     ) -> Result<()> {
+        if self.try_remap_tail_pages(id, swaps)? {
+            Ok(())
+        } else {
+            Err("page migration source does not belong to target checkpoint".into())
+        }
+    }
+
+    /// Like [`Self::remap_tail_pages`], returning `Ok(false)` without mutating state when a
+    /// concurrent split has moved one or more source pages out of `id`'s `tail_pages`.
+    pub(crate) fn try_remap_tail_pages(
+        &mut self,
+        id: CheckpointId,
+        swaps: &[(PageId, PageId)],
+    ) -> Result<bool> {
         if swaps.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         let node = self.checkpoint(id)?;
         if !node.ready || node.pins != 0 || node.last_use > self.completed {
@@ -1066,23 +1511,21 @@ impl PrefixCheckpointCache {
             }
         }
         let node = self.nodes.get_mut(&id).unwrap();
-        let mut matched = 0usize;
-        for page in &node.tail_pages {
-            if mapping.contains_key(page) {
-                matched += 1;
-            }
-        }
-        if matched != swaps.len() {
-            return Err("page migration source does not belong to target checkpoint".into());
-        }
-        for page in &mut node.tail_pages {
+        let mut matched_positions = Vec::with_capacity(swaps.len());
+        for (pos, page) in node.tail_pages.iter().enumerate() {
             if let Some(&new) = mapping.get(page) {
-                self.owned_pages.remove(page);
-                self.owned_pages.insert(new);
-                *page = new;
+                matched_positions.push((pos, *page, new));
             }
         }
-        Ok(())
+        if matched_positions.len() != swaps.len() {
+            return Ok(false);
+        }
+        for (pos, old, new) in matched_positions {
+            self.owned_pages.remove(&old);
+            self.owned_pages.insert(new);
+            node.tail_pages[pos] = new;
+        }
+        Ok(true)
     }
 
     fn retire_leaf(&mut self, id: CheckpointId) -> RetiredResources {
@@ -1115,6 +1558,9 @@ impl PrefixCheckpointCache {
             0
         };
         let node = self.nodes.remove(&id).unwrap();
+        self.nodes_by_depth
+            .remove(&(node.prefix.consumed_tokens, id));
+        self.remove_compacted_index(id, &node.compacted_ancestors);
         self.uncount(&node);
         if advance_inflation && node.ready && leaf_priority > 0 {
             self.inflation_l = self.inflation_l.max(leaf_priority);
@@ -1177,6 +1623,9 @@ impl PrefixCheckpointCache {
             )
         };
         let node = self.nodes.remove(&id).unwrap();
+        self.nodes_by_depth
+            .remove(&(node.prefix.consumed_tokens, id));
+        self.remove_compacted_index(id, &node.compacted_ancestors);
         let moved_pages = node.tail_pages.len();
         let moved_prefill_ns = node.prefill_ns;
         let moved_unoffloaded_pages = moved_pages > 0 && node.host_restore_ns.is_none();
@@ -1185,10 +1634,16 @@ impl PrefixCheckpointCache {
         // `node.pins == child.pins`, so pinned pages transfer 1:1 into `child`.
         self.uncount(&node);
         self.tail_pages += moved_pages;
-        let (heir, child_ready) = {
-            let heir = node
-                .only_child
-                .expect("single-child ancestor must track its heir");
+        let heir = node
+            .only_child
+            .expect("single-child ancestor must track its heir");
+        let promoted = CompactedAncestor {
+            key: node.prefix,
+            bucket: node.bucket,
+        };
+        let remaining = MAX_COMPACTED_ANCESTORS_PER_CHECKPOINT
+            .saturating_sub(self.nodes[&heir].compacted_ancestors.len());
+        let child_ready = {
             let child = self.nodes.get_mut(&heir).unwrap();
             debug_assert_eq!(child.parent, Some(id));
             debug_assert_eq!(node.direct_pins, 0);
@@ -1197,6 +1652,25 @@ impl PrefixCheckpointCache {
             let mut pages = node.tail_pages;
             pages.append(&mut child.tail_pages);
             child.tail_pages = pages;
+            if remaining > 0 {
+                debug_assert!(
+                    child
+                        .compacted_ancestors
+                        .last()
+                        .is_none_or(|anc| anc.key.consumed_tokens > node.prefix.consumed_tokens)
+                );
+                child.compacted_ancestors.extend(
+                    std::iter::once(promoted)
+                        .chain(node.compacted_ancestors.iter().copied())
+                        .take(remaining),
+                );
+                debug_assert!(
+                    child
+                        .compacted_ancestors
+                        .windows(2)
+                        .all(|w| w[0].key.consumed_tokens > w[1].key.consumed_tokens)
+                );
+            }
             child.parent = node.parent;
             if child.prefill_ns > 0 || moved_prefill_ns > 0 {
                 child.prefill_ns = child_eff_prefill_ns.saturating_add(node_eff_prefill_ns);
@@ -1206,8 +1680,13 @@ impl PrefixCheckpointCache {
             }
             // Transferred pages retain outstanding reads from the removed ancestor.
             child.last_use = child.last_use.max(node.last_use).max(node.ready_after);
-            (heir, child.ready)
+            child.ready
         };
+        if remaining > 0 {
+            self.insert_compacted_index(heir, std::slice::from_ref(&promoted));
+            let carried = (remaining - 1).min(node.compacted_ancestors.len());
+            self.insert_compacted_index(heir, &node.compacted_ancestors[..carried]);
+        }
         if let Some(parent) = node.parent {
             let parent_node = self.nodes.get_mut(&parent).unwrap();
             if parent_node.only_child == Some(id) {
@@ -1650,36 +2129,47 @@ impl PrefixCheckpointCache {
     /// Runs both eviction rules to a fixpoint on the counts adjusted for `chain` being pinned,
     /// read-only, so a walk that `visit` stops early costs only the checkpoints it visited.
     ///
-    /// Every parent has a smaller id than its children, so visiting checkpoints in descending
-    /// id order decides each one after its whole subtree, on final live child counts, and
-    /// decides it once. A checkpoint the walk compacts therefore keeps a surviving child: its
-    /// pages move into a subtree the fixpoint retains, and only its snapshot is reclaimed.
-    /// The only overlay is the live child count of parents that lost a child.
+    /// Every parent has strictly fewer consumed tokens than its children, so visiting
+    /// checkpoints in descending `(consumed_tokens, id)` order decides each one after its
+    /// whole subtree, on final live child counts, and decides it once — even after
+    /// `split_compacted_ancestor` assigns a fresh id above its child's id. A checkpoint
+    /// the walk compacts therefore keeps a surviving child: its pages move into a subtree
+    /// the fixpoint retains, and only its snapshot is reclaimed. The only overlay is the
+    /// live child count of parents that lost a child.
     fn walk_chain_reclaimable<'a>(
         &'a self,
         chain: &[CheckpointId],
         mut visit: impl FnMut(ReclaimStep<'a>) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
-        // `chain` runs leaf to root, so its ids descend like the walk and a cursor finds each
-        // chain member without searching the whole chain per checkpoint.
-        debug_assert!(chain.windows(2).all(|pair| pair[0] > pair[1]));
-        let mut chain_cursor = chain.iter().peekable();
+        // `chain` runs leaf to root, so its consumed token counts descend like the walk.
+        debug_assert!(chain.windows(2).all(|pair| {
+            self.nodes[&pair[0]].prefix.consumed_tokens
+                > self.nodes[&pair[1]].prefix.consumed_tokens
+        }));
+        let mut chain_cursor = chain
+            .iter()
+            .map(|&id| (self.nodes[&id].prefix.consumed_tokens, id))
+            .peekable();
         let direct =
             |node: &Checkpoint| node.direct_pins + u64::from(chain.first() == Some(&node.id));
         let mut live: HashMap<CheckpointId, usize> = HashMap::new();
-        for node in self.nodes.values().rev() {
+        for &(_, id) in self.nodes_by_depth.iter().rev() {
+            let node = &self.nodes[&id];
             if !node.ready {
                 continue;
             }
-            while chain_cursor.next_if(|&&id| id > node.id).is_some() {}
-            let in_chain = chain_cursor.next_if(|&&id| id == node.id).is_some();
+            let node_key = (node.prefix.consumed_tokens, node.id);
+            while chain_cursor.next_if(|&key| key > node_key).is_some() {}
+            let in_chain = chain_cursor.next_if(|&(_, cid)| cid == node.id).is_some();
             let pinned = node.pins + u64::from(in_chain);
             let children = live.get(&node.id).copied().unwrap_or(node.child_count);
             if pinned == 0 && children == 0 {
                 visit(ReclaimStep::Snapshot(node.snapshot))?;
                 visit(ReclaimStep::Pages(&node.tail_pages))?;
                 if let Some(up) = node.parent {
-                    debug_assert!(up < node.id);
+                    debug_assert!(
+                        self.nodes[&up].prefix.consumed_tokens < node.prefix.consumed_tokens
+                    );
                     *live.entry(up).or_insert(self.nodes[&up].child_count) -= 1;
                 }
             } else if direct(node) == 0 && children == 1 {
@@ -1777,6 +2267,32 @@ impl PrefixCheckpointCache {
                 node.only_child, expected,
                 "only_child drifted for checkpoint {:?}",
                 node.id
+            );
+        }
+        #[cfg(test)]
+        {
+            let expected_depth: BTreeSet<(u64, CheckpointId)> = self
+                .nodes
+                .values()
+                .map(|node| (node.prefix.consumed_tokens, node.id))
+                .collect();
+            assert_eq!(
+                self.nodes_by_depth, expected_depth,
+                "nodes_by_depth drifted from cache nodes"
+            );
+            let mut expected_compacted: HashMap<[u8; 16], HashSet<(PrefixKey, CheckpointId)>> =
+                HashMap::new();
+            for node in self.nodes.values() {
+                for &anc in &node.compacted_ancestors {
+                    expected_compacted
+                        .entry(anc.bucket)
+                        .or_default()
+                        .insert((anc.key, node.id));
+                }
+            }
+            assert_eq!(
+                self.compacted_by_bucket, expected_compacted,
+                "compacted_by_bucket drifted from checkpoint compacted_ancestors"
             );
         }
         debug_assert!(self.pinned_tail_pages <= self.tail_pages);

@@ -89,6 +89,23 @@ Complete(before, after, fence) ==
                     ELSE IF S(before, n) = 3 /\ T(before, n) <= fence
                     THEN [before.nodes[n] EXCEPT ![1] = 4] ELSE before.nodes[n]]]
 
+Split(before, after, n, child) ==
+    /\ n \in Nodes /\ child \in Nodes /\ n < child
+    /\ S(before, n) = 4 /\ M(before, n) = 0
+    /\ S(before, child) = 2
+    /\ n \in Bits(M(before, child))
+    /\ LET taken == Bits(M(before, child)) \cap Original(before, n)
+           kept == Bits(M(before, child)) \ taken
+           parent == P(before, child)
+           anc == [before EXCEPT
+               !.nodes[n] = <<2, parent, O(before, n), Mask(taken),
+                              before.done, Max(U(before, child), before.done), 0, 0>>,
+               !.nodes[child][2] = n,
+               !.nodes[child][4] = Mask(kept)]
+       IN /\ taken # {} /\ kept # {}
+          /\ (parent = 0 \/ parent \in Original(before, n))
+          /\ after = Reads(anc, parent, before.done)
+
 Step(before, after) ==
     (\E n \in Nodes, encoded \in 0..5 : Publish(before, after, n, encoded))
     \/ (\E n \in Nodes : Pin(before, after, n) \/ Unpin(before, after, n)
@@ -96,6 +113,7 @@ Step(before, after) ==
     \/ (\E n \in Nodes, fence \in 0..2 : Use(before, after, n, fence)
                                             \/ Duplicate(before, after, n, fence))
     \/ (\E fence \in 0..2 : Complete(before, after, fence))
+    \/ (\E n \in Nodes, child \in Nodes : Split(before, after, n, child))
 Next == Step(state, state')
 
 WellTyped(st) == /\ st.done \in 0..2 /\ st.cursor \in 0..3
@@ -150,6 +168,7 @@ AllowedEdge(edge) ==
             [] action[1] = 7 -> Complete(before, after, action[3])
             [] action[1] = 8 -> Duplicate(before, after, action[2], action[3])
             [] action[1] = 9 -> after = before
+            [] action[1] = 10 -> Split(before, after, action[2], action[3])
             [] OTHER -> FALSE
 Spec == Init /\ [][Next]_state
 =============================================================================

@@ -2550,6 +2550,17 @@ impl CompositeStore {
             });
         }
     }
+
+    fn is_split_row_only(&self, hit: &HostHit) -> bool {
+        hit.pages == 0
+            && hit.resident_tokens == hit.consumed_tokens
+            && hit.chain.nodes.as_slice() == [hit.key]
+            && !self
+                .disk
+                .index()
+                .node(&hit.key)
+                .is_some_and(|node| self.resident(&hit.key, node.tail_pages, true))
+    }
 }
 
 impl HostStore for CompositeStore {
@@ -2576,6 +2587,28 @@ impl HostStore for CompositeStore {
                 .lookup_below(history, resident, before, |node| node.ready)?;
             self.disk.hit(chain)
         };
+        self.stats.hits += 1;
+        Some(hit)
+    }
+
+    fn lookup_row(&mut self, history: &dyn History, key: PrefixKey) -> Option<HostHit> {
+        if history.key_at(key.consumed_tokens) != Some(key) {
+            return None;
+        }
+        let (memory, stale) = (&self.memory, &self.stale);
+        let mut is_resident = false;
+        let chain = self.disk.index_mut().row_match(&key, |node| {
+            is_resident = resident_copy(memory, stale, &node.key, node.tail_pages, true);
+            is_resident || node.ready
+        })?;
+        // Serve resident records from DRAM and disk-only records directly via
+        // DiskStore so a row-only split never pulls `tail_pages` off NVMe into DRAM.
+        let hit = if is_resident {
+            self.hit(chain)
+        } else {
+            self.disk.hit(chain)
+        };
+        self.stats.lookups += 1;
         self.stats.hits += 1;
         Some(hit)
     }
@@ -2816,6 +2849,9 @@ impl HostStore for CompositeStore {
     }
 
     fn can_fetch(&self, hit: &HostHit) -> bool {
+        if self.is_split_row_only(hit) {
+            return self.disk.can_fetch(hit);
+        }
         self.retains_chain(&hit.chain) || self.disk.can_fetch(hit)
     }
 
@@ -2824,7 +2860,7 @@ impl HostStore for CompositeStore {
     }
 
     fn fetch(&mut self, hit: HostHit, ticket: InboundTicket) -> Result<()> {
-        if !self.retains_chain(&hit.chain) {
+        if self.is_split_row_only(&hit) || !self.retains_chain(&hit.chain) {
             return self.disk.fetch(hit, ticket);
         }
         let chain = hit.chain;
@@ -4485,6 +4521,224 @@ mod tests {
         });
         assert!(store.can_fetch(&large_hit));
         poll_until(&mut store, &mut events, |s| s.inbound_in_flight() == 0);
+        store.close().unwrap();
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn lookup_row_and_can_fetch_match_dram_resident_and_disk_only_split_routing() {
+        let Some(directory) = test_directory("composite", "lookup-row-split") else {
+            return;
+        };
+        let large_history = history(10000);
+        let mut small_history = PrefixHistory::new(IDENTITY);
+        let small_tokens: Vec<u32> = (0..1000u32)
+            .map(|t| t.wrapping_add(91).wrapping_mul(2654435761))
+            .collect();
+        small_history.append(&small_tokens, &[]).unwrap();
+        let mut dram_history = PrefixHistory::new(IDENTITY);
+        let dram_tokens: Vec<u32> = (0..1000u32)
+            .map(|t| t.wrapping_add(133).wrapping_mul(2654435761))
+            .collect();
+        dram_history.append(&dram_tokens, &[]).unwrap();
+
+        let mut ids = Ids::new();
+        let root = checkpoint(
+            &mut ids,
+            &large_history,
+            70 * PAGE_TOKENS,
+            None,
+            pages(0..70),
+            70,
+            StateSlotId(1),
+        );
+        let child = checkpoint(
+            &mut ids,
+            &large_history,
+            140 * PAGE_TOKENS,
+            Some(70 * PAGE_TOKENS),
+            pages(0..140),
+            70,
+            StateSlotId(2),
+        );
+        let disk_only = checkpoint(
+            &mut ids,
+            &small_history,
+            PAGE_TOKENS,
+            None,
+            pages(150..151),
+            1,
+            StateSlotId(3),
+        );
+        let mut store = composite(&directory, 192, 4, 1 << 30);
+        written(&mut store, &root, None, 1);
+        written(&mut store, &child, Some(root.key), 2);
+        written(&mut store, &disk_only, None, 3);
+        store.close().unwrap();
+        drop(store);
+
+        // Reopen with cold DRAM and a SimulatedGpu copier: `disk_only` is on disk only
+        // (not resident in DRAM), while `retains_chain` is true because DRAM has ample free slabs.
+        let geo = geometry();
+        let layout = Layout::new(&geo).unwrap();
+        let (disk_copier, disk_gpu) = crate::testing::SimulatedGpu::shared_mapped(&geo).unwrap();
+        let (mem_copier, mem_gpu) = crate::testing::SimulatedGpu::shared_mapped(&geo).unwrap();
+        let minimum = crate::offload::intake_slots(&layout, 1);
+        let pool = SlabPool::new(PAGE_RECORD, 120 + 4 * layout.row_slots() + minimum, minimum)
+            .unwrap();
+        let memory = MemoryStore::new_flat(IDENTITY, pool.clone(), mem_copier).unwrap();
+        let directory_lock = crate::testing::directory_lock(&directory).unwrap();
+        let scanned = record::scan(
+            &directory_lock,
+            &IDENTITY,
+            &FINGERPRINT,
+            geo[0].page_tokens,
+            &record::rank_sizes(&geo),
+        )
+        .unwrap();
+        let disk = DiskStore::new(
+            directory_lock,
+            IDENTITY,
+            FINGERPRINT,
+            1 << 30,
+            geo,
+            scanned,
+            Box::new(Staged::new(
+                Some(pool),
+                disk_copier,
+                DiskThread::start("composite-split-row-test").unwrap(),
+            )),
+        )
+        .unwrap();
+        let mut store = CompositeStore::new(memory, disk).unwrap();
+
+        let dram_cp = checkpoint(
+            &mut ids,
+            &dram_history,
+            PAGE_TOKENS,
+            None,
+            pages(160..161),
+            1,
+            StateSlotId(4),
+        );
+        written(&mut store, &dram_cp, None, 4);
+
+        let missing = dram_history.key_at(PAGE_TOKENS / 2).unwrap();
+        assert!(store.lookup_row(&dram_history, missing).is_none());
+        assert_eq!((store.stats().lookups, store.stats().hits), (0, 0));
+
+        let disk_split = store
+            .lookup_row(&small_history, disk_only.key)
+            .expect("disk-only row hit");
+        assert_eq!((store.stats().lookups, store.stats().hits), (1, 1));
+        assert_eq!(disk_split.pages, 0);
+        assert_eq!(disk_split.resident_tokens, disk_split.consumed_tokens);
+        assert_eq!(disk_split.tier, Tier::Nvme);
+        assert!(store.retains_chain(&disk_split.chain));
+        assert!(store.can_fetch(&disk_split));
+
+        let dram_split = store
+            .lookup_row(&dram_history, dram_cp.key)
+            .expect("DRAM-resident row hit");
+        assert_eq!(dram_split.pages, 0);
+        assert_eq!(dram_split.resident_tokens, dram_split.consumed_tokens);
+        assert_eq!(dram_split.tier, Tier::Dram);
+        assert!(store.can_fetch(&dram_split));
+
+        // 1. Serving a disk-only row-only split restores the row directly from DiskStore
+        //    without pulling `disk_only`'s pages into DRAM or writing any KV pages.
+        store
+            .fetch(
+                disk_split.clone(),
+                InboundTicket {
+                    key: disk_only.key,
+                    pages: Vec::new(),
+                    slot: StateSlotId(10),
+                },
+            )
+            .unwrap();
+        let mut events = Vec::new();
+        poll_until(&mut store, &mut events, |s| s.inbound_in_flight() == 0);
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                StoreEvent::Fetched { key, result: Ok(_) } if *key == disk_only.key
+            )),
+            "disk-only row split fetch must succeed: {events:?}"
+        );
+        assert!(
+            disk_gpu.pages.lock().unwrap().is_empty(),
+            "row-only split must not write any KV pages"
+        );
+        assert!(
+            disk_gpu.rows.lock().unwrap().contains_key(&10),
+            "disk-only row split must populate destination state slot"
+        );
+        assert!(
+            !store.memory.index().contains(&disk_only.key),
+            "disk-only row split must not pull tail pages into DRAM"
+        );
+
+        // 2. When DiskStore is saturated at RECORDS_IN_FLIGHT, `can_fetch` must return
+        //    false for the non-resident split hit (even though `retains_chain` is true)
+        //    so admission defers instead of failing in `fetch`, while DRAM-resident split
+        //    hits remain fetchable.
+        let large_hit = store.lookup(&large_history, 0, u64::MAX).unwrap();
+        assert!(!store.retains_chain(&large_hit.chain));
+        let large_ticket = InboundTicket {
+            key: child.key,
+            pages: pages(200..340),
+            slot: StateSlotId(11),
+        };
+        for _ in 0..crate::disk_store::RECORDS_IN_FLIGHT {
+            store.fetch(large_hit.clone(), large_ticket.clone()).unwrap();
+        }
+        assert!(store.retains_chain(&disk_split.chain));
+        assert!(
+            !store.can_fetch(&disk_split),
+            "saturated DiskStore must gate disk-only split_row_only in can_fetch"
+        );
+        assert!(
+            store
+                .fetch(
+                    disk_split.clone(),
+                    InboundTicket {
+                        key: disk_only.key,
+                        pages: Vec::new(),
+                        slot: StateSlotId(12),
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            store.can_fetch(&dram_split),
+            "DRAM-resident split_row_only must stay fetchable while DiskStore is saturated"
+        );
+        store
+            .fetch(
+                dram_split,
+                InboundTicket {
+                    key: dram_cp.key,
+                    pages: Vec::new(),
+                    slot: StateSlotId(13),
+                },
+            )
+            .unwrap();
+
+        poll_until(&mut store, &mut events, |s| s.inbound_in_flight() == 0);
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                StoreEvent::Fetched { key, result: Ok(_) } if *key == dram_cp.key
+            )),
+            "DRAM-resident row split fetch must succeed: {events:?}"
+        );
+        assert!(
+            mem_gpu.rows.lock().unwrap().contains_key(&13),
+            "DRAM-resident row split must populate destination state slot"
+        );
+        assert!(store.can_fetch(&disk_split));
         store.close().unwrap();
         drop(store);
         fs::remove_dir_all(directory).unwrap();

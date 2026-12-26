@@ -53,6 +53,14 @@ impl HostStore for Tiers {
         self.0.as_mut()?.lookup(history, resident, before)
     }
 
+    fn lookup_row(
+        &mut self,
+        history: &dyn crate::History,
+        key: PrefixKey,
+    ) -> Option<HostHit> {
+        self.0.as_mut()?.lookup_row(history, key)
+    }
+
     fn store(&mut self, checkpoint: &PublishedCheckpoint) -> crate::Result<StoreOutcome> {
         match &mut self.0 {
             Some(tiers) => tiers.store(checkpoint),

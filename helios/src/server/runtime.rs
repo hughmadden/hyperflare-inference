@@ -10895,9 +10895,16 @@ impl<'a> Worker<'a> {
                 }
                 StoreEvent::Fetched { key, result } => {
                     self.row_restore_latency.finish(&key, result.is_ok());
+                    let split_fetch = self.scheduler.is_split_inbound(&key);
                     requeued.extend(self.scheduler.finish_inbound(key, result.is_ok())?);
                     if let Ok(bytes) = result
                         && let Some(id) = self.scheduler.cache().ready_by_prefix(&key)
+                        && (!split_fetch
+                            || self
+                                .scheduler
+                                .cache()
+                                .checkpoint(id)
+                                .is_ok_and(|cp| cp.tail_pages().is_empty()))
                     {
                         self.scheduler
                             .mark_checkpoint_host_resident(id, Some(estimate_restore_ns(bytes)));
@@ -11994,6 +12001,46 @@ struct HostAdmissionProbe<'a> {
     accounting: Option<crate::scheduler::CheckpointAccounting>,
 }
 
+struct HostCandidate {
+    hit: flare_selene::HostHit,
+    split_child: Option<crate::cache::CheckpointId>,
+}
+
+/// Returns the deepest host-store candidate above `resident_tokens` and below
+/// `before`, preferring a zero-copy GPU cache split (`pages == 0`, row-only
+/// restore onto a compacted ancestor's resident GPU pages) whenever one matches
+/// at or above the deepest ordinary host chain.
+fn next_host_candidate(
+    scheduler: &RequestScheduler,
+    store: &mut dyn flare_selene::HostStore,
+    pool_lookup: Option<&flare_selene::pool::LookupTicket>,
+    history: &crate::cache::PrefixHistory,
+    resident_tokens: u64,
+    before: u64,
+) -> Option<HostCandidate> {
+    let normal = store.lookup_for(pool_lookup, history, resident_tokens, before);
+    let min_split = normal
+        .as_ref()
+        .map_or(resident_tokens, |hit| hit.consumed_tokens.saturating_sub(1))
+        .max(resident_tokens);
+    if let Ok(Some(candidate)) =
+        scheduler.find_compacted_ancestor(history, min_split, before, |compacted| {
+            store
+                .lookup_row_for(pool_lookup, history, compacted.key)
+                .map(|hit| HostCandidate {
+                    hit,
+                    split_child: Some(compacted.child),
+                })
+        })
+    {
+        return Some(candidate);
+    }
+    normal.map(|hit| HostCandidate {
+        hit,
+        split_child: None,
+    })
+}
+
 /// Read-only probe returning the first worth-restore `InboundRequest` for `plan`, so
 /// two-tier VMM migration budgets `inbound.pages` into `demote_need` before admission.
 fn peek_inbound_for_migration(
@@ -12008,7 +12055,9 @@ fn peek_inbound_for_migration(
     let conditioned_inputs =
         conditioned_inputs_from_images(&incoming.prompt.conditioned_inputs);
     let mut before = u64::MAX;
-    while let Some(hit) = store.lookup_for(
+    while let Some(HostCandidate { hit, split_child }) = next_host_candidate(
+        scheduler,
+        store,
         incoming.pool_lookup.as_ref(),
         plan.history(),
         plan.resident_tokens(),
@@ -12035,6 +12084,7 @@ fn peek_inbound_for_migration(
                 key: hit.key,
                 consumed_tokens: hit.consumed_tokens,
                 pages: hit.pages,
+                split_child,
             });
         }
         before = hit.consumed_tokens;
@@ -12101,9 +12151,14 @@ fn admit_with_host_store(
         let mut before = u64::MAX;
         let mut cost_samples = Vec::new();
         let selected = loop {
-            let Some(hit) =
-                store.lookup_for(pool_lookup, plan.history(), plan.resident_tokens(), before)
-            else {
+            let Some(HostCandidate { hit, split_child }) = next_host_candidate(
+                scheduler,
+                store,
+                pool_lookup,
+                plan.history(),
+                plan.resident_tokens(),
+                before,
+            ) else {
                 break None;
             };
             let missing_tokens = hit.consumed_tokens.saturating_sub(plan.resident_tokens());
@@ -12125,37 +12180,42 @@ fn admit_with_host_store(
             };
             cost_samples.push((missing_tokens, transfer_seconds, prefill_saved_seconds));
             if flare_selene::worth_restore(transfer_seconds, prefill_saved_seconds) {
-                break Some((hit, source, transfer_seconds, prefill_saved_seconds));
+                break Some((hit, split_child, source, transfer_seconds, prefill_saved_seconds));
             }
             // A slow pooled row-only source can be ranked ahead of an affordable local copy
             // at the same endpoint. Check the local store before shrinking `before` past it.
-            if hit.pooled
-                && hit.pages == 0
-                && let Some(local_hit) =
-                    store.lookup(plan.history(), plan.resident_tokens(), before)
-                && !local_hit.pooled
-                && local_hit.consumed_tokens == hit.consumed_tokens
-            {
-                let local_source = row_restore_source(&local_hit);
-                let local_transfer_seconds = if local_hit.pages == 0 {
-                    local_hit
-                        .estimated_seconds
-                        .max(row_restore_latency.estimate_seconds(local_source))
+            if hit.pooled && hit.pages == 0 {
+                let local_hit = if split_child.is_some() {
+                    store.lookup_row(plan.history(), hit.key)
                 } else {
-                    local_hit.estimated_seconds
+                    store.lookup(plan.history(), plan.resident_tokens(), before)
                 };
-                cost_samples.push((
-                    missing_tokens,
-                    local_transfer_seconds,
-                    prefill_saved_seconds,
-                ));
-                if flare_selene::worth_restore(local_transfer_seconds, prefill_saved_seconds) {
-                    break Some((
-                        local_hit,
-                        local_source,
+                if let Some(local_hit) = local_hit
+                    && !local_hit.pooled
+                    && local_hit.consumed_tokens == hit.consumed_tokens
+                {
+                    let local_source = row_restore_source(&local_hit);
+                    let local_transfer_seconds = if local_hit.pages == 0 {
+                        local_hit
+                            .estimated_seconds
+                            .max(row_restore_latency.estimate_seconds(local_source))
+                    } else {
+                        local_hit.estimated_seconds
+                    };
+                    cost_samples.push((
+                        missing_tokens,
                         local_transfer_seconds,
                         prefill_saved_seconds,
                     ));
+                    if flare_selene::worth_restore(local_transfer_seconds, prefill_saved_seconds) {
+                        break Some((
+                            local_hit,
+                            split_child,
+                            local_source,
+                            local_transfer_seconds,
+                            prefill_saved_seconds,
+                        ));
+                    }
                 }
             }
             outcome = LookupOutcome::CostRejected;
@@ -12166,7 +12226,8 @@ fn admit_with_host_store(
                 metrics.host_lookup_cost(missing, transfer, saved);
             }
         };
-        let Some((hit, source, transfer_seconds, prefill_saved_seconds)) = selected else {
+        let Some((hit, split_child, source, transfer_seconds, prefill_saved_seconds)) = selected
+        else {
             let handle = scheduler.admit_planned_with_checkpoint_accounting(
                 spec,
                 plan,
@@ -12204,6 +12265,7 @@ fn admit_with_host_store(
             key: hit.key,
             consumed_tokens: hit.consumed_tokens,
             pages: hit.pages,
+            split_child,
         };
         let admitted = match scheduler.admit_planned_with_checkpoint_accounting(
             spec.clone(),
