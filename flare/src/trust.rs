@@ -188,6 +188,7 @@ fn store_path(given: Option<&Path>) -> Result<PathBuf> {
     }
 }
 fn load_store(path: &Path) -> Result<Store> {
+    const MAX_STORE_BYTES: usize = 1024 * 1024;
     let bytes = {
         #[cfg(unix)]
         {
@@ -206,9 +207,9 @@ fn load_store(path: &Path) -> Result<Store> {
                     .into());
                 }
             }
-            let mut file = match fs::OpenOptions::new()
+            let file = match fs::OpenOptions::new()
                 .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
                 .open(path)
             {
                 Ok(file) => file,
@@ -248,9 +249,18 @@ fn load_store(path: &Path) -> Result<Store> {
                 )
                 .into());
             }
-            let mut buf = String::new();
-            file.read_to_string(&mut buf)?;
-            buf
+            let mut raw = Vec::new();
+            file.take((MAX_STORE_BYTES + 1) as u64)
+                .read_to_end(&mut raw)?;
+            if raw.len() > MAX_STORE_BYTES {
+                return Err(format!(
+                    "trust store {} exceeds maximum size of {MAX_STORE_BYTES} bytes",
+                    path.display()
+                )
+                .into());
+            }
+            String::from_utf8(raw)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
         }
         #[cfg(not(unix))]
         {
@@ -266,11 +276,23 @@ fn load_store(path: &Path) -> Result<Store> {
                 )
                 .into());
             }
-            match fs::read_to_string(path) {
-                Ok(bytes) => bytes,
+            let file = match File::open(path) {
+                Ok(file) => file,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Store::default()),
                 Err(error) => return Err(error.into()),
+            };
+            let mut raw = Vec::new();
+            file.take((MAX_STORE_BYTES + 1) as u64)
+                .read_to_end(&mut raw)?;
+            if raw.len() > MAX_STORE_BYTES {
+                return Err(format!(
+                    "trust store {} exceeds maximum size of {MAX_STORE_BYTES} bytes",
+                    path.display()
+                )
+                .into());
             }
+            String::from_utf8(raw)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
         }
     };
     let store: Store = toml::from_str(&bytes)?;
@@ -1074,6 +1096,35 @@ mod tests {
         assert!(
             err.contains("world-writable"),
             "expected world-writable error, got: {err}"
+        );
+
+        // FIFO (named pipe) must fail closed without blocking (O_NONBLOCK).
+        let fifo = dir.join("store.fifo");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: c_fifo is a valid NUL-terminated path inside our owned temporary directory.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let err = load_store(&fifo)
+            .err()
+            .expect("FIFO trust store must be rejected")
+            .to_string();
+        assert!(
+            err.contains("regular file"),
+            "expected regular file error for FIFO, got: {err}"
+        );
+
+        // Oversized trust store (> 1 MiB) must fail closed before TOML parsing.
+        let big = dir.join("oversized.toml");
+        let mut oversized = vec![b'#'; 1024 * 1024 + 1];
+        oversized[1024 * 1024] = b'\n';
+        fs::write(&big, &oversized).unwrap();
+        fs::set_permissions(&big, fs::Permissions::from_mode(0o600)).unwrap();
+        let err = load_store(&big)
+            .err()
+            .expect("oversized trust store must be rejected")
+            .to_string();
+        assert!(
+            err.contains("exceeds maximum size"),
+            "expected size limit error, got: {err}"
         );
 
         let _ = fs::remove_dir_all(&dir);

@@ -1150,19 +1150,9 @@ impl Server {
             resolved_aliases,
             config.thinking_token_budget,
         )));
-        let managed_qos = match &config.qos_verifier {
-            Some(verifier) => {
-                let alias_guard = aliases.read().unwrap_or_else(|e| e.into_inner());
-                Some(managed::ManagedQos::from_config(
-                    verifier,
-                    &config,
-                    &model,
-                    &capabilities,
-                    &alias_guard,
-                )?)
-            }
-            None => None,
-        };
+        if let Some(verifier) = &config.qos_verifier {
+            managed::validate_startup_pre_runtime(verifier, &config, &model, &capabilities)?;
+        }
         let ingress_capacity = config
             .queue_capacity
             .checked_add(model.limits.max_active)
@@ -1207,11 +1197,11 @@ impl Server {
                     config.event_capacity,
                     frontend.clone(),
                     peers,
-                    config.scheduling_policy,
+                    config.scheduling_policy.clone(),
                     config.diffusion_scheduling_policy,
                     config.log_to_stderr,
                     graph_cost_cache,
-                    managed_qos.is_some(),
+                    config.qos_verifier.is_some(),
                 )?
             });
             ServingRuntime::Text {
@@ -1310,6 +1300,29 @@ impl Server {
                     .expect("empty overlay geometry is valid"),
                 )
             }
+        };
+        let managed_qos = match &config.qos_verifier {
+            Some(verifier) => {
+                let alias_guard = aliases.read().unwrap_or_else(|e| e.into_inner());
+                match managed::ManagedQos::from_config(
+                    verifier,
+                    &config,
+                    runtime.config(),
+                    &capabilities,
+                    &alias_guard,
+                ) {
+                    Ok(qos) => Some(qos),
+                    Err(error) => {
+                        drop(alias_guard);
+                        let shutdown = runtime.close();
+                        return Err(StartFailure {
+                            message: error,
+                            drained: shutdown.drained,
+                        });
+                    }
+                }
+            }
+            None => None,
         };
         let observatory = match &runtime {
             ServingRuntime::Text {

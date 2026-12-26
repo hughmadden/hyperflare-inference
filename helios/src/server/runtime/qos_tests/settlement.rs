@@ -1067,6 +1067,7 @@ fn post_cancel_drain_preserves_held_text_stop_markers_across_completion_records(
         through: Fence(2),
         sampling_through: Some(Fence(2)),
         accounted_generated_tokens: 1,
+        async_grammar: false,
         acceptor: Some(qos::DrainAcceptor {
             tml_guard: None,
             grammar: None,
@@ -1130,6 +1131,11 @@ fn post_cancel_drain_one_shot_park_and_async_grammar_settle_accurately() {
     )
     .unwrap();
     let make_grammar = || compiler.compile_lark_in(r#"start: "a" "b""#, None).unwrap();
+    let make_three_step_grammar = || compiler.compile_lark_in(r#"start: "a" "b" "d""#, None).unwrap();
+    let mask_allows = |mask: &[i32], token: u32| -> bool {
+        let word = mask[(token as usize) / 32] as u32;
+        ((word >> (token % 32)) & 1) != 0
+    };
     let mask_words = vocab.div_ceil(32);
 
     let (_sender, receiver) = mpsc::channel();
@@ -1209,10 +1215,11 @@ fn post_cancel_drain_one_shot_park_and_async_grammar_settle_accurately() {
     let t0 = Instant::now();
     let mut seq = 0u64;
 
-    // Case 1: Cancel an `async_grammar` request mid-flight with a sibling on the same scope
-    // (2 tps): drain_and_reap unregisters the async grammar slot while preserving RetiringQos
-    // DrainAcceptor (`grammar: None`, since GPU already masked logits mid-graph). Draining
-    // [a, b] bills exact 2 tokens (1000ms), gating sibling until +1000ms.
+    // Case 1a: Cancel an `async_grammar` request mid-flight with a sibling on the same scope
+    // (2 tps): drain_and_reap MUST keep `(slot, generation)` registered in `grammar_delivery`
+    // while `RetiringQos` is still in flight so mid-graph masking stays enforced, legal
+    // post-"a" drain `[tok_b]` bills exact 1 token (500ms), and the slot unregisters
+    // immediately once `completed` reaches `entry.through`.
     let g_sib = grant(50, "flash", 1, Lane::Default);
     let mut g_req = grant(50, "flash", 1, Lane::Vip);
     g_req.nonce = [51; 16];
@@ -1291,20 +1298,26 @@ fn post_cancel_drain_one_shot_park_and_async_grammar_settle_accurately() {
         worker.drain_and_reap_at(t0).unwrap(),
         ControlFlow::Continue(true)
     );
-    assert_eq!(
+    // (a) Retiring async_grammar slot MUST stay registered while in flight so mid-graph
+    //     masking cannot drop to unconstrained on draining frames.
+    assert_ne!(
         controller.active_slot_mask() & (1u64 << h_req.slot),
         0,
-        "cancelling async_grammar request must unregister its slot from grammar_delivery"
+        "retiring async_grammar slot must remain registered in grammar_delivery while in flight"
+    );
+    let (_, post_a_mask) = controller
+        .probe_slot_mask_for_test(h_req.slot as usize, h_req.generation)
+        .expect("retiring async_grammar slot must retain constrained mask");
+    assert!(
+        mask_allows(&post_a_mask, tok_b) && !mask_allows(&post_a_mask, tok_a),
+        "post-\"a\" retiring mask must allow only \"b\" and disallow \"a\""
     );
     // Retiring sampling flight blocks sibling before drain completes.
     assert!(worker.plan_at(t0).unwrap().0.is_none());
 
-    let drain_toks: &[u32] = if step.kind == GraphKind::Speculative {
-        &[tok_a, tok_b]
-    } else {
-        &[tok_a]
-    };
-    let expected_ms = (drain_toks.len() as u64) * 500;
+    // (c) Legal post-"a" drain `[tok_b]` bills exact 1 token (500 ms).
+    let drain_toks: &[u32] = &[tok_b];
+    let expected_ms = 500u64;
     complete_retired_step(
         &mut worker,
         h_req,
@@ -1319,10 +1332,16 @@ fn post_cancel_drain_one_shot_park_and_async_grammar_settle_accurately() {
         t0,
     );
     assert!(worker.qos.as_ref().unwrap().retiring.is_empty());
+    // (d) Slot unregisters immediately once `completed` reaches `entry.through`.
+    assert_eq!(
+        controller.active_slot_mask() & (1u64 << h_req.slot),
+        0,
+        "retiring async_grammar slot must unregister once completed reaches entry.through"
+    );
     assert_eq!(
         worker.qos.as_ref().unwrap().table.next_eligible(&rev2, t0),
         t0 + Duration::from_millis(expected_ms),
-        "post-cancel async_grammar drain must bill exact drained tokens"
+        "legal post-\"a\" async_grammar drain [tok_b] must bill exact 1 token (500 ms)"
     );
     assert!(
         worker
@@ -1343,6 +1362,141 @@ fn post_cancel_drain_one_shot_park_and_async_grammar_settle_accurately() {
             .drain_and_reap_at(t0 + Duration::from_millis(expected_ms))
             .unwrap(),
         ControlFlow::Continue(true)
+    );
+
+    // Case 1b: (b) 2-frame pipelined `async_grammar` drain (`start: "a" "b" "d"`):
+    // Start unthrottled on scope 51 so two frames pipeline in flight (`seq1`, `seq2`).
+    // After cancel, slot stays registered across frame 1, `confirm_committed` advances
+    // the evaluator from post-"a" -> post-"ab" so frame 2 retains its constrained mask
+    // allowing `"d"`, bills exact 1 token per frame (1000 ms total), and unregisters at `seq2`.
+    let t_pipe = t0 + Duration::from_millis(expected_ms);
+    let g_pipe_rev1 = grant(51, "flash", 1, Lane::Default);
+    let (mut req_pipe, gen_pipe) =
+        incoming_with_qos(&fixture, vec![tok_a], 16, g_pipe_rev1, 0, Some(t_pipe));
+    req_pipe.prompt.grammar = Some(make_three_step_grammar());
+    worker.enqueue_at(vec![req_pipe], t_pipe);
+    assert_eq!(worker.admit_at(t_pipe).unwrap(), ControlFlow::Continue(true));
+    let h_pipe = drive_single_to_decode_with_token(&mut worker, &mut seq, tok_a, false, t_pipe);
+    assert_ne!(
+        controller.active_slot_mask() & (1u64 << h_pipe.slot),
+        0,
+        "2-frame pipelined async_grammar request must register in controller"
+    );
+
+    let pipe_step1 = worker.plan_at(t_pipe).unwrap().0.expect("pipelined frame 1");
+    seq += 1;
+    let pipe_seq1 = seq;
+    worker.reserve_and_pack(&pipe_step1, Fence(pipe_seq1)).unwrap();
+
+    let pipe_step2 = worker.plan_at(t_pipe).unwrap().0.expect("pipelined frame 2");
+    seq += 1;
+    let pipe_seq2 = seq;
+    worker.reserve_and_pack(&pipe_step2, Fence(pipe_seq2)).unwrap();
+
+    // Activate rev 2 (2 tps) on scope 51 via a cancelled carrier while both frames are in flight.
+    let mut g_pipe_rev2 = grant(51, "flash", 2, Lane::Default);
+    g_pipe_rev2.rolling = Some(Window {
+        tps: 2,
+        until: t_pipe + Duration::from_secs(60),
+    });
+    let (pipe_carrier, gen_pipe_carrier) =
+        incoming_with_qos(&fixture, vec![tok_d], 2, g_pipe_rev2.clone(), 0, Some(t_pipe));
+    worker.enqueue_at(vec![pipe_carrier], t_pipe);
+    gen_pipe_carrier.cancel();
+    assert_eq!(
+        worker.drain_and_reap_at(t_pipe).unwrap(),
+        ControlFlow::Continue(true)
+    );
+
+    let live_pipe = worker.scheduler.request(h_pipe).unwrap();
+    let (pipe_consumed_before, pipe_generated_before) =
+        (live_pipe.consumed_tokens, live_pipe.generated_tokens);
+    gen_pipe.cancel();
+    assert_eq!(
+        worker.drain_and_reap_at(t_pipe).unwrap(),
+        ControlFlow::Continue(true)
+    );
+    assert_eq!(worker.qos.as_ref().unwrap().retiring.len(), 1);
+    assert_ne!(
+        controller.active_slot_mask() & (1u64 << h_pipe.slot),
+        0,
+        "2-frame retiring slot must remain registered before frame 1 drains"
+    );
+    let (_, pipe_mask_before_f1) = controller
+        .probe_slot_mask_for_test(h_pipe.slot as usize, h_pipe.generation)
+        .expect("retiring 2-frame slot must retain post-\"a\" mask before frame 1");
+    assert!(
+        mask_allows(&pipe_mask_before_f1, tok_b)
+            && !mask_allows(&pipe_mask_before_f1, tok_a)
+            && !mask_allows(&pipe_mask_before_f1, tok_d),
+        "before frame 1 drain, mask must allow only \"b\""
+    );
+
+    // Frame 1 (`pipe_seq1 < entry.through == pipe_seq2`) drains legal post-"a" `[tok_b]`:
+    // calls `confirm_committed` so frame 2 sees the constrained post-"ab" mask allowing `"d"`.
+    complete_retired_step(
+        &mut worker,
+        h_pipe,
+        pipe_step1.kind,
+        pipe_step1.token_capacity,
+        pipe_step1.lanes[0].tokens,
+        pipe_seq1,
+        pipe_consumed_before,
+        pipe_generated_before,
+        &[tok_b],
+        1,
+        t_pipe,
+    );
+    assert_eq!(worker.qos.as_ref().unwrap().retiring.len(), 1);
+    assert_ne!(
+        controller.active_slot_mask() & (1u64 << h_pipe.slot),
+        0,
+        "retiring 2-frame slot must stay registered while frame 2 is still in flight"
+    );
+    let (applied_seq, pipe_mask_after_f1) = controller
+        .probe_slot_mask_for_test(h_pipe.slot as usize, h_pipe.generation)
+        .expect("retiring 2-frame slot must retain advanced constrained mask for frame 2");
+    assert_eq!(
+        applied_seq, pipe_seq1,
+        "frame 1 drain must confirm committed tokens to grammar_delivery"
+    );
+    assert!(
+        mask_allows(&pipe_mask_after_f1, tok_d)
+            && !mask_allows(&pipe_mask_after_f1, tok_a)
+            && !mask_allows(&pipe_mask_after_f1, tok_b),
+        "after frame 1 drain [tok_b], constrained mask for frame 2 must allow only \"d\""
+    );
+    assert_eq!(
+        worker.qos.as_ref().unwrap().table.next_eligible(&g_pipe_rev2, t_pipe),
+        t_pipe + Duration::from_millis(500),
+        "frame 1 drain [tok_b] must bill exact 1 token (500 ms)"
+    );
+
+    // Frame 2 (`pipe_seq2 == entry.through`) drains legal post-"ab" `[tok_d]`:
+    // bills the second token (1000 ms total) and immediately unregisters the slot.
+    complete_retired_step(
+        &mut worker,
+        h_pipe,
+        pipe_step2.kind,
+        pipe_step2.token_capacity,
+        pipe_step2.lanes[0].tokens,
+        pipe_seq2,
+        pipe_consumed_before + 1,
+        pipe_generated_before + 1,
+        &[tok_d],
+        1,
+        t_pipe,
+    );
+    assert!(worker.qos.as_ref().unwrap().retiring.is_empty());
+    assert_eq!(
+        controller.active_slot_mask() & (1u64 << h_pipe.slot),
+        0,
+        "2-frame retiring slot must unregister immediately when completed reaches entry.through"
+    );
+    assert_eq!(
+        worker.qos.as_ref().unwrap().table.next_eligible(&g_pipe_rev2, t_pipe),
+        t_pipe + Duration::from_millis(1000),
+        "2-frame pipelined drain [tok_b] + [tok_d] must bill exact 2 tokens (1000 ms)"
     );
 
     // Case 2: One-shot mask rollback during post-cancel drain excludes trailing burst tokens:
@@ -2609,6 +2763,7 @@ fn live_and_drain_ignore_eos_in_split_utf8_missing_logprob_and_malformed_drain_f
         through: Fence(2),
         sampling_through: Some(Fence(2)),
         accounted_generated_tokens: accounted,
+        async_grammar: false,
         acceptor: Some(qos::DrainAcceptor {
             tml_guard: None,
             grammar: None,
@@ -3931,6 +4086,7 @@ fn retiring_over_budget_overlong_and_zero_capacity_speculative_grammar_fail_clos
                 through: Fence(2),
                 sampling_through: Some(Fence(2)),
                 accounted_generated_tokens: accounted,
+                async_grammar: false,
                 acceptor: Some(qos::DrainAcceptor {
                     tml_guard: None,
                     grammar: None,
@@ -4824,6 +4980,7 @@ fn live_and_retiring_reject_extreme_generated_counters_without_panic_or_allocati
             through: Fence(2),
             sampling_through: Some(Fence(2)),
             accounted_generated_tokens: 1,
+            async_grammar: false,
             acceptor: Some(qos::DrainAcceptor {
                 tml_guard: None,
                 grammar: None,

@@ -59,10 +59,14 @@ pub(super) const BODY_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_CONTENT_LENGTH_DIGITS: usize = 20;
 const INITIAL_BUFFER_CAP: usize = 64 * 1024;
 
-/// True when two socket addresses refer to the same canonical IP and port
+/// True when two socket addresses refer to the same canonical IP and non-zero port
 /// (including IPv4-mapped IPv6 addresses such as `[::ffff:127.0.0.1]`).
+///
+/// Ephemeral `:0` binds never collide pre-bind because the OS assigns distinct ports;
+/// post-bind collision is enforced by [`validate_post_bind_admin_port`].
 pub(super) fn same_canonical_socket(a: SocketAddr, b: SocketAddr) -> bool {
-    a == b || (a.ip().to_canonical() == b.ip().to_canonical() && a.port() == b.port())
+    a.port() != 0
+        && (a == b || (a.ip().to_canonical() == b.ip().to_canonical() && a.port() == b.port()))
 }
 
 /// Post-bind collision check ensuring that even with `:0` ephemeral binds or distinct
@@ -257,15 +261,14 @@ impl ManagedQos {
     }
 }
 
-/// Validates canonical loopback binding, fail-closed `--admin-bind` separation, text-only
-/// output modality, VIP slot headroom, and verifier target aliases against the real model
-/// and alias names served by this instance.
-pub(super) fn validate_startup(
+/// Validates pre-runtime protected startup invariants that do not depend on startup
+/// `--lora-overlay` aliases: canonical loopback binding, fail-closed `--admin-bind`
+/// separation, text-only output modality, VIP slot headroom, and non-empty verifier targets.
+pub(super) fn validate_startup_pre_runtime(
     verifier: &VerifierConfig,
     config: &ServerConfig,
     model: &ModelConfig,
     capabilities: &CoreCapabilities,
-    aliases: &models::ModelAliases,
 ) -> Result<()> {
     if !config.bind.ip().to_canonical().is_loopback() {
         return Err(Error::admission(
@@ -285,7 +288,7 @@ pub(super) fn validate_startup(
                 ),
             ));
         }
-        if admin_bind.port() != 0 && same_canonical_socket(admin_bind, config.bind) {
+        if same_canonical_socket(admin_bind, config.bind) {
             return Err(Error::admission(
                 AdmissionError::Invalid,
                 format!(
@@ -326,6 +329,20 @@ pub(super) fn validate_startup(
             "signed QoS verifier targets must not be empty",
         ));
     }
+    Ok(())
+}
+
+/// Validates canonical loopback binding, fail-closed `--admin-bind` separation, text-only
+/// output modality, VIP slot headroom, and verifier target aliases against the real model
+/// and alias names (including dynamic `--lora-overlay` startup aliases) served by this instance.
+pub(super) fn validate_startup(
+    verifier: &VerifierConfig,
+    config: &ServerConfig,
+    model: &ModelConfig,
+    capabilities: &CoreCapabilities,
+    aliases: &models::ModelAliases,
+) -> Result<()> {
+    validate_startup_pre_runtime(verifier, config, model, capabilities)?;
     let allowed_aliases: HashSet<&str> = if aliases.is_configured() {
         aliases
             .aliases()
@@ -336,6 +353,7 @@ pub(super) fn validate_startup(
     } else {
         std::iter::once(model.model_id.as_str())
             .chain(config.served_names.iter().map(String::as_str))
+            .chain(aliases.aliases().iter().map(|alias| alias.name.as_str()))
             .filter(|name| !name.is_empty())
             .collect()
     };

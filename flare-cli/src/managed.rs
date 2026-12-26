@@ -23,7 +23,8 @@ use crate::cli;
 pub(crate) const MAX_VERIFIER_READ_BYTES: usize = 64 * 1024 + 1;
 
 fn same_canonical_socket(a: SocketAddr, b: SocketAddr) -> bool {
-    a == b || (a.ip().to_canonical() == b.ip().to_canonical() && a.port() == b.port())
+    a.port() != 0
+        && (a == b || (a.ip().to_canonical() == b.ip().to_canonical() && a.port() == b.port()))
 }
 
 fn read_bounded_verifier_bytes(path: &Path) -> Result<Vec<u8>, String> {
@@ -719,6 +720,69 @@ mod qos_managed_tests {
             &sha,
         ]);
         assert!(validate_orbit_run(&orbit_ok).is_ok());
+
+        // 6. Dual `:0` ephemeral binds pass pre-bind checks in prepare_run, validate_orbit_run,
+        //    and apply_server_config so the OS assigns distinct ports and post-bind checks enforce separation.
+        assert!(!same_canonical_socket(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+        ));
+        assert!(!same_canonical_socket(
+            "[::ffff:127.0.0.1]:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+        ));
+        for host in ["127.0.0.1", "::ffff:127.0.0.1"] {
+            let (_, dual_zero) = parse_run_with_config(
+                "",
+                &[
+                    "flare",
+                    "run",
+                    "core.safetensors",
+                    "--host",
+                    host,
+                    "--port",
+                    "0",
+                    "--admin-bind",
+                    "127.0.0.1:0",
+                    "--admin-api-key-file",
+                    admin_key_str,
+                    "--qos-verifier-file",
+                    path_str,
+                    "--qos-verifier-sha256",
+                    &sha,
+                ],
+            );
+            let verifier_zero = prepare_run(&dual_zero, dual_zero.bind_address())
+                .unwrap()
+                .expect("dual :0 ephemeral binds must pass prepare_run");
+            let mut server_zero = ServerConfig {
+                bind: dual_zero.bind_address(),
+                admin_bind: Some("127.0.0.1:0".parse().unwrap()),
+                admin_api_key: Some("secret".into()),
+                ..ServerConfig::default()
+            };
+            apply_server_config(&mut server_zero, Some(verifier_zero)).unwrap();
+            assert!(server_zero.qos_verifier.is_some());
+        }
+        let orbit_dual_zero = parse_orbit_run(&[
+            "flare",
+            "orbit",
+            "run",
+            "core.safetensors",
+            "--host",
+            "::ffff:127.0.0.1",
+            "--port",
+            "0",
+            "--admin-bind",
+            "127.0.0.1:0",
+            "--admin-api-key-file",
+            admin_key_str,
+            "--qos-verifier-file",
+            path_str,
+            "--qos-verifier-sha256",
+            &sha,
+        ]);
+        assert!(validate_orbit_run(&orbit_dual_zero).is_ok());
     }
 
     #[test]

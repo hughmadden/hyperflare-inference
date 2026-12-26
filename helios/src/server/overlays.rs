@@ -5519,7 +5519,7 @@ pub(super) fn is_admin_authorized_grpc(
     extensions: &axum::http::Extensions,
     metadata: &tonic::metadata::MetadataMap,
 ) -> bool {
-    let mut values = metadata.get_all("authorization").iter();
+    let mut values = metadata.as_ref().get_all(header::AUTHORIZATION).iter();
     let first = values.next();
     if values.next().is_some() {
         return false;
@@ -13317,6 +13317,104 @@ mod tests {
         );
 
         server_task.abort();
+        let _ = runtime.close();
+    }
+
+    /// `W2B-P2-02`: `is_admin_authorized_grpc` rejects duplicate `authorization` metadata
+    /// (identical valid duplicates, valid+invalid, invalid+valid, and valid+non-ASCII)
+    /// under dedicated `admin_api_key` mode.
+    #[test]
+    fn grpc_admin_auth_rejects_duplicate_authorization_metadata() {
+        let (base_state, runtime, _, _, _, _) = build_lab_v1_test_harness(1, 2, 4, 16);
+        let state = Arc::new(HttpState {
+            first_response: Arc::clone(&base_state.first_response),
+            log_to_stderr: false,
+            runtime: base_state.runtime.clone(),
+            capabilities: Arc::clone(&base_state.capabilities),
+            frontend: Arc::clone(&base_state.frontend),
+            images: None,
+            frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            ingress_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            control_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            telemetry_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            websockets: Arc::default(),
+            max_body_bytes: 2 * 1024 * 1024,
+            frontend_capacity: 2,
+            ingress_capacity: 8,
+            run: super::super::run_id(),
+            ids: Default::default(),
+            api_key: Some("user-key".to_owned()),
+            allowed_origins: Vec::new(),
+            admin_api_key: Some("admin-secret".to_owned()),
+            allow_unauthenticated_admin: false,
+            owner_header: None,
+            enable_grpc_continuations: false,
+            videos: None,
+            voice_store: None,
+            responses: Arc::new(super::super::responses::ResponseStore::default()),
+            continuations: Arc::new(super::super::continuations::ContinuationStore::default()),
+            served_names: Vec::new(),
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model: base_state.response_model.clone(),
+            aliases: Arc::clone(&base_state.aliases),
+            overlays: Arc::clone(&base_state.overlays),
+            observatory: Arc::clone(&base_state.observatory),
+            started: Instant::now(),
+            generated: Mutex::new(VecDeque::new()),
+            accepting: Mutex::new(true),
+            sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Level1,
+            wake_on_request: false,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+            shutdown_tx: tokio::sync::watch::channel(false).0,
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
+            traces: Arc::clone(&base_state.traces),
+            qos: None,
+        });
+
+        let mut exts = axum::http::Extensions::new();
+        exts.insert(super::super::AdminListenerEnabled(true));
+        exts.insert(ConnectInfo(super::super::listener::PeerAddr(
+            "127.0.0.1:42001".parse().unwrap(),
+        )));
+
+        // Single valid admin Bearer token succeeds.
+        let mut single_ok = tonic::metadata::MetadataMap::new();
+        single_ok.insert("authorization", "Bearer admin-secret".parse().unwrap());
+        assert!(is_admin_authorized_grpc(&state, &exts, &single_ok));
+
+        // Duplicate identical valid tokens fail closed.
+        let mut dup_valid = tonic::metadata::MetadataMap::new();
+        dup_valid.append("authorization", "Bearer admin-secret".parse().unwrap());
+        dup_valid.append("authorization", "Bearer admin-secret".parse().unwrap());
+        assert!(!is_admin_authorized_grpc(&state, &exts, &dup_valid));
+
+        // Valid + invalid and invalid + valid duplicates fail closed.
+        let mut valid_then_bad = tonic::metadata::MetadataMap::new();
+        valid_then_bad.append("authorization", "Bearer admin-secret".parse().unwrap());
+        valid_then_bad.append("authorization", "Bearer wrong".parse().unwrap());
+        assert!(!is_admin_authorized_grpc(&state, &exts, &valid_then_bad));
+
+        let mut bad_then_valid = tonic::metadata::MetadataMap::new();
+        bad_then_valid.append("authorization", "Bearer wrong".parse().unwrap());
+        bad_then_valid.append("authorization", "Bearer admin-secret".parse().unwrap());
+        assert!(!is_admin_authorized_grpc(&state, &exts, &bad_then_valid));
+
+        // Valid + non-ASCII raw HTTP/2 HeaderValue duplicate also fails closed.
+        let mut raw_headers = axum::http::HeaderMap::new();
+        raw_headers.append(header::AUTHORIZATION, "Bearer admin-secret".parse().unwrap());
+        raw_headers.append(
+            header::AUTHORIZATION,
+            axum::http::HeaderValue::from_bytes(b"\x80invalid").unwrap(),
+        );
+        let mixed_ascii_meta = tonic::metadata::MetadataMap::from_headers(raw_headers);
+        assert!(!is_admin_authorized_grpc(&state, &exts, &mixed_ascii_meta));
+
         let _ = runtime.close();
     }
 

@@ -3955,3 +3955,163 @@ async fn qos_separated_admin_bind_serves_admin_only_blocks_chat_and_asserts_port
     admin_task.abort();
     let _ = runtime.close();
 }
+
+#[test]
+fn qos_startup_accepts_lora_overlay_aliases_and_dual_ephemeral_binds() {
+    let (_dir, bootstrap, manifest) = build_bootstrap_pair(true);
+    let model = bootstrap.model;
+    let capabilities = CoreCapabilities::from_contract(&model.contract, &manifest).unwrap();
+    let signer = TestSigner::new();
+    let served_names = vec!["deepseek-v4.1-flash".to_owned()];
+    let mut cfg = ServerConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        admin_bind: Some("127.0.0.1:0".parse().unwrap()),
+        admin_api_key: Some("admin-secret".into()),
+        served_names: served_names.clone(),
+        ..Default::default()
+    };
+
+    // 1. Dual `:0` ephemeral binds do NOT collide pre-bind (even across canonical IPv4-mapped IPv6),
+    //    while non-zero canonical collisions and post-bind same-port collisions still fail closed.
+    assert!(!same_canonical_socket(
+        "127.0.0.1:0".parse().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+    ));
+    assert!(!same_canonical_socket(
+        "[::ffff:127.0.0.1]:0".parse().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+    ));
+    assert!(same_canonical_socket(
+        "[::ffff:127.0.0.1]:8000".parse().unwrap(),
+        "127.0.0.1:8000".parse().unwrap(),
+    ));
+    assert!(validate_post_bind_admin_port(
+        "127.0.0.1:41000".parse().unwrap(),
+        "127.0.0.2:41000".parse().unwrap(),
+    )
+    .is_err());
+
+    let dynamic_overlay_alias = crate::server::ModelAlias {
+        name: "examreflex-lora".to_owned(),
+        core_parameters: Default::default(),
+        locked_keys: Default::default(),
+        allowed_core_parameters: Default::default(),
+    };
+
+    // 2. WITHOUT static `--model-alias` (`!aliases.is_configured()`):
+    //    - `validate_startup_pre_runtime` passes before `load_startup_overlays` runs.
+    //    - `ManagedQos::from_config` rejects the overlay target before overlay registration,
+    //      then succeeds once `upsert_dynamic_aliases` publishes `"examreflex-lora"`.
+    let verifier_unconfigured = signer.verifier_config(
+        &[
+            ("deepseek-v4.1-flash", "flash"),
+            ("examreflex-lora", "examreflex"),
+        ],
+        1,
+    );
+    validate_startup_pre_runtime(&verifier_unconfigured, &cfg, &model, &capabilities).unwrap();
+    cfg.bind = "[::ffff:127.0.0.1]:0".parse().unwrap();
+    validate_startup_pre_runtime(&verifier_unconfigured, &cfg, &model, &capabilities).unwrap();
+    cfg.bind = "127.0.0.1:0".parse().unwrap();
+
+    let mut unconfigured_aliases = ModelAliases::new(
+        model.clone(),
+        Arc::new(capabilities.clone()),
+        served_names.clone(),
+        Vec::new(),
+        None,
+    );
+    assert!(!unconfigured_aliases.is_configured());
+    let err_before = ManagedQos::from_config(
+        &verifier_unconfigured,
+        &cfg,
+        &model,
+        &capabilities,
+        &unconfigured_aliases,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err_before.contains("examreflex-lora"), "{err_before}");
+
+    unconfigured_aliases
+        .upsert_dynamic_aliases(vec![dynamic_overlay_alias.clone()])
+        .unwrap();
+    assert!(!unconfigured_aliases.is_configured());
+    let qos_unconfigured = ManagedQos::from_config(
+        &verifier_unconfigured,
+        &cfg,
+        &model,
+        &capabilities,
+        &unconfigured_aliases,
+    )
+    .expect("startup --lora-overlay alias must be accepted without static --model-alias");
+    assert!(qos_unconfigured.allowed_targets().contains("examreflex-lora"));
+    assert!(
+        qos_unconfigured
+            .allowed_targets()
+            .contains("deepseek-v4.1-flash")
+    );
+
+    let unknown_verifier = signer.verifier_config(&[("unlisted-overlay", "x")], 1);
+    assert!(
+        ManagedQos::from_config(
+            &unknown_verifier,
+            &cfg,
+            &model,
+            &capabilities,
+            &unconfigured_aliases,
+        )
+        .is_err()
+    );
+
+    // 3. WITH static `--model-alias` (`aliases.is_configured() == true`):
+    //    - `validate_startup_pre_runtime` passes before `load_startup_overlays`.
+    //    - `ManagedQos::from_config` accepts both static and `--lora-overlay` aliases once loaded,
+    //      while still rejecting bare `model_id` (`"org/ds41"`) and unlisted aliases.
+    let verifier_configured = signer.verifier_config(
+        &[
+            ("deepseek-v4.1-flash", "flash"),
+            ("DeepSeek-V4.1-Flash-1214-Uncensored", "flash-warmind"),
+            ("examreflex-lora", "examreflex"),
+        ],
+        1,
+    );
+    validate_startup_pre_runtime(&verifier_configured, &cfg, &model, &capabilities).unwrap();
+    let mut configured_aliases =
+        build_test_aliases(&model, Arc::new(capabilities.clone()), &served_names);
+    assert!(configured_aliases.is_configured());
+    assert!(
+        ManagedQos::from_config(
+            &verifier_configured,
+            &cfg,
+            &model,
+            &capabilities,
+            &configured_aliases,
+        )
+        .is_err()
+    );
+    configured_aliases
+        .upsert_dynamic_aliases(vec![dynamic_overlay_alias])
+        .unwrap();
+    let qos_configured = ManagedQos::from_config(
+        &verifier_configured,
+        &cfg,
+        &model,
+        &capabilities,
+        &configured_aliases,
+    )
+    .expect("startup --lora-overlay alias must be accepted alongside static --model-alias");
+    assert!(qos_configured.allowed_targets().contains("examreflex-lora"));
+
+    let bare_id_verifier = signer.verifier_config(&[("org/ds41", "flash")], 1);
+    assert!(
+        ManagedQos::from_config(
+            &bare_id_verifier,
+            &cfg,
+            &model,
+            &capabilities,
+            &configured_aliases,
+        )
+        .is_err()
+    );
+}

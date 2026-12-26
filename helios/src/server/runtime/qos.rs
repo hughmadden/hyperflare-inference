@@ -593,6 +593,10 @@ pub(super) struct RetiringQos<'a> {
     pub(super) through: Fence,
     pub(super) sampling_through: Option<Fence>,
     pub(super) accounted_generated_tokens: u32,
+    /// True while `(handle.slot, handle.generation)` remains registered in
+    /// `grammar_delivery` so in-flight draining GPU frames retain mid-graph
+    /// grammar masking until `through` completes (or early error/termination).
+    pub(super) async_grammar: bool,
     /// Present only while draining tokens can still be accepted and billed
     /// (absent after stops, park rollbacks, or `pending_one_shot_park`).
     pub(super) acceptor: Option<DrainAcceptor<'a>>,
@@ -905,13 +909,36 @@ impl RetiringQos<'_> {
     /// Accounts newly produced tokens from a draining completion record after
     /// client cancellation using the same TML-guard, grammar, reasoning,
     /// logprob-validation, and stop-trimming evaluation as live completion.
+    #[cfg(test)]
     pub(super) fn consume_drained_tokens(
+        &mut self,
+        completion_fence: Fence,
+        record: &CompletionRecord,
+        slot_logprobs: Option<&mut [Option<TokenLogprobs>]>,
+        eos: &[u32],
+        vocab: usize,
+    ) -> Result<usize> {
+        self.consume_drained_tokens_with_committed(
+            completion_fence,
+            record,
+            slot_logprobs,
+            eos,
+            vocab,
+            None,
+        )
+    }
+
+    /// Accounts newly produced tokens from a draining completion record and,
+    /// when `committed_out` is provided, records accepted device-committed tokens
+    /// so pipelined `async_grammar` frames stay synchronized via `confirm_committed`.
+    pub(super) fn consume_drained_tokens_with_committed(
         &mut self,
         completion_fence: Fence,
         record: &CompletionRecord,
         mut slot_logprobs: Option<&mut [Option<TokenLogprobs>]>,
         eos: &[u32],
         vocab: usize,
+        mut committed_out: Option<&mut crate::grammar_delivery::CommittedTokens>,
     ) -> Result<usize> {
         if self.acceptor.is_none() {
             return Ok(0);
@@ -982,6 +1009,9 @@ impl RetiringQos<'_> {
                         terminating_eos,
                         ..
                     } => {
+                        if let Some(committed) = committed_out.as_deref_mut() {
+                            committed.push(token);
+                        }
                         charged += accepted_billable;
                         if stop_matched {
                             clear_acceptor = true;
@@ -1120,8 +1150,23 @@ impl QosState<'_> {
         self.next_enqueue_seq
     }
 
-    pub(super) fn prune_retired(&mut self, completed: Fence) {
-        self.retiring.retain(|entry| entry.through > completed);
+    pub(super) fn prune_retired(
+        &mut self,
+        completed: Fence,
+        grammar_delivery: Option<&Arc<crate::grammar_delivery::Controller>>,
+    ) {
+        self.retiring.retain_mut(|entry| {
+            if entry.through > completed {
+                return true;
+            }
+            if entry.async_grammar {
+                if let Some(controller) = grammar_delivery {
+                    controller.unregister_slot(entry.handle.slot as usize, entry.handle.generation);
+                }
+                entry.async_grammar = false;
+            }
+            false
+        });
         self.retiring_parked
             .retain(|&(_, through)| through > completed);
     }

@@ -6448,7 +6448,7 @@ impl<'a> Worker<'a> {
         let max_active = self.config.limits.max_active;
         let completed = self.scheduler.completed();
         let qos_state = self.qos.get_or_insert_with(qos::QosState::default);
-        qos_state.prune_retired(completed);
+        qos_state.prune_retired(completed, self.grammar_delivery.as_ref());
         let mut accepted: Vec<Incoming> = Vec::with_capacity(requests.len());
         for mut incoming in requests {
             if let Some(qos_req) = incoming.qos.as_mut() {
@@ -6559,7 +6559,10 @@ impl<'a> Worker<'a> {
             return Ok(());
         }
         let completed = self.scheduler.completed();
-        self.qos.as_mut().unwrap().prune_retired(completed);
+        self.qos
+            .as_mut()
+            .unwrap()
+            .prune_retired(completed, self.grammar_delivery.as_ref());
 
         struct ScopeMember {
             handle: RequestHandle,
@@ -6709,6 +6712,7 @@ impl<'a> Worker<'a> {
                 through: last_use,
                 sampling_through,
                 accounted_generated_tokens: live_generated,
+                async_grammar: false,
                 acceptor: None,
             });
         Ok(())
@@ -6721,7 +6725,9 @@ impl<'a> Worker<'a> {
         poll_now: std::time::Instant,
     ) -> Option<(bool, usize, Vec<u64>)> {
         let completed = self.scheduler.completed();
-        self.qos.as_mut()?.prune_retired(completed);
+        self.qos
+            .as_mut()?
+            .prune_retired(completed, self.grammar_delivery.as_ref());
         let available_slots = self.scheduler.free_slot_count().min(
             self.config
                 .limits
@@ -7358,6 +7364,16 @@ impl<'a> Worker<'a> {
                         sampling_in_flight,
                     )
                 };
+                let keep_retiring_async_grammar = last_use > completed
+                    && self.active[slot].as_ref().is_some_and(|a| {
+                        a.incoming.qos.is_some()
+                            && a.async_grammar
+                            && a.pending_one_shot_park.is_none()
+                            && !has_device_error
+                    });
+                if keep_retiring_async_grammar {
+                    self.active[slot].as_mut().unwrap().async_grammar = false;
+                }
                 let mut active = self.clear_active_slot(slot).unwrap();
                 let generated = active
                     .pending_one_shot_park
@@ -7425,6 +7441,7 @@ impl<'a> Worker<'a> {
                             through: last_use,
                             sampling_through,
                             accounted_generated_tokens: live_generated,
+                            async_grammar: keep_retiring_async_grammar,
                             acceptor,
                         });
                 } else if !has_device_error
@@ -8981,6 +8998,12 @@ impl<'a> Worker<'a> {
                 {
                     if record.status == 3 {
                         entry.acceptor = None;
+                        if entry.async_grammar {
+                            if let Some(controller) = &self.grammar_delivery {
+                                controller.unregister_slot(slot, entry.handle.generation);
+                            }
+                            entry.async_grammar = false;
+                        }
                         continue;
                     }
                     if !qos::step_lane_can_generate(measured_step.lane_kind(row)) {
@@ -8990,14 +9013,35 @@ impl<'a> Worker<'a> {
                         .logprobs
                         .as_mut()
                         .map(|slots| slots[slot].as_mut_slice());
-                    let drained = entry.consume_drained_tokens(
+                    let mut drained_committed_tokens =
+                        crate::grammar_delivery::CommittedTokens::default();
+                    let drained = entry.consume_drained_tokens_with_committed(
                         completion.fence,
                         record,
                         slot_logprobs,
                         &self.config.eos_token_ids,
                         self.config.contract.vocabulary,
+                        entry.async_grammar.then_some(&mut drained_committed_tokens),
                     )?;
                     qos::add_scope_charge(&mut qos_charges, &entry.grant, drained);
+                    if entry.async_grammar {
+                        if entry.acceptor.is_none() {
+                            if let Some(controller) = &self.grammar_delivery {
+                                controller.unregister_slot(slot, entry.handle.generation);
+                            }
+                            entry.async_grammar = false;
+                        } else if completion.fence < entry.through
+                            && !drained_committed_tokens.is_empty()
+                            && let Some(controller) = &self.grammar_delivery
+                        {
+                            let _ = controller.confirm_committed(
+                                slot,
+                                entry.handle.generation,
+                                completion.fence.0,
+                                drained_committed_tokens,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -9487,7 +9531,7 @@ impl<'a> Worker<'a> {
             for (grant, tokens) in qos_charges {
                 qos_state.table.accepted(&grant, tokens, now);
             }
-            qos_state.prune_retired(completed);
+            qos_state.prune_retired(completed, self.grammar_delivery.as_ref());
         }
         if self.qos.is_some() {
             self.apply_qos_gate_with_refill(now, true)?;
@@ -9876,7 +9920,7 @@ impl<'a> Worker<'a> {
             for (grant, tokens) in qos_charges {
                 qos_state.table.accepted(&grant, tokens, now);
             }
-            qos_state.prune_retired(completed);
+            qos_state.prune_retired(completed, self.grammar_delivery.as_ref());
             if qos_state.retiring.len() != before_retiring {
                 qos_refresh = true;
             }
@@ -11509,6 +11553,19 @@ impl<'a> Worker<'a> {
     fn fail_all(&mut self, error: &Error) {
         if let Some(counter) = self.active_vips {
             counter.store(0, Ordering::Release);
+        }
+        if let Some(qos_state) = self.qos.as_mut() {
+            for entry in &mut qos_state.retiring {
+                if entry.async_grammar {
+                    if let Some(controller) = &self.grammar_delivery {
+                        controller.unregister_slot(
+                            entry.handle.slot as usize,
+                            entry.handle.generation,
+                        );
+                    }
+                    entry.async_grammar = false;
+                }
+            }
         }
         for request in self.active.iter().flatten() {
             request.incoming.fail(error.clone());

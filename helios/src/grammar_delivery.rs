@@ -1205,6 +1205,12 @@ enum Command {
         generation: u64,
         reply: mpsc::SyncSender<(Option<(Box<dyn GrammarEvaluator>, Option<Error>)>, bool)>,
     },
+    #[cfg(test)]
+    ProbeMask {
+        slot: usize,
+        generation: u64,
+        reply: mpsc::SyncSender<Option<(u64, Vec<i32>)>>,
+    },
     ProcessFrame(FrameJob),
     CancelRelease,
     Shutdown,
@@ -1664,6 +1670,27 @@ impl Controller {
         }
     }
 
+    /// Synchronously inspect `(applied_commit_seq, mask_words)` for `(slot, generation)`
+    /// on the `flare-grammar` worker thread without modifying or removing the slot.
+    #[cfg(test)]
+    pub(crate) fn probe_slot_mask_for_test(
+        &self,
+        slot: usize,
+        generation: u64,
+    ) -> Option<(u64, Vec<i32>)> {
+        if slot >= self.request_capacity {
+            return None;
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.send(Command::ProbeMask {
+            slot,
+            generation,
+            reply: reply_tx,
+        })
+        .ok()?;
+        reply_rx.recv().ok().flatten()
+    }
+
     /// Synchronously reclaim the slot's evaluator (for example, on preemption/readmission).
     /// Callers must ensure no graph frames referencing `(slot, generation)` remain in flight.
     pub fn take_slot(
@@ -2042,6 +2069,26 @@ fn run_grammar_worker(
                     .map(|entry| (entry.evaluator, entry.error));
                 let slot_empty = slots.get(slot).is_none_or(Option::is_none);
                 let _ = reply.send((taken, slot_empty));
+            }
+            #[cfg(test)]
+            Command::ProbeMask {
+                slot,
+                generation,
+                reply,
+            } => {
+                let result = slots
+                    .get_mut(slot)
+                    .and_then(Option::as_mut)
+                    .filter(|entry| entry.generation == generation && entry.error.is_none())
+                    .and_then(|entry| {
+                        let mut mask = vec![0i32; descriptor.mask_words];
+                        entry
+                            .evaluator
+                            .compute_speculative_masks(&[], 1, 0, descriptor.mask_words, &mut mask)
+                            .ok()
+                            .map(|_| (entry.applied_commit_seq, mask))
+                    });
+                let _ = reply.send(result);
             }
             Command::ProcessFrame(job) => {
                 if let Some(staging_frames) = staging.as_ref() {
