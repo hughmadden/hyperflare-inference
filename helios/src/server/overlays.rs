@@ -2461,7 +2461,7 @@ fn read_bounded_file(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
     }
     let file = opts.open(path).map_err(|e| {
         Error::admission(
@@ -13424,25 +13424,39 @@ mod tests {
     #[test]
     fn persistent_worker_conflict_keeps_runtime_healthy_and_tolerates_lora_layer_range() {
         let (config, mut manifest, frontend) = test_overlay_model_and_manifest(1);
-        let next_addr = manifest
+        let mut next_addr = manifest
             .buffers
             .iter()
             .map(|b| b.address + b.nbytes)
             .max()
             .unwrap_or(0x10_0000)
             .next_multiple_of(4096);
-        manifest.buffers.push(make_buffer(
-            "lora_layer_range",
-            Dtype::Int32,
-            vec![2],
-            next_addr,
-        ));
+        let req_cap = config.limits.request_capacity();
+        for (name, dtype, shape) in [
+            ("lora_layer_range", Dtype::Int32, vec![2]),
+            ("obs_untrusted_active", Dtype::Int32, vec![1]),
+            ("obs_untrusted_span_counts", Dtype::Int32, vec![req_cap]),
+            (
+                "obs_untrusted_spans",
+                Dtype::Int32,
+                vec![req_cap, MAX_UNTRUSTED_SPANS, 2],
+            ),
+        ] {
+            let b = make_buffer(name, dtype, shape, next_addr);
+            next_addr = (next_addr + b.nbytes.max(64)).next_multiple_of(64);
+            manifest.buffers.push(b);
+        }
 
         let conflict_flag = Arc::new(AtomicBool::new(true));
         let conflict_for_exec = Arc::clone(&conflict_flag);
+        let sideband_calls = Arc::new(AtomicUsize::new(0));
+        let sideband_for_exec = Arc::clone(&sideband_calls);
+        let rank0_store = Arc::new(Mutex::new(HashMap::new()));
+        let rank0_for_exec = Arc::clone(&rank0_store);
         struct ConflictOverlayExec {
             inner: MockOverlayExecutor,
             conflict: Arc<AtomicBool>,
+            sideband_calls: Arc<AtomicUsize>,
         }
         impl super::super::runtime::RuntimeExecutor for ConflictOverlayExec {
             fn manifest(&self) -> &crate::execution::ExecutionManifest {
@@ -13462,6 +13476,20 @@ mod tests {
                 blocks: bool,
             ) -> Result<Option<crate::cache::Fence>> {
                 self.inner.submit_step(g, u, req_empty, blocks)
+            }
+            fn submit_step_with_sideband(
+                &mut self,
+                g: usize,
+                u: &[crate::execution::Upload<'_>],
+                req_empty: bool,
+                blocks: bool,
+                sideband: crate::execution::StepSideband,
+            ) -> Result<Option<crate::cache::Fence>> {
+                if !sideband.persistent_uploads.is_empty() {
+                    self.sideband_calls.fetch_add(1, Ordering::AcqRel);
+                }
+                self.inner
+                    .submit_step_with_sideband(g, u, req_empty, blocks, sideband)
             }
             fn poll(&mut self) -> Result<Option<crate::execution::FrameCompletion>> {
                 self.inner.poll()
@@ -13529,9 +13557,10 @@ mod tests {
                             submitted_frames: Arc::new(AtomicUsize::new(0)),
                             hold_frame: Arc::new(AtomicBool::new(false)),
                             upload_log: Arc::new(Mutex::new(Vec::new())),
-                            rank0_store: Arc::new(Mutex::new(HashMap::new())),
+                            rank0_store: rank0_for_exec,
                         },
                         conflict: conflict_for_exec,
+                        sideband_calls: sideband_for_exec,
                     })
                 },
             )
@@ -13588,6 +13617,98 @@ mod tests {
         })
         .unwrap();
         assert_eq!(manager.geometry.lora.as_ref().unwrap().layer_start, 0);
+
+        // W3A-P1-01: Submitting an `untrusted_spans` request while persistent worker causes
+        // `upload_rank_buffers` to return Conflict MUST keep the runtime healthy: spans upload
+        // inline via `submit_step_with_sideband`, idle clear tolerates Conflict without faulting
+        // the worker, and the deferred clear piggybacks inline on the next step.
+        let make_prompt = |tokens: Vec<u32>, spans: Vec<[u32; 2]>| {
+            let n = tokens.len();
+            super::super::Prompt {
+                tokens,
+                prediction_tokens: Vec::new(),
+                message_boundaries: Vec::new(),
+                data: crate::model::PromptData {
+                    positions: (0..n).map(|i| [i as i64; 3]).collect(),
+                    vision_token_indices: vec![-1; n],
+                    ..Default::default()
+                },
+                conditioned_inputs: Vec::new(),
+                conditioning: Vec::new(),
+                sampling: crate::model::SamplingParameters::default(),
+                core_parameters: config
+                    .contract
+                    .resolve_core_parameters(&CoreParameters::new())
+                    .unwrap(),
+                max_new_tokens: 1,
+                reasoning_cut: None,
+                stop_sequences: Vec::new(),
+                stop_strings: Vec::new(),
+                grammar: None,
+                reasoning_start: None,
+                reasoning_end_markers: Vec::new(),
+                reasoning_close_spelling: false,
+                tml_guard: None,
+                ignore_eos: false,
+                cache_salt: None,
+                cache_write_policy: Default::default(),
+                logprobs: false,
+                logprob_token_ids: Vec::new(),
+                prompt_logprobs: false,
+                prefill_only: false,
+                preserve_message_anchor: false,
+                defer_uneconomical_anchor: false,
+                overlay_digest: crate::cache::OverlayDigest::default(),
+                overlay_lease: None,
+                untrusted_spans: spans,
+                observatory_probe: false,
+                observatory_flags: Default::default(),
+                tap_recorder: None,
+            }
+        };
+        let mut span_gen = runtime
+            .generate(make_prompt(vec![1, 2, 3, 4, 5, 6], vec![[1, 4]]))
+            .unwrap();
+        let mut finished = false;
+        while let Some(ev) = span_gen.events.blocking_recv() {
+            if matches!(ev, super::super::GenerationEvent::Finished { .. }) {
+                finished = true;
+                break;
+            }
+        }
+        assert!(finished, "untrusted_spans request must finish cleanly under persistent worker Conflict");
+        assert!(
+            sideband_calls.load(Ordering::Acquire) >= 1,
+            "untrusted_spans must upload inline via submit_step_with_sideband"
+        );
+        // Idle clear hit Conflict and returned Ok(false), leaving obs_untrusted_active == 1 and
+        // runtime healthy without faulting the worker loop.
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            runtime.healthy(),
+            "idle flush_idle_untrusted_spans hitting Conflict must NOT fault ModelRuntime"
+        );
+        assert_eq!(read_store_i32s(&rank0_store, "obs_untrusted_active"), vec![1]);
+
+        // A follow-up stock request while Conflict is STILL active piggybacks the dirty clear
+        // inline on submit_step_with_sideband, resetting obs_untrusted_active back to 0.
+        let mut stock_gen = runtime
+            .generate(make_prompt(vec![7, 8, 9, 10], Vec::new()))
+            .unwrap();
+        let mut stock_finished = false;
+        while let Some(ev) = stock_gen.events.blocking_recv() {
+            if matches!(ev, super::super::GenerationEvent::Finished { .. }) {
+                stock_finished = true;
+                break;
+            }
+        }
+        assert!(stock_finished);
+        assert!(runtime.healthy());
+        assert_eq!(
+            read_store_i32s(&rank0_store, "obs_untrusted_active"),
+            vec![0],
+            "deferred untrusted clear must piggyback inline on the next step under persistent worker Conflict"
+        );
 
         // Once the persistent worker stops, subsequent uploads succeed on the same healthy runtime.
         conflict_flag.store(false, Ordering::Release);
@@ -14001,8 +14122,69 @@ mod tests {
             assert_eq!(store.get("obs_tap_enable").map(|b| &b[..4]), Some(&1i32.to_le_bytes()[..]));
         }
 
-        // 4. Drop tap_sub so next wake only performs overlay replay, sleep again, inject failure on
-        //    overlay replay -> wake returns 409 AND admission stays paused until retry succeeds!
+        // 4a. W3A-P2-01: Keep `tap_sub` ACTIVE across sleep -> wake failure so `fail_next_upload`
+        //     triggers inside `Worker::handle_wake`'s `obs_tap_enable` upload AFTER GPU wake!
+        //     `wake_restore_pending` must already be true (set before `runtime.wake_up()`),
+        //     keeping HTTP admission paused, and retrying `/v1/wake_up` while already awake must
+        //     restore BOTH `obs_tap_enable` (via `handle_wake`'s retry branch) AND all overlays!
+        let (st, body) = tokio::task::spawn_blocking(move || {
+            http_request_raw(
+                addr,
+                "POST",
+                "/v1/sleep",
+                Some("application/json"),
+                br#"{"level":2}"#,
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "{body}");
+
+        fail_next_upload.store(true, Ordering::Release);
+        let (st, body) = tokio::task::spawn_blocking(move || {
+            http_request_raw(addr, "POST", "/v1/wake_up", Some("application/json"), b"{}")
+        })
+        .await
+        .unwrap();
+        assert_eq!(st, 409, "failed obs_tap_enable upload must fail wake_up: {body}");
+        assert!(
+            !*state.accepting.lock().unwrap(),
+            "failed tap-enable wake upload must keep HTTP admission paused"
+        );
+        assert!(
+            overlays.is_wake_restore_pending(),
+            "wake_restore_pending must stay true when handle_wake fails after GPU wake"
+        );
+        assert!(
+            !rank0_store.lock().unwrap().contains_key("obs_tap_enable"),
+            "obs_tap_enable upload failed so device buffer must still be cleared"
+        );
+
+        // Retrying wake_up while GPU is already awake enters handle_wake's retry branch,
+        // restores obs_tap_enable, replays all overlays, clears pending flag, and reopens admission.
+        let (st, body) = tokio::task::spawn_blocking(move || {
+            http_request_raw(addr, "POST", "/v1/wake_up", Some("application/json"), b"{}")
+        })
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "retry wake_up after tap failure must succeed: {body}");
+        assert!(*state.accepting.lock().unwrap());
+        assert!(!overlays.is_wake_restore_pending());
+        {
+            let store = rank0_store.lock().unwrap();
+            assert_eq!(
+                store.get("obs_tap_enable").map(|b| &b[..4]),
+                Some(&1i32.to_le_bytes()[..]),
+                "retry branch of handle_wake must re-upload obs_tap_enable = 1"
+            );
+            assert_eq!(
+                store.get("lora_global_active").map(|b| &b[..4]),
+                Some(&1i32.to_le_bytes()[..])
+            );
+        }
+
+        // 4b. Drop tap_sub so next wake only performs overlay replay, sleep again, inject failure on
+        //     overlay replay -> wake returns 409 AND admission stays paused until retry succeeds!
         drop(tap_sub);
         let (st, body) = tokio::task::spawn_blocking(move || {
             http_request_raw(
@@ -14137,6 +14319,41 @@ mod tests {
             matches!(err, Error::Admission(AdmissionError::Invalid(_))),
             "symlink open must fail closed with AdmissionError::Invalid (ELOOP), got {err:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `W3A-NIT-01`: Unix `read_bounded_file` opens with `O_NONBLOCK` so pointing it at a
+    /// named FIFO with no writer fails closed immediately without blocking the HTTP thread.
+    #[cfg(unix)]
+    #[test]
+    fn read_bounded_file_rejects_fifo_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "flare-read-bounded-fifo-{}-{}",
+            std::process::id(),
+            super::super::run_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("trap.fifo");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path with mode 0o600.
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+        let started = Instant::now();
+        let err = read_bounded_file(&fifo, 64, "fifo path").unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "read_bounded_file blocked on FIFO open"
+        );
+        assert!(
+            matches!(err, Error::Admission(AdmissionError::Invalid(_))),
+            "FIFO must fail closed with AdmissionError::Invalid (not a regular file), got {err:?}"
+        );
+        assert!(err.to_string().contains("not a regular file"), "{err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

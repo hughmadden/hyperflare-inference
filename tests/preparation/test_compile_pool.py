@@ -2119,3 +2119,65 @@ def test_prepare_ranks_uses_disjoint_compile_gpus_and_lends_when_helpers_fewer_t
     assert results_empty[1]["pools"][0][1] == "8,9"
 
 
+def test_shutdown_compile_pool_verifies_root_starttime_before_terminating(monkeypatch):
+    import threading
+    from ignition.preparation import compile_pool
+
+    killed: list[tuple[int, int]] = []
+    terminated = False
+    hard_killed = False
+    shutdown_started = threading.Event()
+    release_shutdown = threading.Event()
+
+    class _FakeProcess:
+        pid = 424242
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            nonlocal terminated
+            terminated = True
+
+        def kill(self):
+            nonlocal hard_killed
+            hard_killed = True
+
+    class _FakePool:
+        process = _FakeProcess()
+        pending_futures = {1: object()}
+
+        def shutdown(self):
+            shutdown_started.set()
+            release_shutdown.wait(timeout=2.0)
+
+    starttime_calls = {"count": 0}
+
+    def _fake_starttime(pid: int) -> bytes | None:
+        assert pid == 424242
+        starttime_calls["count"] += 1
+        # Snapshot before watchdog.start() returns b"1000"; watchdog recheck sees recycled PID b"9999".
+        return b"1000" if starttime_calls["count"] == 1 else b"9999"
+
+    monkeypatch.setattr(compile_pool, "_proc_starttime", _fake_starttime)
+    monkeypatch.setattr(compile_pool, "_descendant_pids", lambda _pid: [(555555, b"2000")])
+    monkeypatch.setattr(compile_pool.os, "kill", lambda pid, sig: killed.append((pid, sig)))
+
+    def _release_later():
+        assert shutdown_started.wait(timeout=2.0)
+        # Wait past the 0.5s watchdog grace window so _terminate_if_stalled executes.
+        threading.Event().wait(0.75)
+        release_shutdown.set()
+
+    releaser = threading.Thread(target=_release_later, daemon=True)
+    releaser.start()
+    compile_pool._shutdown_compile_pool(_FakePool())
+    releaser.join(timeout=2.0)
+
+    assert starttime_calls["count"] >= 2, "watchdog must snapshot and re-verify root process starttime"
+    assert killed == [], f"recycled root PID must not signal descendants: {killed}"
+    assert not terminated, "recycled root PID must not call process.terminate()"
+    assert not hard_killed, "recycled root PID must not call process.kill()"
+
+
+

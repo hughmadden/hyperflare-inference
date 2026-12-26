@@ -2147,11 +2147,27 @@ impl Drop for RestoreAdmissionOnDrop {
 async fn execute_wake_locked(
     state: &Arc<HttpState>,
 ) -> std::result::Result<WakeReport, (StatusCode, String)> {
+    let had_pending_overlays = {
+        let _overlay_guard = state.overlays.mutation_lock().lock().await;
+        let non_empty = !state.overlays.wake_restore_uploads().is_empty();
+        if non_empty {
+            state.overlays.set_wake_restore_pending(true);
+        }
+        non_empty
+    };
     let runtime = state.runtime.clone();
     let report = match tokio::task::spawn_blocking(move || runtime.wake_up()).await {
         Ok(Ok(report)) => report,
-        Ok(Err(err)) => return Err((status(&err), err.to_string())),
+        Ok(Err(err)) => {
+            if had_pending_overlays && state.runtime.sleep_or_transitioning() {
+                state.overlays.set_wake_restore_pending(false);
+            }
+            return Err((status(&err), err.to_string()));
+        }
         Err(_) => {
+            if had_pending_overlays && state.runtime.sleep_or_transitioning() {
+                state.overlays.set_wake_restore_pending(false);
+            }
             return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "wake task panicked before completion".to_owned(),
@@ -2160,9 +2176,11 @@ async fn execute_wake_locked(
     };
     let _overlay_guard = state.overlays.mutation_lock().lock().await;
     let restore_uploads = state.overlays.wake_restore_uploads();
-    if !restore_uploads.is_empty()
-        && let Ok(text_runtime) = state.overlay_runtime()
-    {
+    if !restore_uploads.is_empty() {
+        let text_runtime = match state.overlay_runtime() {
+            Ok(rt) => rt,
+            Err(err) => return Err((status(&err), err.to_string())),
+        };
         state.overlays.set_wake_restore_pending(true);
         let rt = Arc::clone(text_runtime);
         match tokio::task::spawn_blocking(move || rt.upload_rank_buffers(restore_uploads)).await {

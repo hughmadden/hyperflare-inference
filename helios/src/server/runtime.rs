@@ -6087,9 +6087,35 @@ impl<'a> Worker<'a> {
         })
     }
 
+    fn restore_tap_enable_if_active<E: RuntimeExecutor>(&self, executor: &mut E) -> Result<()> {
+        if self.tap_geometry.is_some()
+            && self.tap_hub.is_active()
+            && executor
+                .manifest()
+                .buffers
+                .iter()
+                .any(|b| b.name == "obs_tap_enable")
+        {
+            let world_size = executor.world_size().max(1);
+            let value = 1i32.to_le_bytes().to_vec();
+            let per_rank: Vec<Vec<crate::execution::OwnedUpload>> = (0..world_size)
+                .map(|_| {
+                    vec![crate::execution::OwnedUpload {
+                        buffer: "obs_tap_enable".to_owned(),
+                        offset: 0,
+                        bytes: value.clone(),
+                    }]
+                })
+                .collect();
+            executor.upload_rank_buffers(per_rank)?;
+        }
+        Ok(())
+    }
+
     fn handle_wake<E: RuntimeExecutor>(&mut self, executor: &mut E) -> Result<WakeReport> {
         let Some(current_level) = self.sleeping_level() else {
             self.draining_for_sleep = false;
+            self.restore_tap_enable_if_active(executor)?;
             return Ok(WakeReport { restored_bytes: 0 });
         };
         let controller = self
@@ -6145,27 +6171,7 @@ impl<'a> Worker<'a> {
         self.set_sleep_status(crate::execution::SleepStatus::default());
         self.untrusted_slot_active.fill(false);
         self.untrusted_global_active = false;
-        if self.tap_geometry.is_some()
-            && self.tap_hub.is_active()
-            && executor
-                .manifest()
-                .buffers
-                .iter()
-                .any(|b| b.name == "obs_tap_enable")
-        {
-            let world_size = executor.world_size().max(1);
-            let value = 1i32.to_le_bytes().to_vec();
-            let per_rank: Vec<Vec<crate::execution::OwnedUpload>> = (0..world_size)
-                .map(|_| {
-                    vec![crate::execution::OwnedUpload {
-                        buffer: "obs_tap_enable".to_owned(),
-                        offset: 0,
-                        bytes: value.clone(),
-                    }]
-                })
-                .collect();
-            executor.upload_rank_buffers(per_rank)?;
-        }
+        self.restore_tap_enable_if_active(executor)?;
         Ok(WakeReport { restored_bytes })
     }
 
@@ -7159,7 +7165,15 @@ impl<'a> Worker<'a> {
         if !base_uploads.is_empty() {
             let world = executor.world_size().max(1);
             let per_rank = (0..world).map(|_| base_uploads.clone()).collect();
-            executor.upload_rank_buffers(per_rank)?;
+            match executor.upload_rank_buffers(per_rank) {
+                Ok(()) => {}
+                Err(Error::Admission(AdmissionError::Conflict(_))) => {
+                    // Persistent worker rejects out-of-band cuMemcpyHtoD; leave spans dirty so
+                    // they piggyback inline on the next `submit_step_with_sideband` instead.
+                    return Ok(false);
+                }
+                Err(err) => return Err(err),
+            }
         }
         let progressed = !base_uploads.is_empty() || !transitions.is_empty();
         self.commit_untrusted_upload_transitions(&transitions, next_global, deferred);

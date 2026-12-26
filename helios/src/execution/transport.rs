@@ -40,6 +40,22 @@ fn has_active_persistent_worker(manifest: &ExecutionManifest) -> bool {
     })
 }
 
+fn persistent_worker_sideband_staging_bytes(manifest: &ExecutionManifest) -> usize {
+    if manifest.persistent_workers.is_empty() {
+        return 0;
+    }
+    manifest
+        .buffers
+        .iter()
+        .filter(|b| {
+            matches!(
+                b.name.as_str(),
+                "obs_untrusted_active" | "obs_untrusted_span_counts" | "obs_untrusted_spans"
+            )
+        })
+        .fold(0usize, |acc, b| acc.saturating_add(b.nbytes))
+}
+
 /// Reusable grow-only pinned host staging slot owned by a [`Frame`] for stream-ordered
 /// persistent sideband uploads (`obs_untrusted_*`).
 ///
@@ -1983,6 +1999,7 @@ impl GraphExecutor {
         let serialize_offload_frames = wddm_policy.serialize_offload_frames;
         let records = manifest.buffer("completion_records")?;
         let record_bytes = manifest.completion_bytes();
+        let sideband_prealloc_bytes = persistent_worker_sideband_staging_bytes(&manifest);
         let mut frame_index = 0;
         let mut frame = || -> Result<Frame> {
             let index = frame_index;
@@ -1994,10 +2011,17 @@ impl GraphExecutor {
             } else {
                 (model.host_buffer(manifest.input_frame_bytes)?, 0)
             };
+            let sideband_staging = if sideband_prealloc_bytes > 0 {
+                GrowOnlyStaging {
+                    buffer: Some(model.host_buffer(sideband_prealloc_bytes)?),
+                }
+            } else {
+                GrowOnlyStaging::default()
+            };
             Ok(Frame {
                 input,
                 mapped_input,
-                sideband_staging: GrowOnlyStaging::default(),
+                sideband_staging,
                 output: if queued_sm_uploads || defer_readback {
                     Readback::new(&model, records.address + index * record_bytes, record_bytes)?
                 } else {
@@ -6686,5 +6710,69 @@ mod confidence_tests {
                 .is_some()
         );
         assert_eq!(alloc_calls.get(), 2);
+    }
+
+    #[test]
+    fn persistent_worker_sideband_staging_prealloc_sizes_to_obs_untrusted_buffers() {
+        let mut m = crate::execution::tests::manifest();
+        m.buffers.push(crate::execution::BufferDescriptor {
+            name: "obs_untrusted_active".into(),
+            address: 0x10_0000,
+            dtype: crate::execution::Dtype::Int32,
+            shape: vec![1],
+            strides: vec![1],
+            nbytes: 4,
+        });
+        m.buffers.push(crate::execution::BufferDescriptor {
+            name: "obs_untrusted_span_counts".into(),
+            address: 0x10_1000,
+            dtype: crate::execution::Dtype::Int32,
+            shape: vec![8],
+            strides: vec![1],
+            nbytes: 32,
+        });
+        m.buffers.push(crate::execution::BufferDescriptor {
+            name: "obs_untrusted_spans".into(),
+            address: 0x10_2000,
+            dtype: crate::execution::Dtype::Int32,
+            shape: vec![8, 64, 2],
+            strides: vec![128, 2, 1],
+            nbytes: 4096,
+        });
+        assert_eq!(
+            persistent_worker_sideband_staging_bytes(&m),
+            0,
+            "without persistent workers, sideband staging stays lazy (0 B prealloc)"
+        );
+
+        m.persistent_workers
+            .push(crate::execution::PersistentWorkerDescriptor {
+                worker_sm_count: 1,
+                graph: "worker0".into(),
+                handle: 1,
+                stop_flag_allocation: "stop_flag".into(),
+                stop_flag_offset: 0,
+                stop_flag_address: 0x20_0000,
+                metrics_allocation: None,
+                metrics_offset: 0,
+                metrics_address: 0,
+                metrics_count: 0,
+                control: None,
+            });
+        let prealloc = persistent_worker_sideband_staging_bytes(&m);
+        assert_eq!(prealloc, 4 + 32 + 4096);
+
+        let mut staging = GrowOnlyStaging {
+            buffer: Some(vec![0u8; prealloc]),
+        };
+        let alloc_calls = std::cell::Cell::new(0usize);
+        let slot = staging
+            .ensure_capacity(prealloc, true, Vec::len, |n| {
+                alloc_calls.set(alloc_calls.get() + 1);
+                Ok(vec![0u8; n])
+            })
+            .expect("preallocated staging must satisfy full obs_untrusted_* upload while persistent worker is active");
+        assert_eq!(slot.unwrap().len(), prealloc);
+        assert_eq!(alloc_calls.get(), 0);
     }
 }

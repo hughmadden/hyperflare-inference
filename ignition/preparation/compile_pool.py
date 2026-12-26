@@ -1148,7 +1148,8 @@ def _compile_forward(
 
 def _proc_starttime(pid: int) -> bytes | None:
     try:
-        stat = open(f"/proc/{pid}/stat", "rb").read()
+        with open(f"/proc/{pid}/stat", "rb") as stat_file:
+            stat = stat_file.read()
     except OSError:
         return None
     rparen = stat.rfind(b")")
@@ -1172,7 +1173,8 @@ def _descendant_pids(root_pid: int) -> list[tuple[int, bytes]]:
             continue
         pid = int(entry)
         try:
-            stat = open(f"/proc/{pid}/stat", "rb").read()
+            with open(f"/proc/{pid}/stat", "rb") as stat_file:
+                stat = stat_file.read()
         except OSError:
             continue
         rparen = stat.rfind(b")")
@@ -1229,9 +1231,17 @@ def _shutdown_compile_pool(pool) -> None:
     # window, then terminate the supervisor and its worker descendants so peer-failure aborts
     # complete promptly without leaving orphaned compile workers.
     done = threading.Event()
+    root_starttime = _proc_starttime(process.pid)
+
+    def _root_matches() -> bool:
+        if process.poll() is not None:
+            return False
+        if root_starttime is not None and _proc_starttime(process.pid) != root_starttime:
+            return False
+        return True
 
     def _terminate_if_stalled() -> None:
-        if done.wait(timeout=0.5) or process.poll() is not None:
+        if done.wait(timeout=0.5) or not _root_matches():
             return
         descendants = _descendant_pids(process.pid)
         for pid, starttime in reversed(descendants):
@@ -1240,11 +1250,13 @@ def _shutdown_compile_pool(pool) -> None:
                     os.kill(pid, signal.SIGTERM)
                 except OSError:
                     pass
+        if not _root_matches():
+            return
         try:
             process.terminate()
         except OSError:
             pass
-        if done.wait(timeout=0.5) or process.poll() is not None:
+        if done.wait(timeout=0.5) or not _root_matches():
             return
         kill_sig = getattr(signal, "SIGKILL", signal.SIGTERM)
         for pid, starttime in reversed(descendants):
@@ -1253,6 +1265,8 @@ def _shutdown_compile_pool(pool) -> None:
                     os.kill(pid, kill_sig)
                 except OSError:
                     pass
+        if not _root_matches():
+            return
         try:
             process.kill()
         except OSError:
