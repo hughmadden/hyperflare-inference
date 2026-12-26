@@ -60,6 +60,7 @@ mod gpu_codec;
 pub(crate) use codec::SharedGpuCodecs;
 #[cfg(test)]
 mod test_backing;
+#[cfg(any(feature = "runtime-core", test))]
 pub(crate) use gpu_codec::GpuRankCodec;
 use crate::cuda::{Event, Stream};
 

@@ -133,6 +133,7 @@ impl StartupObservation {
     /// The final snapshots of the phases that completed, in completion order.
     /// A phase dropped without finishing is absent; `snapshot` shows it as a
     /// failure.
+    #[cfg(any(feature = "runtime-core", test))]
     pub(crate) fn completed_phases(&self) -> Vec<StartupSnapshot> {
         self.completed.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -212,6 +213,7 @@ impl StartupProgress {
     }
 
     /// Replay phases completed in a background overlapped worker onto this progress sink.
+    #[cfg(any(feature = "runtime-core", test))]
     pub(crate) fn replay_completed(&self, snapshots: &[StartupSnapshot]) {
         for snapshot in snapshots {
             let state = State {
@@ -241,6 +243,7 @@ impl StartupProgress {
     }
 
     /// Replay a failed phase from a background overlapped worker onto this progress sink.
+    #[cfg(any(feature = "runtime-core", test))]
     pub(crate) fn replay_failed(&self, snapshot: &StartupSnapshot) {
         let state = State {
             stage: snapshot.stage,
@@ -463,6 +466,7 @@ impl Phase {
         self.publish(StartupStatus::Running);
     }
 
+    #[cfg(any(feature = "runtime-core", test))]
     pub(crate) fn completed(&self) -> u64 {
         self.state.lock().unwrap().completed
     }

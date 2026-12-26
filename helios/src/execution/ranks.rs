@@ -7,10 +7,10 @@
 //! Direct scheduler execution on one CUDA rank or a coordinated rank group.
 
 #[cfg(feature = "server")]
-use super::OwnedUpload;
+use super::{OwnedUpload, SleepLevel, SleepOutcome, WakeOutcome};
 use super::{
-    ExecutionManifest, FrameCompletion, GraphExecutor, RankStream, SleepLevel,
-    SleepOutcome, StepSideband, TensorParallelExecutor, Upload, WakeOutcome,
+    ExecutionManifest, FrameCompletion, GraphExecutor, RankStream, StepSideband,
+    TensorParallelExecutor, Upload,
 };
 use crate::{Result, Shutdown, cache::Fence, offload::PeerGraphLeases};
 
@@ -167,6 +167,7 @@ impl RankExecutorInner {
         }
     }
 
+    #[cfg(feature = "server")]
     fn synchronize_idle(&self) -> Result<()> {
         match self {
             Self::Local(executor) => executor.synchronize_idle(),
@@ -226,6 +227,7 @@ impl RankExecutorInner {
         }
     }
 
+    #[cfg(feature = "server")]
     fn validate_peers_sleep(&mut self, level: SleepLevel) -> Result<()> {
         match self {
             Self::Local(_) | Self::Threaded(_) => Ok(()),
@@ -233,6 +235,7 @@ impl RankExecutorInner {
         }
     }
 
+    #[cfg(feature = "server")]
     fn sleep_peers(
         &mut self,
         level: SleepLevel,
@@ -244,6 +247,7 @@ impl RankExecutorInner {
         }
     }
 
+    #[cfg(feature = "server")]
     fn downgrade_peers(
         &mut self,
         timeout: std::time::Duration,
@@ -254,6 +258,7 @@ impl RankExecutorInner {
         }
     }
 
+    #[cfg(feature = "server")]
     fn wake_peers(
         &mut self,
         current_level: SleepLevel,
@@ -270,6 +275,7 @@ impl RankExecutorInner {
         matches!(self, Self::Parallel(_)) && self.manifest().async_transfers.is_some()
     }
 
+    #[cfg(feature = "server")]
     fn replay_wake_tuning(&mut self, timeout: std::time::Duration) -> Result<()> {
         match self {
             Self::Local(_) | Self::Threaded(_) => Ok(()),

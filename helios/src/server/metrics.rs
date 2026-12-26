@@ -1812,13 +1812,13 @@ impl Metrics {
         }
         let _ = writeln!(
             text,
-            "flare_admission_gpu_prefix_tokens_count {}",
-            self.admission_gpu_prefix_samples.load(Ordering::Relaxed)
+            "flare_admission_gpu_prefix_tokens_sum {}",
+            self.admission_gpu_prefix_tokens.load(Ordering::Relaxed)
         );
         let _ = writeln!(
             text,
-            "flare_admission_gpu_prefix_tokens_sum {}",
-            self.admission_gpu_prefix_tokens.load(Ordering::Relaxed)
+            "flare_admission_gpu_prefix_tokens_count {}",
+            self.admission_gpu_prefix_samples.load(Ordering::Relaxed)
         );
         for (name, help, value) in [
             (

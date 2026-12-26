@@ -22,7 +22,9 @@ DEFAULT_PATH = Path("~/.config/flare/config.toml")
 
 _SECTIONS = {
     "publishing": {"signing_key": str, "namespace": str, "official_source": str},
-    "server": {"host": str, "port": int, "api_key": str, "api_key_file": str, "allowed_origins": list, "advertise": bool,
+    "server": {"host": str, "port": int, "api_key": str, "api_key_file": str, "allowed_origins": list,
+               "admin_api_key": str, "admin_api_key_file": str, "owner_header": str,
+               "enable_grpc_continuations": bool, "advertise": bool,
                "scheduler_policy": str, "thinking_token_budget": int,
                "scheduler_checkpoint_extra_work_fraction": (int, float),
                "sleep_on_idle": str, "sleep_on_idle_level": str, "wake_on_request": bool},
@@ -47,6 +49,9 @@ _MODEL_KEYS = {"max_concurrency": int, "served_model_name": str, "embedding_tabl
 _BUILT_IN = {
     "server.host": "127.0.0.1", "server.port": 8000, "server.api_key": "", "server.api_key_file": "",
     "server.allowed_origins": (),
+    "server.admin_api_key": "", "server.admin_api_key_file": "",
+    "server.owner_header": "",
+    "server.enable_grpc_continuations": False,
     "server.advertise": True,
     "server.scheduler_policy": "balanced",
     "server.thinking_token_budget": None,
@@ -294,6 +299,10 @@ class Configuration:
         if isinstance(server_tbl, dict):
             if str(server_tbl.get("api_key", "")).strip() and str(server_tbl.get("api_key_file", "")).strip():
                 raise UsageError(f"{resolved}: api_key and api_key_file in [server] are mutually exclusive")
+            if str(server_tbl.get("admin_api_key", "")).strip() and str(server_tbl.get("admin_api_key_file", "")).strip():
+                raise UsageError(
+                    f"{resolved}: admin_api_key and admin_api_key_file in [server] are mutually exclusive"
+                )
         memory_tbl = values.get("memory", {})
         if isinstance(memory_tbl, dict):
             if str(memory_tbl.get("reserve", "")).strip() and str(memory_tbl.get("limit", "")).strip():

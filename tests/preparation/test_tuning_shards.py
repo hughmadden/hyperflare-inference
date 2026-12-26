@@ -211,6 +211,9 @@ def test_sharded_multihost_tune_shares_cache_and_reconciles_divergent_selections
         def agree_selections(self, selections):
             events.append(("agree_selections", [item["config"] for item in selections]))
 
+        def tuning_cancelled(self, local):
+            return bool(local)
+
     monkeypatch.setattr(dist, "get_rank", lambda: 1)
     monkeypatch.setattr(
         torch.cuda,
@@ -223,7 +226,13 @@ def test_sharded_multihost_tune_shares_cache_and_reconciles_divergent_selections
     monkeypatch.setattr("ignition.preparation.tuning.release_unused", lambda: None)
     monkeypatch.setattr("ignition.preparation.tuning.tuning_limits", lambda *a, **kw: (1, 1 << 20))
 
+    import threading
+
     session = object.__new__(RecordedPreparationSession)
+    session._thread = threading.get_ident()
+    session._job = None
+    session.session_id = 0
+    session._deferred_results = []
     session._require_collecting = lambda: None
     session._recorded_requests = {req.name: req}
     session.is_cancelled = lambda: False

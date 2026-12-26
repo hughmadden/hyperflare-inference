@@ -1322,6 +1322,7 @@ impl RequestScheduler {
         retained
     }
 
+    #[cfg(any(feature = "server", test))]
     pub(crate) fn policy(&self) -> &PolicyConfig {
         &self.policy
     }

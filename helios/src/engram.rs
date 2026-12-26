@@ -29,9 +29,9 @@ use crate::{
 };
 #[cfg(unix)]
 pub use prepared::{PlaneSource, PreparedTables, SourceSegment, TableSource};
-pub(crate) use reader::{
-    preferred_load_error, LoaderBudget, MAX_LOAD_READERS, Plane, PlaneSegment, Planes,
-};
+pub(crate) use reader::{Plane, Planes};
+#[cfg(feature = "runtime-core")]
+pub(crate) use reader::{LoaderBudget, MAX_LOAD_READERS, PlaneSegment, preferred_load_error};
 pub use reader::default_gather_threads;
 #[cfg(feature = "server")]
 use std::fmt::Write;

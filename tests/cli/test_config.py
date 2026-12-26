@@ -358,6 +358,10 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("server", "api_key"): '"secret"',
         ("server", "api_key_file"): '"/tmp/flare-api.key"',
         ("server", "allowed_origins"): '["http://localhost:3000", "http://open_webui:3000", "https://ui.example"]',
+        ("server", "admin_api_key"): '"admin-secret"',
+        ("server", "admin_api_key_file"): '"/tmp/flare-admin-api.key"',
+        ("server", "owner_header"): '"X-Flare-Owner"',
+        ("server", "enable_grpc_continuations"): "false",
         ("server", "advertise"): "false",
         ("server", "thinking_token_budget"): "1024",
         ("server", "scheduler_policy"): '"throughput"',
@@ -404,7 +408,7 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         f"missing={sorted(rust_pairs - set(sample_values))}, extra={sorted(set(sample_values) - rust_pairs)}"
     )
 
-    exclusive_overlay = {("server", "api_key_file"), ("memory", "limit")}
+    exclusive_overlay = {("server", "api_key_file"), ("server", "admin_api_key_file"), ("memory", "limit")}
     lines: list[str] = []
     for section, fields in rust_sections.items():
         header = '[models."demo"]' if section == "models" else f"[{section}]"
@@ -420,6 +424,9 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
     assert loaded.get("memory.kv_cache_extend") == Setting("auto", "[memory]")
     assert loaded.get("memory.kv_cache_limit") == Setting("auto", "[memory]")
     assert loaded.get("server.scheduler_policy") == Setting("throughput", "[server]")
+    assert loaded.get("server.admin_api_key") == Setting("admin-secret", "[server]")
+    assert loaded.get("server.owner_header") == Setting("X-Flare-Owner", "[server]")
+    assert loaded.get("server.enable_grpc_continuations") == Setting(False, "[server]")
     assert loaded.get("defaults.embedding_table_storage") == Setting("auto", "[defaults]")
     assert loaded.get("prefix_cache.pool") == Setting("tls:127.0.0.1:9443", "[prefix_cache]")
     assert loaded.get("prefix_cache.pool_ca") == Setting("/tmp/ca.pem", "[prefix_cache]")
@@ -429,9 +436,10 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
 
     overlay = load(
         tmp_path,
-        '[server]\napi_key_file = "/tmp/flare-api.key"\n[memory]\nlimit = "48G"\n',
+        '[server]\napi_key_file = "/tmp/flare-api.key"\nadmin_api_key_file = "/tmp/flare-admin-api.key"\n[memory]\nlimit = "48G"\n',
     )
     assert overlay.get("server.api_key_file") == Setting("/tmp/flare-api.key", "[server]")
+    assert overlay.get("server.admin_api_key_file") == Setting("/tmp/flare-admin-api.key", "[server]")
     assert overlay.get("memory.limit") == Setting("48G", "[memory]")
 
     greedy = load(tmp_path, '[memory]\nlimit = "greedy"\n')
@@ -445,6 +453,8 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
 
     with pytest.raises(UsageError, match="api_key and api_key_file"):
         load(tmp_path, '[server]\napi_key = "a"\napi_key_file = "/tmp/b"\n')
+    with pytest.raises(UsageError, match="admin_api_key and admin_api_key_file"):
+        load(tmp_path, '[server]\nadmin_api_key = "a"\nadmin_api_key_file = "/tmp/b"\n')
     for bad_origin in ('["*"]', '["null"]', '["http://localhost:3000/path"]', '["http://[fe80::1%eth0]:8000"]', '[123]'):
         with pytest.raises(UsageError, match="allowed_origins"):
             load(tmp_path, f'[server]\nallowed_origins = {bad_origin}\n')

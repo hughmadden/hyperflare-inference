@@ -343,6 +343,7 @@ fn accept_impl(
                     let tx = tx.clone();
                     let worker_token = owned_token;
                     std::thread::spawn(move || {
+                        #[cfg(feature = "runtime-core")]
                         let mut tcp = tcp;
                         if let Err(e) = tcp
                             .set_nonblocking(false)
@@ -490,7 +491,9 @@ fn knock_impl(
         let attempt = targets
             .iter()
             .find_map(|target| TcpStream::connect_timeout(target, connect_wait).ok());
-        if let Some(mut tcp) = attempt {
+        if let Some(tcp) = attempt {
+            #[cfg(feature = "runtime-core")]
+            let mut tcp = tcp;
             if tcp.set_nodelay(true).is_err() {
                 std::thread::sleep(Duration::from_millis(100).min(remaining));
                 continue;

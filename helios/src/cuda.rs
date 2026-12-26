@@ -1724,6 +1724,7 @@ impl DeviceBuffer {
 
     /// Re-allocate a previously released device buffer on its original CUDA context.
     /// Returns the newly allocated byte count (0 if already allocated).
+    #[cfg(any(feature = "runtime-core", test))]
     pub(crate) fn reallocate(&mut self) -> Result<u64> {
         if self.ptr != 0 || self.bytes == 0 {
             return Ok(0);
@@ -1741,6 +1742,7 @@ impl DeviceBuffer {
     }
 
     /// Synchronously copy `src` into this device buffer on its owning CUDA context.
+    #[cfg(any(feature = "runtime-core", test))]
     pub(crate) fn upload_from_host(&self, src: &[u8]) -> Result<()> {
         if src.is_empty() {
             return Ok(());

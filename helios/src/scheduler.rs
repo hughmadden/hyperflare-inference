@@ -880,6 +880,7 @@ impl Slot {
 /// `admit_planned`.
 /// Active in-flight request currently prefilling a shared prefix boundary that
 /// a newly arriving follower can wait for and attach to zero-copy.
+#[cfg(any(feature = "server", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PrefixLeader {
     pub handle: RequestHandle,
@@ -3611,6 +3612,7 @@ impl RequestScheduler {
             || self.cache.has_pins()
     }
     /// Whether an inbound restore ticket for `key` is already in flight.
+    #[cfg(any(feature = "server", test))]
     pub(crate) fn has_inbound_ticket(&self, key: &PrefixKey) -> bool {
         self.tickets.contains_key(key)
     }
@@ -4393,6 +4395,7 @@ impl RequestScheduler {
         Ok(())
     }
 
+    #[cfg(any(feature = "server", test))]
     fn is_leader_phase(phase: RequestPhase) -> bool {
         matches!(
             phase,
@@ -4405,18 +4408,21 @@ impl RequestScheduler {
         )
     }
 
+    #[cfg(any(feature = "server", test))]
     fn leader_base_eligible(req: &LiveRequest) -> bool {
         Self::is_leader_phase(req.phase)
             && !req.prompt_logprobs
             && req.conditioned_windows.len() <= 1
     }
 
+    #[cfg(any(feature = "server", test))]
     fn snapshot_boundary_capture(req: &LiveRequest) -> Option<BoundaryCapture> {
         req.boundary_capture.filter(|capture| {
             matches!(capture.kind, BoundaryKind::Prompt | BoundaryKind::Message)
         })
     }
 
+    #[cfg(any(feature = "server", test))]
     fn leader_eligible(req: &LiveRequest) -> bool {
         if !Self::leader_base_eligible(req) {
             return false;
@@ -4427,6 +4433,7 @@ impl RequestScheduler {
         true
     }
 
+    #[cfg(any(feature = "server", test))]
     fn leader_plans_depth(&self, req: &LiveRequest, depth: u64) -> bool {
         if !Self::leader_base_eligible(req) {
             return false;
@@ -4464,6 +4471,7 @@ impl RequestScheduler {
 
     /// Cheap O(slots) gate: true when at least one active request is in a prefill,
     /// vision, or boundary-snapshot phase that could publish a shared prefix checkpoint.
+    #[cfg(any(feature = "server", test))]
     pub(crate) fn has_inflight_prefill_leader(&self) -> bool {
         self.limits.snapshots > 0
             && self
@@ -4475,6 +4483,7 @@ impl RequestScheduler {
     /// Finds an active in-flight prefill leader that is actually planned or armed
     /// to publish a shared prefix checkpoint strictly deeper than
     /// `plan.resident_tokens()` by at least one full KV page.
+    #[cfg(any(feature = "server", test))]
     pub(crate) fn inflight_prefix_leader(&self, plan: &AdmissionPlan) -> Option<PrefixLeader> {
         if self.limits.snapshots == 0 {
             return None;
@@ -4552,6 +4561,7 @@ impl RequestScheduler {
     /// True while `leader.handle` is still actively prefilling, encoding vision, or
     /// capturing the boundary snapshot toward `leader.matched_tokens` and the GPU
     /// prefix cache does not yet hold a ready checkpoint for `leader.key`.
+    #[cfg(any(feature = "server", test))]
     pub(crate) fn is_prefix_leader_active(&self, leader: PrefixLeader) -> bool {
         let Ok(req) = self.request(leader.handle) else {
             return false;
@@ -5094,6 +5104,7 @@ impl RequestScheduler {
         }
     }
 
+    #[cfg(any(feature = "server", test))]
     pub(crate) fn submitted_reoffer(&mut self, id: CheckpointId, retry: bool) -> bool {
         if retry {
             self.pending_reoffers.contains(&id)
@@ -5155,10 +5166,12 @@ impl RequestScheduler {
         self.cache.clear_host_restore_hints();
     }
 
+    #[cfg(any(feature = "server", test))]
     pub(crate) fn has_pinned_checkpoints(&self) -> bool {
         self.cache.has_pins()
     }
 
+    #[cfg(any(feature = "server", test))]
     pub(crate) fn has_pinned_eviction_pressure(&self) -> bool {
         self.cache.has_pins() && (self.pinned_eviction_pressure || self.has_starved_request())
     }

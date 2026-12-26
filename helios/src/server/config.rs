@@ -121,6 +121,7 @@ fn load_frontend_inner(
 }
 
 /// Pre-load the tokenizer and chat template from prepared server config on a background CPU thread.
+#[cfg(any(feature = "runtime-core", test))]
 pub(crate) fn preload_frontend(server_config: &Value) -> Result<PreloadedFrontend> {
     let object = server_config
         .as_object()

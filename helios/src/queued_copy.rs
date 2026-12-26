@@ -7,9 +7,12 @@ use crate::Result;
 use crate::cuda::Stream;
 use std::ffi::c_void;
 
+#[cfg(any(feature = "runtime-core", test))]
 pub(crate) const MODULE_NAME: &str = "queued_upload";
+#[cfg(any(feature = "runtime-core", test))]
 pub(crate) const LEGACY_SM89_MODULE_NAME: &str = "queued_upload_sm89";
 
+#[cfg(any(feature = "runtime-core", test))]
 pub(crate) fn is_module_name(name: &str) -> bool {
     matches!(name, MODULE_NAME | LEGACY_SM89_MODULE_NAME)
 }

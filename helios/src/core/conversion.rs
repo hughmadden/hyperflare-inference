@@ -468,6 +468,7 @@ struct Verified {
     metadata: Metadata,
     catalog: Catalog,
     locations: wire::LocationSet,
+    #[cfg(feature = "frontend")]
     ranks: Vec<wire::RankBody>,
 }
 
@@ -520,6 +521,7 @@ impl Verified {
         // Rank bodies are commitment-checked and contribute payload descriptors;
         // full execution validation belongs to the native loader.
         let mut covered: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+        #[cfg(feature = "frontend")]
         let mut selected_ranks: Vec<wire::RankBody> = Vec::new();
         let mut selected_rank_nbytes = 0u64;
         let mut consumers: BTreeSet<Vec<u8>> = BTreeSet::new();
@@ -584,6 +586,7 @@ impl Verified {
                 if selected_rank_nbytes > schema::MAX_SELECTED_RANK_METADATA {
                     return Err(invalid("selected reconstructed rank metadata exceeds its limit"));
                 }
+                #[cfg(feature = "frontend")]
                 selected_ranks.push(body.clone());
                 scope.insert_all(&body.payloads)?;
                 rank_consumers(&body, &mut consumers);
@@ -659,6 +662,7 @@ impl Verified {
             metadata,
             catalog,
             locations,
+            #[cfg(feature = "frontend")]
             ranks: selected_ranks,
         })
     }
@@ -889,8 +893,10 @@ fn mapped_owner_segments(
     segments
 }
 
+#[cfg(feature = "frontend")]
 struct TempDirectory(PathBuf);
 
+#[cfg(feature = "frontend")]
 impl Drop for TempDirectory {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);

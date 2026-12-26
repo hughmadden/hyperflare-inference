@@ -27,9 +27,11 @@ pub const MAX_TOKENIZER_HOMOGENEOUS_RUN_CHARS: usize = 65_536;
 /// Private `serde_json` marker used when `raw_value` is enabled.
 /// Rejecting it at ingress prevents parser-differential bypasses (N9) and
 /// depth-limit bypasses (N10).
+#[cfg(feature = "server")]
 const SERDE_RAW_VALUE_MARKER: &str = "$serde_json::private::RawValue";
 /// Reserved namespace prefix for owner-isolated prefix cache salts (Item 2).
 pub const OWNER_CACHE_SALT_PREFIX: &str = "flare.owner.v1:";
+#[cfg(feature = "server")]
 const RAW_OWNER_SALT_ESCAPE_PREFIX: &str = "flare.raw.owner.v1:";
 
 /// Constant-time byte-slice comparison.

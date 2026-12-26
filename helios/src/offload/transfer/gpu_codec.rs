@@ -148,12 +148,19 @@ mod imp {
         d_transforms: DeviceBuffer,
         num_transforms: usize,
         // Retained host copies of the tiny plan tables so wake can re-upload after sleep release.
+        #[cfg(any(feature = "runtime-core", test))]
         h_mat_offs: Vec<u8>,
+        #[cfg(any(feature = "runtime-core", test))]
         h_chunk_offs: Vec<u8>,
+        #[cfg(any(feature = "runtime-core", test))]
         h_chunk_sizes: Vec<u8>,
+        #[cfg(any(feature = "runtime-core", test))]
         h_coal_trans: Vec<u8>,
+        #[cfg(any(feature = "runtime-core", test))]
         h_coal_ans: Vec<u8>,
+        #[cfg(any(feature = "runtime-core", test))]
         h_coal_len: Vec<u8>,
+        #[cfg(any(feature = "runtime-core", test))]
         h_transforms: Vec<u8>,
     }
 
@@ -261,12 +268,19 @@ mod imp {
                 d_coal_len,
                 d_transforms,
                 num_transforms: tr_n,
+                #[cfg(any(feature = "runtime-core", test))]
                 h_mat_offs,
+                #[cfg(any(feature = "runtime-core", test))]
                 h_chunk_offs,
+                #[cfg(any(feature = "runtime-core", test))]
                 h_chunk_sizes,
+                #[cfg(any(feature = "runtime-core", test))]
                 h_coal_trans,
+                #[cfg(any(feature = "runtime-core", test))]
                 h_coal_ans,
+                #[cfg(any(feature = "runtime-core", test))]
                 h_coal_len,
+                #[cfg(any(feature = "runtime-core", test))]
                 h_transforms,
             })
         }
@@ -284,6 +298,7 @@ mod imp {
             ]
         }
 
+        #[cfg(any(feature = "runtime-core", test))]
         fn device_buffers_with_host_mut(&mut self) -> [(&mut DeviceBuffer, &[u8]); 7] {
             [
                 (&mut self.d_mat_offs, &self.h_mat_offs),
@@ -296,6 +311,7 @@ mod imp {
             ]
         }
 
+        #[cfg(any(feature = "runtime-core", test))]
         fn release(&mut self) -> crate::Result<u64> {
             let mut freed = 0u64;
             for (buf, _) in self.device_buffers_with_host_mut() {
@@ -304,6 +320,7 @@ mod imp {
             Ok(freed)
         }
 
+        #[cfg(any(feature = "runtime-core", test))]
         fn reallocate(&mut self) -> crate::Result<u64> {
             let mut allocated = 0u64;
             let result = (|| -> crate::Result<u64> {
@@ -567,6 +584,7 @@ mod imp {
             ]
         }
 
+        #[cfg(any(feature = "runtime-core", test))]
         fn workspace_buffers_mut(&mut self) -> [&mut DeviceBuffer; 14] {
             [
                 &mut self.buf_a,
@@ -588,6 +606,7 @@ mod imp {
 
         /// Free all non-VMM device workspace and plan buffers during GPU sleep while keeping
         /// the loaded cubin module, kernel handles, and host-side plan tables intact.
+        #[cfg(any(feature = "runtime-core", test))]
         pub(crate) fn release_device_buffers(&mut self) -> crate::Result<u64> {
             let mut freed = 0u64;
             for buf in self.workspace_buffers_mut() {
@@ -601,6 +620,7 @@ mod imp {
 
         /// Re-allocate device workspace and re-upload plan tables on wake before resuming
         /// serving. On any allocation failure, rolls back partially allocated buffers.
+        #[cfg(any(feature = "runtime-core", test))]
         pub(crate) fn reallocate_device_buffers(&mut self) -> crate::Result<u64> {
             let mut allocated = 0u64;
             let result = (|| -> crate::Result<u64> {
@@ -3282,9 +3302,11 @@ mod imp {
     use super::*;
     pub struct GpuRankCodec;
     impl GpuRankCodec {
+        #[cfg(any(feature = "runtime-core", test))]
         pub(crate) fn release_device_buffers(&mut self) -> crate::Result<u64> {
             Ok(0)
         }
+        #[cfg(any(feature = "runtime-core", test))]
         pub(crate) fn reallocate_device_buffers(&mut self) -> crate::Result<u64> {
             Ok(0)
         }

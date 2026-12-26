@@ -313,6 +313,9 @@ def _make_replica_session(
         def agree_selections(self, selections):
             events.append(("agree_selections", [item["config"] for item in selections]))
 
+        def tuning_cancelled(self, local):
+            return bool(local)
+
         def barrier(self, name, ranks):
             events.append(("barrier", name, tuple(ranks)))
 
@@ -363,7 +366,13 @@ def _make_replica_session(
         SimpleNamespace(closed=False, selection=SimpleNamespace(source="autotuned", config=1)),
     )
 
+    import threading
+
     session = object.__new__(RecordedPreparationSession)
+    session._thread = threading.get_ident()
+    session._job = None
+    session.session_id = 0
+    session._deferred_results = []
     session._require_collecting = lambda: None
     session._recorded_requests = {req.name: req}
     session.is_cancelled = lambda: False

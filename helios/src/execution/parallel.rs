@@ -24,9 +24,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(any(feature = "server", test))]
+use super::{SleepOutcome, WakeOutcome};
 use super::{
     ExecutionManifest, FrameCompletion, GraphExecutor, OwnedUpload, RankStream, SleepController,
-    SleepLevel, SleepOutcome, StepSideband, Upload, WakeOutcome,
+    SleepLevel, StepSideband, Upload,
     kv_migration::{KvMigrationOutcome, KvMigrationStart},
     threaded::protocol,
     watchdog::{
@@ -268,6 +270,7 @@ trait ParallelRankEngine {
     fn upload_buffers(&mut self, _uploads: &[Upload<'_>]) -> Result<()> {
         Ok(())
     }
+    #[cfg(any(feature = "server", test))]
     fn read_buffer(&mut self, _buffer: &str, _offset: usize, _nbytes: usize) -> Result<Vec<u8>> {
         Err(invalid("rank engine does not support buffer readback"))
     }
@@ -428,6 +431,7 @@ impl ParallelRankEngine for GraphExecutor {
     fn upload_buffers(&mut self, uploads: &[Upload<'_>]) -> Result<()> {
         GraphExecutor::upload_buffers(self, uploads)
     }
+    #[cfg(any(feature = "server", test))]
     fn read_buffer(&mut self, buffer: &str, offset: usize, nbytes: usize) -> Result<Vec<u8>> {
         GraphExecutor::read_buffer(self, buffer, offset, nbytes)
     }
@@ -770,18 +774,22 @@ impl TensorParallelExecutor {
         self.0.poison.is_some()
     }
 
+    #[cfg(any(feature = "server", test))]
     pub(crate) fn synchronize_idle(&self) -> Result<()> {
         self.0.synchronize_idle()
     }
 
+    #[cfg(any(feature = "server", test))]
     pub(crate) fn world_size(&self) -> usize {
         self.0.world_size()
     }
 
+    #[cfg(any(feature = "server", test))]
     pub(crate) fn upload_rank_buffers(&mut self, per_rank: Vec<Vec<OwnedUpload>>) -> Result<()> {
         self.0.upload_rank_buffers(per_rank)
     }
 
+    #[cfg(any(feature = "server", test))]
     pub(crate) fn read_rank0_buffer(
         &mut self,
         buffer: &str,
@@ -791,10 +799,12 @@ impl TensorParallelExecutor {
         self.0.read_rank0_buffer(buffer, offset, nbytes)
     }
 
+    #[cfg(any(feature = "server", test))]
     pub(crate) fn validate_peers_sleep(&mut self, level: SleepLevel) -> Result<()> {
         self.0.validate_peers_sleep(level)
     }
 
+    #[cfg(any(feature = "server", test))]
     pub(crate) fn sleep_peers(
         &mut self,
         level: SleepLevel,
@@ -803,10 +813,12 @@ impl TensorParallelExecutor {
         self.0.sleep_peers(level, timeout)
     }
 
+    #[cfg(any(feature = "server", test))]
     pub(crate) fn downgrade_peers(&mut self, timeout: Duration) -> Result<SleepOutcome> {
         self.0.downgrade_peers(timeout)
     }
 
+    #[cfg(any(feature = "server", test))]
     pub(crate) fn wake_peers(
         &mut self,
         current_level: SleepLevel,
@@ -815,6 +827,7 @@ impl TensorParallelExecutor {
         self.0.wake_peers(current_level, timeout)
     }
 
+    #[cfg(any(feature = "server", test))]
     pub(crate) fn replay_wake_tuning(&mut self, timeout: Duration) -> Result<()> {
         self.0.replay_wake_tuning(timeout)
     }
@@ -1664,6 +1677,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         }
     }
 
+    #[cfg(any(feature = "server", test))]
     fn synchronize_idle(&self) -> Result<()> {
         if !self.pending.is_empty() || self.local.outstanding() != 0 || self.migration.is_some() {
             return Err(invalid(
@@ -1673,12 +1687,14 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         self.local.synchronize_idle()
     }
 
+    #[cfg(any(feature = "server", test))]
     fn world_size(&self) -> usize {
         self.peers.len() + 1
     }
 
     /// Upload distinct persistent buffer slices to rank zero and every peer rank in parallel
     /// while the execution queue is idle.
+    #[cfg(any(feature = "server", test))]
     fn upload_rank_buffers(&mut self, mut per_rank: Vec<Vec<OwnedUpload>>) -> Result<()> {
         if let Some(error) = &self.poison {
             return Err(error.clone());
@@ -1904,6 +1920,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         Ok(())
     }
 
+    #[cfg(any(feature = "server", test))]
     fn read_rank0_buffer(
         &mut self,
         buffer: &str,
@@ -1929,6 +1946,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
     ///
     /// Transport/framing failures poison the coordinator. Recoverable peer rejections encoded in
     /// the reply body are returned without poisoning so callers can roll back or retry cleanly.
+    #[cfg(any(feature = "server", test))]
     fn exchange_idle_peers(
         &mut self,
         sync_local: bool,
@@ -1970,6 +1988,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         }
     }
 
+    #[cfg(any(feature = "server", test))]
     fn validate_peers_sleep(&mut self, level: SleepLevel) -> Result<()> {
         let replies = self.exchange_idle_peers(
             false,
@@ -2004,6 +2023,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         Ok(())
     }
 
+    #[cfg(any(feature = "server", test))]
     fn sleep_peers(&mut self, level: SleepLevel, timeout: Duration) -> Result<SleepOutcome> {
         self.sleep_peers_inner(level, timeout, false, true)
     }
@@ -2012,10 +2032,12 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
     /// on failure. If every peer rejects with a recoverable admission error, peers stay at level 1
     /// and the coordinator remains healthy; if any peer already dropped level-1 backups while
     /// another peer failed, poison the coordinator and fail closed.
+    #[cfg(any(feature = "server", test))]
     fn downgrade_peers(&mut self, timeout: Duration) -> Result<SleepOutcome> {
         self.sleep_peers_inner(SleepLevel::Level2, timeout, true, false)
     }
 
+    #[cfg(any(feature = "server", test))]
     fn sleep_peers_inner(
         &mut self,
         level: SleepLevel,
@@ -2113,6 +2135,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         })
     }
 
+    #[cfg(any(feature = "server", test))]
     fn wake_peers(
         &mut self,
         current_level: SleepLevel,
@@ -2121,6 +2144,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         self.wake_peers_inner(Some(current_level), timeout)
     }
 
+    #[cfg(any(feature = "server", test))]
     fn wake_peers_inner(
         &mut self,
         rollback_level: Option<SleepLevel>,
@@ -2181,6 +2205,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
     /// Coordinate concurrent post-wake `TUNE`/`TUNED` replay across rank zero and every peer for
     /// `Execution.async_transfers` cores after every rank has completed VMM remap, restoration,
     /// and async-transfer channel startup.
+    #[cfg(any(feature = "server", test))]
     fn replay_wake_tuning(&mut self, timeout: Duration) -> Result<()> {
         if self.shutdown.is_some() {
             return Err(Error::execution(

@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 import json
 import multiprocessing
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -1145,6 +1146,127 @@ def _compile_forward(
     _save_compiled_function(artifact, path)
 
 
+def _proc_starttime(pid: int) -> bytes | None:
+    try:
+        stat = open(f"/proc/{pid}/stat", "rb").read()
+    except OSError:
+        return None
+    rparen = stat.rfind(b")")
+    if rparen < 0:
+        return None
+    parts = stat[rparen + 2 :].split()
+    return parts[19] if len(parts) > 19 else None
+
+
+def _descendant_pids(root_pid: int) -> list[tuple[int, bytes]]:
+    """Snapshot `(pid, starttime)` descendants of `root_pid` on Linux without external tools."""
+    if os.name != "posix":
+        return []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return []
+    children_by_ppid: dict[int, list[tuple[int, bytes]]] = {}
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        try:
+            stat = open(f"/proc/{pid}/stat", "rb").read()
+        except OSError:
+            continue
+        rparen = stat.rfind(b")")
+        if rparen < 0:
+            continue
+        parts = stat[rparen + 2 :].split()
+        if len(parts) <= 19:
+            continue
+        try:
+            ppid = int(parts[1])
+        except ValueError:
+            continue
+        children_by_ppid.setdefault(ppid, []).append((pid, parts[19]))
+    descendants: list[tuple[int, bytes]] = []
+    queue = list(children_by_ppid.get(root_pid, ()))
+    seen = {root_pid}
+    while queue:
+        pid, starttime = queue.pop(0)
+        if pid in seen:
+            continue
+        seen.add(pid)
+        descendants.append((pid, starttime))
+        queue.extend(children_by_ppid.get(pid, ()))
+    return descendants
+
+
+def _pool_has_pending_work(pool) -> bool:
+    pending = getattr(pool, "pending_futures", None)
+    if not isinstance(pending, dict):
+        return False
+    lock = getattr(pool, "futures_lock", None)
+    if lock is not None:
+        with lock:
+            return bool(pending)
+    return bool(pending)
+
+
+def _shutdown_compile_pool(pool) -> None:
+    """Shut down a compiler pool, terminating in-flight SubprocPool workers promptly on abort."""
+    process = getattr(pool, "process", None)
+    if (
+        process is None
+        or not _pool_has_pending_work(pool)
+        or not callable(getattr(process, "poll", None))
+        or not callable(getattr(process, "terminate", None))
+        or process.poll() is not None
+    ):
+        pool.shutdown()
+        return
+
+    # On PyTorch builds where SubprocMain's ProcessPoolExecutor finalizer waits for running
+    # worker jobs instead of aborting them on SHUTDOWN, SubprocPool.shutdown() can block in
+    # process.wait(300) for the full remaining compile duration. Give normal shutdown a brief
+    # window, then terminate the supervisor and its worker descendants so peer-failure aborts
+    # complete promptly without leaving orphaned compile workers.
+    done = threading.Event()
+
+    def _terminate_if_stalled() -> None:
+        if done.wait(timeout=0.5) or process.poll() is not None:
+            return
+        descendants = _descendant_pids(process.pid)
+        for pid, starttime in reversed(descendants):
+            if _proc_starttime(pid) == starttime:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
+        try:
+            process.terminate()
+        except OSError:
+            pass
+        if done.wait(timeout=0.5) or process.poll() is not None:
+            return
+        kill_sig = getattr(signal, "SIGKILL", signal.SIGTERM)
+        for pid, starttime in reversed(descendants):
+            if _proc_starttime(pid) == starttime:
+                try:
+                    os.kill(pid, kill_sig)
+                except OSError:
+                    pass
+        try:
+            process.kill()
+        except OSError:
+            pass
+
+    watchdog = threading.Thread(target=_terminate_if_stalled, name="compile-pool-abort", daemon=True)
+    watchdog.start()
+    try:
+        pool.shutdown()
+    finally:
+        done.set()
+        watchdog.join(timeout=2.0)
+
+
 @dataclass
 class _SubPoolEntry:
     pool: object
@@ -1269,7 +1391,7 @@ class _MultiGPUCompilePool:
         first_error = None
         for entry in self._entries:
             try:
-                entry.pool.shutdown()
+                _shutdown_compile_pool(entry.pool)
             except BaseException as error:  # noqa: BLE001 - Ensure every remaining sub-pool shuts down.
                 if first_error is None:
                     first_error = error
@@ -1467,4 +1589,4 @@ class CompilePool:
 
     def __exit__(self, kind, value, traceback):
         if self.pool is not None:
-            self.pool.shutdown()
+            _shutdown_compile_pool(self.pool)

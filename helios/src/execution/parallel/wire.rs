@@ -72,7 +72,9 @@ const INITIAL_RX_CAPACITY: usize = 64 * 1024;
 const MAX_RETAINED_RX_CAPACITY: usize = 256 * 1024;
 const READ_CHUNK_SIZE: usize = 64 * 1024;
 pub(super) const TIMEOUT: Duration = Duration::from_secs(120);
+#[cfg(any(feature = "server", test))]
 pub(super) const SLEEP_TIMEOUT_PAD: Duration = Duration::from_secs(300);
+#[cfg(any(feature = "server", test))]
 pub(super) const WAKE_TIMEOUT: Duration = Duration::from_secs(600);
 
 pub(super) fn invalid(message: impl Into<String>) -> Error {
@@ -1355,6 +1357,7 @@ mod kani_proofs {
 
 /// Lightweight `Send + Sync` snapshot of manifest buffer names, alignments, and byte extents
 /// used by parallel rank-buffer uploads without sharing non-`Sync` CUDA handles across threads.
+#[cfg(any(feature = "server", test))]
 #[derive(Clone, Debug)]
 pub(super) struct RankBufferEntry {
     pub name: String,
@@ -1362,6 +1365,7 @@ pub(super) struct RankBufferEntry {
     pub nbytes: usize,
 }
 
+#[cfg(any(feature = "server", test))]
 pub(super) fn rank_buffer_layout(manifest: &ExecutionManifest) -> Vec<RankBufferEntry> {
     manifest
         .buffers
@@ -1377,6 +1381,7 @@ pub(super) fn rank_buffer_layout(manifest: &ExecutionManifest) -> Vec<RankBuffer
 /// Encode persistent rank-buffer uploads into bounded `MAX_PACKET` frames while preserving dtype
 /// alignment. Unlike `prepare_into`, total payload size is bounded by the manifest's persistent
 /// buffers rather than `input_frame_bytes`.
+#[cfg(any(feature = "server", test))]
 pub(super) fn encode_rank_buffer_uploads_into(
     packet: &mut Vec<u8>,
     layout: &[RankBufferEntry],

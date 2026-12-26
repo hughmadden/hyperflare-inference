@@ -232,6 +232,7 @@ impl GpuCodecSleepHandle {
         Self { shared }
     }
 
+    #[cfg(any(feature = "runtime-core", test))]
     fn is_cuda_oom(err: &crate::Error) -> bool {
         matches!(
             err,
@@ -239,6 +240,7 @@ impl GpuCodecSleepHandle {
         )
     }
 
+    #[cfg(any(feature = "runtime-core", test))]
     fn live_codecs(&self) -> Vec<std::sync::Arc<std::sync::Mutex<transfer::GpuRankCodec>>> {
         let mut map = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let mut live = Vec::with_capacity(map.len());
@@ -253,6 +255,7 @@ impl GpuCodecSleepHandle {
         live
     }
 
+    #[cfg(any(feature = "runtime-core", test))]
     pub(crate) fn release_device_buffers(&self) -> Result<u64> {
         let codecs = self.live_codecs();
         let mut freed = 0u64;
@@ -266,6 +269,7 @@ impl GpuCodecSleepHandle {
         Ok(freed)
     }
 
+    #[cfg(any(feature = "runtime-core", test))]
     pub(crate) fn reallocate_device_buffers(&self) -> Result<u64> {
         let codecs = self.live_codecs();
         let mut restored = 0u64;

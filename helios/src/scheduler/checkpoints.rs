@@ -40,6 +40,7 @@ impl CheckpointAccounting {
             ..Self::default()
         }
     }
+    #[cfg(any(feature = "server", test))]
     pub(super) fn retain_window_ends(&mut self, ends: impl Iterator<Item = usize>) {
         self.window_ends.extend(ends);
         self.window_ends.sort_unstable();
@@ -1649,6 +1650,7 @@ impl RequestScheduler {
     /// Planned checkpoint cut endpoints after the request's current prefill cursor,
     /// in ascending endpoint order, without mutating request accounting. Quotes snapshot
     /// storage so leader detection only exposes cuts the actual checkpoint selection can capture.
+    #[cfg(any(feature = "server", test))]
     pub(super) fn planned_checkpoint_cuts(&self, request: &LiveRequest) -> Vec<u64> {
         let (accounting, _, _) = self.checkpoint_selection_cached(request, true);
         let start = Self::prefill_cursor(request);

@@ -297,6 +297,7 @@ enum DispatchEvent {
 enum LoopEvent {
     Step,
     MigrateKvPages,
+    #[cfg(any(feature = "server", test))]
     UploadRankBuffers,
     Drain,
 }
@@ -395,7 +396,9 @@ struct DispatchRing {
     parked: CacheAligned<AtomicUsize>,
     migration_epoch: CacheAligned<AtomicU64>,
     migration_job: Mutex<MigrationJobSlot>,
+    #[cfg(any(feature = "server", test))]
     upload_epoch: CacheAligned<AtomicU64>,
+    #[cfg(any(feature = "server", test))]
     upload_jobs: Mutex<Vec<Option<Vec<OwnedUpload>>>>,
     wake_seq: CacheAligned<AtomicU64>,
     #[cfg(target_os = "linux")]
@@ -440,7 +443,9 @@ impl DispatchRing {
             parked: CacheAligned(AtomicUsize::new(0)),
             migration_epoch: CacheAligned(AtomicU64::new(0)),
             migration_job: Mutex::new(MigrationJobSlot::default()),
+            #[cfg(any(feature = "server", test))]
             upload_epoch: CacheAligned(AtomicU64::new(0)),
+            #[cfg(any(feature = "server", test))]
             upload_jobs: Mutex::new(Vec::new()),
             wake_seq: CacheAligned(AtomicU64::new(0)),
             #[cfg(target_os = "linux")]
@@ -705,6 +710,7 @@ impl DispatchRing {
             .clone()
     }
 
+    #[cfg(any(feature = "server", test))]
     fn publish_rank_uploads(&self, peer_uploads: Vec<Vec<OwnedUpload>>) {
         {
             let mut slots = self
@@ -719,6 +725,7 @@ impl DispatchRing {
         self.wake_parked(false);
     }
 
+    #[cfg(any(feature = "server", test))]
     fn take_peer_uploads(&self, peer_index: usize) -> Vec<OwnedUpload> {
         let mut slots = self
             .upload_jobs
@@ -745,9 +752,12 @@ impl DispatchRing {
         if self.migration_epoch.0.load(Ordering::Acquire) >= next_migration {
             return Some(LoopEvent::MigrateKvPages);
         }
+        #[cfg(any(feature = "server", test))]
         if self.upload_epoch.0.load(Ordering::Acquire) >= next_upload {
             return Some(LoopEvent::UploadRankBuffers);
         }
+        #[cfg(not(any(feature = "server", test)))]
+        let _ = next_upload;
         None
     }
 
@@ -778,9 +788,12 @@ impl DispatchRing {
             if self.migration_epoch.0.load(Ordering::SeqCst) >= next_migration {
                 return Some(LoopEvent::MigrateKvPages);
             }
+            #[cfg(any(feature = "server", test))]
             if self.upload_epoch.0.load(Ordering::SeqCst) >= next_upload {
                 return Some(LoopEvent::UploadRankBuffers);
             }
+            #[cfg(not(any(feature = "server", test)))]
+            let _ = next_upload;
             None
         })
     }
@@ -1025,6 +1038,7 @@ enum Reply {
     Started(Result<()>),
     Complete(FrameCompletion),
     MigratedKv(KvMigrationOutcome),
+    #[cfg(any(feature = "server", test))]
     UploadedRankBuffers(Result<()>),
     Drained,
 }
@@ -1169,9 +1183,11 @@ trait ThreadedRankEngine {
     fn migration_in_flight(&self) -> bool {
         false
     }
+    #[cfg(any(feature = "server", test))]
     fn upload_buffers(&mut self, _uploads: &[Upload<'_>]) -> Result<()> {
         Ok(())
     }
+    #[cfg(any(feature = "server", test))]
     fn read_buffer(&mut self, _buffer: &str, _offset: usize, _nbytes: usize) -> Result<Vec<u8>> {
         Err(invalid("rank engine does not support buffer readback"))
     }
@@ -1309,9 +1325,11 @@ impl ThreadedRankEngine for GraphExecutor {
     fn migration_in_flight(&self) -> bool {
         GraphExecutor::migration_in_flight(self)
     }
+    #[cfg(any(feature = "server", test))]
     fn upload_buffers(&mut self, uploads: &[Upload<'_>]) -> Result<()> {
         GraphExecutor::upload_buffers(self, uploads)
     }
+    #[cfg(any(feature = "server", test))]
     fn read_buffer(&mut self, buffer: &str, offset: usize, nbytes: usize) -> Result<Vec<u8>> {
         GraphExecutor::read_buffer(self, buffer, offset, nbytes)
     }
@@ -1654,6 +1672,7 @@ impl ThreadedExecutor {
     pub(crate) fn is_poisoned(&self) -> bool {
         self.0.is_poisoned()
     }
+    #[cfg(any(feature = "server", test))]
     #[inline]
     pub(crate) fn synchronize_idle(&self) -> Result<()> {
         if !self.0.pending.is_empty()
@@ -1666,14 +1685,17 @@ impl ThreadedExecutor {
         }
         self.0.local.synchronize_idle()
     }
+    #[cfg(any(feature = "server", test))]
     #[inline]
     pub(crate) fn world_size(&self) -> usize {
         self.0.world_size()
     }
+    #[cfg(any(feature = "server", test))]
     #[inline]
     pub(crate) fn upload_rank_buffers(&mut self, per_rank: Vec<Vec<OwnedUpload>>) -> Result<()> {
         self.0.upload_rank_buffers(per_rank)
     }
+    #[cfg(any(feature = "server", test))]
     #[inline]
     pub(crate) fn read_rank0_buffer(
         &mut self,
@@ -1700,11 +1722,13 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
     fn outstanding(&self) -> usize {
         self.pending.len()
     }
+    #[cfg(any(feature = "server", test))]
     fn world_size(&self) -> usize {
         self.peers.len() + 1
     }
     /// Upload distinct persistent buffer slices to rank zero and every peer thread in parallel
     /// while no frames or KV migrations are in flight.
+    #[cfg(any(feature = "server", test))]
     fn upload_rank_buffers(&mut self, mut per_rank: Vec<Vec<OwnedUpload>>) -> Result<()> {
         if let Some(error) = &self.poison {
             return Err(error.clone());
@@ -1829,6 +1853,7 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         self.watchdog_state.record_progress();
         Ok(())
     }
+    #[cfg(any(feature = "server", test))]
     fn read_rank0_buffer(
         &mut self,
         buffer: &str,
@@ -2676,7 +2701,10 @@ fn rank_loop<E: ThreadedRankEngine>(
     // Serving phase: lock-free Prepare -> Ready -> Commit/Cancel step dispatch over DispatchRing.
     let mut next_epoch = 1u64;
     let mut next_migration = 1u64;
+    #[cfg(any(feature = "server", test))]
     let mut next_upload = 1u64;
+    #[cfg(not(any(feature = "server", test)))]
+    let next_upload = 1u64;
     loop {
         let event = if executor.outstanding() == 0 && !executor.migration_in_flight() {
             Some(ring.wait_loop_event(next_epoch, next_migration, next_upload))
@@ -2772,6 +2800,7 @@ fn rank_loop<E: ThreadedRankEngine>(
                     }
                 }
             }
+            #[cfg(any(feature = "server", test))]
             Some(LoopEvent::UploadRankBuffers) => {
                 let owned = ring.take_peer_uploads(peer_index);
                 next_upload += 1;
