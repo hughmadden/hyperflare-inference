@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-use blake2::digest::consts::U16;
+use std::sync::LazyLock;
+
+use blake2::digest::consts::{U16, U32};
 use blake2::{Blake2b, Digest};
 
 use crate::Result;
@@ -35,6 +37,10 @@ pub struct OverlayDigest {
     /// Canonical FP32 bit pattern of `span_lora_scale` when `span_lora_slot` is active.
     pub span_lora_scale_bits: Option<u32>,
     /// SHA-256 digest of the request's canonicalized `untrusted_spans` (`None` when empty).
+    ///
+    /// Preserved for observability traces (`X-Flare-Trace`) and fanout grouping; prefix-cache
+    /// hashing encodes `untrusted_spans` via exact causal toggle [`ConditioningEvent`]s
+    /// (`untrusted_span_conditioning_events`) rather than mixing it into the token-0 root hash.
     pub untrusted_spans_digest: Option<[u8; 32]>,
     /// SHA-256 digest of the request's active MoE router logit-bias profile (`None` when disabled).
     pub router_bias_digest: Option<[u8; 32]>,
@@ -56,11 +62,157 @@ impl OverlayDigest {
             || self.router_bias_digest.is_some()
             || self.engram_overlay_digest.is_some()
     }
+
+    /// Lab overlay fields that apply request-wide and belong in the token-0 prefix root hash.
+    ///
+    /// Excludes `untrusted_spans_digest`, which is encoded via exact causal toggle
+    /// [`ConditioningEvent`]s (`ENTER@start`, `EXIT@end`) so multi-turn `200k-500k` agentic
+    /// prefixes stay cached when new untrusted tool outputs are appended.
+    pub fn has_root_lab_fields(self) -> bool {
+        self.span_lora_slot_digest.is_some()
+            || self.span_lora_scale_bits.is_some()
+            || self.router_bias_digest.is_some()
+            || self.engram_overlay_digest.is_some()
+    }
+
+    pub fn is_empty_for_prefix_root(self) -> bool {
+        self.lora_slot_digest.is_none()
+            && self.dynamic_steering_digest.is_none()
+            && !self.has_root_lab_fields()
+    }
 }
 
 const PREFIX_BLOCK_DOMAIN: &[u8; 22] = b"flare-prefix-block-v1\0";
 const PREFIX_OVERLAY_DOMAIN: &[u8; 24] = b"flare-prefix-overlay-v1\0";
-const PREFIX_OVERLAY_V2_DOMAIN: &[u8; 24] = b"flare-prefix-overlay-v2\0";
+const PREFIX_OVERLAY_V3_DOMAIN: &[u8; 24] = b"flare-prefix-overlay-v3\0";
+const UNTRUSTED_SPAN_ENTER_DOMAIN: &[u8; 25] = b"flare-untrusted-enter-v1\0";
+const UNTRUSTED_SPAN_EXIT_DOMAIN: &[u8; 24] = b"flare-untrusted-exit-v1\0";
+
+static UNTRUSTED_SPAN_ENTER_IDENTITY: LazyLock<[u8; 32]> = LazyLock::new(|| {
+    let mut hash = Blake2b::<U32>::new();
+    hash.update(UNTRUSTED_SPAN_ENTER_DOMAIN);
+    hash.finalize().into()
+});
+
+static UNTRUSTED_SPAN_EXIT_IDENTITY: LazyLock<[u8; 32]> = LazyLock::new(|| {
+    let mut hash = Blake2b::<U32>::new();
+    hash.update(UNTRUSTED_SPAN_EXIT_DOMAIN);
+    hash.finalize().into()
+});
+
+#[inline]
+fn untrusted_span_enter_identity() -> [u8; 32] {
+    *UNTRUSTED_SPAN_ENTER_IDENTITY
+}
+
+#[inline]
+fn untrusted_span_exit_identity() -> [u8; 32] {
+    *UNTRUSTED_SPAN_EXIT_IDENTITY
+}
+
+/// Convert `[start, end)` untrusted token intervals into exact causal toggle
+/// [`ConditioningEvent`]s (`ENTER` at `start`, `EXIT` at `end` whenever `end < prompt_len`).
+///
+/// Exact causal bijection across EVERY prefix `[0, k)` for all `0 <= k <= prompt_len`
+/// (aligned or non-64-aligned!):
+/// - `0` events when `spans` is empty (bit-identical to stock `PrefixHistory`),
+/// - `O(|spans|)` events (at most `2` per span, never rounded down to a 64-tok block start,
+///   so a new turn's untrusted span starting inside the same 64-tok block as the prior turn's
+///   checkpoint preserves `100%` of the prior turn's KV checkpoint!),
+/// - Paired with [`PrefixHistory::append_trusted_decode_token`], if a span ends at
+///   `end == prompt_len`, an `EXIT` event is automatically emitted on the first decoded token
+///   so decode KV can never collide with an extended untrusted span at the same position.
+pub fn untrusted_span_conditioning_events(
+    spans: &[[u32; 2]],
+    prompt_len: usize,
+) -> Vec<ConditioningEvent> {
+    if spans.is_empty() || prompt_len == 0 {
+        return Vec::new();
+    }
+    let prompt_end = u32::try_from(prompt_len).unwrap_or(u32::MAX);
+    let already_canonical = spans
+        .first()
+        .is_none_or(|&[s, e]| s < e && e <= prompt_end)
+        && spans.windows(2).all(|w| {
+            w[0][0] < w[0][1] && w[0][1] < w[1][0] && w[1][0] < w[1][1] && w[1][1] <= prompt_end
+        });
+    let owned;
+    let canonical: &[[u32; 2]] = if already_canonical {
+        spans
+    } else {
+        let mut tmp: Vec<[u32; 2]> = spans
+            .iter()
+            .filter_map(|&[s, e]| {
+                let end = e.min(prompt_end);
+                (s < end).then_some([s, end])
+            })
+            .collect();
+        tmp.sort_unstable_by_key(|&[s, e]| (s, e));
+        let mut merged: Vec<[u32; 2]> = Vec::with_capacity(tmp.len());
+        for [s, e] in tmp {
+            if let Some(last) = merged.last_mut()
+                && s <= last[1]
+            {
+                last[1] = last[1].max(e);
+            } else {
+                merged.push([s, e]);
+            }
+        }
+        owned = merged;
+        &owned
+    };
+    if canonical.is_empty() {
+        return Vec::new();
+    }
+
+    let enter_id = untrusted_span_enter_identity();
+    let exit_id = untrusted_span_exit_identity();
+    let mut events = Vec::with_capacity(canonical.len() * 2);
+    for &[s, e] in canonical {
+        events.push(ConditioningEvent {
+            position: u64::from(s),
+            identity: enter_id,
+        });
+        if (e as usize) < prompt_len {
+            events.push(ConditioningEvent {
+                position: u64::from(e),
+                identity: exit_id,
+            });
+        }
+    }
+    events
+}
+
+/// Stably merge sorted base conditioning events (e.g., Vision image patches) with
+/// exact causal `untrusted_spans` toggle events in ascending `position` order.
+/// Base events precede untrusted toggle events on equal `position`.
+pub fn merge_untrusted_span_conditioning(
+    base: &[ConditioningEvent],
+    spans: &[[u32; 2]],
+    prompt_len: usize,
+) -> Vec<ConditioningEvent> {
+    if spans.is_empty() || prompt_len == 0 {
+        return base.to_vec();
+    }
+    let span_events = untrusted_span_conditioning_events(spans, prompt_len);
+    if base.is_empty() {
+        return span_events;
+    }
+    let mut out = Vec::with_capacity(base.len() + span_events.len());
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < base.len() && j < span_events.len() {
+        if base[i].position <= span_events[j].position {
+            out.push(base[i]);
+            i += 1;
+        } else {
+            out.push(span_events[j]);
+            j += 1;
+        }
+    }
+    out.extend_from_slice(&base[i..]);
+    out.extend_from_slice(&span_events[j..]);
+    out
+}
 
 #[inline]
 fn update_tokens_le(hash: &mut Blake2b<U16>, tokens: &[u32]) {
@@ -123,6 +275,7 @@ pub struct PrefixHistory {
     boundaries: Vec<PrefixKey>,
     tokens: Vec<u32>,
     events: Vec<ConditioningEvent>,
+    in_untrusted_span: bool,
 }
 
 impl PrefixHistory {
@@ -187,7 +340,7 @@ impl PrefixHistory {
             hash.update((salt.len() as u64).to_le_bytes());
             hash.update(salt.as_bytes());
         }
-        if let Some(overlay) = overlay.filter(|digest| !digest.is_empty()) {
+        if let Some(overlay) = overlay.filter(|digest| !digest.is_empty_for_prefix_root()) {
             hash.update(PREFIX_OVERLAY_DOMAIN);
             match overlay.lora_slot_digest {
                 Some(digest) => {
@@ -203,8 +356,8 @@ impl PrefixHistory {
                 }
                 None => hash.update([0u8]),
             }
-            if overlay.has_lab_fields() {
-                hash.update(PREFIX_OVERLAY_V2_DOMAIN);
+            if overlay.has_root_lab_fields() {
+                hash.update(PREFIX_OVERLAY_V3_DOMAIN);
                 match overlay.span_lora_slot_digest {
                     Some(digest) => {
                         hash.update([1u8]);
@@ -216,13 +369,6 @@ impl PrefixHistory {
                     Some(bits) => {
                         hash.update([1u8]);
                         hash.update(bits.to_le_bytes());
-                    }
-                    None => hash.update([0u8]),
-                }
-                match overlay.untrusted_spans_digest {
-                    Some(digest) => {
-                        hash.update([1u8]);
-                        hash.update(digest);
                     }
                     None => hash.update([0u8]),
                 }
@@ -250,6 +396,7 @@ impl PrefixHistory {
             }],
             tokens: Vec::new(),
             events: Vec::new(),
+            in_untrusted_span: false,
         }
     }
 
@@ -304,6 +451,29 @@ impl PrefixHistory {
         self.key_at(aligned).map(|key| key.digest)
     }
 
+    /// Whether the most recent untrusted-span toggle event in this history is `ENTER`
+    /// (meaning an untrusted span extended up to the current end of `self.tokens`).
+    /// Tracked incrementally in O(1) so decode loops never hash or scan Vision events.
+    #[inline]
+    pub fn ends_in_untrusted_span(&self) -> bool {
+        self.in_untrusted_span
+    }
+
+    /// Append a single trusted decode token, closing any open prompt-end untrusted span
+    /// with an `EXIT` event at `position = self.token_count()` so decode KV can never
+    /// collide with an extended untrusted span covering the same position.
+    pub fn append_trusted_decode_token(&mut self, token: u32) -> Result<()> {
+        if self.in_untrusted_span {
+            let exit = ConditioningEvent {
+                position: self.token_count(),
+                identity: untrusted_span_exit_identity(),
+            };
+            self.append(&[token], &[exit])
+        } else {
+            self.append(&[token], &[])
+        }
+    }
+
     pub fn append(&mut self, tokens: &[u32], events: &[ConditioningEvent]) -> Result<()> {
         let start = self.token_count();
         let end = start
@@ -317,6 +487,17 @@ impl PrefixHistory {
                 );
             }
             last_position = event.position;
+        }
+        if !events.is_empty() {
+            let enter_id = untrusted_span_enter_identity();
+            let exit_id = untrusted_span_exit_identity();
+            for event in events {
+                if event.identity == enter_id {
+                    self.in_untrusted_span = true;
+                } else if event.identity == exit_id {
+                    self.in_untrusted_span = false;
+                }
+            }
         }
         self.tokens.extend_from_slice(tokens);
         self.events.extend_from_slice(events);
@@ -692,71 +873,115 @@ mod tests {
     fn prefix_history_lab_overlay_fields_isolate_every_dimension_with_stock_parity() {
         let identity = [19u8; 32];
         let tokens: Vec<u32> = (1..=(HASH_BLOCK_TOKENS as u32 * 2)).collect();
-        let make = |overlay: OverlayDigest| {
+        let make = |overlay: OverlayDigest, spans: &[[u32; 2]]| {
             let mut h = PrefixHistory::with_core_parameters_salt_and_overlay(
                 identity,
                 [],
                 None,
                 Some(overlay),
             );
-            h.append(&tokens, &[]).unwrap();
+            let ev = untrusted_span_conditioning_events(spans, tokens.len());
+            h.append(&tokens, &ev).unwrap();
             h.aligned_boundaries().to_vec()
         };
 
         let mut baseline = PrefixHistory::with_core_parameters_and_salt(identity, [], None);
         baseline.append(&tokens, &[]).unwrap();
-        let stock = make(OverlayDigest::default());
+        let stock = make(OverlayDigest::default(), &[]);
         assert_eq!(stock, baseline.aligned_boundaries());
+
+        // `untrusted_spans_digest` alone does NOT alter token-0 root hash when no spans are
+        // present in the prefix; position-scoped ConditioningEvents isolate each span layout.
+        assert_eq!(
+            make(
+                OverlayDigest {
+                    untrusted_spans_digest: Some([0x33; 32]),
+                    ..Default::default()
+                },
+                &[]
+            ),
+            stock
+        );
 
         let variants = [
             stock,
-            make(OverlayDigest {
-                span_lora_slot_digest: Some([0x11; 32]),
-                span_lora_scale_bits: Some(1.0_f32.to_bits()),
-                ..Default::default()
-            }),
-            make(OverlayDigest {
-                span_lora_slot_digest: Some([0x11; 32]),
-                span_lora_scale_bits: Some(0.5_f32.to_bits()),
-                ..Default::default()
-            }),
-            make(OverlayDigest {
-                span_lora_slot_digest: Some([0x22; 32]),
-                span_lora_scale_bits: Some(1.0_f32.to_bits()),
-                ..Default::default()
-            }),
-            make(OverlayDigest {
-                untrusted_spans_digest: Some([0x33; 32]),
-                ..Default::default()
-            }),
-            make(OverlayDigest {
-                untrusted_spans_digest: Some([0x34; 32]),
-                ..Default::default()
-            }),
-            make(OverlayDigest {
-                router_bias_digest: Some([0x44; 32]),
-                ..Default::default()
-            }),
-            make(OverlayDigest {
-                router_bias_digest: Some([0x45; 32]),
-                ..Default::default()
-            }),
-            make(OverlayDigest {
-                engram_overlay_digest: Some([0x55; 32]),
-                ..Default::default()
-            }),
-            make(OverlayDigest {
-                engram_overlay_digest: Some([0x56; 32]),
-                ..Default::default()
-            }),
-            make(OverlayDigest {
-                span_lora_slot_digest: Some([0x11; 32]),
-                span_lora_scale_bits: Some(1.0_f32.to_bits()),
-                untrusted_spans_digest: Some([0x33; 32]),
-                router_bias_digest: Some([0x44; 32]),
-                engram_overlay_digest: Some([0x55; 32]),
-                ..Default::default()
-            }),
+            make(
+                OverlayDigest {
+                    span_lora_slot_digest: Some([0x11; 32]),
+                    span_lora_scale_bits: Some(1.0_f32.to_bits()),
+                    ..Default::default()
+                },
+                &[],
+            ),
+            make(
+                OverlayDigest {
+                    span_lora_slot_digest: Some([0x11; 32]),
+                    span_lora_scale_bits: Some(0.5_f32.to_bits()),
+                    ..Default::default()
+                },
+                &[],
+            ),
+            make(
+                OverlayDigest {
+                    span_lora_slot_digest: Some([0x22; 32]),
+                    span_lora_scale_bits: Some(1.0_f32.to_bits()),
+                    ..Default::default()
+                },
+                &[],
+            ),
+            make(
+                OverlayDigest {
+                    untrusted_spans_digest: Some([0x33; 32]),
+                    ..Default::default()
+                },
+                &[[10, 30]],
+            ),
+            make(
+                OverlayDigest {
+                    untrusted_spans_digest: Some([0x34; 32]),
+                    ..Default::default()
+                },
+                &[[10, 31]],
+            ),
+            make(
+                OverlayDigest {
+                    router_bias_digest: Some([0x44; 32]),
+                    ..Default::default()
+                },
+                &[],
+            ),
+            make(
+                OverlayDigest {
+                    router_bias_digest: Some([0x45; 32]),
+                    ..Default::default()
+                },
+                &[],
+            ),
+            make(
+                OverlayDigest {
+                    engram_overlay_digest: Some([0x55; 32]),
+                    ..Default::default()
+                },
+                &[],
+            ),
+            make(
+                OverlayDigest {
+                    engram_overlay_digest: Some([0x56; 32]),
+                    ..Default::default()
+                },
+                &[],
+            ),
+            make(
+                OverlayDigest {
+                    span_lora_slot_digest: Some([0x11; 32]),
+                    span_lora_scale_bits: Some(1.0_f32.to_bits()),
+                    untrusted_spans_digest: Some([0x33; 32]),
+                    router_bias_digest: Some([0x44; 32]),
+                    engram_overlay_digest: Some([0x55; 32]),
+                    ..Default::default()
+                },
+                &[[10, 30]],
+            ),
         ];
         for i in 0..variants.len() {
             for j in (i + 1)..variants.len() {
@@ -877,5 +1102,175 @@ mod tests {
         assert_eq!(joint_0_1.key_at(0), joint_2_3.key_at(0));
         assert_eq!(joint_0_1.aligned_boundaries(), joint_2_3.aligned_boundaries());
         assert_ne!(joint_0_1.aligned_boundaries(), joint_swapped.aligned_boundaries());
+    }
+
+    #[test]
+    fn untrusted_span_conditioning_preserves_multiturn_prefixes_and_isolates_trust_flips() {
+        let identity = [29u8; 32];
+        let total_blocks = 8usize;
+        let tokens: Vec<u32> = (100..(100 + (total_blocks * HASH_BLOCK_TOKENS) as u32)).collect();
+        let params = [("span_lora_slot", 1.0_f32), ("span_lora_scale", 1.0_f32)];
+        let make_overlay = |tag: Option<u8>| OverlayDigest {
+            span_lora_slot_digest: Some([0xAB; 32]),
+            span_lora_scale_bits: Some(1.0_f32.to_bits()),
+            untrusted_spans_digest: tag.map(|b| [b; 32]),
+            ..Default::default()
+        };
+
+        // Turn 1: non-64-aligned checkpoint at 198 tokens (inside block 3 = [192, 256)), zero spans!
+        let mut t1 = PrefixHistory::with_core_parameters_salt_and_overlay(
+            identity,
+            params,
+            None,
+            Some(make_overlay(None)),
+        );
+        t1.append(&tokens[..198], &[]).unwrap();
+
+        // Turn 2: same 198-tok prefix + new untrusted tool output starting INSIDE THE SAME
+        // 64-tok block 3 at [210, 270) (simulating real non-aligned multi-turn chat checkpoints!).
+        let t2_spans = [[210u32, 270u32]];
+        let mut t2 = PrefixHistory::with_core_parameters_salt_and_overlay(
+            identity,
+            params,
+            None,
+            Some(make_overlay(Some(0x22))),
+        );
+        t2.append(&tokens[..320], &untrusted_span_conditioning_events(&t2_spans, 320))
+            .unwrap();
+
+        // Turn 3: same Turn 2 prefix (non-aligned checkpoint at 310 inside block 4) + second
+        // untrusted tool output starting INSIDE THE SAME block 4 at [316, 460)!
+        let t3_spans = [[210u32, 270u32], [316u32, 460u32]];
+        let mut t3 = PrefixHistory::with_core_parameters_salt_and_overlay(
+            identity,
+            params,
+            None,
+            Some(make_overlay(Some(0x33))),
+        );
+        t3.append(&tokens[..512], &untrusted_span_conditioning_events(&t3_spans, 512))
+            .unwrap();
+
+        // 1. Exact non-aligned Turn 1 checkpoint (198) hits 100% in Turn 2 and Turn 3!
+        assert_eq!(t1.aligned_boundaries(), &t2.aligned_boundaries()[..3]);
+        assert_eq!(t1.key_at(198), t2.key_at(198));
+        assert_eq!(t1.key_at(198), t3.key_at(198));
+        // 2. Exact non-aligned Turn 2 checkpoint (310) hits 100% in Turn 3 even when Turn 3's
+        // new untrusted span starts 6 tokens later inside the exact same 64-tok block!
+        assert_eq!(t2.aligned_boundaries()[..4], t3.aligned_boundaries()[..4]);
+        assert_eq!(t2.key_at(310), t3.key_at(310));
+
+        // 3. Trusted continuation at [198..320) MUST NOT collide with Turn 2's untrusted [210..270)!
+        let mut t2_trusted = PrefixHistory::with_core_parameters_salt_and_overlay(
+            identity,
+            params,
+            None,
+            Some(make_overlay(None)),
+        );
+        t2_trusted.append(&tokens[..320], &[]).unwrap();
+        assert_eq!(t2_trusted.key_at(198), t2.key_at(198));
+        assert_ne!(t2_trusted.aligned_boundaries()[3], t2.aligned_boundaries()[3]);
+        assert_ne!(t2_trusted.aligned_boundaries()[4], t2.aligned_boundaries()[4]);
+
+        // 4. Single-token span boundary flip ([210, 270) vs [210, 271)) shares blocks 0..3 and
+        // diverges immediately at block 4 (tokens 256..320).
+        let mut t2_flip = PrefixHistory::with_core_parameters_salt_and_overlay(
+            identity,
+            params,
+            None,
+            Some(make_overlay(Some(0x23))),
+        );
+        t2_flip
+            .append(&tokens[..320], &untrusted_span_conditioning_events(&[[210, 271]], 320))
+            .unwrap();
+        assert_eq!(t2.aligned_boundaries()[..4], t2_flip.aligned_boundaries()[..4]);
+        assert_ne!(t2.aligned_boundaries()[4], t2_flip.aligned_boundaries()[4]);
+
+        // 5. Decode-after-prompt-end-span zero-collision:
+        // Req A: prompt_len=100, span=[64, 100], then decodes tokens 100..128 via append_trusted_decode_token.
+        // Req B: prompt_len=128, span=[64, 120] (untrusted extends into 100..120) -> MUST NOT collide past 100!
+        // Req C: prompt_len=128, span=[64, 100] (Turn 2 replay of Req A+decode) -> MUST hit 100% at 128!
+        let mut req_a = PrefixHistory::with_core_parameters_salt_and_overlay(
+            identity,
+            params,
+            None,
+            Some(make_overlay(Some(0xA1))),
+        );
+        req_a
+            .append(&tokens[..100], &untrusted_span_conditioning_events(&[[64, 100]], 100))
+            .unwrap();
+        assert!(req_a.ends_in_untrusted_span());
+        for &tok in &tokens[100..128] {
+            req_a.append_trusted_decode_token(tok).unwrap();
+        }
+        assert!(!req_a.ends_in_untrusted_span());
+
+        let mut req_b = PrefixHistory::with_core_parameters_salt_and_overlay(
+            identity,
+            params,
+            None,
+            Some(make_overlay(Some(0xB1))),
+        );
+        req_b
+            .append(&tokens[..128], &untrusted_span_conditioning_events(&[[64, 120]], 128))
+            .unwrap();
+
+        let mut req_c = PrefixHistory::with_core_parameters_salt_and_overlay(
+            identity,
+            params,
+            None,
+            Some(make_overlay(Some(0xC1))),
+        );
+        req_c
+            .append(&tokens[..128], &untrusted_span_conditioning_events(&[[64, 100]], 128))
+            .unwrap();
+
+        assert_eq!(req_a.key_at(100), req_b.key_at(100));
+        assert_ne!(req_a.key_at(101), req_b.key_at(101));
+        assert_ne!(req_a.aligned_boundaries()[1], req_b.aligned_boundaries()[1]);
+        assert_eq!(req_a.aligned_boundaries(), req_c.aligned_boundaries());
+        assert_eq!(req_a.key_at(100), req_c.key_at(100));
+
+        // 6. Vision image ConditioningEvent + untrusted span at identical position (pos=64)
+        // merges monotonically and isolates untrusted image from clean image.
+        let vision_ev = vec![ConditioningEvent {
+            position: 64,
+            identity: [0xEE; 32],
+        }];
+        let merged_img_untrusted = merge_untrusted_span_conditioning(&vision_ev, &[[64, 110]], 128);
+        assert_eq!(merged_img_untrusted.len(), 3);
+        assert_eq!(merged_img_untrusted[0].position, 64);
+        assert_eq!(merged_img_untrusted[0].identity, [0xEE; 32]);
+        assert_eq!(merged_img_untrusted[1].position, 64);
+        assert_eq!(merged_img_untrusted[2].position, 110);
+        let mut h_img_clean = PrefixHistory::with_core_parameters_salt_and_overlay(
+            identity,
+            params,
+            None,
+            Some(make_overlay(None)),
+        );
+        h_img_clean.append(&tokens[..128], &vision_ev).unwrap();
+        let mut h_img_untrusted = PrefixHistory::with_core_parameters_salt_and_overlay(
+            identity,
+            params,
+            None,
+            Some(make_overlay(Some(0x77))),
+        );
+        h_img_untrusted
+            .append(&tokens[..128], &merged_img_untrusted)
+            .unwrap();
+        assert_eq!(
+            h_img_clean.aligned_boundaries()[0],
+            h_img_untrusted.aligned_boundaries()[0]
+        );
+        assert_ne!(
+            h_img_clean.aligned_boundaries()[1],
+            h_img_untrusted.aligned_boundaries()[1]
+        );
+
+        // 7. Defensive normalization: unsorted/adjacent/overlapping spans equal canonical spans.
+        assert_eq!(
+            untrusted_span_conditioning_events(&[[130, 150], [64, 80], [80, 100], [70, 90]], 200),
+            untrusted_span_conditioning_events(&[[64, 100], [130, 150]], 200)
+        );
     }
 }

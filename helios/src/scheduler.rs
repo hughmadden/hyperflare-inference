@@ -6800,7 +6800,7 @@ impl RequestScheduler {
                         if let Some(copy) = request.copy_state.as_mut() {
                             copy.feed(token as i32);
                         }
-                        request.history.append(&[token], &[])?;
+                        request.history.append_trusted_decode_token(token)?;
                         request.tokens.push(token);
                         request.generated_tokens += 1;
                         generated.push(GeneratedToken {

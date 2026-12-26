@@ -2718,3 +2718,105 @@ fn try_remap_tail_pages_returns_false_without_mutation_when_pages_moved() {
     assert!(cache.owned_pages.contains(&PageId(11)));
     let _ = cache.stats();
 }
+
+#[test]
+fn split_compacted_ancestor_respects_causal_untrusted_span_toggle_boundaries() {
+    let mut cache = PrefixCheckpointCache::new([7; 32], 16, 8, 64).unwrap();
+    let full_tokens: Vec<u32> = (0..192).collect();
+    let base_spans = [[32u32, 96]];
+    let mut full = PrefixHistory::new([7; 32]);
+    let full_events = super::untrusted_span_conditioning_events(&base_spans, full_tokens.len());
+    full.append(&full_tokens, &full_events).unwrap();
+
+    // Publish A(64, p0) -> B(128, p1) -> C(192, p2), then compact B into C.
+    let a = created(&mut cache, &full, &proposal(None, 64, &[0], 0, 0));
+    let b = created(&mut cache, &full, &proposal(Some(a), 128, &[1], 1, 0));
+    let c = created(&mut cache, &full, &proposal(Some(b), 192, &[2], 2, 0));
+    cache.evict_checkpoint(b).unwrap();
+    assert_eq!(cache.checkpoint(c).unwrap().parent(), Some(a));
+    assert_eq!(cache.checkpoint(c).unwrap().tail_pages(), &[PageId(1), PageId(2)]);
+
+    // Negative 1: identical tokens but fully trusted (no untrusted spans) must NEVER split B.
+    let mut trusted = PrefixHistory::new([7; 32]);
+    trusted.append(&full_tokens, &[]).unwrap();
+    assert_eq!(cache.lookup_compacted(&trusted, 0, u64::MAX).unwrap(), None);
+
+    // Negative 2: shifted ENTER boundary ([33, 96) vs [32, 96)) must NEVER split B.
+    let mut shifted = PrefixHistory::new([7; 32]);
+    let shifted_events = super::untrusted_span_conditioning_events(&[[33, 96]], full_tokens.len());
+    shifted.append(&full_tokens, &shifted_events).unwrap();
+    assert_eq!(cache.lookup_compacted(&shifted, 0, u64::MAX).unwrap(), None);
+
+    // Negative 3: identical ENTER@32 (so A@64 matches) but extended EXIT@128 vs EXIT@96 must
+    // NOT split compacted ancestor B@128 (zero cross-span leak across EXIT boundary).
+    let mut extended = PrefixHistory::new([7; 32]);
+    let extended_events =
+        super::untrusted_span_conditioning_events(&[[32, 128]], full_tokens.len());
+    extended.append(&full_tokens, &extended_events).unwrap();
+    assert_eq!(cache.lookup(&extended).unwrap().checkpoint, Some(a));
+    assert_eq!(
+        cache.lookup_compacted(&extended, 64, u64::MAX).unwrap(),
+        None
+    );
+
+    // Negative 4: prompt ending inside untrusted span [32, 128) followed by a trusted decoded
+    // token via `append_trusted_decode_token` emits EXIT@128 and cannot collide with an
+    // extended [32, 160) untrusted span at token 128+.
+    let mut decode_closed = PrefixHistory::new([7; 32]);
+    let prompt_128_events = super::untrusted_span_conditioning_events(&[[32, 128]], 128);
+    decode_closed
+        .append(&full_tokens[..128], &prompt_128_events)
+        .unwrap();
+    assert!(decode_closed.ends_in_untrusted_span());
+    decode_closed.append_trusted_decode_token(full_tokens[128]).unwrap();
+    assert!(!decode_closed.ends_in_untrusted_span());
+    let mut extended_160 = PrefixHistory::new([7; 32]);
+    let ext_160_events = super::untrusted_span_conditioning_events(&[[32, 160]], 192);
+    extended_160.append(&full_tokens, &ext_160_events).unwrap();
+    assert_ne!(
+        decode_closed.key_at(129),
+        extended_160.key_at(129),
+        "decode EXIT@128 must stay isolated from an extended untrusted span"
+    );
+
+    // Positive: diverging multi-turn branch sharing [32, 96) and appending a NEW Turn 2
+    // untrusted tool output [140, 170) after token 128 splits B(128) cleanly with 0 page copies.
+    let mut turn2_tokens = full_tokens[..128].to_vec();
+    turn2_tokens.extend(900..964);
+    let turn2_events =
+        super::untrusted_span_conditioning_events(&[[32, 96], [140, 170]], turn2_tokens.len());
+    let mut turn2 = PrefixHistory::new([7; 32]);
+    turn2.append(&turn2_tokens, &turn2_events).unwrap();
+
+    assert_eq!(cache.lookup(&turn2).unwrap().checkpoint, Some(a));
+    let found = cache
+        .lookup_compacted(&turn2, 64, u64::MAX)
+        .unwrap()
+        .expect("matching causal untrusted-span prefix must hit compacted ancestor B");
+    assert_eq!(found.child, c);
+    assert_eq!(found.key, full.key_at(128).unwrap());
+
+    let new_b = cache
+        .split_compacted_ancestor(
+            c,
+            &turn2,
+            128,
+            StateSnapshot {
+                id: SnapshotId(5),
+                consumed_tokens: 128,
+            },
+            Fence(0),
+            RetentionRole::Endpoint,
+            1,
+            true,
+            CheckpointCost::default(),
+            true,
+        )
+        .unwrap()
+        .id();
+    assert_eq!(cache.checkpoint(new_b).unwrap().parent(), Some(a));
+    assert_eq!(cache.checkpoint(new_b).unwrap().tail_pages(), &[PageId(1)]);
+    assert_eq!(cache.checkpoint(c).unwrap().parent(), Some(new_b));
+    assert_eq!(cache.checkpoint(c).unwrap().tail_pages(), &[PageId(2)]);
+    assert_eq!(cache.page_chain(new_b).unwrap(), vec![PageId(0), PageId(1)]);
+}
