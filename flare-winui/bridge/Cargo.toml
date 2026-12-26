@@ -18,3 +18,7 @@ strip = "symbols"
 
 [dev-dependencies]
 tempfile = "3"
+
+[patch.crates-io]
+simdutf8 = { git = "https://github.com/rusticstuff/simdutf8.git", rev = "1890235e87c59a44d45efa6a44fcf9b7166183d4" }
+image-webp = { path = "../../third_party/image-webp" }

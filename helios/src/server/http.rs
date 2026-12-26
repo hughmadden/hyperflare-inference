@@ -101,9 +101,6 @@ pub(super) fn decode_json_body<'a>(bytes: &'a [u8], encoding: &str, limit: usize
         name if name.eq_ignore_ascii_case("deflate") => {
             Some(Box::new(flate2::read::ZlibDecoder::new(bytes)))
         }
-        name if name.eq_ignore_ascii_case("br") => {
-            Some(Box::new(brotli::Decompressor::new(bytes, 4096)))
-        }
         name if name.eq_ignore_ascii_case("zstd") => {
             let mut reader = zstd::stream::read::Decoder::new(bytes).map_err(invalid)?;
             reader.window_log_max(25).map_err(invalid)?;
@@ -1342,15 +1339,9 @@ mod tests {
         let mut deflate =
             flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         deflate.write_all(body).unwrap();
-        let mut brotli = Vec::new();
-        {
-            let mut writer = brotli::CompressorWriter::new(&mut brotli, 4096, 5, 22);
-            writer.write_all(body).unwrap();
-        }
         for (encodings, data) in [
             (["gzip", "GZip"], gzip.finish().unwrap()),
             (["deflate", "Deflate"], deflate.finish().unwrap()),
-            (["br", "BR"], brotli),
             (
                 ["zstd", "Zstd"],
                 zstd::stream::encode_all(&body[..], 1).unwrap(),
@@ -1369,10 +1360,13 @@ mod tests {
                 );
             }
         }
-        assert_eq!(
-            decode_body(b"{}", "unknown", 100).unwrap_err().0,
-            StatusCode::UNSUPPORTED_MEDIA_TYPE
-        );
+        for rejected in ["br", "BR", "unknown"] {
+            assert_eq!(
+                decode_body(b"{}", rejected, 100).unwrap_err().0,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Content-Encoding: {rejected} must be rejected"
+            );
+        }
         assert_eq!(
             decode_body(b"not gzip", "gzip", 100).unwrap_err().0,
             StatusCode::BAD_REQUEST

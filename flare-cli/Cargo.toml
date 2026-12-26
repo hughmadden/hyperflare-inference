@@ -26,7 +26,7 @@ toml = "0.8"
 clap = { version = "4.6", features = ["derive"] }
 flare-helios = { path = "../helios", features = ["runtime-core", "server"] }
 libc = "0.2.189"
-serde_json = "1.0"
+serde_json = "1.0.157"
 sha2 = "0.10.9"
 # Decompress release archives (.tgz on Linux, .zip deflate entries on Windows) during self-update.
 flate2 = "1.1.10"
@@ -52,3 +52,7 @@ sha2 = { version = "0.10.9", features = ["asm"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_Com", "Win32_UI_Shell", "Win32_Security", "Win32_Security_Authorization"] }
+
+[patch.crates-io]
+simdutf8 = { git = "https://github.com/rusticstuff/simdutf8.git", rev = "1890235e87c59a44d45efa6a44fcf9b7166183d4" }
+image-webp = { path = "../third_party/image-webp" }
