@@ -14475,6 +14475,15 @@ mod tests {
             qos: None,
         });
 
+        // W5-P2-01 decision matrix for mounting `/v1/{sleep,wake_up,cache/reset}` on main:
+        assert!(!super::super::should_mount_admin_control_on_main(true, false, false, true));
+        assert!(!super::super::should_mount_admin_control_on_main(true, true, false, true));
+        assert!(!super::super::should_mount_admin_control_on_main(false, true, false, true));
+        assert!(!super::super::should_mount_admin_control_on_main(false, false, false, false));
+        assert!(super::super::should_mount_admin_control_on_main(false, false, true, false));
+        assert!(super::super::should_mount_admin_control_on_main(false, false, true, true));
+        assert!(super::super::should_mount_admin_control_on_main(false, false, false, true));
+
         let main_sep = super::super::router_with_admin_control(
             state.clone(),
             &[],

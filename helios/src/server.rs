@@ -1559,11 +1559,17 @@ impl Server {
                     } else {
                         dedicated_admin_listener.as_ref().map(|(addr, _)| *addr)
                     };
+                    let mount_admin_control_on_main = should_mount_admin_control_on_main(
+                        state.qos.is_some(),
+                        dedicated_admin_listener.is_some(),
+                        mount_admin_on_main,
+                        state.admin_api_key.is_some(),
+                    );
                     let mut main_router = router_with_admin_control(
                         state.clone(),
                         &served_names,
                         max_body_bytes,
-                        mount_admin_on_main,
+                        mount_admin_control_on_main,
                     );
                     if mount_admin_on_main {
                         main_router = main_router
@@ -1870,6 +1876,22 @@ impl Drop for Server {
 
 /// Admin control routes (`/v1/sleep`, `/v1/wake_up`, `/v1/cache/reset`), mounted exclusively on
 /// `--admin-bind` when separated from the serving port.
+/// Return whether `/v1/{sleep,wake_up,cache/reset}` should mount on the main serving router.
+///
+/// Always `false` under Managed QoS (`state.qos.is_some()`) or when a dedicated `--admin-bind`
+/// listener is active. Otherwise `true` on loopback admin-enabled hosts, and also `true` on
+/// non-loopback unmanaged hosts when `--admin-api-key-file` is configured (preserving CLI/Orbit
+/// `--host 0.0.0.0 --admin-api-key-file` without `--admin-bind` while keeping unauthenticated
+/// non-loopback listeners fail-closed `404`).
+pub(in crate::server) fn should_mount_admin_control_on_main(
+    has_qos: bool,
+    has_dedicated_admin: bool,
+    mount_admin_on_main: bool,
+    has_admin_api_key: bool,
+) -> bool {
+    !has_qos && !has_dedicated_admin && (mount_admin_on_main || has_admin_api_key)
+}
+
 fn admin_control_router(state: Arc<HttpState>) -> Router {
     Router::new()
         .route("/v1/sleep", get(sleep_status_handler).post(sleep_handler))
