@@ -285,7 +285,7 @@ pub(super) fn validate_startup(
                 ),
             ));
         }
-        if same_canonical_socket(admin_bind, config.bind) {
+        if admin_bind.port() != 0 && same_canonical_socket(admin_bind, config.bind) {
             return Err(Error::admission(
                 AdmissionError::Invalid,
                 format!(

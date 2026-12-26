@@ -17,7 +17,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{
         Arc, RwLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -2454,7 +2454,22 @@ fn resolve_adapter_files(
 }
 
 fn read_bounded_file(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u8>> {
-    let meta = std::fs::metadata(path).map_err(|e| {
+    use std::io::Read as _;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let file = opts.open(path).map_err(|e| {
+        Error::admission(
+            AdmissionError::Invalid,
+            format!("cannot open {label}: {e}"),
+        )
+    })?;
+    let meta = file.metadata().map_err(|e| {
         Error::admission(
             AdmissionError::Invalid,
             format!("cannot stat {label}: {e}"),
@@ -2472,12 +2487,22 @@ fn read_bounded_file(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u
             format!("{label} size {} exceeds limit {max_bytes}", meta.len()),
         ));
     }
-    std::fs::read(path).map_err(|e| {
-        Error::admission(
+    let mut out = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| {
+            Error::admission(
+                AdmissionError::Invalid,
+                format!("cannot read {label}: {e}"),
+            )
+        })?;
+    if out.len() > max_bytes {
+        return Err(Error::admission(
             AdmissionError::Invalid,
-            format!("cannot read {label}: {e}"),
-        )
-    })
+            format!("{label} size exceeds limit {max_bytes}"),
+        ));
+    }
+    Ok(out)
 }
 
 /// Shared per-slot active request tracker held by [`OverlaySlotLease`] guards.
@@ -2545,6 +2570,8 @@ struct LoadedLoraSlot {
     active_tensor_bytes: usize,
     active_layers: Vec<usize>,
     active_projections: Vec<&'static str>,
+    /// Retained materialized per-rank uploads for replay after VMM sleep/wake (dropped on unload).
+    wake_uploads: Vec<Vec<OwnedUpload>>,
     draining: bool,
     tracker: Arc<SlotRefTracker>,
 }
@@ -2614,6 +2641,8 @@ struct SteeringProfileState {
     digest: Option<[u8; 32]>,
     summary: SteeringSummary,
     base_spec: SteeringRequest,
+    /// Retained materialized per-rank uploads when `digest.is_some()` (dropped on clear).
+    wake_uploads: Vec<Vec<OwnedUpload>>,
     tracker: Arc<SlotRefTracker>,
 }
 
@@ -2626,6 +2655,7 @@ impl SteeringProfileState {
                 profile: Some(profile),
                 ..SteeringRequest::default()
             },
+            wake_uploads: Vec::new(),
             tracker: SlotRefTracker::new(),
         }
     }
@@ -2643,6 +2673,8 @@ struct RouterBiasLayerSummary {
 struct RouterBiasProfileState {
     digest: Option<[u8; 32]>,
     active_layers: Vec<RouterBiasLayerSummary>,
+    /// Retained materialized per-rank uploads when `digest.is_some()` (dropped on clear).
+    wake_uploads: Vec<Vec<OwnedUpload>>,
     tracker: Arc<SlotRefTracker>,
 }
 
@@ -2651,6 +2683,7 @@ impl Default for RouterBiasProfileState {
         Self {
             digest: None,
             active_layers: Vec::new(),
+            wake_uploads: Vec::new(),
             tracker: SlotRefTracker::new(),
         }
     }
@@ -2667,6 +2700,8 @@ struct LiveOverlayState {
     steering_profiles: Vec<SteeringProfileState>,
     router_bias_profiles: Vec<RouterBiasProfileState>,
     lexotomy_entries: Vec<LexotomyEntry>,
+    /// Retained materialized per-rank uploads when `lexotomy_entries` is non-empty (dropped on clear).
+    lexotomy_wake_uploads: Vec<Vec<OwnedUpload>>,
     engram_overlay: Option<Arc<EngramOverlayState>>,
 }
 
@@ -2681,6 +2716,9 @@ pub(crate) struct OverlayManager {
     /// Serializes admin mutations (`POST`/`PATCH`/`DELETE`) so concurrent uploads and slot
     /// allocation never race.
     mutation_lock: Arc<tokio::sync::Mutex<()>>,
+    /// True while a post-wake overlay replay has not yet succeeded, keeping HTTP admission
+    /// closed until device overlay buffers match `live`.
+    wake_restore_pending: AtomicBool,
 }
 
 impl OverlayManager {
@@ -2730,10 +2768,77 @@ impl OverlayManager {
                     .map(|_| RouterBiasProfileState::default())
                     .collect(),
                 lexotomy_entries: Vec::new(),
+                lexotomy_wake_uploads: Vec::new(),
                 engram_overlay: None,
             }),
             mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
+            wake_restore_pending: AtomicBool::new(false),
         })
+    }
+
+    pub(super) fn is_wake_restore_pending(&self) -> bool {
+        self.wake_restore_pending.load(Ordering::Acquire)
+    }
+
+    pub(super) fn set_wake_restore_pending(&self, pending: bool) {
+        self.wake_restore_pending.store(pending, Ordering::Release);
+    }
+
+    /// Collect all retained per-rank uploads needed to restore active GPU-resident overlays
+    /// (LoRA slots, dynamic steering profiles, hot MoE router bias profiles, and lexotomy
+    /// entries) after a VMM sleep/wake cycle wipes zero-initialized device buffers.
+    ///
+    /// Returns an empty `Vec` with zero allocation when no overlays are active.
+    pub(crate) fn wake_restore_uploads(&self) -> Vec<Vec<OwnedUpload>> {
+        let world_size = self.geometry.world_size;
+        if world_size == 0 {
+            return Vec::new();
+        }
+        let live = self.live.read().unwrap_or_else(|e| e.into_inner());
+        let has_lora = live
+            .slots
+            .iter()
+            .flatten()
+            .any(|slot| !slot.draining && !slot.wake_uploads.is_empty());
+        let has_steering = live
+            .steering_profiles
+            .iter()
+            .any(|p| p.digest.is_some() && !p.wake_uploads.is_empty());
+        let has_router_bias = live
+            .router_bias_profiles
+            .iter()
+            .any(|p| p.digest.is_some() && !p.wake_uploads.is_empty());
+        let has_lexotomy =
+            !live.lexotomy_entries.is_empty() && !live.lexotomy_wake_uploads.is_empty();
+        if !has_lora && !has_steering && !has_router_bias && !has_lexotomy {
+            return Vec::new();
+        }
+        let mut combined: Vec<Vec<OwnedUpload>> =
+            (0..world_size).map(|_| Vec::new()).collect();
+        let append_per_rank = |dst: &mut [Vec<OwnedUpload>], src: &[Vec<OwnedUpload>]| {
+            for (rank_dst, rank_src) in dst.iter_mut().zip(src.iter()) {
+                rank_dst.extend(rank_src.iter().cloned());
+            }
+        };
+        for slot in live.slots.iter().flatten() {
+            if !slot.draining && !slot.wake_uploads.is_empty() {
+                append_per_rank(&mut combined, &slot.wake_uploads);
+            }
+        }
+        for profile in &live.steering_profiles {
+            if profile.digest.is_some() && !profile.wake_uploads.is_empty() {
+                append_per_rank(&mut combined, &profile.wake_uploads);
+            }
+        }
+        for profile in &live.router_bias_profiles {
+            if profile.digest.is_some() && !profile.wake_uploads.is_empty() {
+                append_per_rank(&mut combined, &profile.wake_uploads);
+            }
+        }
+        if has_lexotomy {
+            append_per_rank(&mut combined, &live.lexotomy_wake_uploads);
+        }
+        combined
     }
 
     pub(super) fn steering_geometry(&self) -> Option<&SteeringGeometry> {
@@ -2917,6 +3022,11 @@ impl OverlayManager {
             self.geometry.world_size,
             other_active,
         )?;
+        let wake_uploads = if digest.is_some() {
+            uploads.clone()
+        } else {
+            Vec::new()
+        };
         upload(uploads)?;
         {
             let mut live = self.live.write().unwrap_or_else(|e| e.into_inner());
@@ -2925,6 +3035,7 @@ impl OverlayManager {
                 digest,
                 summary,
                 base_spec: normalized,
+                wake_uploads,
                 tracker,
             };
         }
@@ -2986,6 +3097,7 @@ impl OverlayManager {
                         profile: Some(idx),
                         ..SteeringRequest::default()
                     },
+                    wake_uploads: Vec::new(),
                     tracker,
                 };
             }
@@ -3040,6 +3152,11 @@ impl OverlayManager {
             self.geometry.world_size,
             other_active,
         )?;
+        let wake_uploads = if digest.is_some() {
+            uploads.clone()
+        } else {
+            Vec::new()
+        };
         upload(uploads)?;
         {
             let mut live = self.live.write().unwrap_or_else(|e| e.into_inner());
@@ -3047,6 +3164,7 @@ impl OverlayManager {
             live.router_bias_profiles[profile] = RouterBiasProfileState {
                 digest,
                 active_layers,
+                wake_uploads,
                 tracker,
             };
         }
@@ -3104,6 +3222,7 @@ impl OverlayManager {
                 *p = RouterBiasProfileState {
                     digest: None,
                     active_layers: Vec::new(),
+                    wake_uploads: Vec::new(),
                     tracker,
                 };
             }
@@ -3519,7 +3638,7 @@ impl OverlayManager {
         drop(safetensors_bytes);
         drop(adapter_config);
         let per_rank = shard_adapter_for_ranks(&parsed, lora_geom, chosen_slot)?;
-        upload(per_rank)?;
+        upload(per_rank.clone())?;
 
         let active_layers: Vec<usize> = parsed
             .pairs
@@ -3551,6 +3670,7 @@ impl OverlayManager {
             active_tensor_bytes: parsed.active_tensor_bytes,
             active_layers,
             active_projections,
+            wake_uploads: per_rank,
             draining: false,
             tracker: SlotRefTracker::new(),
         };
@@ -5302,14 +5422,22 @@ fn peer_is_loopback(extensions: &axum::http::Extensions) -> bool {
 }
 
 /// True when `auth_header` satisfies the dedicated admin authentication policy:
-/// constant-time `Bearer <admin_api_key>` when configured, or explicit
-/// `allow_unauthenticated_admin` when no admin key is configured (fail-closed otherwise).
+/// constant-time `Bearer <admin_api_key>` when configured; or when `admin_api_key` is
+/// unset and `allow_unauthenticated_admin` is enabled (outside Signed QoS), requires
+/// constant-time `Bearer <api_key>` whenever a serving `api_key` is configured.
 pub(super) fn has_valid_admin_auth(state: &HttpState, auth_header: Option<&[u8]>) -> bool {
     if let Some(admin_key) = &state.admin_api_key {
         let bearer = auth_header.and_then(|value| value.strip_prefix(b"Bearer "));
         return bearer.is_some_and(|v| super::constant_time_eq(v, admin_key.as_bytes()));
     }
-    state.qos.is_none() && state.allow_unauthenticated_admin
+    if !(state.qos.is_none() && state.allow_unauthenticated_admin) {
+        return false;
+    }
+    if let Some(api_key) = &state.api_key {
+        let bearer = auth_header.and_then(|value| value.strip_prefix(b"Bearer "));
+        return bearer.is_some_and(|v| super::constant_time_eq(v, api_key.as_bytes()));
+    }
+    true
 }
 
 /// True when request extensions indicate a loopback peer (`127.0.0.1` / `::1`) on a
@@ -5328,13 +5456,37 @@ pub(super) fn is_admin_authorized_parts(
 
 /// True when `request` arrived from a loopback peer (`127.0.0.1` / `::1`) on a listener
 /// that allows admin controls AND presented valid dedicated admin credentials.
+///
+/// When `admin_api_key` is unset (`allow_unauthenticated_admin`), non-`GET/HEAD/OPTIONS`
+/// HTTP requests must also satisfy `check_browser_origin_headers` to block cross-origin
+/// privilege elevation.
 pub(super) fn is_admin_authorized_request(state: &HttpState, request: &Request) -> bool {
     let mut values = request.headers().get_all(header::AUTHORIZATION).iter();
     let first = values.next();
     if values.next().is_some() {
         return false;
     }
-    is_admin_authorized_parts(state, request.extensions(), first.map(|v| v.as_bytes()))
+    if !is_admin_authorized_parts(state, request.extensions(), first.map(|v| v.as_bytes())) {
+        return false;
+    }
+    if state.admin_api_key.is_none()
+        && !matches!(
+            *request.method(),
+            axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+        )
+        && super::check_browser_origin_headers(
+            request.headers(),
+            request
+                .uri()
+                .authority()
+                .map(axum::http::uri::Authority::as_str),
+            &state.allowed_origins,
+        )
+        .is_err()
+    {
+        return false;
+    }
+    true
 }
 
 /// Header-map variant of [`is_admin_authorized_request`] for WebSocket upgrade handlers.
@@ -5342,13 +5494,23 @@ pub(super) fn is_admin_authorized_headers(
     state: &HttpState,
     extensions: &axum::http::Extensions,
     headers: &axum::http::HeaderMap,
+    uri_authority: Option<&str>,
 ) -> bool {
     let mut values = headers.get_all(header::AUTHORIZATION).iter();
     let first = values.next();
     if values.next().is_some() {
         return false;
     }
-    is_admin_authorized_parts(state, extensions, first.map(|v| v.as_bytes()))
+    if !is_admin_authorized_parts(state, extensions, first.map(|v| v.as_bytes())) {
+        return false;
+    }
+    if state.admin_api_key.is_none()
+        && super::check_browser_origin_headers(headers, uri_authority, &state.allowed_origins)
+            .is_err()
+    {
+        return false;
+    }
+    true
 }
 
 /// Tonic gRPC variant of [`is_admin_authorized_request`].
@@ -5357,8 +5519,21 @@ pub(super) fn is_admin_authorized_grpc(
     extensions: &axum::http::Extensions,
     metadata: &tonic::metadata::MetadataMap,
 ) -> bool {
-    let auth = metadata.get("authorization").map(|v| v.as_bytes());
-    is_admin_authorized_parts(state, extensions, auth)
+    let mut values = metadata.get_all("authorization").iter();
+    let first = values.next();
+    if values.next().is_some() {
+        return false;
+    }
+    if !is_admin_authorized_parts(state, extensions, first.map(|v| v.as_bytes())) {
+        return false;
+    }
+    if state.admin_api_key.is_none()
+        && super::check_browser_origin_headers(metadata.as_ref(), None, &state.allowed_origins)
+            .is_err()
+    {
+        return false;
+    }
+    true
 }
 
 /// Fail-closed gate rejecting client-supplied `untrusted_spans`, `untrusted_image_indices`,
@@ -6602,6 +6777,11 @@ async fn post_lexotomy(
             Err(err) => return map_overlay_error(err),
         };
     let _guard = state.overlays.mutation_lock.lock().await;
+    let wake_uploads = if entries.is_empty() {
+        Vec::new()
+    } else {
+        uploads.clone()
+    };
     let runtime_for_blocking = Arc::clone(&model_runtime);
     match tokio::task::spawn_blocking(move || runtime_for_blocking.upload_rank_buffers(uploads))
         .await
@@ -6618,6 +6798,7 @@ async fn post_lexotomy(
     {
         let mut live = state.overlays.live.write().unwrap_or_else(|e| e.into_inner());
         live.lexotomy_entries = entries;
+        live.lexotomy_wake_uploads = wake_uploads;
     }
     (StatusCode::OK, Json(state.overlays.status_lexotomy_json())).into_response()
 }
@@ -12912,5 +13093,953 @@ mod tests {
         server_task.abort();
         let _ = runtime.close();
         let _ = std::fs::remove_dir_all(&lora_dir);
+    }
+
+    fn http_request_raw_headers(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> (u16, Value) {
+        let mut sock = TcpStream::connect(addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n",
+            addr.port()
+        );
+        for &(k, v) in extra_headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+        sock.write_all(req.as_bytes()).unwrap();
+        sock.write_all(body).unwrap();
+        let mut resp = Vec::new();
+        sock.read_to_end(&mut resp).unwrap();
+        let text = String::from_utf8(resp).unwrap();
+        let (head, rest) = text.split_once("\r\n\r\n").unwrap();
+        let status: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let json: Value = serde_json::from_str(rest).unwrap_or_else(|_| json!({ "raw": rest }));
+        (status, json)
+    }
+
+    /// `W2C-P0-01`: when `api_key=Some("user-key")`, `admin_api_key=None`, and
+    /// `allow_unauthenticated_admin=true`, `/v1/*` MUST NOT bypass API-key auth or
+    /// silently escalate cross-origin or unauthenticated callers to `admin_authorized`.
+    #[tokio::test]
+    async fn authorize_rejects_unauthenticated_and_cross_origin_escalation_when_admin_key_unset() {
+        let (base_state, runtime, _, _, _, _) = build_lab_v1_test_harness(1, 2, 4, 16);
+        let state = Arc::new(HttpState {
+            first_response: Arc::clone(&base_state.first_response),
+            log_to_stderr: false,
+            runtime: base_state.runtime.clone(),
+            capabilities: Arc::clone(&base_state.capabilities),
+            frontend: Arc::clone(&base_state.frontend),
+            images: None,
+            frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            ingress_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            control_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            telemetry_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            websockets: Arc::default(),
+            max_body_bytes: 2 * 1024 * 1024,
+            frontend_capacity: 2,
+            ingress_capacity: 8,
+            run: super::super::run_id(),
+            ids: Default::default(),
+            api_key: Some("user-key".to_owned()),
+            allowed_origins: Vec::new(),
+            admin_api_key: None,
+            allow_unauthenticated_admin: true,
+            owner_header: None,
+            enable_grpc_continuations: false,
+            videos: None,
+            voice_store: None,
+            responses: Arc::new(super::super::responses::ResponseStore::default()),
+            continuations: Arc::new(super::super::continuations::ContinuationStore::default()),
+            served_names: Vec::new(),
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model: base_state.response_model.clone(),
+            aliases: Arc::clone(&base_state.aliases),
+            overlays: Arc::clone(&base_state.overlays),
+            observatory: Arc::clone(&base_state.observatory),
+            started: Instant::now(),
+            generated: Mutex::new(VecDeque::new()),
+            accepting: Mutex::new(true),
+            sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Level1,
+            wake_on_request: false,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+            shutdown_tx: tokio::sync::watch::channel(false).0,
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
+            traces: Arc::clone(&base_state.traces),
+            qos: None,
+        });
+
+        let app = super::super::router(state.clone(), &[], state.max_body_bytes)
+            .layer(axum::Extension(super::super::AdminListenerEnabled(true)));
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let listener = super::super::listener::HttpListener::new(tcp);
+        let server_task = tokio::spawn(super::super::listener::serve_http(
+            listener,
+            app,
+            std::future::pending::<()>(),
+        ));
+
+        let chat_body = serde_json::to_vec(&json!({
+            "model": state.response_model,
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 1,
+        }))
+        .unwrap();
+
+        // 1. Unauthenticated POST /v1/chat/completions -> 401 (no admin_api_key bypass).
+        let body1 = chat_body.clone();
+        let (st1, resp1) = tokio::task::spawn_blocking(move || {
+            http_request_raw_headers(
+                addr,
+                "POST",
+                "/v1/chat/completions",
+                &[("Content-Type", "application/json")],
+                &body1,
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(st1, 401, "unauthenticated /v1/chat/completions must 401: {resp1}");
+
+        // 2. Cross-origin POST /v1/chat/completions without key -> 401.
+        let body2 = chat_body.clone();
+        let (st2, resp2) = tokio::task::spawn_blocking(move || {
+            http_request_raw_headers(
+                addr,
+                "POST",
+                "/v1/chat/completions",
+                &[
+                    ("Content-Type", "application/json"),
+                    ("Origin", "https://evil.example"),
+                ],
+                &body2,
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(st2, 401, "cross-origin unauth /v1/chat/completions must 401: {resp2}");
+
+        // 3. Valid Bearer user-key + cross-origin Origin + untrusted_spans -> 403 (non-admin).
+        let span_body = serde_json::to_vec(&json!({
+            "model": state.response_model,
+            "messages": [{"role": "user", "content": "hello world"}],
+            "max_tokens": 1,
+            "untrusted_spans": [[0, 1]],
+        }))
+        .unwrap();
+        let (st3, resp3) = tokio::task::spawn_blocking(move || {
+            http_request_raw_headers(
+                addr,
+                "POST",
+                "/v1/chat/completions",
+                &[
+                    ("Content-Type", "application/json"),
+                    ("Authorization", "Bearer user-key"),
+                    ("Origin", "https://evil.example"),
+                ],
+                &span_body,
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            st3, 403,
+            "cross-origin Bearer user-key with untrusted_spans must reject elevation with 403: {resp3}"
+        );
+
+        // 4. Duplicate Authorization headers fail closed on HTTP, WebSocket headers, and gRPC metadata.
+        let mut exts = axum::http::Extensions::new();
+        exts.insert(super::super::AdminListenerEnabled(true));
+        exts.insert(ConnectInfo(super::super::listener::PeerAddr(
+            "127.0.0.1:42000".parse().unwrap(),
+        )));
+
+        let mut dup_headers = axum::http::HeaderMap::new();
+        dup_headers.append(header::AUTHORIZATION, "Bearer user-key".parse().unwrap());
+        dup_headers.append(header::AUTHORIZATION, "Bearer user-key".parse().unwrap());
+        assert!(!is_admin_authorized_headers(
+            &state,
+            &exts,
+            &dup_headers,
+            None,
+        ));
+
+        let mut evil_ws_headers = axum::http::HeaderMap::new();
+        evil_ws_headers.insert(header::AUTHORIZATION, "Bearer user-key".parse().unwrap());
+        evil_ws_headers.insert(header::ORIGIN, "https://evil.example".parse().unwrap());
+        assert!(!is_admin_authorized_headers(
+            &state,
+            &exts,
+            &evil_ws_headers,
+            Some("127.0.0.1:8000"),
+        ));
+
+        let mut good_ws_headers = axum::http::HeaderMap::new();
+        good_ws_headers.insert(header::AUTHORIZATION, "Bearer user-key".parse().unwrap());
+        assert!(is_admin_authorized_headers(
+            &state,
+            &exts,
+            &good_ws_headers,
+            None,
+        ));
+
+        let mut grpc_meta = tonic::metadata::MetadataMap::new();
+        assert!(
+            !is_admin_authorized_grpc(&state, &exts, &grpc_meta),
+            "gRPC without Bearer user-key must not be admin-authorized"
+        );
+        grpc_meta.insert("authorization", "Bearer user-key".parse().unwrap());
+        assert!(is_admin_authorized_grpc(&state, &exts, &grpc_meta));
+        grpc_meta.append("authorization", "Bearer user-key".parse().unwrap());
+        assert!(
+            !is_admin_authorized_grpc(&state, &exts, &grpc_meta),
+            "duplicate gRPC authorization metadata must fail closed"
+        );
+
+        server_task.abort();
+        let _ = runtime.close();
+    }
+
+    /// `W2C-P0-02`: `AdmissionError::Conflict` from an active persistent worker on
+    /// `upload_rank_buffers` / `read_rank0_buffer` keeps `ModelRuntime::healthy() == true`
+    /// and is tolerated gracefully when probing `lora_layer_range`.
+    #[test]
+    fn persistent_worker_conflict_keeps_runtime_healthy_and_tolerates_lora_layer_range() {
+        let (config, mut manifest, frontend) = test_overlay_model_and_manifest(1);
+        let next_addr = manifest
+            .buffers
+            .iter()
+            .map(|b| b.address + b.nbytes)
+            .max()
+            .unwrap_or(0x10_0000)
+            .next_multiple_of(4096);
+        manifest.buffers.push(make_buffer(
+            "lora_layer_range",
+            Dtype::Int32,
+            vec![2],
+            next_addr,
+        ));
+
+        let conflict_flag = Arc::new(AtomicBool::new(true));
+        let conflict_for_exec = Arc::clone(&conflict_flag);
+        struct ConflictOverlayExec {
+            inner: MockOverlayExecutor,
+            conflict: Arc<AtomicBool>,
+        }
+        impl super::super::runtime::RuntimeExecutor for ConflictOverlayExec {
+            fn manifest(&self) -> &crate::execution::ExecutionManifest {
+                self.inner.manifest()
+            }
+            fn can_submit_step(&self, g: usize, req_empty: bool, blocks: bool) -> bool {
+                self.inner.can_submit_step(g, req_empty, blocks)
+            }
+            fn next_fence(&self) -> Result<crate::cache::Fence> {
+                self.inner.next_fence()
+            }
+            fn submit_step(
+                &mut self,
+                g: usize,
+                u: &[crate::execution::Upload<'_>],
+                req_empty: bool,
+                blocks: bool,
+            ) -> Result<Option<crate::cache::Fence>> {
+                self.inner.submit_step(g, u, req_empty, blocks)
+            }
+            fn poll(&mut self) -> Result<Option<crate::execution::FrameCompletion>> {
+                self.inner.poll()
+            }
+            fn park(&self) -> bool {
+                self.inner.park()
+            }
+            fn outstanding(&self) -> usize {
+                self.inner.outstanding()
+            }
+            fn has_copy_gate(&self) -> bool {
+                false
+            }
+            fn set_offload_background_urgent(&self, _: bool) {}
+            fn world_size(&self) -> usize {
+                1
+            }
+            fn upload_rank_buffers(&mut self, per_rank: Vec<Vec<OwnedUpload>>) -> Result<()> {
+                if self.conflict.load(Ordering::Acquire) {
+                    return Err(Error::admission(
+                        AdmissionError::Conflict,
+                        "cannot upload persistent buffers while persistent worker is active",
+                    ));
+                }
+                self.inner.upload_rank_buffers(per_rank)
+            }
+            fn read_rank0_buffer(
+                &mut self,
+                buffer: &str,
+                offset: usize,
+                nbytes: usize,
+            ) -> Result<Vec<u8>> {
+                if self.conflict.load(Ordering::Acquire) {
+                    return Err(Error::admission(
+                        AdmissionError::Conflict,
+                        "cannot read persistent buffers while persistent worker is active",
+                    ));
+                }
+                self.inner.read_rank0_buffer(buffer, offset, nbytes)
+            }
+            fn close(&mut self) -> crate::Shutdown {
+                self.inner.close()
+            }
+        }
+
+        let runtime = Arc::new(
+            super::super::ModelRuntime::start_with_executor(
+                manifest,
+                config.clone(),
+                8,
+                64,
+                frontend,
+                crate::scheduler::PolicyConfig::default(),
+                crate::scheduler::DiffusionPolicyConfig::default(),
+                move |m| {
+                    let cap = m.request_capacity();
+                    Ok(ConflictOverlayExec {
+                        inner: MockOverlayExecutor {
+                            manifest: m,
+                            world_size: 1,
+                            next_fence: 1,
+                            outstanding: VecDeque::new(),
+                            slot_consumed: vec![0; cap],
+                            slot_generated: vec![0; cap],
+                            submitted_frames: Arc::new(AtomicUsize::new(0)),
+                            hold_frame: Arc::new(AtomicBool::new(false)),
+                            upload_log: Arc::new(Mutex::new(Vec::new())),
+                            rank0_store: Arc::new(Mutex::new(HashMap::new())),
+                        },
+                        conflict: conflict_for_exec,
+                    })
+                },
+            )
+            .unwrap(),
+        );
+
+        let upload_err = runtime
+            .upload_rank_buffers(vec![vec![OwnedUpload {
+                buffer: "lora_global_active".into(),
+                offset: 0,
+                bytes: 1i32.to_le_bytes().to_vec(),
+            }]])
+            .unwrap_err();
+        assert!(matches!(
+            upload_err,
+            Error::Admission(AdmissionError::Conflict(_))
+        ));
+        assert!(
+            runtime.healthy(),
+            "AdmissionError::Conflict from upload_rank_buffers must keep ModelRuntime healthy"
+        );
+
+        let read_err = runtime
+            .read_rank0_buffer("lora_layer_range".into(), 0, 8)
+            .unwrap_err();
+        assert!(matches!(
+            read_err,
+            Error::Admission(AdmissionError::Conflict(_))
+        ));
+        assert!(
+            runtime.healthy(),
+            "AdmissionError::Conflict from read_rank0_buffer must keep ModelRuntime healthy"
+        );
+
+        // Matches Server::start's `lora_layer_range` tolerance path: Conflict falls back to Ok(None).
+        let geom = OverlayGeometry::discover(
+            runtime.manifest_buffers(),
+            runtime.world_size(),
+            config.contract.vocabulary,
+        )
+        .unwrap();
+        let manager = OverlayManager::new(geom, None, || {
+            match runtime.read_rank0_buffer("lora_layer_range".into(), 0, 8) {
+                Ok(raw) => {
+                    let s = i32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+                    let e = i32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
+                    Ok(Some((s, e)))
+                }
+                Err(Error::Admission(AdmissionError::Invalid(_) | AdmissionError::Conflict(_))) => {
+                    Ok(None)
+                }
+                Err(err) => Err(err),
+            }
+        })
+        .unwrap();
+        assert_eq!(manager.geometry.lora.as_ref().unwrap().layer_start, 0);
+
+        // Once the persistent worker stops, subsequent uploads succeed on the same healthy runtime.
+        conflict_flag.store(false, Ordering::Release);
+        runtime
+            .upload_rank_buffers(vec![vec![OwnedUpload {
+                buffer: "lora_global_active".into(),
+                offset: 0,
+                bytes: 1i32.to_le_bytes().to_vec(),
+            }]])
+            .unwrap();
+        assert!(runtime.healthy());
+        let _ = runtime.close();
+    }
+
+    /// `W2C-P1-01`: VMM sleep (`Level2` / discard-all) zeroes persistent overlay and tap buffers;
+    /// `POST /v1/wake_up` replays retained LoRA + steering + router-bias + lexotomy uploads
+    /// BEFORE reopening HTTP admission, fails closed (keeping admission paused) if replay fails,
+    /// re-enables `obs_tap_enable` when `tap_hub.is_active()`, and drops retained payloads on clear/delete.
+    #[tokio::test]
+    async fn sleep_wake_replays_lora_and_steering_wake_restore_before_reopening_admission() {
+        use crate::execution::{SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome};
+
+        struct MockWakeSleepController {
+            sleeping: Mutex<Option<SleepLevel>>,
+            rank0_store: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+        }
+        impl SleepController for MockWakeSleepController {
+            fn validate(&self, _level: SleepLevel) -> Result<()> {
+                Ok(())
+            }
+            fn status(&self) -> SleepStatus {
+                let guard = self.sleeping.lock().unwrap();
+                SleepStatus {
+                    is_sleeping: guard.is_some(),
+                    level: guard.map(SleepLevel::as_u8),
+                    reclaimed_bytes: if guard.is_some() { 4096 } else { 0 },
+                    kept_mapped_bytes: 0,
+                    host_backup_bytes: 0,
+                }
+            }
+            fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+                *self.sleeping.lock().unwrap() = Some(level);
+                // Simulate VMM Level2 discard zeroing all zero-initialized overlay & tap buffers.
+                self.rank0_store.lock().unwrap().clear();
+                Ok(SleepOutcome {
+                    level: level.as_u8(),
+                    reclaimed_bytes: 4096,
+                    kept_mapped_bytes: 0,
+                    host_backup_bytes: 0,
+                })
+            }
+            fn wake(&self) -> Result<WakeOutcome> {
+                *self.sleeping.lock().unwrap() = None;
+                Ok(WakeOutcome {
+                    restored_bytes: 4096,
+                })
+            }
+        }
+
+        let (config, mut manifest, frontend) = test_overlay_model_and_manifest(1);
+        let mut next_addr = manifest
+            .buffers
+            .iter()
+            .map(|b| b.address + b.nbytes)
+            .max()
+            .unwrap_or(0x10_0000)
+            .next_multiple_of(4096);
+        let mut push_buf = |name: &str, dtype: Dtype, shape: Vec<usize>| {
+            let buf = make_buffer(name, dtype, shape, next_addr);
+            next_addr = (next_addr + buf.nbytes.max(64)).next_multiple_of(64);
+            manifest.buffers.push(buf);
+        };
+        push_buf("obs_router_bias_enable", Dtype::Int32, vec![1]);
+        push_buf("obs_router_bias_active", Dtype::Int32, vec![1, 4]);
+        push_buf("obs_router_bias_table", Dtype::Bfloat16, vec![1, 4, 8]);
+        push_buf("obs_tap_enable", Dtype::Int32, vec![1]);
+        push_buf("obs_tap_written_seq", Dtype::Int64, vec![1]);
+        push_buf("obs_tap_buf", Dtype::Bfloat16, vec![4, 2, 16]);
+
+        let capabilities = Arc::new(
+            crate::model::CoreCapabilities::from_contract(&config.contract, &manifest).unwrap(),
+        );
+        let rank0_store = Arc::new(Mutex::new(HashMap::<String, Vec<u8>>::new()));
+        let upload_log = Arc::new(Mutex::new(Vec::new()));
+        let fail_next_upload = Arc::new(AtomicBool::new(false));
+        let accepting_observed_during_replay: Arc<Mutex<Vec<bool>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let accepting_cell: Arc<Mutex<Option<Arc<HttpState>>>> = Arc::new(Mutex::new(None));
+
+        struct WakeSpyExec {
+            inner: MockOverlayExecutor,
+            fail_next_upload: Arc<AtomicBool>,
+            accepting_observed: Arc<Mutex<Vec<bool>>>,
+            state_ref: Arc<Mutex<Option<Arc<HttpState>>>>,
+        }
+        impl super::super::runtime::RuntimeExecutor for WakeSpyExec {
+            fn manifest(&self) -> &crate::execution::ExecutionManifest {
+                self.inner.manifest()
+            }
+            fn can_submit_step(&self, g: usize, req_empty: bool, blocks: bool) -> bool {
+                self.inner.can_submit_step(g, req_empty, blocks)
+            }
+            fn next_fence(&self) -> Result<crate::cache::Fence> {
+                self.inner.next_fence()
+            }
+            fn submit_step(
+                &mut self,
+                g: usize,
+                u: &[crate::execution::Upload<'_>],
+                req_empty: bool,
+                blocks: bool,
+            ) -> Result<Option<crate::cache::Fence>> {
+                self.inner.submit_step(g, u, req_empty, blocks)
+            }
+            fn poll(&mut self) -> Result<Option<crate::execution::FrameCompletion>> {
+                self.inner.poll()
+            }
+            fn park(&self) -> bool {
+                self.inner.park()
+            }
+            fn outstanding(&self) -> usize {
+                self.inner.outstanding()
+            }
+            fn has_copy_gate(&self) -> bool {
+                false
+            }
+            fn set_offload_background_urgent(&self, _: bool) {}
+            fn world_size(&self) -> usize {
+                1
+            }
+            fn upload_rank_buffers(&mut self, per_rank: Vec<Vec<OwnedUpload>>) -> Result<()> {
+                if self.fail_next_upload.swap(false, Ordering::AcqRel) {
+                    return Err(Error::admission(
+                        AdmissionError::Conflict,
+                        "injected wake replay upload failure",
+                    ));
+                }
+                if let Some(st) = self.state_ref.lock().unwrap().as_ref() {
+                    let is_accepting = *st.accepting.lock().unwrap();
+                    self.accepting_observed.lock().unwrap().push(is_accepting);
+                }
+                self.inner.upload_rank_buffers(per_rank)
+            }
+            fn read_rank0_buffer(
+                &mut self,
+                buffer: &str,
+                offset: usize,
+                nbytes: usize,
+            ) -> Result<Vec<u8>> {
+                self.inner.read_rank0_buffer(buffer, offset, nbytes)
+            }
+            fn close(&mut self) -> crate::Shutdown {
+                self.inner.close()
+            }
+        }
+
+        let store_for_exec = Arc::clone(&rank0_store);
+        let uploads_for_exec = Arc::clone(&upload_log);
+        let fail_for_exec = Arc::clone(&fail_next_upload);
+        let obs_for_exec = Arc::clone(&accepting_observed_during_replay);
+        let state_ref_for_exec = Arc::clone(&accepting_cell);
+        let runtime = Arc::new(
+            super::super::ModelRuntime::start_with_executor(
+                manifest,
+                config.clone(),
+                8,
+                64,
+                frontend.clone(),
+                crate::scheduler::PolicyConfig::default(),
+                crate::scheduler::DiffusionPolicyConfig::default(),
+                move |m| {
+                    let cap = m.request_capacity();
+                    Ok(WakeSpyExec {
+                        inner: MockOverlayExecutor {
+                            manifest: m,
+                            world_size: 1,
+                            next_fence: 1,
+                            outstanding: VecDeque::new(),
+                            slot_consumed: vec![0; cap],
+                            slot_generated: vec![0; cap],
+                            submitted_frames: Arc::new(AtomicUsize::new(0)),
+                            hold_frame: Arc::new(AtomicBool::new(false)),
+                            upload_log: uploads_for_exec,
+                            rank0_store: store_for_exec,
+                        },
+                        fail_next_upload: fail_for_exec,
+                        accepting_observed: obs_for_exec,
+                        state_ref: state_ref_for_exec,
+                    })
+                },
+            )
+            .unwrap(),
+        );
+        runtime.attach_sleep_controller(Arc::new(MockWakeSleepController {
+            sleeping: Mutex::new(None),
+            rank0_store: Arc::clone(&rank0_store),
+        }));
+
+        // Activate a live tap subscriber so `Worker::handle_wake` must re-upload `obs_tap_enable = 1`.
+        let tap_sub = runtime
+            .tap_hub()
+            .subscribe(Arc::clone(&runtime))
+            .await
+            .unwrap();
+        assert!(runtime.tap_hub().is_active());
+
+        let geometry = OverlayGeometry::discover(
+            runtime.manifest_buffers(),
+            runtime.world_size(),
+            config.contract.vocabulary,
+        )
+        .unwrap();
+        let overlays = Arc::new(OverlayManager::new(geometry, None, || Ok(None)).unwrap());
+        let aliases = Arc::new(RwLock::new(models::ModelAliases::new(
+            config.clone(),
+            capabilities.clone(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        )));
+        let state = Arc::new(HttpState {
+            first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
+            log_to_stderr: false,
+            runtime: super::super::ServingRuntime::Text {
+                model: runtime.clone(),
+                grammar: None,
+            },
+            capabilities,
+            frontend,
+            images: None,
+            frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            ingress_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            control_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            telemetry_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            websockets: Arc::default(),
+            max_body_bytes: 2 * 1024 * 1024,
+            frontend_capacity: 2,
+            ingress_capacity: 8,
+            run: super::super::run_id(),
+            ids: Default::default(),
+            api_key: None,
+            allowed_origins: Vec::new(),
+            admin_api_key: Some(TEST_ADMIN_KEY.to_owned()),
+            allow_unauthenticated_admin: false,
+            owner_header: None,
+            enable_grpc_continuations: false,
+            videos: None,
+            voice_store: None,
+            responses: Arc::new(super::super::responses::ResponseStore::default()),
+            continuations: Arc::new(super::super::continuations::ContinuationStore::default()),
+            served_names: Vec::new(),
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model: config.model_id.clone(),
+            aliases,
+            overlays: overlays.clone(),
+            observatory: super::super::observatory::ObservatoryState::empty(),
+            started: Instant::now(),
+            generated: Mutex::new(VecDeque::new()),
+            accepting: Mutex::new(true),
+            sleep_paused_admission: AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Level2,
+            wake_on_request: false,
+            last_activity_ms: Default::default(),
+            shutdown_tx: tokio::sync::watch::channel(false).0,
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
+            traces: Arc::new(super::super::traces::TraceStore::default()),
+            qos: None,
+        });
+        *accepting_cell.lock().unwrap() = Some(Arc::clone(&state));
+
+        let app = super::super::router(state.clone(), &[], state.max_body_bytes)
+            .merge(admin_router(state.clone()))
+            .layer(axum::Extension(super::super::AdminListenerEnabled(true)));
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let listener = super::super::listener::HttpListener::new(tcp);
+        let server_task = tokio::spawn(super::super::listener::serve_http(
+            listener,
+            app,
+            std::future::pending::<()>(),
+        ));
+
+        // 1. Load a LoRA slot, steering vector, router bias, and lexotomy entry.
+        assert!(overlays.wake_restore_uploads().is_empty());
+        let st_bytes = build_safetensors_bytes(&[
+            (
+                "layers.0.attn.linears.wq_a.lora_A.weight",
+                "BF16",
+                &[4, 16],
+                &bf16_bytes(&vec![0.25; 4 * 16]),
+            ),
+            (
+                "layers.0.attn.linears.wq_a.lora_B.weight",
+                "BF16",
+                &[8, 4],
+                &bf16_bytes(&vec![0.5; 8 * 4]),
+            ),
+        ]);
+        let post_lora = serde_json::to_vec(&json!({
+            "name": "wake-lora",
+            "slot": 0,
+            "safetensors_base64": base64::engine::general_purpose::STANDARD.encode(&st_bytes),
+            "adapter_config": {"r": 4, "lora_alpha": 8.0},
+        }))
+        .unwrap();
+        let (st, body) = tokio::task::spawn_blocking(move || {
+            http_request_raw(addr, "POST", "/admin/loras", Some("application/json"), &post_lora)
+        })
+        .await
+        .unwrap();
+        assert_eq!(st, 201, "{body}");
+
+        let post_steer = serde_json::to_vec(&json!({
+            "additives": [{
+                "layer": 0,
+                "mode": "plain",
+                "stream": 0,
+                "vector": vec![0.5_f32; 16],
+                "scale": 2.0,
+            }]
+        }))
+        .unwrap();
+        let (st, body) = tokio::task::spawn_blocking(move || {
+            http_request_raw(addr, "POST", "/admin/steering", Some("application/json"), &post_steer)
+        })
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "{body}");
+
+        let post_rb = serde_json::to_vec(&json!({
+            "layers": [{"layer": 0, "biases": [0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]}]
+        }))
+        .unwrap();
+        let (st, body) = tokio::task::spawn_blocking(move || {
+            http_request_raw(addr, "POST", "/admin/router_bias", Some("application/json"), &post_rb)
+        })
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "{body}");
+
+        let post_lex = serde_json::to_vec(&json!({
+            "entries": [{"token_id": 5, "bias": -2.5}]
+        }))
+        .unwrap();
+        let (st, body) = tokio::task::spawn_blocking(move || {
+            http_request_raw(addr, "POST", "/admin/lexotomy", Some("application/json"), &post_lex)
+        })
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "{body}");
+
+        let planned_restore = overlays.wake_restore_uploads();
+        assert_eq!(planned_restore.len(), 1);
+        assert!(planned_restore[0].iter().any(|u| u.buffer == "lora_global_active"));
+        assert!(planned_restore[0].iter().any(|u| u.buffer == "obs_steer_flags"));
+        assert!(planned_restore[0].iter().any(|u| u.buffer == "obs_router_bias_enable"));
+        assert!(planned_restore[0].iter().any(|u| u.buffer == "obs_lexotomy_count"));
+
+        // 2. Sleep(Level2 / DiscardAll) pauses admission and wipes mock device buffers.
+        let (st, body) = tokio::task::spawn_blocking(move || {
+            http_request_raw(
+                addr,
+                "POST",
+                "/v1/sleep",
+                Some("application/json"),
+                br#"{"level":2}"#,
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert!(rank0_store.lock().unwrap().is_empty(), "sleep(Level2) must wipe mock GPU buffers");
+        assert!(!*state.accepting.lock().unwrap(), "admission must be paused while sleeping");
+
+        // 3. If overlay replay fails during wake, admission MUST stay paused!
+        //    Note: Worker::handle_wake re-uploads obs_tap_enable first; succeed that, fail replay?
+        //    Drop tap_sub first? No: inject failure AFTER handle_wake succeeds by first waking with
+        //    tap active? Better: test tap_enable replay on success AND test replay failure directly!
+        //    Let's run the full sleep->wake success first, then sleep again and inject replay failure.
+        accepting_observed_during_replay.lock().unwrap().clear();
+        let (st, body) = tokio::task::spawn_blocking(move || {
+            http_request_raw(addr, "POST", "/v1/wake_up", Some("application/json"), b"{}")
+        })
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "wake_up must succeed: {body}");
+        assert!(*state.accepting.lock().unwrap(), "admission must reopen after wake replay");
+        assert!(!overlays.is_wake_restore_pending());
+
+        // Every upload performed during wake (obs_tap_enable + overlay replay) MUST have run
+        // while `state.accepting == false` (strictly before `restore_sleep_paused_admission`).
+        let obs = accepting_observed_during_replay.lock().unwrap().clone();
+        assert!(
+            obs.len() >= 2 && obs.iter().all(|&acc| !acc),
+            "all wake uploads (obs_tap_enable + overlays) must execute before admission reopens: {obs:?}"
+        );
+
+        // Verify all 4 overlay families AND obs_tap_enable are restored in mock GPU memory!
+        {
+            let store = rank0_store.lock().unwrap();
+            assert_eq!(store.get("lora_global_active").map(|b| &b[..4]), Some(&1i32.to_le_bytes()[..]));
+            assert!(store.contains_key("lora_wq_a_a"));
+            assert!(store.contains_key("obs_steer_add_plain"));
+            assert_eq!(store.get("obs_router_bias_enable").map(|b| &b[..4]), Some(&1i32.to_le_bytes()[..]));
+            assert_eq!(store.get("obs_lexotomy_count").map(|b| &b[..4]), Some(&1i32.to_le_bytes()[..]));
+            assert_eq!(store.get("obs_tap_enable").map(|b| &b[..4]), Some(&1i32.to_le_bytes()[..]));
+        }
+
+        // 4. Drop tap_sub so next wake only performs overlay replay, sleep again, inject failure on
+        //    overlay replay -> wake returns 409 AND admission stays paused until retry succeeds!
+        drop(tap_sub);
+        let (st, body) = tokio::task::spawn_blocking(move || {
+            http_request_raw(
+                addr,
+                "POST",
+                "/v1/sleep",
+                Some("application/json"),
+                br#"{"level":2}"#,
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "{body}");
+
+        fail_next_upload.store(true, Ordering::Release);
+        let (st, body) = tokio::task::spawn_blocking(move || {
+            http_request_raw(addr, "POST", "/v1/wake_up", Some("application/json"), b"{}")
+        })
+        .await
+        .unwrap();
+        assert_eq!(st, 409, "failed overlay replay must fail wake_up: {body}");
+        assert!(
+            !*state.accepting.lock().unwrap(),
+            "failed overlay replay must keep HTTP admission paused"
+        );
+        assert!(overlays.is_wake_restore_pending());
+
+        // Retrying wake_up succeeds, replays overlays, clears pending flag, and reopens admission.
+        let (st, body) = tokio::task::spawn_blocking(move || {
+            http_request_raw(addr, "POST", "/v1/wake_up", Some("application/json"), b"{}")
+        })
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "retry wake_up must succeed: {body}");
+        assert!(*state.accepting.lock().unwrap());
+        assert!(!overlays.is_wake_restore_pending());
+
+        // 5. Deleting/clearing all overlays drops all retained wake payloads.
+        let (st, _) = tokio::task::spawn_blocking(move || {
+            http_request_raw(addr, "DELETE", "/admin/loras/wake-lora", None, b"")
+        })
+        .await
+        .unwrap();
+        assert_eq!(st, 200);
+        let (st, _) = tokio::task::spawn_blocking(move || {
+            http_request_raw(addr, "DELETE", "/admin/steering", None, b"")
+        })
+        .await
+        .unwrap();
+        assert_eq!(st, 200);
+        let (st, _) = tokio::task::spawn_blocking(move || {
+            http_request_raw(addr, "DELETE", "/admin/router_bias", None, b"")
+        })
+        .await
+        .unwrap();
+        assert_eq!(st, 200);
+        let (st, _) = tokio::task::spawn_blocking(move || {
+            http_request_raw(
+                addr,
+                "POST",
+                "/admin/lexotomy",
+                Some("application/json"),
+                br#"{"clear":true}"#,
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(st, 200);
+        assert!(
+            overlays.wake_restore_uploads().is_empty(),
+            "deleting/clearing all overlays must drop all retained wake payloads"
+        );
+
+        server_task.abort();
+        let _ = runtime.close();
+    }
+
+    /// `W2C-P1-02`: non-QoS `bind=127.0.0.1:0` + `admin_bind=Some(127.0.0.1:0)` must bind
+    /// two distinct listeners instead of collapsing onto one socket.
+    #[test]
+    fn non_qos_ephemeral_bind_and_admin_bind_zero_bind_two_distinct_listeners() {
+        let (state, runtime, _, _, _, _) = build_lab_v1_test_harness(1, 1, 2, 8);
+        let server = super::super::Server::spawn_http_server(
+            Arc::clone(&state),
+            state.runtime.clone(),
+            "127.0.0.1:0".parse().unwrap(),
+            Some("127.0.0.1:0".parse().unwrap()),
+            false,
+            Vec::new(),
+            1024 * 1024,
+            64,
+        )
+        .unwrap();
+        let main_addr = server.address();
+        let admin_addr = server
+            .admin_address()
+            .expect("dedicated ephemeral admin_bind must expose admin_address");
+        assert_ne!(
+            main_addr, admin_addr,
+            "bind=127.0.0.1:0 and admin_bind=127.0.0.1:0 must bind distinct listeners"
+        );
+        // Main listener must not mount /admin/loras; dedicated admin listener serves it.
+        let (st_main, _) = http_request_raw(main_addr, "GET", "/admin/loras", None, b"");
+        assert_eq!(st_main, 404);
+        let (st_admin, _) = http_request_raw(admin_addr, "GET", "/admin/loras", None, b"");
+        assert_eq!(st_admin, 200);
+        assert!(server.close().drained);
+        drop(runtime);
+    }
+
+    /// `W2C-P2-02`: Unix `read_bounded_file` opens with `O_NOFOLLOW | O_CLOEXEC` and fails
+    /// closed on a symlink path.
+    #[cfg(unix)]
+    #[test]
+    fn read_bounded_file_rejects_symlink_with_o_nofollow() {
+        let dir = std::env::temp_dir().join(format!(
+            "flare-read-bounded-nofollow-{}-{}",
+            std::process::id(),
+            super::super::run_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("real.bin");
+        let link = dir.join("link.bin");
+        std::fs::write(&target, b"hello-lora").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let ok = read_bounded_file(&target, 64, "regular file").unwrap();
+        assert_eq!(ok, b"hello-lora");
+
+        let err = read_bounded_file(&link, 64, "symlink file").unwrap_err();
+        assert!(
+            matches!(err, Error::Admission(AdmissionError::Invalid(_))),
+            "symlink open must fail closed with AdmissionError::Invalid (ELOOP), got {err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

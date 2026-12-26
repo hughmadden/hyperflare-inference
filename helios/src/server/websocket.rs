@@ -191,12 +191,17 @@ pub(super) async fn responses_websocket(
     extensions: axum::http::Extensions,
     upgrade: std::result::Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
-    let admin_authorized =
-        super::overlays::is_admin_authorized_headers(&state, &extensions, &headers);
+    let uri_authority = uri.authority().map(axum::http::uri::Authority::as_str);
+    let admin_authorized = super::overlays::is_admin_authorized_headers(
+        &state,
+        &extensions,
+        &headers,
+        uri_authority,
+    );
     responses_websocket_inner(
         state,
         &headers,
-        uri.authority().map(axum::http::uri::Authority::as_str),
+        uri_authority,
         admin_authorized,
         upgrade,
         WEBSOCKET_LOCAL_MAX_BYTES,

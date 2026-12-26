@@ -3250,8 +3250,12 @@ async fn qos_main_port_lockdown_and_canonical_loopback_admin_bind_guards() {
         .to_string();
     assert!(err.contains("--admin-api-key-file"), "{err}");
 
-    // 4. Distinct loopback admin_bind WITH admin_api_key passes pre-bind validation.
+    // 4. Distinct loopback admin_bind WITH admin_api_key passes pre-bind validation,
+    //    and ephemeral `:0` on both bind and admin_bind is also accepted pre-bind.
     cfg.admin_api_key = Some("admin-secret".into());
+    validate_startup(&verifier, &cfg, &model, &capabilities, &aliases).unwrap();
+    cfg.bind = "127.0.0.1:0".parse().unwrap();
+    cfg.admin_bind = Some("127.0.0.1:0".parse().unwrap());
     validate_startup(&verifier, &cfg, &model, &capabilities, &aliases).unwrap();
 
     // 5. On the live main QoS listener (with real ConnectInfo<PeerAddr> from listener::serve_http

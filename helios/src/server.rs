@@ -1247,8 +1247,15 @@ impl Server {
                     config.lora_dir.clone(),
                     text_runtime.engram_overlays().to_vec(),
                     || {
-                        let raw =
-                            text_runtime.read_rank0_buffer("lora_layer_range".to_owned(), 0, 8)?;
+                        let raw = match text_runtime
+                            .read_rank0_buffer("lora_layer_range".to_owned(), 0, 8)
+                        {
+                            Ok(raw) => raw,
+                            Err(Error::Admission(
+                                AdmissionError::Invalid(_) | AdmissionError::Conflict(_),
+                            )) => return Ok(None),
+                            Err(err) => return Err(err),
+                        };
                         let start = i32::from_le_bytes(raw[0..4].try_into().unwrap());
                         let end = i32::from_le_bytes(raw[4..8].try_into().unwrap());
                         if start < 0 || end < start {
@@ -1420,6 +1427,29 @@ impl Server {
             traces: Arc::new(traces::TraceStore::default()),
             qos: managed_qos,
         });
+        Self::spawn_http_server(
+            state,
+            runtime,
+            config.bind,
+            config.admin_bind,
+            config.log_to_stderr,
+            config.served_names,
+            config.max_body_bytes,
+            max_connections,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_http_server(
+        state: Arc<HttpState>,
+        runtime: ServingRuntime,
+        bind: SocketAddr,
+        admin_bind_cfg: Option<SocketAddr>,
+        log_to_stderr: bool,
+        served_names: Vec<String>,
+        max_body_bytes: usize,
+        max_connections: usize,
+    ) -> std::result::Result<Self, StartFailure> {
         let server_state = state.clone();
         let (ready_tx, ready_rx) =
             std::sync::mpsc::sync_channel::<Result<(SocketAddr, Option<SocketAddr>)>>(1);
@@ -1452,7 +1482,7 @@ impl Server {
                             idle_sleep_loop(idle_state, idle_timeout).await;
                         });
                     }
-                    let listener = match tokio::net::TcpListener::bind(config.bind).await {
+                    let listener = match tokio::net::TcpListener::bind(bind).await {
                         Ok(listener) => listener,
                         Err(error) => {
                             let error = Error::Execution(ExecutionError::Worker(Failure::caused_by(format!("cannot bind HTTP listener: {error}"), error)));
@@ -1464,15 +1494,15 @@ impl Server {
                     let mount_admin_on_main = if state.qos.is_some() {
                         false
                     } else {
-                        match config.admin_bind {
+                        match admin_bind_cfg {
                             Some(admin_bind) => {
-                                managed::same_canonical_socket(admin_bind, config.bind)
-                                    || managed::same_canonical_socket(admin_bind, address)
+                                admin_bind.port() != 0
+                                    && managed::same_canonical_socket(admin_bind, address)
                             }
                             None => address.ip().to_canonical().is_loopback(),
                         }
                     };
-                    let dedicated_admin_listener = match config.admin_bind {
+                    let dedicated_admin_listener = match admin_bind_cfg {
                         Some(admin_bind) if !mount_admin_on_main => {
                             let tcp = match tokio::net::TcpListener::bind(admin_bind).await {
                                 Ok(tcp) => tcp,
@@ -1504,7 +1534,7 @@ impl Server {
                                 admin_addr,
                                 listener::HttpListener::with_limits(
                                     tcp,
-                                    config.log_to_stderr,
+                                    log_to_stderr,
                                     64,
                                 ),
                             ))
@@ -1516,7 +1546,7 @@ impl Server {
                     } else {
                         dedicated_admin_listener.as_ref().map(|(addr, _)| *addr)
                     };
-                    let mut main_router = router(state.clone(), &config.served_names, config.max_body_bytes);
+                    let mut main_router = router(state.clone(), &served_names, max_body_bytes);
                     if mount_admin_on_main {
                         main_router = main_router
                             .merge(overlays::admin_router(state.clone()))
@@ -1526,7 +1556,7 @@ impl Server {
                     main_router = main_router.layer(Extension(AdminListenerEnabled(mount_admin_on_main)));
                     let listener = listener::HttpListener::with_limits(
                         listener,
-                        config.log_to_stderr,
+                        log_to_stderr,
                         max_connections,
                     );
                     worker_alive.store(true, Ordering::Release);
@@ -1539,8 +1569,8 @@ impl Server {
                         })
                         .await
                     });
-                    let admin_served_names = config.served_names.clone();
-                    let admin_max_body_bytes = config.max_body_bytes;
+                    let admin_served_names = served_names.clone();
+                    let admin_max_body_bytes = max_body_bytes;
                     let admin_serving = dedicated_admin_listener.map(|(_, admin_listener)| {
                         let admin_router = if state.qos.is_some() {
                             managed::admin_only_router(state.clone())
@@ -2075,7 +2105,7 @@ async fn wait_for_ingress_drain(state: &HttpState, timeout: Duration) -> bool {
 
 fn restore_sleep_paused_admission(state: &HttpState) {
     let mut accepting = state.accepting.lock().unwrap_or_else(|e| e.into_inner());
-    if state.runtime.sleep_or_transitioning() {
+    if state.runtime.sleep_or_transitioning() || state.overlays.is_wake_restore_pending() {
         return;
     }
     if state
@@ -2105,18 +2135,42 @@ async fn execute_wake_locked(
     state: &Arc<HttpState>,
 ) -> std::result::Result<WakeReport, (StatusCode, String)> {
     let runtime = state.runtime.clone();
-    match tokio::task::spawn_blocking(move || runtime.wake_up()).await {
-        Ok(Ok(report)) => {
-            state.touch_activity();
-            restore_sleep_paused_admission(state);
-            Ok(report)
+    let report = match tokio::task::spawn_blocking(move || runtime.wake_up()).await {
+        Ok(Ok(report)) => report,
+        Ok(Err(err)) => return Err((status(&err), err.to_string())),
+        Err(_) => {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "wake task panicked before completion".to_owned(),
+            ));
         }
-        Ok(Err(err)) => Err((status(&err), err.to_string())),
-        Err(_) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "wake task panicked before completion".to_owned(),
-        )),
+    };
+    let _overlay_guard = state.overlays.mutation_lock().lock().await;
+    let restore_uploads = state.overlays.wake_restore_uploads();
+    if !restore_uploads.is_empty()
+        && let Ok(text_runtime) = state.overlay_runtime()
+    {
+        state.overlays.set_wake_restore_pending(true);
+        let rt = Arc::clone(text_runtime);
+        match tokio::task::spawn_blocking(move || rt.upload_rank_buffers(restore_uploads)).await {
+            Ok(Ok(())) => {
+                state.overlays.set_wake_restore_pending(false);
+            }
+            Ok(Err(err)) => return Err((status(&err), err.to_string())),
+            Err(_) => {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "overlay wake-restore task panicked before completion".to_owned(),
+                ));
+            }
+        }
+    } else {
+        state.overlays.set_wake_restore_pending(false);
     }
+    drop(_overlay_guard);
+    state.touch_activity();
+    restore_sleep_paused_admission(state);
+    Ok(report)
 }
 
 async fn sleep_status_handler(State(state): State<Arc<HttpState>>) -> Response {
@@ -2445,7 +2499,7 @@ async fn run_detached_auto_wake(
             StatusCode::SERVICE_UNAVAILABLE,
             "prepared model runtime is unavailable".into(),
         ))
-    } else if !state.runtime.sleep_or_transitioning() {
+    } else if !state.runtime.sleep_or_transitioning() && !state.overlays.is_wake_restore_pending() {
         restore_sleep_paused_admission(state);
         Ok(())
     } else if !state.sleep_paused_admission.load(Ordering::Acquire) {
@@ -2839,7 +2893,9 @@ async fn authorize(State(state): State<Arc<HttpState>>, request: Request, next: 
                 .into_iter()
                 .chain(anthropic)
                 .all(|v| constant_time_eq(v, key.as_bytes()));
-        if !valid && !overlays::is_admin_authorized_request(&state, &request) {
+        let admin_fallback = state.admin_api_key.is_some()
+            && overlays::is_admin_authorized_request(&state, &request);
+        if !valid && !admin_fallback {
             if request
                 .headers()
                 .get(header::CONTENT_TYPE)

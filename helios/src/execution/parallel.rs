@@ -41,6 +41,7 @@ fn encode_recoverable_error(err: &Error) -> Vec<u8> {
         Error::Admission(AdmissionError::Capacity(_) | AdmissionError::Unavailable(_)) => {
             REPLY_RECOVERABLE_CAPACITY
         }
+        Error::Admission(AdmissionError::Conflict(_)) => REPLY_RECOVERABLE_CONFLICT,
         _ => REPLY_RECOVERABLE_INVALID,
     };
     let msg = err.to_string();
@@ -62,6 +63,10 @@ fn decode_recoverable_status<'a>(rank: usize, reply: &'a [u8]) -> Result<&'a [u8
         )),
         REPLY_RECOVERABLE_CAPACITY => Err(Error::admission(
             AdmissionError::Capacity,
+            format!("rank {rank}: {}", String::from_utf8_lossy(rest)),
+        )),
+        REPLY_RECOVERABLE_CONFLICT => Err(Error::admission(
+            AdmissionError::Conflict,
             format!("rank {rank}: {}", String::from_utf8_lossy(rest)),
         )),
         other => Err(invalid(format!(

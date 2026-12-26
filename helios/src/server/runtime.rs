@@ -6139,6 +6139,29 @@ impl<'a> Worker<'a> {
             .saturating_add(peer.map_or(0, |p| p.restored_bytes));
         self.draining_for_sleep = false;
         self.set_sleep_status(crate::execution::SleepStatus::default());
+        self.untrusted_slot_active.fill(false);
+        self.untrusted_global_active = false;
+        if self.tap_geometry.is_some()
+            && self.tap_hub.is_active()
+            && executor
+                .manifest()
+                .buffers
+                .iter()
+                .any(|b| b.name == "obs_tap_enable")
+        {
+            let world_size = executor.world_size().max(1);
+            let value = 1i32.to_le_bytes().to_vec();
+            let per_rank: Vec<Vec<crate::execution::OwnedUpload>> = (0..world_size)
+                .map(|_| {
+                    vec![crate::execution::OwnedUpload {
+                        buffer: "obs_tap_enable".to_owned(),
+                        offset: 0,
+                        bytes: value.clone(),
+                    }]
+                })
+                .collect();
+            executor.upload_rank_buffers(per_rank)?;
+        }
         Ok(WakeReport { restored_bytes })
     }
 

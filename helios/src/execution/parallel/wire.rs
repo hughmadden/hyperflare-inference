@@ -55,6 +55,7 @@ pub(super) const SLEEP_OP_VALIDATE: u8 = 1;
 pub(super) const REPLY_OK: u8 = 0;
 pub(super) const REPLY_RECOVERABLE_INVALID: u8 = 1;
 pub(super) const REPLY_RECOVERABLE_CAPACITY: u8 = 2;
+pub(super) const REPLY_RECOVERABLE_CONFLICT: u8 = 3;
 /// Priority byte carried in `MIGRATE_KV` requests.
 const MIGRATION_PRIORITY_BACKGROUND: u8 = 0;
 const MIGRATION_PRIORITY_URGENT: u8 = 1;

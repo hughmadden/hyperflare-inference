@@ -185,6 +185,7 @@ struct FakeRankEngine {
     /// as when the migration worker disconnects.
     async_migrate_poll_error: Option<Error>,
     extra_poll_results: VecDeque<Result<FrameCompletion>>,
+    buffer_conflict: Arc<AtomicBool>,
     trace: Arc<EngineTrace>,
 }
 
@@ -208,6 +209,7 @@ impl FakeRankEngine {
             async_migrate_failure: None,
             async_migrate_poll_error: None,
             extra_poll_results: VecDeque::new(),
+            buffer_conflict: Arc::new(AtomicBool::new(false)),
             trace: Arc::clone(&trace),
         };
         (engine, trace)
@@ -444,6 +446,12 @@ impl ThreadedRankEngine for FakeRankEngine {
     }
 
     fn upload_buffers(&mut self, uploads: &[Upload<'_>]) -> Result<()> {
+        if self.buffer_conflict.load(Ordering::Acquire) {
+            return Err(Error::admission(
+                crate::AdmissionError::Conflict,
+                "cannot upload persistent buffers while persistent worker is active",
+            ));
+        }
         let mut store = self.trace.buffer_store.lock().unwrap();
         let mut batch = Vec::with_capacity(uploads.len());
         for upload in uploads {
@@ -467,6 +475,12 @@ impl ThreadedRankEngine for FakeRankEngine {
     }
 
     fn read_buffer(&mut self, buffer: &str, offset: usize, nbytes: usize) -> Result<Vec<u8>> {
+        if self.buffer_conflict.load(Ordering::Acquire) {
+            return Err(Error::admission(
+                crate::AdmissionError::Conflict,
+                "cannot read persistent buffers while persistent worker is active",
+            ));
+        }
         let desc = self.manifest.buffer(buffer)?;
         if offset.checked_add(nbytes).is_none_or(|end| end > desc.nbytes) {
             return Err(Error::admission(
@@ -2356,5 +2370,85 @@ fn threaded_upload_rank_buffers_and_read_rank0_buffer_deliver_distinct_shards() 
         peer2_trace.buffer_store.lock().unwrap()["lora_active_mask"],
         mk(300)
     );
+    assert!(coord.close().drained);
+}
+
+#[test]
+fn threaded_upload_buffers_and_read_conflict_from_persistent_worker_do_not_poison() {
+    let mut manifest = test_manifest();
+    manifest.buffers.push(BufferDescriptor {
+        name: "lora_active_mask".into(),
+        address: 0x4000,
+        nbytes: 32,
+        dtype: Dtype::Int32,
+        shape: vec![1, 1, 8],
+        strides: vec![8, 8, 1],
+    });
+    let release = Arc::new(AtomicU64::new(0));
+    let conflict = Arc::new(AtomicBool::new(true));
+    let (mut local, _) = FakeRankEngine::new(manifest.clone(), release.clone());
+    let (mut peer1, _) = FakeRankEngine::new(manifest, release);
+    local.buffer_conflict = Arc::clone(&conflict);
+    peer1.buffer_conflict = Arc::clone(&conflict);
+    let mut coord = spawn_coordinator(local, vec![peer1], TEST_TIMEOUT);
+
+    let payload = [7i32; 8]
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect::<Vec<_>>();
+    let upload_err = coord
+        .upload_rank_buffers(vec![
+            vec![crate::execution::OwnedUpload {
+                buffer: "lora_active_mask".into(),
+                offset: 0,
+                bytes: payload.clone(),
+            }],
+            vec![crate::execution::OwnedUpload {
+                buffer: "lora_active_mask".into(),
+                offset: 0,
+                bytes: payload.clone(),
+            }],
+        ])
+        .unwrap_err();
+    assert!(
+        matches!(upload_err, Error::Admission(crate::AdmissionError::Conflict(_))),
+        "expected AdmissionError::Conflict, got {upload_err:?}"
+    );
+    assert!(
+        !coord.is_poisoned(),
+        "AdmissionError::Conflict on upload_rank_buffers must not poison ThreadedCoordinator"
+    );
+
+    let read_err = coord.read_rank0_buffer("lora_active_mask", 0, 32).unwrap_err();
+    assert!(
+        matches!(read_err, Error::Admission(crate::AdmissionError::Conflict(_))),
+        "expected AdmissionError::Conflict, got {read_err:?}"
+    );
+    assert!(
+        !coord.is_poisoned(),
+        "AdmissionError::Conflict on read_rank0_buffer must not poison ThreadedCoordinator"
+    );
+
+    // Once the persistent worker stops, subsequent upload & read succeed cleanly on the same coordinator.
+    conflict.store(false, Ordering::Release);
+    coord
+        .upload_rank_buffers(vec![
+            vec![crate::execution::OwnedUpload {
+                buffer: "lora_active_mask".into(),
+                offset: 0,
+                bytes: payload.clone(),
+            }],
+            vec![crate::execution::OwnedUpload {
+                buffer: "lora_active_mask".into(),
+                offset: 0,
+                bytes: payload.clone(),
+            }],
+        ])
+        .unwrap();
+    assert_eq!(
+        coord.read_rank0_buffer("lora_active_mask", 0, 32).unwrap(),
+        payload
+    );
+    assert!(!coord.is_poisoned());
     assert!(coord.close().drained);
 }

@@ -4921,6 +4921,187 @@ mod coordinator_tests {
             assert!(h.join().unwrap().drained);
         }
     }
+
+    #[test]
+    fn parallel_upload_buffers_conflict_from_persistent_worker_does_not_poison() {
+        struct ConflictBufferEngine {
+            inner: FakeParallelEngine,
+            conflict: Arc<AtomicBool>,
+            uploads: Arc<Mutex<Vec<Vec<OwnedUpload>>>>,
+        }
+
+        impl ParallelRankEngine for ConflictBufferEngine {
+            fn manifest(&self) -> &ExecutionManifest {
+                self.inner.manifest()
+            }
+            fn outstanding(&self) -> usize {
+                self.inner.outstanding()
+            }
+            fn park(&self) -> bool {
+                self.inner.park()
+            }
+            fn can_submit(&self, grammar: bool) -> bool {
+                self.inner.can_submit(grammar)
+            }
+            fn can_submit_step(&self, g: usize, req_empty: bool, blocks: bool) -> bool {
+                self.inner.can_submit_step(g, req_empty, blocks)
+            }
+            fn next_fence(&self) -> Result<Fence> {
+                self.inner.next_fence()
+            }
+            fn validate_submission_step(
+                &mut self,
+                g: usize,
+                u: &[Upload<'_>],
+                req_empty: bool,
+                blocks: bool,
+            ) -> Result<Option<Fence>> {
+                self.inner
+                    .validate_submission_step(g, u, req_empty, blocks)
+            }
+            fn submit_step(
+                &mut self,
+                g: usize,
+                u: &[Upload<'_>],
+                req_empty: bool,
+                blocks: bool,
+            ) -> Result<Option<Fence>> {
+                self.inner.submit_step(g, u, req_empty, blocks)
+            }
+            fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+                self.inner.poll()
+            }
+            fn upload_buffers(&mut self, uploads: &[Upload<'_>]) -> Result<()> {
+                if self.conflict.load(Ordering::Acquire) {
+                    return Err(Error::admission(
+                        crate::AdmissionError::Conflict,
+                        "cannot upload persistent buffers while persistent worker is active",
+                    ));
+                }
+                self.uploads.lock().unwrap().push(
+                    uploads
+                        .iter()
+                        .map(|u| OwnedUpload {
+                            buffer: u.buffer.to_owned(),
+                            offset: u.offset,
+                            bytes: u.bytes.to_vec(),
+                        })
+                        .collect(),
+                );
+                Ok(())
+            }
+            fn read_buffer(&mut self, _buffer: &str, _offset: usize, nbytes: usize) -> Result<Vec<u8>> {
+                if self.conflict.load(Ordering::Acquire) {
+                    return Err(Error::admission(
+                        crate::AdmissionError::Conflict,
+                        "cannot read persistent buffers while persistent worker is active",
+                    ));
+                }
+                Ok(vec![0xAB; nbytes])
+            }
+            fn close(&mut self) -> Shutdown {
+                self.inner.close()
+            }
+            fn abandon(&mut self, error: Error) -> Shutdown {
+                self.inner.abandon(error)
+            }
+        }
+
+        let mut manifest = crate::execution::tests::manifest();
+        manifest.buffers.push(crate::execution::BufferDescriptor {
+            name: "lora_active_mask".into(),
+            address: 0x4000,
+            nbytes: 32,
+            dtype: crate::execution::Dtype::Int32,
+            shape: vec![1, 1, 8],
+            strides: vec![8, 8, 1],
+        });
+        let release = Arc::new(AtomicU64::new(0));
+        let conflict = Arc::new(AtomicBool::new(true));
+        let local_uploads = Arc::new(Mutex::new(Vec::new()));
+        let peer_uploads = Arc::new(Mutex::new(Vec::new()));
+
+        let (local_fake, _) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+        let local_engine = ConflictBufferEngine {
+            inner: local_fake,
+            conflict: Arc::clone(&conflict),
+            uploads: Arc::clone(&local_uploads),
+        };
+        let (c, p) = crate::execution::rank_stream::test_pair().unwrap();
+        let (peer_fake, _) = FakeParallelEngine::new(manifest, Arc::clone(&release));
+        let peer_engine = ConflictBufferEngine {
+            inner: peer_fake,
+            conflict: Arc::clone(&conflict),
+            uploads: Arc::clone(&peer_uploads),
+        };
+        let peer_handle = spawn_peer(
+            peer_engine,
+            p,
+            Arc::new(WatchdogState::new()),
+            Duration::from_secs(5),
+        );
+        let mut coord = test_coordinator(local_engine, vec![c]);
+
+        let payload = [9i32; 8]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let upload_err = coord
+            .upload_rank_buffers(vec![
+                vec![OwnedUpload {
+                    buffer: "lora_active_mask".into(),
+                    offset: 0,
+                    bytes: payload.clone(),
+                }],
+                vec![OwnedUpload {
+                    buffer: "lora_active_mask".into(),
+                    offset: 0,
+                    bytes: payload.clone(),
+                }],
+            ])
+            .unwrap_err();
+        assert!(
+            matches!(upload_err, Error::Admission(crate::AdmissionError::Conflict(_))),
+            "expected AdmissionError::Conflict over IPC, got {upload_err:?}"
+        );
+        assert!(
+            coord.poison.is_none(),
+            "AdmissionError::Conflict on upload_rank_buffers must not poison ParallelCoordinator"
+        );
+
+        let read_err = coord.read_rank0_buffer("lora_active_mask", 0, 32).unwrap_err();
+        assert!(
+            matches!(read_err, Error::Admission(crate::AdmissionError::Conflict(_))),
+            "expected AdmissionError::Conflict on read_rank0_buffer, got {read_err:?}"
+        );
+        assert!(coord.poison.is_none());
+
+        // Clear conflict and verify both ranks still accept uploads and drain cleanly.
+        conflict.store(false, Ordering::Release);
+        coord
+            .upload_rank_buffers(vec![
+                vec![OwnedUpload {
+                    buffer: "lora_active_mask".into(),
+                    offset: 0,
+                    bytes: payload.clone(),
+                }],
+                vec![OwnedUpload {
+                    buffer: "lora_active_mask".into(),
+                    offset: 0,
+                    bytes: payload.clone(),
+                }],
+            ])
+            .unwrap();
+        assert_eq!(local_uploads.lock().unwrap().len(), 1);
+        assert_eq!(peer_uploads.lock().unwrap().len(), 1);
+        assert_eq!(
+            coord.read_rank0_buffer("lora_active_mask", 0, 32).unwrap(),
+            vec![0xAB; 32]
+        );
+        assert!(coord.poison.is_none());
+        assert!(coord.close().drained);
+        assert!(peer_handle.join().unwrap().drained);
+    }
 }
 
 

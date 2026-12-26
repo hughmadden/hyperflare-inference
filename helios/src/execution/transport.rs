@@ -27,6 +27,71 @@ enum TuningPhase {
 /// Maximum pinned host staging chunk allocated for between-frame persistent buffer transfers.
 const RUNTIME_BUFFER_TRANSFER_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 
+/// True when any persistent worker declared in `manifest` is active (or lacks a
+/// readable lifecycle snapshot, failing closed).
+fn has_active_persistent_worker(manifest: &ExecutionManifest) -> bool {
+    manifest.persistent_workers.iter().any(|worker| {
+        worker.snapshot().is_none_or(|snap| {
+            !matches!(
+                snap.state,
+                super::WorkerState::Idle | super::WorkerState::Stopped
+            )
+        })
+    })
+}
+
+/// Reusable grow-only pinned host staging slot owned by a [`Frame`] for stream-ordered
+/// persistent sideband uploads (`obs_untrusted_*`).
+///
+/// Allocates or grows only when `cap < needed` (retained across smaller and empty steps,
+/// freed only when the owning [`Frame`] drops) and fails closed with
+/// [`crate::AdmissionError::Conflict`] if a persistent worker is active and reallocation
+/// would otherwise call `cuMemAllocHost`/`cuMemFreeHost`.
+struct GrowOnlyStaging<B> {
+    buffer: Option<B>,
+}
+
+impl<B> Default for GrowOnlyStaging<B> {
+    fn default() -> Self {
+        Self { buffer: None }
+    }
+}
+
+impl<B> GrowOnlyStaging<B> {
+    fn capacity(&self, len_of: impl FnOnce(&B) -> usize) -> usize {
+        self.buffer.as_ref().map_or(0, len_of)
+    }
+
+    fn ensure_capacity(
+        &mut self,
+        needed: usize,
+        persistent_worker_active: bool,
+        len_of: impl Fn(&B) -> usize,
+        alloc: impl FnOnce(usize) -> Result<B>,
+    ) -> Result<Option<&mut B>> {
+        if needed == 0 {
+            return Ok(None);
+        }
+        let current_cap = self.buffer.as_ref().map_or(0, &len_of);
+        if current_cap < needed {
+            if persistent_worker_active {
+                return Err(Error::admission(
+                    crate::AdmissionError::Conflict,
+                    "cannot allocate or grow sideband pinned staging buffer while persistent worker is active",
+                ));
+            }
+            let grown = alloc(needed)?;
+            debug_assert!(len_of(&grown) >= needed);
+            self.buffer = Some(grown);
+        }
+        Ok(self.buffer.as_mut())
+    }
+
+    fn as_ref(&self) -> Option<&B> {
+        self.buffer.as_ref()
+    }
+}
+
 pub(crate) struct ValidatedRuntimeBufferUpload<'a> {
     pub(crate) device_address: usize,
     pub(crate) bytes: &'a [u8],
@@ -1405,15 +1470,14 @@ struct Pending {
     dispatched: Instant,
     queued: bool,
     readback_state: ReadbackState,
-    /// Retains pinned host bytes for stream-ordered persistent sideband uploads
-    /// (`obs_untrusted_*`) until `frame.transferred` completes.
-    #[allow(dead_code)]
-    sideband_staging: Option<PinnedHost>,
 }
 
 struct Frame {
     input: PinnedHost,
     mapped_input: usize,
+    /// Reusable grow-only pinned staging buffer for stream-ordered persistent sideband uploads
+    /// (`obs_untrusted_*`), kept alive across steps and freed only when the `Frame` drops.
+    sideband_staging: GrowOnlyStaging<PinnedHost>,
     output: Readback,
     confidence: Option<Readback>,
     survival: Option<Readback>,
@@ -1933,6 +1997,7 @@ impl GraphExecutor {
             Ok(Frame {
                 input,
                 mapped_input,
+                sideband_staging: GrowOnlyStaging::default(),
                 output: if queued_sm_uploads || defer_readback {
                     Readback::new(&model, records.address + index * record_bytes, record_bytes)?
                 } else {
@@ -2692,7 +2757,7 @@ impl GraphExecutor {
             uploads,
             &mut self.resolved_uploads,
         )?;
-        if !persistent_uploads.is_empty() {
+        let sideband_total_bytes = if !persistent_uploads.is_empty() {
             let borrowed: Vec<Upload<'_>> = persistent_uploads
                 .iter()
                 .map(|u| Upload {
@@ -2701,12 +2766,30 @@ impl GraphExecutor {
                     bytes: &u.bytes,
                 })
                 .collect();
-            validate_runtime_buffer_uploads(&self.manifest, &borrowed)?;
-        }
+            let validated = validate_runtime_buffer_uploads(&self.manifest, &borrowed)?;
+            validated
+                .iter()
+                .fold(0usize, |acc, item| acc.saturating_add(item.bytes.len()))
+        } else {
+            0
+        };
         let (must_be_empty, _) =
             self.submission_step_constraints(graph, requires_empty_queue, blocks_following)?;
         if !self.can_submit(must_be_empty) {
             return Ok(None);
+        }
+        if sideband_total_bytes > 0 {
+            let frame_index = fence.0 as usize % 2;
+            let current_cap = self
+                .resources
+                .as_ref()
+                .map_or(0, |r| r.frames[frame_index].sideband_staging.capacity(|b| b.bytes().len()));
+            if current_cap < sideband_total_bytes && has_active_persistent_worker(&self.manifest) {
+                return Err(Error::admission(
+                    crate::AdmissionError::Conflict,
+                    "cannot allocate or grow sideband pinned staging buffer while persistent worker is active",
+                ));
+            }
         }
         let kind = self.manifest.graphs[graph].kind;
         if crate::engram::consumes(kind) {
@@ -2869,8 +2952,13 @@ impl GraphExecutor {
             .fold(0usize, |acc, item| acc.saturating_add(item.bytes.len()));
         let mut sideband_copies: Vec<(usize, usize, usize)> =
             Vec::with_capacity(validated_sideband.len());
-        let sideband_staging = if sideband_total_bytes > 0 {
-            let mut staging = resources.model.host_buffer(sideband_total_bytes)?;
+        let persistent_worker_active = has_active_persistent_worker(&self.manifest);
+        if let Some(staging) = resources.frames[index].sideband_staging.ensure_capacity(
+            sideband_total_bytes,
+            persistent_worker_active,
+            |buf| buf.bytes().len(),
+            |nbytes| resources.model.host_buffer(nbytes),
+        )? {
             let mut cursor = 0usize;
             for item in &validated_sideband {
                 if item.bytes.is_empty() {
@@ -2881,10 +2969,7 @@ impl GraphExecutor {
                 sideband_copies.push((item.device_address, cursor, item.bytes.len()));
                 cursor += item.bytes.len();
             }
-            Some(staging)
-        } else {
-            None
-        };
+        }
         let fence = Fence(self.next_sequence);
         let queued = resources.frames.iter().any(|frame| frame.pending.is_some());
         let frame = &mut resources.frames[index];
@@ -2921,19 +3006,20 @@ impl GraphExecutor {
             dispatched,
             queued,
             readback_state,
-            sideband_staging,
         });
         self.next_sequence += 1;
         let defer_readback = self.defer_readback;
         let mut operation = || -> Result<()> {
             // SAFETY: Upload validation bounds each range. The pinned frame stays
             // immutable until completion, including when enqueue fails partway.
-            if let Some(staging) = frame.pending.as_ref().and_then(|p| p.sideband_staging.as_ref())
+            if !sideband_copies.is_empty()
+                && let Some(staging) = frame.sideband_staging.as_ref()
             {
                 for &(device_address, host_offset, nbytes) in &sideband_copies {
                     // SAFETY: `validate_runtime_buffer_uploads` verified every target device
-                    // range against `manifest.buffers`, and `staging` is retained inside
-                    // `frame.pending` until `frame.transferred` completes.
+                    // range against `manifest.buffers`, and `frame.sideband_staging` is owned by
+                    // `frame` and remains immutable while `frame.pending` is `Some` until
+                    // `frame.transferred` completes.
                     unsafe {
                         resources
                             .model
@@ -3456,16 +3542,9 @@ impl GraphExecutor {
                 "cannot upload persistent buffers while execution frames or KV migrations are outstanding",
             ));
         }
-        if self.manifest.persistent_workers.iter().any(|worker| {
-            worker.snapshot().is_none_or(|snap| {
-                !matches!(
-                    snap.state,
-                    super::WorkerState::Idle | super::WorkerState::Stopped
-                )
-            })
-        }) {
-            return Err(Error::execution(
-                ExecutionError::State,
+        if has_active_persistent_worker(&self.manifest) {
+            return Err(Error::admission(
+                crate::AdmissionError::Conflict,
                 "cannot upload persistent buffers while persistent worker is active",
             ));
         }
@@ -3555,16 +3634,9 @@ impl GraphExecutor {
                 "cannot read persistent buffers while execution frames or KV migrations are outstanding",
             ));
         }
-        if self.manifest.persistent_workers.iter().any(|worker| {
-            worker.snapshot().is_none_or(|snap| {
-                !matches!(
-                    snap.state,
-                    super::WorkerState::Idle | super::WorkerState::Stopped
-                )
-            })
-        }) {
-            return Err(Error::execution(
-                ExecutionError::State,
+        if has_active_persistent_worker(&self.manifest) {
+            return Err(Error::admission(
+                crate::AdmissionError::Conflict,
                 "cannot read persistent buffers while persistent worker is active",
             ));
         }
@@ -4886,7 +4958,6 @@ mod confidence_tests {
             fence: Fence(2), graph_index: 0, blocks_following: false,
             dispatched: Instant::now(), queued: true,
             readback_state: ReadbackState::WaitingTransferred,
-            sideband_staging: None,
         };
         let predictive = ParkMode::Predictive {
             #[cfg(target_arch = "aarch64")]
@@ -6448,5 +6519,172 @@ mod confidence_tests {
         assert!(validate_runtime_buffer_read(&manifest, "lora_active_mask", 0, 6).is_err());
         assert!(validate_runtime_buffer_read(&manifest, "lora_active_mask", 28, 8).is_err());
         assert!(validate_runtime_buffer_read(&manifest, "lora_null", 0, 4).is_err());
+    }
+
+    #[test]
+    fn persistent_worker_active_rejects_upload_buffers_and_read_buffer_with_conflict_without_poison() {
+        let mut manifest = super::super::tests::manifest();
+        manifest.buffers.push(super::super::BufferDescriptor {
+            name: "lora_active_mask".into(),
+            address: 0x1000,
+            nbytes: 32,
+            dtype: Dtype::Int32,
+            shape: vec![1, 1, 8],
+            strides: vec![8, 8, 1],
+        });
+        manifest
+            .persistent_workers
+            .push(super::super::PersistentWorkerDescriptor {
+                worker_sm_count: 1,
+                graph: "worker".into(),
+                handle: 0x1234,
+                stop_flag_allocation: "stop".into(),
+                stop_flag_offset: 0,
+                stop_flag_address: 0x2000,
+                metrics_allocation: None,
+                metrics_offset: 0,
+                metrics_address: 0,
+                metrics_count: 0,
+                control: None,
+            });
+        let upload_index = GraphUploadIndex::build(&manifest).unwrap();
+        let mut executor = GraphExecutor {
+            manifest,
+            upload_index,
+            output_readbacks: vec![Vec::new()],
+            video_encodes: vec![Vec::new()],
+            copy_logprobs: false,
+            defer_readback: false,
+            serialize_offload_frames: false,
+            resources: None,
+            resolved_uploads: Vec::new(),
+            startup_next: 0,
+            startup_ready: true,
+            next_sequence: 1,
+            completed: Fence(0),
+            graph_duration_ns: Vec::new(),
+            last_completion_at: None,
+            kv_migration: None,
+            poison: None,
+            nvenc_undrained: false,
+            tuning_undrained: false,
+            shutdown: None,
+            _thread_bound: PhantomData,
+        };
+
+        let bytes = [1u8; 8];
+        let upload_err = executor
+            .upload_buffers(&[Upload {
+                buffer: "lora_active_mask",
+                offset: 0,
+                bytes: &bytes,
+            }])
+            .unwrap_err();
+        assert!(
+            matches!(upload_err, Error::Admission(crate::AdmissionError::Conflict(_))),
+            "expected AdmissionError::Conflict from upload_buffers, got {upload_err:?}"
+        );
+        assert!(
+            !executor.is_poisoned(),
+            "upload_buffers conflict must not poison GraphExecutor"
+        );
+
+        let read_err = executor
+            .read_buffer("lora_active_mask", 0, 8)
+            .unwrap_err();
+        assert!(
+            matches!(read_err, Error::Admission(crate::AdmissionError::Conflict(_))),
+            "expected AdmissionError::Conflict from read_buffer, got {read_err:?}"
+        );
+        assert!(
+            !executor.is_poisoned(),
+            "read_buffer conflict must not poison GraphExecutor"
+        );
+        // Test constructed `GraphExecutor` without real CUDA resources; mark closed before drop.
+        executor.shutdown = Some(Shutdown {
+            drained: true,
+            error: None,
+        });
+    }
+
+    #[test]
+    fn sideband_staging_reuses_frame_buffer_and_blocks_grow_while_persistent_worker_active() {
+        let mut staging: GrowOnlyStaging<Vec<u8>> = GrowOnlyStaging::default();
+        let alloc_calls = std::cell::Cell::new(0usize);
+        let alloc = |nbytes: usize| -> Result<Vec<u8>> {
+            alloc_calls.set(alloc_calls.get() + 1);
+            Ok(vec![0u8; nbytes])
+        };
+
+        // Initial allocation while persistent worker is active fails closed with Conflict.
+        let err = staging
+            .ensure_capacity(64, true, Vec::len, alloc)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Admission(crate::AdmissionError::Conflict(_))
+        ));
+        assert_eq!(alloc_calls.get(), 0);
+        assert_eq!(staging.capacity(Vec::len), 0);
+
+        // Allocate 64 B while worker is idle.
+        {
+            let buf = staging
+                .ensure_capacity(64, false, Vec::len, alloc)
+                .unwrap()
+                .unwrap();
+            buf[..4].copy_from_slice(&42u32.to_le_bytes());
+        }
+        assert_eq!(alloc_calls.get(), 1);
+        assert_eq!(staging.capacity(Vec::len), 64);
+
+        // Reuse across multiple steps (same size, smaller size, empty step, same size again)
+        // with zero additional allocations even if a persistent worker is active.
+        for &(needed, active) in &[(64, true), (32, true), (0, true), (64, false), (16, true)] {
+            let slot = staging
+                .ensure_capacity(needed, active, Vec::len, alloc)
+                .unwrap();
+            if needed == 0 {
+                assert!(slot.is_none());
+            } else {
+                assert!(slot.unwrap().len() >= needed);
+            }
+        }
+        assert_eq!(
+            alloc_calls.get(),
+            1,
+            "Frame sideband staging must reuse allocation across steps without realloc/free"
+        );
+        assert_eq!(
+            staging.capacity(Vec::len),
+            64,
+            "empty step must keep staging buffer allocated until Frame drops"
+        );
+
+        // Growing past 64 B fails closed while persistent worker is active without losing the old buffer.
+        let grow_err = staging
+            .ensure_capacity(128, true, Vec::len, alloc)
+            .unwrap_err();
+        assert!(matches!(
+            grow_err,
+            Error::Admission(crate::AdmissionError::Conflict(_))
+        ));
+        assert_eq!(alloc_calls.get(), 1);
+        assert_eq!(staging.capacity(Vec::len), 64);
+
+        // Growing while idle allocates once to 128 B and subsequent 128 B steps reuse it.
+        let grown = staging
+            .ensure_capacity(128, false, Vec::len, alloc)
+            .unwrap()
+            .unwrap();
+        assert_eq!(grown.len(), 128);
+        assert_eq!(alloc_calls.get(), 2);
+        assert!(
+            staging
+                .ensure_capacity(128, true, Vec::len, alloc)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(alloc_calls.get(), 2);
     }
 }
