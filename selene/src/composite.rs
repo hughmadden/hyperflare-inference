@@ -2012,6 +2012,51 @@ impl CompositeStore {
         ))
     }
 
+    /// Handle `dram_only` ancestors for a candidate spill `target` before
+    /// `blocked_ancestors`, `target_reserved`, `min_blocked_bytes`, and
+    /// `try_spill_with` so bounds reflect the promoted ancestor rather than a
+    /// smaller delta child and `ancestor_cache` never stays stale.
+    ///
+    /// Returns `Ok(resolved_target)` when ready to proceed, or
+    /// `Err((blocked_target, mark_exited_early))` when the candidate must be
+    /// skipped (with `mark_exited_early == true` for non-promoting maintenance
+    /// so `poll()` does not cross-latch `spill_stalled_at`).
+    #[cold]
+    #[inline(never)]
+    fn resolve_dram_only_spill_target<S: std::hash::BuildHasher>(
+        &mut self,
+        mut target: PrefixKey,
+        promote_dram_only: bool,
+        ancestor_cache: &mut HashMap<PrefixKey, Option<PrefixKey>, S>,
+        resolve_path: &mut Vec<PrefixKey>,
+    ) -> std::result::Result<PrefixKey, (PrefixKey, bool)> {
+        if promote_dram_only {
+            while self
+                .disk
+                .index()
+                .node(&target)
+                .and_then(|node| node.parent)
+                .is_some_and(|parent| self.dram_only.contains(&parent))
+            {
+                let dram_before = self.dram_only.len();
+                if !self.promote_dram_only_ancestors(target)
+                    || self.dram_only.len() == dram_before
+                {
+                    return Err((target, false));
+                }
+                ancestor_cache.clear();
+                target = self
+                    .resolve_unwritten_ancestor_cached(target, ancestor_cache, resolve_path)
+                    .unwrap_or(target);
+            }
+            Ok(target)
+        } else if self.has_dram_only_ancestor(target) {
+            Err((target, true))
+        } else {
+            Ok(target)
+        }
+    }
+
     fn compute_startable_spill_state(&self) -> StartableSpillState {
         let disk_index = self.disk.index();
         let mut startable = 0usize;
@@ -2329,11 +2374,33 @@ impl CompositeStore {
                 if covered >= need_slots || writing >= MAX_SPILLS {
                     break 'batches;
                 }
-                let target = self
+                let mut target = self
                     .resolve_unwritten_ancestor_cached(key, &mut ancestor_cache, &mut resolve_path)
                     .unwrap_or(key);
                 if blocked_ancestors.contains(&target) {
                     continue;
+                }
+                if !self.dram_only.is_empty() {
+                    match self.resolve_dram_only_spill_target(
+                        target,
+                        promote_dram_only,
+                        &mut ancestor_cache,
+                        &mut resolve_path,
+                    ) {
+                        Ok(resolved) => {
+                            target = resolved;
+                            if blocked_ancestors.contains(&target) {
+                                continue;
+                            }
+                        }
+                        Err((blocked, mark_exited_early)) => {
+                            blocked_ancestors.insert(blocked);
+                            if mark_exited_early {
+                                exited_early = true;
+                            }
+                            continue;
+                        }
+                    }
                 }
                 if target != key && self.parked.get(&target).is_none_or(|p| p.writing) {
                     blocked_ancestors.insert(target);
@@ -14930,6 +14997,177 @@ mod tests {
         let _ = store.memory.complete_record(&filler_key, false);
         store.close().unwrap();
         drop(store);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn spill_parked_dram_only_promotion_uses_promoted_ancestor_bytes_and_poll_does_not_poison_stall_latch() {
+        let Some(directory) =
+            test_directory("composite", "spill-parked-dram-only-bounds-and-latch")
+        else {
+            return;
+        };
+
+        // Case 1: 4-page `dram_only` root `P`, 1-delta-page parked child `C1`, and
+        // independent 2-page parked root `S` on a 3-page disk. `spill_parked(10)` must
+        // promote `P`, charge `min_blocked_bytes` against `P` (4 pages) instead of `C1`
+        // (1 delta page), hit `ReserveBlocked` on `P`, still spill `S`, and leave
+        // `spill_stalled_at` unset.
+        {
+            let sub_dir = directory.join("case1");
+            fs::create_dir_all(&sub_dir).unwrap();
+            let mut store = composite(&sub_dir, 128, 32, 0);
+            let three_page_limit = store.disk.record_bytes_for(3, true, Default::default());
+            let mut ids = Ids::new();
+            let mut events = Vec::new();
+
+            let h = history(5 * PAGE_TOKENS);
+            let mut p = checkpoint(
+                &mut ids,
+                &h,
+                4 * PAGE_TOKENS,
+                None,
+                pages(0..4),
+                4,
+                StateSlotId(1),
+            );
+            p.prefill_saved_ns = 1;
+            let (_, p_bytes) = copy_landed(&mut store, &p, None, 1);
+            store.memory.mark_volatile(&p.key);
+            store.memory_stored(p.id, p.key, Ok(p_bytes), &mut events);
+            assert!(store.dram_only.contains(&p.key));
+            assert!(!store.parked.contains_key(&p.key));
+
+            let mut c1 = checkpoint(
+                &mut ids,
+                &h,
+                5 * PAGE_TOKENS,
+                Some(4 * PAGE_TOKENS),
+                pages(0..5),
+                1,
+                StateSlotId(2),
+            );
+            c1.prefill_saved_ns = 1_000_000_000;
+            store.disk.index_mut().pin(&p.key).unwrap();
+            let (_, c1_bytes) = copy_landed(&mut store, &c1, Some(p.key), 2);
+            store.memory.mark_volatile(&c1.key);
+            store.memory_stored(c1.id, c1.key, Ok(c1_bytes), &mut events);
+            assert!(store.dram_only.contains(&p.key));
+            assert!(store.parked.contains_key(&c1.key));
+            assert!(!store.parked[&c1.key].reserved);
+
+            let s = parked_root(&mut store, &mut ids, 30, 2 * PAGE_TOKENS);
+            assert!(store.parked.contains_key(&s.key));
+            assert!(!store.parked[&s.key].reserved);
+            assert_eq!(store.waiting_spills(), vec![c1.key, s.key]);
+
+            store.disk.set_limit(three_page_limit);
+            store.clear_spill_stalls();
+            store.spill_parked(10);
+
+            assert!(
+                !store.dram_only.contains(&p.key),
+                "spill_parked(10) must promote dram_only root P"
+            );
+            assert!(
+                store.parked.get(&p.key).is_some_and(|parked| !parked.writing),
+                "4-page promoted root P must hit ReserveBlocked on 3-page disk"
+            );
+            assert!(
+                store.parked.get(&s.key).is_some_and(|parked| parked.writing),
+                "independent 2-page sibling S must still start spilling after P hits ReserveBlocked"
+            );
+            assert!(
+                store.spill_stalled_at.is_none(),
+                "spill_parked(10) must not latch spill_stalled_at when S starts spilling"
+            );
+            store.assert_cached_startable_coherent();
+            store.assert_write_jobs_match_parked();
+            store.close().unwrap();
+        }
+
+        // Case 2: 1-page `dram_only` root `P2 -> C2` (1 page) + oversized 10-page parked
+        // root `R` on a 3-page disk. `spill_parked_with(10, false)` (as invoked by `poll()`)
+        // must leave `spill_stalled_at.is_none()`, and a subsequent `spill_parked(10)` must
+        // promote and start writing `P2`.
+        {
+            let sub_dir = directory.join("case2");
+            fs::create_dir_all(&sub_dir).unwrap();
+            let mut store = composite(&sub_dir, 128, 32, 0);
+            let three_page_limit = store.disk.record_bytes_for(3, true, Default::default());
+            let mut ids = Ids::new();
+            let mut events = Vec::new();
+
+            let h = history(2 * PAGE_TOKENS);
+            let mut p2 = checkpoint(
+                &mut ids,
+                &h,
+                PAGE_TOKENS,
+                None,
+                pages(0..1),
+                1,
+                StateSlotId(11),
+            );
+            p2.prefill_saved_ns = 1;
+            let (_, p2_bytes) = copy_landed(&mut store, &p2, None, 11);
+            store.memory.mark_volatile(&p2.key);
+            store.memory_stored(p2.id, p2.key, Ok(p2_bytes), &mut events);
+            assert!(store.dram_only.contains(&p2.key));
+
+            let mut c2 = checkpoint(
+                &mut ids,
+                &h,
+                2 * PAGE_TOKENS,
+                Some(PAGE_TOKENS),
+                pages(0..2),
+                1,
+                StateSlotId(12),
+            );
+            c2.prefill_saved_ns = 1_000_000_000;
+            store.disk.index_mut().pin(&p2.key).unwrap();
+            let (_, c2_bytes) = copy_landed(&mut store, &c2, Some(p2.key), 12);
+            store.memory.mark_volatile(&c2.key);
+            store.memory_stored(c2.id, c2.key, Ok(c2_bytes), &mut events);
+            assert!(store.dram_only.contains(&p2.key));
+            assert!(store.parked.contains_key(&c2.key));
+            assert!(!store.parked[&c2.key].reserved);
+
+            let r = parked_root(&mut store, &mut ids, 40, 10 * PAGE_TOKENS);
+            assert!(store.parked.contains_key(&r.key));
+            assert!(!store.parked[&r.key].reserved);
+
+            store.disk.set_limit(three_page_limit);
+            store.clear_spill_stalls();
+            store.spill_parked_with(10, false);
+
+            assert!(
+                store.dram_only.contains(&p2.key),
+                "spill_parked_with(..., false) must not promote P2"
+            );
+            assert!(
+                store.parked.get(&r.key).is_some_and(|parked| !parked.writing),
+                "oversized 10-page root R must not start on 3-page disk"
+            );
+            assert!(
+                store.spill_stalled_at.is_none(),
+                "spill_parked_with(..., false) must not latch spill_stalled_at across unpromoted dram_only chains"
+            );
+
+            store.spill_parked(10);
+            assert!(
+                !store.dram_only.contains(&p2.key),
+                "subsequent spill_parked(10) must promote P2"
+            );
+            assert!(
+                store.parked.get(&p2.key).is_some_and(|parked| parked.writing),
+                "subsequent spill_parked(10) must start writing promoted 1-page P2"
+            );
+            assert!(store.spill_stalled_at.is_none());
+            store.assert_cached_startable_coherent();
+            store.assert_write_jobs_match_parked();
+            store.close().unwrap();
+        }
+
         let _ = fs::remove_dir_all(&directory);
     }
 }
