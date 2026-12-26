@@ -405,6 +405,10 @@ struct Core {
     persisted_in_pool: HashMap<PrefixKey, PoolHandover>,
     /// Keys evicted from a flat memory store since the last `take_evicted` call.
     evicted: Vec<PrefixKey>,
+    /// Whether `unpin_record` records keys whose pin count reached zero.
+    track_unpinned: bool,
+    /// Keys whose pin count reached zero since the last `take_unpinned` call.
+    unpinned: HashSet<PrefixKey>,
 }
 
 /// Where a standalone store puts a publication, from its offered ancestors.
@@ -461,6 +465,8 @@ impl Core {
             announced: Default::default(),
             persisted_in_pool: HashMap::new(),
             evicted: Vec::new(),
+            track_unpinned: false,
+            unpinned: HashSet::new(),
         }
     }
 
@@ -1485,6 +1491,9 @@ impl Core {
         self.update_clean_slots(key, |core| core.index.unpin(key))?;
         if self.index.node(key).is_none_or(|node| !node.pinned()) {
             self.unpin_epoch += 1;
+            if self.track_unpinned {
+                self.unpinned.insert(*key);
+            }
         }
         #[cfg(any(debug_assertions, test))]
         self.assert_clean_slots_invariant();
@@ -3879,6 +3888,14 @@ impl MemoryStore {
     /// Keys evicted from a flat memory store since the previous call.
     pub(crate) fn take_evicted(&mut self) -> Vec<PrefixKey> {
         std::mem::take(&mut self.core.evicted)
+    }
+
+    pub(crate) fn enable_unpin_tracking(&mut self) {
+        self.core.track_unpinned = true;
+    }
+
+    pub(crate) fn take_unpinned(&mut self) -> HashSet<PrefixKey> {
+        std::mem::take(&mut self.core.unpinned)
     }
 
     /// The checksums committed with a ready, announced record. A removed
