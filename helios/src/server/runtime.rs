@@ -937,7 +937,11 @@ impl Incoming {
         RequestSpec {
             message_boundaries: self.prompt.message_boundaries.clone(),
             prompt: self.prompt.tokens.clone(),
-            conditioning: self.prompt.conditioning.clone(),
+            conditioning: crate::cache::merge_untrusted_span_conditioning(
+                &self.prompt.conditioning,
+                &self.prompt.untrusted_spans,
+                self.prompt.tokens.len(),
+            ),
             max_new_tokens: self.prompt.max_new_tokens,
             grammar_constrained: self.one_shot_mask.is_some() || self.prompt.grammar.is_some(),
             prompt_logprobs: self.prompt_scored < self.prompt_score_end,
