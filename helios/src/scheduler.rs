@@ -5627,6 +5627,12 @@ impl RequestScheduler {
                     } else {
                         copy_stats.hybrid_rounds += 1;
                     }
+                } else if copy_only_step && lane_copy_offered > 0 {
+                    // Defense-in-depth (W3-P0-2): if host scheduled copy-only but device rejected
+                    // all copy drafts (effective_offered == 0), disable future copy-drafting for
+                    // this request rather than looping forever at AL = 1.00, while preserving
+                    // copy_state stats for diagnostics/unit-test inspection.
+                    request.copy_disabled = true;
                 } else if !copy_only_step {
                     let offered = vector.offered_drafts as usize;
                     let survival = survival.map(|rows| rows[lane.request.slot as usize].as_slice());

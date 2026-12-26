@@ -6817,7 +6817,10 @@ impl<'a> Worker<'a> {
                 || incoming.prompt.observatory_flags.disable_speculation
                 || incoming.one_shot_mask.is_some()
                 || incoming.prompt.grammar.is_some()
-                || incoming.prompt.tml_guard.is_some();
+                || incoming.prompt.tml_guard.is_some()
+                || incoming.prompt.sampling.repetition_penalty != 1.0
+                || incoming.prompt.sampling.presence_penalty != 0.0
+                || incoming.prompt.sampling.frequency_penalty != 0.0;
             self.scheduler.configure_request_copy(
                 handle,
                 &incoming.prompt.prediction_tokens,
