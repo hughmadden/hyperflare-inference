@@ -344,7 +344,7 @@ impl<'a, P: ModelOutput> Decoder<'a, P> {
                 crate::output::Piece::Logprob(entry) => self.entries([entry]),
                 crate::output::Piece::Token(token) => {
                     let parsed = self.parse(Input::Token(token))?;
-                    self.attribute(1, &parsed);
+                    self.attribute(u32::from(!self.eos.contains(&token)), &parsed);
                     events.extend(parsed);
                 }
                 crate::output::Piece::Text(text) => {
@@ -430,6 +430,8 @@ impl<'a, P: ModelOutput> Decoder<'a, P> {
             };
             let consumed = parser.consumed_bytes();
             events.extend(self.decorate(final_events, spans, consumed));
+        } else {
+            events.extend(self.decorate(vec![], vec![], self.text_bytes));
         }
         // A parser may withhold a span until termination and publish it from
         // finish(), including the flush of the incremental decoder. Credit the
@@ -2071,6 +2073,582 @@ mod logprob_retention_tests {
             entries.iter().map(|entry| entry.start).collect::<Vec<_>>(),
             vec![0, 12, 18]
         );
+    }
+
+    #[test]
+    fn worker_protocol_eos_and_ignored_eos_preserve_reasoning_attribution_and_parser_parity() {
+        use crate::model::contract::{
+            ReasoningParser, ReasoningParserKind, ToolParser, ToolParserKind,
+        };
+        use crate::server::stops::TextStops;
+
+        let lp = |token| TokenLogprobs {
+            token,
+            logprob: -0.5,
+            top: vec![],
+        };
+
+        // 1. Terminating EOS appended by TextStops::finish_billable(Some(eos)) must not inflate
+        //    reasoning_tokens when a parser flushes withheld reasoning at Termination::Eos.
+        let frontend = super::tests::frontend(&["thin", "k<|im_", "\n", "<|eot|>"]);
+        let mut syntax = crate::model::testing::metadata().frontend;
+        syntax.reasoning = Some(ReasoningParser {
+            kind: ReasoningParserKind::ThinkTags,
+            open: "<think>".into(),
+            close: "</think>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec![],
+        });
+        let config = OutputConfig {
+            syntax,
+            control_tokens: vec![],
+            content: Tags {
+                structured: false,
+                start: OutputStart::Reasoning,
+                tools: vec![],
+                strip_tool_markup: false,
+            },
+        };
+
+        // Healthy local-decoding control: 3 reasoning tokens + terminating EOS 3 => reasoning_tokens == 3.
+        let mut local = Decoder::<OutputPipeline>::new(&frontend, &[3], Some(config.clone()));
+        for token in [0, 1, 2, 3] {
+            local.push(token).unwrap();
+        }
+        local.finish(Termination::Eos).unwrap();
+        assert_eq!(local.reasoning_tokens(), 3);
+
+        // Worker path with logprobs OFF and ON must match local reasoning_tokens == 3.
+        for track in [false, true] {
+            let mut stops = TextStops::new(&frontend, vec!["STOP".into()]).unwrap();
+            let mut decoder = Decoder::<OutputPipeline>::new(&frontend, &[3], Some(config.clone()));
+            if track {
+                stops.track(&frontend);
+                decoder.track_logprobs(&frontend, false);
+            }
+            let mut events = Vec::new();
+            let mut charged = 0usize;
+            for token in [0, 1, 2] {
+                let (pieces, matched, count) = if track {
+                    stops
+                        .push_logprob_billable(token, lp(token), false, true)
+                        .unwrap()
+                } else {
+                    stops.push_billable(token, true).unwrap()
+                };
+                assert!(!matched);
+                charged += count;
+                events.extend(decoder.push_protocol(pieces).unwrap());
+            }
+            let (pieces, matched, count) = stops.finish_billable(Some(3)).unwrap();
+            assert!(!matched);
+            charged += count;
+            events.extend(decoder.push_protocol(pieces).unwrap());
+            events.extend(decoder.finish(Termination::Eos).unwrap());
+            assert_eq!(charged, 3);
+            assert_eq!(decoder.reasoning_tokens(), 3);
+            let logged: Vec<u32> = events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::TokenLogprobs(entries) => {
+                        Some(entries.iter().map(|entry| entry.value.token))
+                    }
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            if track {
+                assert_eq!(logged, vec![0, 1, 2]);
+            } else {
+                assert!(logged.is_empty());
+            }
+        }
+
+        // 2. Ignored EOS mid-reasoning with ThinkTags: logprobs ON must match logprobs OFF
+        //    for emitted text, reasoning_tokens, and charges.
+        let think_frontend =
+            super::tests::frontend(&["plan", "<|eot|>", "more", "</think>", "answer"]);
+        let mut think_syntax = crate::model::testing::metadata().frontend;
+        think_syntax.reasoning = Some(ReasoningParser {
+            kind: ReasoningParserKind::ThinkTags,
+            open: "<think>".into(),
+            close: "</think>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec![],
+        });
+        let think_cfg = OutputConfig {
+            syntax: think_syntax,
+            control_tokens: vec![(3, "</think>".into())],
+            content: Tags {
+                structured: false,
+                start: OutputStart::Reasoning,
+                tools: vec![],
+                strip_tool_markup: false,
+            },
+        };
+        let mut think_results = Vec::new();
+        for track in [false, true] {
+            let mut stops = TextStops::new(&think_frontend, vec!["STOP".into()]).unwrap();
+            let mut decoder =
+                Decoder::<OutputPipeline>::new(&think_frontend, &[1], Some(think_cfg.clone()));
+            if track {
+                stops.track(&think_frontend);
+                decoder.track_logprobs(&think_frontend, false);
+            }
+            let mut events = Vec::new();
+            let mut charged = 0usize;
+            for (token, silent) in [(0, false), (1, true), (2, false), (3, false), (4, false)] {
+                let (pieces, matched, count) = if track {
+                    stops
+                        .push_logprob_billable(token, lp(token), silent, true)
+                        .unwrap()
+                } else if silent {
+                    stops.push_silent_billable(token, true).unwrap()
+                } else {
+                    stops.push_billable(token, true).unwrap()
+                };
+                assert!(!matched);
+                charged += count;
+                events.extend(decoder.push_protocol(pieces).unwrap());
+            }
+            let (pieces, matched, count) = stops.finish_billable(None).unwrap();
+            assert!(!matched);
+            charged += count;
+            events.extend(decoder.push_protocol(pieces).unwrap());
+            events.extend(decoder.finish(Termination::OutputLimit).unwrap());
+            let mut reasoning = String::new();
+            let mut content = String::new();
+            let mut logged = Vec::new();
+            for event in events {
+                match event {
+                    Event::Reasoning(text) => reasoning.push_str(&text),
+                    Event::Content(text) => content.push_str(&text),
+                    Event::TokenLogprobs(entries) => {
+                        logged.extend(entries.into_iter().map(|e| (e.value.token, e.silent)));
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(charged, 5);
+            assert_eq!(reasoning, "planmore");
+            assert_eq!(content, "answer");
+            assert_eq!(decoder.reasoning_tokens(), 2);
+            if track {
+                assert_eq!(
+                    logged,
+                    vec![
+                        (0, false),
+                        (1, true),
+                        (2, false),
+                        (3, false),
+                        (4, false)
+                    ]
+                );
+            } else {
+                assert!(logged.is_empty());
+            }
+            think_results.push((reasoning, content, decoder.reasoning_tokens(), charged));
+        }
+        assert_eq!(think_results[0], think_results[1]);
+
+        // 3. Ignored EOS registered as a TML turn-end control token must not desynchronize
+        //    TmlOutput when logprobs are enabled.
+        let tml_pieces = [
+            "<|content_thinking|>",
+            "plan",
+            "<|end_message|>",
+            "<|message_model|>",
+            "<|content_text|>",
+            "<|content_model_end_sampling|>",
+            "answer",
+        ];
+        let tml_frontend = super::tests::frontend(&tml_pieces);
+        let mut tml_syntax = crate::model::testing::metadata().frontend;
+        tml_syntax.tools = Some(ToolParser {
+            kind: ToolParserKind::TmlJson,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
+        });
+        tml_syntax.reasoning = Some(ReasoningParser {
+            kind: ReasoningParserKind::ContentHeaders,
+            open: tml_pieces[0].into(),
+            close: tml_pieces[2].into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec![],
+        });
+        let tml_cfg = OutputConfig {
+            syntax: tml_syntax,
+            control_tokens: [0, 2, 3, 4, 5]
+                .map(|id| (id, tml_pieces[id as usize].into()))
+                .to_vec(),
+            content: Tags {
+                structured: false,
+                start: OutputStart::RecipientHeader,
+                tools: vec![],
+                strip_tool_markup: false,
+            },
+        };
+        let mut tml_results = Vec::new();
+        for track in [false, true] {
+            let mut stops = TextStops::new(&tml_frontend, vec!["STOP".into()]).unwrap();
+            let mut decoder =
+                Decoder::<OutputPipeline>::new(&tml_frontend, &[5], Some(tml_cfg.clone()));
+            if track {
+                stops.track(&tml_frontend);
+                decoder.track_logprobs(&tml_frontend, false);
+            }
+            let mut events = Vec::new();
+            let mut charged = 0usize;
+            for (token, silent) in [
+                (0, false),
+                (1, false),
+                (5, true),
+                (2, false),
+                (3, false),
+                (4, false),
+                (6, false),
+            ] {
+                let (pieces, matched, count) = if track {
+                    stops
+                        .push_logprob_billable(token, lp(token), silent, true)
+                        .unwrap()
+                } else if silent {
+                    stops.push_silent_billable(token, true).unwrap()
+                } else {
+                    stops.push_billable(token, true).unwrap()
+                };
+                assert!(!matched);
+                charged += count;
+                events.extend(decoder.push_protocol(pieces).unwrap());
+            }
+            let (pieces, matched, count) = stops.finish_billable(None).unwrap();
+            assert!(!matched);
+            charged += count;
+            events.extend(decoder.push_protocol(pieces).unwrap());
+            events.extend(decoder.finish(Termination::OutputLimit).unwrap());
+            let mut reasoning = String::new();
+            let mut content = String::new();
+            for event in events {
+                match event {
+                    Event::Reasoning(text) => reasoning.push_str(&text),
+                    Event::Content(text) => content.push_str(&text),
+                    _ => {}
+                }
+            }
+            assert_eq!(reasoning, "plan");
+            assert_eq!(content, "answer");
+            assert_eq!(decoder.reasoning_tokens(), 2);
+            assert_eq!(charged, 7);
+            tml_results.push((reasoning, content, decoder.reasoning_tokens(), charged));
+        }
+        assert_eq!(tml_results[0], tml_results[1]);
+    }
+
+    #[test]
+    fn stripped_first_token_before_byte_zero_stop_preserves_logprobs_with_and_without_parser() {
+        use crate::server::{
+            inference::{LogprobOptions, ToolChoice},
+            protocol::{Encoder, PromptUsage, Protocol},
+            stops::TextStops,
+        };
+        use std::sync::Arc;
+
+        let frontend = Arc::new(crate::server::stops::string_tests::frontend());
+        let lp = |token| TokenLogprobs {
+            token,
+            logprob: -0.25,
+            top: vec![(0, -1.0)],
+        };
+        let plain_config = OutputConfig {
+            syntax: crate::model::testing::metadata().frontend,
+            control_tokens: vec![],
+            content: Tags {
+                structured: false,
+                start: OutputStart::Content,
+                tools: vec![],
+                strip_tool_markup: false,
+            },
+        };
+        let make_encoder = |protocol: Protocol, streaming: bool| {
+            let mut encoder = Encoder::new(
+                protocol,
+                "stripped-stop".into(),
+                "model".into(),
+                1,
+                1,
+                vec![PromptUsage {
+                    tokens: 1,
+                    image_tokens: 0,
+                }],
+                vec![],
+                ToolChoice::Auto,
+                true,
+                false,
+                json!({}),
+            );
+            encoder.set_logprobs(
+                Some(LogprobOptions {
+                    top: 1,
+                    token_ids: true,
+                    ids: vec![],
+                }),
+                frontend.clone(),
+                streaming,
+            );
+            encoder
+        };
+
+        // [14 (" "), 1 ("ENDafter")] against stop = ["END"]: stripped leading space is billed (1)
+        // and its TokenLogprobs entry must survive Decoder::finish when parser is None or Some.
+        for with_parser in [false, true] {
+            for (protocol, streaming) in [
+                (Protocol::Chat, false),
+                (Protocol::Chat, true),
+                (Protocol::Completions, false),
+                (Protocol::Completions, true),
+                (Protocol::Responses, false),
+            ] {
+                let mut stops = TextStops::new(&frontend, vec!["END".into()]).unwrap();
+                stops.track(&frontend);
+                assert_eq!(
+                    stops
+                        .push_logprob_billable(14, lp(14), false, true)
+                        .unwrap(),
+                    (vec![], false, 0)
+                );
+                let (pieces, matched, charged) = stops
+                    .push_logprob_billable(1, lp(1), false, true)
+                    .unwrap();
+                assert!(matched);
+                assert_eq!(charged, 1);
+                assert_eq!(stops.finish_billable(None).unwrap(), (vec![], true, 0));
+
+                let mut decoder = Decoder::<OutputPipeline>::new(
+                    &frontend,
+                    &[],
+                    with_parser.then(|| plain_config.clone()),
+                );
+                decoder.track_logprobs(&frontend, protocol == Protocol::Responses);
+                let mut events = decoder.push_protocol(pieces).unwrap();
+                events.extend(decoder.finish(Termination::UserStop).unwrap());
+
+                let token_entries: Vec<_> = events
+                    .iter()
+                    .filter_map(|e| match e {
+                        Event::TokenLogprobs(entries) => Some(entries.clone()),
+                        _ => None,
+                    })
+                    .flatten()
+                    .collect();
+                assert_eq!(
+                    token_entries.len(),
+                    1,
+                    "with_parser={with_parser} protocol={protocol:?} streaming={streaming}"
+                );
+                assert_eq!(token_entries[0].value.token, 14);
+                assert!(token_entries[0].silent);
+                assert_eq!(token_entries[0].start, 0);
+                assert_eq!(token_entries[0].text_offset, 0);
+                assert!(
+                    events
+                        .iter()
+                        .all(|e| !matches!(e, Event::Content(_) | Event::Reasoning(_))),
+                    "stop bytes must not leak into content or reasoning"
+                );
+                assert!(
+                    events
+                        .iter()
+                        .all(|e| !matches!(e, Event::ContentLogprobs(_))),
+                    "stripped silent token must not enter Responses ContentLogprobs"
+                );
+
+                let mut encoder = make_encoder(protocol, streaming);
+                let mut frames = encoder.apply(0, events).unwrap();
+                frames.extend(
+                    encoder
+                        .finish(0, Termination::UserStop, 2, 0, Some("END".into()))
+                        .unwrap(),
+                );
+                match (protocol, streaming) {
+                    (Protocol::Chat, false) => {
+                        let resp = encoder.response();
+                        assert!(resp["choices"][0]["message"]["content"].is_null());
+                        let content_lp = resp["choices"][0]["logprobs"]["content"]
+                            .as_array()
+                            .unwrap();
+                        assert_eq!(content_lp.len(), 1);
+                        assert_eq!(content_lp[0]["token"], "token_id:14");
+                        assert_eq!(content_lp[0]["bytes"], json!([32]));
+                        assert_eq!(content_lp[0]["logprob"], json!(-0.25));
+                    }
+                    (Protocol::Chat, true) => {
+                        let content_lp: Vec<_> = frames
+                            .iter()
+                            .filter_map(|f| f.data["choices"][0]["logprobs"]["content"].as_array())
+                            .flatten()
+                            .collect();
+                        assert_eq!(content_lp.len(), 1);
+                        assert_eq!(content_lp[0]["token"], "token_id:14");
+                        assert_eq!(content_lp[0]["bytes"], json!([32]));
+                    }
+                    (Protocol::Completions, false) => {
+                        let resp = encoder.response();
+                        assert_eq!(resp["choices"][0]["text"], "");
+                        assert_eq!(
+                            resp["choices"][0]["logprobs"]["tokens"],
+                            json!(["token_id:14"])
+                        );
+                        assert_eq!(resp["choices"][0]["logprobs"]["text_offset"], json!([0]));
+                    }
+                    (Protocol::Completions, true) => {
+                        let tokens: Vec<_> = frames
+                            .iter()
+                            .filter_map(|f| f.data["choices"][0]["logprobs"]["tokens"].as_array())
+                            .flatten()
+                            .collect();
+                        assert_eq!(tokens, vec![&json!("token_id:14")]);
+                    }
+                    (Protocol::Responses, false) => {
+                        let resp = encoder.response();
+                        assert_eq!(resp["output"], json!([]));
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+
+        // Healthy control: [14 (" "), 0 ("before"), 1 ("ENDafter")] with parser = None keeps [14, 0] and "before".
+        let mut stops = TextStops::new(&frontend, vec!["END".into()]).unwrap();
+        stops.track(&frontend);
+        let mut decoder = Decoder::<OutputPipeline>::new(&frontend, &[], None);
+        decoder.track_logprobs(&frontend, false);
+        let mut events = Vec::new();
+        let mut charged = 0usize;
+        for token in [14, 0, 1] {
+            let (pieces, matched, count) = stops
+                .push_logprob_billable(token, lp(token), false, true)
+                .unwrap();
+            assert_eq!(matched, token == 1);
+            charged += count;
+            events.extend(decoder.push_protocol(pieces).unwrap());
+        }
+        events.extend(decoder.finish(Termination::UserStop).unwrap());
+        assert_eq!(charged, 2);
+        let mut encoder = make_encoder(Protocol::Completions, false);
+        encoder.apply(0, events).unwrap();
+        encoder
+            .finish(0, Termination::UserStop, 3, 0, Some("END".into()))
+            .unwrap();
+        let resp = encoder.response();
+        assert_eq!(resp["choices"][0]["text"], "before");
+        assert_eq!(
+            resp["choices"][0]["logprobs"]["tokens"],
+            json!(["token_id:14", "token_id:0"])
+        );
+        assert_eq!(resp["choices"][0]["logprobs"]["text_offset"], json!([0, 0]));
+    }
+
+    #[test]
+    fn byte_fallback_worker_and_local_decoding_match_through_encoder_on_terminal_and_continuation() {
+        use crate::server::{
+            inference::{LogprobOptions, ToolChoice},
+            protocol::{Encoder, PromptUsage, Protocol},
+            stops::TextStops,
+        };
+        use std::sync::Arc;
+
+        let frontend = Arc::new(crate::server::stops::string_tests::frontend());
+        let lp = |token| TokenLogprobs {
+            token,
+            logprob: -0.25,
+            top: vec![(0, -1.0)],
+        };
+
+        for (tokens, expected_text, expected_offsets) in [
+            (&[2u32, 3, 4, 5][..], "世\u{fffd}", &[0usize, 0, 0, 1][..]),
+            (
+                &[2u32, 3, 4, 5, 8][..],
+                "世\u{fffd}x",
+                &[0usize, 0, 0, 1, 2][..],
+            ),
+        ] {
+            let mut responses = Vec::new();
+            for worker in [false, true] {
+                let mut decoder = Decoder::<OutputPipeline>::new(&frontend, &[], None);
+                decoder.track_logprobs(&frontend, false);
+                let mut events = Vec::new();
+                if worker {
+                    let mut stops = TextStops::new(&frontend, vec!["世界".into()]).unwrap();
+                    stops.track(&frontend);
+                    let mut charged = 0usize;
+                    for &token in tokens {
+                        let (pieces, matched, count) = stops
+                            .push_logprob_billable(token, lp(token), false, true)
+                            .unwrap();
+                        assert!(!matched);
+                        charged += count;
+                        events.extend(decoder.push_protocol(pieces).unwrap());
+                    }
+                    let (pieces, matched, count) = stops.finish_billable(None).unwrap();
+                    assert!(!matched);
+                    charged += count;
+                    assert_eq!(charged, tokens.len());
+                    events.extend(decoder.push_protocol(pieces).unwrap());
+                } else {
+                    for &token in tokens {
+                        events.extend(decoder.push_logprob(lp(token)).unwrap());
+                    }
+                }
+                events.extend(decoder.finish(Termination::OutputLimit).unwrap());
+                let mut encoder = Encoder::new(
+                    Protocol::Completions,
+                    "bf-parity".into(),
+                    "model".into(),
+                    1,
+                    1,
+                    vec![PromptUsage {
+                        tokens: 1,
+                        image_tokens: 0,
+                    }],
+                    vec![],
+                    ToolChoice::Auto,
+                    true,
+                    false,
+                    json!({}),
+                );
+                encoder.set_logprobs(
+                    Some(LogprobOptions {
+                        top: 1,
+                        token_ids: true,
+                        ids: vec![],
+                    }),
+                    frontend.clone(),
+                    false,
+                );
+                encoder.apply(0, events).unwrap();
+                encoder
+                    .finish(0, Termination::OutputLimit, tokens.len() as u32, 0, None)
+                    .unwrap();
+                let resp = encoder.response();
+                assert_eq!(resp["choices"][0]["text"], expected_text);
+                let expected_toks: Vec<_> =
+                    tokens.iter().map(|t| format!("token_id:{t}")).collect();
+                assert_eq!(
+                    resp["choices"][0]["logprobs"]["tokens"],
+                    json!(expected_toks)
+                );
+                assert_eq!(
+                    resp["choices"][0]["logprobs"]["text_offset"],
+                    json!(expected_offsets)
+                );
+                responses.push(resp);
+            }
+            assert_eq!(responses[0], responses[1]);
+        }
     }
 
     #[test]

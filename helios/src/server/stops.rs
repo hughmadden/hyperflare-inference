@@ -12,6 +12,7 @@ use crate::{
 pub(super) struct TokenStops {
     sequences: Vec<Vec<u32>>,
     held: Vec<u32>,
+    held_billable: Vec<bool>,
 }
 impl TokenStops {
     pub fn new(sequences: Vec<Vec<u32>>, vocabulary: usize) -> Result<Self> {
@@ -30,10 +31,16 @@ impl TokenStops {
         Ok(Self {
             sequences,
             held: Vec::with_capacity(64),
+            held_billable: Vec::with_capacity(64),
         })
     }
     pub fn push(&mut self, token: u32) -> (Vec<u32>, bool) {
+        let (visible, matched, _) = self.push_billable(token, true);
+        (visible, matched)
+    }
+    pub fn push_billable(&mut self, token: u32, billable: bool) -> (Vec<u32>, bool, usize) {
         self.held.push(token);
+        self.held_billable.push(billable);
         if let Some(length) = self
             .sequences
             .iter()
@@ -41,9 +48,16 @@ impl TokenStops {
             .map(Vec::len)
             .max()
         {
-            let visible = self.held.drain(..self.held.len() - length).collect();
+            let visible_len = self.held.len() - length;
+            let visible = self.held.drain(..visible_len).collect();
+            let accepted_billable = self
+                .held_billable
+                .drain(..visible_len)
+                .filter(|&billable| billable)
+                .count();
             self.held.clear();
-            return (visible, true);
+            self.held_billable.clear();
+            return (visible, true, accepted_billable);
         }
         let retain = self
             .sequences
@@ -56,10 +70,26 @@ impl TokenStops {
             })
             .max()
             .unwrap_or(0);
-        (self.held.drain(..self.held.len() - retain).collect(), false)
+        let visible_len = self.held.len() - retain;
+        let visible = self.held.drain(..visible_len).collect();
+        let accepted_billable = self
+            .held_billable
+            .drain(..visible_len)
+            .filter(|&billable| billable)
+            .count();
+        (visible, false, accepted_billable)
     }
     pub fn finish(&mut self) -> Vec<u32> {
-        std::mem::take(&mut self.held)
+        self.finish_billable().0
+    }
+    pub fn finish_billable(&mut self) -> (Vec<u32>, usize) {
+        let visible = std::mem::take(&mut self.held);
+        let accepted_billable = self
+            .held_billable
+            .drain(..)
+            .filter(|&billable| billable)
+            .count();
+        (visible, accepted_billable)
     }
 }
 
@@ -132,21 +162,24 @@ impl StringStops {
 }
 
 #[derive(Clone, Debug)]
-struct SpanToken {
+struct SpanTokenMeta {
     token: u32,
     start: usize,
     end: usize,
+    billable: bool,
+    silent: bool,
+    emit_piece: bool,
 }
 
 struct Span {
-    tokens: Vec<SpanToken>,
+    tokens: Vec<SpanTokenMeta>,
     text: String,
     entries: Vec<(usize, super::token_spans::ReturnedLogprob)>,
 }
 
 fn append_span(
     text: &mut String,
-    tokens: &mut Vec<SpanToken>,
+    tokens: &mut Vec<SpanTokenMeta>,
     entries: &mut Vec<(usize, super::token_spans::ReturnedLogprob)>,
     span: Span,
 ) {
@@ -167,31 +200,44 @@ fn split_span(mut span: Span, cut: usize) -> (Span, Span) {
     let tail_text = span.text.split_off(cut);
     let mut prefix_tokens = Vec::new();
     let mut tail_tokens = Vec::new();
-    let mut straddling = Vec::new();
     for mut token in span.tokens.drain(..) {
         if token.end <= cut {
             prefix_tokens.push(token);
+        } else if token.start < cut {
+            // A token straddling a reasoning boundary (e.g. `</think>`) already
+            // publishes its prefix slice, so bill it once in `prefix_tokens` and
+            // keep its residual post-cut slice in `tail_tokens` with
+            // `billable: false, emit_piece: false` so post-reasoning stop
+            // trimming yields exact 1x billing without leaking a clipped control.
+            prefix_tokens.push(SpanTokenMeta {
+                token: token.token,
+                start: token.start,
+                end: cut,
+                billable: token.billable,
+                silent: token.silent,
+                emit_piece: false,
+            });
+            tail_tokens.push(SpanTokenMeta {
+                token: token.token,
+                start: 0,
+                end: token.end.saturating_sub(cut),
+                billable: false,
+                silent: false,
+                emit_piece: false,
+            });
         } else {
-            if token.start < cut {
-                straddling.push(token.start);
-                token.start = 0;
-                token.end = token.end.saturating_sub(cut);
-            } else {
-                token.start -= cut;
-                token.end -= cut;
-            }
+            token.start -= cut;
+            token.end -= cut;
             tail_tokens.push(token);
         }
     }
     let mut prefix_entries = Vec::new();
     let mut tail_entries = Vec::new();
     for (start, entry) in span.entries.drain(..) {
-        if start >= cut {
-            tail_entries.push((start - cut, entry));
-        } else if straddling.contains(&start) {
-            tail_entries.push((0, entry));
-        } else {
+        if start < cut || (start == cut && (entry.silent || tail_text.is_empty())) {
             prefix_entries.push((start, entry));
+        } else {
+            tail_entries.push((start - cut, entry));
         }
     }
     (
@@ -219,7 +265,7 @@ fn marker_has_control_token(
         let span_end = base + span.text.len();
         if span_end > start && base < end {
             for token in &span.tokens {
-                if token.token != control_token {
+                if !token.emit_piece || token.token != control_token {
                     continue;
                 }
                 let token_start = base + token.start;
@@ -238,11 +284,12 @@ fn marker_has_control_token(
 }
 
 pub(super) struct TextStops<'a> {
-    decoder: crate::frontend::IncrementalDecoder<'a>,
-    tracked: Option<super::token_spans::TokenSpans<'a>>,
+    spans_decoder: super::token_spans::TokenSpans<'a>,
+    logprobs_tracked: bool,
+    pending_billable: Vec<(bool, bool)>,
     pending_entries: Vec<(usize, super::token_spans::ReturnedLogprob)>,
     stops: StringStops,
-    pending_tokens: Vec<SpanToken>,
+    pending_tokens: Vec<SpanTokenMeta>,
     spans: std::collections::VecDeque<Span>,
     visible_bytes: usize,
     reasoning_close: Option<String>,
@@ -259,8 +306,9 @@ impl<'a> TextStops<'a> {
     }
     pub fn new(frontend: &'a crate::frontend::Frontend, strings: Vec<String>) -> Result<Self> {
         Ok(Self {
-            decoder: frontend.incremental_decoder(false),
-            tracked: None,
+            spans_decoder: super::token_spans::TokenSpans::new(frontend),
+            logprobs_tracked: false,
+            pending_billable: Vec::new(),
             pending_entries: vec![],
             stops: StringStops::new(strings)?,
             pending_tokens: Vec::new(),
@@ -290,8 +338,8 @@ impl<'a> TextStops<'a> {
         self.reasoning_open = open;
         self
     }
-    pub fn track(&mut self, frontend: &'a crate::frontend::Frontend) {
-        self.tracked = Some(super::token_spans::TokenSpans::new(frontend));
+    pub fn track(&mut self, _frontend: &'a crate::frontend::Frontend) {
+        self.logprobs_tracked = true;
     }
     pub fn push_logprob(
         &mut self,
@@ -299,47 +347,95 @@ impl<'a> TextStops<'a> {
         value: crate::execution::TokenLogprobs,
         silent: bool,
     ) -> Result<(Vec<crate::output::Piece>, bool)> {
-        self.push_tracked(token, Some(value), silent)
+        self.push_logprob_billable(token, value, silent, true)
+            .map(|(pieces, matched, _)| (pieces, matched))
+    }
+    pub fn push_logprob_billable(
+        &mut self,
+        token: u32,
+        value: crate::execution::TokenLogprobs,
+        silent: bool,
+        billable: bool,
+    ) -> Result<(Vec<crate::output::Piece>, bool, usize)> {
+        if !self.logprobs_tracked {
+            return Err("logprob stop decoder was not initialized".into());
+        }
+        self.push_tracked(token, Some(value), silent, billable, !silent)
+    }
+    pub fn push_billable(
+        &mut self,
+        token: u32,
+        billable: bool,
+    ) -> Result<(Vec<crate::output::Piece>, bool, usize)> {
+        self.push_tracked(token, None, false, billable, true)
+    }
+    #[allow(dead_code)] // Consumed by Commit 2d.2 (server/runtime QoS stop accounting).
+    pub fn push_silent_billable(
+        &mut self,
+        token: u32,
+        billable: bool,
+    ) -> Result<(Vec<crate::output::Piece>, bool, usize)> {
+        self.push_tracked(token, None, true, billable, false)
     }
     fn push_tracked(
         &mut self,
         token: u32,
         value: Option<crate::execution::TokenLogprobs>,
         silent: bool,
-    ) -> Result<(Vec<crate::output::Piece>, bool)> {
-        let tracked = self
-            .tracked
-            .as_mut()
-            .ok_or("logprob stop decoder was not initialized")?;
+        billable: bool,
+        emit_piece: bool,
+    ) -> Result<(Vec<crate::output::Piece>, bool, usize)> {
+        if self.stops.matched.is_some() {
+            return Ok((vec![], true, 0));
+        }
         let span = if silent {
-            tracked.silent(token, value)
+            self.spans_decoder.silent(token, value)
         } else {
-            tracked.push(token, value)?
+            self.spans_decoder.push(token, value)?
         };
-        Ok(span.map_or((vec![], false), |span| self.accept_span(span, false)))
+        self.pending_billable.push((billable, emit_piece));
+        match span {
+            Some(span) => self.accept_span(span, false),
+            None => Ok((vec![], false, 0)),
+        }
     }
-    fn accept_span(&mut self, span: super::token_spans::Span, finish: bool) -> (Vec<crate::output::Piece>, bool) {
+    fn accept_span(
+        &mut self,
+        span: super::token_spans::Span,
+        finish: bool,
+    ) -> Result<(Vec<crate::output::Piece>, bool, usize)> {
+        if span.tokens.len() != self.pending_billable.len() {
+            return Err("decoder token count disagrees with pending stop accounting".into());
+        }
         let text_len = span.text.len();
-        let silent = !span.tokens.is_empty()
-            && span.tokens.iter().all(|token| token.logprob.as_ref().is_some_and(|e| e.silent));
+        let mut all_explicit_silent = !span.tokens.is_empty();
+        let span_empty = span.text.is_empty();
         let count = span.tokens.len();
         let mut tokens = Vec::with_capacity(count);
         let mut entries = Vec::new();
-        for index in 0..count {
+        for (index, (billable, emit_piece)) in self.pending_billable.drain(..).enumerate() {
             let token = &span.tokens[index];
+            all_explicit_silent &= token.silent;
             let start = token.start.min(text_len);
-            let end = span.tokens[index + 1..]
-                .iter()
-                .find(|next| next.start > start)
-                .map_or(text_len, |next| next.start)
-                .min(text_len);
+            let end = if token.silent {
+                start
+            } else {
+                span.tokens[index + 1..]
+                    .iter()
+                    .find(|next| next.start > start)
+                    .map_or(text_len, |next| next.start)
+                    .min(text_len)
+            };
             if let Some(entry) = &token.logprob {
                 entries.push((start, entry.clone()));
             }
-            tokens.push(SpanToken {
+            tokens.push(SpanTokenMeta {
                 token: token.token,
                 start,
                 end,
+                billable,
+                silent: token.silent || span_empty,
+                emit_piece,
             });
         }
         let internal = Span {
@@ -348,21 +444,27 @@ impl<'a> TextStops<'a> {
             entries,
         };
         if self.reasoning_open
-            && self
-                .reasoning_close_token
-                .is_some_and(|close| internal.tokens.iter().any(|token| token.token == close))
+            && self.reasoning_close_token.is_some_and(|close| {
+                internal
+                    .tokens
+                    .iter()
+                    .any(|token| token.emit_piece && token.token == close)
+            })
         {
             let mut pieces = Vec::new();
+            let mut accepted_billable = 0usize;
             // An explicit close token ends reasoning even when an earlier span is
             // held behind a possible implicit opener prefix.
-            self.flush_reasoning_hold(&mut pieces);
+            accepted_billable += self.flush_reasoning_hold(&mut pieces);
             self.reasoning_open = false;
             let cut = internal
                 .tokens
                 .iter()
                 .filter(|token| {
-                    self.reasoning_close_token
-                        .is_some_and(|close| token.token == close)
+                    token.emit_piece
+                        && self
+                            .reasoning_close_token
+                            .is_some_and(|close| token.token == close)
                 })
                 .map(|token| token.end)
                 .max()
@@ -371,85 +473,68 @@ impl<'a> TextStops<'a> {
             if cut < internal.text.len() {
                 let (prefix, tail) = split_span(internal, cut);
                 if !prefix.text.is_empty() || !prefix.tokens.is_empty() {
-                    self.push_unscanned_span(prefix, &mut pieces);
+                    accepted_billable += self.push_unscanned_span(prefix, &mut pieces);
                 }
-                self.pending_tokens = tail.tokens;
-                self.pending_entries = tail.entries;
-                let (more, matched) = self.accept_text(tail.text, finish);
+                self.pending_tokens.extend(tail.tokens);
+                self.pending_entries.extend(tail.entries);
+                let (more, matched, more_billable) = self.accept_text(tail.text, finish);
                 pieces.extend(more);
-                return (pieces, matched);
+                accepted_billable += more_billable;
+                return Ok((pieces, matched, accepted_billable));
             }
             self.pending_tokens.extend(internal.tokens);
             self.pending_entries.extend(internal.entries);
-            if silent && internal.text.is_empty() {
-                self.spans.push_back(Span {
-                    tokens: std::mem::take(&mut self.pending_tokens),
-                    entries: std::mem::take(&mut self.pending_entries),
-                    text: String::new(),
-                });
-            }
-            pieces.extend(self.accept_unscanned(internal.text));
-            return (pieces, false);
+            let (more, more_billable) = self.accept_unscanned(internal.text);
+            pieces.extend(more);
+            accepted_billable += more_billable;
+            return Ok((pieces, false, accepted_billable));
         }
         self.pending_tokens.extend(internal.tokens);
         self.pending_entries.extend(internal.entries);
-        if silent && internal.text.is_empty() {
+        if !self.reasoning_open && all_explicit_silent && span_empty {
             self.spans.push_back(Span {
                 tokens: std::mem::take(&mut self.pending_tokens),
                 entries: std::mem::take(&mut self.pending_entries),
                 text: String::new(),
             });
         }
-        self.accept_text(internal.text, finish)
+        Ok(self.accept_text(internal.text, finish))
     }
     pub fn push(&mut self, token: u32) -> Result<(Vec<crate::output::Piece>, bool)> {
-        if self.tracked.is_some() {
-            return self.push_tracked(token, None, false);
-        }
-        self.pending_tokens.push(SpanToken {
-            token,
-            start: 0,
-            end: 0,
-        });
-        let text = self.decoder.push(&[token])?.unwrap_or_default();
-        if !text.is_empty() {
-            for pending in &mut self.pending_tokens {
-                pending.start = 0;
-                pending.end = text.len();
-            }
-        }
-        if self.reasoning_open && self.reasoning_close_token == Some(token) {
-            self.reasoning_open = false;
-            let mut pieces = Vec::new();
-            // An explicit close token ends reasoning even when an earlier span is
-            // held behind a possible implicit opener prefix.
-            self.flush_reasoning_hold(&mut pieces);
-            pieces.extend(self.accept_unscanned(text));
-            return Ok((pieces, false));
-        }
-        Ok(self.accept_text(text, false))
+        self.push_billable(token, true)
+            .map(|(pieces, matched, _)| (pieces, matched))
     }
     pub fn finish(&mut self, eos: Option<u32>) -> Result<(Vec<crate::output::Piece>, bool)> {
-        let (mut pieces, matched) = if let Some(tracked) = &mut self.tracked {
-            let span = tracked.finish()?;
-            self.accept_span(span, true)
-        } else {
-            let text = self.decoder.finish()?;
-            self.accept_text(text, true)
-        };
+        self.finish_billable(eos)
+            .map(|(pieces, matched, _)| (pieces, matched))
+    }
+    pub fn finish_billable(
+        &mut self,
+        eos: Option<u32>,
+    ) -> Result<(Vec<crate::output::Piece>, bool, usize)> {
+        let span = self.spans_decoder.finish()?;
+        let (mut pieces, matched, mut accepted_billable) = self.accept_span(span, true)?;
         if !matched {
-            pieces.extend(self.pending_entries.drain(..).map(|(_, entry)| crate::output::Piece::Logprob(entry)));
             pieces.extend(
-                self.pending_tokens
+                self.pending_entries
                     .drain(..)
-                    .map(|token| crate::output::Piece::Token(token.token)),
+                    .map(|(_, entry)| crate::output::Piece::Logprob(entry)),
             );
+            for token in self.pending_tokens.drain(..) {
+                if token.billable {
+                    accepted_billable += 1;
+                }
+                if token.emit_piece {
+                    pieces.push(crate::output::Piece::Token(token.token));
+                }
+            }
             pieces.extend(eos.map(crate::output::Piece::Token));
         }
-        Ok((pieces, matched))
+        Ok((pieces, matched, accepted_billable))
     }
-    fn release_spans(&mut self, pieces: &mut Vec<crate::output::Piece>) {
+    fn release_spans(&mut self, pieces: &mut Vec<crate::output::Piece>) -> usize {
         use crate::output::Piece;
+        let mut accepted_billable = 0usize;
         while self
             .spans
             .front()
@@ -457,44 +542,71 @@ impl<'a> TextStops<'a> {
         {
             let span = self.spans.pop_front().unwrap();
             self.visible_bytes -= span.text.len();
-            pieces.extend(span.entries.into_iter().map(|(_, entry)| Piece::Logprob(entry)));
-            pieces.extend(span.tokens.into_iter().map(|token| Piece::Token(token.token)));
-            pieces.push(Piece::Text(span.text));
+            let emit_span_text = !span.text.is_empty()
+                || span.tokens.iter().any(|token| token.emit_piece)
+                || !span.entries.is_empty();
+            pieces.extend(
+                span.entries
+                    .into_iter()
+                    .map(|(_, entry)| Piece::Logprob(entry)),
+            );
+            for token in span.tokens {
+                if token.billable {
+                    accepted_billable += 1;
+                }
+                if token.emit_piece {
+                    pieces.push(Piece::Token(token.token));
+                }
+            }
+            if emit_span_text {
+                pieces.push(Piece::Text(span.text));
+            }
         }
+        accepted_billable
     }
-    fn push_unscanned_span(&mut self, span: Span, pieces: &mut Vec<crate::output::Piece>) {
+    fn push_unscanned_span(&mut self, span: Span, pieces: &mut Vec<crate::output::Piece>) -> usize {
         let length = span.text.len();
         self.spans.push_back(span);
         self.visible_bytes += length;
-        self.release_spans(pieces);
+        self.release_spans(pieces)
     }
-    fn accept_unscanned(&mut self, text: String) -> Vec<crate::output::Piece> {
+    fn accept_unscanned(&mut self, text: String) -> (Vec<crate::output::Piece>, usize) {
         let mut pieces = Vec::new();
-        if !text.is_empty() {
+        let accepted = if !text.is_empty()
+            || !self.pending_tokens.is_empty()
+            || !self.pending_entries.is_empty()
+        {
             let span = Span {
                 tokens: std::mem::take(&mut self.pending_tokens),
                 entries: std::mem::take(&mut self.pending_entries),
                 text,
             };
-            self.push_unscanned_span(span, &mut pieces);
+            self.push_unscanned_span(span, &mut pieces)
         } else {
-            self.release_spans(&mut pieces);
-        }
-        pieces
+            self.release_spans(&mut pieces)
+        };
+        (pieces, accepted)
     }
-    fn flush_reasoning_hold(&mut self, pieces: &mut Vec<crate::output::Piece>) {
+    fn flush_reasoning_hold(&mut self, pieces: &mut Vec<crate::output::Piece>) -> usize {
         self.reasoning_text.clear();
+        let mut accepted = 0usize;
         while let Some(span) = self.reasoning_hold.pop_front() {
-            self.push_unscanned_span(span, pieces);
+            accepted += self.push_unscanned_span(span, pieces);
         }
+        accepted
     }
-    fn accept_text(&mut self, text: String, finish: bool) -> (Vec<crate::output::Piece>, bool) {
+    fn accept_text(
+        &mut self,
+        text: String,
+        finish: bool,
+    ) -> (Vec<crate::output::Piece>, bool, usize) {
         use crate::output::Piece;
         if self.reasoning_open {
             if self.reasoning_close_token.is_some() && self.reasoning_end_markers.is_empty() {
                 // Single-token reasoning delimiters toggle only on that token ID;
                 // ordinary text that spells the marker never ends reasoning.
-                return (self.accept_unscanned(text), false);
+                let (pieces, accepted) = self.accept_unscanned(text);
+                return (pieces, false, accepted);
             }
             if self.reasoning_close_token.is_none()
                 && !self.reasoning_close_spelling
@@ -502,12 +614,17 @@ impl<'a> TextStops<'a> {
             {
                 // PlainTokens presentation requires a special-token thinking-end
                 // segment; an ordinary spelling cannot close reasoning.
-                return (self.accept_unscanned(text), false);
+                let (pieces, accepted) = self.accept_unscanned(text);
+                return (pieces, false, accepted);
             }
             if self.reasoning_close.is_none() && self.reasoning_end_markers.is_empty() {
-                return (self.accept_unscanned(text), false);
+                let (pieces, accepted) = self.accept_unscanned(text);
+                return (pieces, false, accepted);
             }
-            if !text.is_empty() {
+            if !text.is_empty()
+                || !self.pending_tokens.is_empty()
+                || !self.pending_entries.is_empty()
+            {
                 self.reasoning_text.push_str(&text);
                 self.reasoning_hold.push_back(Span {
                     tokens: std::mem::take(&mut self.pending_tokens),
@@ -583,6 +700,7 @@ impl<'a> TextStops<'a> {
             if let Some((at, marker_len)) = boundary {
                 let end = at + marker_len;
                 let mut pieces = Vec::new();
+                let mut accepted_billable = 0usize;
                 let mut tail = String::new();
                 let mut tail_tokens = Vec::new();
                 let mut tail_entries = Vec::new();
@@ -591,13 +709,14 @@ impl<'a> TextStops<'a> {
                     let span_end = offset + span.text.len();
                     if span_end <= end {
                         offset = span_end;
-                        self.push_unscanned_span(span, &mut pieces);
+                        accepted_billable += self.push_unscanned_span(span, &mut pieces);
                     } else {
                         let cut = end.saturating_sub(offset).min(span.text.len());
                         if cut > 0 {
                             let (prefix, tail_span) = split_span(span, cut);
                             if !prefix.text.is_empty() || !prefix.tokens.is_empty() {
-                                self.push_unscanned_span(prefix, &mut pieces);
+                                accepted_billable +=
+                                    self.push_unscanned_span(prefix, &mut pieces);
                             }
                             append_span(&mut tail, &mut tail_tokens, &mut tail_entries, tail_span);
                         } else {
@@ -613,14 +732,15 @@ impl<'a> TextStops<'a> {
                 self.reasoning_open = false;
                 self.pending_tokens = tail_tokens;
                 self.pending_entries = tail_entries;
-                let (more, matched) = self.accept_text(tail, finish);
+                let (more, matched, more_billable) = self.accept_text(tail, finish);
                 pieces.extend(more);
-                return (pieces, matched);
+                accepted_billable += more_billable;
+                return (pieces, matched, accepted_billable);
             }
             if finish {
                 let mut pieces = Vec::new();
-                self.flush_reasoning_hold(&mut pieces);
-                return (pieces, false);
+                let accepted = self.flush_reasoning_hold(&mut pieces);
+                return (pieces, false, accepted);
             }
             let keep_from = {
                 let combined = self.reasoning_text.as_str();
@@ -660,13 +780,14 @@ impl<'a> TextStops<'a> {
                 })
             };
             let mut pieces = Vec::new();
+            let mut accepted_billable = 0usize;
             let mut release = 0usize;
             while let Some(front) = self.reasoning_hold.front() {
                 let front_len = front.text.len();
                 if release + front_len <= keep_from {
                     let span = self.reasoning_hold.pop_front().unwrap();
                     release += front_len;
-                    self.push_unscanned_span(span, &mut pieces);
+                    accepted_billable += self.push_unscanned_span(span, &mut pieces);
                 } else if release < keep_from
                     && front_len > crate::output::tagged::MAX_UNDECIDED_HEADER_BYTES
                 {
@@ -676,7 +797,7 @@ impl<'a> TextStops<'a> {
                     let span = self.reasoning_hold.pop_front().unwrap();
                     let (prefix, tail) = split_span(span, cut);
                     if !prefix.text.is_empty() || !prefix.tokens.is_empty() {
-                        self.push_unscanned_span(prefix, &mut pieces);
+                        accepted_billable += self.push_unscanned_span(prefix, &mut pieces);
                     }
                     self.reasoning_hold.push_front(tail);
                     release += cut;
@@ -688,7 +809,7 @@ impl<'a> TextStops<'a> {
             if release > 0 {
                 self.reasoning_text.drain(..release);
             }
-            return (pieces, false);
+            return (pieces, false, accepted_billable);
         }
         let (visible, matched) = self.stops.push(&text);
         self.visible_bytes += visible.len();
@@ -703,16 +824,26 @@ impl<'a> TextStops<'a> {
             self.visible_bytes += self.stops.finish().len();
         }
         let mut pieces = Vec::new();
-        self.release_spans(&mut pieces);
+        let mut accepted_billable = self.release_spans(&mut pieces);
         if matched {
             // A clipped token cannot act as a whole-token protocol control.
             if let Some(span) = self.spans.front() {
-                let mut discarded = false;
+                let mut entry_discarded = false;
                 for (start, entry) in &span.entries {
-                    if *start < self.visible_bytes || (entry.silent && !discarded) {
+                    if *start < self.visible_bytes || (entry.silent && !entry_discarded) {
                         pieces.push(Piece::Logprob(entry.clone()));
                     } else {
-                        discarded = true;
+                        entry_discarded = true;
+                    }
+                }
+                let mut token_discarded = false;
+                for token in &span.tokens {
+                    if token.start < self.visible_bytes || (token.silent && !token_discarded) {
+                        if token.billable {
+                            accepted_billable += 1;
+                        }
+                    } else {
+                        token_discarded = true;
                     }
                 }
                 if self.visible_bytes != 0 {
@@ -724,7 +855,7 @@ impl<'a> TextStops<'a> {
             self.pending_entries.clear();
             self.spans.clear();
         }
-        (pieces, matched)
+        (pieces, matched, accepted_billable)
     }
 }
 
@@ -780,7 +911,7 @@ pub(super) mod string_tests {
         std::fs::create_dir_all(&root).unwrap();
         let vocab: tokenizers::models::bpe::Vocab = [
             "before", "ENDafter", "<0xE4>", "<0xB8>", "<0x96>", "<0xE7>", "<0x95>", "<0x8C>", "x",
-            "ST", "OP", "<0xEF>", "<0xBF>", "<0xBD>",
+            "ST", "OP", "<0xEF>", "<0xBF>", "<0xBD>", " ",
         ]
         .into_iter()
         .enumerate()
@@ -794,6 +925,7 @@ pub(super) mod string_tests {
         tokenizer.with_decoder(Some(tokenizers::decoders::sequence::Sequence::new(vec![
             tokenizers::decoders::byte_fallback::ByteFallback::default().into(),
             tokenizers::decoders::fuse::Fuse::default().into(),
+            tokenizers::decoders::strip::Strip::new(' ', 1, 0).into(),
         ])));
         let asset = |name: &str, bytes: &[u8]| {
             let path = root.join(name);
@@ -1436,5 +1568,859 @@ pub(super) mod string_tests {
         }
         let mut stops = StringStops::new(vec!["bc".into(), "abc".into()]).unwrap();
         assert_eq!(stops.push("abc"), (String::new(), true));
+    }
+
+    #[test]
+    fn straddling_reasoning_close_with_immediate_post_reasoning_stop_bills_exactly_once() {
+        use crate::output::Piece::{Logprob, Token};
+
+        let lp = |token| crate::execution::TokenLogprobs {
+            token,
+            logprob: -0.5,
+            top: vec![],
+        };
+
+        // 1. Single token straddling `</think>` with an immediate byte-0 post-reasoning stop:
+        //    must publish the reasoning prefix `"r</think>"`, clip `"ENDhidden"`, emit zero
+        //    whole-token controls, and charge exact 1x QoS billing (not 0x or 2x).
+        let immediate_frontend =
+            crate::server::output::tests::frontend(&["r</think>ENDhidden", "r</think>visENDhidden"]);
+        for (token_id, expected_text) in [(0u32, "r</think>"), (1u32, "r</think>vis")] {
+            for tracked in [false, true] {
+                for billable in [true, false] {
+                    let mut stops = TextStops::new(&immediate_frontend, vec!["END".into()])
+                        .unwrap()
+                        .with_reasoning("</think>".into(), true, None, Vec::new(), true);
+                    if tracked {
+                        stops.track(&immediate_frontend);
+                    }
+                    let (pieces, matched, accepted) = if tracked {
+                        stops
+                            .push_logprob_billable(token_id, lp(token_id), false, billable)
+                            .unwrap()
+                    } else {
+                        stops.push_billable(token_id, billable).unwrap()
+                    };
+                    assert!(
+                        matched,
+                        "token={token_id} tracked={tracked} billable={billable}: post-reasoning stop must match"
+                    );
+                    assert_eq!(
+                        accepted,
+                        usize::from(billable),
+                        "token={token_id} tracked={tracked} billable={billable}: straddling token must bill exact 1x (or 0x if non-billable)"
+                    );
+                    assert!(
+                        !pieces.iter().any(|piece| matches!(piece, Token(_))),
+                        "token={token_id} tracked={tracked}: straddling clipped token must not emit Piece::Token: {pieces:?}"
+                    );
+                    if tracked {
+                        let logged: Vec<u32> = pieces
+                            .iter()
+                            .filter_map(|piece| match piece {
+                                Logprob(entry) => Some(entry.value.token),
+                                _ => None,
+                            })
+                            .collect();
+                        assert_eq!(
+                            logged,
+                            vec![token_id],
+                            "token={token_id}: straddling token logprob must be emitted once"
+                        );
+                    }
+                    assert_eq!(text(pieces), expected_text);
+                    assert_eq!(stops.matched(), Some("END"));
+                    assert_eq!(stops.finish_billable(Some(99)).unwrap(), (vec![], true, 0));
+                }
+            }
+        }
+
+        // 2. Adjacent non-straddling control: `"r</think>"` bills 1x + emits Token(0), followed by
+        //    `"ENDhidden"` which trims at byte 0 and bills 0x.
+        let split_frontend = crate::server::output::tests::frontend(&["r</think>", "ENDhidden"]);
+        for tracked in [false, true] {
+            let mut stops = TextStops::new(&split_frontend, vec!["END".into()])
+                .unwrap()
+                .with_reasoning("</think>".into(), true, None, Vec::new(), true);
+            if tracked {
+                stops.track(&split_frontend);
+            }
+            let (p0, m0, c0) = if tracked {
+                stops.push_logprob_billable(0, lp(0), false, true).unwrap()
+            } else {
+                stops.push_billable(0, true).unwrap()
+            };
+            assert!(!m0);
+            assert_eq!(c0, 1);
+            assert_eq!(text(p0), "r</think>");
+            let (p1, m1, c1) = if tracked {
+                stops.push_logprob_billable(1, lp(1), false, true).unwrap()
+            } else {
+                stops.push_billable(1, true).unwrap()
+            };
+            assert!(m1);
+            assert_eq!(c1, 0);
+            assert!(p1.is_empty());
+            assert_eq!(stops.finish_billable(Some(99)).unwrap(), (vec![], true, 0));
+        }
+    }
+
+    #[test]
+    fn provisional_byte_fallback_never_rewrites_published_text() {
+        let frontend = frontend();
+        let mut stops = TextStops::new(&frontend, vec!["END".into()]).unwrap();
+        for token in [2, 3] {
+            assert_eq!(stops.push_billable(token, true).unwrap(), (vec![], false, 0));
+        }
+        let (pieces, matched, accepted) = stops.push_billable(4, true).unwrap();
+        assert_eq!((text(pieces), matched, accepted), ("世".into(), false, 3));
+        assert_eq!(stops.push_billable(5, true).unwrap(), (vec![], false, 0));
+        // Terminal flush commits only the uncommitted replacement byte without rewriting "世".
+        let (pieces, matched, accepted) = stops.finish_billable(None).unwrap();
+        assert_eq!(
+            pieces,
+            vec![
+                crate::output::Piece::Token(5),
+                crate::output::Piece::Text("\u{fffd}".into()),
+            ]
+        );
+        assert_eq!((matched, accepted), (false, 1));
+        assert_eq!(stops.finish_billable(None).unwrap(), (vec![], false, 0));
+
+        let mut stops = TextStops::new(&frontend, vec!["界".into()]).unwrap();
+        stops.track(&frontend);
+        for token in 2..=7 {
+            let value = crate::execution::TokenLogprobs {
+                token,
+                logprob: -0.25,
+                top: vec![],
+            };
+            let (pieces, matched, accepted) =
+                stops.push_logprob_billable(token, value, false, true).unwrap();
+            assert_eq!(matched, token == 7);
+            assert_eq!(accepted, if token == 4 { 3 } else { 0 });
+            if token == 4 {
+                let starts: Vec<_> = pieces
+                    .iter()
+                    .filter_map(|p| match p {
+                        crate::output::Piece::Logprob(entry) => {
+                            Some((entry.start, entry.text_offset))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(starts, vec![(0, 0); 3]);
+                assert_eq!(text(pieces), "世");
+            } else {
+                assert!(pieces.is_empty());
+            }
+        }
+        assert_eq!(stops.finish_billable(None).unwrap(), (vec![], true, 0));
+    }
+
+    #[test]
+    fn stripped_token_before_byte_zero_stop_has_one_charge_with_or_without_logprobs() {
+        let frontend = frontend();
+        let mut stops = TextStops::new(&frontend, vec!["END".into()]).unwrap();
+        assert_eq!(stops.push_billable(14, true).unwrap(), (vec![], false, 0));
+        assert_eq!(stops.push_billable(1, true).unwrap(), (vec![], true, 1));
+        let mut stops = TextStops::new(&frontend, vec!["END".into()]).unwrap();
+        stops.track(&frontend);
+        let lp = |token| crate::execution::TokenLogprobs {
+            token,
+            logprob: -0.25,
+            top: vec![],
+        };
+        assert_eq!(
+            stops.push_logprob_billable(14, lp(14), false, true).unwrap(),
+            (vec![], false, 0)
+        );
+        let (pieces, matched, count) = stops.push_logprob_billable(1, lp(1), false, true).unwrap();
+        assert_eq!((matched, count), (true, 1));
+        assert!(matches!(
+            pieces.as_slice(),
+            [crate::output::Piece::Logprob(entry)] if entry.value.token == 14 && entry.silent
+        ));
+    }
+
+    #[test]
+    fn missing_accounting_never_implies_a_billable_token() {
+        let frontend = frontend();
+        let mut stops = TextStops::new(&frontend, vec!["END".into()]).unwrap();
+        assert_eq!(stops.push_billable(2, false).unwrap(), (vec![], false, 0));
+        stops.pending_billable.clear();
+        assert!(stops.push_billable(1, true).is_err());
+    }
+
+    #[test]
+    fn text_stops_accounts_clipped_multitoken_utf8_and_non_billable_prefixes() {
+        let frontend = frontend();
+        // ByteFallback emits one replacement character per invalid byte.
+        // The two bytes before END occupy six bytes of decoded text.
+        let mut stops = TextStops::new(&frontend, vec!["END".into()]).unwrap();
+        assert_eq!(stops.push_billable(2, true).unwrap(), (vec![], false, 0));
+        assert_eq!(stops.push_billable(3, true).unwrap(), (vec![], false, 0));
+        let (pieces, matched, accepted) = stops.push_billable(1, true).unwrap();
+        assert!(matched);
+        assert_eq!(text(pieces), "\u{fffd}\u{fffd}");
+        assert_eq!(accepted, 2);
+        assert_eq!(stops.finish_billable(None).unwrap(), (vec![], true, 0));
+
+        // Non-billable prefix tokens clipped ahead of a billable stop token charge 0.
+        let mut stops = TextStops::new(&frontend, vec!["END".into()]).unwrap();
+        assert_eq!(stops.push_billable(2, false).unwrap(), (vec![], false, 0));
+        assert_eq!(stops.push_billable(3, false).unwrap(), (vec![], false, 0));
+        let (pieces, matched, accepted) = stops.push_billable(1, true).unwrap();
+        assert!(matched);
+        assert_eq!(text(pieces), "\u{fffd}\u{fffd}");
+        assert_eq!(accepted, 0);
+        // Mixed billable and non-billable prefix tokens clip accurately by per-token billable flag.
+        let mut stops = TextStops::new(&frontend, vec!["END".into()]).unwrap();
+        assert_eq!(stops.push_billable(2, true).unwrap(), (vec![], false, 0));
+        assert_eq!(stops.push_billable(3, false).unwrap(), (vec![], false, 0));
+        let (pieces, matched, accepted) = stops.push_billable(1, true).unwrap();
+        assert!(matched);
+        assert_eq!(text(pieces), "\u{fffd}\u{fffd}");
+        assert_eq!(accepted, 1);
+        // Post-match silent tokens never bill or emit after a stop has already matched.
+        assert_eq!(
+            stops.push_silent_billable(8, true).unwrap(),
+            (vec![], true, 0)
+        );
+
+        // Silent billable EOS embedded inside a split UTF-8 span ahead of a matched stop bills both
+        // the visible UTF-8 byte token and the preceding silent EOS (2), with or without logprobs.
+        let mut stops = TextStops::new(&frontend, vec!["END".into()]).unwrap();
+        assert_eq!(stops.push_billable(2, true).unwrap(), (vec![], false, 0));
+        assert_eq!(
+            stops.push_silent_billable(8, true).unwrap(),
+            (vec![], false, 0)
+        );
+        let (pieces, matched, accepted) = stops.push_billable(1, true).unwrap();
+        assert!(matched);
+        assert_eq!(text(pieces), "\u{fffd}");
+        assert_eq!(accepted, 2);
+
+        let mut stops = TextStops::new(&frontend, vec!["END".into()]).unwrap();
+        stops.track(&frontend);
+        let mk_lp = |tok: u32| crate::execution::TokenLogprobs {
+            token: tok,
+            logprob: -0.25,
+            top: vec![],
+        };
+        assert_eq!(
+            stops.push_logprob_billable(2, mk_lp(2), false, true).unwrap(),
+            (vec![], false, 0)
+        );
+        assert_eq!(
+            stops.push_logprob_billable(8, mk_lp(8), true, true).unwrap(),
+            (vec![], false, 0)
+        );
+        let (pieces, matched, accepted) =
+            stops.push_logprob_billable(1, mk_lp(1), false, true).unwrap();
+        assert!(matched);
+        assert_eq!(accepted, 2);
+        assert_eq!(
+            pieces
+                .iter()
+                .filter(|piece| matches!(piece, crate::output::Piece::Logprob(_)))
+                .count(),
+            2
+        );
+        assert_eq!(text(pieces), "\u{fffd}");
+    }
+
+    #[test]
+    fn byte_fallback_terminal_and_continuation_preserve_committed_prefix_and_charges() {
+        use crate::output::Piece;
+
+        let frontend = frontend();
+        let lp = |token| crate::execution::TokenLogprobs {
+            token,
+            logprob: -0.25,
+            top: vec![],
+        };
+        let token_pieces = |pieces: &[Piece]| -> Vec<u32> {
+            pieces
+                .iter()
+                .filter_map(|p| match p {
+                    Piece::Token(id) => Some(*id),
+                    _ => None,
+                })
+                .collect()
+        };
+        let logprob_meta = |pieces: &[Piece]| -> Vec<(u32, usize, usize, bool, f32)> {
+            pieces
+                .iter()
+                .filter_map(|p| match p {
+                    Piece::Logprob(e) => Some((
+                        e.value.token,
+                        e.start,
+                        e.text_offset,
+                        e.silent,
+                        e.value.logprob,
+                    )),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // 1. Held prefix "世" ([2,3,4]) + pending incomplete byte 5 (<0xE7>) under stop = ["世界"].
+        for eos in [None, Some(99u32)] {
+            let mut stops = TextStops::new(&frontend, vec!["世界".into()]).unwrap();
+            for token in [2, 3, 4, 5] {
+                assert_eq!(stops.push_billable(token, true).unwrap(), (vec![], false, 0));
+            }
+            let (pieces, matched, accepted) = stops.finish_billable(eos).unwrap();
+            assert!(!matched);
+            assert_eq!(accepted, 4);
+            let mut expected_tokens = vec![2, 3, 4, 5];
+            if let Some(eos_id) = eos {
+                assert_eq!(pieces.last(), Some(&Piece::Token(eos_id)));
+                expected_tokens.push(eos_id);
+            }
+            assert_eq!(token_pieces(&pieces), expected_tokens);
+            assert_eq!(text(pieces), "世\u{fffd}");
+        }
+
+        // Same held-prefix terminal flush with logprobs enabled preserves exact token offsets and charges.
+        let mut stops = TextStops::new(&frontend, vec!["世界".into()]).unwrap();
+        stops.track(&frontend);
+        for token in [2, 3, 4, 5] {
+            assert_eq!(
+                stops
+                    .push_logprob_billable(token, lp(token), false, true)
+                    .unwrap(),
+                (vec![], false, 0)
+            );
+        }
+        let (pieces, matched, accepted) = stops.finish_billable(None).unwrap();
+        assert!(!matched);
+        assert_eq!(accepted, 4);
+        assert_eq!(
+            logprob_meta(&pieces),
+            vec![
+                (2, 0, 0, false, -0.25),
+                (3, 0, 0, false, -0.25),
+                (4, 0, 0, false, -0.25),
+                (5, 3, 1, false, -0.25),
+            ]
+        );
+        assert_eq!(text(pieces), "世\u{fffd}");
+
+        // 2. Published prefix "世" ([2,3,4]) + pending incomplete byte 5 under stop = ["END"].
+        let mut stops = TextStops::new(&frontend, vec!["END".into()]).unwrap();
+        for token in [2, 3] {
+            assert_eq!(stops.push_billable(token, true).unwrap(), (vec![], false, 0));
+        }
+        let (pieces, matched, accepted) = stops.push_billable(4, true).unwrap();
+        assert_eq!((text(pieces), matched, accepted), ("世".into(), false, 3));
+        assert_eq!(stops.push_billable(5, true).unwrap(), (vec![], false, 0));
+        let (pieces, matched, accepted) = stops.finish_billable(None).unwrap();
+        assert_eq!(
+            (text(pieces), matched, accepted),
+            ("\u{fffd}".into(), false, 1)
+        );
+
+        let mut stops = TextStops::new(&frontend, vec!["END".into()]).unwrap();
+        stops.track(&frontend);
+        for token in [2, 3] {
+            assert_eq!(
+                stops
+                    .push_logprob_billable(token, lp(token), false, true)
+                    .unwrap(),
+                (vec![], false, 0)
+            );
+        }
+        let (pieces, matched, accepted) = stops.push_logprob_billable(4, lp(4), false, true).unwrap();
+        assert!(!matched);
+        assert_eq!(accepted, 3);
+        assert_eq!(
+            logprob_meta(&pieces),
+            vec![
+                (2, 0, 0, false, -0.25),
+                (3, 0, 0, false, -0.25),
+                (4, 0, 0, false, -0.25),
+            ]
+        );
+        assert_eq!(text(pieces), "世");
+        assert_eq!(
+            stops.push_logprob_billable(5, lp(5), false, true).unwrap(),
+            (vec![], false, 0)
+        );
+        let (pieces, matched, accepted) = stops.finish_billable(None).unwrap();
+        assert!(!matched);
+        assert_eq!(accepted, 1);
+        assert_eq!(logprob_meta(&pieces), vec![(5, 3, 1, false, -0.25)]);
+        assert_eq!(text(pieces), "\u{fffd}");
+
+        // 3. Continuation [8] ("x") after [2,3,4,5]: both held prefix and published prefix emit one U+FFFD + "x".
+        let mut stops = TextStops::new(&frontend, vec!["世界".into()]).unwrap();
+        for token in [2, 3, 4, 5] {
+            assert_eq!(stops.push_billable(token, true).unwrap(), (vec![], false, 0));
+        }
+        let (pieces, matched, accepted) = stops.push_billable(8, true).unwrap();
+        assert!(!matched);
+        assert_eq!(accepted, 5);
+        assert_eq!(token_pieces(&pieces), vec![2, 3, 4, 5, 8]);
+        assert_eq!(text(pieces), "世\u{fffd}x");
+        assert_eq!(stops.finish_billable(None).unwrap(), (vec![], false, 0));
+
+        let mut stops = TextStops::new(&frontend, vec!["世界".into()]).unwrap();
+        stops.track(&frontend);
+        for token in [2, 3, 4, 5] {
+            assert_eq!(
+                stops
+                    .push_logprob_billable(token, lp(token), false, true)
+                    .unwrap(),
+                (vec![], false, 0)
+            );
+        }
+        let (pieces, matched, accepted) = stops.push_logprob_billable(8, lp(8), false, true).unwrap();
+        assert!(!matched);
+        assert_eq!(accepted, 5);
+        assert_eq!(
+            logprob_meta(&pieces),
+            vec![
+                (2, 0, 0, false, -0.25),
+                (3, 0, 0, false, -0.25),
+                (4, 0, 0, false, -0.25),
+                (5, 3, 1, false, -0.25),
+                (8, 6, 2, false, -0.25),
+            ]
+        );
+        assert_eq!(text(pieces), "世\u{fffd}x");
+        assert_eq!(stops.finish_billable(None).unwrap(), (vec![], false, 0));
+
+        let mut stops = TextStops::new(&frontend, vec!["END".into()]).unwrap();
+        for token in [2, 3] {
+            assert_eq!(stops.push_billable(token, true).unwrap(), (vec![], false, 0));
+        }
+        let (pieces, matched, accepted) = stops.push_billable(4, true).unwrap();
+        assert_eq!((text(pieces), matched, accepted), ("世".into(), false, 3));
+        assert_eq!(stops.push_billable(5, true).unwrap(), (vec![], false, 0));
+        let (pieces, matched, accepted) = stops.push_billable(8, true).unwrap();
+        assert_eq!(
+            (text(pieces), matched, accepted),
+            ("\u{fffd}x".into(), false, 2)
+        );
+        assert_eq!(stops.finish_billable(None).unwrap(), (vec![], false, 0));
+
+        // 4. Valid non-ASCII + multi-byte invalid trailing run [5, 6] (terminal & continuation) and stop boundaries.
+        let mut stops = TextStops::new(&frontend, vec!["END".into()]).unwrap();
+        for token in [2, 3] {
+            assert_eq!(stops.push_billable(token, true).unwrap(), (vec![], false, 0));
+        }
+        assert_eq!(
+            stops
+                .push_billable(4, true)
+                .map(|(p, m, c)| (text(p), m, c))
+                .unwrap(),
+            ("世".into(), false, 3)
+        );
+        for token in [5, 6] {
+            assert_eq!(stops.push_billable(token, true).unwrap(), (vec![], false, 0));
+        }
+        let (pieces, matched, accepted) = stops.finish_billable(None).unwrap();
+        assert_eq!(
+            (text(pieces), matched, accepted),
+            ("\u{fffd}\u{fffd}".into(), false, 2)
+        );
+
+        let mut stops = TextStops::new(&frontend, vec!["END".into()]).unwrap();
+        for token in [2, 3] {
+            assert_eq!(stops.push_billable(token, true).unwrap(), (vec![], false, 0));
+        }
+        assert_eq!(
+            stops
+                .push_billable(4, true)
+                .map(|(p, m, c)| (text(p), m, c))
+                .unwrap(),
+            ("世".into(), false, 3)
+        );
+        for token in [5, 6] {
+            assert_eq!(stops.push_billable(token, true).unwrap(), (vec![], false, 0));
+        }
+        let (pieces, matched, accepted) = stops.push_billable(8, true).unwrap();
+        assert_eq!(
+            (text(pieces), matched, accepted),
+            ("\u{fffd}\u{fffd}x".into(), false, 3)
+        );
+
+        // Stop inside trailing token after valid + invalid run clips stop bytes without leaking "ENDafter".
+        let mut stops = TextStops::new(&frontend, vec!["END".into()]).unwrap();
+        for token in [2, 3] {
+            assert_eq!(stops.push_billable(token, true).unwrap(), (vec![], false, 0));
+        }
+        assert_eq!(
+            stops
+                .push_billable(4, true)
+                .map(|(p, m, c)| (text(p), m, c))
+                .unwrap(),
+            ("世".into(), false, 3)
+        );
+        assert_eq!(stops.push_billable(5, true).unwrap(), (vec![], false, 0));
+        let (pieces, matched, accepted) = stops.push_billable(1, true).unwrap();
+        assert_eq!(
+            (text(pieces), matched, accepted),
+            ("\u{fffd}".into(), true, 1)
+        );
+        assert_eq!(stops.finish_billable(None).unwrap(), (vec![], true, 0));
+
+        // Stop matching the held prefix + terminal replacement byte suppresses all matched bytes.
+        let mut stops = TextStops::new(&frontend, vec!["世\u{fffd}".into()]).unwrap();
+        for token in [2, 3, 4, 5] {
+            assert_eq!(stops.push_billable(token, true).unwrap(), (vec![], false, 0));
+        }
+        assert_eq!(stops.finish_billable(None).unwrap(), (vec![], true, 0));
+
+        // 5. Healthy controls: Strip(' ', 1, 0) preserves post-prefix space after committed ByteFallback.
+        let mut stops = TextStops::new(&frontend, vec!["END".into()]).unwrap();
+        let mut emitted = String::new();
+        let mut total = 0usize;
+        for token in [2, 3, 4, 14, 8] {
+            let (pieces, matched, accepted) = stops.push_billable(token, true).unwrap();
+            assert!(!matched);
+            emitted.push_str(&text(pieces));
+            total += accepted;
+        }
+        let (pieces, matched, accepted) = stops.finish_billable(None).unwrap();
+        assert!(!matched);
+        emitted.push_str(&text(pieces));
+        total += accepted;
+        assert_eq!((emitted.as_str(), total), ("世 x", 5));
+
+        let mut stops = TextStops::new(&frontend, vec!["END".into()]).unwrap();
+        let mut emitted = String::new();
+        let mut total = 0usize;
+        for token in [2, 3, 4, 5, 14] {
+            let (pieces, matched, accepted) = stops.push_billable(token, true).unwrap();
+            assert!(!matched);
+            emitted.push_str(&text(pieces));
+            total += accepted;
+        }
+        let (pieces, matched, accepted) = stops.finish_billable(None).unwrap();
+        assert!(!matched);
+        emitted.push_str(&text(pieces));
+        total += accepted;
+        assert_eq!((emitted.as_str(), total), ("世\u{fffd} ", 5));
+
+        // 6. 2-byte ("é") and 4-byte ("😀") ByteFallback prefixes + invalid trailing byte + continuation,
+        //    plus negative control proving non-ByteFallback prefix rewrites remain rejected.
+        let custom_frontend = |pieces: &[&str], decoder_json: serde_json::Value| -> Frontend {
+            static CUSTOM_NEXT: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "flare-stop-custom-{}-{}",
+                std::process::id(),
+                CUSTOM_NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let vocab: tokenizers::models::bpe::Vocab = pieces
+                .iter()
+                .enumerate()
+                .map(|(i, t)| ((*t).to_owned(), i as u32))
+                .collect();
+            let model = tokenizers::models::bpe::BPE::builder()
+                .vocab_and_merges(vocab, vec![])
+                .build()
+                .unwrap();
+            let mut tokenizer = tokenizers::Tokenizer::new(model);
+            let decoder: tokenizers::decoders::DecoderWrapper =
+                serde_json::from_value(decoder_json).unwrap();
+            tokenizer.with_decoder(Some(decoder));
+            let asset = |name: &str, bytes: &[u8]| {
+                let path = root.join(name);
+                std::fs::write(&path, bytes).unwrap();
+                Asset {
+                    range: None,
+                    path,
+                    sha256: format!("{:x}", Sha256::digest(bytes)),
+                }
+            };
+            let result = Frontend::load(
+                FrontendAssets {
+                    tokenizer: asset(
+                        "tokenizer.json",
+                        tokenizer.to_string(false).unwrap().as_bytes(),
+                    ),
+                    tokens: Default::default(),
+                    chat_template: Some(asset(
+                        "chat_template.jinja",
+                        b"{% mark %}{{ messages[0].content }}",
+                    )),
+                },
+                Default::default(),
+            )
+            .unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+            result
+        };
+
+        let utf8_widths = custom_frontend(
+            &[
+                "<0xC3>", "<0xA9>", "<0xF0>", "<0x9F>", "<0x98>", "<0x80>", "<0xE7>", "x",
+            ],
+            serde_json::json!({
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "ByteFallback"},
+                    {"type": "Fuse"},
+                    {"type": "Strip", "content": " ", "start": 1, "stop": 0}
+                ]
+            }),
+        );
+        for (prefix_ids, prefix_str) in [(&[0u32, 1][..], "é"), (&[2u32, 3, 4, 5][..], "😀")] {
+            let mut stops = TextStops::new(&utf8_widths, vec!["END".into()]).unwrap();
+            let mut emitted = String::new();
+            let mut total = 0usize;
+            for &id in prefix_ids.iter().chain(&[6]) {
+                let (pieces, matched, accepted) = stops.push_billable(id, true).unwrap();
+                assert!(!matched);
+                emitted.push_str(&text(pieces));
+                total += accepted;
+            }
+            let (pieces, matched, accepted) = stops.finish_billable(None).unwrap();
+            assert!(!matched);
+            emitted.push_str(&text(pieces));
+            total += accepted;
+            assert_eq!(emitted, format!("{prefix_str}\u{fffd}"));
+            assert_eq!(total, prefix_ids.len() + 1);
+
+            let mut stops = TextStops::new(&utf8_widths, vec!["END".into()]).unwrap();
+            let mut emitted = String::new();
+            let mut total = 0usize;
+            for &id in prefix_ids.iter().chain(&[6, 7]) {
+                let (pieces, matched, accepted) = stops.push_billable(id, true).unwrap();
+                assert!(!matched);
+                emitted.push_str(&text(pieces));
+                total += accepted;
+            }
+            let (pieces, matched, accepted) = stops.finish_billable(None).unwrap();
+            assert!(!matched);
+            emitted.push_str(&text(pieces));
+            total += accepted;
+            assert_eq!(emitted, format!("{prefix_str}\u{fffd}x"));
+            assert_eq!(total, prefix_ids.len() + 2);
+        }
+
+        // Non-ByteFallback decoder that rewrites an already-emitted prefix must still fail strictly.
+        let mutating = custom_frontend(
+            &["a", "b"],
+            serde_json::json!({
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "Fuse"},
+                    {"type": "Replace", "pattern": {"String": "ab"}, "content": "X"}
+                ]
+            }),
+        );
+        let mut decoder = mutating.incremental_decoder(false);
+        assert_eq!(decoder.push(&[0]).unwrap(), Some("a".into()));
+        assert!(decoder.push(&[1]).and_then(|_| decoder.finish()).is_err());
+    }
+
+    #[test]
+    fn ignored_eos_with_logprobs_matches_no_logprobs_protocol_tokens_and_charges() {
+        use crate::output::Piece;
+
+        let frontend = frontend();
+        let lp = |token| crate::execution::TokenLogprobs {
+            token,
+            logprob: -0.5,
+            top: vec![],
+        };
+        let token_pieces = |pieces: &[Piece]| -> Vec<u32> {
+            pieces
+                .iter()
+                .filter_map(|p| match p {
+                    Piece::Token(id) => Some(*id),
+                    _ => None,
+                })
+                .collect()
+        };
+        let logprob_tokens = |pieces: &[Piece]| -> Vec<(u32, bool)> {
+            pieces
+                .iter()
+                .filter_map(|p| match p {
+                    Piece::Logprob(e) => Some((e.value.token, e.silent)),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // 1. Immediate ignored EOS: logprobs emits Logprob + empty Text but never Piece::Token(eos).
+        let mut no_lp = TextStops::new(&frontend, vec!["STOP".into()]).unwrap();
+        let (pieces_off, matched_off, charged_off) = no_lp.push_silent_billable(10, true).unwrap();
+        let mut with_lp = TextStops::new(&frontend, vec!["STOP".into()]).unwrap();
+        with_lp.track(&frontend);
+        let (pieces_on, matched_on, charged_on) =
+            with_lp.push_logprob_billable(10, lp(10), true, true).unwrap();
+        assert_eq!((matched_off, charged_off), (false, 1));
+        assert_eq!((matched_on, charged_on), (false, 1));
+        assert_eq!(token_pieces(&pieces_off), Vec::<u32>::new());
+        assert_eq!(token_pieces(&pieces_on), Vec::<u32>::new());
+        assert_eq!(logprob_tokens(&pieces_on), vec![(10, true)]);
+        assert_eq!(text(pieces_off), "");
+        assert_eq!(text(pieces_on), "");
+
+        // 2. Ignored EOS behind held prefix "ST" (9), released by "x" (8): identical Token pieces & charges.
+        let mut no_lp = TextStops::new(&frontend, vec!["STOP".into()]).unwrap();
+        assert_eq!(no_lp.push_billable(9, true).unwrap(), (vec![], false, 0));
+        assert_eq!(
+            no_lp.push_silent_billable(0, true).unwrap(),
+            (vec![], false, 0)
+        );
+        let (pieces_off, matched_off, charged_off) = no_lp.push_billable(8, true).unwrap();
+
+        let mut with_lp = TextStops::new(&frontend, vec!["STOP".into()]).unwrap();
+        with_lp.track(&frontend);
+        assert_eq!(
+            with_lp.push_logprob_billable(9, lp(9), false, true).unwrap(),
+            (vec![], false, 0)
+        );
+        assert_eq!(
+            with_lp.push_logprob_billable(0, lp(0), true, true).unwrap(),
+            (vec![], false, 0)
+        );
+        let (pieces_on, matched_on, charged_on) =
+            with_lp.push_logprob_billable(8, lp(8), false, true).unwrap();
+
+        assert_eq!((matched_off, charged_off), (false, 3));
+        assert_eq!((matched_on, charged_on), (false, 3));
+        assert_eq!(token_pieces(&pieces_off), vec![9, 8]);
+        assert_eq!(token_pieces(&pieces_on), vec![9, 8]);
+        assert_eq!(
+            logprob_tokens(&pieces_on),
+            vec![(9, false), (0, true), (8, false)]
+        );
+        assert_eq!(text(pieces_off), "STx");
+        assert_eq!(text(pieces_on), "STx");
+
+        // 3. Ignored EOS behind held prefix "ST" (9), matched by "OP" (10): zero leaked tokens/logprobs/charges.
+        let mut no_lp = TextStops::new(&frontend, vec!["STOP".into()]).unwrap();
+        assert_eq!(no_lp.push_billable(9, true).unwrap(), (vec![], false, 0));
+        assert_eq!(
+            no_lp.push_silent_billable(0, true).unwrap(),
+            (vec![], false, 0)
+        );
+        assert_eq!(no_lp.push_billable(10, true).unwrap(), (vec![], true, 0));
+
+        let mut with_lp = TextStops::new(&frontend, vec!["STOP".into()]).unwrap();
+        with_lp.track(&frontend);
+        assert_eq!(
+            with_lp.push_logprob_billable(9, lp(9), false, true).unwrap(),
+            (vec![], false, 0)
+        );
+        assert_eq!(
+            with_lp.push_logprob_billable(0, lp(0), true, true).unwrap(),
+            (vec![], false, 0)
+        );
+        assert_eq!(
+            with_lp
+                .push_logprob_billable(10, lp(10), false, true)
+                .unwrap(),
+            (vec![], true, 0)
+        );
+
+        // 4. Stripped first token (" ", 14) before byte-zero stop ("ENDafter", 1): identical charge, no leaked stop.
+        let mut no_lp = TextStops::new(&frontend, vec!["END".into()]).unwrap();
+        assert_eq!(no_lp.push_billable(14, true).unwrap(), (vec![], false, 0));
+        assert_eq!(no_lp.push_billable(1, true).unwrap(), (vec![], true, 1));
+
+        let mut with_lp = TextStops::new(&frontend, vec!["END".into()]).unwrap();
+        with_lp.track(&frontend);
+        assert_eq!(
+            with_lp
+                .push_logprob_billable(14, lp(14), false, true)
+                .unwrap(),
+            (vec![], false, 0)
+        );
+        let (pieces_on, matched_on, charged_on) =
+            with_lp.push_logprob_billable(1, lp(1), false, true).unwrap();
+        assert_eq!((matched_on, charged_on), (true, 1));
+        assert_eq!(token_pieces(&pieces_on), Vec::<u32>::new());
+        assert_eq!(logprob_tokens(&pieces_on), vec![(14, true)]);
+        assert_eq!(text(pieces_on), "");
+    }
+
+    #[test]
+    fn text_stops_accounts_silent_ignore_eos_across_held_prefixes_and_logprobs() {
+        use crate::output::Piece;
+        let frontend = frontend();
+
+        // Immediate silent billable EOS with no held prefix charges 1 and emits no protocol pieces.
+        let mut stops = TextStops::new(&frontend, vec!["STOP".into()]).unwrap();
+        let (pieces, matched, accepted) = stops.push_silent_billable(8, true).unwrap();
+        assert!(pieces.is_empty());
+        assert!(!matched);
+        assert_eq!(accepted, 1);
+
+        // Silent billable EOS behind held prefix "ST" (9) releases when "x" (8) breaks the stop.
+        let mut stops = TextStops::new(&frontend, vec!["STOP".into()]).unwrap();
+        assert_eq!(stops.push_billable(9, true).unwrap(), (vec![], false, 0));
+        assert_eq!(
+            stops.push_silent_billable(0, true).unwrap(),
+            (vec![], false, 0)
+        );
+        let (pieces, matched, accepted) = stops.push_billable(8, true).unwrap();
+        assert!(!matched);
+        assert_eq!(
+            pieces,
+            vec![
+                Piece::Token(9),
+                Piece::Text("ST".into()),
+                Piece::Token(8),
+                Piece::Text("x".into()),
+            ]
+        );
+        assert_eq!(accepted, 3);
+
+        // Silent billable EOS behind held prefix "ST" (9) is discarded when "OP" (10) matches "STOP".
+        let mut stops = TextStops::new(&frontend, vec!["STOP".into()]).unwrap();
+        assert_eq!(stops.push_billable(9, true).unwrap(), (vec![], false, 0));
+        assert_eq!(
+            stops.push_silent_billable(0, true).unwrap(),
+            (vec![], false, 0)
+        );
+        let (pieces, matched, accepted) = stops.push_billable(10, true).unwrap();
+        assert!(matched);
+        assert!(pieces.is_empty());
+        assert_eq!(accepted, 0);
+
+        // Terminal flush appends terminating EOS Piece::Token without billing it, while billing held "ST".
+        let mut stops = TextStops::new(&frontend, vec!["STOP".into()]).unwrap();
+        assert_eq!(stops.push_billable(9, true).unwrap(), (vec![], false, 0));
+        let (pieces, matched, accepted) = stops.finish_billable(Some(99)).unwrap();
+        assert!(!matched);
+        assert_eq!(
+            pieces,
+            vec![Piece::Token(9), Piece::Text("ST".into()), Piece::Token(99)]
+        );
+        assert_eq!(accepted, 1);
+
+        // Logprob silent billable EOS emits Piece::Logprob + empty Piece::Text without Piece::Token and bills 1.
+        let mut stops = TextStops::new(&frontend, vec!["STOP".into()]).unwrap();
+        stops.track(&frontend);
+        let lp = crate::execution::TokenLogprobs {
+            token: 8,
+            logprob: -0.5,
+            top: vec![],
+        };
+        let (pieces, matched, accepted) = stops.push_logprob_billable(8, lp, true, true).unwrap();
+        assert!(!matched);
+        assert_eq!(accepted, 1);
+        assert_eq!(pieces.len(), 2);
+        assert!(matches!(
+            pieces[0],
+            Piece::Logprob(ref entry)
+                if entry.silent
+                    && entry.value.token == 8
+                    && entry.start == 0
+                    && entry.text_offset == 0
+        ));
+        assert_eq!(pieces[1], Piece::Text(String::new()));
+        assert!(pieces.iter().all(|piece| !matches!(piece, Piece::Token(_))));
+        assert_eq!(stops.finish_billable(None).unwrap(), (vec![], false, 0));
     }
 }

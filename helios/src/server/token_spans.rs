@@ -18,6 +18,7 @@ pub struct ReturnedLogprob {
 pub(super) struct SpanToken {
     pub token: u32,
     pub start: usize,
+    pub silent: bool,
     pub logprob: Option<ReturnedLogprob>,
 }
 pub(super) struct Span {
@@ -102,6 +103,7 @@ impl<'a> TokenSpans<'a> {
             SpanToken {
                 token: pending.token,
                 start,
+                silent,
                 logprob: pending.value.map(|value| ReturnedLogprob {
                     value, start: self.bytes + start,
                     text_offset: self.chars + characters, silent,

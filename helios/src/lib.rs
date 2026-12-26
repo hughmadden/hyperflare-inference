@@ -21,6 +21,8 @@ pub mod model;
 pub(crate) mod numa;
 pub mod nvml;
 pub mod offload;
+#[cfg(feature = "server")]
+mod qos;
 mod os;
 #[cfg(any(feature = "server", all(kani, feature = "runtime-core")))]
 #[cfg_attr(all(kani, not(feature = "server")), allow(dead_code))]

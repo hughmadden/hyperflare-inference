@@ -3176,6 +3176,24 @@ impl Frontend {
     }
 }
 
+fn decoder_uses_byte_fallback(decoder: Option<&tokenizers::decoders::DecoderWrapper>) -> bool {
+    match decoder {
+        Some(tokenizers::decoders::DecoderWrapper::ByteFallback(_)) => true,
+        Some(tokenizers::decoders::DecoderWrapper::Sequence(sequence)) => sequence
+            .get_decoders()
+            .iter()
+            .any(|child| decoder_uses_byte_fallback(Some(child))),
+        _ => false,
+    }
+}
+
+fn is_byte_fallback_token(token: &str) -> bool {
+    token.len() == 6
+        && token.starts_with("<0x")
+        && token.ends_with('>')
+        && u8::from_str_radix(&token[3..5], 16).is_ok()
+}
+
 pub struct IncrementalDecoder<'a> {
     tokenizer: &'a Tokenizer,
     skip_special_tokens: bool,
@@ -3186,6 +3204,93 @@ pub struct IncrementalDecoder<'a> {
 }
 
 impl IncrementalDecoder<'_> {
+    fn decode(&self, ids: &[u32]) -> Result<String> {
+        self.tokenizer
+            .decode(ids, self.skip_special_tokens)
+            .map_err(map_tokenizer_error)
+    }
+
+    fn is_byte_token(&self, id: u32) -> bool {
+        self.tokenizer
+            .id_to_token(id)
+            .is_some_and(|token| is_byte_fallback_token(&token))
+    }
+
+    /// Resolves the uncommitted text following `self.prefix`.
+    ///
+    /// HuggingFace's `ByteFallback` decoder decodes each contiguous `<0xHH>`
+    /// token run all-or-nothing with `String::from_utf8`, so an uncommitted
+    /// invalid byte run after a valid committed `<0xHH>` suffix temporarily
+    /// replaces every byte in the combined run with `U+FFFD`. When that exact
+    /// boundary condition holds, the uncommitted slice after `self.prefix_index`
+    /// supplies the suffix (across `push`, `pending_text`, and `finish`) while
+    /// preserving the strict committed-prefix check for every other codec and
+    /// decoder transition.
+    fn uncommitted_suffix(&self, full_text: &str) -> Result<Option<String>> {
+        if let Some(suffix) = full_text.strip_prefix(&self.prefix) {
+            return Ok(Some(suffix.to_owned()));
+        }
+        if !decoder_uses_byte_fallback(self.tokenizer.get_decoder())
+            || !(1..self.ids.len()).contains(&self.prefix_index)
+        {
+            return Ok(None);
+        }
+        let added = self
+            .skip_special_tokens
+            .then(|| self.tokenizer.get_added_vocabulary().get_added_tokens_decoder());
+        let is_skipped = |id: u32| {
+            added
+                .as_ref()
+                .and_then(|map| map.get(&id))
+                .is_some_and(|token| token.special)
+        };
+        let mut head_end = self.prefix_index;
+        let mut tail_bytes = 0usize;
+        for index in (0..self.prefix_index).rev() {
+            let id = self.ids[index];
+            if is_skipped(id) {
+                continue;
+            }
+            if self.is_byte_token(id) {
+                tail_bytes += 1;
+                head_end = index;
+            } else {
+                break;
+            }
+        }
+        if tail_bytes == 0 {
+            return Ok(None);
+        }
+        let Some(&first_pending) = self.ids[self.prefix_index..]
+            .iter()
+            .find(|&&id| !is_skipped(id))
+        else {
+            return Ok(None);
+        };
+        if !self.is_byte_token(first_pending) {
+            return Ok(None);
+        }
+        if self.decode(&self.ids[..self.prefix_index])? != self.prefix {
+            return Ok(None);
+        }
+        let head = self.decode(&self.ids[..head_end])?;
+        let pending = self.decode(&self.ids[self.prefix_index..])?;
+        let replaced_bytes = tail_bytes * char::REPLACEMENT_CHARACTER.len_utf8();
+        if !pending.starts_with(char::REPLACEMENT_CHARACTER)
+            || full_text.len() != head.len() + replaced_bytes + pending.len()
+            || !full_text.starts_with(&head)
+            || !full_text.ends_with(&pending)
+        {
+            return Ok(None);
+        }
+        let replaced = &full_text[head.len()..full_text.len() - pending.len()];
+        if replaced.chars().all(|c| c == char::REPLACEMENT_CHARACTER) {
+            Ok(Some(pending))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn push(&mut self, token_ids: &[u32]) -> Result<Option<String>> {
         if self.finished {
             return Err(Error::frontend(FrontendError::Tokenizer(Failure::new(
@@ -3195,99 +3300,80 @@ impl IncrementalDecoder<'_> {
         if token_ids.is_empty() {
             return Ok(None);
         }
-        tokenizers::tokenizer::step_decode_stream(
-            self.tokenizer,
-            token_ids.to_vec(),
-            self.skip_special_tokens,
-            &mut self.ids,
-            &mut self.prefix,
-            &mut self.prefix_index,
-        )
-        .map_err(|error| {
-            Error::frontend(FrontendError::Tokenizer(Failure::boxed(
-                error.to_string(),
-                error,
-            )))
-        })
-    }
-
-    fn unemitted_suffix(
-        &self,
-        decoded: &str,
-        changed_prefix_message: &'static str,
-    ) -> Result<String> {
-        if let Some(suffix) = decoded.strip_prefix(&self.prefix) {
-            return Ok(suffix.to_owned());
-        }
-        // `tokenizers::decoders::byte_fallback::ByteFallback` fuses adjacent `<0xXX>`
-        // byte tokens into one `String::from_utf8` call. When an incomplete UTF-8
-        // sequence immediately follows an already-emitted `ByteFallback` character in
-        // `self.ids[..self.prefix_index]`, decoding `self.ids` replaces the whole byte
-        // run with U+FFFD so `decoded` temporarily drops `self.prefix` until the next
-        // character completes. When the committed prefix slice still decodes to
-        // `self.prefix` and the non-empty tail itself ends in U+FFFD, decode only the
-        // unemitted tail to isolate the provisional replacement characters.
-        if self.prefix_index < self.ids.len() && decoded.ends_with('\u{FFFD}') {
-            let prefix_check = self
-                .tokenizer
-                .decode(&self.ids[..self.prefix_index], self.skip_special_tokens)
-                .map_err(|error| {
-                    Error::frontend(FrontendError::Tokenizer(Failure::boxed(
-                        error.to_string(),
-                        error,
-                    )))
-                })?;
-            if prefix_check == self.prefix {
-                let tail = self
-                    .tokenizer
-                    .decode(&self.ids[self.prefix_index..], self.skip_special_tokens)
-                    .map_err(|error| {
-                        Error::frontend(FrontendError::Tokenizer(Failure::boxed(
-                            error.to_string(),
-                            error,
-                        )))
-                    })?;
-                if tail.ends_with('\u{FFFD}') {
-                    return Ok(tail);
-                }
+        let old_len = self.ids.len();
+        let old_prefix_index = self.prefix_index;
+        let old_prefix_was_empty = self.prefix.is_empty();
+        if old_prefix_was_empty && !self.ids.is_empty() {
+            let new_prefix = self.decode(&self.ids)?;
+            if !new_prefix.ends_with(char::REPLACEMENT_CHARACTER) {
+                self.prefix = new_prefix;
+                self.prefix_index = self.ids.len();
             }
         }
-        Err(Error::frontend(FrontendError::Tokenizer(Failure::new(
-            changed_prefix_message,
-        ))))
+        self.ids.extend_from_slice(token_ids);
+        let rollback = |decoder: &mut Self| {
+            decoder.ids.truncate(old_len);
+            decoder.prefix_index = old_prefix_index;
+            if old_prefix_was_empty {
+                decoder.prefix.clear();
+            }
+        };
+        let text = match self.decode(&self.ids) {
+            Ok(text) => text,
+            Err(error) => {
+                rollback(self);
+                return Err(error);
+            }
+        };
+        let Some(new_text) = (match self.uncommitted_suffix(&text) {
+            Ok(suffix) => suffix,
+            Err(error) => {
+                rollback(self);
+                return Err(error);
+            }
+        }) else {
+            rollback(self);
+            return Err(Error::frontend(FrontendError::Tokenizer(Failure::new(
+                "incremental decoder text changed its emitted prefix",
+            ))));
+        };
+        if new_text.is_empty() || new_text.ends_with(char::REPLACEMENT_CHARACTER) {
+            return Ok(None);
+        }
+        let new_ids = self.ids[self.prefix_index..].to_vec();
+        let new_prefix = match self.decode(&new_ids) {
+            Ok(prefix) => prefix,
+            Err(error) => {
+                rollback(self);
+                return Err(error);
+            }
+        };
+        self.ids = new_ids;
+        self.prefix_index = self.ids.len();
+        self.prefix = new_prefix;
+        Ok(Some(new_text))
     }
 
     #[cfg(feature = "server")]
     pub(crate) fn pending_text(&self) -> Result<String> {
-        let text = self
-            .tokenizer
-            .decode(&self.ids, self.skip_special_tokens)
-            .map_err(|error| {
-                Error::frontend(FrontendError::Tokenizer(Failure::boxed(
-                    error.to_string(),
-                    error,
-                )))
-            })?;
-        self.unemitted_suffix(&text, "decoder changed its emitted prefix")
+        let text = self.decode(&self.ids)?;
+        self.uncommitted_suffix(&text)?.ok_or_else(|| {
+            Error::frontend(FrontendError::Tokenizer(Failure::new(
+                "decoder changed its emitted prefix",
+            )))
+        })
     }
 
     pub fn finish(&mut self) -> Result<String> {
         if self.finished {
             return Ok(String::new());
         }
-        let remainder = self
-            .tokenizer
-            .decode(&self.ids, self.skip_special_tokens)
-            .map_err(|error| {
-                Error::frontend(FrontendError::Tokenizer(Failure::boxed(
-                    error.to_string(),
-                    error,
-                )))
-            })?;
-        let suffix = self.unemitted_suffix(
-            &remainder,
-            "incremental decoder final text changed its emitted prefix",
-        )?;
+        let remainder = self.decode(&self.ids)?;
+        let Some(suffix) = self.uncommitted_suffix(&remainder)? else {
+            return Err(Error::frontend(FrontendError::Tokenizer(Failure::new(
+                "incremental decoder final text changed its emitted prefix",
+            ))));
+        };
         self.finished = true;
         Ok(suffix)
     }
