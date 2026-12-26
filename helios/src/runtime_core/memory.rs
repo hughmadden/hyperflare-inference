@@ -7623,6 +7623,7 @@ SwapTotal:              0 kB
             event: format!("e{layer}"),
             request: None,
             prefetch: Some((format!("p{layer}"), 64)),
+            overlay_layout: None,
         };
         let group = (
             Index {
@@ -8018,6 +8019,7 @@ SwapTotal:              0 kB
             event: format!("e{layer}"),
             request: None,
             prefetch: Some((format!("p{layer}"), 64)),
+            overlay_layout: None,
         };
         let group = (
             Index {

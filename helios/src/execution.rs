@@ -49,6 +49,25 @@ pub use transport::{
 };
 pub use worker::{ExecutionWorker, OwnedUpload};
 
+/// Optional per-step sideband piggybacked onto step submission (`PREPARE` / `DispatchRing`)
+/// with zero overhead when empty on stock traffic:
+/// - `persistent_uploads`: stream-ordered device writes (e.g. `obs_untrusted_*`) enqueued on
+///   `resources.model` immediately prior to graph launch without draining in-flight frames.
+/// - `engram_step_mask`: compact per-token untrusted-span bitmap propagated to multi-host
+///   `RankPeers::Processes` followers with zero extra network round-trips.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StepSideband {
+    pub(crate) persistent_uploads: Vec<OwnedUpload>,
+    pub(crate) engram_step_mask: Vec<bool>,
+}
+
+impl StepSideband {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.persistent_uploads.is_empty() && self.engram_step_mask.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests;
 

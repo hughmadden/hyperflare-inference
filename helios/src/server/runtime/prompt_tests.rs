@@ -57,6 +57,12 @@ fn prompt_prefill_gpu_and_native_costs() {
                         preserve_message_anchor: false,
                         defer_uneconomical_anchor: false,
                         cache_write_policy: Default::default(),
+                        overlay_digest: Default::default(),
+                        overlay_lease: None,
+                        untrusted_spans: Vec::new(),
+                        observatory_probe: false,
+                        observatory_flags: Default::default(),
+                        tap_recorder: None,
                     };
                     runtime.metrics().scheduler_trace.drain(&mut samples);
                     let started = Instant::now();

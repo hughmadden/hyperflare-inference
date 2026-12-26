@@ -101,6 +101,9 @@ fn request_timings(
         last_token_ns,
         offered_drafts,
         accepted_drafts,
+        draft_rounds: 0,
+        verification_graphs: 0,
+        verification_gpu_ns: 0,
     }
 }
 

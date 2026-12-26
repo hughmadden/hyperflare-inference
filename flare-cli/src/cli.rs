@@ -975,6 +975,32 @@ pub struct OrbitRun {
     )]
     pub model_alias: Vec<flare_helios::server::ModelAlias>,
 
+    /// Pre-load a PEFT LoRA overlay before opening the HTTP listener, as
+    /// NAME=PATH[,slot=S][,scale=F][,alias=A][,uncensored_alias=U][,allowed_scales=V1|V2];
+    /// repeatable.
+    #[arg(
+        long,
+        value_name = "NAME=PATH[,...]",
+        value_parser = flare_helios::server::parse_lora_overlay,
+        action = clap::ArgAction::Append,
+        help_heading = "Serving options"
+    )]
+    pub lora_overlay: Vec<flare_helios::server::StartupLoraOverlay>,
+
+    /// Canonicalized root directory allowlisted for path-based POST /admin/loras loads.
+    #[arg(long, value_name = "DIR", help_heading = "Serving options")]
+    pub lora_dir: Option<PathBuf>,
+
+    /// Dedicated loopback socket address (HOST:PORT, e.g. 127.0.0.1:8001) for /admin/* overlay
+    /// endpoints. Rejects non-loopback addresses fail-closed.
+    #[arg(
+        long,
+        value_name = "HOST:PORT",
+        value_parser = loopback_admin_bind,
+        help_heading = "Serving options"
+    )]
+    pub admin_bind: Option<SocketAddr>,
+
     /// Do not advertise rank zero's HTTP server over mDNS; a non-loopback --host is
     /// advertised unless rank zero's server.advertise is false.
     #[arg(long, help_heading = "Serving options")]
@@ -1073,6 +1099,15 @@ impl OrbitRun {
         for alias in &self.model_alias {
             options.extend(["--model-alias".into(), alias.to_cli_spec()]);
         }
+        for overlay in &self.lora_overlay {
+            options.extend(["--lora-overlay".into(), overlay.to_cli_spec()]);
+        }
+        if let Some(dir) = &self.lora_dir {
+            options.extend(["--lora-dir".into(), dir.display().to_string()]);
+        }
+        if let Some(addr) = self.admin_bind {
+            options.extend(["--admin-bind".into(), addr.to_string()]);
+        }
         if self.no_advertise {
             options.push("--no-advertise".into());
         }
@@ -1133,6 +1168,9 @@ impl OrbitRun {
                 config_memory_limit: self.config_memory_limit,
             },
             model_alias: self.model_alias.clone(),
+            lora_overlay: self.lora_overlay.clone(),
+            lora_dir: self.lora_dir.clone(),
+            admin_bind: self.admin_bind,
             no_advertise: self.no_advertise,
             roce_ring: self.roce_ring,
             roce_chain: self.roce_chain,
@@ -1286,6 +1324,32 @@ pub struct Run {
         help_heading = "Serving options"
     )]
     pub model_alias: Vec<flare_helios::server::ModelAlias>,
+
+    /// Pre-load a PEFT LoRA overlay before opening the HTTP listener, as
+    /// NAME=PATH[,slot=S][,scale=F][,alias=A][,uncensored_alias=U][,allowed_scales=V1|V2];
+    /// repeatable.
+    #[arg(
+        long,
+        value_name = "NAME=PATH[,...]",
+        value_parser = flare_helios::server::parse_lora_overlay,
+        action = clap::ArgAction::Append,
+        help_heading = "Serving options"
+    )]
+    pub lora_overlay: Vec<flare_helios::server::StartupLoraOverlay>,
+
+    /// Canonicalized root directory allowlisted for path-based POST /admin/loras loads.
+    #[arg(long, value_name = "DIR", help_heading = "Serving options")]
+    pub lora_dir: Option<PathBuf>,
+
+    /// Dedicated loopback socket address (HOST:PORT, e.g. 127.0.0.1:8001) for /admin/* overlay
+    /// endpoints. Rejects non-loopback addresses fail-closed.
+    #[arg(
+        long,
+        value_name = "HOST:PORT",
+        value_parser = loopback_admin_bind,
+        help_heading = "Serving options"
+    )]
+    pub admin_bind: Option<SocketAddr>,
 
     /// Do not advertise the HTTP server over mDNS; a non-loopback --host is advertised
     /// unless server.advertise is false.
@@ -1878,6 +1942,18 @@ impl std::ops::Deref for Run {
     }
 }
 
+fn loopback_admin_bind(raw: &str) -> Result<SocketAddr, String> {
+    let addr: SocketAddr = raw
+        .parse()
+        .map_err(|e| format!("invalid --admin-bind {raw:?}: expected HOST:PORT ({e})"))?;
+    if !addr.ip().to_canonical().is_loopback() {
+        return Err(format!(
+            "--admin-bind {addr} must use a loopback IP address (127.0.0.1 or [::1])"
+        ));
+    }
+    Ok(addr)
+}
+
 impl Run {
     /// Core-parameter default overrides keyed by name; later occurrences win.
     pub fn core_parameter_defaults(&self) -> std::collections::BTreeMap<String, f32> {
@@ -1903,6 +1979,9 @@ impl Run {
                 config_memory_limit: None,
             },
             model_alias: Vec::new(),
+            lora_overlay: Vec::new(),
+            lora_dir: None,
+            admin_bind: None,
             no_advertise: false,
             roce_ring: false,
             roce_chain: false,
@@ -3960,6 +4039,85 @@ mod tests {
                 "expected rejection for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn overlay_cli_flags_parse_forward_and_reject_non_loopback_admin_bind() {
+        let args = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--lora-dir",
+            "/tmp/loras",
+            "--admin-bind",
+            "127.0.0.1:8001",
+            "--lora-overlay",
+            "adapter_a=/tmp/loras/adapter_a,slot=0,scale=1.0,alias=model-adapter-a,uncensored_alias=model-adapter-a-uncensored,allowed_scales=0.0|0.5|1.0",
+            "--lora-overlay",
+            "second=/tmp/loras/second.safetensors,scale=0.75",
+        ]);
+        assert_eq!(args.lora_dir, Some(PathBuf::from("/tmp/loras")));
+        assert_eq!(args.admin_bind, Some("127.0.0.1:8001".parse().unwrap()));
+        assert_eq!(args.lora_overlay.len(), 2);
+        assert_eq!(args.lora_overlay[0].name, "adapter_a");
+        assert_eq!(args.lora_overlay[0].slot, Some(0));
+        assert_eq!(args.lora_overlay[0].scale, 1.0);
+        assert_eq!(
+            args.lora_overlay[0].alias.as_deref(),
+            Some("model-adapter-a")
+        );
+        assert_eq!(
+            args.lora_overlay[0].uncensored_alias.as_deref(),
+            Some("model-adapter-a-uncensored")
+        );
+        assert_eq!(args.lora_overlay[0].allowed_scales, vec![0.0, 0.5, 1.0]);
+        assert_eq!(args.lora_overlay[1].name, "second");
+        assert_eq!(args.lora_overlay[1].slot, None);
+        assert_eq!(args.lora_overlay[1].scale, 0.75);
+
+        // Non-loopback --admin-bind must be rejected fail-closed at CLI parse time.
+        for bad_bind in ["0.0.0.0:8001", "192.0.2.5:8001", "[::]:8001"] {
+            assert!(
+                Cli::try_parse_from([
+                    "flare",
+                    "run",
+                    "model.safetensors",
+                    "--admin-bind",
+                    bad_bind,
+                ])
+                .is_err(),
+                "expected rejection for non-loopback --admin-bind {bad_bind}"
+            );
+        }
+
+        // OrbitRun forwards overlay flags on rank zero.
+        let parsed = Cli::try_parse_from([
+            "flare",
+            "orbit",
+            "run",
+            "model.safetensors",
+            "--lora-dir",
+            "/tmp/loras",
+            "--admin-bind",
+            "[::1]:8002",
+            "--lora-overlay",
+            "adapter_a=/tmp/loras/adapter_a,slot=1,scale=0.5,alias=model-adapter-a",
+        ])
+        .unwrap();
+        let Command::Orbit(OrbitArgs {
+            command: OrbitCommand::Run(orbit_run),
+            ..
+        }) = parsed.command
+        else {
+            panic!("expected orbit run");
+        };
+        let opts = orbit_run.rank_zero_options();
+        assert!(opts.windows(2).any(|w| w == ["--lora-dir", "/tmp/loras"]));
+        assert!(opts.windows(2).any(|w| w == ["--admin-bind", "[::1]:8002"]));
+        assert!(opts.windows(2).any(|w| {
+            w[0] == "--lora-overlay"
+                && w[1] == "adapter_a=/tmp/loras/adapter_a,slot=1,scale=0.5,alias=model-adapter-a"
+        }));
     }
 
     #[test]

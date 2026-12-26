@@ -250,6 +250,13 @@ async fn spawn_grpc_http_server_with_admin(
         metrics: fixture.metrics,
         input_store: None,
         has_grammar_delivery,
+        manifest_buffers: Arc::new(Vec::new()),
+        world_size: 1,
+        max_resume_batch: 0,
+        has_scored_prefill: false,
+        tap_hub: crate::server::observatory::TapHub::new(),
+        engram_overlays: Vec::new(),
+        engram_tables: Vec::new(),
     });
     let manifest = crate::model::testing::manifest(model.config());
     let capabilities = Arc::new(
@@ -261,6 +268,11 @@ async fn spawn_grpc_http_server_with_admin(
     let continuations = Arc::new(ContinuationStore::default());
     let response_model =
         crate::server::models::response_name(model.config(), &served_names).to_owned();
+    let aliases = crate::server::models::ModelAliases::empty_for_test(
+        model.config(),
+        capabilities.clone(),
+        &served_names,
+    );
     let state = Arc::new(crate::server::HttpState {
         first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
@@ -308,7 +320,10 @@ async fn spawn_grpc_http_server_with_admin(
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
-        aliases: Arc::new(crate::server::models::AliasBindings::default()),
+        traces: Arc::new(crate::server::traces::TraceStore::default()),
+        aliases,
+        overlays: crate::server::overlays::OverlayManager::empty(),
+        observatory: crate::server::observatory::ObservatoryState::empty(),
     });
     let app = router(state, &served_names, 1024 * 1024);
     let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1724,16 +1739,18 @@ async fn grpc_allowed_tools_preserves_exact_prefix_and_enforces_header_immutabil
     assert_eq!(err.code, "failed_precondition");
     assert!(err.message.contains("cannot change declared tools"));
 
-    // 5. ToolChoice::None (which strips `tools` from token 0) with require_exact_prefix=true
-    // fails closed with failed_precondition.
+    // 5. ToolChoice::Named (which filters rendered `tools` from `[explore, read]` down to
+    // `[explore]` at token 0) with require_exact_prefix=true fails closed with failed_precondition.
+    // (Note: under DSF-B032, ToolChoice::None intentionally keeps offered `tools` rendered to
+    // preserve prefix reuse while suppressing reply-time calls.)
     tx.send(SessionClientEvent {
         event: Some(session_client_event::Event::Start(StartTurn {
             parent_continuation_id: trunk_cont_id,
-            delta_messages: vec![user_msg("wipe tools")],
+            delta_messages: vec![user_msg("filter tools")],
             tools: Vec::new(),
             tool_choice: Some(ToolChoice {
-                mode: ToolChoiceMode::ToolChoiceNone as i32,
-                named_tool: String::new(),
+                mode: ToolChoiceMode::ToolChoiceNamed as i32,
+                named_tool: "explore".into(),
                 allowed_tools: Vec::new(),
                 require_tool_call: false,
             }),
@@ -3841,4 +3858,421 @@ async fn grpc_ephemeral_abort_evicts_generated_tokens_and_diverged_first_append(
     server_task.abort();
     let _ = server_task.await;
     worker_thread.join().unwrap();
+}
+
+#[tokio::test]
+async fn grpc_create_continuation_prefill_and_session_enforce_overlay_binding_and_pin_lease() {
+    use crate::execution::{BufferDescriptor, Dtype};
+    use crate::model::contract::{CoreParameter, CoreParameterRange};
+    use crate::server::overlays::{OverlayGeometry, OverlayManager, StartupLoraOverlay};
+    use std::sync::atomic::AtomicBool;
+
+    let mut fixture = grpc_tool_fixture();
+    let vocabulary = fixture.frontend.tokenizer().get_vocab_size(true);
+    fixture.config.contract.vocabulary = vocabulary;
+    fixture.config.contract.input_vocabulary = vocabulary;
+    fixture.config.sampling_defaults.top_k = -1;
+    fixture.config.contract.core_parameters = vec![
+        CoreParameter {
+            name: "lora_slot".into(),
+            default_value: -1.0,
+            range: Some(CoreParameterRange { min: -1.0, max: 1.0 }),
+        },
+        CoreParameter {
+            name: "lora_scale".into(),
+            default_value: 0.0,
+            range: Some(CoreParameterRange { min: -4.0, max: 4.0 }),
+        },
+    ];
+    let delimiters = crate::model::reasoning_delimiter_tokens(
+        &fixture.frontend,
+        &fixture.config.contract.frontend,
+    )
+    .unwrap();
+    let grammar = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        vocabulary,
+        &fixture.config.eos_token_ids,
+        &delimiters,
+    )
+    .unwrap();
+    let (sender, receiver) = mpsc::sync_channel::<WorkerMessage>(16);
+    let (admin_tx, _admin_rx) = mpsc::sync_channel(4);
+    let model = Arc::new(ModelRuntime {
+        sender,
+        admin_tx,
+        stop: Arc::new(AtomicBool::new(false)),
+        healthy: Arc::new(AtomicBool::new(true)),
+        sleep_controller: Arc::new(Mutex::new(None)),
+        sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        config: Arc::new(fixture.config),
+        diffusion_catalog: None,
+        event_capacity: 256,
+        capacity: Arc::new(tokio::sync::Semaphore::new(8)),
+        thread: Mutex::new(None),
+        shutdown: Mutex::new(Some(Shutdown {
+            drained: true,
+            error: None,
+        })),
+        finished: Arc::new((Mutex::new(true), Condvar::new())),
+        metrics: fixture.metrics,
+        input_store: None,
+        has_grammar_delivery: false,
+        manifest_buffers: Arc::new(Vec::new()),
+        world_size: 1,
+        max_resume_batch: 0,
+        has_scored_prefill: false,
+        tap_hub: crate::server::observatory::TapHub::new(),
+        engram_overlays: Vec::new(),
+        engram_tables: Vec::new(),
+    });
+    let manifest = crate::model::testing::manifest(model.config());
+    let capabilities = Arc::new(
+        crate::model::CoreCapabilities::from_contract(&model.config().contract, &manifest).unwrap(),
+    );
+    let frontend = Arc::new(fixture.frontend);
+    let continuations = Arc::new(ContinuationStore::default());
+    let response_model = crate::server::models::response_name(model.config(), &[]).to_owned();
+    let aliases = crate::server::models::ModelAliases::empty_for_test(
+        model.config(),
+        capabilities.clone(),
+        &[],
+    );
+
+    // Export minimal 2-slot, 2-layer, max_rank=4 LoRA geometry on rank 0.
+    let make_buf = |name: &str, dtype: Dtype, shape: Vec<usize>, address: usize| {
+        let elems: usize = shape.iter().product();
+        let mut strides = vec![1usize; shape.len()];
+        for i in (0..shape.len().saturating_sub(1)).rev() {
+            strides[i] = strides[i + 1] * shape[i + 1];
+        }
+        BufferDescriptor {
+            name: name.to_owned(),
+            address,
+            nbytes: elems * dtype.size(),
+            dtype,
+            shape,
+            strides,
+        }
+    };
+    let overlay_bufs = vec![
+        make_buf("lora_global_active", Dtype::Int32, vec![1], 0x10_0000),
+        make_buf("lora_active_mask", Dtype::Int32, vec![2, 2, 8], 0x10_1000),
+        make_buf("lora_slot_peft_scale", Dtype::Float32, vec![2, 2, 8], 0x10_2000),
+        make_buf("lora_wq_a_a", Dtype::Bfloat16, vec![2, 2, 16, 4], 0x10_3000),
+        make_buf("lora_wq_a_b", Dtype::Bfloat16, vec![2, 2, 4, 8], 0x10_4000),
+    ];
+    let geometry = OverlayGeometry::discover(&overlay_bufs, 1, vocabulary).unwrap();
+    let overlays = Arc::new(OverlayManager::new(geometry, None, || Ok(None)).unwrap());
+
+    let state = Arc::new(crate::server::HttpState {
+        first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
+        log_to_stderr: false,
+        runtime: crate::server::ServingRuntime::Text {
+            model: model.clone(),
+            grammar: Some(Arc::new(grammar)),
+        },
+        capabilities,
+        frontend: frontend.clone(),
+        images: None,
+        frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+        ingress_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+        control_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+        telemetry_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+        websockets: Arc::default(),
+        max_body_bytes: 1024 * 1024,
+        frontend_capacity: 2,
+        ingress_capacity: 8,
+        run: crate::server::run_id(),
+        ids: Default::default(),
+        api_key: None,
+        allowed_origins: Vec::new(),
+        admin_api_key: None,
+        allow_unauthenticated_admin: false,
+        owner_header: None,
+        enable_grpc_continuations: true,
+        videos: None,
+        voice_store: None,
+        responses: Arc::new(crate::server::responses::ResponseStore::default()),
+        continuations,
+        served_names: Vec::new(),
+        thinking_token_budget: None,
+        context_hint: String::new(),
+        capacity_hint: String::new(),
+        response_model,
+        aliases: aliases.clone(),
+        overlays: overlays.clone(),
+        observatory: crate::server::observatory::ObservatoryState::empty(),
+        started: std::time::Instant::now(),
+        generated: Mutex::new(std::collections::VecDeque::new()),
+        accepting: Mutex::new(true),
+        sleep_paused_admission: AtomicBool::new(false),
+        sleep_on_idle: None,
+        sleep_on_idle_level: crate::execution::IdleSleepLevel::Level1,
+        wake_on_request: false,
+        last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+        shutdown_tx: tokio::sync::watch::channel(false).0,
+        admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+        in_flight_wake: Mutex::new(None),
+        chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+        traces: Arc::new(crate::server::traces::TraceStore::default()),
+    });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router(state.clone(), &[], 1024 * 1024);
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let captured_digests = Arc::new(Mutex::new(Vec::<crate::cache::OverlayDigest>::new()));
+    let captured_active_during_work = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let worker_stop = Arc::new(AtomicBool::new(false));
+    let digests_clone = captured_digests.clone();
+    let active_clone = captured_active_during_work.clone();
+    let overlays_worker = overlays.clone();
+    let stop_clone = worker_stop.clone();
+    let ok_tokens = frontend.encode("OK", false).unwrap();
+    let worker_thread = std::thread::spawn(move || {
+        while !stop_clone.load(Ordering::Acquire) {
+            match receiver.recv_timeout(Duration::from_millis(20)) {
+                Ok(WorkerMessage::Text(mut group)) => {
+                    let incoming = group.remove(0);
+                    assert!(
+                        incoming.prompt.overlay_lease.is_some(),
+                        "gRPC request referencing active LoRA slot must hold OverlaySlotLease"
+                    );
+                    digests_clone.lock().unwrap().push(incoming.prompt.overlay_digest);
+                    let active_count = overlays_worker.status_loras_json()["loras"][0]
+                        ["active_requests"]
+                        .as_u64()
+                        .unwrap_or(0);
+                    active_clone.lock().unwrap().push(active_count);
+                    if let Some(adm) = incoming.admission.lock().unwrap().take() {
+                        let _ = adm.send(Ok(()));
+                    }
+                    let prompt_len = incoming.prompt.tokens.len();
+                    if incoming.prompt.prefill_only {
+                        let _ = incoming.events.blocking_send(GenerationEvent::Finished {
+                            reused_prompt_tokens: 0,
+                            prompt_tokens: prompt_len,
+                            generated_tokens: 0,
+                            reason: "stop",
+                            termination: crate::output::Termination::Eos,
+                            stop_sequence: None,
+                        });
+                    } else {
+                        if let Some(ft) = incoming.first_token.take() {
+                            let _ = ft.send(Ok(prompt_len as u64));
+                        }
+                        for &tok in &ok_tokens {
+                            let _ = incoming.events.blocking_send(GenerationEvent::Token(tok));
+                        }
+                        let _ = incoming.events.blocking_send(GenerationEvent::Finished {
+                            reused_prompt_tokens: 0,
+                            prompt_tokens: prompt_len,
+                            generated_tokens: ok_tokens.len() as u32,
+                            reason: "stop",
+                            termination: crate::output::Termination::Eos,
+                            stop_sequence: None,
+                        });
+                    }
+                    // Dropping `incoming` releases the RAII `OverlaySlotLease`.
+                }
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
+
+    let endpoint = Endpoint::from_shared(format!("http://{addr}")).unwrap();
+    let mut client = ContinuationServiceClient::connect(endpoint).await.unwrap();
+
+    // 1. Before loading any adapter, CreateContinuation(prefill=true) targeting slot 0 MUST fail closed.
+    let unloaded_err = client
+        .create_continuation(CreateContinuationRequest {
+            messages: vec![user_msg("Hello")],
+            tools: Vec::new(),
+            core_parameters: HashMap::from([
+                ("lora_slot".to_owned(), 0.0),
+                ("lora_scale".to_owned(), 1.0),
+            ]),
+            cache_salt: String::new(),
+            reasoning_effort: None,
+            prefill: true,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        unloaded_err.code(),
+        Code::Aborted,
+        "expected fail-closed Aborted on unloaded lora_slot: {unloaded_err:?}"
+    );
+
+    // 2. Load a valid safetensors adapter into slot 0.
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "flare-grpc-overlay-test-{}-{}",
+        std::process::id(),
+        crate::server::run_id()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let st_path = tmp_dir.join("adapter_model.safetensors");
+    {
+        let a_bytes = vec![0x00u8, 0x3fu8].repeat(2 * 16); // BF16 0.5
+        let b_bytes = vec![0x00u8, 0x3fu8].repeat(8 * 2);
+        let header = json!({
+            "layers.0.attn.linears.wq_a.lora_A.weight": {
+                "dtype": "BF16",
+                "shape": [2, 16],
+                "data_offsets": [0, a_bytes.len()],
+            },
+            "layers.0.attn.linears.wq_a.lora_B.weight": {
+                "dtype": "BF16",
+                "shape": [8, 2],
+                "data_offsets": [a_bytes.len(), a_bytes.len() + b_bytes.len()],
+            }
+        })
+        .to_string();
+        let header_bytes = header.as_bytes();
+        let mut raw = Vec::with_capacity(8 + header_bytes.len() + a_bytes.len() + b_bytes.len());
+        raw.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        raw.extend_from_slice(header_bytes);
+        raw.extend_from_slice(&a_bytes);
+        raw.extend_from_slice(&b_bytes);
+        std::fs::write(&st_path, &raw).unwrap();
+    }
+    overlays
+        .load_startup_overlays(
+            &[StartupLoraOverlay {
+                name: "grpc-adapter".to_owned(),
+                path: st_path,
+                slot: Some(0),
+                scale: 1.0,
+                alias: None,
+                uncensored_alias: None,
+                allowed_scales: Vec::new(),
+            }],
+            model.config(),
+            &aliases,
+            &|_| Ok(()),
+        )
+        .unwrap();
+
+    // 3. CreateContinuation(prefill=true) with loaded slot 0 pins OverlaySlotLease during prefill,
+    //    stamps OverlayDigest, and drops active_requests back to 0 on completion.
+    let created = client
+        .create_continuation(CreateContinuationRequest {
+            messages: vec![user_msg("System prompt")],
+            tools: Vec::new(),
+            core_parameters: HashMap::from([
+                ("lora_slot".to_owned(), 0.0),
+                ("lora_scale".to_owned(), 1.0),
+            ]),
+            cache_salt: String::new(),
+            reasoning_effort: None,
+            prefill: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(overlays.status_loras_json()["loras"][0]["active_requests"], 0);
+
+    // 4. Bidirectional Session StartTurn binds overlay on loaded slot 0 AND rejects unloaded slot 1.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<SessionClientEvent>(16);
+    let outbound = async_stream::stream! {
+        while let Some(ev) = rx.recv().await {
+            yield ev;
+        }
+    };
+    let mut stream = client.session(outbound).await.unwrap().into_inner();
+    tx.send(SessionClientEvent {
+        event: Some(session_client_event::Event::Start(StartTurn {
+            parent_continuation_id: created.continuation_id.clone(),
+            delta_messages: vec![user_msg("Follow up")],
+            tools: Vec::new(),
+            tool_choice: None,
+            parallel_tool_calls: false,
+            answer_constraint: None,
+            sampling: None,
+            core_parameters: HashMap::from([
+                ("lora_slot".to_owned(), 0.0),
+                ("lora_scale".to_owned(), 1.0),
+            ]),
+            cache_salt: String::new(),
+            continue_final_message: String::new(),
+            max_output_tokens: Some(16),
+            thinking_token_budget: None,
+            require_exact_prefix: false,
+            ephemeral_prefix_cache: false,
+            reasoning_effort: None,
+        })),
+    })
+    .await
+    .unwrap();
+    let mut completed = false;
+    while let Some(msg) = stream.message().await.unwrap() {
+        match msg.event.unwrap() {
+            session_server_event::Event::Completed(_) => {
+                completed = true;
+                break;
+            }
+            session_server_event::Event::Error(e) => panic!("loaded slot turn failed: {e:?}"),
+            _ => {}
+        }
+    }
+    assert!(completed);
+
+    // Unloaded slot 1 in Session emits an explicit session error event fail-closed.
+    tx.send(SessionClientEvent {
+        event: Some(session_client_event::Event::Start(StartTurn {
+            parent_continuation_id: created.continuation_id,
+            delta_messages: vec![user_msg("Unloaded slot turn")],
+            tools: Vec::new(),
+            tool_choice: None,
+            parallel_tool_calls: false,
+            answer_constraint: None,
+            sampling: None,
+            core_parameters: HashMap::from([
+                ("lora_slot".to_owned(), 1.0),
+                ("lora_scale".to_owned(), 1.0),
+            ]),
+            cache_salt: String::new(),
+            continue_final_message: String::new(),
+            max_output_tokens: Some(16),
+            thinking_token_budget: None,
+            require_exact_prefix: false,
+            ephemeral_prefix_cache: false,
+            reasoning_effort: None,
+        })),
+    })
+    .await
+    .unwrap();
+    let mut saw_error = false;
+    while let Some(msg) = stream.message().await.unwrap() {
+        if let session_server_event::Event::Error(_) = msg.event.unwrap() {
+            saw_error = true;
+            break;
+        }
+    }
+    assert!(saw_error, "expected Session error on unloaded lora_slot 1");
+
+    // Verify both prefill_anchor and Session turn pinned active_requests == 1 and stamped identical
+    // non-empty OverlayDigest for slot 0.
+    let digests = captured_digests.lock().unwrap();
+    assert_eq!(digests.len(), 2);
+    assert!(digests[0].lora_slot_digest.is_some());
+    assert_eq!(digests[0], digests[1]);
+    assert_eq!(*captured_active_during_work.lock().unwrap(), vec![1, 1]);
+    assert_eq!(overlays.status_loras_json()["loras"][0]["active_requests"], 0);
+
+    drop(tx);
+    drop(stream);
+    drop(client);
+    worker_stop.store(true, Ordering::Release);
+    server_task.abort();
+    let _ = server_task.await;
+    worker_thread.join().unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

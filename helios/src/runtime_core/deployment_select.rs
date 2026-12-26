@@ -5513,6 +5513,7 @@ mod tests {
                 event: "ready".into(),
                 request: None,
                 prefetch: None,
+                overlay_layout: None,
             }],
         };
         cap.engram = EngramMemoryProfile {

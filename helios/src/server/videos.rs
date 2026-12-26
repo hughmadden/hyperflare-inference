@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::{
-    Extension, Json,
+    Json,
     body::{Body, Bytes},
     extract::{Multipart, Path as AxumPath, Request, State},
     http::{HeaderMap, StatusCode, header},
@@ -1051,7 +1051,6 @@ fn check_model_name(
 /// Handler for `POST /v1/videos`.
 pub(super) async fn create(
     State(state): State<Arc<HttpState>>,
-    Extension(model_catalog): Extension<Arc<models::ModelCatalog>>,
     request: Request,
 ) -> Response {
     let req_id = match crate::security::try_random_id("vid_") {
@@ -1192,17 +1191,21 @@ pub(super) async fn create(
         Ok(params) => params,
         Err(failure) => return images::rejection(&state, &req_id, "decode", failure),
     };
-    let (alias_model, locked_core_parameters) = match state.aliases.resolve_request(
-        object.get("model").and_then(Value::as_str),
-        supplied,
-        &client_core_parameters,
-        &state.response_model,
-    ) {
-        Ok(pair) => pair,
-        Err(rejection) => {
-            let (status, err_body) = rejection.into_http_parts(Protocol::Chat);
-            return images::with_request_id((status, Json(err_body)).into_response(), &req_id);
-        }
+    let (aliases_configured, model_catalog, alias_model, locked_core_parameters) = {
+        let guard = state.aliases.read().unwrap_or_else(|e| e.into_inner());
+        let (alias_model, locked) = match guard.resolve_request(
+            object.get("model").and_then(Value::as_str),
+            supplied,
+            &client_core_parameters,
+            &state.response_model,
+        ) {
+            Ok(pair) => pair,
+            Err(rejection) => {
+                let (status, err_body) = rejection.into_http_parts(Protocol::Chat);
+                return images::with_request_id((status, Json(err_body)).into_response(), &req_id);
+            }
+        };
+        (guard.is_configured(), guard.catalog(), alias_model, locked)
     };
 
     let mut decoded = match decode_video_object(&state, &catalog, &object, multipart_ref) {
@@ -1213,7 +1216,7 @@ pub(super) async fn create(
         decoded.core_parameters = locked;
     }
 
-    let model_name = if state.aliases.is_configured() {
+    let model_name = if aliases_configured {
         alias_model
     } else {
         match check_model_name(&state, &model_catalog, decoded.model.as_deref()) {
@@ -2500,7 +2503,7 @@ mod tests {
             first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: super::super::ServingRuntime::Diffusion(runtime.clone()),
-            capabilities,
+            capabilities: capabilities.clone(),
             frontend: Arc::new(raw_text_frontend()),
             images: None,
             frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
@@ -2540,7 +2543,14 @@ mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
-            aliases: Arc::new(crate::server::models::AliasBindings::default()),
+            traces: Arc::new(crate::server::traces::TraceStore::default()),
+            aliases: crate::server::models::ModelAliases::empty_for_test(
+                runtime.config(),
+                capabilities.clone(),
+                &served_names,
+            ),
+            overlays: crate::server::overlays::OverlayManager::empty(),
+            observatory: crate::server::observatory::ObservatoryState::empty(),
         });
         let app = super::super::router(state, &served_names, 4 * 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3260,7 +3270,7 @@ mod tests {
             first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: super::super::ServingRuntime::Diffusion(runtime.clone()),
-            capabilities,
+            capabilities: capabilities.clone(),
             frontend: Arc::new(raw_text_frontend()),
             images: None,
             frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
@@ -3300,7 +3310,14 @@ mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
-            aliases: Arc::new(crate::server::models::AliasBindings::default()),
+            traces: Arc::new(crate::server::traces::TraceStore::default()),
+            aliases: super::super::models::ModelAliases::empty_for_test(
+                runtime.config(),
+                capabilities,
+                &served_names,
+            ),
+            overlays: super::super::overlays::OverlayManager::empty(),
+            observatory: super::super::observatory::ObservatoryState::empty(),
         });
 
         let idle_state = state.clone();

@@ -161,6 +161,7 @@ pub(in crate::server) async fn generate(
             "decisions accepts text-only JSON input",
         );
     }
+    let admin_authorized = crate::server::overlays::is_admin_authorized_request(&state, &request);
     let caller_owner = crate::security::CallerOwner::from_headers(
         request.headers(),
         state.owner_header.as_ref(),
@@ -211,13 +212,50 @@ pub(in crate::server) async fn generate(
             )?,
             None => crate::model::CoreParameters::new(),
         };
+        let untrusted_spans_supplied = body.get("untrusted_spans").is_some();
+        let untrusted_spans = match body.get("untrusted_spans") {
+            Some(value) => {
+                crate::server::protocol::decode::parse_untrusted_spans_value(value).map_err(
+                    |error| {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            protocol::Protocol::Chat.error(StatusCode::BAD_REQUEST, error),
+                        )
+                    },
+                )?
+            }
+            None => Vec::new(),
+        };
+        let untrusted_image_indices_supplied = body.get("untrusted_image_indices").is_some();
+        let untrusted_image_indices = match body.get("untrusted_image_indices") {
+            Some(value) => {
+                crate::server::protocol::decode::parse_untrusted_image_indices_value(value)
+                    .map_err(|error| {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            protocol::Protocol::Chat.error(StatusCode::BAD_REQUEST, error),
+                        )
+                    })?
+            }
+            None => Vec::new(),
+        };
+        crate::server::overlays::validate_client_lab_controls_with_images(
+            admin_authorized,
+            untrusted_spans_supplied,
+            untrusted_image_indices_supplied,
+            &client_core_parameters,
+        )
+        .map_err(|(status, message)| (status, protocol::Protocol::Chat.error(status, message)))?;
         let (response_model, locked_core_parameters) = prepare_state
             .aliases
-            .resolve_request(
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .resolve_request_with_admin(
                 body.get("model").and_then(Value::as_str),
                 client_supplied_core_parameters,
                 &client_core_parameters,
                 &prepare_state.runtime.config().model_id,
+                admin_authorized,
             )
             .map_err(|rejection| rejection.into_http_parts(protocol::Protocol::Chat))?;
         let response_questions = body["questions"].clone();
@@ -263,8 +301,82 @@ pub(in crate::server) async fn generate(
                 protocol::Protocol::Chat.failure(&error),
             )
         })?;
+        let model_cfg = prepare_state.runtime.config();
         for prompt in &mut prompts {
             prompt.cache_write_policy = cache_write_policy;
+            if untrusted_image_indices.is_empty() {
+                prompt.untrusted_spans = untrusted_spans.clone();
+            } else {
+                let mut merged = untrusted_spans.clone();
+                for &img_idx in &untrusted_image_indices {
+                    let image = prompt.conditioned_inputs.get(img_idx).ok_or_else(|| {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            protocol::Protocol::Chat.error(
+                                StatusCode::BAD_REQUEST,
+                                format!(
+                                    "untrusted_image_indices entry {img_idx} exceeds prepared image count {}",
+                                    prompt.conditioned_inputs.len()
+                                ),
+                            ),
+                        )
+                    })?;
+                    let start = u32::try_from(image.token_span.start).map_err(|_| {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            protocol::Protocol::Chat.error(
+                                StatusCode::BAD_REQUEST,
+                                "image token span start exceeds u32",
+                            ),
+                        )
+                    })?;
+                    let end = u32::try_from(image.token_span.end).map_err(|_| {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            protocol::Protocol::Chat.error(
+                                StatusCode::BAD_REQUEST,
+                                "image token span end exceeds u32",
+                            ),
+                        )
+                    })?;
+                    if end > start {
+                        merged.push([start, end]);
+                    }
+                }
+                prompt.untrusted_spans =
+                    crate::server::overlays::canonicalize_untrusted_spans(&merged).map_err(
+                        |error| {
+                            (
+                                crate::server::status(&error),
+                                protocol::Protocol::Chat.failure(&error),
+                            )
+                        },
+                    )?;
+            }
+            if let Err(error) = crate::server::overlays::validate_untrusted_spans_within(
+                &prompt.untrusted_spans,
+                prompt.tokens.len(),
+            ) {
+                return Err((
+                    crate::server::status(&error),
+                    protocol::Protocol::Chat.failure(&error),
+                ));
+            }
+            let (overlay_digest, overlay_lease) = prepare_state
+                .overlays
+                .acquire_request_binding(
+                    model_cfg,
+                    &prompt.core_parameters,
+                    &prompt.untrusted_spans,
+                )
+                .map_err(|error| {
+                    (
+                        crate::server::status(&error),
+                        protocol::Protocol::Chat.failure(&error),
+                    )
+                })?;
+            prompt.overlay_digest = overlay_digest;
+            prompt.overlay_lease = overlay_lease;
         }
         Ok::<_, (StatusCode, Value)>((response_model, response_questions, prompts))
     })

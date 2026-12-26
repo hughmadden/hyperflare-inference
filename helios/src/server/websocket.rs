@@ -188,12 +188,16 @@ pub(super) async fn responses_websocket(
     State(state): State<Arc<HttpState>>,
     headers: HeaderMap,
     uri: Uri,
+    extensions: axum::http::Extensions,
     upgrade: std::result::Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
-    responses_websocket_with_limits(
+    let admin_authorized =
+        super::overlays::is_admin_authorized_headers(&state, &extensions, &headers);
+    responses_websocket_inner(
         state,
         &headers,
         uri.authority().map(axum::http::uri::Authority::as_str),
+        admin_authorized,
         upgrade,
         WEBSOCKET_LOCAL_MAX_BYTES,
         WebSocketTimeouts::default(),
@@ -201,10 +205,32 @@ pub(super) async fn responses_websocket(
     .await
 }
 
+#[cfg(test)]
 pub(super) async fn responses_websocket_with_limits(
     state: Arc<HttpState>,
     headers: &HeaderMap,
     uri_authority: Option<&str>,
+    upgrade: std::result::Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+    local_max_bytes: usize,
+    timeouts: WebSocketTimeouts,
+) -> Response {
+    responses_websocket_inner(
+        state,
+        headers,
+        uri_authority,
+        false,
+        upgrade,
+        local_max_bytes,
+        timeouts,
+    )
+    .await
+}
+
+async fn responses_websocket_inner(
+    state: Arc<HttpState>,
+    headers: &HeaderMap,
+    uri_authority: Option<&str>,
+    admin_authorized: bool,
     upgrade: std::result::Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
     local_max_bytes: usize,
     timeouts: WebSocketTimeouts,
@@ -254,6 +280,7 @@ pub(super) async fn responses_websocket_with_limits(
                 local_max_bytes,
                 timeouts,
                 cache_write_policy,
+                admin_authorized,
                 owner,
             )
         })
@@ -287,6 +314,7 @@ async fn serve_socket(
     local_max_bytes: usize,
     timeouts: WebSocketTimeouts,
     cache_write_policy: crate::cache::PrefixCacheWritePolicy,
+    admin_authorized: bool,
     owner: CallerOwner,
 ) {
     let mut shutdown = state.shutdown_tx.subscribe();
@@ -336,6 +364,7 @@ async fn serve_socket(
                     &mut shutdown,
                     &mut local_cache,
                     cache_write_policy,
+                    admin_authorized,
                     &owner,
                     text.into(),
                 )
@@ -371,12 +400,14 @@ async fn serve_socket(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_text_frame(
     state: &Arc<HttpState>,
     socket: &mut WebSocket,
     shutdown: &mut watch::Receiver<bool>,
     local_cache: &mut LocalCacheSlot,
     cache_write_policy: crate::cache::PrefixCacheWritePolicy,
+    admin_authorized: bool,
     owner: &CallerOwner,
     raw_bytes: axum::body::Bytes,
 ) -> bool {
@@ -488,7 +519,9 @@ async fn handle_text_frame(
             bytes: raw_bytes,
             encoding: "identity".into(),
             cache_write_policy,
+            admin_authorized,
             owner: owner.clone(),
+            trace_enabled: false,
             ingress,
             ws_local_cache: local_cache.get(),
             admitted_at,

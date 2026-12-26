@@ -1831,7 +1831,11 @@ async fn send_raw_http_with_headers(
 async fn unauthenticated_state_changing_routes_reject_cross_origin_browser_requests() {
     let (sender, _receiver) = mpsc::sync_channel::<WorkerMessage>(8);
     let mut state = ws_test_state(sender, None);
-    Arc::get_mut(&mut state).unwrap().allowed_origins = vec!["http://localhost:3000".to_owned()];
+    {
+        let state_mut = Arc::get_mut(&mut state).unwrap();
+        state_mut.allowed_origins = vec!["http://localhost:3000".to_owned()];
+        state_mut.allow_unauthenticated_admin = true;
+    }
     let app = router(state.clone(), &[], state.max_body_bytes);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

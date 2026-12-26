@@ -54,7 +54,13 @@ pub(super) struct ContinuationsGrpc {
 
 impl ContinuationsGrpc {
     fn ensure_enabled(&self) -> std::result::Result<(), Status> {
-        if self.state.aliases.is_configured() {
+        if self
+            .state
+            .aliases
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_configured()
+        {
             Err(Status::permission_denied(MODEL_ALIAS_GRPC_DISABLED))
         } else {
             Ok(())
@@ -423,6 +429,7 @@ struct PrefillAnchorOutcome {
     prefix_boundary_tokens: usize,
     reused_tokens: u64,
     prefix: Option<Arc<RenderedPrefix>>,
+    overlay_digest: crate::cache::OverlayDigest,
 }
 
 struct BranchAbortCleanup {
@@ -524,6 +531,7 @@ fn build_continuation_prefix_history(
     model: &runtime::ModelRuntime,
     core_parameters: &crate::model::CoreParameters,
     cache_salt: Option<&str>,
+    overlay_digest: crate::cache::OverlayDigest,
     prompt_tokens: &[u32],
     generated_tokens: &[u32],
     conditioning: &[crate::cache::ConditioningEvent],
@@ -539,10 +547,11 @@ fn build_continuation_prefix_history(
         .iter()
         .map(|parameter| (parameter.name.as_str(), resolved[parameter.name.as_str()]));
     let effective_salt = runtime::escape_raw_cache_salt(cache_salt);
-    let mut history = crate::cache::PrefixHistory::with_core_parameters_and_salt(
+    let mut history = crate::cache::PrefixHistory::with_core_parameters_salt_and_overlay(
         model.config().identity,
         parameter_values,
         effective_salt.as_deref(),
+        (!overlay_digest.is_empty()).then_some(overlay_digest),
     );
     history.append(prompt_tokens, conditioning)?;
     if !generated_tokens.is_empty() {
@@ -762,6 +771,16 @@ async fn run_prefill_anchor(
     .map_err(|e| map_error_to_status(&e))?;
 
     prepared.prompt.cache_write_policy = cache_write_policy;
+    let (overlay_digest, overlay_lease) = state
+        .overlays
+        .acquire_request_binding(
+            model.config(),
+            &prepared.prompt.core_parameters,
+            &prepared.prompt.untrusted_spans,
+        )
+        .map_err(|e| map_error_to_status(&e))?;
+    prepared.prompt.overlay_digest = overlay_digest;
+    prepared.prompt.overlay_lease = overlay_lease;
     let next_prefix = prepared.prefix.map(Arc::new);
     let rendered_tokens = Arc::new(prepared.prompt.tokens.clone());
     let conditioning = Arc::new(prepared.prompt.conditioning.clone());
@@ -781,6 +800,7 @@ async fn run_prefill_anchor(
             &model,
             &core_parameters,
             cache_salt.as_deref(),
+            overlay_digest,
             &rendered_tokens,
             &[],
             &conditioning,
@@ -804,6 +824,7 @@ async fn run_prefill_anchor(
                     prefix_boundary_tokens,
                     reused_tokens: reused_prompt_tokens,
                     prefix: next_prefix,
+                    overlay_digest,
                 });
             }
             runtime::GenerationEvent::Error(err)
@@ -892,6 +913,11 @@ impl ContinuationService for ContinuationsGrpc {
         request: Request<CreateContinuationRequest>,
     ) -> std::result::Result<Response<proto::ContinuationInfo>, Status> {
         self.ensure_enabled()?;
+        let admin_authorized = super::overlays::is_admin_authorized_grpc(
+            &self.state,
+            request.extensions(),
+            request.metadata(),
+        );
         let req = request.into_inner();
         let (model, _) = self
             .state
@@ -904,6 +930,8 @@ impl ContinuationService for ContinuationsGrpc {
             .collect::<std::result::Result<_, _>>()?;
         let tools = convert_tools(req.tools)?;
         let core_parameters = convert_core_parameters(req.core_parameters);
+        super::overlays::validate_client_lab_controls(admin_authorized, false, &core_parameters)
+            .map_err(|(_, msg)| Status::permission_denied(msg))?;
         let cache_salt = (!req.cache_salt.is_empty()).then_some(req.cache_salt);
 
         model
@@ -920,49 +948,63 @@ impl ContinuationService for ContinuationsGrpc {
         )
         .map_err(|e| Status::invalid_argument(e.to_string()))?;
 
-        let (consumed_tokens, prefix, prompt_tokens, conditioning, prefix_boundary_tokens) =
-            if req.prefill {
-                let outcome = run_prefill_anchor(
-                    &self.state,
-                    messages.clone(),
-                    tools.clone(),
-                    core_parameters.clone(),
-                    cache_salt.clone(),
-                    template_options.clone(),
-                    None,
-                    crate::cache::PrefixCacheWritePolicy::Default,
-                    None,
-                    None,
-                )
-                .await?;
-                let count = outcome.prompt_tokens.len() as u64;
-                (
-                    count,
-                    outcome.prefix,
-                    outcome.prompt_tokens,
-                    outcome.conditioning,
-                    outcome.prefix_boundary_tokens,
-                )
-            } else {
-                let validation_req = inference::Request {
-                    input: inference::Input::Conversation(messages.clone()),
-                    checkpoint_hints: Vec::new(),
-                    options: inference::Options {
-                        core_parameters: core_parameters.clone(),
-                        cache_salt: cache_salt.clone(),
-                        template: template_options.clone(),
-                        ..Default::default()
-                    },
-                    tools: tools.clone(),
-                    tool_choice: inference::ToolChoice::Auto,
-                    parallel_tool_calls: true,
-                    choices: 1,
-                };
-                validation_req
-                    .validate()
-                    .map_err(|e| map_error_to_status(&e))?;
-                (0, None, Arc::new(Vec::new()), Arc::new(Vec::new()), 0)
+        let (
+            consumed_tokens,
+            prefix,
+            prompt_tokens,
+            conditioning,
+            prefix_boundary_tokens,
+            overlay_digest,
+        ) = if req.prefill {
+            let outcome = run_prefill_anchor(
+                &self.state,
+                messages.clone(),
+                tools.clone(),
+                core_parameters.clone(),
+                cache_salt.clone(),
+                template_options.clone(),
+                None,
+                crate::cache::PrefixCacheWritePolicy::Default,
+                None,
+                None,
+            )
+            .await?;
+            let count = outcome.prompt_tokens.len() as u64;
+            (
+                count,
+                outcome.prefix,
+                outcome.prompt_tokens,
+                outcome.conditioning,
+                outcome.prefix_boundary_tokens,
+                outcome.overlay_digest,
+            )
+        } else {
+            let validation_req = inference::Request {
+                input: inference::Input::Conversation(messages.clone()),
+                checkpoint_hints: Vec::new(),
+                options: inference::Options {
+                    core_parameters: core_parameters.clone(),
+                    cache_salt: cache_salt.clone(),
+                    template: template_options.clone(),
+                    ..Default::default()
+                },
+                tools: tools.clone(),
+                tool_choice: inference::ToolChoice::Auto,
+                parallel_tool_calls: true,
+                choices: 1,
             };
+            validation_req
+                .validate()
+                .map_err(|e| map_error_to_status(&e))?;
+            (
+                0,
+                None,
+                Arc::new(Vec::new()),
+                Arc::new(Vec::new()),
+                0,
+                Default::default(),
+            )
+        };
 
         let continuation_id = next_continuation_id(&self.state);
         let saved = self
@@ -975,6 +1017,7 @@ impl ContinuationService for ContinuationsGrpc {
                 tools,
                 core_parameters,
                 cache_salt,
+                overlay_digest,
                 template_options,
                 consumed_tokens,
                 model_id: model.config().model_id.clone(),
@@ -1049,6 +1092,7 @@ impl ContinuationService for ContinuationsGrpc {
                     model,
                     &removed.core_parameters,
                     removed.cache_salt.as_deref(),
+                    removed.overlay_digest,
                     &removed.prompt_tokens,
                     &removed.generated_tokens,
                     &removed.conditioning,
@@ -1078,6 +1122,11 @@ impl ContinuationService for ContinuationsGrpc {
         request: Request<Streaming<AppendRequest>>,
     ) -> std::result::Result<Response<AppendResponse>, Status> {
         self.ensure_enabled()?;
+        let admin_authorized = super::overlays::is_admin_authorized_grpc(
+            &self.state,
+            request.extensions(),
+            request.metadata(),
+        );
         let started = Instant::now();
         let (model, _) = self
             .state
@@ -1137,6 +1186,8 @@ impl ContinuationService for ContinuationsGrpc {
                 (!header.cache_salt.is_empty()).then_some(header.cache_salt),
             )
         };
+        super::overlays::validate_client_lab_controls(admin_authorized, false, &core_parameters)
+            .map_err(|(_, msg)| Status::permission_denied(msg))?;
         model
             .config()
             .contract
@@ -1186,6 +1237,7 @@ impl ContinuationService for ContinuationsGrpc {
         let mut last_prefix_boundary: usize = 0;
         let mut last_reused_tokens: u64 = 0;
         let mut last_prefix = parent_prefix;
+        let mut last_overlay_digest = crate::cache::OverlayDigest::default();
         let mut prefilled_once = false;
         let mut dirty = false;
         let append_cache_policy = if header.ephemeral_prefix_cache {
@@ -1203,12 +1255,14 @@ impl ContinuationService for ContinuationsGrpc {
             .then(|| BranchAbortCleanup::new(Arc::clone(model), append_retain_up_to));
         let evict_superseded_flush = |prev_tokens: &[u32],
                                       prev_conditioning: &[crate::cache::ConditioningEvent],
+                                      prev_overlay_digest: crate::cache::OverlayDigest,
                                       next_tokens: &[u32]| {
             let shared = common_prefix_len(prev_tokens, next_tokens) as u64;
             if let Ok(history) = build_continuation_prefix_history(
                 model,
                 &core_parameters,
                 cache_salt.as_deref(),
+                prev_overlay_digest,
                 prev_tokens,
                 &[],
                 prev_conditioning,
@@ -1254,6 +1308,7 @@ impl ContinuationService for ContinuationsGrpc {
                             evict_superseded_flush(
                                 &last_prompt_tokens,
                                 &last_conditioning,
+                                last_overlay_digest,
                                 &outcome.prompt_tokens,
                             );
                         }
@@ -1261,6 +1316,7 @@ impl ContinuationService for ContinuationsGrpc {
                         last_conditioning = outcome.conditioning;
                         last_prefix_boundary = outcome.prefix_boundary_tokens;
                         last_reused_tokens = outcome.reused_tokens;
+                        last_overlay_digest = outcome.overlay_digest;
                         if outcome.prefix.is_some() {
                             last_prefix = outcome.prefix;
                         }
@@ -1298,6 +1354,7 @@ impl ContinuationService for ContinuationsGrpc {
                 evict_superseded_flush(
                     &last_prompt_tokens,
                     &last_conditioning,
+                    last_overlay_digest,
                     &outcome.prompt_tokens,
                 );
             }
@@ -1305,6 +1362,7 @@ impl ContinuationService for ContinuationsGrpc {
             last_conditioning = outcome.conditioning;
             last_prefix_boundary = outcome.prefix_boundary_tokens;
             last_reused_tokens = outcome.reused_tokens;
+            last_overlay_digest = outcome.overlay_digest;
             if outcome.prefix.is_some() {
                 last_prefix = outcome.prefix;
             }
@@ -1324,6 +1382,7 @@ impl ContinuationService for ContinuationsGrpc {
                 tools,
                 core_parameters,
                 cache_salt,
+                overlay_digest: last_overlay_digest,
                 template_options,
                 consumed_tokens,
                 model_id,
@@ -1363,6 +1422,11 @@ impl ContinuationService for ContinuationsGrpc {
             .state
             .text_runtime()
             .map_err(|e| map_error_to_status(&e))?;
+        let admin_authorized = super::overlays::is_admin_authorized_grpc(
+            &self.state,
+            request.extensions(),
+            request.metadata(),
+        );
 
         let inbound = request.into_inner();
         let state = self.state.clone();
@@ -1371,7 +1435,7 @@ impl ContinuationService for ContinuationsGrpc {
         );
 
         tokio::spawn(async move {
-            run_session_loop(state, inbound, out_tx).await;
+            run_session_loop(state, admin_authorized, inbound, out_tx).await;
         });
 
         let stream = async_stream::stream! {
@@ -1431,6 +1495,7 @@ fn make_session_error(
 
 async fn run_session_loop(
     state: Arc<HttpState>,
+    admin_authorized: bool,
     mut inbound: Streaming<SessionClientEvent>,
     out_tx: mpsc::Sender<std::result::Result<SessionServerEvent, Status>>,
 ) {
@@ -1496,6 +1561,7 @@ async fn run_session_loop(
                                                 }
                                                 if !handle_session_client_event(
                                                     &state,
+                                                    admin_authorized,
                                                     msg,
                                                     &out_tx,
                                                     &mut sequence,
@@ -1553,6 +1619,7 @@ async fn run_session_loop(
                         Some(Ok(msg)) => {
                             if !handle_session_client_event(
                                 &state,
+                                admin_authorized,
                                 msg,
                                 &out_tx,
                                 &mut sequence,
@@ -1586,6 +1653,7 @@ async fn run_session_loop(
                         Some(Ok(msg)) => {
                             if !handle_session_client_event(
                                 &state,
+                                admin_authorized,
                                 msg,
                                 &out_tx,
                                 &mut sequence,
@@ -1607,6 +1675,7 @@ async fn run_session_loop(
 
 async fn handle_session_client_event(
     state: &Arc<HttpState>,
+    admin_authorized: bool,
     msg: SessionClientEvent,
     out_tx: &mpsc::Sender<std::result::Result<SessionServerEvent, Status>>,
     sequence: &mut u64,
@@ -1636,7 +1705,7 @@ async fn handle_session_client_event(
             let (turn_tx, turn_rx) = mpsc::channel(SESSION_EVENT_BUFFER);
             let turn_state = state.clone();
             let handle = tokio::spawn(async move {
-                run_session_turn(turn_state, start, turn_tx).await;
+                run_session_turn(turn_state, admin_authorized, start, turn_tx).await;
             });
             *active_turn = Some(ActiveTurnTask {
                 handle,
@@ -1881,6 +1950,7 @@ pub(super) fn set_turn_reasoning_effort(
 
 async fn run_session_turn(
     state: Arc<HttpState>,
+    admin_authorized: bool,
     start: StartTurn,
     tx: mpsc::Sender<TurnOutput>,
 ) {
@@ -1979,6 +2049,14 @@ async fn run_session_turn(
             }
         };
         let core_parameters = convert_core_parameters(start.core_parameters);
+        if let Err((_, msg)) = super::overlays::validate_client_lab_controls(
+            admin_authorized,
+            false,
+            &core_parameters,
+        ) {
+            let _ = emit_turn_error(&tx, "permission_denied", msg, true).await;
+            return;
+        }
         let cache_salt = (!start.cache_salt.is_empty()).then_some(start.cache_salt);
         (tools, core_parameters, cache_salt)
     };
@@ -2182,12 +2260,31 @@ async fn run_session_turn(
         state.ids.fetch_add(1, Ordering::Relaxed)
     );
 
+    let (overlay_digest, overlay_lease) = match state
+        .overlays
+        .acquire_request_binding(
+            model.config(),
+            &prepared.prompt.core_parameters,
+            &prepared.prompt.untrusted_spans,
+        )
+    {
+        Ok(binding) => binding,
+        Err(err) => {
+            let _ =
+                emit_turn_error(&tx, map_error_to_session_code(&err), err.to_string(), true).await;
+            return;
+        }
+    };
+    prepared.prompt.overlay_digest = overlay_digest;
+    prepared.prompt.overlay_lease = overlay_lease;
+
     let mut abort_cleanup = if start.ephemeral_prefix_cache {
         let mut cleanup = BranchAbortCleanup::new(Arc::clone(&model), parent_prefix_tokens as u64);
         if let Ok(history) = build_continuation_prefix_history(
             &model,
             &core_parameters,
             cache_salt.as_deref(),
+            overlay_digest,
             &turn_prompt_tokens,
             &[],
             &turn_conditioning,
@@ -2492,6 +2589,7 @@ async fn run_session_turn(
                     tools: stored_tools,
                     core_parameters,
                     cache_salt,
+                    overlay_digest,
                     template_options: effort_template,
                     consumed_tokens: final_prompt_tokens as u64 + u64::from(generated_tokens),
                     model_id: model.config().model_id.clone(),
@@ -2777,7 +2875,7 @@ mod tests {
             crate::server::parse_model_alias("stock-only=steering_scale=0.0").unwrap(),
         ];
         let state = crate::server::runtime::grpc_alias_test_state(&aliases);
-        assert!(state.aliases.is_configured());
+        assert!(state.aliases.read().unwrap().is_configured());
         let (addr, server) = spawn_grpc_test_server(state).await;
         let mut client = grpc_client(addr).await;
 
@@ -2839,7 +2937,7 @@ mod tests {
     #[tokio::test]
     async fn grpc_capabilities_report_core_parameters_without_model_aliases() {
         let state = crate::server::runtime::grpc_alias_test_state(&[]);
-        assert!(!state.aliases.is_configured());
+        assert!(!state.aliases.read().unwrap().is_configured());
         let (addr, server) = spawn_grpc_test_server(state).await;
         let mut client = grpc_client(addr).await;
 

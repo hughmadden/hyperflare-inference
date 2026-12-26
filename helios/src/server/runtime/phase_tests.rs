@@ -251,6 +251,12 @@ impl Fixture {
             reasoning_end_markers: Vec::new(),
             reasoning_close_spelling: true,
             tml_guard: None,
+            overlay_digest: Default::default(),
+            overlay_lease: None,
+            untrusted_spans: Vec::new(),
+            observatory_probe: false,
+            observatory_flags: Default::default(),
+            tap_recorder: None,
         }
     }
 
@@ -3023,6 +3029,7 @@ fn two_prompt_store(identity: [u8; 32]) -> flare_selene::memory::MemoryStore {
 
 fn prompt_capture_worker<'a>(fixture: &'a Fixture, receiver: mpsc::Receiver<WorkerMessage>) -> Worker<'a> {
     let mut worker = fixture.worker(receiver);
+    worker.copy_gate_defer_active_pct = 0;
     let mut graphs = crate::model::testing::manifest(&fixture.config).graphs;
     for graph in &mut graphs {
         graph.estimated_duration_ns = if graph.kind == GraphKind::Snapshot { 10 } else { 1000 };
@@ -3134,6 +3141,7 @@ fn host_hit_holds_the_request_inbound_until_the_restore_completes() {
     let expected_key = hit.key;
     sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
+    worker.copy_gate_defer_active_pct = 0;
     worker.attach_store(Some(Box::new(FakeStore::new(Some(hit)))));
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let handle = worker.active[0].as_ref().unwrap().request;
@@ -3709,6 +3717,7 @@ fn host_restore_store_inbound_waiter_stays_blocked_across_gpu_steps_and_stores()
     let fixture = Fixture::new();
     let (sender, receiver) = mpsc::channel();
     let mut worker = fixture.worker(receiver);
+    worker.copy_gate_defer_active_pct = 0;
     set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
     let (first, _g0, hit0) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
     let (waiter, _g1, hit1) = incoming_with_hit(&fixture, vec![1; 70], 4, 70);
@@ -4027,6 +4036,7 @@ fn worker_with_checkpoint(
     history.append(&incoming.prompt.tokens, &[]).unwrap();
     sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
+    worker.copy_gate_defer_active_pct = 0;
     let mut store = FakeStore::new(Some(host_hit(&history, 70)));
     store.pooled = pooled;
     worker.attach_store(Some(Box::new(store)));
@@ -5034,6 +5044,13 @@ fn group_runtime(
             metrics: fixture.metrics.clone(),
             input_store: None,
             has_grammar_delivery: false,
+            manifest_buffers: Arc::new(Vec::new()),
+            world_size: 1,
+            max_resume_batch: 0,
+            has_scored_prefill: false,
+            tap_hub: super::super::observatory::TapHub::new(),
+            engram_overlays: Vec::new(),
+            engram_tables: Vec::new(),
         },
         receiver,
     )
@@ -5628,6 +5645,13 @@ fn http_state_for_manifest(
         metrics: fixture.metrics,
         input_store: None,
         has_grammar_delivery: false,
+        manifest_buffers: Arc::new(Vec::new()),
+        world_size: 1,
+        max_resume_batch: 0,
+        has_scored_prefill: false,
+        tap_hub: super::super::observatory::TapHub::new(),
+        engram_overlays: Vec::new(),
+        engram_tables: Vec::new(),
     });
     let response_model =
         super::super::models::response_name(model.config(), served_names).to_owned();
@@ -5635,6 +5659,11 @@ fn http_state_for_manifest(
     let capabilities = Arc::new(
         crate::model::CoreCapabilities::from_contract(&model.config().contract, &manifest)
             .unwrap(),
+    );
+    let aliases = super::super::models::ModelAliases::empty_for_test(
+        model.config(),
+        capabilities.clone(),
+        served_names,
     );
     Arc::new(HttpState {
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
@@ -5654,7 +5683,10 @@ fn http_state_for_manifest(
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
-        aliases: Arc::new(crate::server::models::AliasBindings::default()),
+        traces: Arc::new(crate::server::traces::TraceStore::default()),
+        aliases,
+        overlays: super::super::overlays::OverlayManager::empty(),
+        observatory: super::super::observatory::ObservatoryState::empty(),
         max_body_bytes: 65536,
         frontend_capacity: 1,
         ingress_capacity: 4,
@@ -5693,7 +5725,7 @@ fn server_snapshot_and_request_drain_preserve_pause_resume_state() {
     let (sender, _receiver) = mpsc::sync_channel(4);
     let state = http_state(sender, None);
     let server = Server {
-        address: "127.0.0.1:0".parse().unwrap(),
+        address: "127.0.0.1:0".parse().unwrap(), admin_address: None,
         runtime: state.runtime.clone(),
         control: Mutex::new(HttpControl { stop: None, thread: None }),
         shutdown: Mutex::new(None),
@@ -5782,7 +5814,7 @@ fn http_worker_exit_or_panic_invalidates_readiness_while_model_stays_healthy() {
             Ok(())
         });
         let server = Server {
-            address: "127.0.0.1:0".parse().unwrap(), runtime: state.runtime.clone(),
+            address: "127.0.0.1:0".parse().unwrap(), admin_address: None, runtime: state.runtime.clone(),
             control: Mutex::new(HttpControl { stop: None, thread: Some(worker) }),
             shutdown: Mutex::new(None), dashboard: Mutex::new(None), state: state.clone(), http_alive: alive.clone(),
         };
@@ -5826,7 +5858,7 @@ fn server_snapshot_does_not_wait_for_http_shutdown_join() {
         Ok(())
     });
     let server = Arc::new(Server {
-        address: "127.0.0.1:0".parse().unwrap(), runtime: state.runtime.clone(),
+        address: "127.0.0.1:0".parse().unwrap(), admin_address: None, runtime: state.runtime.clone(),
         control: Mutex::new(HttpControl { stop: Some(stop), thread: Some(worker) }),
         shutdown: Mutex::new(None), dashboard: Mutex::new(None), state, http_alive: alive,
     });
@@ -8521,6 +8553,12 @@ fn model_runtime_close_joins_image_preparation_before_executor_close_and_propaga
         cache_write_policy: Default::default(),
         preserve_message_anchor: false,
         defer_uneconomical_anchor: false,
+        overlay_digest: Default::default(),
+        overlay_lease: None,
+        untrusted_spans: Vec::new(),
+        observatory_probe: false,
+        observatory_flags: Default::default(),
+        tap_recorder: None,
     };
     let _generation = runtime.generate(prompt).unwrap();
 
@@ -9793,6 +9831,7 @@ fn local_copyout_defers_without_a_pin_until_pending_admission_headroom_returns()
     fixture.config.limits.max_sequence_tokens = 192;
     let (_sender, receiver) = mpsc::channel();
     let mut worker = fixture.worker(receiver);
+    worker.copy_gate_defer_active_pct = 0;
     let mut store = FakeStore::new(None);
     store.store_outcomes.push_back(flare_selene::StoreOutcome::Queued);
     worker.attach_store(Some(Box::new(store)));
@@ -9823,6 +9862,7 @@ fn local_copyout_discards_an_evicted_unpinned_deferral() {
     fixture.config.limits.max_sequence_tokens = 192;
     let (_sender, receiver) = mpsc::channel();
     let mut worker = fixture.worker(receiver);
+    worker.copy_gate_defer_active_pct = 0;
     worker.attach_store(Some(Box::new(FakeStore::new(None))));
     let id = unpinned_checkpoint(&mut worker, 0, 64);
     let (incoming, _generation) = fixture.incoming(vec![9; 150], 4);
@@ -9844,6 +9884,7 @@ fn local_copyout_rechecks_headroom_after_each_queued_pin() {
     fixture.config.limits.max_sequence_tokens = 192;
     let (_sender, receiver) = mpsc::channel();
     let mut worker = fixture.worker(receiver);
+    worker.copy_gate_defer_active_pct = 0;
     let mut store = FakeStore::new(None);
     store.store_outcomes.extend([flare_selene::StoreOutcome::Queued; 2]);
     worker.attach_store(Some(Box::new(store)));
@@ -13574,7 +13615,6 @@ async fn send_http_generate(
 async fn tokenize_matches_prepared_chat_prompt() {
     use crate::model::contract::{ToolParser, ToolParserKind};
     use axum::{
-        Extension,
         body::{Body, to_bytes},
         extract::State,
         http::{Request, StatusCode},
@@ -13613,13 +13653,14 @@ async fn tokenize_matches_prepared_chat_prompt() {
         (json!({"messages":messages}), 1),
         (json!({"messages":messages,"response_format":response_format}), 7),
         (json!({"messages":messages,"tools":tools}), 4),
-        (json!({"messages":messages,"tools":tools,"tool_choice":"none"}), 1),
+        // DSF-B032: tool_choice="none" keeps offered tools in the rendered prompt to preserve
+        // prefix-cache reuse while suppressing reply-time tool calls.
+        (json!({"messages":messages,"tools":tools,"tool_choice":"none"}), 4),
         (json!({"messages":messages,"reasoning_effort":"none"}), 3),
     ];
     for (body, expected_count) in cases {
         let response = super::super::tokenize::handle(
             State(state.clone()),
-            Extension(Arc::from([model.config().model_id.clone()])),
             Request::post("/tokenize")
                 .body(Body::from(body.to_string()))
                 .unwrap(),
@@ -13645,13 +13686,19 @@ async fn tokenize_matches_prepared_chat_prompt() {
         .unwrap_or_else(|error| panic!("chat preparation failed for {body}: {error}"));
         assert_eq!(actual["tokens"], json!(chat.prompt.tokens), "{body}");
         assert_eq!(actual["count"], json!(expected_count), "{body}");
+        if body.get("tool_choice") == Some(&json!("none")) {
+            assert!(
+                chat.output.as_ref().unwrap().content.tools.is_empty(),
+                "tool_choice=none must suppress reply-time tool parsing: {body}"
+            );
+        }
     }
     assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)));
 }
 
 #[tokio::test]
 async fn tokenize_continuation_and_strict_tool_validation() {
-    use axum::{Extension, body::{Body, to_bytes}, extract::State, http::{Request, StatusCode}};
+    use axum::{body::{Body, to_bytes}, extract::State, http::{Request, StatusCode}};
     use crate::model::contract::{ToolParser, ToolParserKind};
     let mut alphabet = tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
         .into_iter().filter(|ch| !matches!(ch, 'a' | 'b' | 'c' | 'd' | 'x'))
@@ -13688,7 +13735,7 @@ async fn tokenize_continuation_and_strict_tool_validation() {
     ];
     for (body, expected) in cases {
         let response = super::super::tokenize::handle(
-            State(state.clone()), Extension(Arc::from([state.runtime.config().model_id.clone()])),
+            State(state.clone()),
             Request::post("/tokenize").body(Body::from(body.to_string())).unwrap(),
         ).await;
         let status = response.status();
@@ -13705,7 +13752,7 @@ async fn tokenize_continuation_and_strict_tool_validation() {
 
 #[tokio::test]
 async fn tokenize_chat_rejects_special_tokens_even_with_bos_template() {
-    use axum::{Extension, body::{Body, to_bytes}, extract::State, http::{Request, StatusCode}};
+    use axum::{body::{Body, to_bytes}, extract::State, http::{Request, StatusCode}};
     for bos in [false, true] {
         let fixture = Fixture::with_template_and_bos(
             b"{% mark %}{{ messages[0].content }}", &["<eos>"], &[], bos,
@@ -13715,10 +13762,9 @@ async fn tokenize_chat_rejects_special_tokens_even_with_bos_template() {
         let (model, grammar) = state.text_runtime().unwrap();
         let call = |body: serde_json::Value| {
             let state = state.clone();
-            let names = Extension(Arc::from([state.runtime.config().model_id.clone()]));
             async move {
                 super::super::tokenize::handle(
-                    State(state), names,
+                    State(state),
                     Request::post("/tokenize").body(Body::from(body.to_string())).unwrap(),
                 ).await
             }
@@ -13755,7 +13801,7 @@ async fn tokenize_chat_rejects_special_tokens_even_with_bos_template() {
 
 #[tokio::test]
 async fn tokenize_caps_over_context_prompts_and_enforces_rejected_tokens() {
-    use axum::{Extension, body::{Body, to_bytes}, extract::State, http::{Request, StatusCode}};
+    use axum::{body::{Body, to_bytes}, extract::State, http::{Request, StatusCode}};
     let mut fixture = Fixture::with_template(b"{% mark %}{{ messages[0].content }}", &["<eos>"], &[]);
     fixture.config.limits.max_sequence_tokens = 1;
     // Fixture vocabulary: a=0, b=1, c=2, d=3, x=4.
@@ -13771,7 +13817,7 @@ async fn tokenize_caps_over_context_prompts_and_enforces_rejected_tokens() {
     ];
     for (body, expected, message) in cases {
         let response = super::super::tokenize::handle(
-            State(state.clone()), Extension(Arc::from([state.runtime.config().model_id.clone()])),
+            State(state.clone()),
             Request::post("/tokenize").body(Body::from(body)).unwrap(),
         ).await;
         assert_eq!(response.status(), expected, "{body}");
@@ -16581,6 +16627,13 @@ fn async_transfer_health_during_sleep_transition_allows_draining_and_idle_but_fa
         metrics: fixture.metrics.clone(),
         input_store: None,
         has_grammar_delivery: false,
+        manifest_buffers: Arc::new(Vec::new()),
+        world_size: 1,
+        max_resume_batch: 0,
+        has_scored_prefill: false,
+        tap_hub: super::super::observatory::TapHub::new(),
+        engram_overlays: Vec::new(),
+        engram_tables: Vec::new(),
     };
 
     // Running is healthy in both awake and paused checks.
@@ -16768,6 +16821,25 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
                     });
                     let _ = reply.send(result);
                 }
+                AdminCommand::UploadRankBuffers { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
+                AdminCommand::ReadRank0Buffer { reply, nbytes, .. } => {
+                    let _ = reply.send(Ok(vec![0u8; nbytes]));
+                }
+                AdminCommand::ObservatoryProjectLogits { reply, .. } => {
+                    let _ = reply.send(Ok(Vec::new()));
+                }
+                AdminCommand::SetTapEnable { reply, .. }
+                | AdminCommand::ArmObservatoryProbe { reply, .. }
+                | AdminCommand::DisarmObservatoryProbe { reply, .. }
+                | AdminCommand::ArmExclusiveSteering { reply, .. }
+                | AdminCommand::DisarmExclusiveSteering { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
+                AdminCommand::SetEngramOverlay { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
             }
         }
     });
@@ -16801,8 +16873,20 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         metrics: fixture.metrics,
         input_store: None,
         has_grammar_delivery: false,
+        manifest_buffers: Arc::new(Vec::new()),
+        world_size: 1,
+        max_resume_batch: 0,
+        has_scored_prefill: false,
+        tap_hub: super::super::observatory::TapHub::new(),
+        engram_overlays: Vec::new(),
+        engram_tables: Vec::new(),
     });
     model.attach_sleep_controller(mock_sleep.clone());
+    let aliases = super::super::models::ModelAliases::empty_for_test(
+        model.config(),
+        capabilities.clone(),
+        &[],
+    );
     let state = Arc::new(HttpState {
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
@@ -16821,7 +16905,10 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
-        aliases: Arc::new(crate::server::models::AliasBindings::default()),
+        traces: Arc::new(crate::server::traces::TraceStore::default()),
+        aliases,
+        overlays: super::super::overlays::OverlayManager::empty(),
+        observatory: super::super::observatory::ObservatoryState::empty(),
         max_body_bytes: 65536,
         frontend_capacity: 1,
         ingress_capacity: 4,
@@ -17130,6 +17217,25 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
                     });
                     let _ = reply.send(result);
                 }
+                AdminCommand::UploadRankBuffers { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
+                AdminCommand::ReadRank0Buffer { reply, nbytes, .. } => {
+                    let _ = reply.send(Ok(vec![0u8; nbytes]));
+                }
+                AdminCommand::ObservatoryProjectLogits { reply, .. } => {
+                    let _ = reply.send(Ok(Vec::new()));
+                }
+                AdminCommand::SetTapEnable { reply, .. }
+                | AdminCommand::ArmObservatoryProbe { reply, .. }
+                | AdminCommand::DisarmObservatoryProbe { reply, .. }
+                | AdminCommand::ArmExclusiveSteering { reply, .. }
+                | AdminCommand::DisarmExclusiveSteering { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
+                AdminCommand::SetEngramOverlay { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
             }
         }
     });
@@ -17163,8 +17269,20 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         metrics: fixture.metrics,
         input_store: None,
         has_grammar_delivery: false,
+        manifest_buffers: Arc::new(Vec::new()),
+        world_size: 1,
+        max_resume_batch: 0,
+        has_scored_prefill: false,
+        tap_hub: super::super::observatory::TapHub::new(),
+        engram_overlays: Vec::new(),
+        engram_tables: Vec::new(),
     });
     model.attach_sleep_controller(faulty.clone());
+    let aliases = super::super::models::ModelAliases::empty_for_test(
+        model.config(),
+        capabilities.clone(),
+        &[],
+    );
     let state = Arc::new(HttpState {
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
@@ -17183,7 +17301,10 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
-        aliases: Arc::new(crate::server::models::AliasBindings::default()),
+        traces: Arc::new(crate::server::traces::TraceStore::default()),
+        aliases,
+        overlays: super::super::overlays::OverlayManager::empty(),
+        observatory: super::super::observatory::ObservatoryState::empty(),
         max_body_bytes: 65536,
         frontend_capacity: 1,
         ingress_capacity: 4,
@@ -17382,7 +17503,7 @@ fn server_resume_admission_while_sleeping_defers_until_wake() {
     let (sender, _receiver) = mpsc::sync_channel(4);
     let state = http_state(sender, None);
     let server = Server {
-        address: "127.0.0.1:0".parse().unwrap(),
+        address: "127.0.0.1:0".parse().unwrap(), admin_address: None,
         runtime: state.runtime.clone(),
         control: Mutex::new(HttpControl {
             stop: None,
@@ -17609,6 +17730,25 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
                     });
                     let _ = reply.send(result);
                 }
+                AdminCommand::UploadRankBuffers { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
+                AdminCommand::ReadRank0Buffer { reply, nbytes, .. } => {
+                    let _ = reply.send(Ok(vec![0u8; nbytes]));
+                }
+                AdminCommand::ObservatoryProjectLogits { reply, .. } => {
+                    let _ = reply.send(Ok(Vec::new()));
+                }
+                AdminCommand::SetTapEnable { reply, .. }
+                | AdminCommand::ArmObservatoryProbe { reply, .. }
+                | AdminCommand::DisarmObservatoryProbe { reply, .. }
+                | AdminCommand::ArmExclusiveSteering { reply, .. }
+                | AdminCommand::DisarmExclusiveSteering { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
+                AdminCommand::SetEngramOverlay { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
             }
         }
     });
@@ -17645,6 +17785,13 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
         metrics: fixture.metrics,
         input_store: None,
         has_grammar_delivery: false,
+        manifest_buffers: Arc::new(Vec::new()),
+        world_size: 1,
+        max_resume_batch: 0,
+        has_scored_prefill: false,
+        tap_hub: super::super::observatory::TapHub::new(),
+        engram_overlays: Vec::new(),
+        engram_tables: Vec::new(),
     });
     model.attach_sleep_controller(mock_sleep.clone());
 
@@ -17656,7 +17803,7 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
             model: model.clone(),
             grammar: Some(Arc::new(grammar)),
         },
-        capabilities,
+        capabilities: capabilities.clone(),
         frontend: Arc::new(fixture.frontend),
         images: None,
         frontend_slots: Arc::new(Semaphore::new(4)),
@@ -17696,7 +17843,14 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
-        aliases: Arc::new(crate::server::models::AliasBindings::default()),
+        traces: Arc::new(crate::server::traces::TraceStore::default()),
+        aliases: super::super::models::ModelAliases::empty_for_test(
+            model.config(),
+            capabilities,
+            &[],
+        ),
+        overlays: super::super::overlays::OverlayManager::empty(),
+        observatory: super::super::observatory::ObservatoryState::empty(),
     });
 
     let idle_state = state.clone();
@@ -17925,6 +18079,25 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
                     });
                     let _ = reply.send(result);
                 }
+                AdminCommand::UploadRankBuffers { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
+                AdminCommand::ReadRank0Buffer { reply, nbytes, .. } => {
+                    let _ = reply.send(Ok(vec![0u8; nbytes]));
+                }
+                AdminCommand::ObservatoryProjectLogits { reply, .. } => {
+                    let _ = reply.send(Ok(Vec::new()));
+                }
+                AdminCommand::SetTapEnable { reply, .. }
+                | AdminCommand::ArmObservatoryProbe { reply, .. }
+                | AdminCommand::DisarmObservatoryProbe { reply, .. }
+                | AdminCommand::ArmExclusiveSteering { reply, .. }
+                | AdminCommand::DisarmExclusiveSteering { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
+                AdminCommand::SetEngramOverlay { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
             }
         }
     });
@@ -17980,6 +18153,13 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
         metrics: fixture.metrics,
         input_store: None,
         has_grammar_delivery: false,
+        manifest_buffers: Arc::new(Vec::new()),
+        world_size: 1,
+        max_resume_batch: 0,
+        has_scored_prefill: false,
+        tap_hub: super::super::observatory::TapHub::new(),
+        engram_overlays: Vec::new(),
+        engram_tables: Vec::new(),
     });
     model.attach_sleep_controller(mock_sleep.clone());
 
@@ -17991,7 +18171,7 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
             model: model.clone(),
             grammar: Some(Arc::new(grammar)),
         },
-        capabilities,
+        capabilities: capabilities.clone(),
         frontend: Arc::new(fixture.frontend),
         images: None,
         frontend_slots: Arc::new(Semaphore::new(4)),
@@ -18031,7 +18211,14 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
-        aliases: Arc::new(crate::server::models::AliasBindings::default()),
+        traces: Arc::new(crate::server::traces::TraceStore::default()),
+        aliases: super::super::models::ModelAliases::empty_for_test(
+            model.config(),
+            capabilities,
+            &[],
+        ),
+        overlays: super::super::overlays::OverlayManager::empty(),
+        observatory: super::super::observatory::ObservatoryState::empty(),
     });
 
     let router = super::super::router(state.clone(), &[], 65536);
@@ -18164,6 +18351,13 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
         metrics: fixture.metrics,
         input_store: None,
         has_grammar_delivery: false,
+        manifest_buffers: Arc::new(Vec::new()),
+        world_size: 1,
+        max_resume_batch: 0,
+        has_scored_prefill: false,
+        tap_hub: super::super::observatory::TapHub::new(),
+        engram_overlays: Vec::new(),
+        engram_tables: Vec::new(),
     });
     let grammar = crate::grammar::GrammarCompiler::new(
         fixture.frontend.tokenizer(),
@@ -18180,6 +18374,11 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
         .unwrap(),
     );
     let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+    let aliases = super::super::models::ModelAliases::empty_for_test(
+        model.config(),
+        capabilities.clone(),
+        &[],
+    );
     let state = Arc::new(HttpState {
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
@@ -18227,7 +18426,10 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
-        aliases: Arc::new(crate::server::models::AliasBindings::default()),
+        traces: Arc::new(crate::server::traces::TraceStore::default()),
+        aliases,
+        overlays: super::super::overlays::OverlayManager::empty(),
+        observatory: super::super::observatory::ObservatoryState::empty(),
     });
 
     tokio::time::timeout(
@@ -18783,6 +18985,13 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
         metrics: fixture.metrics,
         input_store: None,
         has_grammar_delivery: false,
+        manifest_buffers: Arc::new(Vec::new()),
+        world_size: 1,
+        max_resume_batch: 0,
+        has_scored_prefill: false,
+        tap_hub: super::super::observatory::TapHub::new(),
+        engram_overlays: Vec::new(),
+        engram_tables: Vec::new(),
     });
     let grammar = crate::grammar::GrammarCompiler::new(
         fixture.frontend.tokenizer(),
@@ -18800,6 +19009,11 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
     );
     let (shutdown_tx, _) = tokio::sync::watch::channel(false);
     let idle_timeout = Duration::from_millis(400);
+    let aliases = super::super::models::ModelAliases::empty_for_test(
+        model.config(),
+        capabilities.clone(),
+        &[],
+    );
     let state = Arc::new(HttpState {
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
@@ -18847,7 +19061,10 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
-        aliases: Arc::new(crate::server::models::AliasBindings::default()),
+        traces: Arc::new(crate::server::traces::TraceStore::default()),
+        aliases,
+        overlays: super::super::overlays::OverlayManager::empty(),
+        observatory: super::super::observatory::ObservatoryState::empty(),
     });
 
     let loop_task = tokio::spawn(super::super::idle_sleep_loop(state.clone(), idle_timeout));
@@ -19172,6 +19389,7 @@ fn gdsf_host_restore_hint_uses_active_inbound_rate_under_contention() {
     let fixture = Fixture::new();
     let (sender, receiver) = mpsc::channel();
     let mut worker = fixture.worker(receiver);
+    worker.copy_gate_defer_active_pct = 0;
     let mut store = FakeStore::new(None);
     // Wall-clock rate crashed to 1 MiB/s under CopyEngineGate contention while active DMA is 10 GiB/s.
     store.inbound_rate = 1_000_000.0;
@@ -19389,6 +19607,25 @@ impl ControlledWakeHarness {
                         });
                         let _ = reply.send(result);
                     }
+                    AdminCommand::UploadRankBuffers { reply, .. } => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    AdminCommand::ReadRank0Buffer { reply, nbytes, .. } => {
+                        let _ = reply.send(Ok(vec![0u8; nbytes]));
+                    }
+                    AdminCommand::ObservatoryProjectLogits { reply, .. } => {
+                        let _ = reply.send(Ok(Vec::new()));
+                    }
+                    AdminCommand::SetTapEnable { reply, .. }
+                    | AdminCommand::ArmObservatoryProbe { reply, .. }
+                    | AdminCommand::DisarmObservatoryProbe { reply, .. }
+                    | AdminCommand::ArmExclusiveSteering { reply, .. }
+                    | AdminCommand::DisarmExclusiveSteering { reply, .. } => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    AdminCommand::SetEngramOverlay { reply, .. } => {
+                        let _ = reply.send(Ok(()));
+                    }
                 }
             }
         });
@@ -19425,6 +19662,13 @@ impl ControlledWakeHarness {
             metrics: fixture.metrics,
             input_store: None,
             has_grammar_delivery: false,
+            manifest_buffers: Arc::new(Vec::new()),
+            world_size: 1,
+            max_resume_batch: 0,
+            has_scored_prefill: false,
+            tap_hub: super::super::observatory::TapHub::new(),
+            engram_overlays: Vec::new(),
+            engram_tables: Vec::new(),
         });
         model.attach_sleep_controller(mock.clone());
 
@@ -19436,7 +19680,7 @@ impl ControlledWakeHarness {
                 model: model.clone(),
                 grammar: Some(Arc::new(grammar)),
             },
-            capabilities,
+            capabilities: capabilities.clone(),
             frontend: Arc::new(fixture.frontend),
             images: None,
             frontend_slots: Arc::new(Semaphore::new(4)),
@@ -19476,7 +19720,14 @@ impl ControlledWakeHarness {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
-            aliases: Arc::new(crate::server::models::AliasBindings::default()),
+            traces: Arc::new(crate::server::traces::TraceStore::default()),
+            aliases: super::super::models::ModelAliases::empty_for_test(
+                model.config(),
+                capabilities,
+                &[],
+            ),
+            overlays: super::super::overlays::OverlayManager::empty(),
+            observatory: super::super::observatory::ObservatoryState::empty(),
         });
 
         let router = super::super::router(state.clone(), &[], 65536);
@@ -21292,6 +21543,7 @@ fn cache_salt_isolates_fanout_gpu_and_host_store_prefix_reuse() {
         spec_publish,
         &Default::default(),
         Some("salt-a"),
+        Default::default(),
         None,
     )
     .unwrap();
@@ -22594,6 +22846,12 @@ async fn prefill_anchor_completes_with_finish_reason_stop_zero_output_and_full_p
         cache_write_policy: Default::default(),
         preserve_message_anchor: false,
         defer_uneconomical_anchor: false,
+        overlay_digest: Default::default(),
+        overlay_lease: None,
+        untrusted_spans: Vec::new(),
+        observatory_probe: false,
+        observatory_flags: Default::default(),
+        tap_recorder: None,
     };
 
     let mut prefill_gen = runtime.prefill_anchor(make_prompt(16)).unwrap();
@@ -23144,13 +23402,20 @@ fn http_state_with_aliases(
         aliases,
     )
     .unwrap();
-    let alias_bindings = Arc::new(super::super::models::AliasBindings::from_resolved(resolved));
     let mut state = Arc::try_unwrap(http_state_for(fixture, sender, None, &[]))
         .unwrap_or_else(|_| panic!("fresh state has single owner"));
-    if let Some(first) = alias_bindings.aliases().first() {
+    if let Some(first) = resolved.first() {
         state.response_model = first.name.clone();
     }
-    state.aliases = alias_bindings;
+    state.aliases = Arc::new(std::sync::RwLock::new(
+        super::super::models::ModelAliases::new(
+            state.runtime.config().clone(),
+            state.capabilities.clone(),
+            state.served_names.clone(),
+            resolved,
+            state.thinking_token_budget,
+        ),
+    ));
     Arc::new(state)
 }
 

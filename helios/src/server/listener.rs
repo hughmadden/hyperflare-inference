@@ -326,6 +326,18 @@ impl HttpListener {
     }
 }
 
+/// Peer socket address extracted via Axum `ConnectInfo<PeerAddr>` for `HttpListener` connections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PeerAddr(pub SocketAddr);
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, HttpListener>>
+    for PeerAddr
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, HttpListener>) -> Self {
+        Self(*stream.remote_addr())
+    }
+}
+
 impl Listener for HttpListener {
     type Io = TrackedStream;
     type Addr = SocketAddr;
@@ -505,7 +517,8 @@ where
         let builder = builder.clone();
         let router = router
             .clone()
-            .layer(axum::Extension(axum::extract::ConnectInfo(peer)));
+            .layer(axum::Extension(axum::extract::ConnectInfo(peer)))
+            .layer(axum::Extension(axum::extract::ConnectInfo(PeerAddr(peer))));
         let mut close_rx = close_rx.clone();
         tokio::spawn(async move {
             let Some(prefixed) =

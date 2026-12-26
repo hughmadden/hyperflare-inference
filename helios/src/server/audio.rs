@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::{
-    Extension, Json,
+    Json,
     body::Body,
     extract::{Multipart, Path as AxumPath, Request, State},
     http::{HeaderMap, StatusCode, header},
@@ -1220,15 +1220,13 @@ pub(super) async fn delete_voice(
     /// `POST /v1/audio/speech`
 pub(super) async fn create_speech(
     State(state): State<Arc<HttpState>>,
-    Extension(model_catalog): Extension<Arc<super::models::ModelCatalog>>,
     request: Request,
 ) -> Response {
-    create_speech_with_timeout(state, model_catalog, request, Duration::from_secs(30)).await
+    create_speech_with_timeout(state, request, Duration::from_secs(30)).await
 }
 
 async fn create_speech_with_timeout(
     state: Arc<HttpState>,
-    model_catalog: Arc<super::models::ModelCatalog>,
     request: Request,
     body_read_timeout: std::time::Duration,
 ) -> Response {
@@ -1236,6 +1234,7 @@ async fn create_speech_with_timeout(
     if let Err(error) = require_audio_speech(&state) {
         return error_response(&error);
     }
+    let admin_authorized = super::overlays::is_admin_authorized_request(&state, &request);
     let cache_write_policy = super::http::parse_cache_control_write_policy(request.headers());
     let owner = crate::security::CallerOwner::from_headers(
         request.headers(),
@@ -1286,19 +1285,35 @@ async fn create_speech_with_timeout(
             crate::model::contract::canonical_core_parameter(speed),
         );
     }
+    if let Err((status, message)) = super::overlays::validate_client_lab_controls(
+        admin_authorized,
+        false,
+        &client_core_parameters,
+    ) {
+        return (
+            status,
+            Json(super::protocol::Protocol::Chat.error(status, message)),
+        )
+            .into_response();
+    }
     let client_supplied_core_params =
         req.core_parameters.is_some() || (req.speed.is_some() && speed_is_core_parameter);
-    let locked_core_parameters = match state.aliases.resolve_request(
-        req.model.as_deref(),
-        client_supplied_core_params,
-        &client_core_parameters,
-        &state.response_model,
-    ) {
-        Ok((_, locked)) => locked,
-        Err(rejection) => {
-            let (status, err_body) = rejection.into_http_parts(super::protocol::Protocol::Chat);
-            return (status, Json(err_body)).into_response();
-        }
+    let (model_catalog, locked_core_parameters) = {
+        let guard = state.aliases.read().unwrap_or_else(|e| e.into_inner());
+        let locked = match guard.resolve_request_with_admin(
+            req.model.as_deref(),
+            client_supplied_core_params,
+            &client_core_parameters,
+            &state.response_model,
+            admin_authorized,
+        ) {
+            Ok((_, locked)) => locked,
+            Err(rejection) => {
+                let (status, err_body) = rejection.into_http_parts(super::protocol::Protocol::Chat);
+                return (status, Json(err_body)).into_response();
+            }
+        };
+        (guard.catalog(), locked)
     };
     let _activity_guard = super::ActivityTouchGuard(state.clone());
     match handle_speech(
@@ -1344,7 +1359,11 @@ async fn handle_speech(
     locked_core_parameters: Option<CoreParameters>,
 ) -> Result<Response> {
     let runtime = require_audio_speech(&state)?.clone();
-    if !state.aliases.is_configured()
+    if !state
+        .aliases
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_configured()
         && let Some(model) = req.model.as_deref()
         && !model_catalog.accepts(model)
     {
@@ -1601,6 +1620,9 @@ async fn handle_speech(
 
     drop(conditioned);
     drop(req.input);
+    let (overlay_digest, overlay_lease) = state
+        .overlays
+        .acquire_request_binding(runtime.config(), &core_parameters, &[])?;
     let prompt = Prompt {
         tokens,
         prediction_tokens: Vec::new(),
@@ -1632,6 +1654,12 @@ async fn handle_speech(
         prefill_only: false,
         preserve_message_anchor: false,
         defer_uneconomical_anchor: false,
+        overlay_digest,
+        overlay_lease,
+        untrusted_spans: Vec::new(),
+        observatory_probe: false,
+        observatory_flags: Default::default(),
+        tap_recorder: None,
     };
 
     let mut generation = runtime.generate(prompt)?;
@@ -2106,6 +2134,12 @@ mod tests {
             preserve_message_anchor: false,
             defer_uneconomical_anchor: false,
             cache_write_policy: Default::default(),
+            overlay_digest: Default::default(),
+            overlay_lease: None,
+            untrusted_spans: Vec::new(),
+            observatory_probe: false,
+            observatory_flags: Default::default(),
+            tap_recorder: None,
         };
 
         // Ordinary non-speech salt borrows without allocation.
@@ -3127,7 +3161,7 @@ mod tests {
                     model: runtime.clone(),
                     grammar: None,
                 },
-                capabilities,
+                capabilities: capabilities.clone(),
                 frontend,
                 images: None,
                 frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
@@ -3167,7 +3201,14 @@ mod tests {
                 admin_lock: Arc::new(tokio::sync::Mutex::new(())),
                 in_flight_wake: Mutex::new(None),
                 chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
-                aliases: Arc::new(crate::server::models::AliasBindings::default()),
+                traces: Arc::new(crate::server::traces::TraceStore::default()),
+                aliases: crate::server::models::ModelAliases::empty_for_test(
+                    runtime.config(),
+                    capabilities.clone(),
+                    &served_names,
+                ),
+                overlays: crate::server::overlays::OverlayManager::empty(),
+                observatory: crate::server::observatory::ObservatoryState::empty(),
             });
             let app = super::super::router(state.clone(), &served_names, max_body_bytes);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4202,8 +4243,9 @@ mod tests {
             err.message
         );
         let msg = err.message.to_string();
-        assert!(
+        assert_eq!(
             msg.contains("AUDIO_PCM_F32 output") && msg.contains("is not bound in ExecutionManifest"),
+            true,
             "unexpected error message: {msg}"
         );
     }
@@ -4292,7 +4334,7 @@ mod tests {
                 model: runtime.clone(),
                 grammar: None,
             },
-            capabilities,
+            capabilities: capabilities.clone(),
             frontend,
             images: None,
             frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
@@ -4332,7 +4374,14 @@ mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
-            aliases: Arc::new(crate::server::models::AliasBindings::default()),
+            traces: Arc::new(super::super::traces::TraceStore::default()),
+            aliases: super::super::models::ModelAliases::empty_for_test(
+                runtime.config(),
+                capabilities,
+                &served_names,
+            ),
+            overlays: super::super::overlays::OverlayManager::empty(),
+            observatory: super::super::observatory::ObservatoryState::empty(),
         });
         let idle_state = state.clone();
         let idle_task = tokio::spawn(async move {
@@ -4388,12 +4437,6 @@ mod tests {
         use futures_util::stream;
 
         let server = AudioTestServer::start(true, vec!["english"], false, false, 16, 4096, 4).await;
-        let catalog = Arc::new(super::super::models::ModelCatalog::new(
-            server.runtime.config(),
-            &server.state.capabilities,
-            &["tts-alias".to_owned()],
-            None,
-        ));
         let stalled_speech = Request::builder()
             .method("POST")
             .uri("/v1/audio/speech")
@@ -4404,7 +4447,6 @@ mod tests {
             .unwrap();
         let response = create_speech_with_timeout(
             server.state.clone(),
-            catalog,
             stalled_speech,
             std::time::Duration::from_millis(40),
         )
@@ -4434,5 +4476,251 @@ mod tests {
         .await;
         assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
         server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn audio_speech_rejects_public_lab_control_spoofing_and_allows_admin_loopback() {
+        use crate::execution::{BufferDescriptor, Dtype, GraphKind, InputBinding};
+        use crate::model::contract::{
+            CoreParameter, CoreParameterRange, GraphOperation, InputIndexing, ValueSource,
+        };
+
+        let (mut manifest, mut config) =
+            audio_speech_manifest_and_config(false, vec!["en"], true, false);
+        let req_slots = config.limits.request_capacity();
+        let mut cursor = (manifest.input_frame_bytes + 7) & !7;
+        let mut next_addr = manifest
+            .buffers
+            .iter()
+            .map(|b| b.address + b.nbytes)
+            .max()
+            .unwrap_or(0x3000_0000)
+            .next_multiple_of(4096);
+        for (name, buf_name, def, min, max) in [
+            ("steer_profile", "request_steer_profile", 0.0_f32, -1.0_f32, 7.0_f32),
+            ("router_profile", "request_router_profile", -1.0_f32, -1.0_f32, 7.0_f32),
+            ("span_lora_slot", "request_span_lora_slot", -1.0_f32, -1.0_f32, 3.0_f32),
+            ("span_lora_scale", "request_span_lora_scale", 0.0_f32, -4.0_f32, 4.0_f32),
+        ] {
+            config.contract.core_parameters.push(CoreParameter {
+                name: name.into(),
+                default_value: def,
+                range: Some(CoreParameterRange { min, max }),
+            });
+            for g in &mut config.contract.graphs {
+                if matches!(
+                    g.kind,
+                    GraphOperation::Prefill
+                        | GraphOperation::TerminalPrefill
+                        | GraphOperation::ScoredPrefill
+                        | GraphOperation::Decode
+                        | GraphOperation::Resume
+                        | GraphOperation::Mixed
+                ) {
+                    let mut b = crate::model::testing::binding(
+                        buf_name,
+                        ValueSource::CoreParameter,
+                        InputIndexing::RequestRow,
+                        0,
+                        0,
+                    );
+                    b.parameter = name.into();
+                    g.inputs.push(b);
+                }
+            }
+            let nbytes = req_slots * 4;
+            manifest.buffers.push(BufferDescriptor {
+                name: buf_name.into(),
+                dtype: Dtype::Float32,
+                shape: vec![req_slots],
+                strides: vec![1],
+                nbytes,
+                address: next_addr,
+            });
+            next_addr = (next_addr + nbytes).next_multiple_of(256);
+            let host_offset = cursor;
+            cursor = (cursor + nbytes).next_multiple_of(8);
+            for g in &mut manifest.graphs {
+                if matches!(
+                    g.kind,
+                    GraphKind::Prefill
+                        | GraphKind::TerminalPrefill
+                        | GraphKind::ScoredPrefill
+                        | GraphKind::Decode
+                        | GraphKind::Resume
+                        | GraphKind::Mixed
+                ) {
+                    g.input_bindings.push(InputBinding {
+                        buffer_name: buf_name.into(),
+                        host_offset,
+                        nbytes,
+                    });
+                }
+            }
+        }
+        manifest.input_frame_bytes = cursor;
+        let srv = AudioTestServer::start_with_config(manifest, config, 64, 1024 * 1024, 4).await;
+
+        // Mount a public listener (`AdminListenerEnabled(false)`) and an admin loopback listener
+        // (`AdminListenerEnabled(true)`) over the same AudioTestServer state.
+        let pub_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pub_addr = pub_tcp.local_addr().unwrap();
+        let pub_listener = super::super::listener::HttpListener::new(pub_tcp);
+        let pub_app = super::super::router(srv.state.clone(), &[], 1024 * 1024)
+            .layer(axum::Extension(super::super::AdminListenerEnabled(false)))
+            .into_make_service_with_connect_info::<super::super::listener::PeerAddr>();
+        let pub_task = tokio::spawn(async move {
+            let _ = axum::serve(pub_listener, pub_app).await;
+        });
+
+        let adm_state = Arc::new(HttpState {
+            first_response: Arc::clone(&srv.state.first_response),
+            log_to_stderr: false,
+            runtime: srv.state.runtime.clone(),
+            capabilities: Arc::clone(&srv.state.capabilities),
+            frontend: Arc::clone(&srv.state.frontend),
+            images: None,
+            frontend_slots: Arc::clone(&srv.state.frontend_slots),
+            ingress_slots: Arc::clone(&srv.state.ingress_slots),
+            control_slots: Arc::clone(&srv.state.control_slots),
+            telemetry_slots: Arc::clone(&srv.state.telemetry_slots),
+            websockets: Arc::clone(&srv.state.websockets),
+            max_body_bytes: srv.state.max_body_bytes,
+            frontend_capacity: srv.state.frontend_capacity,
+            ingress_capacity: srv.state.ingress_capacity,
+            run: srv.state.run,
+            ids: AtomicU64::new(1),
+            api_key: Some("audio-serving-key".to_owned()),
+            allowed_origins: Vec::new(),
+            admin_api_key: Some("audio-admin-key".to_owned()),
+            allow_unauthenticated_admin: false,
+            owner_header: None,
+            enable_grpc_continuations: false,
+            videos: None,
+            voice_store: srv.state.voice_store.clone(),
+            responses: Arc::clone(&srv.state.responses),
+            continuations: Arc::clone(&srv.state.continuations),
+            served_names: srv.state.served_names.clone(),
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model: srv.state.response_model.clone(),
+            started: srv.state.started,
+            generated: Mutex::new(std::collections::VecDeque::new()),
+            accepting: Mutex::new(true),
+            sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: AtomicU64::new(0),
+            shutdown_tx: tokio::sync::watch::channel(false).0,
+            admin_lock: Arc::clone(&srv.state.admin_lock),
+            in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            traces: Arc::clone(&srv.state.traces),
+            aliases: Arc::clone(&srv.state.aliases),
+            overlays: Arc::clone(&srv.state.overlays),
+            observatory: Arc::clone(&srv.state.observatory),
+        });
+        let adm_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let adm_addr = adm_tcp.local_addr().unwrap();
+        let adm_listener = super::super::listener::HttpListener::new(adm_tcp);
+        let adm_app = super::super::router(adm_state, &[], 1024 * 1024)
+            .layer(axum::Extension(super::super::AdminListenerEnabled(true)))
+            .into_make_service_with_connect_info::<super::super::listener::PeerAddr>();
+        let adm_task = tokio::spawn(async move {
+            let _ = axum::serve(adm_listener, adm_app).await;
+        });
+
+        for spoof_cp in [
+            json!({"steer_profile": 1.0}),
+            json!({"router_profile": 0.0}),
+            json!({"span_lora_slot": 0.0, "span_lora_scale": 1.0}),
+        ] {
+            let body = serde_json::to_vec(&json!({
+                "model": "tts-alias",
+                "input": "hello",
+                "response_format": "pcm",
+                "core_parameters": spoof_cp,
+            }))
+            .unwrap();
+            let (st, _, resp) = http_call(
+                pub_addr,
+                "POST",
+                "/v1/audio/speech",
+                &[("Content-Type", "application/json")],
+                &body,
+            )
+            .await;
+            assert_eq!(
+                st,
+                403,
+                "public /v1/audio/speech must reject lab control spoofing: {}",
+                String::from_utf8_lossy(&resp)
+            );
+        }
+
+        // Clean public speech request without privileged lab params succeeds with 200.
+        let clean = serde_json::to_vec(&json!({
+            "model": "tts-alias",
+            "input": "hello clean",
+            "response_format": "pcm",
+        }))
+        .unwrap();
+        let (st, _, _) = http_call(
+            pub_addr,
+            "POST",
+            "/v1/audio/speech",
+            &[("Content-Type", "application/json")],
+            &clean,
+        )
+        .await;
+        assert_eq!(st, 200);
+
+        // Regular serving key on loopback admin listener MUST still be rejected with 403.
+        let admin_body = serde_json::to_vec(&json!({
+            "model": "tts-alias",
+            "input": "hello admin",
+            "response_format": "pcm",
+            "core_parameters": {"steer_profile": 0.0},
+        }))
+        .unwrap();
+        let (st_serving, _, _) = http_call(
+            adm_addr,
+            "POST",
+            "/v1/audio/speech",
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", "Bearer audio-serving-key"),
+            ],
+            &admin_body,
+        )
+        .await;
+        assert_eq!(st_serving, 403, "serving key on loopback must not escalate to admin");
+
+        // Loopback admin listener with dedicated admin key accepts privileged lab core_parameters.
+        let (st, _, resp) = http_call(
+            adm_addr,
+            "POST",
+            "/v1/audio/speech",
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", "Bearer audio-admin-key"),
+            ],
+            &admin_body,
+        )
+        .await;
+        assert_eq!(
+            st,
+            200,
+            "loopback admin /v1/audio/speech must accept lab core_parameters: {}",
+            String::from_utf8_lossy(&resp)
+        );
+
+        pub_task.abort();
+        adm_task.abort();
+        let _ = pub_task.await;
+        let _ = adm_task.await;
+        srv.shutdown();
     }
 }

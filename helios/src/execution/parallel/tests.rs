@@ -489,7 +489,8 @@ fn prepare_continuations_reject_identity_changes_wrong_tags_and_frame_overflow()
         (PREPARE, packet(7, 0, 1, 8), "identity differs"),
         (PREPARE, packet(7, 0, 2, 8), "identity differs"),
         (PREPARE, packet(7, 0, 3, 8), "identity differs"),
-        (PREPARE, packet(7, 0, 4, 8), "invalid step barrier flags"),
+        (PREPARE, packet(7, 0, 8, 8), "invalid step barrier flags"),
+        (PREPARE_MORE, packet(7, 0, 4, 8), "only valid on terminal PREPARE"),
         (COMMIT, vec![], "expected rank prepare"),
         (PREPARE, packet(7, 0, 0, 32), "input-frame extent"),
     ] {
@@ -772,6 +773,7 @@ fn two_frame_window_retains_preparing_and_unconsumed_completions() {
     let frame = |sequence| Pending {
         fence: Fence(sequence), graph: 0, requires_empty_queue: false, blocks_following: false,
         grammar_dma_rows: 0, grammar_masks_sent: true, uploads: Vec::new(),
+        sideband: StepSideband::default(),
         dispatched: Instant::now(), committed: false, queued: sequence > 1,
         ready: vec![false; 3], completions: (0..4).map(|_| None).collect(),
         peer_output_digests: vec![Vec::new(); 3],
@@ -4650,6 +4652,273 @@ mod coordinator_tests {
             let err = ch.receive(reply_tag).unwrap_err().to_string();
             assert!(err.contains("RoCE collectives are paused"), "tag {bad_tag}: {err}");
             assert!(!handle.join().unwrap().drained);
+        }
+    }
+
+    #[test]
+    fn engram_overlay_and_step_sideband_roundtrip_over_rank_stream_ipc() {
+        use crate::engram::{
+            Binding as EngramBinding, EngramOverlayState, EngramRowKey, Index as EngramIndex,
+            Plane, Planes, Shared, Table as EngramTable,
+        };
+        use crate::execution::{OwnedUpload, StepSideband};
+        use std::collections::HashMap;
+
+        // Track sideband persistent uploads arriving on each rank's engine.
+        struct SidebandSpyEngine {
+            inner: FakeParallelEngine,
+            sideband_uploads_seen: Arc<Mutex<Vec<Vec<OwnedUpload>>>>,
+        }
+        impl ParallelRankEngine for SidebandSpyEngine {
+            fn manifest(&self) -> &ExecutionManifest {
+                self.inner.manifest()
+            }
+            fn outstanding(&self) -> usize {
+                self.inner.outstanding()
+            }
+            fn park(&self) -> bool {
+                self.inner.park()
+            }
+            fn can_submit(&self, grammar: bool) -> bool {
+                self.inner.can_submit(grammar)
+            }
+            fn can_submit_step(&self, g: usize, req_empty: bool, blocks: bool) -> bool {
+                self.inner.can_submit_step(g, req_empty, blocks)
+            }
+            fn next_fence(&self) -> Result<Fence> {
+                self.inner.next_fence()
+            }
+            fn validate_submission_step(
+                &mut self,
+                g: usize,
+                u: &[Upload<'_>],
+                req_empty: bool,
+                blocks: bool,
+            ) -> Result<Option<Fence>> {
+                self.inner
+                    .validate_submission_step(g, u, req_empty, blocks)
+            }
+            fn submit_step(
+                &mut self,
+                g: usize,
+                u: &[Upload<'_>],
+                req_empty: bool,
+                blocks: bool,
+            ) -> Result<Option<Fence>> {
+                self.inner.submit_step(g, u, req_empty, blocks)
+            }
+            fn submit_step_with_sideband(
+                &mut self,
+                g: usize,
+                u: &[Upload<'_>],
+                req_empty: bool,
+                blocks: bool,
+                persistent_uploads: &[OwnedUpload],
+            ) -> Result<Option<Fence>> {
+                self.sideband_uploads_seen
+                    .lock()
+                    .unwrap()
+                    .push(persistent_uploads.to_vec());
+                self.inner.submit_step(g, u, req_empty, blocks)
+            }
+            fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+                self.inner.poll()
+            }
+            fn close(&mut self) -> Shutdown {
+                self.inner.close()
+            }
+            fn abandon(&mut self, error: Error) -> Shutdown {
+                self.inner.abandon(error)
+            }
+        }
+
+        let make_engram_shared = |rank: usize| -> Arc<Shared> {
+            let table = EngramTable {
+                layer: 1,
+                heads: 6,
+                per_rank: true,
+                partition: Some(rank),
+                overlay_layout: None,
+                planes: Planes::two(Plane::single(0, 0, 1024, 32), Plane::single(0, 0, 32, 1)),
+                hashes: "engram_1_hashes".into(),
+                weights: "engram_1_weights".into(),
+                scales: Some("engram_1_scales".into()),
+                request: None,
+                prefetch: None,
+                event: "engram_1_ready".into(),
+            };
+            Shared::layout_fixture(EngramIndex { tables: vec![table] }, 1)
+        };
+
+        // 4-rank multi-host RankPeers::Processes topology (1 coordinator + 3 follower peers: 2 Unix + 1 TCP).
+        let base_manifest = crate::execution::tests::manifest();
+        let release = Arc::new(AtomicU64::new(0));
+
+        let mut local_manifest = base_manifest.clone();
+        let local_engram = make_engram_shared(0);
+        local_manifest.engram = Some(EngramBinding {
+            shared: Arc::clone(&local_engram),
+            rank: 0,
+            events: Vec::new(),
+        });
+        let (local_fake, _) = FakeParallelEngine::new(local_manifest, Arc::clone(&release));
+        let local_sb = Arc::new(Mutex::new(Vec::new()));
+        let local_engine = SidebandSpyEngine {
+            inner: local_fake,
+            sideband_uploads_seen: Arc::clone(&local_sb),
+        };
+
+        let mut peer_streams = Vec::new();
+        let mut peer_handles = Vec::new();
+        let mut peer_engrams = Vec::new();
+        let mut peer_sbs = Vec::new();
+        for rank in 1..=3 {
+            let (c, p) = if rank == 3 {
+                crate::execution::rank_stream::test_tcp_pair().unwrap()
+            } else {
+                crate::execution::rank_stream::test_pair().unwrap()
+            };
+            let mut peer_manifest = base_manifest.clone();
+            let peer_engram = make_engram_shared(rank);
+            peer_manifest.engram = Some(EngramBinding {
+                shared: Arc::clone(&peer_engram),
+                rank,
+                events: Vec::new(),
+            });
+            let (peer_fake, _) = FakeParallelEngine::new(peer_manifest, Arc::clone(&release));
+            let sb = Arc::new(Mutex::new(Vec::new()));
+            let peer_engine = SidebandSpyEngine {
+                inner: peer_fake,
+                sideband_uploads_seen: Arc::clone(&sb),
+            };
+            let h = spawn_peer(
+                peer_engine,
+                p,
+                Arc::new(WatchdogState::new()),
+                Duration::from_secs(5),
+            );
+            peer_streams.push(c);
+            peer_handles.push(h);
+            peer_engrams.push(peer_engram);
+            peer_sbs.push(sb);
+        }
+
+        let mut coord = test_coordinator(local_engine, peer_streams);
+
+        // 1. Broadcast SET_ENGRAM_OVERLAY with deltas across ALL 24 global heads -> all 3 follower peers receive it!
+        let mut deltas = HashMap::new();
+        for gh in 0..24u16 {
+            deltas.insert(
+                EngramRowKey {
+                    layer_idx: 1,
+                    head_idx: gh,
+                    row_index: 100 + gh as u64,
+                },
+                vec![(gh + 1) as f32 * 0.125; 32],
+            );
+        }
+        let overlay = Arc::new(EngramOverlayState::new(
+            deltas,
+            0.5,
+            HashMap::from([(
+                EngramRowKey {
+                    layer_idx: 1,
+                    head_idx: 23,
+                    row_index: 123,
+                },
+                0.0,
+            )]),
+            Some(vec![-0.25_f32; 32]),
+            HashMap::new(),
+            [0x5A; 32],
+        ));
+        coord.set_engram_overlay(Some(overlay.as_ref())).unwrap();
+        for (idx, peer_eng) in peer_engrams.iter().enumerate() {
+            let installed = peer_eng
+                .overlay()
+                .load_if_active()
+                .unwrap_or_else(|| panic!("peer {} missing EngramOverlayState", idx + 1));
+            assert_eq!(installed.digest, overlay.digest);
+            assert_eq!(installed.deltas.len(), 24);
+            assert_eq!(installed.untrusted_scale, 0.5);
+            assert_eq!(installed.untrusted_dampen.len(), 1);
+            assert_eq!(installed.untrusted_marker, overlay.untrusted_marker);
+        }
+
+        // 2. Submit step with piggybacked StepSideband (engram_step_mask + persistent_uploads) while held in flight.
+        let step_mask = vec![false, true, false, true, true, false, false, false, true];
+        let sideband = StepSideband {
+            persistent_uploads: vec![OwnedUpload {
+                buffer: "tokens".to_owned(),
+                offset: 0,
+                bytes: 42_i64.to_le_bytes().to_vec(),
+            }],
+            engram_step_mask: step_mask.clone(),
+        };
+        let fence = coord
+            .submit_step_with_sideband(0, &[], false, false, sideband)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fence, Fence(1));
+
+        // Drive coordinator poll until COMMIT launches on local + peers (frame stays held because release == 0).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while coord.local.outstanding() == 0 {
+            assert!(coord.poll().unwrap().is_none());
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Wait for all 3 peers to have registered the step snapshot + sideband upload before releasing Fence(1)!
+        while peer_sbs.iter().any(|sb| sb.lock().unwrap().is_empty()) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for (idx, peer_eng) in peer_engrams.iter().enumerate() {
+            let (snap, got_mask) = peer_eng
+                .overlay()
+                .load_for_step(fence.0)
+                .unwrap_or_else(|| panic!("peer {} missing step snapshot for fence 1", idx + 1));
+            assert_eq!(snap.digest, overlay.digest);
+            assert_eq!(got_mask.as_deref(), Some(step_mask.as_slice()));
+            let seen = peer_sbs[idx].lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].len(), 1);
+            assert_eq!(seen[0][0].buffer, "tokens");
+            assert_eq!(seen[0][0].bytes, 42_i64.to_le_bytes());
+        }
+        assert_eq!(local_sb.lock().unwrap().len(), 1);
+
+        // Release Fence(1) -> completion propagates AND clears every follower peer's step snapshot!
+        release.store(1, Ordering::Release);
+        let done = poll_until(&mut coord, Duration::from_secs(5)).unwrap();
+        assert_eq!(done.fence, Fence(1));
+        for (idx, peer_eng) in peer_engrams.iter().enumerate() {
+            // Once Fence(1)'s step snapshot is evicted, load_for_step(1) falls back to live
+            // overlay with `step_mask == None` (the pinned per-step mask is gone!).
+            let (_, post_mask) = peer_eng
+                .overlay()
+                .load_for_step(fence.0)
+                .expect("live overlay still active until cleared");
+            assert!(
+                post_mask.is_none(),
+                "peer {} failed to clear step snapshot mask after completion",
+                idx + 1
+            );
+        }
+
+        // 3. Broadcast ClearEngramOverlay -> every follower peer returns to 0-ULP idle!
+        coord.set_engram_overlay(None).unwrap();
+        for (idx, peer_eng) in peer_engrams.iter().enumerate() {
+            assert!(
+                !peer_eng.overlay().is_active() && peer_eng.overlay().load_for_step(fence.0).is_none(),
+                "peer {} still active after ClearEngramOverlay",
+                idx + 1
+            );
+        }
+
+        assert!(coord.close().drained);
+        for h in peer_handles {
+            assert!(h.join().unwrap().drained);
         }
     }
 }

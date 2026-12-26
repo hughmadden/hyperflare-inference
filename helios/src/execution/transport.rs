@@ -24,6 +24,125 @@ enum TuningPhase {
     Wake,
 }
 
+/// Maximum pinned host staging chunk allocated for between-frame persistent buffer transfers.
+const RUNTIME_BUFFER_TRANSFER_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+
+pub(crate) struct ValidatedRuntimeBufferUpload<'a> {
+    pub(crate) device_address: usize,
+    pub(crate) bytes: &'a [u8],
+}
+
+/// Validate persistent runtime buffer uploads against `manifest.buffers` before any device copy.
+pub(crate) fn validate_runtime_buffer_uploads<'a>(
+    manifest: &ExecutionManifest,
+    uploads: &[Upload<'a>],
+) -> Result<Vec<ValidatedRuntimeBufferUpload<'a>>> {
+    let mut validated = Vec::with_capacity(uploads.len());
+    for upload in uploads {
+        let descriptor = manifest.buffer(upload.buffer).map_err(|_| {
+            Error::admission(
+                crate::AdmissionError::Invalid,
+                format!("runtime buffer upload references unknown buffer {:?}", upload.buffer),
+            )
+        })?;
+        let align = descriptor.dtype.size();
+        if !upload.offset.is_multiple_of(align) || !upload.bytes.len().is_multiple_of(align) {
+            return Err(Error::admission(
+                crate::AdmissionError::Invalid,
+                format!(
+                    "runtime buffer upload to {:?} (offset={}, nbytes={}) is not aligned to dtype size {align}",
+                    upload.buffer,
+                    upload.offset,
+                    upload.bytes.len(),
+                ),
+            ));
+        }
+        let end = upload.offset.checked_add(upload.bytes.len()).ok_or_else(|| {
+            Error::admission(
+                crate::AdmissionError::Invalid,
+                format!("runtime buffer upload offset overflow for {:?}", upload.buffer),
+            )
+        })?;
+        if end > descriptor.nbytes {
+            return Err(Error::admission(
+                crate::AdmissionError::Invalid,
+                format!(
+                    "runtime buffer upload to {:?} range {}..{} exceeds buffer size {}",
+                    upload.buffer, upload.offset, end, descriptor.nbytes,
+                ),
+            ));
+        }
+        if !upload.bytes.is_empty() && descriptor.address == 0 {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                format!("runtime buffer {:?} has null device address", upload.buffer),
+            ));
+        }
+        let device_address = descriptor.address.checked_add(upload.offset).ok_or_else(|| {
+            Error::execution(
+                ExecutionError::Manifest,
+                format!("runtime buffer {:?} device address overflow", upload.buffer),
+            )
+        })?;
+        validated.push(ValidatedRuntimeBufferUpload {
+            device_address,
+            bytes: upload.bytes,
+        });
+    }
+    Ok(validated)
+}
+
+/// Validate a persistent runtime buffer read against `manifest.buffers` before any device copy.
+pub(crate) fn validate_runtime_buffer_read(
+    manifest: &ExecutionManifest,
+    buffer: &str,
+    offset: usize,
+    nbytes: usize,
+) -> Result<usize> {
+    let descriptor = manifest.buffer(buffer).map_err(|_| {
+        Error::admission(
+            crate::AdmissionError::Invalid,
+            format!("runtime buffer read references unknown buffer {buffer:?}"),
+        )
+    })?;
+    let align = descriptor.dtype.size();
+    if !offset.is_multiple_of(align) || !nbytes.is_multiple_of(align) {
+        return Err(Error::admission(
+            crate::AdmissionError::Invalid,
+            format!(
+                "runtime buffer read of {buffer:?} (offset={offset}, nbytes={nbytes}) is not aligned to dtype size {align}"
+            ),
+        ));
+    }
+    let end = offset.checked_add(nbytes).ok_or_else(|| {
+        Error::admission(
+            crate::AdmissionError::Invalid,
+            format!("runtime buffer read offset overflow for {buffer:?}"),
+        )
+    })?;
+    if end > descriptor.nbytes {
+        return Err(Error::admission(
+            crate::AdmissionError::Invalid,
+            format!(
+                "runtime buffer read of {buffer:?} range {offset}..{end} exceeds buffer size {}",
+                descriptor.nbytes
+            ),
+        ));
+    }
+    if nbytes > 0 && descriptor.address == 0 {
+        return Err(Error::execution(
+            ExecutionError::Manifest,
+            format!("runtime buffer {buffer:?} has null device address"),
+        ));
+    }
+    descriptor.address.checked_add(offset).ok_or_else(|| {
+        Error::execution(
+            ExecutionError::Manifest,
+            format!("runtime buffer {buffer:?} device address overflow"),
+        )
+    })
+}
+
 use crate::{
     Error, ExecutionError, Failure, Result, Shutdown,
     cache::Fence,
@@ -1286,6 +1405,10 @@ struct Pending {
     dispatched: Instant,
     queued: bool,
     readback_state: ReadbackState,
+    /// Retains pinned host bytes for stream-ordered persistent sideband uploads
+    /// (`obs_untrusted_*`) until `frame.transferred` completes.
+    #[allow(dead_code)]
+    sideband_staging: Option<PinnedHost>,
 }
 
 struct Frame {
@@ -2540,6 +2663,23 @@ impl GraphExecutor {
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
+        self.validate_submission_step_with_sideband(
+            graph,
+            uploads,
+            requires_empty_queue,
+            blocks_following,
+            &[],
+        )
+    }
+
+    pub(super) fn validate_submission_step_with_sideband(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+        persistent_uploads: &[super::OwnedUpload],
+    ) -> Result<Option<Fence>> {
         let fence = self.next_fence()?;
         if let Err(error) = self.manifest.check_async_transfers() {
             self.poison = Some(error.clone());
@@ -2552,6 +2692,17 @@ impl GraphExecutor {
             uploads,
             &mut self.resolved_uploads,
         )?;
+        if !persistent_uploads.is_empty() {
+            let borrowed: Vec<Upload<'_>> = persistent_uploads
+                .iter()
+                .map(|u| Upload {
+                    buffer: &u.buffer,
+                    offset: u.offset,
+                    bytes: &u.bytes,
+                })
+                .collect();
+            validate_runtime_buffer_uploads(&self.manifest, &borrowed)?;
+        }
         let (must_be_empty, _) =
             self.submission_step_constraints(graph, requires_empty_queue, blocks_following)?;
         if !self.can_submit(must_be_empty) {
@@ -2621,6 +2772,25 @@ impl GraphExecutor {
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
+        self.submit_step_with_sideband(
+            graph_index,
+            uploads,
+            requires_empty_queue,
+            blocks_following,
+            &[],
+        )
+    }
+
+    /// Submit a graph with optional stream-ordered persistent buffer uploads enqueued on
+    /// `resources.model` immediately before the graph launches (zero pipeline drain).
+    pub(crate) fn submit_step_with_sideband(
+        &mut self,
+        graph_index: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+        persistent_uploads: &[super::OwnedUpload],
+    ) -> Result<Option<Fence>> {
         if let Some(error) = &self.poison {
             return Err(ExecutionError::Poisoned(Failure::caused_by(
                 format!("executor failed: {error}"),
@@ -2652,6 +2822,19 @@ impl GraphExecutor {
             uploads,
             &mut self.resolved_uploads,
         )?;
+        let sideband_borrowed: Vec<Upload<'_>> = persistent_uploads
+            .iter()
+            .map(|u| Upload {
+                buffer: &u.buffer,
+                offset: u.offset,
+                bytes: &u.bytes,
+            })
+            .collect();
+        let validated_sideband = if sideband_borrowed.is_empty() {
+            Vec::new()
+        } else {
+            validate_runtime_buffer_uploads(&self.manifest, &sideband_borrowed)?
+        };
         if (resources.frames.iter().any(|frame| frame.pending.is_some()) && must_be_empty)
             || resources
                 .frames
@@ -2681,6 +2864,27 @@ impl GraphExecutor {
                 gd.validate(self.next_sequence)?;
             }
         }
+        let sideband_total_bytes: usize = validated_sideband
+            .iter()
+            .fold(0usize, |acc, item| acc.saturating_add(item.bytes.len()));
+        let mut sideband_copies: Vec<(usize, usize, usize)> =
+            Vec::with_capacity(validated_sideband.len());
+        let sideband_staging = if sideband_total_bytes > 0 {
+            let mut staging = resources.model.host_buffer(sideband_total_bytes)?;
+            let mut cursor = 0usize;
+            for item in &validated_sideband {
+                if item.bytes.is_empty() {
+                    continue;
+                }
+                staging.bytes_mut()[cursor..cursor + item.bytes.len()]
+                    .copy_from_slice(item.bytes);
+                sideband_copies.push((item.device_address, cursor, item.bytes.len()));
+                cursor += item.bytes.len();
+            }
+            Some(staging)
+        } else {
+            None
+        };
         let fence = Fence(self.next_sequence);
         let queued = resources.frames.iter().any(|frame| frame.pending.is_some());
         let frame = &mut resources.frames[index];
@@ -2717,12 +2921,26 @@ impl GraphExecutor {
             dispatched,
             queued,
             readback_state,
+            sideband_staging,
         });
         self.next_sequence += 1;
         let defer_readback = self.defer_readback;
         let mut operation = || -> Result<()> {
             // SAFETY: Upload validation bounds each range. The pinned frame stays
             // immutable until completion, including when enqueue fails partway.
+            if let Some(staging) = frame.pending.as_ref().and_then(|p| p.sideband_staging.as_ref())
+            {
+                for &(device_address, host_offset, nbytes) in &sideband_copies {
+                    // SAFETY: `validate_runtime_buffer_uploads` verified every target device
+                    // range against `manifest.buffers`, and `staging` is retained inside
+                    // `frame.pending` until `frame.transferred` completes.
+                    unsafe {
+                        resources
+                            .model
+                            .upload(device_address, staging, host_offset, nbytes)?;
+                    }
+                }
+            }
             let compute = if queued { resources.queued_copy.as_ref() } else { None };
             if let Some(copy_kernel) = compute {
                 // Leave the copy engine available for expert fetches by the preceding graph.
@@ -3213,6 +3431,181 @@ impl GraphExecutor {
         )
     }
 
+    /// Upload validated byte slices into named persistent device buffers while the executor is idle.
+    ///
+    /// All buffer names, bounds, and dtype alignments are validated before any CUDA transfer
+    /// begins. Transfers stream through a bounded pinned staging buffer on the copy stream and
+    /// synchronize before returning so subsequent captured-graph launches observe updated data.
+    pub fn upload_buffers(&mut self, uploads: &[Upload<'_>]) -> Result<()> {
+        if let Some(error) = &self.poison {
+            return Err(ExecutionError::Poisoned(Failure::caused_by(
+                format!("executor failed: {error}"),
+                error.clone(),
+            ))
+            .into());
+        }
+        if !self.startup_ready {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "startup tuning has not completed",
+            ));
+        }
+        if self.outstanding() != 0 || self.migration_in_flight() {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "cannot upload persistent buffers while execution frames or KV migrations are outstanding",
+            ));
+        }
+        if self.manifest.persistent_workers.iter().any(|worker| {
+            worker.snapshot().is_none_or(|snap| {
+                !matches!(
+                    snap.state,
+                    super::WorkerState::Idle | super::WorkerState::Stopped
+                )
+            })
+        }) {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "cannot upload persistent buffers while persistent worker is active",
+            ));
+        }
+        let validated = validate_runtime_buffer_uploads(&self.manifest, uploads)?;
+        if self.resources.is_none() {
+            return Err(Error::execution(ExecutionError::Closed, "executor is closed"));
+        }
+        let total_bytes: usize = validated
+            .iter()
+            .fold(0usize, |acc, item| acc.saturating_add(item.bytes.len()));
+        if total_bytes == 0 {
+            return Ok(());
+        }
+        self.synchronize_idle()?;
+        let resources = self
+            .resources
+            .as_ref()
+            .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
+        let staging_bytes = total_bytes.min(RUNTIME_BUFFER_TRANSFER_CHUNK_BYTES);
+        let mut staging = resources.copy.host_buffer(staging_bytes)?;
+        let transfer = (|| -> Result<()> {
+            let mut staged_len = 0usize;
+            let mut pending_copies: Vec<(usize, usize, usize)> = Vec::new();
+            let flush = |staging: &PinnedHost,
+                         pending_copies: &mut Vec<(usize, usize, usize)>,
+                         staged_len: &mut usize|
+             -> Result<()> {
+                if pending_copies.is_empty() {
+                    return Ok(());
+                }
+                for &(device_address, host_offset, nbytes) in pending_copies.iter() {
+                    // SAFETY: `validate_runtime_buffer_uploads` verified every device range
+                    // against `manifest.buffers`, and `staging` remains live and immutable until
+                    // `resources.copy.synchronize()` finishes below.
+                    unsafe {
+                        resources
+                            .copy
+                            .upload(device_address, staging, host_offset, nbytes)?;
+                    }
+                }
+                resources.copy.synchronize()?;
+                pending_copies.clear();
+                *staged_len = 0;
+                Ok(())
+            };
+            for item in &validated {
+                let mut pos = 0usize;
+                while pos < item.bytes.len() {
+                    if staged_len == staging_bytes {
+                        flush(&staging, &mut pending_copies, &mut staged_len)?;
+                    }
+                    let take = (item.bytes.len() - pos).min(staging_bytes - staged_len);
+                    staging.bytes_mut()[staged_len..staged_len + take]
+                        .copy_from_slice(&item.bytes[pos..pos + take]);
+                    pending_copies.push((item.device_address + pos, staged_len, take));
+                    staged_len += take;
+                    pos += take;
+                }
+            }
+            flush(&staging, &mut pending_copies, &mut staged_len)
+        })();
+        if let Err(error) = transfer {
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Download a validated byte range from a named persistent device buffer while idle.
+    pub fn read_buffer(&mut self, buffer: &str, offset: usize, nbytes: usize) -> Result<Vec<u8>> {
+        if let Some(error) = &self.poison {
+            return Err(ExecutionError::Poisoned(Failure::caused_by(
+                format!("executor failed: {error}"),
+                error.clone(),
+            ))
+            .into());
+        }
+        if !self.startup_ready {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "startup tuning has not completed",
+            ));
+        }
+        if self.outstanding() != 0 || self.migration_in_flight() {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "cannot read persistent buffers while execution frames or KV migrations are outstanding",
+            ));
+        }
+        if self.manifest.persistent_workers.iter().any(|worker| {
+            worker.snapshot().is_none_or(|snap| {
+                !matches!(
+                    snap.state,
+                    super::WorkerState::Idle | super::WorkerState::Stopped
+                )
+            })
+        }) {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "cannot read persistent buffers while persistent worker is active",
+            ));
+        }
+        let device_address = validate_runtime_buffer_read(&self.manifest, buffer, offset, nbytes)?;
+        if self.resources.is_none() {
+            return Err(Error::execution(ExecutionError::Closed, "executor is closed"));
+        }
+        if nbytes == 0 {
+            return Ok(Vec::new());
+        }
+        self.synchronize_idle()?;
+        let resources = self
+            .resources
+            .as_ref()
+            .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
+        let staging_bytes = nbytes.min(RUNTIME_BUFFER_TRANSFER_CHUNK_BYTES);
+        let staging = resources.copy.host_buffer(staging_bytes)?;
+        let mut out = vec![0u8; nbytes];
+        let transfer = (|| -> Result<()> {
+            let mut pos = 0usize;
+            while pos < nbytes {
+                let take = (nbytes - pos).min(staging_bytes);
+                // SAFETY: `validate_runtime_buffer_read` verified `device_address..+nbytes`
+                // against `manifest.buffers`, and `staging` is pinned and synchronized before read.
+                unsafe {
+                    resources
+                        .copy
+                        .download_raw(staging.address(), device_address + pos, take)?;
+                }
+                resources.copy.synchronize()?;
+                out[pos..pos + take].copy_from_slice(&staging.bytes()[..take]);
+                pos += take;
+            }
+            Ok(())
+        })();
+        if let Err(error) = transfer {
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
+        Ok(out)
+    }
     /// True when the rank's collective transport requests a between-frame sequence rollover.
     pub(crate) fn needs_collective_rollover(&self) -> bool {
         self.manifest
@@ -4493,6 +4886,7 @@ mod confidence_tests {
             fence: Fence(2), graph_index: 0, blocks_following: false,
             dispatched: Instant::now(), queued: true,
             readback_state: ReadbackState::WaitingTransferred,
+            sideband_staging: None,
         };
         let predictive = ParkMode::Predictive {
             #[cfg(target_arch = "aarch64")]
@@ -5948,5 +6342,111 @@ mod confidence_tests {
             }
             driver.check("cuCtxDestroy_v2", (driver.context_destroy)(context));
         }
+    }
+
+    #[test]
+    fn runtime_buffer_upload_and_read_validation_enforces_bounds_and_alignment() {
+        let mut manifest = super::super::tests::manifest();
+        manifest.buffers.push(super::super::BufferDescriptor {
+            name: "lora_active_mask".into(),
+            address: 0x1000,
+            nbytes: 32,
+            dtype: Dtype::Int32,
+            shape: vec![1, 1, 8],
+            strides: vec![8, 8, 1],
+        });
+        manifest.buffers.push(super::super::BufferDescriptor {
+            name: "lora_null".into(),
+            address: 0,
+            nbytes: 16,
+            dtype: Dtype::Bfloat16,
+            shape: vec![8],
+            strides: vec![1],
+        });
+
+        let ok_bytes = [0u8; 8];
+        let validated = validate_runtime_buffer_uploads(
+            &manifest,
+            &[Upload {
+                buffer: "lora_active_mask",
+                offset: 4,
+                bytes: &ok_bytes,
+            }],
+        )
+        .unwrap();
+        assert_eq!(validated.len(), 1);
+        assert_eq!(validated[0].device_address, 0x1004);
+        assert_eq!(validated[0].bytes.len(), 8);
+
+        // Unknown buffer rejected.
+        assert!(
+            validate_runtime_buffer_uploads(
+                &manifest,
+                &[Upload {
+                    buffer: "no_such_buffer",
+                    offset: 0,
+                    bytes: &ok_bytes,
+                }],
+            )
+            .is_err()
+        );
+        // Misaligned offset and misaligned length rejected.
+        assert!(
+            validate_runtime_buffer_uploads(
+                &manifest,
+                &[Upload {
+                    buffer: "lora_active_mask",
+                    offset: 2,
+                    bytes: &ok_bytes,
+                }],
+            )
+            .is_err()
+        );
+        assert!(
+            validate_runtime_buffer_uploads(
+                &manifest,
+                &[Upload {
+                    buffer: "lora_active_mask",
+                    offset: 0,
+                    bytes: &[0u8; 6],
+                }],
+            )
+            .is_err()
+        );
+        // Out-of-bounds range rejected.
+        assert!(
+            validate_runtime_buffer_uploads(
+                &manifest,
+                &[Upload {
+                    buffer: "lora_active_mask",
+                    offset: 28,
+                    bytes: &ok_bytes,
+                }],
+            )
+            .is_err()
+        );
+        // Null device address rejected for non-empty upload.
+        assert!(
+            validate_runtime_buffer_uploads(
+                &manifest,
+                &[Upload {
+                    buffer: "lora_null",
+                    offset: 0,
+                    bytes: &[0u8; 4],
+                }],
+            )
+            .is_err()
+        );
+
+        // Read validation checks exact address, alignment, bounds, and null pointer.
+        assert_eq!(
+            validate_runtime_buffer_read(&manifest, "lora_active_mask", 8, 12).unwrap(),
+            0x1008
+        );
+        assert!(validate_runtime_buffer_read(&manifest, "missing", 0, 4).is_err());
+        assert!(validate_runtime_buffer_read(&manifest, "lora_active_mask", 2, 4).is_err());
+        assert!(validate_runtime_buffer_read(&manifest, "lora_active_mask", 0, 6).is_err());
+        assert!(validate_runtime_buffer_read(&manifest, "lora_active_mask", 28, 8).is_err());
+        assert!(validate_runtime_buffer_read(&manifest, "lora_null", 0, 4).is_err());
     }
 }

@@ -7,7 +7,7 @@
 use super::{HttpState, http, metrics::Metrics, models, protocol, request};
 use crate::Result;
 use axum::{
-    Extension, Json,
+    Json,
     extract::{Request, State},
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -171,7 +171,6 @@ fn tokenize(state: &HttpState, body: Value, raw: &[u8], opts: Options) -> Result
 
 pub(super) async fn handle(
     State(state): State<Arc<HttpState>>,
-    Extension(names): Extension<Arc<[String]>>,
     request: Request,
 ) -> Response {
     state.runtime.metrics().http_requests[Metrics::HTTP_REQUEST_TOKENIZE].fetch_add(1, Ordering::Relaxed);
@@ -212,6 +211,11 @@ pub(super) async fn handle(
             Err(error) => return wire_error(StatusCode::BAD_REQUEST, error),
         };
         if let Some(model) = &opts.model {
+            let names = state
+                .aliases
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .tokenizer_names();
             if !names.contains(model) {
                 return (StatusCode::NOT_FOUND, Json(models::model_not_found_body(model))).into_response();
             }

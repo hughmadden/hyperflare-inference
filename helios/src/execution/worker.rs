@@ -10,6 +10,7 @@ use std::thread::{self, JoinHandle};
 use super::{ExecutionManifest, FrameCompletion, RankExecutor, RankStream, Upload};
 use crate::{Error, ExecutionError, Failure, Result, Shutdown, cache::Fence};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnedUpload {
     pub buffer: String,
     pub offset: usize,

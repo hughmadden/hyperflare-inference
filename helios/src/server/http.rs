@@ -53,6 +53,76 @@ fn with_request_id(mut response: Response, id: &str) -> Response {
         .insert("x-request-id", id.parse().unwrap());
     response
 }
+fn with_trace_request_id(mut response: Response, id: &str, trace_enabled: bool) -> Response {
+    response = with_request_id(response, id);
+    if trace_enabled {
+        response
+            .headers_mut()
+            .insert("x-flare-request-id", id.parse().unwrap());
+    }
+    response
+}
+
+struct PendingTrace {
+    overlay_digest_hex: String,
+    lora_slot: Option<i32>,
+    lora_scale: Option<f32>,
+    span_lora_slot: Option<i32>,
+    steer_profile: Option<i32>,
+    router_profile: Option<i32>,
+    first_token_at: Option<Instant>,
+}
+
+fn opt_i32_param(params: &crate::model::CoreParameters, key: &str) -> Option<i32> {
+    params.get(key).map(|&v| v.round() as i32)
+}
+
+fn commit_request_trace(
+    state: &HttpState,
+    id: &str,
+    model: &str,
+    admitted_at: Instant,
+    encoder: &Encoder,
+    pending: PendingTrace,
+) {
+    let (prompt_tokens, cached_tokens, generated_tokens, reasoning_tokens, finish_reason) =
+        encoder.trace_counts();
+    let answer_tokens = generated_tokens.saturating_sub(reasoning_tokens);
+    let total_ms = admitted_at.elapsed().as_secs_f64() * 1000.0;
+    let ttft_ms = pending
+        .first_token_at
+        .map(|t| t.saturating_duration_since(admitted_at).as_secs_f64() * 1000.0);
+    let spec_delta = encoder.trace_speculative_stats();
+    let timestamp_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64;
+    state.traces.record(super::traces::RequestTraceRecord {
+        request_id: id.to_owned(),
+        model: model.to_owned(),
+        timestamp_ms,
+        overlay_digest_hex: pending.overlay_digest_hex,
+        lora_slot: pending.lora_slot,
+        lora_scale: pending.lora_scale,
+        span_lora_slot: pending.span_lora_slot,
+        steer_profile: pending.steer_profile,
+        router_profile: pending.router_profile,
+        prompt_tokens,
+        cached_tokens,
+        generated_tokens,
+        reasoning_tokens,
+        answer_tokens,
+        ttft_ms,
+        total_ms,
+        finish_reason,
+        verification_graphs_delta: spec_delta.verification_graphs_delta,
+        accepted_draft_tokens_delta: spec_delta.accepted_draft_tokens_delta,
+        draft_request_rounds_delta: spec_delta.draft_request_rounds_delta,
+        verification_gpu_ns_delta: spec_delta.verification_gpu_ns_delta,
+        mean_accept_len: spec_delta.mean_accept_len,
+    });
+}
 pub(super) fn log_failure(id: &str, stage: &str, failure: &Error) {
     eprintln!("{}", failure_log(SystemTime::now(), id, stage, failure));
 }
@@ -383,7 +453,9 @@ pub(super) struct GenerationIngress {
     pub(super) bytes: axum::body::Bytes,
     pub(super) encoding: String,
     pub(super) cache_write_policy: crate::cache::PrefixCacheWritePolicy,
+    pub(super) admin_authorized: bool,
     pub(super) owner: crate::security::CallerOwner,
+    pub(super) trace_enabled: bool,
     pub(super) ingress: Arc<OwnedSemaphorePermit>,
     pub(super) ws_local_cache: Option<Arc<CachedResponse>>,
     pub(super) admitted_at: Instant,
@@ -400,7 +472,9 @@ pub(super) async fn start_generation(
         bytes,
         encoding,
         cache_write_policy,
+        admin_authorized,
         owner,
+        trace_enabled,
         ingress,
         ws_local_cache,
         admitted_at,
@@ -429,13 +503,23 @@ pub(super) async fn start_generation(
         let _ingress = preparation_ingress;
         let mut decoded =
             decode_request(protocol, &bytes, &encoding, prepare_state.max_body_bytes, count)?;
+        super::overlays::validate_client_lab_controls_with_images(
+            admin_authorized,
+            decoded.untrusted_spans_supplied,
+            decoded.untrusted_image_indices_supplied,
+            &decoded.request.options.core_parameters,
+        )
+        .map_err(|(status, message)| PreparationError::Http(status, message))?;
         let (response_model, locked_core_parameters) = prepare_state
             .aliases
-            .resolve_request(
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .resolve_request_with_admin(
                 decoded.model.as_deref(),
                 decoded.core_parameters_supplied,
                 &decoded.request.options.core_parameters,
                 &prepare_state.response_model,
+                admin_authorized,
             )
             .map_err(PreparationError::Alias)?;
         if let Some(locked) = locked_core_parameters {
@@ -587,6 +671,18 @@ pub(super) async fn start_generation(
             {
                 cache.store(full_key, head_key, Arc::new(prefix));
             }
+            if !count {
+                let (overlay_digest, overlay_lease) = prepare_state
+                    .overlays
+                    .acquire_request_binding(
+                        model.config(),
+                        &first.prompt.core_parameters,
+                        &first.prompt.untrusted_spans,
+                    )
+                    .map_err(PreparationError::Failure)?;
+                first.prompt.overlay_digest = overlay_digest;
+                first.prompt.overlay_lease = overlay_lease;
+            }
             let base_seed = first.prompt.sampling.seed;
             let clones: Vec<_> = (1..choices)
                 .map(|choice_offset| {
@@ -677,6 +773,20 @@ pub(super) async fn start_generation(
         .first()
         .map(|p| p.sampling_clamps)
         .unwrap_or_default();
+    let trace_ctx = if trace_enabled {
+        let first_prompt = &prepared[0].prompt;
+        Some(PendingTrace {
+            overlay_digest_hex: super::traces::overlay_digest_hex(first_prompt.overlay_digest),
+            lora_slot: opt_i32_param(&first_prompt.core_parameters, "lora_slot"),
+            lora_scale: first_prompt.core_parameters.get("lora_scale").copied(),
+            span_lora_slot: opt_i32_param(&first_prompt.core_parameters, "span_lora_slot"),
+            steer_profile: opt_i32_param(&first_prompt.core_parameters, "steer_profile"),
+            router_profile: opt_i32_param(&first_prompt.core_parameters, "router_profile"),
+            first_token_at: None,
+        })
+    } else {
+        None
+    };
     for (i, p) in prepared.into_iter().enumerate() {
         configs.push(p.output);
         if decoded.request.options.prompt_logprobs.is_some() {
@@ -814,6 +924,7 @@ pub(super) async fn start_generation(
         let state = stream_state;
         let _ingress = ingress;
         let _extra = extra;
+        let mut trace_ctx = trace_ctx;
         let mut captured_prefix = captured_prefix;
         let mut decoders: Vec<_> = configs
             .into_iter()
@@ -985,15 +1096,36 @@ pub(super) async fn start_generation(
             let mut cached_ready = None;
             let result = match event {
                 GenerationEvent::PromptLogprobs { start, tokens, values } => encoder.prompt_logprobs(index, start, &tokens, &values),
-                GenerationEvent::LogprobToken(value) => decoders[index]
-                    .push_logprob(value)
-                    .and_then(|events| encoder.apply(index, events)),
-                GenerationEvent::Token(token) => decoders[index]
-                    .push(token)
-                    .and_then(|events| encoder.apply(index, events)),
-                GenerationEvent::Protocol(pieces) => decoders[index]
-                    .push_protocol(pieces)
-                    .and_then(|events| encoder.apply(index, events)),
+                GenerationEvent::LogprobToken(value) => {
+                    if let Some(ctx) = trace_ctx.as_mut()
+                        && ctx.first_token_at.is_none()
+                    {
+                        ctx.first_token_at = Some(Instant::now());
+                    }
+                    decoders[index]
+                        .push_logprob(value)
+                        .and_then(|events| encoder.apply(index, events))
+                }
+                GenerationEvent::Token(token) => {
+                    if let Some(ctx) = trace_ctx.as_mut()
+                        && ctx.first_token_at.is_none()
+                    {
+                        ctx.first_token_at = Some(Instant::now());
+                    }
+                    decoders[index]
+                        .push(token)
+                        .and_then(|events| encoder.apply(index, events))
+                }
+                GenerationEvent::Protocol(pieces) => {
+                    if let Some(ctx) = trace_ctx.as_mut()
+                        && ctx.first_token_at.is_none()
+                    {
+                        ctx.first_token_at = Some(Instant::now());
+                    }
+                    decoders[index]
+                        .push_protocol(pieces)
+                        .and_then(|events| encoder.apply(index, events))
+                }
                 GenerationEvent::ObservedToken {
                     token,
                     timestamp_ns,
@@ -1119,6 +1251,19 @@ pub(super) async fn start_generation(
                             captured_prefix.take(),
                         );
                     }
+                    if result.is_ok()
+                        && !generations.iter().any(Option::is_some)
+                        && let Some(pending) = trace_ctx.take()
+                    {
+                        commit_request_trace(
+                            &state,
+                            &id,
+                            &response_model,
+                            admitted_at,
+                            &encoder,
+                            pending,
+                        );
+                    }
                     result
                 }
                 GenerationEvent::AudioChunk { .. } => Ok(Vec::new()),
@@ -1185,6 +1330,16 @@ pub(super) async fn start_generation(
                 &encoder.choice_generated_tokens(),
             );
         }
+        if let Some(pending) = trace_ctx.take() {
+            commit_request_trace(
+                &state,
+                &id,
+                &response_model,
+                admitted_at,
+                &encoder,
+                pending,
+            );
+        }
         yield Delivery::Complete(response);
     };
     StartGenerationResult::Started(StartedGeneration {
@@ -1214,6 +1369,11 @@ pub(super) async fn generate(
             .get("anthropic-version")
             .and_then(|v| v.to_str().ok())
             == Some("2023-06-01");
+    let admin_authorized = super::overlays::is_admin_authorized_request(&state, &request);
+    let trace_enabled = admin_authorized
+        && !count
+        && matches!(protocol, Protocol::Chat | Protocol::Completions)
+        && super::traces::wants_trace(request.headers());
     let encoding = request
         .headers()
         .get("content-encoding")
@@ -1272,7 +1432,9 @@ pub(super) async fn generate(
             bytes,
             encoding,
             cache_write_policy,
+            admin_authorized,
             owner,
+            trace_enabled,
             ingress,
             ws_local_cache: None,
             admitted_at,
@@ -1329,11 +1491,12 @@ pub(super) async fn generate(
             };
             std::future::ready(event)
         });
-        with_request_id(
+        with_trace_request_id(
             Sse::new(events)
                 .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
                 .into_response(),
             &id,
+            trace_enabled,
         )
     } else {
         let mut pending_cache: Option<Arc<CachedResponse>> = None;
@@ -1349,7 +1512,8 @@ pub(super) async fn generate(
                         state.responses.insert(cached);
                     }
                     let visible = super::latency::response_text(&body);
-                    let response = with_request_id(Json(body).into_response(), &id);
+                    let response =
+                        with_trace_request_id(Json(body).into_response(), &id, trace_enabled);
                     if !visible { return response; }
                     let (parts, body) = response.into_parts();
                     let body = body.into_data_stream().map(move |chunk| {

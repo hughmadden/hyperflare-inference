@@ -1246,6 +1246,47 @@ impl Encoder {
             .sum()
     }
 
+    /// Aggregate token counts and primary finish reason for opt-in request tracing.
+    pub(crate) fn trace_counts(&self) -> (u64, u64, u64, u64, Option<String>) {
+        let prompt_tokens: u64 = self.prompts.iter().map(|p| p.tokens as u64).sum();
+        let cached_tokens = self.cached_tokens();
+        let generated_tokens: u64 = self.usage.iter().map(|u| u64::from(u.generated)).sum();
+        let reasoning_tokens: u64 = self.usage.iter().map(|u| u64::from(u.reasoning)).sum();
+        let finish_reason = self
+            .reasons
+            .first()
+            .copied()
+            .flatten()
+            .map(str::to_owned);
+        (
+            prompt_tokens,
+            cached_tokens,
+            generated_tokens,
+            reasoning_tokens,
+            finish_reason,
+        )
+    }
+
+    /// Per-request speculative verification counters isolated from concurrent requests.
+    pub(crate) fn trace_speculative_stats(&self) -> crate::server::traces::SpeculativeDelta {
+        let mut verification_graphs = 0u64;
+        let mut accepted_draft_tokens = 0u64;
+        let mut draft_request_rounds = 0u64;
+        let mut verification_gpu_ns = 0u64;
+        for timing in &self.timings {
+            verification_graphs = verification_graphs.saturating_add(timing.verification_graphs);
+            accepted_draft_tokens = accepted_draft_tokens.saturating_add(timing.accepted_drafts);
+            draft_request_rounds = draft_request_rounds.saturating_add(timing.draft_rounds);
+            verification_gpu_ns = verification_gpu_ns.saturating_add(timing.verification_gpu_ns);
+        }
+        crate::server::traces::SpeculativeDelta::from_counts(
+            verification_graphs,
+            accepted_draft_tokens,
+            draft_request_rounds,
+            verification_gpu_ns,
+        )
+    }
+
     fn timings_value(&self) -> Option<Value> {
         if self.suppress_timings || self.prompts.len() != 1 || self.usage.len() != 1 {
             return None;

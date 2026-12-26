@@ -352,6 +352,8 @@ pub struct LiveRequest {
     pub preserve_message_anchor: bool,
     pub defer_uneconomical_anchor: bool,
     pub capture_prompt_endpoint: bool,
+    pub(super) disable_speculation: bool,
+    pub(super) observatory_exclusive: bool,
     pub cache_write_policy: PrefixCacheWritePolicy,
     pub error_code: Option<i64>,
     prompt_logprobs: bool,
@@ -1012,6 +1014,9 @@ pub struct RequestScheduler {
     ttft_interleave: u32,
     /// `TtftOrder::Shortest`: the next guarded round belongs to the oldest overdue request.
     ttft_owe_oldest: bool,
+    /// When true, only requests marked `observatory_exclusive` may be scheduled so temporary
+    /// steering overrides never perturb concurrent user traffic.
+    exclusive_steering_mode: bool,
 }
 
 fn validate_state_slot_extent(limits: &SchedulerLimits, rows: usize) -> Result<()> {
@@ -1179,6 +1184,7 @@ impl RequestScheduler {
             admissions: 0,
             ttft_interleave: 0,
             ttft_owe_oldest: false,
+            exclusive_steering_mode: false,
         })
     }
 
@@ -3268,6 +3274,31 @@ impl RequestScheduler {
         Ok(())
     }
 
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn set_disable_speculation(
+        &mut self,
+        handle: RequestHandle,
+        disable: bool,
+    ) -> Result<()> {
+        self.request_mut(handle)?.disable_speculation = disable;
+        Ok(())
+    }
+
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn set_observatory_exclusive(
+        &mut self,
+        handle: RequestHandle,
+        exclusive: bool,
+    ) -> Result<()> {
+        self.request_mut(handle)?.observatory_exclusive = exclusive;
+        Ok(())
+    }
+
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn set_exclusive_steering_mode(&mut self, active: bool) {
+        self.exclusive_steering_mode = active;
+    }
+
     /// Number of submitted frames awaiting completion across all modalities.
     pub fn outstanding_frames(&self) -> usize {
         self.submissions.len()
@@ -3691,6 +3722,23 @@ impl RequestScheduler {
         core_parameters: &crate::model::CoreParameters,
         cache_salt: Option<&str>,
     ) -> Result<AdmissionPlan> {
+        self.plan_admission_with_core_parameters_salt_and_overlay(
+            spec,
+            core_parameters,
+            cache_salt,
+            None,
+        )
+    }
+
+    /// Like [`Self::plan_admission_with_core_parameters_and_salt`], additionally mixing active
+    /// weight-overlay digests into the [`PrefixHistory`] root hash.
+    pub fn plan_admission_with_core_parameters_salt_and_overlay(
+        &mut self,
+        spec: &RequestSpec,
+        core_parameters: &crate::model::CoreParameters,
+        cache_salt: Option<&str>,
+        overlay: Option<crate::cache::OverlayDigest>,
+    ) -> Result<AdmissionPlan> {
         if !self.text_enabled {
             return Err(crate::Error::admission(
                 crate::AdmissionError::Feature,
@@ -3727,8 +3775,12 @@ impl RequestScheduler {
                 core_parameters[parameter.name.as_str()],
             )
         });
-        let mut history =
-            PrefixHistory::with_core_parameters_and_salt(self.identity, parameter_values, cache_salt);
+        let mut history = PrefixHistory::with_core_parameters_salt_and_overlay(
+            self.identity,
+            parameter_values,
+            cache_salt,
+            overlay,
+        );
         history.append(&spec.prompt, &spec.conditioning)?;
         if spec.prompt_logprobs && self.scored_prefill_catalog.is_empty() {
             return Err(crate::Error::admission(crate::AdmissionError::Invalid,
@@ -4159,6 +4211,8 @@ impl RequestScheduler {
             preserve_message_anchor: spec.preserve_message_anchor,
             defer_uneconomical_anchor: false,
             capture_prompt_endpoint: false,
+            disable_speculation: false,
+            observatory_exclusive: false,
             cache_write_policy: spec.cache_write_policy,
             prompt_logprobs: spec.prompt_logprobs,
             prefill_only: spec.prefill_only,
@@ -4984,6 +5038,9 @@ impl RequestScheduler {
         {
             return None;
         }
+        if self.exclusive_steering_mode {
+            return self.plan().map(UnifiedPlan::Text);
+        }
         let has_text_active = self.text_enabled
             && self.slots.iter().any(|slot| {
                 slot.request
@@ -5186,8 +5243,9 @@ impl RequestScheduler {
         let context = self.limits.max_sequence_tokens - request.scheduled_consumed as usize;
         let output = (request.max_new_tokens - request.generated_tokens) as usize;
         let output = output.saturating_sub(self.pending_ceiling(request));
-        let proposal = if request.grammar_constrained
-            && !self.has_async_grammar_graph(request, GraphKind::Speculative, width)
+        let proposal = if request.disable_speculation
+            || (request.grammar_constrained
+                && !self.has_async_grammar_graph(request, GraphKind::Speculative, width))
         {
             1
         } else {

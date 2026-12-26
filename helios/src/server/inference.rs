@@ -163,6 +163,8 @@ impl ThinkingBudget {
 pub struct Options {
     pub sampling: Sampling,
     pub core_parameters: crate::model::CoreParameters,
+    pub untrusted_spans: Vec<[u32; 2]>,
+    pub untrusted_image_indices: Vec<usize>,
     pub logprobs: Option<LogprobOptions>,
     pub prompt_logprobs: Option<usize>,
     pub effort: Option<Effort>,
