@@ -2004,7 +2004,14 @@ impl NativeModel {
             struct EngramBgGuard {
                 handle: Option<
                     thread::JoinHandle<
-                        Result<Vec<(Vec<usize>, usize, crate::engram::PreparedReaders)>>,
+                        Result<
+                            Vec<(
+                                Vec<usize>,
+                                usize,
+                                Option<u32>,
+                                crate::engram::PreparedReaders,
+                            )>,
+                        >,
                     >,
                 >,
                 cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -2018,7 +2025,14 @@ impl NativeModel {
                 }
                 fn finish(
                     &mut self,
-                ) -> Result<Vec<(Vec<usize>, usize, crate::engram::PreparedReaders)>> {
+                ) -> Result<
+                    Vec<(
+                        Vec<usize>,
+                        usize,
+                        Option<u32>,
+                        crate::engram::PreparedReaders,
+                    )>,
+                > {
                     match self.handle.take() {
                         None => Ok(Vec::new()),
                         Some(handle) => handle
@@ -2072,10 +2086,21 @@ impl NativeModel {
                 let bg_loaded_bytes = engram_loaded_bytes.clone();
                 let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let bg_cancel = cancel.clone();
+                let group_numa_node = |ranks: &[usize]| -> Option<u32> {
+                    let first = crate::numa::device_numa_node(devices[*ranks.first()?])?;
+                    ranks
+                        .iter()
+                        .all(|&rank| crate::numa::device_numa_node(devices[rank]) == Some(first))
+                        .then_some(first)
+                };
                 let groups: Vec<_> = std::mem::take(engram_groups)
                     .into_iter()
                     .zip(std::mem::take(group_plans))
                     .zip(tokens_vec.iter().copied())
+                    .map(|(((index, ranks), table_plans), tokens)| {
+                        let numa_node = group_numa_node(&ranks);
+                        (((index, ranks), table_plans), tokens, numa_node)
+                    })
                     .collect();
                 let group_readers =
                     (crate::engram::MAX_LOAD_READERS / groups.len().max(1)).max(1);
@@ -2093,7 +2118,7 @@ impl NativeModel {
                         let budget_ref = loader_budget.as_ref();
                         thread::scope(|scope| {
                             let mut handles = Vec::with_capacity(groups.len());
-                            for (position, (((index, ranks), table_plans), tokens)) in
+                            for (position, (((index, ranks), table_plans), tokens, numa_node)) in
                                 groups.into_iter().enumerate()
                             {
                                 handles.push(
@@ -2107,7 +2132,7 @@ impl NativeModel {
                                             // handle in creation order.
                                             let result = std::panic::catch_unwind(
                                                 std::panic::AssertUnwindSafe(|| {
-                                                    crate::engram::Shared::load_readers_with_plans(
+                                                    crate::engram::Shared::load_readers_with_plans_on_node(
                                                         index,
                                                         direct_files,
                                                         tokens,
@@ -2125,8 +2150,9 @@ impl NativeModel {
                                                         #[cfg(target_os = "linux")]
                                                         sharing,
                                                         disk_config,
+                                                        numa_node,
                                                     )
-                                                    .map(|prepared| (ranks, tokens, prepared))
+                                                    .map(|prepared| (ranks, tokens, numa_node, prepared))
                                                 }),
                                             )
                                             .unwrap_or_else(|_| {
@@ -2357,43 +2383,54 @@ impl NativeModel {
                     &prepared,
                     engram_tokens.first().copied(),
                 );
-            type LoadedEngramGroups = Vec<(Vec<usize>, usize, crate::engram::PreparedReaders)>;
+            type LoadedEngramGroups =
+                Vec<(Vec<usize>, usize, Option<u32>, crate::engram::PreparedReaders)>;
             let attach_engram_groups = |model: &mut Self,
                                         loaded_groups: LoadedEngramGroups,
                                         phase: crate::startup::Phase|
              -> Result<()> {
                 let deferred_group_count = loaded_groups
                     .iter()
-                    .filter(|(_, _, prepared)| prepared.has_deferred_caches())
+                    .filter(|(_, _, _, prepared)| prepared.has_deferred_caches())
                     .count();
                 let loaded_groups = if deferred_group_count > 1 {
-                    let mut slots: Vec<Option<(Vec<usize>, usize, crate::engram::PreparedReaders)>> =
-                        (0..loaded_groups.len()).map(|_| None).collect();
+                    let mut slots: Vec<
+                        Option<(Vec<usize>, usize, Option<u32>, crate::engram::PreparedReaders)>,
+                    > = (0..loaded_groups.len()).map(|_| None).collect();
                     let mut tasks: Vec<(
                         usize,
                         Box<
                             dyn FnOnce()
                                     -> std::result::Result<
-                                        (Vec<usize>, usize, crate::engram::PreparedReaders),
+                                        (
+                                            Vec<usize>,
+                                            usize,
+                                            Option<u32>,
+                                            crate::engram::PreparedReaders,
+                                        ),
                                         crate::Error,
                                     >
                                 + Send,
                         >,
                     )> = Vec::with_capacity(deferred_group_count);
-                    for (group_idx, (ranks, tokens, prepared)) in
+                    for (group_idx, (ranks, tokens, numa_node, prepared)) in
                         loaded_groups.into_iter().enumerate()
                     {
                         if prepared.has_deferred_caches() {
                             tasks.push((
                                 group_idx,
                                 Box::new(move || {
+                                    let _pin = crate::numa::pin_scope(
+                                        numa_node,
+                                        "flare-engram-cache-group",
+                                    );
                                     prepared
                                         .materialize_deferred_caches()
-                                        .map(|materialized| (ranks, tokens, materialized))
+                                        .map(|materialized| (ranks, tokens, numa_node, materialized))
                                 }),
                             ));
                         } else {
-                            slots[group_idx] = Some((ranks, tokens, prepared));
+                            slots[group_idx] = Some((ranks, tokens, numa_node, prepared));
                         }
                     }
                     for (group_idx, group) in crate::engram::run_scoped_indexed(
@@ -2412,23 +2449,41 @@ impl NativeModel {
                     loaded_groups
                 };
                 let mut bindings = Vec::new();
-                // Reserve CPU 0 for OS IRQs and CPUs 1..=devices.len() as headroom for rank
-                // execution threads; each Engram worker receives a disjoint CPU slot when
-                // sufficient allowed CPUs are available.
-                let mut next_engram_cpu = 1 + devices.len();
-                for (ranks, tokens, prepared) in loaded_groups {
+                // Reserve CPU 0 for OS IRQs and rank headroom per NUMA domain (or host
+                // when single-socket); each Engram worker receives a disjoint CPU slot
+                // inside its owning NUMA socket when sufficient CPUs are available.
+                let mut devices_per_node =
+                    std::collections::BTreeMap::<Option<u32>, usize>::new();
+                for &device in devices {
+                    *devices_per_node
+                        .entry(crate::numa::device_numa_node(device))
+                        .or_insert(0) += 1;
+                }
+                let mut next_engram_cpu_by_node =
+                    std::collections::BTreeMap::<Option<u32>, usize>::new();
+                for (ranks, tokens, numa_node, prepared) in loaded_groups {
                     let first = ranks[0];
-                    let pin_cpu_base = next_engram_cpu;
-                    let shared = crate::engram::Shared::attach_readers(
+                    let domain_key = numa_node
+                        .filter(|&node| crate::numa::is_strict_numa_subset(node));
+                    let base_headroom = match domain_key {
+                        Some(node) => 1 + devices_per_node.get(&Some(node)).copied().unwrap_or(1),
+                        None => 1 + devices.len(),
+                    };
+                    let slot_entry = next_engram_cpu_by_node
+                        .entry(domain_key)
+                        .or_insert(base_headroom);
+                    let pin_cpu_base = *slot_entry;
+                    let shared = crate::engram::Shared::attach_readers_on_node(
                         prepared,
                         ranks.len(),
                         tokens,
                         model.ranks[first].context as usize,
                         devices[first],
+                        numa_node,
                         Some(pin_cpu_base),
                         embedding_table_prefetch,
                     )?;
-                    next_engram_cpu += shared.worker_count();
+                    *slot_entry += shared.worker_count();
                     for (delivery_rank, local) in ranks.into_iter().enumerate() {
                         bindings.push((local, shared.clone(), delivery_rank));
                     }

@@ -12,7 +12,7 @@
 
 /// Parse a Linux sysfs CPU list such as `"0-31,64-95\n"` into sorted,
 /// deduplicated logical CPU indices.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_cpulist(text: &str) -> std::result::Result<Vec<usize>, String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -191,7 +191,6 @@ pub(crate) fn device_numa_node(device: i32) -> Option<u32> {
 
 /// Allowed logical CPU count for `node` when NUMA affinity is available on Linux,
 /// falling back to `std::thread::available_parallelism()`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn domain_cpu_count(node: Option<u32>) -> usize {
     #[cfg(target_os = "linux")]
     if let Some(node) = node {
@@ -211,7 +210,6 @@ pub(crate) fn domain_cpu_count(node: Option<u32>) -> usize {
 /// process's initial allowed CPU set (i.e. a multi-socket NUMA topology where
 /// isolating per-socket thread pools or per-socket CPU slots avoids cross-socket
 /// interconnects). Single-socket hosts return `false`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn is_strict_numa_subset(node: u32) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -267,7 +265,6 @@ pub(crate) fn pin_current_thread(node: Option<u32>, label: &str) -> bool {
 /// (single CPU when the node has `>= 8` CPUs and `slot` is in bounds, else the
 /// node's full allowed CPU mask); returns `false` on single-socket or non-Linux
 /// hosts so callers fall back to `eos::pin_current_thread`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn pin_current_thread_slot_on_node(
     node: Option<u32>,
     slot: usize,
@@ -401,8 +398,7 @@ pub(crate) fn pin_scope(node: Option<u32>, label: &str) -> PinGuard {
 /// Request `MPOL_PREFERRED` NUMA placement on a freshly mapped anonymous/memfd
 /// region before first touch. Strictly fail-soft: logs at most one warning if
 /// `mbind` is unavailable or disallowed by container seccomp policy.
-#[cfg_attr(not(unix), allow(dead_code))]
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(any(unix, test))]
 pub(crate) fn bind_memory_preferred(address: usize, nbytes: usize, node: Option<u32>) {
     #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
