@@ -3968,6 +3968,12 @@ struct Worker<'a> {
     any_untrusted_dirty: bool,
     /// Mirror of `obs_untrusted_active[0]` on GPU.
     untrusted_global_active: bool,
+    /// True when the manifest declares an `int32` `lora_global_active` buffer (>= 4 bytes),
+    /// enabling inline per-step LoRA fast-path gating via `StepSideband::persistent_uploads`.
+    has_lora_global_active: bool,
+    /// Cached value of `lora_global_active[0]` on GPU; `None` forces the next text-forward step
+    /// to emit an inline sync upload.
+    lora_global_active_gpu: Option<bool>,
     /// Highest fence submitted while each slot was active; prevents clearing a slot's
     /// `obs_untrusted_span_counts[slot]` before its final in-flight frame finishes.
     slot_last_submitted_fence: Vec<u64>,
@@ -4167,6 +4173,8 @@ impl<'a> Worker<'a> {
             untrusted_slot_dirty: vec![false; config.limits.request_capacity()],
             any_untrusted_dirty: false,
             untrusted_global_active: false,
+            has_lora_global_active: false,
+            lora_global_active_gpu: None,
             slot_last_submitted_fence: vec![0; config.limits.request_capacity()],
             last_completed_fence: 0,
             proactive_demotion_exhausted: false,
@@ -4546,6 +4554,12 @@ impl<'a> Worker<'a> {
         self.async_grammar_covers_scored = covers_scored;
         self.untrusted_span_geometry =
             super::overlays::discover_untrusted_span_geometry(&executor.manifest().buffers)?;
+        self.has_lora_global_active = executor.manifest().buffers.iter().any(|b| {
+            b.name == "lora_global_active"
+                && b.dtype == crate::execution::Dtype::Int32
+                && b.nbytes >= size_of::<i32>()
+        });
+        self.lora_global_active_gpu = None;
         while !self.stop.load(Ordering::Acquire) {
             if self.sleeping_level().is_some() {
                 self.proactive_demotion_exhausted = false;
@@ -5169,6 +5183,13 @@ impl<'a> Worker<'a> {
             ));
         }
         self.drain_in_flight_frames(executor)?;
+        if per_rank
+            .iter()
+            .flatten()
+            .any(|upload| upload.buffer == "lora_global_active")
+        {
+            self.lora_global_active_gpu = None;
+        }
         executor.upload_rank_buffers(per_rank)
     }
 
@@ -6172,6 +6193,7 @@ impl<'a> Worker<'a> {
         self.set_sleep_status(crate::execution::SleepStatus::default());
         self.untrusted_slot_active.fill(false);
         self.untrusted_global_active = false;
+        self.lora_global_active_gpu = None;
         self.restore_tap_enable_if_active(executor)?;
         Ok(WakeReport { restored_bytes })
     }
@@ -10602,6 +10624,46 @@ impl<'a> Worker<'a> {
         Ok(())
     }
 
+    fn step_needs_lora(&self, step: &ScheduledStep) -> bool {
+        step.lanes.iter().any(|lane| {
+            let Some(active) = self
+                .active
+                .get(lane.request.slot as usize)
+                .and_then(Option::as_ref)
+                .filter(|a| a.request == lane.request)
+            else {
+                return false;
+            };
+            let params = &active.incoming.prompt.core_parameters;
+            let param_or_default = |name: &str, fallback: f32| {
+                params.get(name).copied().unwrap_or_else(|| {
+                    self.config
+                        .contract
+                        .core_parameter(name)
+                        .map_or(fallback, |p| p.default_value)
+                })
+            };
+            let lora_slot = param_or_default("lora_slot", -1.0);
+            let lora_scale = param_or_default("lora_scale", 0.0);
+            if lora_slot.is_finite()
+                && lora_slot >= 0.0
+                && lora_scale.is_finite()
+                && lora_scale != 0.0
+            {
+                return true;
+            }
+            if active.incoming.prompt.untrusted_spans.is_empty() {
+                return false;
+            }
+            let span_slot = param_or_default("span_lora_slot", -1.0);
+            let span_scale = param_or_default("span_lora_scale", 0.0);
+            span_slot.is_finite()
+                && span_slot >= 0.0
+                && span_scale.is_finite()
+                && span_scale != 0.0
+        })
+    }
+
     fn submit<E: RuntimeExecutor>(&mut self, executor: &mut E, step: &ScheduledPlan) -> Result<bool> {
         self.check_async_transfers()?;
         self.scheduler
@@ -10773,8 +10835,23 @@ impl<'a> Worker<'a> {
                 }
             }
         }
+        let mut persistent_uploads = untrusted_uploads;
+        let next_lora_global_active = if step.kind.is_text_forward() && self.has_lora_global_active
+        {
+            let needed = self.step_needs_lora(step);
+            (self.lora_global_active_gpu != Some(needed)).then_some(needed)
+        } else {
+            None
+        };
+        if let Some(active) = next_lora_global_active {
+            persistent_uploads.push(crate::execution::OwnedUpload {
+                buffer: "lora_global_active".to_owned(),
+                offset: 0,
+                bytes: i32::from(active).to_le_bytes().to_vec(),
+            });
+        }
         let sideband = crate::execution::StepSideband {
-            persistent_uploads: untrusted_uploads,
+            persistent_uploads,
             engram_step_mask,
         };
         let submitted = if sideband.is_empty() {
@@ -10803,6 +10880,9 @@ impl<'a> Worker<'a> {
         }
         if submitted? != Some(fence) {
             return Err("executor refused a reserved scheduler submission".into());
+        }
+        if let Some(active) = next_lora_global_active {
+            self.lora_global_active_gpu = Some(active);
         }
         if !untrusted_transitions.is_empty() || untrusted_next_global.is_some() {
             self.commit_untrusted_upload_transitions(

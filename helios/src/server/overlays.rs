@@ -10856,10 +10856,29 @@ mod tests {
                 break;
             }
         }
-        assert!(
-            upload_log.lock().unwrap().is_empty(),
-            "stock request without spans must emit zero obs_untrusted_* uploads"
-        );
+        {
+            let log = upload_log.lock().unwrap();
+            let obs_untrusted_uploads: Vec<_> = log
+                .iter()
+                .flat_map(|(_, ranks)| ranks.iter().flatten())
+                .filter(|u| u.buffer.starts_with("obs_untrusted_"))
+                .collect();
+            assert!(
+                obs_untrusted_uploads.is_empty(),
+                "stock request without spans must emit zero obs_untrusted_* uploads: {obs_untrusted_uploads:?}"
+            );
+            let lora_uploads: Vec<_> = log
+                .iter()
+                .flat_map(|(_, ranks)| ranks.iter().flatten())
+                .filter(|u| u.buffer == "lora_global_active")
+                .collect();
+            assert_eq!(
+                lora_uploads.len(),
+                1,
+                "cold startup syncs lora_global_active once on first stock text-forward step"
+            );
+            assert_eq!(lora_uploads[0].bytes, 0i32.to_le_bytes());
+        }
 
         // Request with untrusted_spans: hold frame so we can inspect active device buffers live!
         hold_frame.store(true, Ordering::Release);
@@ -14552,6 +14571,345 @@ mod tests {
         main_sep_task.abort();
         admin_sep_task.abort();
         main_lb_task.abort();
+        let _ = runtime.close();
+    }
+
+    /// `W4A-P2-04`: Pure-Rust per-batch `lora_global_active` gating via inline
+    /// `StepSideband::persistent_uploads` (zero `.flare` re-export, zero drains):
+    /// - (a) Stock-only step with loaded LoRA (`lora_global_active=1`) transitions `1 -> 0`.
+    /// - (b) Steady-state Stock step emits `0` `lora_global_active` uploads.
+    /// - (c) Ultra (`lora_slot=0, lora_scale=1.0`) and Secure (`span_lora_slot=1,
+    ///       span_lora_scale=1.0` + non-empty `untrusted_spans`) transition `0 -> 1`.
+    /// - (d) Returning to Stock transitions `1 -> 0`.
+    /// - (g) External `upload_rank_buffers` touching `lora_global_active` resets cache to `None`.
+    /// - (h) `span_lora_slot=1, span_lora_scale=1.0` with EMPTY `untrusted_spans` stays `0`.
+    #[test]
+    fn lora_global_active_gates_per_step_inline_via_sideband() {
+        use crate::model::contract::{
+            CoreParameter, CoreParameterRange, GraphOperation, InputIndexing, ValueSource,
+        };
+
+        let (mut config, mut manifest, frontend) = test_overlay_model_and_manifest(1);
+        for (name, def, min, max) in [
+            ("span_lora_slot", -1.0_f32, -1.0_f32, 3.0_f32),
+            ("span_lora_scale", 0.0_f32, -4.0_f32, 4.0_f32),
+        ] {
+            config.contract.core_parameters.push(CoreParameter {
+                name: name.into(),
+                default_value: def,
+                range: Some(CoreParameterRange { min, max }),
+            });
+        }
+        for graph in &mut config.contract.graphs {
+            if matches!(
+                graph.kind,
+                GraphOperation::Prefill
+                    | GraphOperation::TerminalPrefill
+                    | GraphOperation::ScoredPrefill
+                    | GraphOperation::Resume
+                    | GraphOperation::Decode
+                    | GraphOperation::Speculative
+                    | GraphOperation::Mixed
+            ) {
+                for (buf, param) in [
+                    ("request_span_lora_slot", "span_lora_slot"),
+                    ("request_span_lora_scale", "span_lora_scale"),
+                ] {
+                    let mut binding = crate::model::testing::binding(
+                        buf,
+                        ValueSource::CoreParameter,
+                        InputIndexing::RequestRow,
+                        0,
+                        0,
+                    );
+                    binding.parameter = param.into();
+                    graph.inputs.push(binding);
+                }
+            }
+        }
+        let preserved_lora: Vec<BufferDescriptor> = manifest
+            .buffers
+            .iter()
+            .filter(|b| b.name.starts_with("lora_"))
+            .cloned()
+            .collect();
+        manifest = crate::model::testing::manifest(&config);
+        for (i, graph) in manifest.graphs.iter_mut().enumerate() {
+            graph.handle = i + 1;
+            graph.estimated_duration_ns = match graph.kind {
+                crate::execution::GraphKind::Snapshot | crate::execution::GraphKind::Restore => 10,
+                _ => 10_000,
+            };
+        }
+        let mut next_addr = manifest
+            .buffers
+            .iter()
+            .map(|b| b.address + b.nbytes)
+            .max()
+            .unwrap_or(0x10_0000)
+            .next_multiple_of(4096);
+        for mut buf in preserved_lora {
+            buf.address = next_addr;
+            next_addr = next_addr.saturating_add(buf.nbytes.max(64)).next_multiple_of(4096);
+            manifest.buffers.push(buf);
+        }
+        let req_cap = config.limits.request_capacity();
+        for (name, dtype, shape) in [
+            ("obs_untrusted_active", Dtype::Int32, vec![1]),
+            ("obs_untrusted_span_counts", Dtype::Int32, vec![req_cap]),
+            (
+                "obs_untrusted_spans",
+                Dtype::Int32,
+                vec![req_cap, MAX_UNTRUSTED_SPANS, 2],
+            ),
+        ] {
+            let b = make_buffer(name, dtype, shape, next_addr);
+            next_addr = next_addr.saturating_add(b.nbytes.max(64)).next_multiple_of(4096);
+            manifest.buffers.push(b);
+        }
+
+        let rank0_store = Arc::new(Mutex::new(HashMap::new()));
+        let lora_uploads = Arc::new(Mutex::new(Vec::<i32>::new()));
+        let upload_rank_calls = Arc::new(AtomicUsize::new(0));
+
+        struct LoraSidebandSpy {
+            inner: MockOverlayExecutor,
+            lora_uploads: Arc<Mutex<Vec<i32>>>,
+            upload_rank_calls: Arc<AtomicUsize>,
+        }
+        impl crate::server::runtime::RuntimeExecutor for LoraSidebandSpy {
+            fn manifest(&self) -> &crate::execution::ExecutionManifest {
+                self.inner.manifest()
+            }
+            fn can_submit_step(&self, g: usize, req_empty: bool, blocks: bool) -> bool {
+                self.inner.can_submit_step(g, req_empty, blocks)
+            }
+            fn next_fence(&self) -> Result<crate::cache::Fence> {
+                self.inner.next_fence()
+            }
+            fn submit_step(
+                &mut self,
+                g: usize,
+                u: &[crate::execution::Upload<'_>],
+                req_empty: bool,
+                blocks: bool,
+            ) -> Result<Option<crate::cache::Fence>> {
+                self.inner.submit_step(g, u, req_empty, blocks)
+            }
+            fn submit_step_with_sideband(
+                &mut self,
+                g: usize,
+                u: &[crate::execution::Upload<'_>],
+                req_empty: bool,
+                blocks: bool,
+                sideband: crate::execution::StepSideband,
+            ) -> Result<Option<crate::cache::Fence>> {
+                for up in &sideband.persistent_uploads {
+                    if up.buffer == "lora_global_active" {
+                        let val = i32::from_le_bytes(up.bytes[..4].try_into().unwrap());
+                        self.lora_uploads.lock().unwrap().push(val);
+                    }
+                }
+                self.inner
+                    .submit_step_with_sideband(g, u, req_empty, blocks, sideband)
+            }
+            fn poll(&mut self) -> Result<Option<crate::execution::FrameCompletion>> {
+                self.inner.poll()
+            }
+            fn park(&self) -> bool {
+                self.inner.park()
+            }
+            fn outstanding(&self) -> usize {
+                self.inner.outstanding()
+            }
+            fn has_copy_gate(&self) -> bool {
+                self.inner.has_copy_gate()
+            }
+            fn set_offload_background_urgent(&self, urgent: bool) {
+                self.inner.set_offload_background_urgent(urgent)
+            }
+            fn world_size(&self) -> usize {
+                self.inner.world_size()
+            }
+            fn upload_rank_buffers(&mut self, per_rank: Vec<Vec<OwnedUpload>>) -> Result<()> {
+                self.upload_rank_calls.fetch_add(1, Ordering::AcqRel);
+                self.inner.upload_rank_buffers(per_rank)
+            }
+            fn read_rank0_buffer(
+                &mut self,
+                buffer: &str,
+                offset: usize,
+                nbytes: usize,
+            ) -> Result<Vec<u8>> {
+                self.inner.read_rank0_buffer(buffer, offset, nbytes)
+            }
+            fn close(&mut self) -> crate::Shutdown {
+                self.inner.close()
+            }
+        }
+
+        let store_for_exec = Arc::clone(&rank0_store);
+        let uploads_for_exec = Arc::clone(&lora_uploads);
+        let calls_for_exec = Arc::clone(&upload_rank_calls);
+        let runtime = Arc::new(
+            super::super::ModelRuntime::start_with_executor(
+                manifest,
+                config.clone(),
+                8,
+                64,
+                frontend,
+                crate::scheduler::PolicyConfig::default(),
+                crate::scheduler::DiffusionPolicyConfig::default(),
+                move |m| {
+                    let cap = m.request_capacity();
+                    Ok(LoraSidebandSpy {
+                        inner: MockOverlayExecutor {
+                            manifest: m,
+                            world_size: 1,
+                            next_fence: 1,
+                            outstanding: VecDeque::new(),
+                            slot_consumed: vec![0; cap],
+                            slot_generated: vec![0; cap],
+                            submitted_frames: Arc::new(AtomicUsize::new(0)),
+                            hold_frame: Arc::new(AtomicBool::new(false)),
+                            upload_log: Arc::new(Mutex::new(Vec::new())),
+                            rank0_store: store_for_exec,
+                        },
+                        lora_uploads: uploads_for_exec,
+                        upload_rank_calls: calls_for_exec,
+                    })
+                },
+            )
+            .unwrap(),
+        );
+
+        let run_req = |tokens: Vec<u32>,
+                       lora_slot: f32,
+                       lora_scale: f32,
+                       span_slot: f32,
+                       span_scale: f32,
+                       spans: Vec<[u32; 2]>| {
+            let mut raw = CoreParameters::new();
+            raw.insert("lora_slot".into(), lora_slot);
+            raw.insert("lora_scale".into(), lora_scale);
+            raw.insert("span_lora_slot".into(), span_slot);
+            raw.insert("span_lora_scale".into(), span_scale);
+            let resolved = config.contract.resolve_core_parameters(&raw).unwrap();
+            let n = tokens.len();
+            let mut stream = runtime
+                .generate(super::super::Prompt {
+                    tokens,
+                    prediction_tokens: Vec::new(),
+                    message_boundaries: Vec::new(),
+                    data: crate::model::PromptData {
+                        positions: (0..n).map(|i| [i as i64; 3]).collect(),
+                        vision_token_indices: vec![-1; n],
+                        ..Default::default()
+                    },
+                    conditioned_inputs: Vec::new(),
+                    conditioning: Vec::new(),
+                    sampling: crate::model::SamplingParameters::default(),
+                    core_parameters: resolved,
+                    max_new_tokens: 1,
+                    reasoning_cut: None,
+                    stop_sequences: Vec::new(),
+                    stop_strings: Vec::new(),
+                    grammar: None,
+                    reasoning_start: None,
+                    reasoning_end_markers: Vec::new(),
+                    reasoning_close_spelling: false,
+                    tml_guard: None,
+                    ignore_eos: false,
+                    cache_salt: None,
+                    cache_write_policy: Default::default(),
+                    logprobs: false,
+                    logprob_token_ids: Vec::new(),
+                    prompt_logprobs: false,
+                    prefill_only: false,
+                    preserve_message_anchor: false,
+                    defer_uneconomical_anchor: false,
+                    overlay_digest: crate::cache::OverlayDigest::default(),
+                    overlay_lease: None,
+                    untrusted_spans: spans,
+                    observatory_probe: false,
+                    observatory_flags: Default::default(),
+                    tap_recorder: None,
+                })
+                .unwrap();
+            let mut finished = false;
+            while let Some(ev) = stream.events.blocking_recv() {
+                if matches!(ev, super::super::GenerationEvent::Finished { .. }) {
+                    finished = true;
+                    break;
+                }
+            }
+            assert!(finished, "request failed to finish");
+        };
+
+        // Simulate a loaded LoRA setting lora_global_active = 1 on GPU.
+        runtime
+            .upload_rank_buffers(vec![vec![OwnedUpload {
+                buffer: "lora_global_active".into(),
+                offset: 0,
+                bytes: 1i32.to_le_bytes().to_vec(),
+            }]])
+            .unwrap();
+        assert_eq!(read_store_i32s(&rank0_store, "lora_global_active"), vec![1]);
+        upload_rank_calls.store(0, Ordering::Release);
+
+        // (a) Stock-only step transitions lora_global_active 1 -> 0 inline via sideband.
+        run_req(vec![1, 2, 3, 4], -1.0, 0.0, -1.0, 0.0, Vec::new());
+        assert_eq!(*lora_uploads.lock().unwrap(), vec![0]);
+        assert_eq!(read_store_i32s(&rank0_store, "lora_global_active"), vec![0]);
+        assert_eq!(upload_rank_calls.load(Ordering::Acquire), 0);
+
+        // (b) Steady-state Stock step emits 0 lora_global_active sideband uploads.
+        run_req(vec![5, 6, 7, 8], -1.0, 0.0, -1.0, 0.0, Vec::new());
+        assert_eq!(*lora_uploads.lock().unwrap(), vec![0]);
+        assert_eq!(upload_rank_calls.load(Ordering::Acquire), 0);
+
+        // (c) Ultra (lora_slot=0, lora_scale=1.0) transitions 0 -> 1; repeat emits 0 uploads.
+        run_req(vec![9, 10, 11, 12], 0.0, 1.0, -1.0, 0.0, Vec::new());
+        assert_eq!(*lora_uploads.lock().unwrap(), vec![0, 1]);
+        assert_eq!(read_store_i32s(&rank0_store, "lora_global_active"), vec![1]);
+        run_req(vec![13, 14, 15, 16], 0.0, 1.0, -1.0, 0.0, Vec::new());
+        assert_eq!(*lora_uploads.lock().unwrap(), vec![0, 1]);
+
+        // (d) Returning to Stock transitions 1 -> 0.
+        run_req(vec![17, 18, 19, 20], -1.0, 0.0, -1.0, 0.0, Vec::new());
+        assert_eq!(*lora_uploads.lock().unwrap(), vec![0, 1, 0]);
+        assert_eq!(read_store_i32s(&rank0_store, "lora_global_active"), vec![0]);
+
+        // (h) span_lora_slot=1, span_lora_scale=1.0 with EMPTY untrusted_spans stays 0.
+        run_req(vec![21, 22, 23, 24], -1.0, 0.0, 1.0, 1.0, Vec::new());
+        assert_eq!(*lora_uploads.lock().unwrap(), vec![0, 1, 0]);
+        assert_eq!(read_store_i32s(&rank0_store, "lora_global_active"), vec![0]);
+
+        // (c2) Secure (span_lora_slot=1, span_lora_scale=1.0 + non-empty untrusted_spans) -> 1.
+        run_req(vec![25, 26, 27, 28], -1.0, 0.0, 1.0, 1.0, vec![[1, 3]]);
+        assert_eq!(*lora_uploads.lock().unwrap(), vec![0, 1, 0, 1]);
+        assert_eq!(read_store_i32s(&rank0_store, "lora_global_active"), vec![1]);
+
+        // (d2) Returning to Stock transitions 1 -> 0.
+        run_req(vec![29, 30, 31, 32], -1.0, 0.0, -1.0, 0.0, Vec::new());
+        assert_eq!(*lora_uploads.lock().unwrap(), vec![0, 1, 0, 1, 0]);
+        assert_eq!(read_store_i32s(&rank0_store, "lora_global_active"), vec![0]);
+
+        // (g) External upload_rank_buffers touching lora_global_active resets cache to None,
+        //     so the next Stock step re-evaluates and emits 1 -> 0 again.
+        runtime
+            .upload_rank_buffers(vec![vec![OwnedUpload {
+                buffer: "lora_global_active".into(),
+                offset: 0,
+                bytes: 1i32.to_le_bytes().to_vec(),
+            }]])
+            .unwrap();
+        upload_rank_calls.store(0, Ordering::Release);
+        run_req(vec![33, 34, 35, 36], -1.0, 0.0, -1.0, 0.0, Vec::new());
+        assert_eq!(*lora_uploads.lock().unwrap(), vec![0, 1, 0, 1, 0, 0]);
+        assert_eq!(read_store_i32s(&rank0_store, "lora_global_active"), vec![0]);
+        assert_eq!(upload_rank_calls.load(Ordering::Acquire), 0);
+
         let _ = runtime.close();
     }
 }

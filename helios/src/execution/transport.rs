@@ -50,14 +50,17 @@ fn persistent_worker_sideband_staging_bytes(manifest: &ExecutionManifest) -> usi
         .filter(|b| {
             matches!(
                 b.name.as_str(),
-                "obs_untrusted_active" | "obs_untrusted_span_counts" | "obs_untrusted_spans"
+                "obs_untrusted_active"
+                    | "obs_untrusted_span_counts"
+                    | "obs_untrusted_spans"
+                    | "lora_global_active"
             )
         })
         .fold(0usize, |acc, b| acc.saturating_add(b.nbytes))
 }
 
 /// Reusable grow-only pinned host staging slot owned by a [`Frame`] for stream-ordered
-/// persistent sideband uploads (`obs_untrusted_*`).
+/// persistent sideband uploads (`obs_untrusted_*`, `lora_global_active`).
 ///
 /// Allocates or grows only when `cap < needed` (retained across smaller and empty steps,
 /// freed only when the owning [`Frame`] drops) and fails closed with
@@ -6739,6 +6742,14 @@ mod confidence_tests {
             strides: vec![128, 2, 1],
             nbytes: 4096,
         });
+        m.buffers.push(crate::execution::BufferDescriptor {
+            name: "lora_global_active".into(),
+            address: 0x10_3000,
+            dtype: crate::execution::Dtype::Int32,
+            shape: vec![1],
+            strides: vec![1],
+            nbytes: 4,
+        });
         assert_eq!(
             persistent_worker_sideband_staging_bytes(&m),
             0,
@@ -6760,7 +6771,7 @@ mod confidence_tests {
                 control: None,
             });
         let prealloc = persistent_worker_sideband_staging_bytes(&m);
-        assert_eq!(prealloc, 4 + 32 + 4096);
+        assert_eq!(prealloc, 4 + 32 + 4096 + 4);
 
         let mut staging = GrowOnlyStaging {
             buffer: Some(vec![0u8; prealloc]),
@@ -6771,7 +6782,7 @@ mod confidence_tests {
                 alloc_calls.set(alloc_calls.get() + 1);
                 Ok(vec![0u8; n])
             })
-            .expect("preallocated staging must satisfy full obs_untrusted_* upload while persistent worker is active");
+            .expect("preallocated staging must satisfy full obs_untrusted_* + lora_global_active upload while persistent worker is active");
         assert_eq!(slot.unwrap().len(), prealloc);
         assert_eq!(alloc_calls.get(), 0);
     }

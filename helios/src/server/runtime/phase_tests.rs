@@ -25922,3 +25922,279 @@ fn host_full_two_tier_vmm_proactive_and_admission_demotion_evict_colder_host_and
     assert!(worker2.scheduler.cache().checkpoint(parent_turn).is_ok());
     assert!(worker2.scheduler.cache().checkpoint(child_turn).is_ok());
 }
+
+/// `W4A-P2-04`: Verify `step_needs_lora` edge cases, that failed `submit_step_with_sideband`
+/// calls (`Err` or `Ok(None)`) never advance `lora_global_active_gpu`, and that
+/// `handle_upload_rank_buffers` touching `lora_global_active` on ANY rank resets the cache to
+/// `None` while unrelated uploads preserve it.
+#[test]
+fn lora_global_active_failed_submit_and_rank_upload_reset() {
+    let fixture = Fixture::new();
+    let mut exec = TimingStubExecutor::new(&fixture.config);
+    let (sender, receiver) = mpsc::channel();
+    let (incoming_a, _gen_a) = fixture.incoming(vec![1, 2, 3, 4], 4);
+    let (incoming_b, _gen_b) = fixture.incoming(vec![5, 6, 7, 8], 4);
+    sender
+        .send(WorkerMessage::Text(vec![incoming_a, incoming_b]))
+        .unwrap();
+    let mut worker = fixture.worker(receiver);
+    worker.inputs = Some(crate::model::Inputs::new(worker.config, exec.manifest()).unwrap());
+    worker.has_lora_global_active = true;
+    worker.lora_global_active_gpu = Some(false);
+    let _ = worker.admit().unwrap();
+
+    // Advance slot 0 through Init so the next planned step is a text-forward Prefill.
+    submit_and_complete(&mut worker, &mut exec, GraphKind::Init, None);
+    let step = worker.plan().unwrap().0.expect("prefill step");
+    assert!(step.kind.is_text_forward());
+    assert_eq!(step.lanes.len(), 1);
+    let slot = step.lanes[0].request.slot as usize;
+
+    // Edge cases for step_needs_lora.
+    for (params, spans, expected, label) in [
+        (vec![], vec![], false, "default stock"),
+        (
+            vec![("lora_slot", 0.0), ("lora_scale", 1.0)],
+            vec![],
+            true,
+            "lora active positive scale",
+        ),
+        (
+            vec![("lora_slot", 0.0), ("lora_scale", -0.5)],
+            vec![],
+            true,
+            "lora active negative scale",
+        ),
+        (
+            vec![("lora_slot", 0.0), ("lora_scale", -0.0)],
+            vec![],
+            false,
+            "lora negative zero scale",
+        ),
+        (
+            vec![("lora_slot", 0.0), ("lora_scale", f32::NAN)],
+            vec![],
+            false,
+            "lora NaN scale",
+        ),
+        (
+            vec![("lora_slot", f32::INFINITY), ("lora_scale", 1.0)],
+            vec![],
+            false,
+            "lora Inf slot",
+        ),
+        (
+            vec![("lora_slot", -1.0), ("lora_scale", 1.0)],
+            vec![],
+            false,
+            "lora negative slot",
+        ),
+        (
+            vec![("span_lora_slot", 1.0), ("span_lora_scale", 1.0)],
+            vec![],
+            false,
+            "span_lora with empty untrusted_spans",
+        ),
+        (
+            vec![("span_lora_slot", 1.0), ("span_lora_scale", 1.0)],
+            vec![[0, 2]],
+            true,
+            "span_lora with non-empty untrusted_spans",
+        ),
+        (
+            vec![("span_lora_slot", 1.0), ("span_lora_scale", f32::INFINITY)],
+            vec![[0, 2]],
+            false,
+            "span_lora Inf scale",
+        ),
+    ] {
+        let active = worker.active[slot].as_mut().unwrap();
+        active.incoming.prompt.core_parameters =
+            params.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+        active.incoming.prompt.untrusted_spans = spans;
+        assert_eq!(worker.step_needs_lora(&step), expected, "{label}");
+    }
+
+    // Mixed 2-lane step: lane 0 Stock, lane 1 Secure with non-empty untrusted_spans => true.
+    let other_slot = usize::from(slot == 0);
+    if let Some(other_req) = worker.active[other_slot].as_ref().map(|a| a.request) {
+        let mut mixed: ScheduledStep = (*step).clone();
+        mixed.lanes.push(crate::scheduler::ScheduledLane {
+            request: other_req,
+            start_position: 0,
+            tokens: 1,
+        });
+        {
+            let active = worker.active[slot].as_mut().unwrap();
+            active.incoming.prompt.core_parameters.clear();
+            active.incoming.prompt.untrusted_spans.clear();
+        }
+        {
+            let other_active = worker.active[other_slot].as_mut().unwrap();
+            other_active.incoming.prompt.core_parameters = [
+                ("span_lora_slot".to_owned(), 1.0),
+                ("span_lora_scale".to_owned(), 1.0),
+            ]
+            .into_iter()
+            .collect();
+            other_active.incoming.prompt.untrusted_spans = vec![[1, 3]];
+        }
+        assert!(worker.step_needs_lora(&mixed));
+    }
+
+    // (f) Failed submit (Err and Ok(None)) must NOT advance lora_global_active_gpu.
+    {
+        let active = worker.active[slot].as_mut().unwrap();
+        active.incoming.prompt.core_parameters = [
+            ("lora_slot".to_owned(), 0.0),
+            ("lora_scale".to_owned(), 1.0),
+        ]
+        .into_iter()
+        .collect();
+        active.incoming.prompt.untrusted_spans.clear();
+    }
+    struct FailingSidebandExecutor {
+        inner: TimingStubExecutor,
+        fence: u64,
+        return_none: bool,
+        saw_enable: bool,
+    }
+    impl RuntimeExecutor for FailingSidebandExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            self.inner.manifest()
+        }
+        fn can_submit_step(&self, g: usize, req_empty: bool, blocks: bool) -> bool {
+            self.inner.can_submit_step(g, req_empty, blocks)
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(self.fence))
+        }
+        fn submit_step(
+            &mut self,
+            _: usize,
+            _: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<Fence>> {
+            Err(Error::execution(
+                ExecutionError::Worker,
+                "expected submit_step_with_sideband",
+            ))
+        }
+        fn submit_step_with_sideband(
+            &mut self,
+            _: usize,
+            _: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+            sideband: crate::execution::StepSideband,
+        ) -> Result<Option<Fence>> {
+            self.saw_enable = sideband
+                .persistent_uploads
+                .iter()
+                .any(|u| u.buffer == "lora_global_active" && u.bytes == 1i32.to_le_bytes());
+            if self.return_none {
+                Ok(None)
+            } else {
+                Err(Error::execution(
+                    ExecutionError::Worker,
+                    "injected sideband submit failure",
+                ))
+            }
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            self.inner.poll()
+        }
+        fn park(&self) -> bool {
+            self.inner.park()
+        }
+        fn outstanding(&self) -> usize {
+            self.inner.outstanding()
+        }
+        fn has_copy_gate(&self) -> bool {
+            self.inner.has_copy_gate()
+        }
+        fn set_offload_background_urgent(&self, urgent: bool) {
+            self.inner.set_offload_background_urgent(urgent)
+        }
+        fn close(&mut self) -> Shutdown {
+            self.inner.close()
+        }
+    }
+
+    worker.lora_global_active_gpu = Some(false);
+    let err_fence = exec.next_fence().unwrap().0;
+    let mut err_exec = FailingSidebandExecutor {
+        inner: TimingStubExecutor::new(&fixture.config),
+        fence: err_fence,
+        return_none: false,
+        saw_enable: false,
+    };
+    assert!(worker.submit(&mut err_exec, &step).is_err());
+    assert!(err_exec.saw_enable);
+    assert_eq!(worker.lora_global_active_gpu, Some(false));
+
+    let mut none_exec = FailingSidebandExecutor {
+        inner: TimingStubExecutor::new(&fixture.config),
+        fence: err_fence + 1,
+        return_none: true,
+        saw_enable: false,
+    };
+    let (sender2, receiver2) = mpsc::channel();
+    let (incoming_c, _gen_c) = fixture.incoming(vec![9, 10, 11, 12], 4);
+    sender2.send(WorkerMessage::Text(vec![incoming_c])).unwrap();
+    let mut worker2 = fixture.worker(receiver2);
+    worker2.inputs = Some(crate::model::Inputs::new(worker2.config, exec.manifest()).unwrap());
+    worker2.has_lora_global_active = true;
+    worker2.lora_global_active_gpu = Some(false);
+    let _ = worker2.admit().unwrap();
+    let mut stub2 = TimingStubExecutor::new(&fixture.config);
+    submit_and_complete(&mut worker2, &mut stub2, GraphKind::Init, None);
+    let step2 = worker2.plan().unwrap().0.expect("prefill step 2");
+    let slot2 = step2.lanes[0].request.slot as usize;
+    worker2.active[slot2]
+        .as_mut()
+        .unwrap()
+        .incoming
+        .prompt
+        .core_parameters = [
+        ("lora_slot".to_owned(), 0.0),
+        ("lora_scale".to_owned(), 1.0),
+    ]
+    .into_iter()
+    .collect();
+    none_exec.fence = stub2.next_fence().unwrap().0;
+    assert!(worker2.submit(&mut none_exec, &step2).is_err());
+    assert!(none_exec.saw_enable);
+    assert_eq!(worker2.lora_global_active_gpu, Some(false));
+
+    // (g) handle_upload_rank_buffers preserves cache for unrelated buffers and resets to None
+    //     when ANY rank (here rank 1) targets lora_global_active.
+    worker.lora_global_active_gpu = Some(true);
+    worker
+        .handle_upload_rank_buffers(
+            &mut exec,
+            vec![vec![crate::execution::OwnedUpload {
+                buffer: "other_buf".into(),
+                offset: 0,
+                bytes: vec![0u8; 4],
+            }]],
+        )
+        .unwrap();
+    assert_eq!(worker.lora_global_active_gpu, Some(true));
+
+    worker
+        .handle_upload_rank_buffers(
+            &mut exec,
+            vec![
+                vec![],
+                vec![crate::execution::OwnedUpload {
+                    buffer: "lora_global_active".into(),
+                    offset: 0,
+                    bytes: 1i32.to_le_bytes().to_vec(),
+                }],
+            ],
+        )
+        .unwrap();
+    assert_eq!(worker.lora_global_active_gpu, None);
+}
