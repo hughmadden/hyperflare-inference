@@ -437,6 +437,7 @@ fn prepare_shared(root: &Path, rank: usize) -> Arc<offload::Shared> {
             shard: Some((rank, WORLD)),
             integrated: false,
             max_sequence_pages: None,
+            rank_numa_nodes: None,
         },
         &IdentityRegistrar,
     )

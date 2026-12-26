@@ -541,6 +541,7 @@ fn run_spanning_rank_zero(root: &Path, manager_addr: &str, gpu_seed: u8, disk_li
             shard: Some((0, WORLD)),
             integrated: false,
             max_sequence_pages: None,
+            rank_numa_nodes: None,
         },
         &IdentityRegistrar,
     )
@@ -793,6 +794,7 @@ fn run_spanning_peer(
             shard: Some((rank, WORLD)),
             integrated: false,
             max_sequence_pages: None,
+            rank_numa_nodes: None,
         },
         &IdentityRegistrar,
     )
@@ -1201,6 +1203,7 @@ impl SingleProcessInstance {
                 shard: None,
                 integrated: false,
                 max_sequence_pages: None,
+                rank_numa_nodes: None,
             },
             &IdentityRegistrar,
         )

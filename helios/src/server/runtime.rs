@@ -9484,6 +9484,7 @@ mod tests {
                 shard: None,
                 integrated: false,
                 max_sequence_pages: None,
+                rank_numa_nodes: None,
             },
             &IdentityRegistrar,
         )
@@ -9622,6 +9623,7 @@ mod tests {
                 shard: Some((0, 2)),
                 integrated: false,
                 max_sequence_pages: None,
+                rank_numa_nodes: None,
             },
             &IdentityRegistrar,
         )

@@ -219,21 +219,24 @@ impl PrefixCacheOffload {
             .checked_add(intake)
             .ok_or("prefix cache host memory overflows the device budget")?;
         let pinned = memory - input_memory_bytes(memory, inputs.input_staging != 0);
-        let mapped = if disk || self.pool.is_some() {
-            pinned + intake
-        } else {
-            (pinned + intake).div_ceil(ranks.max(1) as u64)
-        };
-        // Pool copy streams and events are fixed headroom. Hello's shared regions or
-        // remote data staging are budgeted separately before sizing GPU caches.
-        let margin = self.store_device_margin_bytes();
-        let tiers = if capture.is_some() || memory != 0 || disk {
-            mapped.div_ceil(512) + margin
+        let split = !disk && self.pool.is_none() && self.compression == KvCompression::Off;
+        let slab_total = pinned + intake;
+        let mapped = mapped_slab_bytes(slab_total, ranks.max(1), split);
+        let hugetlb_fits = slab_fits_hugetlb_2mb(
+            layout,
+            slab_total,
+            ranks.max(1),
+            split,
+            inputs.rank_numa_nodes.as_deref(),
+        );
+        // All tiers share the rank worker and its codec workspace. Pool regions
+        // and remote data staging are budgeted separately at startup.
+        let device = if capture.is_some() || memory != 0 || disk || self.pool.is_some() {
+            slab_page_table_bytes(mapped, hugetlb_fits) + self.store_device_margin_bytes()
         } else {
             0
         };
-        let pool = if self.pool.is_some() { margin } else { 0 };
-        Ok((tiers + pool, host))
+        Ok((device, host))
     }
 
     fn store_device_margin_bytes(&self) -> u64 {
@@ -242,6 +245,294 @@ impl PrefixCacheOffload {
             KvCompression::Off | KvCompression::Cpu => STORE_DEVICE_MARGIN_BYTES,
         }
     }
+}
+
+/// Bytes of host memory each GPU maps for a slab.
+///
+/// A rank-split pool maps only each rank's share into that rank's device. A
+/// single registered pool (including compressed local, disk, and pooled stores)
+/// maps the whole host slab once per device even though the process allocates
+/// only one physical mapping shared across all rank contexts.
+fn mapped_slab_bytes(slab_total: u64, ranks: usize, split: bool) -> u64 {
+    if split && ranks > 1 {
+        slab_total.div_ceil(ranks as u64)
+    } else {
+        slab_total
+    }
+}
+
+/// Per-device GPU page-table VRAM overhead for `mapped` bytes of pinned host memory.
+///
+/// Standard 4 KiB host mappings consume ~2 MiB/GiB (`ceil(mapped / 512)`). When explicit
+/// 2 MiB `MAP_HUGETLB` backing is active and the entire slab fits in free 2 MiB hugepages,
+/// the NVIDIA compound-page fast path (`nv_get_compound_order`) maps 2 MiB PDEs directly
+/// (~4 KiB/GiB, 512x smaller).
+fn slab_page_table_bytes(mapped: u64, hugetlb_fits: bool) -> u64 {
+    if mapped == 0 {
+        return 0;
+    }
+    if hugetlb_fits {
+        mapped.div_ceil(512 * 512)
+    } else {
+        mapped.div_ceil(512)
+    }
+}
+
+/// Whether a host prefix slab of `total_bytes` fits cleanly into currently free 2 MiB
+/// hugepages without falling back to 4 KiB mappings.
+///
+/// Placement demand is charged to the nodes that actually back it: rank-split
+/// parts use each rank's real layout share and device NUMA affinity, while a
+/// shared mapping or a rank without affinity interleaves its pages round-robin
+/// (with remainder pages on the earliest allowed nodes) across the allowed
+/// nodes. Each node's shortfall above local free bytes draws from the single
+/// shared overcommit allowance.
+fn hugetlb_fits_slab_placement(
+    total_bytes: u64,
+    split_parts: Option<&[u64]>,
+    rank_numa_nodes: Option<&[Option<u32>]>,
+    budget: &flare_eos::Hugetlb2mbBudget,
+) -> bool {
+    const HUGETLB_2MB_U64: u64 = flare_eos::HUGETLB_2MB as u64;
+    if total_bytes == 0 {
+        return false;
+    }
+    let nodes = &budget.per_node_available_bytes;
+    let local_nodes = &budget.per_node_local_bytes;
+    if nodes.is_empty()
+        || nodes.len() != local_nodes.len()
+        || nodes.len() != budget.node_ids.len()
+    {
+        return false;
+    }
+    let add_interleaved = |node_needs: &mut [u64], rounded: u64| -> bool {
+        let pages = rounded / HUGETLB_2MB_U64;
+        let count = node_needs.len() as u64;
+        let base = pages / count;
+        let remainder = pages % count;
+        for (index, need) in node_needs.iter_mut().enumerate() {
+            let share_pages = base + u64::from((index as u64) < remainder);
+            let Some(share) = share_pages.checked_mul(HUGETLB_2MB_U64) else {
+                return false;
+            };
+            let Some(next) = need.checked_add(share) else {
+                return false;
+            };
+            *need = next;
+        }
+        true
+    };
+    let mut node_needs = vec![0u64; nodes.len()];
+    if let Some(parts) = split_parts {
+        if parts.is_empty()
+            || rank_numa_nodes.is_some_and(|rank_nodes| rank_nodes.len() != parts.len())
+        {
+            return false;
+        }
+        let mut total_demand = 0u64;
+        for (rank, &raw_part) in parts.iter().enumerate() {
+            if raw_part == 0 {
+                return false;
+            }
+            let Some(rounded) = raw_part.checked_next_multiple_of(HUGETLB_2MB_U64) else {
+                return false;
+            };
+            let Some(next_total) = total_demand.checked_add(rounded) else {
+                return false;
+            };
+            total_demand = next_total;
+            let node = rank_numa_nodes.and_then(|rank_nodes| rank_nodes[rank]);
+            match node.and_then(|node_id| {
+                budget
+                    .node_ids
+                    .iter()
+                    .position(|&allowed| allowed == node_id)
+            }) {
+                Some(index) => {
+                    let Some(next) = node_needs[index].checked_add(rounded) else {
+                        return false;
+                    };
+                    node_needs[index] = next;
+                }
+                None => {
+                    // A rank without NUMA affinity, or whose affinity is outside
+                    // the allowed set, maps with `MPOL_INTERLEAVE` across nodes.
+                    if !add_interleaved(&mut node_needs, rounded) {
+                        return false;
+                    }
+                }
+            }
+        }
+        if budget.total_available_bytes < total_demand {
+            return false;
+        }
+    } else {
+        // A non-split store allocates one process-local mapping and registers it
+        // once for every rank context; each device maps that same slab, which is
+        // charged separately in `mapped_slab_bytes`. The hugepage fit therefore
+        // needs one physical rounded slab, interleaved across the allowed nodes.
+        let Some(rounded) = total_bytes.checked_next_multiple_of(HUGETLB_2MB_U64) else {
+            return false;
+        };
+        if budget.total_available_bytes < rounded
+            || !add_interleaved(&mut node_needs, rounded)
+        {
+            return false;
+        }
+    }
+    if nodes
+        .iter()
+        .zip(&node_needs)
+        .any(|(&available, &need)| available < need)
+    {
+        return false;
+    }
+    // Every deficient node draws its shortfall from the one shared overcommit
+    // allowance. Summing shortfalls prevents granting that allowance separately
+    // to each node.
+    let shortfall: u64 = local_nodes
+        .iter()
+        .zip(&node_needs)
+        .fold(0u64, |sum, (&local, &need)| {
+            sum.saturating_add(need.saturating_sub(local))
+        });
+    shortfall <= budget.shared_overcommit_bytes
+}
+
+/// Per-rank unrounded allocation bytes for a rank-split slab. Each rank part is
+/// `page_share * slot_count`, matching `SlabPool::try_sized_by_rank`. Synthetic
+/// callers with a different rank count fall back to equal parts.
+fn split_rank_slab_bytes(layout: &Layout, total_bytes: u64, ranks: usize) -> Option<Vec<u64>> {
+    if ranks == 0 {
+        return None;
+    }
+    if ranks != layout.ranks.len() {
+        let per_rank = total_bytes.div_ceil(ranks as u64);
+        return Some(vec![per_rank; ranks]);
+    }
+    let slots = total_bytes / layout.page_record_bytes;
+    if slots == 0 {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(ranks);
+    for rank in 0..ranks {
+        parts.push(layout.page_share(rank).checked_mul(slots as u64)?);
+    }
+    Some(parts)
+}
+
+/// Pure placement check for a slab described by layout shares and rank NUMA
+/// affinity. Production planning supplies the full budget snapshot and the
+/// actual device node per rank.
+fn hugetlb_fits_slab_budget_with_layout(
+    layout: &Layout,
+    total_bytes: u64,
+    ranks: usize,
+    split: bool,
+    rank_numa_nodes: Option<&[Option<u32>]>,
+    budget: &flare_eos::Hugetlb2mbBudget,
+) -> bool {
+    if total_bytes == 0 {
+        return false;
+    }
+    let parts = if split {
+        let Some(parts) = split_rank_slab_bytes(layout, total_bytes, ranks) else {
+            return false;
+        };
+        Some(parts)
+    } else {
+        None
+    };
+    hugetlb_fits_slab_placement(
+        total_bytes,
+        parts.as_deref(),
+        rank_numa_nodes,
+        budget,
+    )
+}
+
+/// Equal-share placement wrapper kept for reproducible arithmetic checks.
+#[cfg_attr(not(test), allow(dead_code))]
+fn hugetlb_fits_slab_budget(
+    total_bytes: u64,
+    ranks: usize,
+    split: bool,
+    budget: &flare_eos::Hugetlb2mbBudget,
+) -> bool {
+    if total_bytes == 0 || ranks == 0 {
+        return false;
+    }
+    let parts = split.then(|| {
+        let per_rank = total_bytes.div_ceil(ranks as u64);
+        vec![per_rank; ranks]
+    });
+    hugetlb_fits_slab_placement(total_bytes, parts.as_deref(), None, budget)
+}
+
+/// Legacy placement-budget wrapper for callers that supply per-node available
+/// bytes directly. Production planning supplies the full snapshot through
+/// [`hugetlb_fits_slab_budget_with_layout`], including local bytes, shared
+/// overcommit, layout rank shares and device NUMA topology.
+#[cfg_attr(not(test), allow(dead_code))]
+fn hugetlb_fits_slab_counts(
+    total_bytes: u64,
+    ranks: usize,
+    split: bool,
+    total_available_bytes: Option<u64>,
+    per_node_available_bytes: Option<&[u64]>,
+) -> bool {
+    let Some(total_available_bytes) = total_available_bytes else {
+        return false;
+    };
+    let Some(per_node_available_bytes) = per_node_available_bytes else {
+        return false;
+    };
+    if per_node_available_bytes.is_empty() {
+        return false;
+    }
+    let budget = flare_eos::Hugetlb2mbBudget {
+        total_available_bytes,
+        node_ids: (0..per_node_available_bytes.len() as u32).collect(),
+        per_node_available_bytes: per_node_available_bytes.to_vec(),
+        per_node_local_bytes: per_node_available_bytes.to_vec(),
+        shared_overcommit_bytes: 0,
+    };
+    if total_bytes == 0 || ranks == 0 {
+        return false;
+    }
+    let parts = split.then(|| {
+        let per_rank = total_bytes.div_ceil(ranks as u64);
+        vec![per_rank; ranks]
+    });
+    hugetlb_fits_slab_placement(total_bytes, parts.as_deref(), None, &budget)
+}
+
+fn slab_fits_hugetlb_2mb(
+    layout: &Layout,
+    total_bytes: u64,
+    ranks: usize,
+    split: bool,
+    rank_numa_nodes: Option<&[Option<u32>]>,
+) -> bool {
+    if !flare_eos::host_hugetlb_enabled() {
+        return false;
+    }
+    // Match the mapping precheck: subtract reservations and consumed surplus
+    // from free pages, and fail closed if counters are unavailable so a later
+    // regular-mapping fallback does not invalidate the 4 KiB PTE budget. One
+    // snapshot supplies the aggregate, per-node and shared-overcommit budgets;
+    // summing per-node availability would count global overcommit once per node.
+    let Some(budget) = flare_eos::available_hugetlb_2mb_budget() else {
+        return false;
+    };
+    hugetlb_fits_slab_budget_with_layout(
+        layout,
+        total_bytes,
+        ranks,
+        split,
+        rank_numa_nodes,
+        &budget,
+    )
 }
 
 /// Slots for two publication bursts and two streaming windows (the non-borrowable
@@ -279,17 +570,10 @@ fn target_intake_slots(
     }
 }
 
-/// Per-owner headroom for transfer streams, events, and their driver allocations on each GPU
-/// for uncompressed or CPU-compressed offload (`RankWorker::open` creates one stream and one
-/// event per rank per copier: 1 per GPU for a single local store or pool, 2 per GPU for a local
-/// `CompositeStore`). `headroom_inner()` / `headroom_with_inputs()` charge this margin once for
-/// local tiers and once for the remote pool when both are enabled (`2 owners × 6 MiB = 12 MiB`
-/// total per GPU, vs `2 × 16 MiB = 32 MiB` for GPU-compressed offload).
+/// Per-device headroom for the shared rank worker's stream, event, and driver allocations.
 const STORE_DEVICE_MARGIN_BYTES: u64 = 6 << 20;
 
-/// GPU-codec offload retains a wider per-owner GPU margin for codec scratch, streams, and
-/// driver allocations (`16 MiB` per owner; `2 × 16 MiB = 32 MiB` total per GPU when both local
-/// tiers and a remote pool are enabled in `headroom_inner()` / `headroom_with_inputs()`).
+/// Per-device headroom when the shared worker also owns GPU codec scratch.
 const GPU_CODEC_STORE_DEVICE_MARGIN_BYTES: u64 = 16 << 20;
 
 /// Parse a byte count with an optional binary K, M, G, or T suffix, with or
@@ -360,7 +644,7 @@ pub struct Resolved {
 }
 
 /// Runtime sizing and topology inputs for [`prepare_with_inputs`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct PrepareInputs {
     /// Maximum concurrent active sequences (`max_active`) for intake row sizing.
     pub max_active: usize,
@@ -375,6 +659,10 @@ pub struct PrepareInputs {
     /// When `Some(limit)`, `headroom_inner` bounds `pool_only()`'s capture chain to
     /// `local_pages.min(limit.get())` because no single sequence chain exceeds `limit` pages.
     pub max_sequence_pages: Option<NonZeroU64>,
+    /// Actual host NUMA node for each rank's split mapping, in rank order.
+    /// `None` per rank means that rank interleaves across allowed nodes; `None`
+    /// for the whole vector leaves legacy even-distribution planning.
+    pub rank_numa_nodes: Option<Vec<Option<u32>>>,
 }
 
 /// Elapsed durations for host prefix-cache startup sub-steps.
@@ -478,12 +766,32 @@ impl Prepared {
         let mut parts = Vec::new();
         if let Some(pool) = &self.memory_pool {
             let mut details = vec![format!("{} slots", pool.slot_count())];
+            let backing = pool.backing();
+            let hugetlb_detail = if backing.hugetlb_bytes > 0 {
+                if backing.regular_bytes == 0 {
+                    Some("2M hugetlb".to_owned())
+                } else {
+                    Some(format!(
+                        "2M hugetlb {} + regular {}",
+                        gibibytes(backing.hugetlb_bytes as u64),
+                        gibibytes(backing.regular_bytes as u64),
+                    ))
+                }
+            } else {
+                None
+            };
             if pool.rank_parts().is_some() {
                 details.push("split by rank".to_owned());
+                if let Some(detail) = hugetlb_detail {
+                    details.push(detail);
+                }
                 if let Some(allocate) = self.timings.slab_populate {
                     details.push(format!("allocate {}", elapsed_seconds(allocate)));
                 }
             } else {
+                if let Some(detail) = hugetlb_detail {
+                    details.push(detail);
+                }
                 if let Some(populate) = self.timings.slab_populate {
                     details.push(format!("populate {}", elapsed_seconds(populate)));
                 }
@@ -708,6 +1016,14 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
     mut on_step: impl FnMut(&str),
     scan_observer: Option<std::sync::Arc<dyn ScanObserver>>,
 ) -> Result<Preparation> {
+    let headroom_inputs = PrepareInputs {
+        max_active: inputs.max_active,
+        input_staging: inputs.input_staging,
+        shard: inputs.shard,
+        integrated: inputs.integrated,
+        max_sequence_pages: inputs.max_sequence_pages,
+        rank_numa_nodes: inputs.rank_numa_nodes.clone(),
+    };
     let PrepareInputs {
         max_active,
         input_staging,
@@ -801,7 +1117,7 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
         let (_, host) = effective.headroom_inner(
             contexts.len(),
             &layout,
-            inputs,
+            headroom_inputs,
             local_pages,
             host_budget,
         )?;

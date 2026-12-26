@@ -185,6 +185,175 @@ pub fn map_host(bytes: usize) -> io::Result<usize> {
     Ok(ptr as usize)
 }
 
+/// Allocate a standard host mapping; identical to [`map_host`] on Windows.
+pub fn map_host_standard(bytes: usize) -> io::Result<usize> {
+    map_host(bytes)
+}
+
+/// Explicit 2 MiB Linux `MAP_HUGETLB` page size (`2,097,152` bytes).
+pub const HUGETLB_2MB: usize = 2 << 20;
+
+/// Round `bytes` up to a non-zero multiple of [`HUGETLB_2MB`].
+pub fn align_up_hugetlb_2mb(bytes: usize) -> Option<usize> {
+    if bytes == 0 {
+        return None;
+    }
+    bytes.checked_next_multiple_of(HUGETLB_2MB)
+}
+
+/// Reports whether Linux 2 MiB `MAP_HUGETLB` host backing is active; always `false` on Windows.
+pub fn host_hugetlb_enabled() -> bool {
+    false
+}
+
+/// Returns the actual mapped length for a host buffer returned by [`map_host`].
+pub fn host_mapping_len(_address: usize, requested_bytes: usize) -> usize {
+    requested_bytes
+}
+
+/// Reports whether `address` is a tracked 2 MiB `MAP_HUGETLB` mapping; always `false` on Windows.
+pub fn is_hugetlb_mapping(_address: usize) -> bool {
+    false
+}
+
+/// Explicit 2 MiB `MAP_HUGETLB` mapping is Linux-only; always returns `None` on Windows.
+pub fn try_map_hugetlb_2mb(_bytes: usize) -> Option<(usize, usize)> {
+    None
+}
+
+/// Explicit 2 MiB `MAP_HUGETLB` mapping is Linux-only; always returns `Unsupported` on Windows.
+pub fn try_map_hugetlb_2mb_result(
+    _bytes: usize,
+    _numa_node: Option<u32>,
+) -> io::Result<(usize, usize)> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "2 MiB MAP_HUGETLB is only supported on Linux",
+    ))
+}
+
+/// Free 2 MiB `MAP_HUGETLB` bytes on a NUMA node; always `None` on Windows.
+pub fn free_hugetlb_2mb_bytes_on_node(_node: u32) -> Option<u64> {
+    None
+}
+
+/// Per-node free 2 MiB `MAP_HUGETLB` bytes; always `None` on Windows.
+pub fn allowed_node_free_hugetlb_2mb_bytes() -> Option<Vec<(u32, u64)>> {
+    None
+}
+
+pub fn available_hugetlb_2mb_pages(
+    free_pages: u64,
+    reserved_pages: u64,
+    overcommit_pages: u64,
+    surplus_pages: u64,
+) -> u64 {
+    let unreserved_free = free_pages.saturating_sub(reserved_pages);
+    let reserved_beyond_free = reserved_pages.saturating_sub(free_pages);
+    let overcommit_consumed = surplus_pages.max(reserved_beyond_free);
+    unreserved_free.saturating_add(overcommit_pages.saturating_sub(overcommit_consumed))
+}
+
+pub fn available_hugetlb_2mb_bytes_from_pages(
+    free_pages: u64,
+    reserved_pages: u64,
+    overcommit_pages: u64,
+    surplus_pages: u64,
+) -> u64 {
+    available_hugetlb_2mb_pages(
+        free_pages,
+        reserved_pages,
+        overcommit_pages,
+        surplus_pages,
+    )
+    .saturating_mul(2 * 1024 * 1024)
+}
+
+pub fn available_hugetlb_2mb_budget() -> Option<crate::Hugetlb2mbBudget> {
+    None
+}
+
+/// Pure budget arithmetic shared with the Linux implementation for tests.
+pub fn hugetlb_2mb_budget_from_node_free_pages(
+    node_free_pages: &[u64],
+    reserved_pages: u64,
+    overcommit_pages: u64,
+    surplus_pages: u64,
+) -> crate::Hugetlb2mbBudget {
+    let page_bytes = 2 * 1024 * 1024u64;
+    let total_free_pages = node_free_pages
+        .iter()
+        .copied()
+        .fold(0u64, u64::saturating_add);
+    let total_available_bytes = available_hugetlb_2mb_pages(
+        total_free_pages,
+        reserved_pages,
+        overcommit_pages,
+        surplus_pages,
+    )
+    .saturating_mul(page_bytes);
+    let shared_overcommit_pages = overcommit_pages.saturating_sub(
+        surplus_pages.max(reserved_pages.saturating_sub(total_free_pages)),
+    );
+    let per_node_available_bytes = node_free_pages
+        .iter()
+        .map(|&free_pages| {
+            available_hugetlb_2mb_pages(
+                free_pages,
+                reserved_pages,
+                overcommit_pages,
+                surplus_pages,
+            )
+            .saturating_mul(page_bytes)
+        })
+        .collect();
+    let per_node_local_bytes = node_free_pages
+        .iter()
+        .map(|&free_pages| free_pages.saturating_sub(reserved_pages).saturating_mul(page_bytes))
+        .collect();
+    crate::Hugetlb2mbBudget {
+        total_available_bytes,
+        node_ids: (0..node_free_pages.len() as u32).collect(),
+        per_node_available_bytes,
+        per_node_local_bytes,
+        shared_overcommit_bytes: shared_overcommit_pages.saturating_mul(page_bytes),
+    }
+}
+
+/// Aggregate available bytes and per-node local (non-overcommit) bytes.
+pub fn available_hugetlb_2mb_budget_from_node_free_pages(
+    node_free_pages: &[u64],
+    reserved_pages: u64,
+    overcommit_pages: u64,
+    surplus_pages: u64,
+) -> (u64, Vec<u64>) {
+    let budget = hugetlb_2mb_budget_from_node_free_pages(
+        node_free_pages,
+        reserved_pages,
+        overcommit_pages,
+        surplus_pages,
+    );
+    (budget.total_available_bytes, budget.per_node_local_bytes)
+}
+
+pub fn available_hugetlb_2mb_bytes() -> Option<u64> {
+    None
+}
+
+pub fn allowed_node_available_hugetlb_2mb_bytes() -> Option<Vec<(u32, u64)>> {
+    None
+}
+
+/// Total free 2 MiB `MAP_HUGETLB` bytes; always `None` on Windows.
+pub fn free_hugetlb_2mb_bytes() -> Option<u64> {
+    None
+}
+
+/// Fixed 2 MiB `MAP_HUGETLB` mapping is Linux-only; always returns `None` on Windows.
+pub fn try_map_fixed_hugetlb_2mb(_address: usize, _bytes: usize) -> Option<usize> {
+    None
+}
+
 /// Reports whether Linux transparent huge page faults are non-blocking; always `false` on Windows.
 pub fn thp_prefault_is_nonblocking() -> bool {
     false

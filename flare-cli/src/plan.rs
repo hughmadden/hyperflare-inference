@@ -442,6 +442,7 @@ mod tests {
                 total: 16 << 30,
             },
             multi_processor_count: None,
+            host_numa_node: None,
         }
     }
 
@@ -873,6 +874,7 @@ mod tests {
                 total: total_gib << 30,
             },
             multi_processor_count: None,
+            host_numa_node: None,
         };
         let report = plan(
             arguments(dir, &core, &profile, &config, &[]),

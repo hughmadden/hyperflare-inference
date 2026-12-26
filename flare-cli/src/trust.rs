@@ -950,6 +950,7 @@ mod tests {
                 total: 128 << 30,
             },
             multi_processor_count: Some(48),
+            host_numa_node: None,
         };
 
         for extra in [

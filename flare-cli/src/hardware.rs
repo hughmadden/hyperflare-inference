@@ -293,6 +293,7 @@ mod tests {
                     total: 128 << 30,
                 },
                 multi_processor_count: Some(48),
+                host_numa_node: None,
             }],
             host_ram: Some(MemorySnapshot {
                 free: 112 << 30,
@@ -404,6 +405,7 @@ mod tests {
                     total: 32 << 30,
                 },
                 multi_processor_count: Some(170),
+                host_numa_node: None,
             },
             DeviceCapability {
                 architecture: [12, 1],
@@ -413,6 +415,7 @@ mod tests {
                     total: 128 << 30,
                 },
                 multi_processor_count: Some(48),
+                host_numa_node: None,
             },
         ];
         overlay_device_capabilities(&mut topo, &devices);
@@ -485,6 +488,7 @@ mod tests {
                     total: 24 << 30,
                 },
                 multi_processor_count: Some(170),
+                host_numa_node: None,
             },
             DeviceCapability {
                 architecture: [12, 0],
@@ -494,6 +498,7 @@ mod tests {
                     total: 24 << 30,
                 },
                 multi_processor_count: Some(170),
+                host_numa_node: None,
             },
             DeviceCapability {
                 architecture: [12, 0],
@@ -503,6 +508,7 @@ mod tests {
                     total: 32 << 30,
                 },
                 multi_processor_count: Some(170),
+                host_numa_node: None,
             },
         ];
         overlay_device_capabilities(&mut nvml_failed_discrete, &discrete_caps);

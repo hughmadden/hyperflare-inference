@@ -4060,6 +4060,7 @@ mod download_root_workflow_tests {
                 total: 32 << 30,
             },
             multi_processor_count: Some(170),
+            host_numa_node: None,
         };
         let mut probed = Vec::new();
         let selection = desktop_capability_selection_with(

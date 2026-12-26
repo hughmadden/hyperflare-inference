@@ -1163,6 +1163,11 @@ impl ThreadedExecutor {
                 ));
             }
         }
+        // Pin rank zero to its GPU's host NUMA node before allocating its double-buffered
+        // pinned frames so first-touch places them on the local socket. Restore prior
+        // affinity automatically if startup fails before returning.
+        let rank0_numa = crate::numa::device_numa_node(manifest.device);
+        let mut rank0_pin = crate::numa::pin_scope(rank0_numa, "flare-rank-0");
         let max_uploads = manifest
             .graphs
             .iter()
@@ -1192,9 +1197,18 @@ impl ThreadedExecutor {
             let (replies, receiver) = mpsc::channel();
             let peer_ring = result.ring.clone();
             let peer_watchdog = result.watchdog_state.clone();
+            let peer_device = manifest.device;
+            let rank_name = format!("flare-rank-{}", index + 1);
+            let thread_label = rank_name.clone();
             let thread = thread::Builder::new()
-                .name(format!("flare-rank-{}", index + 1))
+                .name(rank_name)
                 .spawn(move || {
+                    if crate::numa::pin_current_thread_for_device(peer_device, &thread_label)
+                        .is_none()
+                        && rank0_numa.is_some()
+                    {
+                        crate::numa::restore_initial_affinity();
+                    }
                     run_peer_thread(
                         index,
                         || {
@@ -1318,6 +1332,7 @@ impl ThreadedExecutor {
                 std::process::abort();
             },
         )?);
+        rank0_pin.disarm();
         Ok(Self(result))
     }
     #[cfg(feature = "server")]

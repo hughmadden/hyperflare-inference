@@ -137,6 +137,7 @@ fn startup_keeps_registration_through_attachment_and_store_drain() {
             shard: None,
             integrated: false,
             max_sequence_pages: None,
+            rank_numa_nodes: None,
         },
         &flare_selene::testing::IdentityRegistrar,
     )

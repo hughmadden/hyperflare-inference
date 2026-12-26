@@ -859,6 +859,10 @@ impl Transfers {
             let thread = std::thread::Builder::new()
                 .name(format!("flare-offload-{rank}"))
                 .spawn(move || {
+                    let _ = crate::numa::pin_current_thread_for_device(
+                        device,
+                        &format!("offload-rank-{rank}"),
+                    );
                     let worker = match RankWorker::open(
                         rank,
                         context,

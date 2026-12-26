@@ -3355,6 +3355,10 @@ impl NativeModel {
         }
         let reporter = phase.reporter();
         let scan_observer = std::sync::Arc::new(PhaseScanObserver(reporter.clone()));
+        let rank_numa_nodes = contexts
+            .iter()
+            .map(|(_, device)| crate::numa::device_numa_node(*device))
+            .collect();
         let prepared = crate::offload::prepare_with_inputs_budget_with_scan_progress(
             &options.prefix_cache,
             identity,
@@ -3366,6 +3370,7 @@ impl NativeModel {
                 shard,
                 integrated,
                 max_sequence_pages: Some(max_sequence_pages),
+                rank_numa_nodes: Some(rank_numa_nodes),
             },
             planned_host_budget,
             |step| reporter.step(step),

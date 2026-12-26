@@ -116,6 +116,7 @@ fn sharded_export_and_restore_use_each_ranks_real_record_file() {
                 shard: Some((rank, 2)),
                 integrated: false,
                 max_sequence_pages: None,
+                rank_numa_nodes: None,
             },
             &IdentityRegistrar,
         )
@@ -266,6 +267,7 @@ fn sharded_join_rejects_mismatched_compression_modes() {
                 shard: Some((rank, 2)),
                 integrated: false,
                 max_sequence_pages: None,
+                rank_numa_nodes: None,
             },
             &IdentityRegistrar,
         )
@@ -407,6 +409,7 @@ fn sharded_compressed_v4_store_fetch_truncate_and_restart_agree() {
                 shard: Some((rank, 2)),
                 integrated: false,
                 max_sequence_pages: None,
+                rank_numa_nodes: None,
             },
             &IdentityRegistrar,
         )
@@ -696,6 +699,7 @@ fn sharded_recovery_keeps_truncated_parents_and_prunes_unreadable_branches() {
             shard: Some((0, 2)),
             integrated: false,
             max_sequence_pages: None,
+            rank_numa_nodes: None,
         },
         &IdentityRegistrar,
     )
@@ -744,6 +748,7 @@ fn sharded_pool_with_compression_prepares_at_startup_while_memory_stays_rejected
                 shard: Some((0, 2)),
                 integrated: false,
                 max_sequence_pages: None,
+                rank_numa_nodes: None,
             },
             &IdentityRegistrar,
         )

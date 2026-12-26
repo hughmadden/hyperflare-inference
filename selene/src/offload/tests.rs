@@ -12,6 +12,7 @@ fn inputs(max_active: usize) -> PrepareInputs {
         shard: None,
         integrated: false,
         max_sequence_pages: None,
+        rank_numa_nodes: None,
     }
 }
 
@@ -49,6 +50,7 @@ fn prepare_with_inputs(
             shard,
             integrated: false,
             max_sequence_pages: None,
+            rank_numa_nodes: None,
         },
         &crate::testing::IdentityRegistrar,
     )
@@ -206,12 +208,13 @@ fn without_a_pool_nothing_for_it_is_budgeted_or_built() {
     let (device, host) = tiers
         .headroom_with_inputs(1, &layout, inputs(1), None)
         .unwrap();
-    // Static headroom covers the copier; Hello's regions are budgeted at startup.
+    // Local and pool tiers share one RankHub stream/event margin per device;
+    // Hello's regions are budgeted separately at startup.
     assert_eq!(
         pooled
             .headroom_with_inputs(1, &layout, inputs(1), None)
             .unwrap(),
-        (device + STORE_DEVICE_MARGIN_BYTES, host)
+        (device, host)
     );
     // A pool shares what the CPU reads, so its memory is mapped whole by the device
     // instead of split across ranks.
@@ -223,7 +226,7 @@ fn without_a_pool_nothing_for_it_is_budgeted_or_built() {
         .headroom_with_inputs(2, &layout, inputs(1), None)
         .unwrap()
         .0;
-    assert!(whole > split + STORE_DEVICE_MARGIN_BYTES, "{whole} {split}");
+    assert!(whole > split, "{whole} {split}");
     let alone = PrefixCacheOffload {
         pool: Some(pool("host:7000")),
         ..Default::default()
@@ -579,7 +582,7 @@ fn pool_only_sizes_registered_capture_and_headroom_for_local_ranks() {
             [0; 32],
             ranks,
             vec![(0, 0), (1, 1)],
-            test_inputs,
+            test_inputs.clone(),
             &registrar,
         )
         .unwrap() else {
@@ -603,7 +606,7 @@ fn pool_only_sizes_registered_capture_and_headroom_for_local_ranks() {
             options
                 .headroom_with_inputs(2, layout, test_inputs, Some(pages))
                 .unwrap(),
-            (2 * STORE_DEVICE_MARGIN_BYTES + bytes.div_ceil(512), bytes)
+            (STORE_DEVICE_MARGIN_BYTES + bytes.div_ceil(512), bytes)
         );
     }
 }
@@ -998,7 +1001,7 @@ fn integrated_disk_only_bounds_intake_without_warning_and_preserves_other_modes(
         ..inputs(active)
     };
     let (device, host) = disk_only
-        .headroom_with_inputs(1, &layout, integrated_inputs, None)
+        .headroom_with_inputs(1, &layout, integrated_inputs.clone(), None)
         .unwrap();
     assert_eq!(host, bounded_bytes);
     assert_eq!(
@@ -1016,7 +1019,13 @@ fn integrated_disk_only_bounds_intake_without_warning_and_preserves_other_modes(
     for budget in [0, bounded_bytes, soc_budget, explicit_limit_budget] {
         assert_eq!(
             disk_only
-                .headroom_with_inputs_for_budget(1, &layout, integrated_inputs, None, budget)
+                .headroom_with_inputs_for_budget(
+                    1,
+                    &layout,
+                    integrated_inputs.clone(),
+                    None,
+                    budget,
+                )
                 .unwrap()
                 .1,
             bounded_bytes
@@ -1026,7 +1035,7 @@ fn integrated_disk_only_bounds_intake_without_warning_and_preserves_other_modes(
             [0; 32],
             geometry.clone(),
             vec![(0, 0)],
-            integrated_inputs,
+            integrated_inputs.clone(),
             Some(budget),
             &crate::testing::IdentityRegistrar,
         )
@@ -1092,7 +1101,13 @@ fn integrated_disk_only_bounds_intake_without_warning_and_preserves_other_modes(
     };
     assert!(!warm_and_disk.disk_only());
     let (_, warm_host) = warm_and_disk
-        .headroom_with_inputs_for_budget(1, &layout, integrated_inputs, None, soc_budget)
+        .headroom_with_inputs_for_budget(
+            1,
+            &layout,
+            integrated_inputs.clone(),
+            None,
+            soc_budget,
+        )
         .unwrap();
     assert_eq!(warm_host, warm_bytes + bounded_bytes);
     let Preparation::Store(warm_prepared) = super::prepare_with_inputs_budget(
@@ -1100,7 +1115,7 @@ fn integrated_disk_only_bounds_intake_without_warning_and_preserves_other_modes(
         [0; 32],
         geometry.clone(),
         vec![(0, 0)],
-        integrated_inputs,
+        integrated_inputs.clone(),
         Some(warm_host - warm_bytes),
         &crate::testing::IdentityRegistrar,
     )
@@ -1121,7 +1136,13 @@ fn integrated_disk_only_bounds_intake_without_warning_and_preserves_other_modes(
         ..Default::default()
     };
     let (_, warm_only_host) = warm_only
-        .headroom_with_inputs_for_budget(1, &layout, integrated_inputs, None, soc_budget)
+        .headroom_with_inputs_for_budget(
+            1,
+            &layout,
+            integrated_inputs.clone(),
+            None,
+            soc_budget,
+        )
         .unwrap();
     assert_eq!(warm_only_host, warm_bytes);
     let (_, discrete_warm_host) = warm_and_disk
@@ -1136,7 +1157,7 @@ fn integrated_disk_only_bounds_intake_without_warning_and_preserves_other_modes(
     assert!(!disabled_disk.disk_only());
     assert_eq!(
         disabled_disk
-            .headroom_with_inputs(1, &layout, integrated_inputs, None)
+            .headroom_with_inputs(1, &layout, integrated_inputs.clone(), None)
             .unwrap(),
         (0, 0)
     );
@@ -1148,7 +1169,7 @@ fn integrated_disk_only_bounds_intake_without_warning_and_preserves_other_modes(
     };
     let pages = 32u64;
     let (_, direct_host) = pool_only_direct
-        .headroom_with_inputs(1, &layout, integrated_inputs, Some(pages))
+        .headroom_with_inputs(1, &layout, integrated_inputs.clone(), Some(pages))
         .unwrap();
     assert_eq!(direct_host, 0);
 
@@ -1159,7 +1180,7 @@ fn integrated_disk_only_bounds_intake_without_warning_and_preserves_other_modes(
         ..Default::default()
     };
     let (_, pool_host) = pool_only
-        .headroom_with_inputs(1, &layout, integrated_inputs, Some(pages))
+        .headroom_with_inputs(1, &layout, integrated_inputs.clone(), Some(pages))
         .unwrap();
     let expected_capture =
         full.max(pages as usize + layout.row_slots()) as u64 * layout.page_record_bytes;
@@ -1600,17 +1621,17 @@ fn host_memory_bytes_reports_positive_bounded_snapshot() {
 }
 
 #[test]
-fn device_margin_bytes_follow_compression_mode_and_owner_count() {
+fn device_margin_follows_compression_mode_and_is_shared_across_tiers() {
     let layout = Layout::new(&[crate::testing::geometry(64, &[("kv", 4096)], 4096)]).unwrap();
     let warm_memory: u64 = 64 << 20;
     let mapped_page_tables = warm_memory.div_ceil(512);
     let cases = [
-        (KvCompression::Off, 6u64 << 20, 12u64 << 20),
-        (KvCompression::Cpu, 6u64 << 20, 12u64 << 20),
-        (KvCompression::Gpu, 16u64 << 20, 32u64 << 20),
+        (KvCompression::Off, 6u64 << 20),
+        (KvCompression::Cpu, 6u64 << 20),
+        (KvCompression::Gpu, 16u64 << 20),
     ];
 
-    for (compression, single_owner_margin, two_owner_margin) in cases {
+    for (compression, worker_margin) in cases {
         let pool_only = PrefixCacheOffload {
             compression,
             pool: Some(pool("host:7000")),
@@ -1620,7 +1641,7 @@ fn device_margin_bytes_follow_compression_mode_and_owner_count() {
             pool_only
                 .headroom_with_inputs(1, &layout, inputs(1), None)
                 .unwrap(),
-            (single_owner_margin, 0),
+            (worker_margin, 0),
             "pool-only margin mismatch for {compression:?}"
         );
 
@@ -1633,7 +1654,7 @@ fn device_margin_bytes_follow_compression_mode_and_owner_count() {
             local_only
                 .headroom_with_inputs(1, &layout, inputs(1), None)
                 .unwrap(),
-            (mapped_page_tables + single_owner_margin, warm_memory),
+            (mapped_page_tables + worker_margin, warm_memory),
             "local-only margin mismatch for {compression:?}"
         );
 
@@ -1645,11 +1666,517 @@ fn device_margin_bytes_follow_compression_mode_and_owner_count() {
             local_and_pool
                 .headroom_with_inputs(1, &layout, inputs(1), None)
                 .unwrap(),
-            (mapped_page_tables + two_owner_margin, warm_memory),
+            (mapped_page_tables + worker_margin, warm_memory),
             "local+pool margin mismatch for {compression:?}"
         );
     }
 
     assert_eq!(STORE_DEVICE_MARGIN_BYTES, 6 << 20);
     assert_eq!(GPU_CODEC_STORE_DEVICE_MARGIN_BYTES, 16 << 20);
+}
+
+#[test]
+fn hugetlb_slab_fit_and_page_table_budget_match_dual_socket_hugepage_limits() {
+    const GIB: u64 = 1u64 << 30;
+    let free_total = 67_136u64 * flare_eos::HUGETLB_2MB as u64; // 131.125 GiB (dual-socket host post-Engram)
+    let free_per_node = [free_total / 2, free_total / 2]; // 65.5625 GiB/node
+
+    // 112 GiB checkpoint slab (from --prefix-cache-memory 128GiB with vision input share):
+    // split maps 14 GiB/rank = 56 GiB/node <= 65.56 GiB/node -> fits 100% in split mode.
+    // Non-split allocates one shared registered mapping of 112 GiB interleaved as
+    // 56 GiB/node <= 65.56 GiB/node, while each rank's GPU maps the full 112 GiB slab.
+    assert!(hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        true,
+        Some(free_total),
+        Some(&free_per_node),
+    ));
+    assert!(hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        false,
+        Some(free_total),
+        Some(&free_per_node),
+    ));
+    assert_eq!(mapped_slab_bytes(112 * GIB, 8, true), 14 * GIB);
+    assert_eq!(mapped_slab_bytes(112 * GIB, 8, false), 112 * GIB);
+
+    // 224 GiB checkpoint slab (from --prefix-cache-memory 256GiB):
+    // 28 GiB/rank = 112 GiB/node > 65.56 GiB/node -> must keep conservative 4K PTE reserve.
+    assert!(!hugetlb_fits_slab_counts(
+        224 * GIB,
+        8,
+        true,
+        Some(free_total),
+        Some(&free_per_node),
+    ));
+    assert!(!hugetlb_fits_slab_counts(
+        224 * GIB,
+        8,
+        false,
+        Some(free_total),
+        Some(&free_per_node),
+    ));
+
+    // Skewed NUMA nodes (100 GiB on node 0, 20 GiB on node 1): both a 112 GiB split
+    // mapping (56 GiB/node) and a shared 112 GiB interleaved mapping (56 GiB/node)
+    // need more than node 1 holds -> must not reduce VRAM PTE reserve.
+    assert!(!hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        true,
+        Some(120 * GIB),
+        Some(&[100 * GIB, 20 * GIB]),
+    ));
+    assert!(!hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        false,
+        Some(120 * GIB),
+        Some(&[100 * GIB, 20 * GIB]),
+    ));
+    assert!(!hugetlb_fits_slab_counts(112 * GIB, 8, true, None, None));
+    assert!(!hugetlb_fits_slab_counts(0, 8, true, Some(free_total), Some(&free_per_node)));
+
+    // 2 MiB compound PDEs shrink per-device GMMU page tables by 512x vs 4 KiB PTEs.
+    assert_eq!(slab_page_table_bytes(0, true), 0);
+    assert_eq!(slab_page_table_bytes(112 * GIB, false), 224 << 20);
+    assert_eq!(slab_page_table_bytes(112 * GIB, true), 448 << 10);
+    assert_eq!(slab_page_table_bytes(14 * GIB, false), 28 << 20);
+    assert_eq!(slab_page_table_bytes(14 * GIB, true), 56 << 10);
+
+    // Compressed local-only stores use a single registered pool shared across
+    // contexts: each device maps the full slab even though no disk/pool tier is
+    // configured. Do not divide the GPU mapping budget by rank count.
+    assert_eq!(mapped_slab_bytes(112 * GIB, 8, false), 112 * GIB);
+    assert_eq!(mapped_slab_bytes(112 * GIB, 8, true), 14 * GIB);
+    assert_eq!(mapped_slab_bytes(112 * GIB, 1, false), 112 * GIB);
+}
+
+
+#[test]
+fn hugetlb_planning_budget_uses_reservation_aware_availability() {
+    const GIB: u64 = 1u64 << 30;
+    const PAGE: u64 = flare_eos::HUGETLB_2MB as u64;
+    let free_pages = 112 * GIB / PAGE;
+    let reserved_pages = 40 * GIB / PAGE;
+    let overcommit_pages = 8 * GIB / PAGE;
+    let surplus_pages = 4 * GIB / PAGE;
+    let raw_free = free_pages * PAGE;
+    let available = flare_eos::available_hugetlb_2mb_bytes_from_pages(
+        free_pages,
+        reserved_pages,
+        overcommit_pages,
+        surplus_pages,
+    );
+    assert_eq!(available, (free_pages - reserved_pages + overcommit_pages - surplus_pages) * PAGE);
+    assert!(raw_free >= 112 * GIB);
+    assert!(available < 112 * GIB);
+
+    // Raw free pages would budget 4 KiB PTE overhead for a 112 GiB non-split
+    // slab; reservation-aware availability correctly reports that mapping will
+    // fall back to 4 KiB and require the larger PTE reserve. Hold the per-node
+    // budgets identical and sufficient in both calls so only the aggregate
+    // reservation-aware budget distinguishes the outcomes.
+    let sufficient_nodes = [available, available];
+    assert!(hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        false,
+        Some(raw_free),
+        Some(&sufficient_nodes),
+    ));
+    assert!(!hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        false,
+        Some(available),
+        Some(&sufficient_nodes),
+    ));
+    // Missing per-node budgets fail closed even when the global total appears
+    // sufficient.
+    assert!(!hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        false,
+        Some(raw_free),
+        None,
+    ));
+    assert!(!hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        false,
+        Some(available),
+        None,
+    ));
+    assert!(!hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        false,
+        Some(112 * GIB),
+        None,
+    ));
+    // Complete per-node budgets still fit the 112 GiB interleaved mapping when
+    // each node backs its 56 GiB share, but a node below that share fails.
+    assert!(hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        false,
+        Some(224 * GIB),
+        Some(&[available, available]),
+    ));
+    assert!(!hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        false,
+        Some(112 * GIB),
+        Some(&[50 * GIB, 50 * GIB]),
+    ));
+}
+
+#[test]
+fn hugetlb_budget_counts_global_overcommit_once_across_nodes() {
+    const GIB: u64 = 1u64 << 30;
+    const PAGE: u64 = flare_eos::HUGETLB_2MB as u64;
+    let per_node_free_pages = [56 * GIB / PAGE, 56 * GIB / PAGE];
+    let reserved_pages = 40 * GIB / PAGE;
+    let overcommit_pages = 8 * GIB / PAGE;
+    let surplus_pages = 4 * GIB / PAGE;
+    let (total, nodes) = flare_eos::available_hugetlb_2mb_budget_from_node_free_pages(
+        &per_node_free_pages,
+        reserved_pages,
+        overcommit_pages,
+        surplus_pages,
+    );
+    // Aggregate: (112 - 40 + 8 - 4) GiB = 76 GiB. The tuple form reports each
+    // node's unreserved local free bytes (excluding the shared overcommit
+    // allowance), so the global terms are never granted once per node.
+    assert_eq!(total, 76 * GIB);
+    assert_eq!(nodes, vec![16 * GIB, 16 * GIB]);
+    assert_ne!(
+        total,
+        nodes.iter().copied().fold(0u64, u64::saturating_add),
+        "aggregate budget must not be reconstructed by summing per-node availability"
+    );
+    let budget = flare_eos::hugetlb_2mb_budget_from_node_free_pages(
+        &per_node_free_pages,
+        reserved_pages,
+        overcommit_pages,
+        surplus_pages,
+    );
+    assert_eq!(budget.total_available_bytes, 76 * GIB);
+    assert_eq!(budget.per_node_available_bytes, vec![20 * GIB, 20 * GIB]);
+    assert_eq!(budget.per_node_local_bytes, vec![16 * GIB, 16 * GIB]);
+    assert_eq!(budget.shared_overcommit_bytes, 4 * GIB);
+    // With no free pool left, the overcommit allowance is exposed once as
+    // shared capacity, not granted to each node as local capacity.
+    let (total, nodes) = flare_eos::available_hugetlb_2mb_budget_from_node_free_pages(
+        &[0, 0],
+        0,
+        overcommit_pages,
+        0,
+    );
+    assert_eq!(total, 8 * GIB);
+    assert_eq!(nodes, vec![0, 0]);
+    let budget = flare_eos::hugetlb_2mb_budget_from_node_free_pages(
+        &[0, 0],
+        0,
+        overcommit_pages,
+        0,
+    );
+    assert_eq!(budget.shared_overcommit_bytes, 8 * GIB);
+    assert_eq!(budget.per_node_available_bytes, vec![8 * GIB, 8 * GIB]);
+    assert_eq!(budget.per_node_local_bytes, vec![0, 0]);
+}
+
+#[test]
+fn hugetlb_tuple_budget_shared_overcommit_discriminator() {
+    const GIB: u64 = 1u64 << 30;
+    const PAGE: u64 = flare_eos::HUGETLB_2MB as u64;
+    let free_pages = [0, 0, 16 * GIB / PAGE, 16 * GIB / PAGE];
+    let (total, local_nodes) = flare_eos::available_hugetlb_2mb_budget_from_node_free_pages(
+        &free_pages,
+        0,
+        8 * GIB / PAGE,
+        0,
+    );
+    // Runtime fail-before discriminator: prior arithmetic returned per-node
+    // availability [8, 8, 24, 24] GiB and admitted this 32 GiB request even
+    // though the two deficient nodes together need 16 GiB of overcommit.
+    assert!(
+        !hugetlb_fits_slab_counts(32 * GIB, 4, false, Some(total), Some(&local_nodes)),
+        "deficient nodes collectively need 16 GiB but shared overcommit is only 8 GiB"
+    );
+    assert_eq!(total, 40 * GIB);
+    assert_eq!(local_nodes, vec![0, 0, 16 * GIB, 16 * GIB]);
+}
+
+#[test]
+fn hugetlb_shared_overcommit_not_duplicated_across_deficient_nodes() {
+    const GIB: u64 = 1u64 << 30;
+    const PAGE: u64 = flare_eos::HUGETLB_2MB as u64;
+    let free_pages = [
+        0,
+        0,
+        16 * GIB / PAGE,
+        16 * GIB / PAGE,
+    ];
+    let overcommit_pages = 8 * GIB / PAGE;
+    let budget = flare_eos::hugetlb_2mb_budget_from_node_free_pages(
+        &free_pages,
+        0,
+        overcommit_pages,
+        0,
+    );
+    assert_eq!(budget.shared_overcommit_bytes, 8 * GIB);
+    assert_eq!(
+        budget.per_node_available_bytes,
+        vec![8 * GIB, 8 * GIB, 24 * GIB, 24 * GIB]
+    );
+    assert!(
+        !hugetlb_fits_slab_budget(32 * GIB, 4, false, &budget),
+        "placement must reject summed shortfalls above the shared allowance"
+    );
+    // The same placement fits when the shared overcommit covers both shortfalls.
+    let generous = flare_eos::hugetlb_2mb_budget_from_node_free_pages(
+        &free_pages,
+        0,
+        16 * GIB / PAGE,
+        0,
+    );
+    assert_eq!(generous.shared_overcommit_bytes, 16 * GIB);
+    assert!(hugetlb_fits_slab_budget(32 * GIB, 4, false, &generous));
+
+    // Split placement applies the same shared shortfall rule: eight ranks across
+    // four nodes need two 4 GiB rank slices (8 GiB) per node, and the two
+    // deficient nodes need 16 GiB of shared overcommit.
+    assert!(!hugetlb_fits_slab_budget(32 * GIB, 8, true, &budget));
+    assert!(hugetlb_fits_slab_budget(32 * GIB, 8, true, &generous));
+}
+
+#[test]
+fn hugetlb_planning_rejects_missing_per_node_budgets() {
+    const GIB: u64 = 1u64 << 30;
+    // Split mappings place each rank on a node. A total-only budget cannot
+    // prove the per-rank placement fits, so both split and non-split reject it.
+    assert!(!hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        true,
+        Some(224 * GIB),
+        None,
+    ));
+    assert!(!hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        false,
+        Some(224 * GIB),
+        None,
+    ));
+    assert!(!hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        true,
+        Some(224 * GIB),
+        Some(&[]),
+    ));
+    // Complete node budgets still grant the 2 MiB compound-page credit.
+    assert!(hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        true,
+        Some(224 * GIB),
+        Some(&[56 * GIB, 56 * GIB]),
+    ));
+    assert!(hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        false,
+        Some(112 * GIB),
+        Some(&[56 * GIB, 56 * GIB]),
+    ));
+    assert!(!hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        true,
+        Some(224 * GIB),
+        Some(&[56 * GIB, 20 * GIB]),
+    ));
+    assert!(!hugetlb_fits_slab_counts(
+        112 * GIB,
+        8,
+        false,
+        Some(112 * GIB),
+        Some(&[56 * GIB, 55 * GIB]),
+    ));
+}
+
+#[test]
+fn hugetlb_placement_charges_split_parts_on_rank_nodes() {
+    const GIB: u64 = 1u64 << 30;
+    const PAGE: u64 = flare_eos::HUGETLB_2MB as u64;
+
+    // Two ranks on four allowed nodes: an 8 GiB split slab makes two 4 GiB
+    // rank parts, not one per node. With zero local free pages and 8 GiB shared
+    // overcommit the two parts fit exactly.
+    let split_budget = flare_eos::hugetlb_2mb_budget_from_node_free_pages(
+        &[0, 0, 0, 0],
+        0,
+        8 * GIB / PAGE,
+        0,
+    );
+    assert!(
+        hugetlb_fits_slab_budget(8 * GIB, 2, true, &split_budget),
+        "two rank parts must be charged to the two device nodes, not all four nodes"
+    );
+}
+
+#[test]
+fn hugetlb_placement_charges_interleaved_remainder_pages() {
+    const PAGE: u64 = flare_eos::HUGETLB_2MB as u64;
+
+    // Three interleaved pages across two allowed nodes occupy two pages on the
+    // first node and one on the second, not two pages on each node.
+    let interleave_budget = flare_eos::hugetlb_2mb_budget_from_node_free_pages(
+        &[0, 0],
+        0,
+        3,
+        0,
+    );
+    assert!(
+        hugetlb_fits_slab_budget(3 * PAGE, 1, false, &interleave_budget),
+        "three interleaved pages total six MiB of demand, not eight MiB"
+    );
+
+    // Uneven distribution: node 0 has two local pages and node 1 has none, with
+    // one shared overcommit page. The three interleaved pages place two on node
+    // 0 (locally free) and one on node 1 (the single overcommit page).
+    let uneven_budget = flare_eos::hugetlb_2mb_budget_from_node_free_pages(
+        &[2, 0],
+        0,
+        1,
+        0,
+    );
+    assert_eq!(uneven_budget.per_node_local_bytes, vec![2 * PAGE, 0]);
+    assert!(
+        hugetlb_fits_slab_budget(3 * PAGE, 1, false, &uneven_budget),
+        "remainder page on node 0 plus one page on node 1 needs one overcommit page"
+    );
+
+    // Reversing the local free distribution keeps the actual demand on node 0
+    // at two pages while node 0 has none locally and only one overcommit page,
+    // so the placement must fail closed.
+    let reversed_budget = flare_eos::hugetlb_2mb_budget_from_node_free_pages(
+        &[0, 2],
+        0,
+        1,
+        0,
+    );
+    assert!(
+        !hugetlb_fits_slab_budget(3 * PAGE, 1, false, &reversed_budget),
+        "node 0 needs two interleaved pages but only has one overcommit page"
+    );
+}
+
+#[test]
+fn hugetlb_split_layout_shares_and_concentrated_rank_topology() {
+    const GIB: u64 = 1u64 << 30;
+    const MIB2: u64 = 2 * 1024 * 1024;
+    const PAGE: u64 = flare_eos::HUGETLB_2MB as u64;
+
+    let equal_rank = crate::testing::geometry(64, &[("kv", MIB2)], 4096);
+    let two_rank_layout = Layout::new(&[equal_rank.clone(), equal_rank.clone()]).unwrap();
+
+    // Two ranks on four nodes fit an 8 GiB split slab into 8 GiB overcommit
+    // only when actual device NUMA topology is used.
+    let four_node_budget = flare_eos::hugetlb_2mb_budget_from_node_free_pages(
+        &[0, 0, 0, 0],
+        0,
+        8 * GIB / PAGE,
+        0,
+    );
+    assert_eq!(four_node_budget.node_ids, vec![0, 1, 2, 3]);
+    assert!(hugetlb_fits_slab_budget_with_layout(
+        &two_rank_layout,
+        8 * GIB,
+        2,
+        true,
+        Some(&[Some(0), Some(1)]),
+        &four_node_budget,
+    ));
+    assert!(hugetlb_fits_slab_budget_with_layout(
+        &two_rank_layout,
+        8 * GIB,
+        2,
+        true,
+        Some(&[None, None]),
+        &four_node_budget,
+    ));
+
+    // Uneven rank layout shares: rank 0 owns 4 MiB per slot and rank 1 owns
+    // 8 MiB per slot. A 12 MiB slab has 1024 slots and needs 4 MiB on node 0
+    // and 8 MiB on node 1, matching the two nodes' local free bytes exactly.
+    let rank_small = crate::testing::geometry(64, &[("kv", 4096)], 4096);
+    let rank_large = crate::testing::geometry(64, &[("kv", 8192)], 4096);
+    let uneven_layout = Layout::new(&[rank_small, rank_large]).unwrap();
+    assert_eq!(uneven_layout.page_share(0), 4096);
+    assert_eq!(uneven_layout.page_share(1), 8192);
+    assert_eq!(uneven_layout.page_record_bytes, 12 * 1024);
+    let uneven_budget =
+        flare_eos::hugetlb_2mb_budget_from_node_free_pages(&[2, 4], 0, 0, 0);
+    assert_eq!(uneven_budget.total_available_bytes, 12 * 1024 * 1024);
+    assert!(hugetlb_fits_slab_budget_with_layout(
+        &uneven_layout,
+        12 * 1024 * 1024,
+        2,
+        true,
+        Some(&[Some(0), Some(1)]),
+        &uneven_budget,
+    ));
+    // Equal-share accounting would charge 6 MiB to node 0, which has only 4 MiB.
+    assert!(!hugetlb_fits_slab_budget(
+        12 * 1024 * 1024,
+        2,
+        true,
+        &uneven_budget
+    ));
+
+    // Four 8 GiB rank parts across two nodes: balanced rank placement uses
+    // 16 GiB on each node (locally free); concentrating all ranks on node 0
+    // needs 32 GiB there against 16 GiB local plus 8 GiB shared overcommit.
+    let four_rank_layout = Layout::new(&[
+        equal_rank.clone(),
+        equal_rank.clone(),
+        equal_rank.clone(),
+        equal_rank,
+    ])
+    .unwrap();
+    let concentrated_budget = flare_eos::hugetlb_2mb_budget_from_node_free_pages(
+        &[16 * GIB / PAGE, 16 * GIB / PAGE],
+        0,
+        8 * GIB / PAGE,
+        0,
+    );
+    assert_eq!(concentrated_budget.per_node_local_bytes, vec![16 * GIB, 16 * GIB]);
+    assert_eq!(concentrated_budget.shared_overcommit_bytes, 8 * GIB);
+    assert!(hugetlb_fits_slab_budget_with_layout(
+        &four_rank_layout,
+        32 * GIB,
+        4,
+        true,
+        Some(&[Some(0), Some(1), Some(0), Some(1)]),
+        &concentrated_budget,
+    ));
+    assert!(
+        !hugetlb_fits_slab_budget_with_layout(
+            &four_rank_layout,
+            32 * GIB,
+            4,
+            true,
+            Some(&[Some(0), Some(0), Some(0), Some(0)]),
+            &concentrated_budget,
+        ),
+        "concentrated rank placement exceeds node 0 local capacity plus overcommit"
+    );
 }
