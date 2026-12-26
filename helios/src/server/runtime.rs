@@ -729,6 +729,8 @@ struct Incoming {
     /// Non-empty when this request is the prefill leader for an intra-batch
     /// shared-prompt fan-out group. Cleared once its prompt-end state is ready.
     fanout_leader: Option<u64>,
+    /// Verified signed QoS scheduling annotation carried solely on `Incoming`.
+    qos: Option<qos::QosRequest>,
 }
 
 /// Reason an [`Incoming`] request is parked until admission can make progress.
@@ -1275,6 +1277,22 @@ struct OneShotPark {
     remaining: u32,
 }
 
+fn decide_one_shot_clear(
+    live: &crate::scheduler::LiveRequest,
+    skipped: u32,
+    can_toggle_in_place: bool,
+) -> qos::OneShotTransitionAction {
+    qos::decide_one_shot_clear_core(
+        skipped,
+        live.pending() > 0,
+        live.error_code.is_some(),
+        can_toggle_in_place,
+        !matches!(live.phase, RequestPhase::Inbound | RequestPhase::Finishing)
+            && !(live.phase == RequestPhase::Snapshot && live.terminal_snapshot.is_some()),
+        live.deferred_prefill(),
+    )
+}
+
 fn sampling_graphs_bind_grammar_enabled(config: &ModelConfig) -> bool {
     use crate::model::contract::{GraphOperation, ValueSource};
 
@@ -1315,6 +1333,7 @@ struct Active<'a> {
     carried: Carried,
     checkpoint_accounting: crate::scheduler::CheckpointAccounting,
     held_logprobs: VecDeque<Option<crate::execution::TokenLogprobs>>,
+    last_sampling_fence: Option<crate::cache::Fence>,
     // The client decoder runs on another thread; the worker needs reasoning state at the cut.
     reasoning: Option<super::output::Decoder<'a, crate::output::OutputPipeline>>,
     pending_one_shot_park: Option<OneShotPark>,
@@ -1408,13 +1427,30 @@ struct Parked<'a> {
     in_thinking: bool,
 }
 
+fn emit_stop_output(incoming: &Incoming, emit: qos::StopEmit) {
+    match emit {
+        qos::StopEmit::None => {}
+        qos::StopEmit::Protocol(pieces) => {
+            incoming.emit(GenerationEvent::Protocol(pieces));
+        }
+        qos::StopEmit::Tokens(tokens) => {
+            for (token, logprob) in tokens {
+                incoming.emit(match logprob {
+                    Some(value) => GenerationEvent::LogprobToken(value),
+                    None => GenerationEvent::Token(token),
+                });
+            }
+        }
+    }
+}
+
 impl Active<'_> {
     fn close_reasoning(
         &mut self,
         close: u32,
         eos: &[u32],
         reused_prompt_tokens: u64,
-    ) -> Result<bool> {
+    ) -> Result<(bool, usize)> {
         if let Some(grammar) = &mut self.incoming.prompt.grammar {
             grammar.advance(close).map_err(|error| {
                 Error::from(ExecutionError::Completion(Failure::caused_by(
@@ -1430,43 +1466,39 @@ impl Active<'_> {
         self.last_token = Some(close);
         self.carried.generated_tokens += 1;
         self.incoming.record.forced_tokens += 1;
-        self.emit_output(close, eos, None)
+        // Forced reasoning close tokens are injected control, never billed as engine output.
+        self.emit_output_billable(close, eos, None, false)
     }
 
+    #[cfg(test)]
     fn emit_output(
         &mut self,
         token: u32,
         eos: &[u32],
         logprob: Option<crate::execution::TokenLogprobs>,
     ) -> Result<bool> {
-        if let Some(stops) = &mut self.text_stops {
-            let silent = eos.contains(&token);
-            let (pieces, matched) = if let Some(value) = logprob {
-                stops.push_logprob(token, value, silent)?
-            } else {
-                if silent {
-                    return Ok(false);
-                }
-                stops.push(token)?
-            };
-            if !pieces.is_empty() {
-                self.incoming.emit(GenerationEvent::Protocol(pieces));
-            }
-            Ok(matched)
-        } else {
-            if self.incoming.prompt.logprobs {
-                self.held_logprobs.push_back(logprob);
-            }
-            let (visible, matched) = self.stops.push(token);
-            for token in visible {
-                let value = self.held_logprobs.pop_front().flatten();
-                self.incoming.emit(match value {
-                    Some(value) => GenerationEvent::LogprobToken(value),
-                    None => GenerationEvent::Token(token),
-                });
-            }
-            Ok(matched)
-        }
+        self.emit_output_billable(token, eos, logprob, true)
+            .map(|(matched, _)| matched)
+    }
+
+    fn emit_output_billable(
+        &mut self,
+        token: u32,
+        eos: &[u32],
+        logprob: Option<crate::execution::TokenLogprobs>,
+        billable: bool,
+    ) -> Result<(bool, usize)> {
+        let (emit, matched, charged) = qos::push_stops_billable(
+            &mut self.stops,
+            self.text_stops.as_mut(),
+            self.incoming.prompt.logprobs.then_some(&mut self.held_logprobs),
+            token,
+            eos,
+            logprob,
+            billable,
+        )?;
+        emit_stop_output(&self.incoming, emit);
+        Ok((matched, charged))
     }
 }
 
@@ -1486,6 +1518,8 @@ pub struct SleepReport {
 pub struct WakeReport {
     pub restored_bytes: u64,
 }
+
+mod qos;
 
 struct PendingCacheReset {
     reply: mpsc::SyncSender<Result<crate::execution::CacheResetReport>>,
@@ -1830,6 +1864,7 @@ pub struct ModelRuntime {
     sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>>,
     sleep_state: Arc<Mutex<crate::execution::SleepStatus>>,
     sleep_transitioning: Arc<AtomicBool>,
+    active_vips: Arc<std::sync::atomic::AtomicUsize>,
     manifest_buffers: Arc<Vec<crate::execution::BufferDescriptor>>,
     world_size: usize,
     max_resume_batch: usize,
@@ -2208,6 +2243,37 @@ impl ModelRuntime {
         log_to_stderr: bool,
         graph_cost_cache: Option<super::GraphCostCacheLocation>,
     ) -> std::result::Result<Self, super::StartFailure> {
+        unsafe {
+            Self::start_with_graph_cost_cache_and_qos(
+                manifest,
+                config,
+                queue_capacity,
+                event_capacity,
+                frontend,
+                peers,
+                policy,
+                diffusion_policy,
+                log_to_stderr,
+                graph_cost_cache,
+                false,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, dead_code)] // Consumed by Commit 2d.3 (managed QoS HTTP/CLI wiring).
+    pub(super) unsafe fn start_with_graph_cost_cache_and_qos(
+        manifest: ExecutionManifest,
+        config: ModelConfig,
+        queue_capacity: usize,
+        event_capacity: usize,
+        frontend: Arc<crate::frontend::Frontend>,
+        peers: Option<crate::execution::RankPeers>,
+        policy: crate::scheduler::PolicyConfig,
+        diffusion_policy: crate::scheduler::DiffusionPolicyConfig,
+        log_to_stderr: bool,
+        graph_cost_cache: Option<super::GraphCostCacheLocation>,
+        managed_qos: bool,
+    ) -> std::result::Result<Self, super::StartFailure> {
         #[cfg(all(feature = "runtime-core", target_os = "linux"))]
         let graph_cost_cache = match &peers {
             None => graph_cost_cache.map(|location| (location, vec![manifest.device])),
@@ -2252,6 +2318,7 @@ impl ModelRuntime {
             input_store,
             log_to_stderr,
             graph_cost_cache,
+            managed_qos,
             move |manifest, worker_metrics| {
                 validate_rank_process_offload(peers.as_ref(), manifest.offload.as_ref())?;
                 // Open the host prefix store before RankExecutor::new starts any
@@ -2342,6 +2409,7 @@ impl ModelRuntime {
             None,
             false,
             None,
+            false,
             move |manifest, _| Ok((make_executor(manifest)?, None, std::time::Duration::ZERO)),
         )
     }
@@ -2363,6 +2431,7 @@ impl ModelRuntime {
         input_store: Option<flare_selene::input::InputStore>,
         log_to_stderr: bool,
         graph_cost_cache: Option<(super::GraphCostCacheLocation, Vec<i32>)>,
+        managed_qos: bool,
         make_executor: F,
     ) -> std::result::Result<Self, super::StartFailure>
     where
@@ -2419,12 +2488,16 @@ impl ModelRuntime {
         let worker_tap_hub = Arc::clone(&tap_hub);
         let worker_engram_overlays = engram_overlays.clone();
         let worker_diffusion_catalog = diffusion_catalog.clone();
-        let capacity = Arc::new(tokio::sync::Semaphore::new(
-            queue_capacity + config.limits.max_active,
-        ));
+        let request_limit = queue_capacity + config.limits.max_active;
+        let capacity = Arc::new(tokio::sync::Semaphore::new(request_limit));
         let worker_input_store = input_store.clone();
         let config = Arc::new(config);
-        let (sender, receiver) = mpsc::sync_channel(queue_capacity);
+        let channel_limit = if managed_qos {
+            request_limit
+        } else {
+            queue_capacity
+        };
+        let (sender, receiver) = mpsc::sync_channel(channel_limit);
         let (admin_tx, admin_rx) = mpsc::sync_channel(32);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<usize>>(1);
         let stop = Arc::new(AtomicBool::new(false));
@@ -2433,12 +2506,14 @@ impl ModelRuntime {
             Arc::new(Mutex::new(None));
         let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus::default()));
         let sleep_transitioning = Arc::new(AtomicBool::new(false));
+        let active_vips = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let worker_stop = stop.clone();
         let worker_health = healthy.clone();
         let worker_config = config.clone();
         let worker_sleep_controller = sleep_controller.clone();
         let worker_sleep_state = sleep_state.clone();
         let worker_sleep_transitioning = sleep_transitioning.clone();
+        let worker_active_vips = active_vips.clone();
         let finished = Arc::new((Mutex::new(false), Condvar::new()));
         let worker_finished = finished.clone();
         let mut metrics = super::metrics::Metrics::new(
@@ -2675,6 +2750,10 @@ impl ModelRuntime {
                 .and_then(|g| g.tap);
                 worker.think_delimiters =
                     super::observatory::resolve_think_token_ids(&frontend, &worker_config);
+                if managed_qos {
+                    worker.qos = Some(qos::QosState::default());
+                    worker.attach_active_vips(&worker_active_vips);
+                }
                 worker.copy_gate_defer_active_pct = copy_gate_defer_active_pct;
                 worker.drain_store_timeout = drain_store_timeout;
                 #[cfg(all(feature = "runtime-core", target_os = "linux"))]
@@ -2782,6 +2861,7 @@ impl ModelRuntime {
                 sleep_controller,
                 sleep_state,
                 sleep_transitioning,
+                active_vips,
                 manifest_buffers,
                 world_size,
                 max_resume_batch,
@@ -2903,6 +2983,17 @@ impl ModelRuntime {
             return check_async_transfers_fatal_only(&self.metrics).is_ok();
         }
         check_async_transfers_health(&self.metrics).is_ok()
+    }
+
+    #[allow(dead_code)] // Consumed by Commit 2d.3 (managed QoS HTTP/CLI wiring).
+    pub(super) fn active_vip_count(&self) -> usize {
+        self.active_vips.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)] // Consumed by Commit 2d.3 (managed QoS HTTP/CLI wiring).
+    pub(crate) fn set_active_vip_count_for_test(&self, count: usize) {
+        self.active_vips.store(count, Ordering::Release);
     }
     pub(super) fn request_stop(&self) {
         self.stop.store(true, Ordering::Release);
@@ -3196,12 +3287,12 @@ impl ModelRuntime {
     }
 
     fn enqueue(&self, prompt: Prompt, observation: Option<bool>) -> Result<Generation> {
-        self.enqueue_many(vec![prompt], observation, false)
+        self.enqueue_many(vec![prompt], observation, false, None)
             .map(|mut group| group.remove(0))
     }
 
     pub fn generate_many(&self, prompts: Vec<Prompt>) -> Result<Vec<Generation>> {
-        self.enqueue_many(prompts, None, false)
+        self.enqueue_many(prompts, None, false, None)
     }
 
     pub(super) fn generate_for_output(
@@ -3209,7 +3300,45 @@ impl ModelRuntime {
         prompts: Vec<Prompt>,
         observation: Option<bool>,
     ) -> Result<Vec<Generation>> {
-        self.enqueue_many(prompts, observation, true)
+        self.enqueue_many(prompts, observation, true, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn generate_for_output_with_qos(
+        &self,
+        prompts: Vec<Prompt>,
+        observation: Option<bool>,
+        qos: Option<(crate::qos::Grant, usize)>,
+    ) -> Result<Vec<Generation>> {
+        self.enqueue_many(
+            prompts,
+            observation,
+            true,
+            qos.map(|(grant, vip_slots)| qos::QosRequest::new(grant, vip_slots)),
+        )
+    }
+
+    #[allow(dead_code)] // Consumed by Commit 2d.3 (managed QoS HTTP/CLI wiring).
+    pub(crate) fn generate_for_output_with_tracked_qos(
+        &self,
+        prompts: Vec<Prompt>,
+        observation: Option<bool>,
+        grant: crate::qos::Grant,
+        vip_slots: usize,
+        in_transit_guard: Arc<crate::qos::signed::InTransitScopeGuard>,
+        in_transit_tracker: crate::qos::signed::InTransitScopes,
+    ) -> Result<Vec<Generation>> {
+        self.enqueue_many(
+            prompts,
+            observation,
+            true,
+            Some(qos::QosRequest::with_in_transit(
+                grant,
+                vip_slots,
+                in_transit_guard,
+                in_transit_tracker,
+            )),
+        )
     }
 
     fn enqueue_many(
@@ -3217,6 +3346,7 @@ impl ModelRuntime {
         prompts: Vec<Prompt>,
         observation: Option<bool>,
         defer_completion: bool,
+        mut qos: Option<qos::QosRequest>,
     ) -> Result<Vec<Generation>> {
         if !self.healthy() {
             return Err(Error::admission(
@@ -3234,6 +3364,20 @@ impl ModelRuntime {
             .ok()
             .filter(|n| *n > 0)
             .ok_or("generation group must be nonempty and bounded")?;
+        if let Some(qos_req) = &qos {
+            if prompts.len() != 1 {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "signed QoS chat requests require exactly one generation",
+                ));
+            }
+            if qos_req.vip_slots >= self.config.limits.max_active {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "QoS VIP slot reservation must be smaller than max_active",
+                ));
+            }
+        }
         let capacity = Arc::new(
             self.capacity
                 .clone()
@@ -3314,6 +3458,7 @@ impl ModelRuntime {
                 coalesce_wait: PrefixCoalesceWait::default(),
                 one_shot_mask: None,
                 fanout_leader: None,
+                qos: qos.take(),
             };
             let enqueue_ns = observation
                 .filter(|timestamps| *timestamps)
@@ -3547,8 +3692,11 @@ impl CopyoutResources {
     fn capture(
         scheduler: &RequestScheduler,
         exports: usize,
+        max_active: usize,
+        active: &[Option<Active<'_>>],
         parked: &VecDeque<(Incoming, Parked<'_>)>,
         pending: &VecDeque<Incoming>,
+        qos: Option<&qos::QosState<'_>>,
     ) -> Self {
         // Project only copy-out-relevant resource fields so observational gauges
         // (such as cached_pages_pinned, request_kv_pages, reserved_kv_pages, or
@@ -3569,7 +3717,7 @@ impl CopyoutResources {
             inbound_waiting: stats.inbound_waiting,
             checkpoint_anchor_guards: stats.checkpoint_anchor_guards,
             exports,
-            next: next_admission(scheduler, parked, pending)
+            next: next_admission(scheduler, max_active, active, parked, pending, qos)
                 .map(|next| (next.prompt_tokens, next.max_new_tokens, next.growable)),
         }
     }
@@ -3832,6 +3980,8 @@ struct Worker<'a> {
     proactive_demotion_exhausted: bool,
     /// Non-blocking cache-reset drain in progress, advanced each worker pass.
     pending_cache_reset: Option<PendingCacheReset>,
+    qos: Option<qos::QosState<'a>>,
+    active_vips: Option<&'a std::sync::atomic::AtomicUsize>,
 }
 
 fn async_grammar_coverage(manifest: &ExecutionManifest) -> (bool, bool) {
@@ -4019,7 +4169,32 @@ impl<'a> Worker<'a> {
             last_completed_fence: 0,
             proactive_demotion_exhausted: false,
             pending_cache_reset: None,
+            qos: None,
+            active_vips: None,
         }
+    }
+
+    fn attach_active_vips(&mut self, active_vips: &'a std::sync::atomic::AtomicUsize) {
+        self.active_vips = Some(active_vips);
+    }
+
+    fn sync_active_vips(&self) {
+        let Some(counter) = self.active_vips else {
+            return;
+        };
+        let count = self
+            .active
+            .iter()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .incoming
+                    .qos
+                    .as_ref()
+                    .is_some_and(|q| q.grant.vip())
+            })
+            .count();
+        counter.store(count, Ordering::Release);
     }
 
     fn should_defer_active_copyouts(
@@ -4276,6 +4451,7 @@ impl<'a> Worker<'a> {
         let pending = self.pending.len() + self.omni.as_ref().map_or(0, |o| o.waiting.len());
         self.metrics.scheduler(stats);
         self.metrics.pending.store(pending as u64, Ordering::Relaxed);
+        self.sync_active_vips();
     }
 
     fn update_offload_gate_urgency<E: RuntimeExecutor>(&mut self, executor: &E) {
@@ -6021,7 +6197,11 @@ impl<'a> Worker<'a> {
     }
 
     fn idle_wait(&self) -> std::time::Duration {
-        if self
+        self.idle_wait_at(std::time::Instant::now())
+    }
+
+    fn idle_wait_at(&self, now: std::time::Instant) -> std::time::Duration {
+        let mut wait = if self
             .store
             .as_ref()
             .is_some_and(|store| store.stats().inbound_in_flight > 0)
@@ -6031,34 +6211,70 @@ impl<'a> Worker<'a> {
             || self.scheduler.diffusion_active_count() > 0
             || self.scheduler.diffusion_retiring_count() > 0
         {
-            return std::time::Duration::from_micros(50);
-        }
-        let now = std::time::Instant::now();
-        let mut wait = if self
-            .pending
-            .iter()
-            .any(|incoming| incoming.awaits_pool(now))
-            || self
-                .parked
-                .iter()
-                .any(|(incoming, _)| incoming.awaits_pool(now))
-        {
-            std::time::Duration::from_micros(100)
+            std::time::Duration::from_micros(50)
         } else {
-            std::time::Duration::from_millis(2)
+            let mut base = if self
+                .pending
+                .iter()
+                .any(|incoming| incoming.awaits_pool(now))
+                || self
+                    .parked
+                    .iter()
+                    .any(|(incoming, _)| incoming.awaits_pool(now))
+            {
+                std::time::Duration::from_micros(100)
+            } else {
+                std::time::Duration::from_millis(2)
+            };
+            if let Some(earliest_coalesce) = self
+                .pending
+                .iter()
+                .chain(self.parked.iter().map(|(incoming, _)| incoming))
+                .filter_map(|incoming| incoming.coalesce_wait.deadline)
+                .min()
+            {
+                let remaining = earliest_coalesce
+                    .saturating_duration_since(now)
+                    .max(std::time::Duration::from_micros(50));
+                base = base.min(remaining);
+            }
+            base
         };
-        if let Some(earliest_coalesce) = self
+        let Some(qos_state) = self.qos.as_ref() else {
+            return wait;
+        };
+        let mut earliest = qos_state.admit_blocked_until;
+        if let Some(plan_until) = qos_state.plan_blocked_until {
+            qos::min_instant(&mut earliest, plan_until);
+        }
+        for active in self.active.iter().flatten() {
+            if let Some(qos_req) = &active.incoming.qos {
+                let next = qos_state.table.next_eligible(&qos_req.grant, now);
+                if next > now {
+                    qos::min_instant(&mut earliest, next);
+                }
+            }
+        }
+        for incoming in self
             .pending
             .iter()
             .chain(self.parked.iter().map(|(incoming, _)| incoming))
-            .filter_map(|incoming| incoming.coalesce_wait.deadline)
-            .min()
         {
-            let remaining = earliest_coalesce
-                .saturating_duration_since(now)
-                .max(std::time::Duration::from_micros(50));
-            wait = wait.min(remaining);
+            if let Some(qos_req) = &incoming.qos {
+                let next = qos_state.table.next_eligible(&qos_req.grant, now);
+                if next > now {
+                    qos::min_instant(&mut earliest, next);
+                }
+                if let Some(enqueued) = qos_req.enqueued_at
+                    && let Some(deadline) =
+                        qos_req.grant.promotion_deadline(enqueued, incoming.readmitted)
+                    && deadline > now
+                {
+                    qos::min_instant(&mut earliest, deadline);
+                }
+            }
         }
+        wait = qos::clamp_idle_wait(wait, earliest, now);
         wait
     }
 
@@ -6073,8 +6289,12 @@ impl<'a> Worker<'a> {
     }
 
     fn enqueue_message(&mut self, message: WorkerMessage) {
+        self.enqueue_message_at(message, std::time::Instant::now());
+    }
+
+    fn enqueue_message_at(&mut self, message: WorkerMessage, now: std::time::Instant) {
         match message {
-            WorkerMessage::Text(requests) => self.enqueue(requests),
+            WorkerMessage::Text(requests) => self.enqueue_at(requests, now),
             WorkerMessage::Diffusion(batch) => {
                 if let Some(omni) = self.omni.as_mut() {
                     for item in batch {
@@ -6183,10 +6403,457 @@ impl<'a> Worker<'a> {
     /// Queue arriving requests, grouping intra-batch shared-prompt siblings behind
     /// their first live request when the scheduler has snapshot capacity, and
     /// starting pool lookups for eligible entries.
-    fn enqueue(&mut self, mut requests: Vec<Incoming>) {
-        self.group_fanout_batch(&mut requests);
-        self.begin_pool_lookups(&mut requests);
-        self.pending.extend(requests);
+    #[cfg(test)]
+    fn enqueue(&mut self, requests: Vec<Incoming>) {
+        self.enqueue_at(requests, std::time::Instant::now());
+    }
+
+    fn enqueue_at(&mut self, requests: Vec<Incoming>, now: std::time::Instant) {
+        if requests.iter().all(|incoming| incoming.qos.is_none()) {
+            let mut live = Vec::with_capacity(requests.len());
+            for incoming in requests {
+                if incoming.cancelled.load(Ordering::Acquire) {
+                    incoming.record_cancelled();
+                    continue;
+                }
+                live.push(incoming);
+            }
+            if !live.is_empty() {
+                self.group_fanout_batch(&mut live);
+                self.begin_pool_lookups(&mut live);
+                self.pending.extend(live);
+            }
+            return;
+        }
+        let max_active = self.config.limits.max_active;
+        let completed = self.scheduler.completed();
+        let qos_state = self.qos.get_or_insert_with(qos::QosState::default);
+        qos_state.prune_retired(completed);
+        let mut accepted: Vec<Incoming> = Vec::with_capacity(requests.len());
+        for mut incoming in requests {
+            if let Some(qos_req) = incoming.qos.as_mut() {
+                if qos_req.vip_slots >= max_active {
+                    incoming.reject_admission(Error::admission(
+                        AdmissionError::Invalid,
+                        "QoS VIP slot reservation must be smaller than max_active",
+                    ));
+                    continue;
+                }
+                qos_req.enqueued_at.get_or_insert(now);
+                qos_req.enqueue_seq = qos_state.next_seq();
+                if let Some(tracker) = qos_req.in_transit_tracker.take()
+                    && qos_state.in_transit_tracker.is_none()
+                {
+                    qos_state.in_transit_tracker = Some(tracker);
+                }
+                let active = &self.active;
+                let parked = &self.parked;
+                let pending = &self.pending;
+                let retiring = &qos_state.retiring;
+                let in_transit_tracker = qos_state.in_transit_tracker.as_ref();
+                let accepted_ref = &accepted;
+                let mut live_scopes: Option<std::collections::HashSet<crate::qos::Scope>> = None;
+                if let Err(error) = qos_state.table.observe_with_live(&qos_req.grant, now, |scope| {
+                    let live = live_scopes.get_or_insert_with(|| {
+                        let mut set = std::collections::HashSet::new();
+                        for entry in active.iter().flatten() {
+                            if let Some(q) = &entry.incoming.qos {
+                                set.insert(q.grant.scope.clone());
+                            }
+                        }
+                        for (entry, _) in parked.iter() {
+                            if let Some(q) = &entry.qos {
+                                set.insert(q.grant.scope.clone());
+                            }
+                        }
+                        for entry in pending.iter() {
+                            if let Some(q) = &entry.qos {
+                                set.insert(q.grant.scope.clone());
+                            }
+                        }
+                        for entry in accepted_ref.iter() {
+                            if let Some(q) = &entry.qos {
+                                set.insert(q.grant.scope.clone());
+                            }
+                        }
+                        for entry in retiring.iter() {
+                            if entry.through > completed {
+                                set.insert(entry.grant.scope.clone());
+                            }
+                        }
+                        if let Some(tracker) = in_transit_tracker {
+                            let guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
+                            for (in_transit_scope, &count) in guard.iter() {
+                                if count > 0 {
+                                    set.insert(in_transit_scope.clone());
+                                }
+                            }
+                        }
+                        set
+                    });
+                    live.contains(scope)
+                }) {
+                    incoming.reject_admission(error);
+                    continue;
+                }
+                // Scope is now recorded in `qos_state.table` (and tracked in `accepted`
+                // if kept); release the ingress in-transit reference for this request.
+                qos_req.in_transit_guard.take();
+            }
+            // Cancellation withdraws this reader, not the verified limits on its siblings.
+            if incoming.cancelled.load(Ordering::Acquire) {
+                incoming.record_cancelled();
+                continue;
+            }
+            accepted.push(incoming);
+        }
+        self.begin_pool_lookups(&mut accepted);
+        self.pending.extend(accepted);
+    }
+
+    fn apply_qos_gate(&mut self, now: std::time::Instant) -> Result<()> {
+        self.apply_qos_gate_with_refill(now, false)
+    }
+
+    fn apply_qos_gate_with_refill(
+        &mut self,
+        now: std::time::Instant,
+        force_refill: bool,
+    ) -> Result<()> {
+        self.refresh_qos_gates(now, force_refill)
+    }
+
+    /// Synchronize per-request VIP priority and sampling eligibility with the
+    /// QoS pacing table under single-flight-batch-per-scope semantics: when a
+    /// throttled scope has no sampling step in flight and no unpaid debt, all
+    /// seated siblings in that scope may co-batch into one verification step
+    /// and pay their combined accepted-token debt as a unit; once committed,
+    /// `sampling_in_flight` blocks overlapping pipelined frames for that scope
+    /// until the in-flight batch settles.
+    fn refresh_qos_gates(
+        &mut self,
+        now: std::time::Instant,
+        force_refill: bool,
+    ) -> Result<()> {
+        if self.qos.is_none() {
+            return Ok(());
+        }
+        let completed = self.scheduler.completed();
+        self.qos.as_mut().unwrap().prune_retired(completed);
+
+        struct ScopeMember {
+            handle: RequestHandle,
+            vip: bool,
+            awaiting_terminal_prefill: bool,
+            is_decode_or_resume: bool,
+        }
+
+        struct ScopeActive {
+            grant: crate::qos::Grant,
+            in_flight: bool,
+            members: Vec<ScopeMember>,
+        }
+
+        let mut scope_groups: Vec<ScopeActive> = Vec::new();
+        for active in self.active.iter().flatten() {
+            let Some(qos_req) = &active.incoming.qos else {
+                continue;
+            };
+            let in_flight = self.scheduler.sampling_in_flight(active.request)?;
+            let live = self.scheduler.request(active.request)?;
+            let awaiting_terminal_prefill =
+                self.scheduler.awaiting_terminal_prefill_sample(active.request)?;
+            let is_decode_or_resume =
+                matches!(live.phase, RequestPhase::Decode | RequestPhase::Resume);
+            let member = ScopeMember {
+                handle: active.request,
+                vip: qos_req.grant.vip(),
+                awaiting_terminal_prefill,
+                is_decode_or_resume,
+            };
+            if let Some(group) = scope_groups
+                .iter_mut()
+                .find(|g| g.grant.scope == qos_req.grant.scope)
+            {
+                group.in_flight |= in_flight;
+                group.members.push(member);
+            } else {
+                scope_groups.push(ScopeActive {
+                    grant: qos_req.grant.clone(),
+                    in_flight,
+                    members: vec![member],
+                });
+            }
+        }
+
+        let mut blocked_until = None;
+        let mut gate_updates: Vec<(RequestHandle, bool, bool, bool)> = Vec::new();
+        {
+            let qos_state = self.qos.as_mut().unwrap();
+            qos_state
+                .prefill_priority_streak
+                .retain(|scope, _| scope_groups.iter().any(|g| g.grant.scope == *scope));
+            for group in &scope_groups {
+                let other_flight = group.in_flight
+                    || qos_state.retiring_sampling_in_flight(&group.grant.scope, completed);
+                let scope_can_sample = qos_state.table.can_sample(&group.grant, other_flight, now);
+                if !scope_can_sample {
+                    let next = qos_state.table.next_eligible(&group.grant, now);
+                    if next > now {
+                        qos::min_instant(&mut blocked_until, next);
+                    }
+                    for m in &group.members {
+                        gate_updates.push((m.handle, m.vip, false, false));
+                    }
+                    continue;
+                }
+                // Under active rate pacing, speculative decode cohorts can outbid
+                // single-token terminal prefills for seconds at a time and starve
+                // arriving siblings' TTFT and co-batching. Once admitted, Batch and
+                // Default share ordinary running priority while VIP sits strictly
+                // above both: hold seated Decode/Resume siblings for 1 step (keeping
+                // sampling_allowed == true so KV reservations and VIP non-preemption
+                // stay intact) only when a top-tier (VIP if any VIP is seated in the
+                // scope, else ordinary) terminal prefill is ready and within
+                // MAX_PACED_PREFILL_STREAK. Never suppress any Prefill sibling or
+                // delay any seated VIP for a lower-priority ordinary prefill.
+                let hold_decode_for_prefill = if qos_state.table.is_paced(&group.grant, now) {
+                    let any_vip = group.members.iter().any(|m| m.vip);
+                    let has_top_prefill = group
+                        .members
+                        .iter()
+                        .any(|m| m.awaiting_terminal_prefill && (!any_vip || m.vip));
+                    let has_decode_sibling =
+                        group.members.iter().any(|m| m.is_decode_or_resume);
+                    let streak = qos_state
+                        .prefill_priority_streak
+                        .get(&group.grant.scope)
+                        .copied()
+                        .unwrap_or(0);
+                    has_top_prefill
+                        && has_decode_sibling
+                        && streak < qos::MAX_PACED_PREFILL_STREAK
+                } else {
+                    false
+                };
+                for m in &group.members {
+                    let hold = hold_decode_for_prefill && m.is_decode_or_resume;
+                    gate_updates.push((m.handle, m.vip, true, hold));
+                }
+            }
+            qos_state.plan_blocked_until = blocked_until;
+        }
+
+        // Apply all gate changes in one scheduler batch (`!sampling_allowed` + revocable
+        // growable Decode reservation release before `sampling_allowed`/VIP) so
+        // `refill_reservations` runs at most once after all gates settle.
+        self.scheduler
+            .set_service_gates(&gate_updates, force_refill)?;
+        Ok(())
+    }
+
+    fn plan_with_qos<T>(
+        &mut self,
+        now: std::time::Instant,
+        mut plan_fn: impl FnMut(&RequestScheduler) -> Option<T>,
+    ) -> Result<Option<T>> {
+        self.refresh_qos_gates(now, false)?;
+        Ok(plan_fn(&self.scheduler))
+    }
+
+    fn record_non_charging_retiring_qos(&mut self, handle: RequestHandle) -> Result<()> {
+        let Some(active) = self.active(handle) else {
+            return Ok(());
+        };
+        let Some(qos_req) = active.incoming.qos.as_ref() else {
+            return Ok(());
+        };
+        let completed = self.scheduler.completed();
+        let live = self.scheduler.request(handle)?;
+        if live.last_use() <= completed {
+            return Ok(());
+        }
+        let last_use = live.last_use();
+        let live_generated = live.generated_tokens;
+        let grant = qos_req.grant.clone();
+        let last_sampling_fence = active.last_sampling_fence;
+        let sampling_in_flight = self.scheduler.sampling_in_flight(handle)?;
+        let sampling_through = sampling_in_flight
+            .then(|| last_sampling_fence.filter(|&f| f > completed).unwrap_or(last_use));
+        self.qos
+            .get_or_insert_with(qos::QosState::default)
+            .retiring
+            .push(qos::RetiringQos {
+                handle,
+                grant,
+                through: last_use,
+                sampling_through,
+                accounted_generated_tokens: live_generated,
+                acceptor: None,
+            });
+        Ok(())
+    }
+
+    fn select_qos_candidate(
+        &mut self,
+        resources: (crate::cache::Fence, usize, usize, usize, usize, usize),
+        now: std::time::Instant,
+        poll_now: std::time::Instant,
+    ) -> Option<(bool, usize, Vec<u64>)> {
+        let completed = self.scheduler.completed();
+        self.qos.as_mut()?.prune_retired(completed);
+        let available_slots = self.scheduler.free_slot_count().min(
+            self.config
+                .limits
+                .max_active
+                .saturating_sub(self.scheduler.active_request_count()),
+        );
+        let active_vips = self
+            .active
+            .iter()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .incoming
+                    .qos
+                    .as_ref()
+                    .is_some_and(|q| q.grant.vip())
+            })
+            .count();
+        let mut candidates: Vec<((u8, std::time::Instant, bool, u64), bool, usize)> =
+            Vec::with_capacity(self.parked.len() + self.pending.len());
+        for (index, (incoming, _)) in self.parked.iter().enumerate() {
+            let key = match &incoming.qos {
+                Some(q) => {
+                    let enqueued = q.enqueued_at.unwrap_or(now);
+                    let (band, ts) = q.grant.queue_key(enqueued, incoming.readmitted, now);
+                    (band, ts, false, q.enqueue_seq)
+                }
+                None => (1, now, false, index as u64),
+            };
+            candidates.push((key, true, index));
+        }
+        for (index, incoming) in self.pending.iter().enumerate() {
+            let key = match &incoming.qos {
+                Some(q) => {
+                    let enqueued = q.enqueued_at.unwrap_or(now);
+                    let (band, ts) = q.grant.queue_key(enqueued, incoming.readmitted, now);
+                    (band, ts, true, q.enqueue_seq)
+                }
+                None => (1, now, true, index as u64),
+            };
+            candidates.push((key, false, index));
+        }
+        candidates.sort_by_key(|&(key, _, _)| key);
+
+        let mut capacity_misses = 0usize;
+        let mut bypassed_seqs = Vec::new();
+        let mut blocked_until = None;
+        let mut selected = None;
+        let active_obs_probe = self
+            .active
+            .iter()
+            .flatten()
+            .any(|active| active.incoming.prompt.observatory_probe);
+        let probe_blocks_user_scored = self.observatory_probe_armed || active_obs_probe;
+        let user_scored_active = self.has_active_user_scored_prefill();
+        let exclusive_steering = self.exclusive_steering_armed;
+        for (_, is_parked, index) in candidates {
+            let incoming = if is_parked {
+                &self.parked[index].0
+            } else {
+                &self.pending[index]
+            };
+            if incoming.cancelled.load(Ordering::Acquire) {
+                selected = Some((is_parked, index, Vec::new()));
+                break;
+            }
+            if exclusive_steering && !incoming.prompt.observatory_flags.exclusive_steering {
+                continue;
+            }
+            let needs_scored = incoming.prompt_scored < incoming.prompt_score_end;
+            if incoming.prompt.observatory_probe && (active_obs_probe || user_scored_active) {
+                continue;
+            }
+            if needs_scored && !incoming.prompt.observatory_probe && probe_blocks_user_scored {
+                continue;
+            }
+            if let Some(qos_req) = &incoming.qos {
+                let vip_reserved = qos_req.vip_slots.saturating_sub(active_vips);
+                if !qos_req.grant.vip() && available_slots <= vip_reserved {
+                    continue;
+                }
+                let qos_state = self.qos.as_ref().unwrap();
+                let occupancy = scope_occupancy_for_admission(
+                    &self.active,
+                    &self.parked,
+                    qos_state,
+                    &qos_req.grant.scope,
+                    completed,
+                    is_parked,
+                );
+                if !qos_state.table.can_admit(&qos_req.grant, occupancy, now) {
+                    let next = qos_state.table.next_eligible(&qos_req.grant, now);
+                    if next > now {
+                        qos::min_instant(&mut blocked_until, next);
+                    }
+                    continue;
+                }
+            }
+            if incoming.awaits_pool(poll_now)
+                || incoming.awaits_coalesce()
+                || matches!(
+                    incoming.blocked,
+                    Some(
+                        AdmissionBlock::StoreInbound
+                            | AdmissionBlock::GroupLeader(_)
+                            | AdmissionBlock::KvMigration
+                            | AdmissionBlock::OutboundPins
+                    )
+                )
+            {
+                continue;
+            }
+            if matches!(incoming.blocked, Some(AdmissionBlock::Capacity(saved)) if saved == resources)
+            {
+                if incoming
+                    .qos
+                    .as_ref()
+                    .is_some_and(|q| q.capacity_bypasses >= qos::MAX_QOS_RESOURCE_BACKFILL)
+                {
+                    break;
+                }
+                capacity_misses += 1;
+                if capacity_misses > qos::MAX_QOS_RESOURCE_BACKFILL {
+                    break;
+                }
+                if let Some(q) = &incoming.qos {
+                    bypassed_seqs.push(q.enqueue_seq);
+                }
+                continue;
+            }
+            selected = Some((is_parked, index, bypassed_seqs));
+            break;
+        }
+        self.qos.as_mut().unwrap().admit_blocked_until = blocked_until;
+        selected
+    }
+
+    fn record_qos_capacity_bypasses(&mut self, bypassed_seqs: &[u64]) {
+        if bypassed_seqs.is_empty() {
+            return;
+        }
+        for incoming in self
+            .pending
+            .iter_mut()
+            .chain(self.parked.iter_mut().map(|(incoming, _)| incoming))
+        {
+            if let Some(q) = incoming.qos.as_mut()
+                && bypassed_seqs.contains(&q.enqueue_seq)
+            {
+                q.capacity_bypasses = q.capacity_bypasses.saturating_add(1);
+            }
+        }
     }
 
     /// Groups identical multi-token prompts arriving in the same batch so one leader
@@ -6482,11 +7149,13 @@ impl<'a> Worker<'a> {
             controller.unregister_slot(slot, removed.request.generation);
         }
         if slot < self.untrusted_slot_dirty.len()
-            && (self.untrusted_slot_active[slot] || !removed.incoming.prompt.untrusted_spans.is_empty())
+            && (self.untrusted_slot_active[slot]
+                || !removed.incoming.prompt.untrusted_spans.is_empty())
         {
             self.untrusted_slot_dirty[slot] = true;
             self.any_untrusted_dirty = true;
         }
+        self.sync_active_vips();
         Some(removed)
     }
 
@@ -6524,6 +7193,7 @@ impl<'a> Worker<'a> {
                     }
                     Err(error) => {
                         self.preparing_image = None;
+                        self.record_non_charging_retiring_qos(handle)?;
                         self.scheduler.cancel(handle)?;
                         let active = self.clear_active_slot(slot).unwrap();
                         active
@@ -6570,6 +7240,13 @@ impl<'a> Worker<'a> {
     }
 
     fn drain_and_reap(&mut self) -> Result<std::ops::ControlFlow<(), bool>> {
+        self.drain_and_reap_at(std::time::Instant::now())
+    }
+
+    fn drain_and_reap_at(
+        &mut self,
+        now: std::time::Instant,
+    ) -> Result<std::ops::ControlFlow<(), bool>> {
         let now_ns = super::observation::monotonic_ns();
         self.scheduler.advance_to(now_ns)?;
         let mut progress = self.complete_image_preparation()?;
@@ -6581,15 +7258,22 @@ impl<'a> Worker<'a> {
             }
             !cancelled
         });
-        let queue_limit = if self.omni.is_some() {
-            self.queue_capacity + self.config.limits.max_active
-        } else {
-            self.queue_capacity
-        };
-        while self.pending.len() + self.omni.as_ref().map_or(0, |o| o.waiting.len()) < queue_limit {
+        // The first verified arrival can enable priority during this pass. Inspect the
+        // whole permit-bounded set before choosing a lane, even if every ordinary
+        // waiter is blocked. Cancelled arrivals can recycle permits, so bound polls too.
+        let ingress_capacity = self.queue_capacity + self.config.limits.max_active;
+        for _ in 0..ingress_capacity {
+            let limit = if self.omni.is_some() || self.qos.is_some() {
+                ingress_capacity
+            } else {
+                self.queue_capacity
+            };
+            if self.pending.len() + self.omni.as_ref().map_or(0, |o| o.waiting.len()) >= limit {
+                break;
+            }
             match self.receiver.try_recv() {
                 Ok(message) => {
-                    self.enqueue_message(message);
+                    self.enqueue_message_at(message, now);
                     progress = true;
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -6598,39 +7282,159 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        self.parked.retain(|(incoming, parked)| {
-            let cancelled = incoming.cancelled.load(Ordering::Acquire);
-            if cancelled {
+        let mut qos_charges: Vec<(crate::qos::Grant, usize)> = Vec::new();
+        let mut remaining_parked = VecDeque::with_capacity(self.parked.len());
+        while let Some((incoming, mut parked)) = self.parked.pop_front() {
+            if incoming.cancelled.load(Ordering::Acquire) {
+                if let Some(qos_req) = &incoming.qos {
+                    let flushed = qos::flush_cancelled_stops(
+                        &mut parked.stops,
+                        parked.text_stops.as_mut(),
+                    );
+                    qos::add_scope_charge(&mut qos_charges, &qos_req.grant, flushed);
+                }
                 incoming.finish_cancelled(parked.carried);
                 progress = true;
+            } else {
+                remaining_parked.push_back((incoming, parked));
             }
-            !cancelled
-        });
+        }
+        self.parked = remaining_parked;
+        let mut deferred_refill = false;
         for slot in 0..self.active.len() {
             if self.active[slot]
                 .as_ref()
                 .is_some_and(|a| a.incoming.cancelled.load(Ordering::Acquire))
             {
-                let active = self.clear_active_slot(slot).unwrap();
-                let live = self.scheduler.request(active.request)?;
+                let handle = self.active[slot].as_ref().unwrap().request;
+                let completed = self.scheduler.completed();
+                let (
+                    prompt_tokens,
+                    live_generated,
+                    reused_prompt_tokens,
+                    last_use,
+                    has_device_error,
+                    sampling_in_flight,
+                ) = {
+                    let live = self.scheduler.request(handle)?;
+                    let sampling_in_flight = if self.active[slot]
+                        .as_ref()
+                        .unwrap()
+                        .incoming
+                        .qos
+                        .is_some()
+                        && live.last_use() > completed
+                    {
+                        self.scheduler.sampling_in_flight(handle)?
+                    } else {
+                        false
+                    };
+                    (
+                        live.prompt_tokens,
+                        live.generated_tokens,
+                        live.reused_prompt_tokens(),
+                        live.last_use(),
+                        live.error_code.is_some(),
+                        sampling_in_flight,
+                    )
+                };
+                let mut active = self.clear_active_slot(slot).unwrap();
                 let generated = active
                     .pending_one_shot_park
                     .as_ref()
-                    .map_or(live.generated_tokens, |park| park.emitted);
+                    .map_or(live_generated, |park| park.emitted);
                 active.incoming.finish_cancelled(Carried {
-                    prompt_tokens: Some(active.carried.prompt_tokens.unwrap_or(live.prompt_tokens)),
+                    prompt_tokens: Some(active.carried.prompt_tokens.unwrap_or(prompt_tokens)),
                     generated_tokens: active.carried.generated_tokens + generated,
                     reused_prompt_tokens: Some(
                         active
                             .carried
                             .reused_prompt_tokens
-                            .unwrap_or(live.reused_prompt_tokens()),
+                            .unwrap_or(reused_prompt_tokens),
                     ),
                     ..active.carried
                 });
-                self.scheduler.cancel(active.request)?;
+                if last_use > completed
+                    && let Some(qos_req) = active.incoming.qos.take()
+                {
+                    let sampling_through = sampling_in_flight.then(|| {
+                        active
+                            .last_sampling_fence
+                            .filter(|&fence| fence > completed)
+                            .unwrap_or(last_use)
+                    });
+                    let acceptor = if active.pending_one_shot_park.is_none() && !has_device_error {
+                        let one_shot_mask_active = active.incoming.one_shot_mask.is_some();
+                        let reasoning_cut_after = active
+                            .incoming
+                            .prompt
+                            .reasoning_cut
+                            .as_ref()
+                            .map(|cut| cut.after);
+                        Some(qos::DrainAcceptor {
+                            tml_guard: active.incoming.prompt.tml_guard.take(),
+                            grammar: active.incoming.prompt.grammar.take(),
+                            reasoning: active.reasoning.take(),
+                            stops: active.stops,
+                            text_stops: active.text_stops,
+                            ignore_eos: active.incoming.prompt.ignore_eos,
+                            logprobs: active.incoming.prompt.logprobs,
+                            one_shot_mask_active,
+                            max_new_tokens: active.incoming.prompt.max_new_tokens,
+                            prompt_tokens,
+                            max_sequence_tokens: self.config.limits.max_sequence_tokens,
+                            reasoning_cut_after,
+                            can_toggle_in_place: self.can_toggle_grammar_in_place,
+                        })
+                    } else {
+                        if !has_device_error {
+                            let flushed = qos::flush_cancelled_stops(
+                                &mut active.stops,
+                                active.text_stops.as_mut(),
+                            );
+                            qos::add_scope_charge(&mut qos_charges, &qos_req.grant, flushed);
+                        }
+                        None
+                    };
+                    self.qos
+                        .get_or_insert_with(qos::QosState::default)
+                        .retiring
+                        .push(qos::RetiringQos {
+                            handle,
+                            grant: qos_req.grant,
+                            through: last_use,
+                            sampling_through,
+                            accounted_generated_tokens: live_generated,
+                            acceptor,
+                        });
+                } else if !has_device_error
+                    && let Some(qos_req) = &active.incoming.qos
+                {
+                    let flushed = qos::flush_cancelled_stops(
+                        &mut active.stops,
+                        active.text_stops.as_mut(),
+                    );
+                    qos::add_scope_charge(&mut qos_charges, &qos_req.grant, flushed);
+                }
+                if self.qos.is_some() {
+                    self.scheduler.cancel_deferred_refill(handle)?;
+                    deferred_refill = true;
+                } else {
+                    self.scheduler.cancel(handle)?;
+                }
                 progress = true;
             }
+        }
+        let charged_qos = !qos_charges.is_empty();
+        if charged_qos
+            && let Some(qos_state) = self.qos.as_mut()
+        {
+            for (grant, tokens) in qos_charges {
+                qos_state.table.accepted(&grant, tokens, now);
+            }
+        }
+        if (charged_qos || deferred_refill) && self.qos.is_some() {
+            self.apply_qos_gate_with_refill(now, deferred_refill)?;
         }
         if let Some(omni) = self.omni.as_mut() {
             progress |= super::diffusion_runtime::reap_cancelled_diffusion(
@@ -6909,12 +7713,20 @@ impl<'a> Worker<'a> {
         }
     }
 
-    fn admit_waiting<E: RuntimeExecutor>(&mut self, mut executor: Option<&mut E>) -> Result<bool> {
+    fn admit_waiting<E: RuntimeExecutor>(&mut self, executor: Option<&mut E>) -> Result<bool> {
+        self.admit_waiting_at(executor, std::time::Instant::now())
+    }
+
+    fn admit_waiting_at<E: RuntimeExecutor>(
+        &mut self,
+        mut executor: Option<&mut E>,
+        now: std::time::Instant,
+    ) -> Result<bool> {
         let mut progress = false;
         if self.omni.is_none() {
             loop {
                 let (admitted, step_progress) =
-                    self.try_admit_one_text(executor.as_deref_mut())?;
+                    self.try_admit_one_text_at(executor.as_deref_mut(), now)?;
                 progress |= step_progress;
                 if !admitted {
                     break;
@@ -6927,7 +7739,7 @@ impl<'a> Worker<'a> {
                     let ok = self.try_admit_one_diffusion()?;
                     (ok, ok)
                 } else {
-                    self.try_admit_one_text(executor.as_deref_mut())?
+                    self.try_admit_one_text_at(executor.as_deref_mut(), now)?
                 };
                 progress |= first_progress;
                 if first_admitted {
@@ -6935,7 +7747,7 @@ impl<'a> Worker<'a> {
                     continue;
                 }
                 let (second_admitted, second_progress) = if prefer_diffusion {
-                    self.try_admit_one_text(executor.as_deref_mut())?
+                    self.try_admit_one_text_at(executor.as_deref_mut(), now)?
                 } else {
                     let ok = self.try_admit_one_diffusion()?;
                     (ok, ok)
@@ -6971,22 +7783,31 @@ impl<'a> Worker<'a> {
 
     #[cfg(test)]
     fn admit(&mut self) -> Result<std::ops::ControlFlow<(), bool>> {
-        let std::ops::ControlFlow::Continue(mut progress) = self.drain_and_reap()? else {
+        self.admit_at(std::time::Instant::now())
+    }
+
+    #[cfg(test)]
+    fn admit_at(&mut self, now: std::time::Instant) -> Result<std::ops::ControlFlow<(), bool>> {
+        let std::ops::ControlFlow::Continue(mut progress) = self.drain_and_reap_at(now)? else {
             return Ok(std::ops::ControlFlow::Break(()));
         };
-        progress |= self.admit_waiting::<RankExecutor>(None)?;
+        progress |= self.admit_waiting_at::<RankExecutor>(None, now)?;
         Ok(std::ops::ControlFlow::Continue(progress))
     }
 
-    fn try_admit_one_text<E: RuntimeExecutor>(
+    fn try_admit_one_text_at<E: RuntimeExecutor>(
         &mut self,
         mut executor: Option<&mut E>,
+        now: std::time::Instant,
     ) -> Result<(bool, bool)> {
         self.reconcile_fanout_groups();
         let mut progress = false;
+        if let Some(qos_state) = self.qos.as_mut() {
+            qos_state.admit_blocked_until = None;
+        }
         while self.scheduler.has_available_slot() {
             self.reconcile_fanout_groups();
-            let now = std::time::Instant::now();
+            let poll_now = std::time::Instant::now();
             for incoming in self.pending.iter_mut().chain(self.parked.iter_mut().map(|(incoming, _)| incoming)) {
                 if incoming.is_group_follower() {
                     continue;
@@ -6997,8 +7818,8 @@ impl<'a> Worker<'a> {
                     begin_pool_lookup(&mut self.scheduler, store.as_mut(), incoming);
                 }
                 incoming.poll_pool_lookup();
-                incoming.poll_restore_wait(now);
-                incoming.poll_coalesce_wait(&self.scheduler, now);
+                incoming.poll_restore_wait(poll_now);
+                incoming.poll_coalesce_wait(&self.scheduler, poll_now);
             }
             // Full scheduler stats would scan every cached checkpoint on each pass.
             let resources = (
@@ -7009,50 +7830,76 @@ impl<'a> Worker<'a> {
                 self.scheduler.free_slot_count(),
                 self.scheduler.free_audio_slot_count(),
             );
-            let now = std::time::Instant::now();
-            let active_obs_probe = self
-                .active
-                .iter()
-                .flatten()
-                .any(|active| active.incoming.prompt.observatory_probe);
-            let probe_blocks_user_scored = self.observatory_probe_armed || active_obs_probe;
-            let user_scored_active = self.has_active_user_scored_prefill();
-            let exclusive_steering = self.exclusive_steering_armed;
-            let eligible = |incoming: &Incoming| {
-                if exclusive_steering && !incoming.prompt.observatory_flags.exclusive_steering {
-                    return false;
-                }
-                let needs_scored = incoming.prompt_scored < incoming.prompt_score_end;
-                if incoming.prompt.observatory_probe && (active_obs_probe || user_scored_active) {
-                    return false;
-                }
-                if needs_scored && !incoming.prompt.observatory_probe && probe_blocks_user_scored {
-                    return false;
-                }
-                !incoming
-                    .blocked
-                    .is_some_and(|block| block.is_blocked(resources))
-                    && !incoming.awaits_pool(now)
-                    && !incoming.awaits_coalesce()
-            };
-            let parked = self
-                .parked
-                .iter()
-                .position(|(incoming, _)| eligible(incoming));
-            let (mut incoming, parked, position) = match parked {
-                Some(index) => {
+            let (mut incoming, parked, position, bypassed_seqs) = if self.qos.is_some() {
+                let Some((is_parked, index, bypassed_seqs)) =
+                    self.select_qos_candidate(resources, now, poll_now)
+                else {
+                    break;
+                };
+                if is_parked {
                     let (incoming, parked) = self.parked.remove(index).unwrap();
-                    (incoming, Some(parked), index)
+                    (incoming, Some(parked), index, bypassed_seqs)
+                } else {
+                    (self.pending.remove(index).unwrap(), None, index, bypassed_seqs)
                 }
-                None => {
-                    let Some(index) = self.pending.iter().position(eligible) else {
-                        break;
-                    };
-                    (self.pending.remove(index).unwrap(), None, index)
+            } else {
+                let active_obs_probe = self
+                    .active
+                    .iter()
+                    .flatten()
+                    .any(|active| active.incoming.prompt.observatory_probe);
+                let probe_blocks_user_scored = self.observatory_probe_armed || active_obs_probe;
+                let user_scored_active = self.has_active_user_scored_prefill();
+                let exclusive_steering = self.exclusive_steering_armed;
+                let eligible = |incoming: &Incoming| {
+                    if exclusive_steering && !incoming.prompt.observatory_flags.exclusive_steering {
+                        return false;
+                    }
+                    let needs_scored = incoming.prompt_scored < incoming.prompt_score_end;
+                    if incoming.prompt.observatory_probe && (active_obs_probe || user_scored_active)
+                    {
+                        return false;
+                    }
+                    if needs_scored && !incoming.prompt.observatory_probe && probe_blocks_user_scored
+                    {
+                        return false;
+                    }
+                    !incoming
+                        .blocked
+                        .is_some_and(|block| block.is_blocked(resources))
+                        && !incoming.awaits_pool(poll_now)
+                        && !incoming.awaits_coalesce()
+                };
+                let parked = self
+                    .parked
+                    .iter()
+                    .position(|(incoming, _)| eligible(incoming));
+                match parked {
+                    Some(index) => {
+                        let (incoming, parked) = self.parked.remove(index).unwrap();
+                        (incoming, Some(parked), index, Vec::new())
+                    }
+                    None => {
+                        let Some(index) = self.pending.iter().position(eligible) else {
+                            break;
+                        };
+                        (self.pending.remove(index).unwrap(), None, index, Vec::new())
+                    }
                 }
             };
             if incoming.cancelled.load(Ordering::Acquire) {
-                if let Some(parked) = &parked {
+                if let Some(mut parked) = parked {
+                    if let Some(qos_req) = &incoming.qos {
+                        let flushed = qos::flush_cancelled_stops(
+                            &mut parked.stops,
+                            parked.text_stops.as_mut(),
+                        );
+                        if flushed > 0
+                            && let Some(qos_state) = self.qos.as_mut()
+                        {
+                            qos_state.table.accepted(&qos_req.grant, flushed, now);
+                        }
+                    }
                     incoming.finish_cancelled(parked.carried);
                 } else {
                     incoming.record_cancelled();
@@ -7496,6 +8343,11 @@ impl<'a> Worker<'a> {
                 incoming.clear_pool_lookup();
             }
             incoming.restore_wait = RestoreWait::default();
+            if let Some(q) = incoming.qos.as_mut() {
+                q.capacity_bypasses = 0;
+            }
+            self.record_qos_capacity_bypasses(&bypassed_seqs);
+            let admitted_qos = incoming.qos.is_some();
             incoming.notify_admission(Ok(()));
             let needs_untrusted_sync = !incoming.prompt.untrusted_spans.is_empty()
                 || self.untrusted_slot_active.get(slot).copied().unwrap_or(false);
@@ -7511,6 +8363,7 @@ impl<'a> Worker<'a> {
                 carried: parked.carried,
                 checkpoint_accounting: self.scheduler.request(handle)?.checkpoint_accounting(),
                 held_logprobs: parked.held_logprobs,
+                last_sampling_fence: None,
                 reasoning: parked.reasoning,
                 pending_one_shot_park: None,
                 async_grammar: use_async_grammar,
@@ -7519,6 +8372,10 @@ impl<'a> Worker<'a> {
             if needs_untrusted_sync && slot < self.untrusted_slot_dirty.len() {
                 self.untrusted_slot_dirty[slot] = true;
                 self.any_untrusted_dirty = true;
+            }
+            if admitted_qos {
+                self.sync_active_vips();
+                self.apply_qos_gate(now)?;
             }
             return Ok((true, true));
         }
@@ -7630,14 +8487,39 @@ impl<'a> Worker<'a> {
         kind: GraphKind,
         completion: crate::execution::FrameCompletion,
     ) -> Result<()> {
-        self.complete_with_executor::<RankExecutor>(kind, completion, None)
+        self.complete_with_executor_at::<RankExecutor>(
+            kind,
+            completion,
+            None,
+            std::time::Instant::now(),
+        )
+    }
+
+    #[cfg(test)]
+    fn complete_at(
+        &mut self,
+        kind: GraphKind,
+        completion: crate::execution::FrameCompletion,
+        now: std::time::Instant,
+    ) -> Result<()> {
+        self.complete_with_executor_at::<RankExecutor>(kind, completion, None, now)
     }
 
     fn complete_with_executor<E: RuntimeExecutor>(
         &mut self,
         kind: GraphKind,
+        completion: crate::execution::FrameCompletion,
+        executor: Option<&mut E>,
+    ) -> Result<()> {
+        self.complete_with_executor_at(kind, completion, executor, std::time::Instant::now())
+    }
+
+    fn complete_with_executor_at<E: RuntimeExecutor>(
+        &mut self,
+        kind: GraphKind,
         mut completion: crate::execution::FrameCompletion,
         executor: Option<&mut E>,
+        now: std::time::Instant,
     ) -> Result<()> {
         // Reject completions if an async weight-transfer channel faulted during or before replay
         // so outputs computed over stale or invalidated VRAM weights are never published.
@@ -7664,6 +8546,115 @@ impl<'a> Worker<'a> {
                         .completion_contract(&measured_step)?,
                     measured_step.lane_kind(row),
                     record,
+                )?;
+            }
+        }
+        for (row, lane) in measured_step.lanes.iter().enumerate() {
+            let lane_kind = measured_step.lane_kind(row);
+            let slot = lane.request.slot as usize;
+            let record = &completion.records[slot];
+            if let Ok(live) = self.scheduler.request(lane.request) {
+                if !qos::step_lane_can_generate(lane_kind) || !matches!(record.status, 1 | 2) {
+                    continue;
+                }
+                let Some(active) = self.active[slot]
+                    .as_ref()
+                    .filter(|active| active.request == lane.request)
+                else {
+                    continue;
+                };
+                let prev_generated = i64::from(live.generated_tokens);
+                let already_terminated =
+                    matches!(live.phase, RequestPhase::Finishing | RequestPhase::Snapshot)
+                        || active.last_token.is_some_and(|token| {
+                            !active.incoming.prompt.ignore_eos
+                                && self.config.eos_token_ids.contains(&token)
+                        });
+                if already_terminated {
+                    if record.generated_tokens != prev_generated
+                        || record
+                            .vector
+                            .as_ref()
+                            .is_some_and(|vector| vector.emitted_count != 0)
+                    {
+                        return Err(Error::execution(
+                            ExecutionError::Completion,
+                            "completion emitted tokens after the request already terminated on device",
+                        ));
+                    }
+                    continue;
+                }
+                let Some(emitted_delta) = record.generated_tokens.checked_sub(prev_generated)
+                else {
+                    return Err(Error::execution(
+                        ExecutionError::Completion,
+                        "completion generated_tokens underflowed committed count",
+                    ));
+                };
+                if emitted_delta <= 0
+                    || active.incoming.prompt.ignore_eos
+                    || record.generated_tokens > i64::from(active.incoming.prompt.max_new_tokens)
+                {
+                    continue;
+                }
+                let width = if matches!(lane_kind, GraphKind::Speculative) {
+                    measured_step.token_capacity as i64
+                } else {
+                    1
+                };
+                if emitted_delta > width
+                    || (matches!(lane_kind, GraphKind::Decode | GraphKind::Speculative)
+                        && emitted_delta > lane.tokens as i64)
+                {
+                    continue;
+                }
+                let count = emitted_delta as usize;
+                if let Some(vector) = record.vector.as_ref() {
+                    if vector.emitted_count == emitted_delta
+                        && vector.tokens.len() >= count
+                        && vector.tokens[..count]
+                            .iter()
+                            .all(|&raw| u32::try_from(raw).is_ok())
+                    {
+                        qos::validate_terminating_eos_burst(
+                            vector.tokens[..count].iter().map(|&raw| raw as u32),
+                            count,
+                            &self.config.eos_token_ids,
+                            active.incoming.prompt.ignore_eos,
+                            record.status,
+                            record.generated_tokens,
+                            active.incoming.prompt.max_new_tokens,
+                        )?;
+                    }
+                } else if count == 1
+                    && let Ok(token) = u32::try_from(record.token_id)
+                {
+                    qos::validate_terminating_eos_burst(
+                        [token],
+                        1,
+                        &self.config.eos_token_ids,
+                        active.incoming.prompt.ignore_eos,
+                        record.status,
+                        record.generated_tokens,
+                        active.incoming.prompt.max_new_tokens,
+                    )?;
+                }
+            } else if let Some(entry) = self.qos.as_ref().and_then(|qos_state| {
+                qos_state
+                    .retiring
+                    .iter()
+                    .find(|entry| entry.handle == lane.request)
+            }) && ((record.generation == lane.request.generation as i64
+                && record.submission_sequence == completion.fence.0 as i64)
+                || record.status != 0)
+            {
+                entry.validate_drained_step(
+                    &measured_step,
+                    row,
+                    completion.fence,
+                    record,
+                    &self.config.eos_token_ids,
+                    self.config.contract.vocabulary,
                 )?;
             }
         }
@@ -7810,16 +8801,51 @@ impl<'a> Worker<'a> {
                 }
             }
         }
+        let defer_refill = self.qos.is_some();
         let generated = if let Some(confidence) = completion.proposal_confidence.as_ref() {
-            self.scheduler.complete_packed_round_with_survival(
-                completion.fence, &completion.records, completion.timing,
-                &confidence[..measured_step.batch_capacity],
-                completion.speculative_survival.as_ref().map(|rows| rows.as_slice()),
+            if defer_refill {
+                self.scheduler
+                    .complete_packed_round_with_survival_deferred_refill(
+                        completion.fence,
+                        &completion.records,
+                        completion.timing,
+                        &confidence[..measured_step.batch_capacity],
+                        completion
+                            .speculative_survival
+                            .as_ref()
+                            .map(|rows| rows.as_slice()),
+                    )?
+            } else {
+                self.scheduler.complete_packed_round_with_survival(
+                    completion.fence,
+                    &completion.records,
+                    completion.timing,
+                    &confidence[..measured_step.batch_capacity],
+                    completion
+                        .speculative_survival
+                        .as_ref()
+                        .map(|rows| rows.as_slice()),
+                )?
+            }
+        } else if defer_refill {
+            self.scheduler.complete_with_survival_deferred_refill(
+                completion.fence,
+                &completion.records,
+                completion.timing,
+                completion
+                    .speculative_survival
+                    .as_ref()
+                    .map(|rows| rows.as_slice()),
             )?
         } else {
             self.scheduler.complete_with_survival(
-                completion.fence, &completion.records, completion.timing,
-                completion.speculative_survival.as_ref().map(|rows| rows.as_slice()),
+                completion.fence,
+                &completion.records,
+                completion.timing,
+                completion
+                    .speculative_survival
+                    .as_ref()
+                    .map(|rows| rows.as_slice()),
             )?
         };
         if let Some(audio_variant) = audio_variant
@@ -7916,6 +8942,45 @@ impl<'a> Worker<'a> {
                 }
             }
         }
+        let mut qos_charges: Vec<(crate::qos::Grant, usize)> = Vec::new();
+        if let Some(qos_state) = self.qos.as_mut()
+            && !qos_state.retiring.is_empty()
+        {
+            for (row, lane) in measured_step.lanes.iter().enumerate() {
+                let Some(entry) = qos_state
+                    .retiring
+                    .iter_mut()
+                    .find(|entry| entry.handle == lane.request)
+                else {
+                    continue;
+                };
+                let slot = lane.request.slot as usize;
+                let record = &completion.records[slot];
+                if record.generation == lane.request.generation as i64
+                    && record.submission_sequence == completion.fence.0 as i64
+                {
+                    if record.status == 3 {
+                        entry.acceptor = None;
+                        continue;
+                    }
+                    if !qos::step_lane_can_generate(measured_step.lane_kind(row)) {
+                        continue;
+                    }
+                    let slot_logprobs = completion
+                        .logprobs
+                        .as_mut()
+                        .map(|slots| slots[slot].as_mut_slice());
+                    let drained = entry.consume_drained_tokens(
+                        completion.fence,
+                        record,
+                        slot_logprobs,
+                        &self.config.eos_token_ids,
+                        self.config.contract.vocabulary,
+                    )?;
+                    qos::add_scope_charge(&mut qos_charges, &entry.grant, drained);
+                }
+            }
+        }
         let mut burst_counts = [0u32; crate::execution::REQUEST_LANES];
         for token in &generated {
             burst_counts[token.request.slot as usize] += 1;
@@ -8006,63 +9071,6 @@ impl<'a> Worker<'a> {
             let exact_len = live.prompt_tokens + emitted as usize;
             (skipped, emitted, remaining, exact_len)
         };
-        let finish_guard = |request: &mut Active<'_>,
-                            prompt_tokens: usize,
-                            emitted: u32,
-                            reused: u64,
-                            default_reason: &'static str,
-                            default_termination: crate::output::Termination| {
-            let user_stop = if let Some(stops) = &mut request.text_stops {
-                match stops.finish(None) {
-                    Ok((pieces, matched)) => {
-                        if !pieces.is_empty() {
-                            request.incoming.emit(GenerationEvent::Protocol(pieces));
-                        }
-                        matched
-                    }
-                    Err(error) => {
-                        request.incoming.fail(error);
-                        return;
-                    }
-                }
-            } else {
-                false
-            };
-            for held in request.stops.finish() {
-                request.incoming.emit(
-                    match request.held_logprobs.pop_front().flatten() {
-                        Some(value) => GenerationEvent::LogprobToken(value),
-                        None => GenerationEvent::Token(held),
-                    },
-                );
-            }
-            let (reason, termination) = if user_stop {
-                ("stop", crate::output::Termination::UserStop)
-            } else {
-                (default_reason, default_termination)
-            };
-            let prompt_tokens = request.carried.prompt_tokens.unwrap_or(prompt_tokens);
-            let generated_tokens = request.carried.generated_tokens + emitted;
-            let reused_prompt_tokens = request.carried.reused_prompt_tokens.unwrap_or(reused);
-            request.incoming.emit_finished_with(
-                GenerationEvent::Finished {
-                    prompt_tokens,
-                    generated_tokens,
-                    reused_prompt_tokens,
-                    reason,
-                    termination,
-                    stop_sequence: request
-                        .text_stops
-                        .as_ref()
-                        .and_then(|s| s.matched().map(str::to_owned)),
-                },
-                super::metrics::CompletedRequest {
-                    prompt_tokens,
-                    reused_prompt_tokens,
-                    generated_tokens,
-                },
-            );
-        };
         let mut stopped = Vec::new();
         let mut checkpoint_parks: Vec<(usize, RequestHandle, OneShotPark)> = Vec::new();
         let mut guard_transitions: Vec<GuardTransition> = Vec::new();
@@ -8101,264 +9109,230 @@ impl<'a> Worker<'a> {
                     }
                     async_committed_tokens[slot].push(token.token);
                 }
+                let (live_prompt_tokens, live_generated_tokens, live_reused) = {
+                    let live = self.scheduler.request(token.request)?;
+                    (
+                        live.prompt_tokens,
+                        live.generated_tokens,
+                        live.reused_prompt_tokens(),
+                    )
+                };
+                let skipped_before = burst_counts[slot].saturating_sub(position as u32);
+                let emitted_before = live_generated_tokens.saturating_sub(skipped_before);
+                let reused = request.carried.reused_prompt_tokens.unwrap_or(live_reused);
                 let was_one_shot_mask = request.incoming.one_shot_mask.take().is_some();
-                if let Some(decision) = request
-                    .incoming
-                    .prompt
-                    .tml_guard
+                let prompt_logprobs = request.incoming.prompt.logprobs;
+                let vocab = self.config.contract.vocabulary;
+                let ctx = qos::TokenContext {
+                    token: token.token,
+                    eos: &self.config.eos_token_ids,
+                    ignore_eos: request.incoming.prompt.ignore_eos,
+                    emitted_before,
+                    max_new_tokens: request.incoming.prompt.max_new_tokens,
+                    prompt_tokens: live_prompt_tokens,
+                    max_sequence_tokens: self.config.limits.max_sequence_tokens,
+                    reasoning_cut_after: request
+                        .incoming
+                        .prompt
+                        .reasoning_cut
+                        .as_ref()
+                        .map(|cut| cut.after),
+                };
+                let refs = qos::AcceptanceRefs {
+                    tml_guard: request.incoming.prompt.tml_guard.as_mut(),
+                    grammar: request.incoming.prompt.grammar.as_mut(),
+                    reasoning: request.reasoning.as_mut(),
+                    stops: &mut request.stops,
+                    text_stops: request.text_stops.as_mut(),
+                    held_logprobs: prompt_logprobs.then_some(&mut request.held_logprobs),
+                };
+                let token_id = token.token;
+                let slot_logprobs = completion
+                    .logprobs
                     .as_mut()
-                    .map(|guard| guard.check(token.token))
-                {
-                    match decision {
-                        crate::output::tml::TmlGuardDecision::Allow => {}
-                        crate::output::tml::TmlGuardDecision::InjectToken(injected) => {
-                            let live = self.scheduler.request(token.request)?;
-                            let (_, emitted, remaining, exact_len) = burst_geometry(
-                                live,
-                                slot,
-                                position,
-                                request.incoming.prompt.max_new_tokens,
-                            );
-                            let (prompt_tokens, reused) =
-                                (live.prompt_tokens, live.reused_prompt_tokens());
-                            let budget_after = if remaining == 1 {
-                                request
-                                    .incoming
-                                    .prompt
-                                    .reasoning_cut
-                                    .as_ref()
-                                    .map_or(0, |cut| cut.after)
-                            } else {
-                                0
-                            };
-                            let next_remaining =
-                                remaining.saturating_sub(1).saturating_add(budget_after);
-                            if remaining > 0
-                                && next_remaining > 0
-                                && exact_len + 1 < self.config.limits.max_sequence_tokens
-                            {
-                                if let Some(guard) = &mut request.incoming.prompt.tml_guard {
-                                    guard.advance_injected(injected);
-                                }
-                                if position == 0 {
-                                    request.incoming.record.tokens_committed(completed_at_ns);
-                                }
-                                request.incoming.observe_token(
-                                    injected,
-                                    request.carried.reused_prompt_tokens.unwrap_or(reused),
-                                );
-                                request.last_token = Some(injected);
-                                if let Some(reasoning) = &mut request.reasoning {
-                                    if let Err(error) = reasoning.push(injected) {
-                                        request.incoming.fail(error);
-                                        stopped.push(token.request);
-                                        continue;
-                                    }
-                                }
-                                let before = request.incoming.publications.get();
-                                let stop = match request.emit_output(
-                                    injected,
-                                    &self.config.eos_token_ids,
-                                    None,
-                                ) {
-                                    Ok(matched) => matched,
-                                    Err(error) => {
-                                        request.incoming.fail(error);
-                                        stopped.push(token.request);
-                                        continue;
-                                    }
-                                };
-                                request.incoming.record_generated(completed_at_ns);
-                                if request.incoming.publications.get() != before {
-                                    self.scheduler
-                                        .advance_to(super::observation::monotonic_ns())?;
-                                    self.scheduler
-                                        .published_output(token.request, completion.fence)?;
-                                }
-                                if stop {
-                                    let prompt_tokens = request
-                                        .carried
-                                        .prompt_tokens
-                                        .unwrap_or(prompt_tokens);
-                                    let generated_tokens =
-                                        request.carried.generated_tokens + emitted + 1;
-                                    let reused_prompt_tokens = request
-                                        .carried
-                                        .reused_prompt_tokens
-                                        .unwrap_or(reused);
-                                    request.incoming.emit_finished_with(
-                                        GenerationEvent::Finished {
-                                            prompt_tokens,
-                                            generated_tokens,
-                                            reused_prompt_tokens,
-                                            reason: "stop",
-                                            termination: crate::output::Termination::UserStop,
-                                            stop_sequence: request
-                                                .text_stops
-                                                .as_ref()
-                                                .and_then(|s| s.matched().map(str::to_owned)),
-                                        },
-                                        super::metrics::CompletedRequest {
-                                            prompt_tokens,
-                                            reused_prompt_tokens,
-                                            generated_tokens,
-                                        },
-                                    );
-                                    stopped.push(token.request);
-                                } else {
-                                    if budget_after > 0 {
-                                        request.incoming.prompt.reasoning_cut = None;
-                                        request.reasoning = None;
-                                    }
-                                    guard_transitions.push(GuardTransition {
-                                        slot,
-                                        handle: token.request,
-                                        exact_len,
-                                        emitted: emitted + 1,
-                                        remaining: next_remaining,
-                                        action: GuardAction::Inject(injected),
-                                    });
-                                }
-                            } else {
-                                finish_guard(
-                                    request,
-                                    prompt_tokens,
-                                    emitted,
-                                    reused,
-                                    "length",
-                                    crate::output::Termination::OutputLimit,
-                                );
-                                stopped.push(token.request);
-                            }
-                            continue;
+                    .map(|slots| slots[slot].as_mut_slice());
+                let acceptance = qos::evaluate_generated_token(refs, ctx, |terminating_eos| {
+                    qos::take_validated_logprob(
+                        prompt_logprobs,
+                        terminating_eos,
+                        slot_logprobs,
+                        position,
+                        token_id,
+                        vocab,
+                    )
+                });
+                let (stop, terminating_eos) = match acceptance {
+                    qos::TokenAcceptance::TmlInjected {
+                        injected,
+                        emit,
+                        stop_matched,
+                        accepted_billable,
+                        emitted,
+                        next_remaining,
+                        exact_len,
+                        budget_after,
+                    } => {
+                        if position == 0 {
+                            request.incoming.record.tokens_committed(completed_at_ns);
                         }
-                        crate::output::tml::TmlGuardDecision::MaskSingleStep(mask) => {
-                            let live = self.scheduler.request(token.request)?;
-                            let (_, emitted, remaining, exact_len) = burst_geometry(
-                                live,
-                                slot,
-                                position,
-                                request.incoming.prompt.max_new_tokens,
-                            );
-                            let (prompt_tokens, reused) =
-                                (live.prompt_tokens, live.reused_prompt_tokens());
-                            if remaining > 0 && exact_len < self.config.limits.max_sequence_tokens {
-                                guard_transitions.push(GuardTransition {
-                                    slot,
-                                    handle: token.request,
-                                    exact_len,
-                                    emitted,
-                                    remaining,
-                                    action: GuardAction::Mask(Some(mask)),
-                                });
-                            } else {
-                                finish_guard(
-                                    request,
-                                    prompt_tokens,
-                                    emitted,
-                                    reused,
-                                    "length",
-                                    crate::output::Termination::OutputLimit,
-                                );
-                                stopped.push(token.request);
-                            }
-                            continue;
+                        request.incoming.observe_token(injected, reused);
+                        request.last_token = Some(injected);
+                        let before = request.incoming.publications.get();
+                        emit_stop_output(&request.incoming, emit);
+                        if let Some(q) = &request.incoming.qos {
+                            qos::add_scope_charge(&mut qos_charges, &q.grant, accepted_billable);
                         }
-                        crate::output::tml::TmlGuardDecision::Terminate => {
-                            let live = self.scheduler.request(token.request)?;
-                            let (_, emitted, _, _) = burst_geometry(
-                                live,
-                                slot,
-                                position,
-                                request.incoming.prompt.max_new_tokens,
-                            );
-                            let (prompt_tokens, reused) =
-                                (live.prompt_tokens, live.reused_prompt_tokens());
-                            finish_guard(
-                                request,
-                                prompt_tokens,
-                                emitted,
-                                reused,
-                                "stop",
-                                crate::output::Termination::ProtocolStop,
+                        request.incoming.record_generated(completed_at_ns);
+                        if request.incoming.publications.get() != before {
+                            self.scheduler
+                                .advance_to(super::observation::monotonic_ns())?;
+                            self.scheduler
+                                .published_output(token.request, completion.fence)?;
+                        }
+                        if stop_matched {
+                            let prompt_tokens = request
+                                .carried
+                                .prompt_tokens
+                                .unwrap_or(live_prompt_tokens);
+                            let generated_tokens = request.carried.generated_tokens + emitted + 1;
+                            request.incoming.emit_finished_with(
+                                GenerationEvent::Finished {
+                                    prompt_tokens,
+                                    generated_tokens,
+                                    reused_prompt_tokens: reused,
+                                    reason: "stop",
+                                    termination: crate::output::Termination::UserStop,
+                                    stop_sequence: request
+                                        .text_stops
+                                        .as_ref()
+                                        .and_then(|s| s.matched().map(str::to_owned)),
+                                },
+                                super::metrics::CompletedRequest {
+                                    prompt_tokens,
+                                    reused_prompt_tokens: reused,
+                                    generated_tokens,
+                                },
                             );
                             stopped.push(token.request);
-                            continue;
+                        } else {
+                            if budget_after > 0 {
+                                request.incoming.prompt.reasoning_cut = None;
+                                request.reasoning = None;
+                            }
+                            guard_transitions.push(GuardTransition {
+                                slot,
+                                handle: token.request,
+                                exact_len,
+                                emitted: emitted + 1,
+                                remaining: next_remaining,
+                                action: GuardAction::Inject(injected),
+                            });
                         }
-                    }
-                }
-                // A step that commits several tokens for one request, such as a
-                // speculative round, adds one inter-token interval.
-                if position == 0 {
-                    request.incoming.record.tokens_committed(completed_at_ns);
-                }
-                request.incoming.observe_token_with(token.token, || {
-                    Ok(match request.carried.reused_prompt_tokens {
-                        Some(reused) => reused,
-                        None => self.scheduler.request(token.request)?.reused_prompt_tokens(),
-                    })
-                })?;
-                request.last_token = Some(token.token);
-                if let Some(reasoning) = &mut request.reasoning {
-                    if let Err(error) = reasoning.push(token.token) {
-                        // The budget tracker surfaces errors the client decoder would also report.
-                        request.incoming.fail(error);
-                        stopped.push(token.request);
                         continue;
                     }
-                }
-                if let Some(grammar) = &mut request.incoming.prompt.grammar {
-                    if let Err(error) = grammar.advance(token.token) {
-                        request.incoming.fail(
-                            ExecutionError::Completion(Failure::caused_by(
-                                format!("grammar advancement failed: {error}"),
-                                error,
-                            ))
-                            .into(),
+                    qos::TokenAcceptance::TmlMaskRollback {
+                        mask,
+                        emitted,
+                        remaining,
+                        exact_len,
+                    } => {
+                        guard_transitions.push(GuardTransition {
+                            slot,
+                            handle: token.request,
+                            exact_len,
+                            emitted,
+                            remaining,
+                            action: GuardAction::Mask(Some(mask)),
+                        });
+                        continue;
+                    }
+                    qos::TokenAcceptance::TmlFinished {
+                        emit,
+                        user_stop,
+                        accepted_billable,
+                        emitted,
+                        default_reason,
+                        default_termination,
+                    } => {
+                        emit_stop_output(&request.incoming, emit);
+                        if let Some(q) = &request.incoming.qos {
+                            qos::add_scope_charge(&mut qos_charges, &q.grant, accepted_billable);
+                        }
+                        let (reason, termination) = if user_stop {
+                            ("stop", crate::output::Termination::UserStop)
+                        } else {
+                            (default_reason, default_termination)
+                        };
+                        let prompt_tokens = request
+                            .carried
+                            .prompt_tokens
+                            .unwrap_or(live_prompt_tokens);
+                        let generated_tokens = request.carried.generated_tokens + emitted;
+                        request.incoming.emit_finished_with(
+                            GenerationEvent::Finished {
+                                prompt_tokens,
+                                generated_tokens,
+                                reused_prompt_tokens: reused,
+                                reason,
+                                termination,
+                                stop_sequence: request
+                                    .text_stops
+                                    .as_ref()
+                                    .and_then(|s| s.matched().map(str::to_owned)),
+                            },
+                            super::metrics::CompletedRequest {
+                                prompt_tokens,
+                                reused_prompt_tokens: reused,
+                                generated_tokens,
+                            },
                         );
                         stopped.push(token.request);
                         continue;
                     }
-                    self.admissions[slot]
-                        .as_mut()
-                        .unwrap()
-                        .grammar_updated(grammar.mask());
-                }
-                let before = request.incoming.publications.get();
-                let terminating_eos = !request.incoming.prompt.ignore_eos
-                    && self.config.eos_token_ids.contains(&token.token);
-                let logprob = if request.incoming.prompt.logprobs && !terminating_eos {
-                    match completion.logprobs.as_mut().and_then(|v| v[slot][position].take()) {
-                        Some(value) if value.token == token.token
-                            && value.top.iter().all(|(id, _)| (*id as usize) < self.config.contract.vocabulary) => Some(value),
-                        _ => {
-                            request.incoming.fail(Error::execution(
-                                ExecutionError::Completion,
-                                "generated token is missing its raw logprob record",
-                            ));
-                            stopped.push(token.request);
-                            continue;
+                    qos::TokenAcceptance::Failed { error, observed } => {
+                        if let Some(observed_token) = observed {
+                            request.incoming.observe_token(observed_token, reused);
+                            request.last_token = Some(observed_token);
                         }
-                    }
-                } else {
-                    None
-                };
-                let stop = match request.emit_output(token.token, &self.config.eos_token_ids, logprob) {
-                    Ok(matched) => matched,
-                    Err(error) => {
                         request.incoming.fail(error);
                         stopped.push(token.request);
                         continue;
                     }
+                    qos::TokenAcceptance::Accepted {
+                        emit,
+                        stop_matched,
+                        accepted_billable,
+                        terminating_eos,
+                        grammar_mask_updated,
+                    } => {
+                        // A step that commits several tokens for one request, such as a
+                        // speculative round, adds one inter-token interval.
+                        if position == 0 {
+                            request.incoming.record.tokens_committed(completed_at_ns);
+                        }
+                        request.incoming.observe_token(token.token, reused);
+                        request.last_token = Some(token.token);
+                        if grammar_mask_updated {
+                            self.admissions[slot].as_mut().unwrap().grammar_updated(
+                                request.incoming.prompt.grammar.as_ref().unwrap().mask(),
+                            );
+                        }
+                        let before = request.incoming.publications.get();
+                        emit_stop_output(&request.incoming, emit);
+                        if let Some(q) = &request.incoming.qos {
+                            qos::add_scope_charge(&mut qos_charges, &q.grant, accepted_billable);
+                        }
+                        // Only count a token after reasoning, grammar, logprob, and output checks accept it.
+                        request.incoming.record_generated(completed_at_ns);
+                        if request.incoming.publications.get() != before {
+                            self.scheduler
+                                .advance_to(super::observation::monotonic_ns())?;
+                            self.scheduler
+                                .published_output(token.request, completion.fence)?;
+                        }
+                        (stop_matched, terminating_eos)
+                    }
                 };
-                // Only count a token after reasoning, grammar, logprob, and output checks accept it.
-                request.incoming.record_generated(completed_at_ns);
-                if request.incoming.publications.get() != before {
-                    self.scheduler
-                        .advance_to(super::observation::monotonic_ns())?;
-                    self.scheduler
-                        .published_output(token.request, completion.fence)?;
-                }
                 if !stop && was_one_shot_mask && !terminating_eos {
                     let live = self.scheduler.request(token.request)?;
                     let (skipped, emitted, remaining, exact_len) = burst_geometry(
@@ -8374,38 +9348,36 @@ impl<'a> Worker<'a> {
                         && remaining > 0
                         && exact_len < self.config.limits.max_sequence_tokens
                     {
-                        let can_toggle_live = skipped == 0
-                            && live.pending() == 0
-                            && can_toggle_in_place
-                            && !matches!(live.phase, RequestPhase::Inbound | RequestPhase::Finishing)
-                            && !(live.phase == RequestPhase::Snapshot
-                                && live.terminal_snapshot.is_some());
-                        if can_toggle_live {
-                            self.scheduler
-                                .set_grammar_constrained(token.request, false)?;
-                            self.admissions[slot]
-                                .as_mut()
-                                .unwrap()
-                                .set_grammar(crate::model::AdmissionGrammar::Disabled);
-                        } else if skipped == 0 && live.pending() == 0 && !live.deferred_prefill() {
-                            checkpoint_parks.push((
-                                slot,
-                                token.request,
-                                OneShotPark {
+                        match decide_one_shot_clear(live, skipped, can_toggle_in_place) {
+                            qos::OneShotTransitionAction::ToggleInPlace => {
+                                self.scheduler
+                                    .set_grammar_constrained(token.request, false)?;
+                                self.admissions[slot]
+                                    .as_mut()
+                                    .unwrap()
+                                    .set_grammar(crate::model::AdmissionGrammar::Disabled);
+                            }
+                            qos::OneShotTransitionAction::CheckpointPark => {
+                                checkpoint_parks.push((
+                                    slot,
+                                    token.request,
+                                    OneShotPark {
+                                        exact_len,
+                                        emitted,
+                                        remaining,
+                                    },
+                                ));
+                            }
+                            qos::OneShotTransitionAction::Rollback => {
+                                guard_transitions.push(GuardTransition {
+                                    slot,
+                                    handle: token.request,
                                     exact_len,
                                     emitted,
                                     remaining,
-                                },
-                            ));
-                        } else {
-                            guard_transitions.push(GuardTransition {
-                                slot,
-                                handle: token.request,
-                                exact_len,
-                                emitted,
-                                remaining,
-                                action: GuardAction::Mask(None),
-                            });
+                                    action: GuardAction::Mask(None),
+                                });
+                            }
                         }
                     }
                 }
@@ -8458,7 +9430,7 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        self.retire(&stopped)?;
+        self.retire_with_refill(&stopped, defer_refill)?;
         for (slot, handle, park) in checkpoint_parks {
             self.scheduler.finish_for_park(handle)?;
             self.active[slot].as_mut().unwrap().pending_one_shot_park = Some(park);
@@ -8474,22 +9446,46 @@ impl<'a> Worker<'a> {
                 }
                 GuardAction::Mask(mask) => mask,
             };
-            self.park_with_tokens_and_mask(
+            self.park_with_tokens_and_mask_inner(
                 transition.slot,
                 tokens,
                 transition.emitted,
                 transition.remaining,
                 false,
                 one_shot_mask,
+                defer_refill,
             )?;
+        }
+        if let Some(qos_state) = self.qos.as_mut() {
+            let completed = self.scheduler.completed();
+            for entry in &mut qos_state.retiring {
+                if entry.through <= completed {
+                    let flushed = entry.flush_on_retire();
+                    qos::add_scope_charge(&mut qos_charges, &entry.grant, flushed);
+                }
+            }
+            for (grant, tokens) in qos_charges {
+                qos_state.table.accepted(&grant, tokens, now);
+            }
+            qos_state.prune_retired(completed);
+        }
+        if self.qos.is_some() {
+            self.apply_qos_gate_with_refill(now, true)?;
         }
         Ok(())
     }
 
     fn publish(&mut self) -> Result<bool> {
+        self.publish_at(std::time::Instant::now())
+    }
+
+    fn publish_at(&mut self, now: std::time::Instant) -> Result<bool> {
         self.scheduler
             .advance_to(super::observation::monotonic_ns())?;
+        let defer_refill = self.qos.is_some();
+        let mut deferred_refill = false;
         let mut progress = false;
+        let mut qos_charges: Vec<(crate::qos::Grant, usize)> = Vec::new();
         for slot in 0..self.active.len() {
             if let Some(active) = &mut self.active[slot] {
                 if self
@@ -8500,6 +9496,7 @@ impl<'a> Worker<'a> {
                     let old_handle = active.request;
                     let next_handle = self.scheduler.resume_conditioned_window(old_handle)?;
                     active.request = next_handle;
+                    active.last_sampling_fence = None;
                     self.admissions[slot]
                         .as_mut()
                         .ok_or("conditioned window lacks admission")?
@@ -8519,7 +9516,12 @@ impl<'a> Worker<'a> {
                         if let Err(error) = rekey_result {
                             active.async_grammar = false;
                             active.incoming.fail(error);
-                            self.scheduler.cancel(next_handle)?;
+                            if defer_refill {
+                                self.scheduler.cancel_deferred_refill(next_handle)?;
+                                deferred_refill = true;
+                            } else {
+                                self.scheduler.cancel(next_handle)?;
+                            }
                             self.clear_active_slot(slot);
                             progress = true;
                             continue;
@@ -8539,23 +9541,31 @@ impl<'a> Worker<'a> {
                         request
                             .incoming
                             .fail(ExecutionError::Device { code: error }.into());
-                        self.scheduler.finish(handle)?;
+                        if defer_refill {
+                            self.scheduler.finish_deferred_refill(handle)?;
+                            deferred_refill = true;
+                        } else {
+                            self.scheduler.finish(handle)?;
+                        }
                         self.clear_active_slot(slot);
                     } else {
                         let tokens = live.tokens()[..park.exact_len].to_vec();
-                        self.park_with_tokens(
+                        self.park_with_tokens_with_refill(
                             slot,
                             tokens,
                             park.emitted,
                             park.remaining,
                             true,
+                            defer_refill,
                         )?;
+                        deferred_refill |= defer_refill;
                     }
                     progress = true;
                     continue;
                 }
             }
-            if self.park_if_preempted(slot)? {
+            if self.park_if_preempted_with_refill(slot, defer_refill)? {
+                deferred_refill |= defer_refill;
                 progress = true;
                 continue;
             }
@@ -8597,7 +9607,12 @@ impl<'a> Worker<'a> {
                                     Err(error) => {
                                         let handle = request.request;
                                         request.incoming.fail(error);
-                                        self.scheduler.cancel(handle)?;
+                                        if defer_refill {
+                                            self.scheduler.cancel_deferred_refill(handle)?;
+                                            deferred_refill = true;
+                                        } else {
+                                            self.scheduler.cancel(handle)?;
+                                        }
                                         self.clear_active_slot(slot);
                                         progress = true;
                                         continue;
@@ -8616,7 +9631,12 @@ impl<'a> Worker<'a> {
                                         ))
                                         .into(),
                                     );
-                                    self.scheduler.cancel(handle)?;
+                                    if defer_refill {
+                                        self.scheduler.cancel_deferred_refill(handle)?;
+                                        deferred_refill = true;
+                                    } else {
+                                        self.scheduler.cancel(handle)?;
+                                    }
                                     self.clear_active_slot(slot);
                                     progress = true;
                                     continue;
@@ -8639,9 +9659,15 @@ impl<'a> Worker<'a> {
                                         token,
                                         &self.config.eos_token_ids,
                                         reused_prompt_tokens,
-                                    )
-                                    {
-                                        Ok(stopped) => {
+                                    ) {
+                                        Ok((stopped, flushed)) => {
+                                            if let Some(q) = &request.incoming.qos {
+                                                qos::add_scope_charge(
+                                                    &mut qos_charges,
+                                                    &q.grant,
+                                                    flushed,
+                                                );
+                                            }
                                             injected.push(token);
                                             if stopped {
                                                 budget_stop = true;
@@ -8682,7 +9708,12 @@ impl<'a> Worker<'a> {
                             }
                             if abandon {
                                 let handle = request.request;
-                                self.scheduler.cancel(handle)?;
+                                if defer_refill {
+                                    self.scheduler.cancel_deferred_refill(handle)?;
+                                    deferred_refill = true;
+                                } else {
+                                    self.scheduler.cancel(handle)?;
+                                }
                                 self.clear_active_slot(slot);
                                 progress = true;
                                 continue;
@@ -8690,33 +9721,46 @@ impl<'a> Worker<'a> {
                             let remaining = cut.after.saturating_sub(injected.len() as u32);
                             if remaining > 0 && !budget_stop {
                                 let appended: &[u32] = if forced { &injected } else { &[] };
-                                self.park(slot, appended, remaining)?;
+                                self.park_with_refill(slot, appended, remaining, defer_refill)?;
+                                deferred_refill |= defer_refill;
                                 progress = true;
                                 continue;
                             }
                         }
-                        let user_stop = if let Some(stops) = &mut request.text_stops {
-                            let eos = request
-                                .last_token
-                                .filter(|token| !request.incoming.prompt.ignore_eos && self.config.eos_token_ids.contains(token));
-                            match stops.finish(eos) {
-                                Ok((pieces, matched)) => {
-                                    if !pieces.is_empty() {
-                                        request.incoming.emit(GenerationEvent::Protocol(pieces));
-                                    }
-                                    matched
+                        let eos_token = request.last_token.filter(|token| {
+                            !request.incoming.prompt.ignore_eos
+                                && self.config.eos_token_ids.contains(token)
+                        });
+                        let user_stop = match qos::flush_stops_billable(
+                            &mut request.stops,
+                            request.text_stops.as_mut(),
+                            request
+                                .incoming
+                                .prompt
+                                .logprobs
+                                .then_some(&mut request.held_logprobs),
+                            eos_token,
+                        ) {
+                            Ok((emit, matched, flushed)) => {
+                                if let Some(q) = &request.incoming.qos {
+                                    qos::add_scope_charge(&mut qos_charges, &q.grant, flushed);
                                 }
-                                Err(error) => {
-                                    let handle = request.request;
-                                    request.incoming.fail(error);
-                                    self.scheduler.cancel(handle)?;
-                                    self.clear_active_slot(slot);
-                                    progress = true;
-                                    continue;
-                                }
+                                emit_stop_output(&request.incoming, emit);
+                                matched
                             }
-                        } else {
-                            false
+                            Err(error) => {
+                                let handle = request.request;
+                                request.incoming.fail(error);
+                                if defer_refill {
+                                    self.scheduler.cancel_deferred_refill(handle)?;
+                                    deferred_refill = true;
+                                } else {
+                                    self.scheduler.cancel(handle)?;
+                                }
+                                self.clear_active_slot(slot);
+                                progress = true;
+                                continue;
+                            }
                         } || budget_stop;
                         let prompt_tokens =
                             request.carried.prompt_tokens.unwrap_or(prompt_tokens);
@@ -8733,14 +9777,6 @@ impl<'a> Worker<'a> {
                         } else {
                             "length"
                         };
-                        for token in request.stops.finish() {
-                            request
-                                .incoming
-                                .emit(match request.held_logprobs.pop_front().flatten() {
-                                    Some(value) => GenerationEvent::LogprobToken(value),
-                                    None => GenerationEvent::Token(token),
-                                });
-                        }
                         request.incoming.emit_finished_with(
                             GenerationEvent::Finished {
                                 prompt_tokens,
@@ -8770,7 +9806,12 @@ impl<'a> Worker<'a> {
                             let suppress_idle = request.incoming.prompt.observatory_probe
                                 || request.incoming.prompt.observatory_flags.suppress_tap_hub_idle;
                             let finished_pos = (prompt_tokens + generated_tokens as usize) as i32;
-                            self.scheduler.cancel(handle)?;
+                            if defer_refill {
+                                self.scheduler.cancel_deferred_refill(handle)?;
+                                deferred_refill = true;
+                            } else {
+                                self.scheduler.cancel(handle)?;
+                            }
                             self.clear_active_slot(slot);
                             if !suppress_idle {
                                 self.maybe_emit_tap_idle(finished_pos);
@@ -8785,7 +9826,12 @@ impl<'a> Worker<'a> {
                     let finished_pos = (request.carried.prompt_tokens.unwrap_or(prompt_tokens)
                         + request.carried.generated_tokens as usize
                         + generated as usize) as i32;
-                    self.scheduler.finish(handle)?;
+                    if defer_refill {
+                        self.scheduler.finish_deferred_refill(handle)?;
+                        deferred_refill = true;
+                    } else {
+                        self.scheduler.finish(handle)?;
+                    }
                     self.clear_active_slot(slot);
                     if !suppress_idle {
                         self.maybe_emit_tap_idle(finished_pos);
@@ -8794,13 +9840,37 @@ impl<'a> Worker<'a> {
                 }
             }
         }
+        let mut qos_refresh = progress;
+        if let Some(qos_state) = self.qos.as_mut() {
+            let completed = self.scheduler.completed();
+            let before_retiring = qos_state.retiring.len();
+            for entry in &mut qos_state.retiring {
+                if entry.through <= completed {
+                    let flushed = entry.flush_on_retire();
+                    qos::add_scope_charge(&mut qos_charges, &entry.grant, flushed);
+                }
+            }
+            if !qos_charges.is_empty() {
+                qos_refresh = true;
+            }
+            for (grant, tokens) in qos_charges {
+                qos_state.table.accepted(&grant, tokens, now);
+            }
+            qos_state.prune_retired(completed);
+            if qos_state.retiring.len() != before_retiring {
+                qos_refresh = true;
+            }
+        }
+        if (qos_refresh || deferred_refill) && self.qos.is_some() {
+            self.apply_qos_gate_with_refill(now, deferred_refill)?;
+        }
         Ok(progress)
     }
 
     /// Parks a preempted request once its terminal checkpoint is published: its history
     /// becomes the prompt, its output limit drops by what it generated, and its output
     /// state and counters carry over to the next admission.
-    fn park_if_preempted(&mut self, slot: usize) -> Result<bool> {
+    fn park_if_preempted_with_refill(&mut self, slot: usize, defer_refill: bool) -> Result<bool> {
         let Some(active) = self.active[slot].as_ref() else {
             return Ok(false);
         };
@@ -8819,11 +9889,22 @@ impl<'a> Worker<'a> {
         let active = self.active[slot].as_mut().unwrap();
         let remaining = active.incoming.prompt.max_new_tokens - live.generated_tokens;
         active.incoming.record.preemptions += 1;
-        self.park(slot, &[], remaining)?;
+        self.park_with_refill(slot, &[], remaining, defer_refill)?;
         Ok(true)
     }
 
+    #[cfg(test)]
     fn park(&mut self, slot: usize, appended: &[u32], remaining: u32) -> Result<()> {
+        self.park_with_refill(slot, appended, remaining, false)
+    }
+
+    fn park_with_refill(
+        &mut self,
+        slot: usize,
+        appended: &[u32],
+        remaining: u32,
+        defer_refill: bool,
+    ) -> Result<()> {
         let handle = self.active[slot].as_ref().unwrap().request;
         let live = self.scheduler.request(handle)?;
         let mut tokens = live.tokens().to_vec();
@@ -8832,9 +9913,10 @@ impl<'a> Worker<'a> {
         }
         tokens.extend_from_slice(appended);
         let generated = live.generated_tokens;
-        self.park_with_tokens(slot, tokens, generated, remaining, true)
+        self.park_with_tokens_with_refill(slot, tokens, generated, remaining, true, defer_refill)
     }
 
+    #[cfg(test)]
     fn park_with_tokens(
         &mut self,
         slot: usize,
@@ -8843,9 +9925,30 @@ impl<'a> Worker<'a> {
         remaining: u32,
         publish_terminal: bool,
     ) -> Result<()> {
-        self.park_with_tokens_and_mask(slot, tokens, generated, remaining, publish_terminal, None)
+        self.park_with_tokens_with_refill(slot, tokens, generated, remaining, publish_terminal, false)
     }
 
+    fn park_with_tokens_with_refill(
+        &mut self,
+        slot: usize,
+        tokens: Vec<u32>,
+        generated: u32,
+        remaining: u32,
+        publish_terminal: bool,
+        defer_refill: bool,
+    ) -> Result<()> {
+        self.park_with_tokens_and_mask_inner(
+            slot,
+            tokens,
+            generated,
+            remaining,
+            publish_terminal,
+            None,
+            defer_refill,
+        )
+    }
+
+    #[cfg(test)]
     fn park_with_tokens_and_mask(
         &mut self,
         slot: usize,
@@ -8855,17 +9958,55 @@ impl<'a> Worker<'a> {
         publish_terminal: bool,
         one_shot_mask: Option<Vec<i32>>,
     ) -> Result<()> {
+        self.park_with_tokens_and_mask_inner(
+            slot,
+            tokens,
+            generated,
+            remaining,
+            publish_terminal,
+            one_shot_mask,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn park_with_tokens_and_mask_inner(
+        &mut self,
+        slot: usize,
+        tokens: Vec<u32>,
+        generated: u32,
+        remaining: u32,
+        publish_terminal: bool,
+        one_shot_mask: Option<Vec<i32>>,
+        defer_refill: bool,
+    ) -> Result<()> {
         let handle = self.active[slot].as_ref().unwrap().request;
         let live = self.scheduler.request(handle)?;
         let (prompt_tokens, reused) = (live.prompt_tokens, live.reused_prompt_tokens());
         let checkpoint_accounting = live.checkpoint_accounting();
         let live_last_output_ns = live.accounting().last_output_ns;
         let preempted = live.preempted();
-        if publish_terminal {
-            self.scheduler.finish(handle)?;
+        let retiring_entry = if publish_terminal {
+            if defer_refill {
+                self.scheduler.finish_deferred_refill(handle)?;
+            } else {
+                self.scheduler.finish(handle)?;
+            }
+            None
         } else {
-            self.scheduler.cancel(handle)?;
-        }
+            let entry = self.active(handle).and_then(|active| {
+                let seq = active.incoming.qos.as_ref()?.enqueue_seq;
+                let last_use = self.scheduler.request(handle).ok()?.last_use();
+                (last_use > self.scheduler.completed()).then_some((seq, last_use))
+            });
+            self.record_non_charging_retiring_qos(handle)?;
+            if defer_refill {
+                self.scheduler.cancel_deferred_refill(handle)?;
+            } else {
+                self.scheduler.cancel(handle)?;
+            }
+            entry
+        };
         let mut reclaimed_grammar: Option<crate::grammar::RequestGrammar> = None;
         if let Some(active) = self.active[slot].as_mut()
             && active.async_grammar
@@ -8885,6 +10026,11 @@ impl<'a> Worker<'a> {
             }
         }
         let active = self.clear_active_slot(slot).unwrap();
+        if let Some((seq, through)) = retiring_entry
+            && let Some(qos_state) = self.qos.as_mut()
+        {
+            qos_state.retiring_parked.push((seq, through));
+        }
         let last_output_ns = live_last_output_ns
             .into_iter()
             .chain(active.carried.last_output_ns)
@@ -9116,10 +10262,19 @@ impl<'a> Worker<'a> {
         Ok(())
     }
 
+    #[cfg(test)]
     fn retire(&mut self, stopped: &[RequestHandle]) -> Result<()> {
+        self.retire_with_refill(stopped, false)
+    }
+
+    fn retire_with_refill(&mut self, stopped: &[RequestHandle], defer_refill: bool) -> Result<()> {
         let mut any_emit_idle = false;
         let mut last_pos = 0i32;
-        for &handle in stopped {
+        for (index, &handle) in stopped.iter().enumerate() {
+            if stopped[..index].contains(&handle) {
+                continue;
+            }
+            self.record_non_charging_retiring_qos(handle)?;
             let slot = handle.slot as usize;
             if let Some(active) = self
                 .active
@@ -9134,6 +10289,13 @@ impl<'a> Worker<'a> {
                     last_pos = (active.incoming.prompt.tokens.len()
                         + active.carried.generated_tokens as usize) as i32;
                 }
+                if slot < self.untrusted_slot_dirty.len()
+                    && (self.untrusted_slot_active[slot]
+                        || !active.incoming.prompt.untrusted_spans.is_empty())
+                {
+                    self.untrusted_slot_dirty[slot] = true;
+                    self.any_untrusted_dirty = true;
+                }
                 if active.async_grammar
                     && let Some(controller) = &self.grammar_delivery
                 {
@@ -9141,27 +10303,34 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        let res = cancel_stopped(
+        let result = cancel_stopped_with_refill(
             stopped,
             &mut self.scheduler,
             &mut self.active,
             &mut self.admissions,
             &mut self.preparing_image,
+            defer_refill,
         );
-        if res.is_ok() && any_emit_idle {
+        self.sync_active_vips();
+        if result.is_ok() && any_emit_idle {
             self.maybe_emit_tap_idle(last_pos);
         }
-        res
+        result
     }
 
     #[cfg(test)]
     fn plan(&mut self) -> Result<(Option<ScheduledPlan>, bool)> {
+        self.plan_at(std::time::Instant::now())
+    }
+
+    #[cfg(test)]
+    fn plan_at(&mut self, now: std::time::Instant) -> Result<(Option<ScheduledPlan>, bool)> {
         if self.retry_late_pool_answers()? {
             return Ok((None, true));
         }
         self.scheduler
             .advance_to(super::observation::monotonic_ns())?;
-        Ok((self.scheduler.plan(), false))
+        Ok((self.plan_with_qos(now, |scheduler| scheduler.plan())?, false))
     }
 
     fn plan_unified(&mut self) -> Result<(Option<crate::scheduler::UnifiedPlan>, bool)> {
@@ -9170,7 +10339,11 @@ impl<'a> Worker<'a> {
         }
         let now_ns = super::observation::monotonic_ns();
         self.scheduler.advance_to(now_ns)?;
-        Ok((self.scheduler.plan_unified(), false))
+        let now = std::time::Instant::now();
+        Ok((
+            self.plan_with_qos(now, |scheduler| scheduler.plan_unified())?,
+            false,
+        ))
     }
 
     fn submit_diffusion<E: RuntimeExecutor>(
@@ -9213,6 +10386,56 @@ impl<'a> Worker<'a> {
 
     fn reserve_and_pack(&mut self, step: &ScheduledPlan, fence: crate::cache::Fence) -> Result<()> {
         self.scheduler.commit(step, fence)?;
+        if self.qos.is_some() {
+            let mut non_prefill_scopes: Vec<crate::qos::Scope> = Vec::new();
+            let mut prefill_scopes: Vec<crate::qos::Scope> = Vec::new();
+            for (row, lane) in step.lanes.iter().enumerate() {
+                if let Some(active) = self.active[lane.request.slot as usize]
+                    .as_mut()
+                    .filter(|active| active.request == lane.request && active.incoming.qos.is_some())
+                {
+                    let live = self.scheduler.request(lane.request)?;
+                    if qos::step_lane_samples(step, row, live) {
+                        active.last_sampling_fence = Some(fence);
+                        let scope = active.incoming.qos.as_ref().unwrap().grant.scope.clone();
+                        if step.lane_kind(row).is_prefill() {
+                            if !prefill_scopes.contains(&scope) {
+                                prefill_scopes.push(scope);
+                            }
+                        } else if !non_prefill_scopes.contains(&scope) {
+                            non_prefill_scopes.push(scope);
+                        }
+                    }
+                }
+            }
+            let mut prefill_with_decode: Vec<crate::qos::Scope> = Vec::new();
+            for scope in &prefill_scopes {
+                if non_prefill_scopes.contains(scope) {
+                    continue;
+                }
+                let has_decode_sibling = self.active.iter().flatten().any(|entry| {
+                    entry
+                        .incoming
+                        .qos
+                        .as_ref()
+                        .is_some_and(|q| q.grant.scope == *scope)
+                        && self.scheduler.request(entry.request).is_ok_and(|live| {
+                            matches!(live.phase, RequestPhase::Decode | RequestPhase::Resume)
+                        })
+                });
+                if has_decode_sibling {
+                    prefill_with_decode.push(scope.clone());
+                }
+            }
+            let qos_state = self.qos.as_mut().unwrap();
+            for scope in non_prefill_scopes {
+                qos_state.prefill_priority_streak.remove(&scope);
+            }
+            for scope in prefill_with_decode {
+                let count = qos_state.prefill_priority_streak.entry(scope).or_insert(0);
+                *count = count.saturating_add(1);
+            }
+        }
         let inputs = self
             .inputs
             .as_mut()
@@ -9635,7 +10858,14 @@ impl<'a> Worker<'a> {
                     if self.draining_for_sleep || is_sleeping {
                         store.export_refused(export, flare_selene::ExportRefusal::Busy);
                     } else {
-                        let next = next_admission(&self.scheduler, &self.parked, &self.pending);
+                        let next = next_admission(
+                            &self.scheduler,
+                            self.config.limits.max_active,
+                            &self.active,
+                            &self.parked,
+                            &self.pending,
+                            self.qos.as_ref(),
+                        );
                         serve_export(
                             &mut self.scheduler,
                             store.as_mut(),
@@ -9791,8 +11021,11 @@ impl<'a> Worker<'a> {
         let resources = CopyoutResources::capture(
             &self.scheduler,
             self.exports.len(),
+            self.config.limits.max_active,
+            &self.active,
             &self.parked,
             &self.pending,
+            self.qos.as_ref(),
         );
         let defer_active = should_defer_active_copyouts(
             true, // has_offload_store: `self.store.as_mut()` is `Some` above
@@ -9969,7 +11202,14 @@ impl<'a> Worker<'a> {
                 }
                 continue;
             }
-            let next = next_admission(&self.scheduler, &self.parked, &self.pending);
+            let next = next_admission(
+                &self.scheduler,
+                self.config.limits.max_active,
+                &self.active,
+                &self.parked,
+                &self.pending,
+                self.qos.as_ref(),
+            );
             if !self.scheduler.export_fits(publication.id, next) {
                 blocked_ancestors.insert(publication.key, BlockedAncestor::Headroom);
                 if !prev_deferred_copyouts.contains(&publication.id) {
@@ -10247,6 +11487,9 @@ impl<'a> Worker<'a> {
     }
 
     fn fail_all(&mut self, error: &Error) {
+        if let Some(counter) = self.active_vips {
+            counter.store(0, Ordering::Release);
+        }
         for request in self.active.iter().flatten() {
             request.incoming.fail(error.clone());
         }
@@ -10285,12 +11528,53 @@ impl<'a> Worker<'a> {
     }
 }
 
+fn scope_occupancy_for_admission(
+    active: &[Option<Active<'_>>],
+    parked: &VecDeque<(Incoming, Parked<'_>)>,
+    qos_state: &qos::QosState<'_>,
+    scope: &crate::qos::Scope,
+    completed: crate::cache::Fence,
+    is_parked: bool,
+) -> usize {
+    let active_count = active
+        .iter()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .incoming
+                .qos
+                .as_ref()
+                .is_some_and(|q| q.grant.scope == *scope)
+        })
+        .count();
+    let retiring_count = qos_state.retiring_count_for_scope(scope, completed);
+    let running = active_count + retiring_count;
+    if is_parked {
+        return running;
+    }
+    let parked_unretiring = parked
+        .iter()
+        .filter(|(entry, _)| {
+            !entry.cancelled.load(Ordering::Acquire)
+                && entry.qos.as_ref().is_some_and(|q| {
+                    q.grant.scope == *scope
+                        && !qos_state.is_parked_seq_retiring(q.enqueue_seq, completed)
+                })
+        })
+        .count();
+    running + parked_unretiring
+}
+
 /// The request admission would take next, as the export headroom check sees it:
-/// the first eligible one, parked before pending, as the admission loop picks.
+/// the first eligible one, parked before pending (or priority-ordered when QoS
+/// is active), as the admission loop picks.
 fn next_admission(
     scheduler: &RequestScheduler,
+    max_active: usize,
+    active: &[Option<Active<'_>>],
     parked: &VecDeque<(Incoming, Parked<'_>)>,
     pending: &VecDeque<Incoming>,
+    qos: Option<&qos::QosState<'_>>,
 ) -> Option<crate::scheduler::NextAdmission> {
     let resources = (
         scheduler.completed(),
@@ -10300,20 +11584,116 @@ fn next_admission(
         scheduler.free_slot_count(),
         scheduler.free_audio_slot_count(),
     );
-    parked
-        .iter()
-        .map(|(incoming, _)| incoming)
-        .chain(pending)
-        .find(|incoming| {
-            !incoming
-                .blocked
-                .is_some_and(|block| block.is_blocked(resources))
-        })
-        .map(|incoming| crate::scheduler::NextAdmission {
-            prompt_tokens: incoming.prompt.tokens.len(),
-            max_new_tokens: incoming.prompt.max_new_tokens,
-            growable: true,
-        })
+    let selected = if let Some(qos_state) = qos {
+        let now = std::time::Instant::now();
+        let completed = scheduler.completed();
+        let available_slots = scheduler
+            .free_slot_count()
+            .min(max_active.saturating_sub(scheduler.active_request_count()));
+        let active_vips = active
+            .iter()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .incoming
+                    .qos
+                    .as_ref()
+                    .is_some_and(|q| q.grant.vip())
+            })
+            .count();
+        let mut candidates: Vec<((u8, std::time::Instant, bool, u64), bool, &Incoming)> =
+            Vec::with_capacity(parked.len() + pending.len());
+        for (index, (incoming, _)) in parked.iter().enumerate() {
+            let key = match &incoming.qos {
+                Some(q) => {
+                    let enqueued = q.enqueued_at.unwrap_or(now);
+                    let (band, ts) = q.grant.queue_key(enqueued, incoming.readmitted, now);
+                    (band, ts, false, q.enqueue_seq)
+                }
+                None => (1, now, false, index as u64),
+            };
+            candidates.push((key, true, incoming));
+        }
+        for (index, incoming) in pending.iter().enumerate() {
+            let key = match &incoming.qos {
+                Some(q) => {
+                    let enqueued = q.enqueued_at.unwrap_or(now);
+                    let (band, ts) = q.grant.queue_key(enqueued, incoming.readmitted, now);
+                    (band, ts, true, q.enqueue_seq)
+                }
+                None => (1, now, true, index as u64),
+            };
+            candidates.push((key, false, incoming));
+        }
+        candidates.sort_by_key(|&(key, _, _)| key);
+        let mut capacity_misses = 0usize;
+        let mut found = None;
+        for (_, is_parked, incoming) in candidates {
+            if let Some(qos_req) = &incoming.qos {
+                let vip_reserved = qos_req.vip_slots.saturating_sub(active_vips);
+                if !qos_req.grant.vip() && available_slots.max(1) <= vip_reserved {
+                    continue;
+                }
+                let occupancy = scope_occupancy_for_admission(
+                    active,
+                    parked,
+                    qos_state,
+                    &qos_req.grant.scope,
+                    completed,
+                    is_parked,
+                );
+                if !qos_state.table.can_admit(&qos_req.grant, occupancy, now) {
+                    continue;
+                }
+            }
+            if incoming.awaits_coalesce()
+                || matches!(
+                    incoming.blocked,
+                    Some(
+                        AdmissionBlock::StoreInbound
+                            | AdmissionBlock::GroupLeader(_)
+                            | AdmissionBlock::KvMigration
+                            | AdmissionBlock::OutboundPins
+                    )
+                )
+            {
+                continue;
+            }
+            if matches!(incoming.blocked, Some(AdmissionBlock::Capacity(saved)) if saved == resources)
+            {
+                if incoming
+                    .qos
+                    .as_ref()
+                    .is_some_and(|q| q.capacity_bypasses >= qos::MAX_QOS_RESOURCE_BACKFILL)
+                {
+                    break;
+                }
+                capacity_misses += 1;
+                if capacity_misses > qos::MAX_QOS_RESOURCE_BACKFILL {
+                    break;
+                }
+                continue;
+            }
+            found = Some(incoming);
+            break;
+        }
+        found
+    } else {
+        parked
+            .iter()
+            .map(|(incoming, _)| incoming)
+            .chain(pending)
+            .find(|incoming| {
+                !incoming
+                    .blocked
+                    .is_some_and(|block| block.is_blocked(resources))
+            })
+    };
+    selected.map(|incoming| crate::scheduler::NextAdmission {
+        prompt_tokens: incoming.prompt.tokens.len(),
+        max_new_tokens: incoming.prompt.max_new_tokens,
+        growable: true,
+    })
 }
 
 /// Answers one export request in the iteration it arrived: validate, check
@@ -10841,6 +12221,7 @@ fn clear_active_entry<'a>(
     Some(removed)
 }
 
+#[cfg(test)]
 fn cancel_stopped(
     stopped: &[RequestHandle],
     scheduler: &mut RequestScheduler,
@@ -10848,12 +12229,27 @@ fn cancel_stopped(
     admissions: &mut [Option<crate::model::Admission>],
     preparing_image: &mut Option<RequestHandle>,
 ) -> Result<()> {
+    cancel_stopped_with_refill(stopped, scheduler, active, admissions, preparing_image, false)
+}
+
+fn cancel_stopped_with_refill(
+    stopped: &[RequestHandle],
+    scheduler: &mut RequestScheduler,
+    active: &mut [Option<Active<'_>>],
+    admissions: &mut [Option<crate::model::Admission>],
+    preparing_image: &mut Option<RequestHandle>,
+    defer_refill: bool,
+) -> Result<()> {
     for (index, &handle) in stopped.iter().enumerate() {
         // Several tokens from one completion can encounter the same poisoned grammar.
         if stopped[..index].contains(&handle) {
             continue;
         }
-        scheduler.cancel(handle)?;
+        if defer_refill {
+            scheduler.cancel_deferred_refill(handle)?;
+        } else {
+            scheduler.cancel(handle)?;
+        }
         clear_active_entry(active, admissions, preparing_image, handle.slot as usize);
     }
     Ok(())
@@ -11250,6 +12646,7 @@ mod tests {
             coalesce_wait: PrefixCoalesceWait::default(),
             one_shot_mask: None,
             fanout_leader: None,
+            qos: None,
         };
         (
             incoming,
@@ -11540,6 +12937,7 @@ mod tests {
             stops: super::super::stops::TokenStops::new(vec![], 6).unwrap(),
             text_stops: None,
             held_logprobs: VecDeque::new(),
+            last_sampling_fence: None,
             carried: Carried::default(),
             checkpoint_accounting: Default::default(),
             reasoning: None,
@@ -11736,6 +13134,7 @@ mod tests {
             prepared_image: None,
             stops: super::super::stops::TokenStops::new(vec![], 248320).unwrap(),
             held_logprobs: VecDeque::new(),
+            last_sampling_fence: None,
             text_stops: Some(
                 super::super::stops::TextStops::new(&frontend, vec!["END".into()]).unwrap(),
             ),
@@ -12699,6 +14098,9 @@ mod tests {
 #[cfg(test)]
 #[path = "runtime/phase_tests.rs"]
 mod phase_tests;
+#[cfg(test)]
+#[path = "runtime/qos_tests.rs"]
+mod qos_tests;
 #[cfg(test)]
 pub(in crate::server) use phase_tests::grpc_alias_test_state;
 

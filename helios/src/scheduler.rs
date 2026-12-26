@@ -396,6 +396,14 @@ pub struct LiveRequest {
     growable_output: bool,
     /// Finishing to free its pages; the runtime readmits its history instead of completing it.
     preempted: bool,
+    vip: bool,
+    sampling_allowed: bool,
+    /// One-step intra-scope co-batch deferral for a debt-free (`sampling_allowed == true`)
+    /// `Decode`/`Resume` sibling while a same-or-higher-priority sibling in the same paced
+    /// scope executes its terminal prefill. Preserves KV reservations and VIP non-preemption.
+    hold_for_sibling_prefill: bool,
+    /// Consecutive VIP-serving steps committed while this eligible non-VIP request waited.
+    vip_deferrals: u32,
     admission_order: u64,
     core_parameters: crate::model::CoreParameters,
 }
@@ -763,6 +771,8 @@ struct TextSubmission {
     origin: PlanOrigin,
     timing: SubmittedTiming,
     cold_seed_prefill: bool,
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    sampling_rows: u64,
 }
 
 enum SubmissionPayload {
@@ -1393,6 +1403,21 @@ impl RequestScheduler {
         start: usize,
         cut: Option<usize>,
     ) -> bool {
+        self.prefill_requires_terminal_completion_assuming(
+            request,
+            start,
+            cut,
+            request.sampling_allowed,
+        )
+    }
+
+    pub(super) fn prefill_requires_terminal_completion_assuming(
+        &self,
+        request: &LiveRequest,
+        start: usize,
+        cut: Option<usize>,
+        sampling_allowed: bool,
+    ) -> bool {
         if request.prompt_logprobs || self.terminal_prefill_catalog.is_empty() {
             return false;
         }
@@ -1402,6 +1427,12 @@ impl RequestScheduler {
             .min(request.prompt_tokens);
         let remaining = next_stop.saturating_sub(start);
         if remaining == 0 {
+            return false;
+        }
+        if !sampling_allowed
+            && request.max_new_tokens > 0
+            && next_stop == request.prompt_tokens
+        {
             return false;
         }
         if request.deferred_prefill {
@@ -1473,9 +1504,244 @@ impl RequestScheduler {
                 self.policy.terminal_age_price > 0.0
             } else {
                 self.policy.decode_age_price > 0.0
+                    && r.sampling_allowed
                     && matches!(r.phase, RequestPhase::Decode | RequestPhase::Resume)
             }
         })
+    }
+
+    pub(super) fn prefill_samples(request: &LiveRequest, start: u64, tokens: usize) -> bool {
+        request.max_new_tokens > 0
+            && start.saturating_add(tokens as u64) >= request.prompt_tokens as u64
+    }
+
+    pub(crate) fn lane_samples(
+        kind: GraphKind,
+        request: &LiveRequest,
+        start: u64,
+        tokens: usize,
+    ) -> bool {
+        match kind {
+            GraphKind::Decode | GraphKind::Speculative | GraphKind::Resume => true,
+            GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill => {
+                Self::prefill_samples(request, start, tokens)
+            }
+            GraphKind::Init
+            | GraphKind::Restore
+            | GraphKind::Snapshot
+            | GraphKind::Vision
+            | GraphKind::AudioEncode
+            | GraphKind::Mixed
+            | GraphKind::DiffusionEncode
+            | GraphKind::DiffusionDenoise
+            | GraphKind::DiffusionDecode => false,
+        }
+    }
+
+    pub(super) fn prefill_work_allowed(&self, request: &LiveRequest, work: usize) -> bool {
+        request.sampling_allowed
+            || !Self::prefill_samples(request, Self::prefill_cursor(request) as u64, work)
+    }
+
+    pub(super) fn step_violates_service_gate(&self, step: &ScheduledStep) -> bool {
+        step.lanes.iter().enumerate().any(|(row, lane)| {
+            self.request(lane.request).is_ok_and(|request| {
+                (!request.sampling_allowed || request.hold_for_sibling_prefill)
+                    && Self::lane_samples(
+                        step.lane_kind(row),
+                        request,
+                        lane.start_position,
+                        lane.tokens,
+                    )
+            })
+        })
+    }
+
+    /// Maximum consecutive VIP-serving steps that may defer an eligible non-VIP request
+    /// with runnable progress before it receives a bounded liveness turn.
+    pub(super) const VIP_DEFERRAL_LIMIT: u32 = 8;
+
+    /// Slots holding runnable VIP requests (`vip && sampling_allowed && !hold_for_sibling_prefill`).
+    /// Debt-gated VIPs still advance non-sampling prerequisites when capacity is free, but never
+    /// receive VIP priority over runnable peers.
+    pub(super) fn vip_mask(&self) -> u64 {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, entry)| {
+                entry
+                    .request
+                    .as_ref()
+                    .filter(|request| {
+                        request.vip
+                            && request.sampling_allowed
+                            && !request.hold_for_sibling_prefill
+                    })
+                    .map(|_| 1u64 << slot)
+            })
+            .fold(0, |a, b| a | b)
+    }
+
+    /// Eligible non-VIP slots with runnable progress that have reached the VIP deferral bound.
+    pub(super) fn promoted_non_vip_mask(&self) -> u64 {
+        if self.vip_mask() == 0 {
+            return 0;
+        }
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, entry)| {
+                entry
+                    .request
+                    .as_ref()
+                    .filter(|request| {
+                        !request.vip
+                            && request.vip_deferrals >= Self::VIP_DEFERRAL_LIMIT
+                            && !policy::terminal_cleanup(request)
+                            && self.eligible(request)
+                            && self.has_runnable_progress(request)
+                    })
+                    .map(|_| 1u64 << slot)
+            })
+            .fold(0, |a, b| a | b)
+    }
+
+    fn cohort_priority(&self) -> utility::CohortPriority {
+        let vip = self.vip_mask();
+        if vip == 0 {
+            utility::CohortPriority::NONE
+        } else {
+            utility::CohortPriority {
+                promoted: self.promoted_non_vip_mask(),
+                vip,
+            }
+        }
+    }
+
+    pub(super) fn has_starved_vip(&self) -> bool {
+        self.slots
+            .iter()
+            .filter_map(|slot| slot.request.as_ref())
+            .any(|request| {
+                request.vip
+                    && request.sampling_allowed
+                    && request.phase == RequestPhase::Decode
+                    && !request.preempted
+                    && !self.fits_next_rounds(request)
+            })
+    }
+
+    /// Configures per-request service priority and sampling eligibility for a live handle.
+    #[cfg(test)]
+    pub(crate) fn set_service_gate(
+        &mut self,
+        handle: RequestHandle,
+        vip: bool,
+        sampling_allowed: bool,
+    ) -> Result<()> {
+        self.set_service_gates(&[(handle, vip, sampling_allowed, false)], false)
+    }
+
+    /// Applies a batch of service-gate updates
+    /// (`(handle, vip, sampling_allowed, hold_for_sibling_prefill)`, at most one entry per live
+    /// handle) atomically with respect to page reclamation and reservation refill:
+    /// all handles are validated first, `!sampling_allowed` updates apply and revoke safely
+    /// revocable growable `Decode` reservations before `sampling_allowed` updates apply, and
+    /// `refill_reservations` runs at most once after all updates settle.
+    ///
+    /// `hold_for_sibling_prefill` defers scheduling of a debt-free (`sampling_allowed == true`)
+    /// `Decode`/`Resume` sibling for one step without revoking its KV reservations or exposing
+    /// VIP decoders to non-VIP preemption.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn set_service_gates(
+        &mut self,
+        updates: &[(RequestHandle, bool, bool, bool)],
+        force_refill: bool,
+    ) -> Result<()> {
+        for &(handle, _, _, _) in updates {
+            self.request(handle)?;
+        }
+        let mut needs_refill = force_refill;
+        let mut gated_decode_changed = false;
+        let mut demoted_vip_decode = false;
+        // Pass 1: apply all `!sampling_allowed` updates before revoking unused reservations.
+        for &(handle, vip, sampling_allowed, _) in updates {
+            if sampling_allowed {
+                continue;
+            }
+            let request = self.request(handle)?;
+            if request.vip == vip
+                && !request.sampling_allowed
+                && !request.hold_for_sibling_prefill
+            {
+                continue;
+            }
+            if request.growable_output
+                && !request.preempted
+                && request.phase == RequestPhase::Decode
+                && request.sampling_allowed
+            {
+                gated_decode_changed = true;
+            }
+            let request = self.request_mut(handle)?;
+            request.vip = vip;
+            request.sampling_allowed = false;
+            request.hold_for_sibling_prefill = false;
+            request.vip_deferrals = 0;
+        }
+        let reclaimed = self.reclaim_gated_decode_reservations()?;
+        // Pass 2: apply all `sampling_allowed` updates after revocations settle.
+        for &(handle, vip, sampling_allowed, hold_for_sibling_prefill) in updates {
+            if !sampling_allowed {
+                continue;
+            }
+            let request = self.request(handle)?;
+            if request.vip == vip
+                && request.sampling_allowed
+                && request.hold_for_sibling_prefill == hold_for_sibling_prefill
+            {
+                continue;
+            }
+            let was_vip = request.vip;
+            let was_sampling = request.sampling_allowed;
+            if request.growable_output
+                && !request.preempted
+                && request.phase == RequestPhase::Decode
+            {
+                if !was_sampling || (!was_vip && vip) {
+                    needs_refill = true;
+                } else if was_vip && !vip {
+                    demoted_vip_decode = true;
+                }
+            }
+            let request = self.request_mut(handle)?;
+            request.vip = vip;
+            request.sampling_allowed = true;
+            request.hold_for_sibling_prefill = hold_for_sibling_prefill;
+            if vip {
+                request.vip_deferrals = 0;
+            }
+        }
+        if needs_refill
+            || reclaimed
+            || ((gated_decode_changed || demoted_vip_decode) && self.has_starved_request())
+        {
+            self.refill_reservations()?;
+        }
+        Ok(())
+    }
+
+    /// Reports whether `handle` currently participates in an uncompleted submission that can sample.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn sampling_in_flight(&self, handle: RequestHandle) -> Result<bool> {
+        self.request(handle)?;
+        Ok(self.submissions.values().any(|submission| {
+            submission.as_text().is_some_and(|sub| {
+                sub.step.lanes.iter().enumerate().any(|(row, lane)| {
+                    lane.request == handle && (sub.sampling_rows & (1u64 << row)) != 0
+                })
+            })
+        }))
     }
 
     pub(super) fn prefill_requires_terminal_completion_for_age(
@@ -3498,110 +3764,431 @@ impl RequestScheduler {
             .iter()
             .filter_map(|slot| slot.request.as_ref())
             .any(|request| {
-                request.phase == RequestPhase::Decode
+                request.sampling_allowed
+                    && request.phase == RequestPhase::Decode
                     && !request.preempted
                     && !self.fits_next_rounds(request)
             })
     }
 
-    /// Grows each decoding growable reservation a page beyond its next rounds, evicting
-    /// unpinned prefix pages when the free list is short. If a request still cannot run,
-    /// the newest growable decoder without work in flight is preempted.
-    fn refill_reservations(&mut self) -> Result<()> {
-        let ahead = self.decode_horizon() + self.capabilities.page_tokens as u64;
-        let mut starved = false;
+    /// Returns unused output reservations held by debt-gated growable decoders to the free
+    /// pool, bumping each modified request's epoch so pre-revocation plans cannot commit.
+    /// Fixed-capacity (`!growable_output`) and non-`Decode` requests keep their reservations
+    /// because `refill_reservations` does not replenish them and non-sampling steps can still
+    /// commit while gated.
+    fn reclaim_gated_decode_reservations(&mut self) -> Result<bool> {
+        let mut reclaimed = false;
         for slot in 0..self.slots.len() {
-            let want = match self.slots[slot].request.as_ref() {
+            let handle = match self.slots[slot].request.as_ref() {
                 Some(request)
                     if request.growable_output
+                        && !request.sampling_allowed
+                        && request.phase == RequestPhase::Decode
                         && !request.preempted
-                        && request.phase == RequestPhase::Decode =>
+                        && !request.reserved_pages.is_empty() =>
                 {
-                    self.pages_through(request, request.scheduled_consumed + ahead)
-                        .saturating_sub(request.reserved_pages.len())
+                    request.handle
                 }
                 _ => continue,
             };
-            if want == 0 {
+            let request = self.request_mut(handle)?;
+            let unused = std::mem::take(&mut request.reserved_pages);
+            self.extend_free_pages(unused);
+            reclaimed = true;
+        }
+        Ok(reclaimed)
+    }
+
+    fn is_reclaimable_terminating(request: &LiveRequest) -> bool {
+        !request.window_snapshot_ready
+            && (policy::terminal_cleanup(request)
+                || (request.phase == RequestPhase::Finishing && request.preempted))
+    }
+
+    /// Counts writable pages that are free now or guaranteed reclaimable once already-retired
+    /// owners and currently terminating live requests with schedulable or scheduler-initiated
+    /// reclamation (terminal-cleanup `Snapshot` or preempted `Finishing`, excluding
+    /// `window_snapshot_ready` and un-reaped natural `Finishing`) complete and retire.
+    fn pending_and_terminating_page_count(&self) -> usize {
+        let writable_limit = self.writable_page_limit();
+        let is_writable = |page: PageId| (page.0 as usize) < writable_limit;
+        let mut has_terminating = false;
+        let mut has_prefix = false;
+        let mut owned_pages = 0usize;
+        for slot in &self.slots {
+            let Some(request) = slot.request.as_ref() else {
+                continue;
+            };
+            if !Self::is_reclaimable_terminating(request) {
                 continue;
             }
-            let mut prefix_state: Option<bool> = None;
-            while self.free_writable_page_count() < want {
-                if self.revoke_unused_anchor_guards() {
-                    prefix_state = None;
+            has_terminating = true;
+            owned_pages += request
+                .private_pages
+                .iter()
+                .filter(|&&p| is_writable(p))
+                .count()
+                + request
+                    .reserved_pages
+                    .iter()
+                    .filter(|&&p| is_writable(p))
+                    .count();
+            has_prefix |= request.prefix.is_some();
+        }
+        if !has_terminating {
+            return self.pending_page_count();
+        }
+
+        let mut reclaimable_checkpoints: Vec<CheckpointId> = Vec::new();
+        let mut reclaimable_cp_pages = 0usize;
+        if has_prefix {
+            let mut term_pins: HashMap<CheckpointId, u64> = HashMap::new();
+            for slot in &self.slots {
+                let Some(request) = slot.request.as_ref() else {
+                    continue;
+                };
+                if !Self::is_reclaimable_terminating(request) {
                     continue;
                 }
-                if self.pending_page_count() >= want {
-                    break;
-                }
-                let evicted = self.evict_for_pressure_cached(
-                    want - self.free_writable_page_count(),
-                    0,
-                    true,
-                    &mut prefix_state,
-                );
-                self.stats.snapshot_evictions += evicted.retired.len() as u64;
-                let update = self.cache.advance_completed(self.completed)?;
-                if !update.published.is_empty() {
-                    prefix_state = None;
-                }
-                self.apply_completion(update);
-                if evicted.retired.is_empty() {
-                    if self.cache.has_pins() {
-                        self.pinned_eviction_pressure = true;
-                    }
-                    break;
+                let mut current = request.prefix;
+                while let Some(id) = current {
+                    *term_pins.entry(id).or_insert(0) += 1;
+                    current = self
+                        .cache
+                        .checkpoint(id)
+                        .ok()
+                        .and_then(crate::cache::Checkpoint::parent);
                 }
             }
-            let take = want.min(self.free_writable_page_count());
-            // Reserved pages are taken from the back, so new pages go behind the remaining ones.
-            let mut pages: Vec<_> = (0..take)
-                .map(|_| self.pop_free_writable_page().unwrap())
-                .rev()
+
+            // Evaluate terminating-pinned checkpoints bottom-up (deepest consumed_tokens first) so
+            // a parent is counted only when every pin and every child in its subtree is accounted
+            // for by qualifying terminating requests and the checkpoint itself is ready.
+            let mut candidates: Vec<(u64, CheckpointId, u64)> = term_pins
+                .into_iter()
+                .filter_map(|(id, pins)| {
+                    let cp = self.cache.checkpoint(id).ok()?;
+                    Some((cp.prefix().consumed_tokens, id, pins))
+                })
                 .collect();
-            let request = self.slots[slot].request.as_mut().unwrap();
-            pages.append(&mut request.reserved_pages);
-            request.reserved_pages = pages;
-            let request = self.slots[slot].request.as_ref().unwrap();
-            if self.fits_next_rounds(request) {
+            candidates.sort_unstable_by(|a, b| {
+                b.0.cmp(&a.0).then_with(|| b.1.value().cmp(&a.1.value()))
+            });
+
+            let mut reclaimable_children: HashMap<CheckpointId, usize> = HashMap::new();
+            for (_, id, pins) in candidates {
+                let Ok(cp) = self.cache.checkpoint(id) else {
+                    continue;
+                };
+                let cleared_children = reclaimable_children.get(&id).copied().unwrap_or(0);
+                if cp.ready() && cp.pin_count() == pins && cleared_children == cp.child_count() {
+                    reclaimable_cp_pages += cp
+                        .tail_pages()
+                        .iter()
+                        .filter(|&&p| is_writable(p))
+                        .count();
+                    reclaimable_checkpoints.push(id);
+                    if let Some(parent) = cp.parent() {
+                        *reclaimable_children.entry(parent).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+
+        if self.snapshot_pages.is_empty() {
+            return self.pending_page_count() + owned_pages + reclaimable_cp_pages;
+        }
+
+        // Page-aliased snapshot pool: deduplicate writable KV pages and retiring/terminating
+        // snapshot aliases in one sweep so aliased backing pages are counted once and only when
+        // every snapshot reference on the page is retiring or terminating.
+        let num_pages = self.limits.pages as usize;
+        let mut available = vec![false; num_pages];
+        let mut available_writable_pages = 0usize;
+        let mut mark = |page: PageId| {
+            let idx = page.0 as usize;
+            let slot = &mut available[idx];
+            if !*slot {
+                *slot = true;
+                if idx < writable_limit {
+                    available_writable_pages += 1;
+                }
+            }
+        };
+        for &page in &self.free_pages {
+            mark(page);
+        }
+        let mut retiring_snapshots: Vec<SnapshotId> = Vec::new();
+        for retirement in self.cache.pending_retirement() {
+            for &page in &retirement.pages {
+                mark(page);
+            }
+            retiring_snapshots.push(retirement.snapshot);
+        }
+        for retirement in &self.retired {
+            for &page in &retirement.pages {
+                mark(page);
+            }
+            retiring_snapshots.extend(retirement.snapshots.iter().flatten().copied());
+        }
+        for slot in &self.slots {
+            let Some(request) = slot.request.as_ref() else {
+                continue;
+            };
+            if !Self::is_reclaimable_terminating(request) {
                 continue;
             }
-            let held = request.shared_pages.len()
-                + request.private_pages.len()
-                + request.reserved_pages.len();
-            let writable_limit = self.writable_page_limit();
-            let writable_held = request
-                .shared_pages
+            for &page in &request.private_pages {
+                mark(page);
+            }
+            for &page in &request.reserved_pages {
+                mark(page);
+            }
+            retiring_snapshots.extend(
+                [
+                    request.terminal_snapshot,
+                    request.message_snapshot,
+                    request.prompt_snapshot,
+                    request.window_snapshot,
+                    request.anchor_guard,
+                    request.checkpoint_capture.map(|capture| capture.snapshot),
+                ]
+                .into_iter()
+                .flatten(),
+            );
+        }
+        for id in reclaimable_checkpoints {
+            if let Ok(cp) = self.cache.checkpoint(id) {
+                for &page in cp.tail_pages() {
+                    mark(page);
+                }
+                retiring_snapshots.push(cp.snapshot());
+            }
+        }
+        if retiring_snapshots.len() > 1 {
+            retiring_snapshots.sort_unstable();
+            retiring_snapshots.dedup();
+        }
+        if !retiring_snapshots.is_empty() {
+            let mut retiring_diff = vec![0i32; num_pages + 1];
+            for snapshot in retiring_snapshots {
+                if let Some(range) = self.snapshot_pages.get(snapshot.0 as usize)
+                    && !range.is_empty()
+                {
+                    retiring_diff[range.start as usize] += 1;
+                    retiring_diff[range.end as usize] -= 1;
+                }
+            }
+            let mut retiring_refs = 0i32;
+            for (idx, ((&diff, &total_refs), slot)) in retiring_diff[..num_pages]
                 .iter()
-                .filter(|p| (p.0 as usize) < writable_limit)
-                .count()
-                + request.private_pages.len()
-                + request.reserved_pages.len();
-            let missing = self
-                .pages_through(request, request.scheduled_consumed + self.decode_horizon())
-                - request.reserved_pages.len();
-            if held + missing <= self.limits.pages as usize
-                && writable_held + missing <= writable_limit
+                .zip(&self.page_snapshot_refs)
+                .zip(&mut available)
+                .enumerate()
             {
-                if self.pending_page_count() < missing {
+                retiring_refs += diff;
+                debug_assert!(
+                    retiring_refs >= 0 && retiring_refs as u32 <= total_refs,
+                    "retiring_refs ({retiring_refs}) must stay within page_snapshot_refs ({total_refs})"
+                );
+                if retiring_refs > 0 && retiring_refs as u32 == total_refs && !*slot {
+                    *slot = true;
+                    if idx < writable_limit {
+                        available_writable_pages += 1;
+                    }
+                }
+            }
+        }
+        available_writable_pages
+    }
+
+    /// Two-stage reservation refill for runnable growable decoders:
+    /// - Debt-gated decoders (`!sampling_allowed`) release unused output reservations first and
+    ///   never reserve refill pages or trigger preemption.
+    /// - Stage 1 (mandatory `decode_horizon`, VIP before ordinary): revokes unused anchor guards
+    ///   and evicts unpinned prefix checkpoints only to satisfy mandatory `need`, never for
+    ///   speculative lookahead. Requests exceeding pool capacity finish early without eviction;
+    ///   remaining deficits trigger at most one `preempt_newest()` when `pending_page_count()`
+    ///   and `pending_and_terminating_page_count()` cannot cover `missing`.
+    /// - Stage 2 (opportunistic `+page_tokens` lookahead, VIP before ordinary): allocates extra
+    ///   headroom strictly from remaining surplus writable free pages with zero cache eviction
+    ///   and only when no runnable decoder remains unfit.
+    fn refill_reservations(&mut self) -> Result<()> {
+        self.reclaim_gated_decode_reservations()?;
+        let horizon = self.decode_horizon();
+        let ahead = horizon + self.capabilities.page_tokens as u64;
+        let writable_limit = self.writable_page_limit();
+        let has_vip = self.slots.iter().any(|slot| {
+            slot.request
+                .as_ref()
+                .is_some_and(|request| request.vip && request.sampling_allowed)
+        });
+        let passes: &[Option<bool>] = if has_vip {
+            &[Some(true), Some(false)]
+        } else {
+            &[None]
+        };
+
+        // Stage 1: satisfy mandatory `decode_horizon` deficits (VIP before ordinary).
+        let mut starved = false;
+        let mut any_still_unfit = false;
+        for &vip_filter in passes {
+            for slot in 0..self.slots.len() {
+                let (need, held, writable_held, pending, handle) = match self.slots[slot].request.as_ref() {
+                    Some(request)
+                        if vip_filter.is_none_or(|vip| request.vip == vip)
+                            && request.sampling_allowed
+                            && request.growable_output
+                            && !request.preempted
+                            && request.phase == RequestPhase::Decode =>
+                    {
+                        let need = self
+                            .pages_through(request, request.scheduled_consumed + horizon)
+                            .saturating_sub(request.reserved_pages.len());
+                        let held = request.shared_pages.len()
+                            + request.private_pages.len()
+                            + request.reserved_pages.len();
+                        let writable_held = request
+                            .shared_pages
+                            .iter()
+                            .filter(|p| (p.0 as usize) < writable_limit)
+                            .count()
+                            + request.private_pages.len()
+                            + request.reserved_pages.len();
+                        (need, held, writable_held, request.pending, request.handle)
+                    }
+                    _ => continue,
+                };
+                if need == 0 {
+                    continue;
+                }
+                if held + need > self.limits.pages as usize
+                    || writable_held + need > writable_limit
+                {
+                    if pending == 0 {
+                        // No other request's pages would let it continue: finish it at this length.
+                        self.finish_early(handle, false)?;
+                    } else {
+                        any_still_unfit = true;
+                    }
+                    continue;
+                }
+                let mut prefix_state: Option<bool> = None;
+                while self.free_writable_page_count() < need {
+                    if self.revoke_unused_anchor_guards() {
+                        prefix_state = None;
+                        continue;
+                    }
+                    if self.pending_page_count() >= need {
+                        break;
+                    }
+                    let evicted = self.evict_for_pressure_cached(
+                        need - self.free_writable_page_count(),
+                        0,
+                        true,
+                        &mut prefix_state,
+                    );
+                    self.stats.snapshot_evictions += evicted.retired.len() as u64;
+                    let update = self.cache.advance_completed(self.completed)?;
+                    if !update.published.is_empty() {
+                        prefix_state = None;
+                    }
+                    self.apply_completion(update);
+                    if evicted.retired.is_empty() {
+                        if self.cache.has_pins() {
+                            self.pinned_eviction_pressure = true;
+                        }
+                        break;
+                    }
+                }
+                let take = need.min(self.free_writable_page_count());
+                if take > 0 {
+                    // Reserved pages are taken from the back, so new pages go behind the remaining ones.
+                    let mut pages: Vec<_> = (0..take)
+                        .map(|_| self.pop_free_writable_page().unwrap())
+                        .rev()
+                        .collect();
+                    let request = self.slots[slot].request.as_mut().unwrap();
+                    pages.append(&mut request.reserved_pages);
+                    request.reserved_pages = pages;
+                }
+                let request = self.slots[slot].request.as_ref().unwrap();
+                if self.fits_next_rounds(request) {
+                    continue;
+                }
+                any_still_unfit = true;
+                let missing = self
+                    .pages_through(request, request.scheduled_consumed + horizon)
+                    - request.reserved_pages.len();
+                if self.pending_page_count() < missing
+                    && self.pending_and_terminating_page_count() < missing
+                {
                     starved = true;
                 }
-            } else if request.pending == 0 {
-                // No other request's pages would let it continue: finish it at this length.
-                let handle = request.handle;
-                self.finish_early(handle, false)?;
             }
         }
         if starved {
             self.preempt_newest()?;
+            return Ok(());
+        }
+        if any_still_unfit || self.free_writable_page_count() == 0 {
+            return Ok(());
+        }
+
+        // Stage 2: allocate opportunistic `+page_tokens` lookahead strictly from remaining
+        // surplus writable free pages (VIP before ordinary), with zero cache eviction and zero preemption.
+        for &vip_filter in passes {
+            for slot in 0..self.slots.len() {
+                if self.free_writable_page_count() == 0 {
+                    return Ok(());
+                }
+                let want = match self.slots[slot].request.as_ref() {
+                    Some(request)
+                        if vip_filter.is_none_or(|vip| request.vip == vip)
+                            && request.sampling_allowed
+                            && request.growable_output
+                            && !request.preempted
+                            && request.phase == RequestPhase::Decode =>
+                    {
+                        self.pages_through(request, request.scheduled_consumed + ahead)
+                            .saturating_sub(request.reserved_pages.len())
+                    }
+                    _ => continue,
+                };
+                if want == 0 {
+                    continue;
+                }
+                let take = want.min(self.free_writable_page_count());
+                let mut pages: Vec<_> = (0..take)
+                    .map(|_| self.pop_free_writable_page().unwrap())
+                    .rev()
+                    .collect();
+                let request = self.slots[slot].request.as_mut().unwrap();
+                pages.append(&mut request.reserved_pages);
+                request.reserved_pages = pages;
+            }
         }
         Ok(())
     }
 
     /// Finishes the newest growable decoder without work in flight through its terminal
     /// checkpoint, when backing allows one, so its pages return to the cache or the free
-    /// list. The runtime readmits the request's history instead of completing it.
+    /// list. Debt-gated decoders (`!sampling_allowed`) yield ahead of runnable decoders, and
+    /// ordinary decoders yield ahead of VIP decoders; runnable VIP decoders are only preempted
+    /// when a runnable VIP is starved and no ordinary growable decoder can yield.
     fn preempt_newest(&mut self) -> Result<()> {
+        let has_pending_normal = self
+            .slots
+            .iter()
+            .filter_map(|slot| slot.request.as_ref())
+            .any(|request| {
+                request.growable_output
+                    && !request.preempted
+                    && request.phase == RequestPhase::Decode
+                    && !request.vip
+                    && request.pending > 0
+            });
+        let vip_starved = self.has_starved_vip();
         let victim = self
             .slots
             .iter()
@@ -3611,8 +4198,11 @@ impl RequestScheduler {
                     && !request.preempted
                     && request.phase == RequestPhase::Decode
                     && request.pending == 0
+                    && (!request.sampling_allowed
+                        || !request.vip
+                        || (!has_pending_normal && vip_starved))
             })
-            .max_by_key(|request| request.admission_order)
+            .max_by_key(|request| (!request.sampling_allowed, !request.vip, request.admission_order))
             .map(|request| request.handle);
         let Some(handle) = victim else {
             return Ok(());
@@ -4251,6 +4841,10 @@ impl RequestScheduler {
             prefill_spans: Vec::new(),
             growable_output: spec.growable_output,
             preempted: false,
+            vip: false,
+            sampling_allowed: true,
+            hold_for_sibling_prefill: false,
+            vip_deferrals: 0,
             admission_order: self.admissions,
             core_parameters,
         });
@@ -4365,7 +4959,7 @@ impl RequestScheduler {
             // The checkpoint becomes ready at a later fence; the waiters are
             // re-admitted rather than left waiting without a ticket.
             for &(handle, _) in &ticket.waiters {
-                self.retire(handle, false)?;
+                self.retire(handle, false, false)?;
             }
             return Ok(ticket.waiters.into_iter().map(|(handle, _)| handle).collect());
         }
@@ -4404,7 +4998,7 @@ impl RequestScheduler {
             self.cache.unpin(parent)?;
         }
         for &(handle, _) in &ticket.waiters {
-            self.retire(handle, false)?;
+            self.retire(handle, false, false)?;
         }
         Ok(ticket.waiters.into_iter().map(|(handle, _)| handle).collect())
     }
@@ -5302,6 +5896,21 @@ impl RequestScheduler {
         if !self.submission_window_available(plan.estimated_duration_ns) {
             return Err("in-flight execution requires completion feedback".into());
         }
+        for (row, lane) in step.lanes.iter().enumerate() {
+            let request = self.request(lane.request)?;
+            if (!request.sampling_allowed || request.hold_for_sibling_prefill)
+                && Self::lane_samples(
+                    step.lane_kind(row),
+                    request,
+                    lane.start_position,
+                    lane.tokens,
+                )
+            {
+                return Err(
+                    "scheduled step samples a request blocked by its service gate".into(),
+                );
+            }
+        }
         for (lane, epoch) in step.lanes.iter().zip(&plan.epochs) {
             if self.request(lane.request)?.epoch != *epoch {
                 return Err("execution plan has stale request state".into());
@@ -5310,9 +5919,18 @@ impl RequestScheduler {
         if step.lanes.len() > step.batch_capacity {
             return Err("scheduled step exceeds batch capacity".into());
         }
+        let mut sampling_rows = 0u64;
         let mut needed = Vec::new();
-        for lane in &step.lanes {
+        for (row, lane) in step.lanes.iter().enumerate() {
             let request = self.request(lane.request)?;
+            if Self::lane_samples(
+                step.lane_kind(row),
+                request,
+                lane.start_position,
+                lane.tokens,
+            ) {
+                sampling_rows |= 1u64 << row;
+            }
             let through = lane
                 .start_position
                 .checked_add(lane.tokens as u64)
@@ -5381,6 +5999,34 @@ impl RequestScheduler {
                 _ => None,
             },
         };
+        let vip_mask = self.vip_mask();
+        let step_mask = step
+            .lanes
+            .iter()
+            .fold(0u64, |mask, lane| mask | (1u64 << lane.request.slot));
+        let deferred_mask = if vip_mask != 0 && (step_mask & vip_mask) != 0 {
+            self.slots
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, entry)| {
+                    if step_mask & (1u64 << slot) != 0 {
+                        return None;
+                    }
+                    entry
+                        .request
+                        .as_ref()
+                        .filter(|request| {
+                            !request.vip
+                                && !policy::terminal_cleanup(request)
+                                && self.eligible(request)
+                                && self.has_runnable_progress(request)
+                        })
+                        .map(|_| 1u64 << slot)
+                })
+                .fold(0u64, |a, b| a | b)
+        } else {
+            0
+        };
         for lane in &step.lanes { self.promote_request_anchor(lane.request)?; }
         self.commit_checkpoint_plans(&plan.checkpoint_plans, fence)?;
         self.commit_checkpoint_copies(step)?;
@@ -5406,6 +6052,16 @@ impl RequestScheduler {
                 self.cache.mark_used(prefix, fence)?;
             }
         }
+        for slot in policy::bits(step_mask) {
+            if let Some(request) = self.slots[slot].request.as_mut() {
+                request.vip_deferrals = 0;
+            }
+        }
+        for slot in policy::bits(deferred_mask) {
+            if let Some(request) = self.slots[slot].request.as_mut() {
+                request.vip_deferrals = request.vip_deferrals.saturating_add(1);
+            }
+        }
         self.note_ttft_round(step);
         self.submitted = fence;
         self.refresh.commit(origin, fence, step);
@@ -5428,6 +6084,7 @@ impl RequestScheduler {
                     origin,
                     timing: submitted_timing,
                     cold_seed_prefill,
+                    sampling_rows,
                 }),
                 expected_finish_ns,
                 estimated_duration_ns: plan.estimated_duration_ns,
@@ -5454,6 +6111,28 @@ impl RequestScheduler {
         timing: crate::execution::ExecutionTiming,
         survival: Option<&[Vec<f32>]>,
     ) -> Result<Vec<GeneratedToken>> {
+        self.complete_with_survival_inner(fence, records, timing, survival, false)
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn complete_with_survival_deferred_refill(
+        &mut self,
+        fence: Fence,
+        records: &[CompletionRecord],
+        timing: crate::execution::ExecutionTiming,
+        survival: Option<&[Vec<f32>]>,
+    ) -> Result<Vec<GeneratedToken>> {
+        self.complete_with_survival_inner(fence, records, timing, survival, true)
+    }
+
+    fn complete_with_survival_inner(
+        &mut self,
+        fence: Fence,
+        records: &[CompletionRecord],
+        timing: crate::execution::ExecutionTiming,
+        survival: Option<&[Vec<f32>]>,
+        defer_refill: bool,
+    ) -> Result<Vec<GeneratedToken>> {
         if self
             .submissions
             .get(&fence)
@@ -5471,7 +6150,7 @@ impl RequestScheduler {
         {
             return Err("speculative round completion requires its terminal confidence sidecar".into());
         }
-        self.complete_inner(fence, records, timing, survival, None)
+        self.complete_inner(fence, records, timing, survival, None, defer_refill)
     }
 
     pub fn complete_packed_round(
@@ -5492,6 +6171,34 @@ impl RequestScheduler {
         confidence: &[Vec<f32>],
         survival: Option<&[Vec<f32>]>,
     ) -> Result<Vec<GeneratedToken>> {
+        self.complete_packed_round_with_survival_inner(
+            fence, records, timing, confidence, survival, false,
+        )
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn complete_packed_round_with_survival_deferred_refill(
+        &mut self,
+        fence: Fence,
+        records: &[CompletionRecord],
+        timing: crate::execution::ExecutionTiming,
+        confidence: &[Vec<f32>],
+        survival: Option<&[Vec<f32>]>,
+    ) -> Result<Vec<GeneratedToken>> {
+        self.complete_packed_round_with_survival_inner(
+            fence, records, timing, confidence, survival, true,
+        )
+    }
+
+    fn complete_packed_round_with_survival_inner(
+        &mut self,
+        fence: Fence,
+        records: &[CompletionRecord],
+        timing: crate::execution::ExecutionTiming,
+        confidence: &[Vec<f32>],
+        survival: Option<&[Vec<f32>]>,
+        defer_refill: bool,
+    ) -> Result<Vec<GeneratedToken>> {
         let step = self
             .submissions
             .get(&fence)
@@ -5505,7 +6212,14 @@ impl RequestScheduler {
                 .iter().any(|p| !p.is_finite() || !(0.0..=1.0).contains(p))) {
             return Err("invalid speculative round confidence sidecar".into());
         }
-        self.complete_inner(fence, records, timing, survival, Some(confidence))
+        self.complete_inner(
+            fence,
+            records,
+            timing,
+            survival,
+            Some(confidence),
+            defer_refill,
+        )
     }
 
     fn complete_inner(
@@ -5515,6 +6229,7 @@ impl RequestScheduler {
         timing: crate::execution::ExecutionTiming,
         survival: Option<&[Vec<f32>]>,
         confidence: Option<&[Vec<f32>]>,
+        defer_refill: bool,
     ) -> Result<Vec<GeneratedToken>> {
         if records.len() < self.limits.request_capacity() || records.len() > REQUEST_LANES {
             return Err("completion does not cover the prepared request capacity".into());
@@ -6090,7 +6805,9 @@ impl RequestScheduler {
             if let Some(capture) = release { self.release_snapshot(capture.snapshot); }
         }
         self.observe_service(fence, &participants, &useful_tokens, timing);
-        self.refill_reservations()?;
+        if !defer_refill {
+            self.refill_reservations()?;
+        }
         Ok(generated)
     }
 
@@ -6351,16 +7068,41 @@ impl RequestScheduler {
 
     /// Cancels scheduling immediately; resources remain reserved through last GPU use.
     pub fn cancel(&mut self, handle: RequestHandle) -> Result<()> {
-        self.retire(handle, false).map(|_| ())
+        self.retire(handle, false, false).map(|_| ())
+    }
+
+    /// Cancels scheduling immediately while deferring `refill_reservations` to a batched
+    /// caller-side service-gate refresh after staged QoS charges are applied.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn cancel_deferred_refill(&mut self, handle: RequestHandle) -> Result<()> {
+        self.retire(handle, false, true).map(|_| ())
     }
 
     /// Publishes an immutable terminal snapshot after all writes have completed.
     pub fn finish(&mut self, handle: RequestHandle) -> Result<Option<CheckpointId>> {
+        self.finish_inner(handle, false)
+    }
+
+    /// Publishes an immutable terminal snapshot while deferring `refill_reservations` to a
+    /// batched caller-side service-gate refresh after staged QoS charges are applied.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn finish_deferred_refill(
+        &mut self,
+        handle: RequestHandle,
+    ) -> Result<Option<CheckpointId>> {
+        self.finish_inner(handle, true)
+    }
+
+    fn finish_inner(
+        &mut self,
+        handle: RequestHandle,
+        defer_refill: bool,
+    ) -> Result<Option<CheckpointId>> {
         let request = self.request(handle)?;
         if request.phase != RequestPhase::Finishing || request.last_use > self.completed {
             return Err("terminal checkpoint publication requires a finished request and completed GPU writes".into());
         }
-        self.retire(handle, true)
+        self.retire(handle, true, defer_refill)
     }
 
     /// Releases live ownership after the executor confirms both streams drained.
@@ -6403,7 +7145,12 @@ impl RequestScheduler {
         self.advance_retirement(self.submitted)
     }
 
-    fn retire(&mut self, handle: RequestHandle, publish: bool) -> Result<Option<CheckpointId>> {
+    fn retire(
+        &mut self,
+        handle: RequestHandle,
+        publish: bool,
+        defer_refill: bool,
+    ) -> Result<Option<CheckpointId>> {
         if self.snapshot_discovery == Some(handle) {
             self.snapshot_discovery = None;
         }
@@ -6532,7 +7279,9 @@ impl RequestScheduler {
             through: request.last_use,
         });
         self.advance_retirement(self.completed)?;
-        self.refill_reservations()?;
+        if !defer_refill {
+            self.refill_reservations()?;
+        }
         Ok(result.map(PublishResult::id).or(request.prefix))
     }
 }
@@ -6564,6 +7313,8 @@ mod reclaimed_masking_lifecycle_tests;
 
 #[cfg(test)]
 mod speculative_lifecycle_tests;
+#[cfg(test)]
+mod qos_tests;
 
 #[cfg(test)]
 mod tail_balance_tests {

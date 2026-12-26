@@ -28,19 +28,19 @@ mod responses_websocket_tests;
 #[path = "grpc_server_tests.rs"]
 mod grpc_server_tests;
 
-struct Fixture {
-    config: ModelConfig,
-    frontend: Frontend,
-    stop: AtomicBool,
-    metrics: Arc<super::super::metrics::Metrics>,
+pub(super) struct Fixture {
+    pub(super) config: ModelConfig,
+    pub(super) frontend: Frontend,
+    pub(super) stop: AtomicBool,
+    pub(super) metrics: Arc<super::super::metrics::Metrics>,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self::with_template(b"{% mark %}{{ messages[0].content }}", &["<eos>"], &[])
     }
 
-    fn reasoning() -> Self {
+    pub(super) fn reasoning() -> Self {
         let mut fixture = Self::with_template(
             b"a{% mark %}assistant<think>",
             &[
@@ -77,7 +77,7 @@ impl Fixture {
         fixture
     }
 
-    fn with_template(template: &[u8], special_tokens: &[&str], text_tokens: &[&str]) -> Self {
+    pub(super) fn with_template(template: &[u8], special_tokens: &[&str], text_tokens: &[&str]) -> Self {
         Self::with_template_and_bos(template, special_tokens, text_tokens, false)
     }
 
@@ -174,11 +174,11 @@ impl Fixture {
         }
     }
 
-    fn worker(&self, receiver: mpsc::Receiver<WorkerMessage>) -> Worker<'_> {
+    pub(super) fn worker(&self, receiver: mpsc::Receiver<WorkerMessage>) -> Worker<'_> {
         self.worker_for(receiver)
     }
 
-    fn worker_for(&self, receiver: mpsc::Receiver<WorkerMessage>) -> Worker<'_> {
+    pub(super) fn worker_for(&self, receiver: mpsc::Receiver<WorkerMessage>) -> Worker<'_> {
         let manifest = crate::model::testing::manifest(&self.config);
         let mut scheduler = RequestScheduler::new(
             self.config.identity,
@@ -210,7 +210,7 @@ impl Fixture {
         worker
     }
 
-    fn incoming(&self, tokens: Vec<u32>, limit: u32) -> (Incoming, Generation) {
+    pub(super) fn incoming(&self, tokens: Vec<u32>, limit: u32) -> (Incoming, Generation) {
         let length = tokens.len();
         self.incoming_for(
             tokens,
@@ -223,7 +223,7 @@ impl Fixture {
         )
     }
 
-    fn prompt_for(tokens: Vec<u32>, limit: u32, data: PromptData) -> Prompt {
+    pub(super) fn prompt_for(tokens: Vec<u32>, limit: u32, data: PromptData) -> Prompt {
         Prompt {
             tokens,
             prediction_tokens: vec![],
@@ -260,7 +260,7 @@ impl Fixture {
         }
     }
 
-    fn incoming_for(
+    pub(super) fn incoming_for(
         &self,
         tokens: Vec<u32>,
         limit: u32,
@@ -305,6 +305,7 @@ impl Fixture {
                 coalesce_wait: PrefixCoalesceWait::default(),
                 one_shot_mask: None,
                 fanout_leader: None,
+                qos: None,
             },
             Generation {
                 events: receiver,
@@ -653,7 +654,7 @@ fn worker_submit_filters_graph_kinds_and_requeue_resets_pre_token_submission() {
     assert_eq!(generation.request_timings(), parked_timings);
 }
 
-fn budget_cut(close: u32, after: u32) -> ReasoningCut {
+pub(super) fn budget_cut(close: u32, after: u32) -> ReasoningCut {
     let close_text = ["a", "b", "c", "d", "x"][close as usize];
     let mut syntax = crate::model::testing::metadata().frontend;
     syntax.reasoning = Some(crate::model::contract::ReasoningParser {
@@ -5034,6 +5035,7 @@ fn group_runtime(
             sleep_controller: Arc::new(Mutex::new(None)),
             sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
             sleep_transitioning: Arc::new(AtomicBool::new(false)),
+            active_vips: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             config: Arc::new(fixture.config.clone()),
             diffusion_catalog: None,
             event_capacity: 16,
@@ -5632,6 +5634,7 @@ fn http_state_for_manifest(
         sleep_controller: Arc::new(Mutex::new(None)),
         sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
         sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        active_vips: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         config: Arc::new(fixture.config),
         diffusion_catalog: None,
         event_capacity: 64,
@@ -9908,8 +9911,11 @@ fn local_copyout_rechecks_headroom_after_each_queued_pin() {
         Some(CopyoutResources::capture(
             &worker.scheduler,
             worker.exports.len(),
+            worker.config.limits.max_active,
+            &worker.active,
             &worker.parked,
             &worker.pending,
+            worker.qos.as_ref(),
         ))
     );
     worker.service_store().unwrap();
@@ -16614,6 +16620,7 @@ fn async_transfer_health_during_sleep_transition_allows_draining_and_idle_but_fa
         sleep_controller: Arc::new(Mutex::new(None)),
         sleep_state: sleep_state.clone(),
         sleep_transitioning: sleep_transitioning.clone(),
+        active_vips: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         config: Arc::new(fixture.config.clone()),
         diffusion_catalog: None,
         event_capacity: 16,
@@ -16863,6 +16870,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         sleep_controller,
         sleep_state,
         sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        active_vips: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         config: Arc::new(fixture.config),
         diffusion_catalog: None,
         event_capacity: 64,
@@ -17259,6 +17267,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         sleep_controller,
         sleep_state,
         sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        active_vips: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         config: Arc::new(fixture.config),
         diffusion_catalog: None,
         event_capacity: 64,
@@ -17775,6 +17784,7 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
         sleep_controller,
         sleep_state,
         sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        active_vips: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         config: Arc::new(fixture.config),
         diffusion_catalog: None,
         event_capacity: 64,
@@ -18143,6 +18153,7 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
         sleep_controller,
         sleep_state,
         sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        active_vips: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         config: Arc::new(fixture.config),
         diffusion_catalog: None,
         event_capacity: 64,
@@ -18341,6 +18352,7 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
         sleep_controller: Arc::new(Mutex::new(Some(mock.clone()))),
         sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
         sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        active_vips: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         config: Arc::new(fixture.config.clone()),
         diffusion_catalog: None,
         event_capacity: 64,
@@ -18975,6 +18987,7 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
         sleep_controller: Arc::new(Mutex::new(Some(mock.clone()))),
         sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
         sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        active_vips: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         config: Arc::new(fixture.config.clone()),
         diffusion_catalog: None,
         event_capacity: 64,
@@ -19652,6 +19665,7 @@ impl ControlledWakeHarness {
             sleep_controller,
             sleep_state,
             sleep_transitioning: Arc::new(AtomicBool::new(false)),
+            active_vips: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             config: Arc::new(fixture.config),
             diffusion_catalog: None,
             event_capacity: 64,

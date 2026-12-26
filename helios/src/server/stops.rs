@@ -34,6 +34,7 @@ impl TokenStops {
             held_billable: Vec::with_capacity(64),
         })
     }
+    #[cfg(test)]
     pub fn push(&mut self, token: u32) -> (Vec<u32>, bool) {
         let (visible, matched, _) = self.push_billable(token, true);
         (visible, matched)
@@ -79,6 +80,7 @@ impl TokenStops {
             .count();
         (visible, false, accepted_billable)
     }
+    #[cfg(test)]
     pub fn finish(&mut self) -> Vec<u32> {
         self.finish_billable().0
     }
@@ -341,6 +343,7 @@ impl<'a> TextStops<'a> {
     pub fn track(&mut self, _frontend: &'a crate::frontend::Frontend) {
         self.logprobs_tracked = true;
     }
+    #[cfg(test)]
     pub fn push_logprob(
         &mut self,
         token: u32,
@@ -369,7 +372,6 @@ impl<'a> TextStops<'a> {
     ) -> Result<(Vec<crate::output::Piece>, bool, usize)> {
         self.push_tracked(token, None, false, billable, true)
     }
-    #[allow(dead_code)] // Consumed by Commit 2d.2 (server/runtime QoS stop accounting).
     pub fn push_silent_billable(
         &mut self,
         token: u32,
@@ -500,10 +502,12 @@ impl<'a> TextStops<'a> {
         }
         Ok(self.accept_text(internal.text, finish))
     }
+    #[cfg(test)]
     pub fn push(&mut self, token: u32) -> Result<(Vec<crate::output::Piece>, bool)> {
         self.push_billable(token, true)
             .map(|(pieces, matched, _)| (pieces, matched))
     }
+    #[cfg(test)]
     pub fn finish(&mut self, eos: Option<u32>) -> Result<(Vec<crate::output::Piece>, bool)> {
         self.finish_billable(eos)
             .map(|(pieces, matched, _)| (pieces, matched))

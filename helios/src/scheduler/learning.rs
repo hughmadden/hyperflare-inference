@@ -38,6 +38,12 @@ impl RequestScheduler {
                 }
             })
         };
+        let priority = self.cohort_priority();
+        if priority.vip != 0 && self.is_terminal_cleanup_candidate(&ordinary) {
+            return None;
+        }
+        let ordinary_vips = (ordinary.mask & priority.vip).count_ones();
+        let ordinary_promoted = (ordinary.mask & priority.promoted) != 0;
         let ordinary_widths = widths(ordinary, false);
         let eligible_probe = |candidate: Candidate, widths: &[usize; REQUEST_LANES]| {
             bits(candidate.mask).any(|slot| {
@@ -52,6 +58,11 @@ impl RequestScheduler {
             .filter(|candidate| {
                 candidate.rate.duration_ns != 0
                     && candidate.rate.compare(ordinary.rate).is_gt()
+                    && (priority.vip == 0
+                        || ((candidate.mask & priority.vip).count_ones() >= ordinary_vips
+                            && (!ordinary_promoted || (candidate.mask & priority.promoted) != 0)
+                            && (ordinary_vips == 0
+                                || !self.candidate_has_non_vip_prefill(*candidate, priority.vip))))
                     && !self.is_copy_only_speculative(
                         candidate.batch,
                         candidate.draft_tokens,

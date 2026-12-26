@@ -5,7 +5,7 @@
 
 //! Completed speculative forecasts and unified captured generation rounds.
 
-use super::{policy::{Candidate, CurveCache, bits}, utility::{LaneValue, ValueRate, best_cohort}, *};
+use super::{policy::{Candidate, CurveCache, bits}, utility::{LaneValue, ValueRate, best_cohort_vip}, *};
 
 #[cfg(test)]
 thread_local! {
@@ -949,6 +949,7 @@ impl RequestScheduler {
         allowed_mask: u64,
         require_mask: u64,
     ) -> Option<Candidate> {
+        let priority = self.cohort_priority();
         let offers: Vec<_> = prefixes
             .iter()
             .filter_map(|&(slot, length, expected)| {
@@ -969,7 +970,7 @@ impl RequestScheduler {
             if cap == 0 {
                 return None;
             }
-            let unconstrained = best_cohort::<REQUEST_LANES>(&scores, cap);
+            let unconstrained = best_cohort_vip::<REQUEST_LANES>(&scores, cap, priority);
             if require_mask == 0 || (unconstrained & require_mask) != 0 {
                 return Some(unconstrained);
             }
@@ -977,7 +978,13 @@ impl RequestScheduler {
                 .iter()
                 .copied()
                 .filter(|&(slot, _)| (require_mask & (1u64 << slot)) != 0)
-                .max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)))?;
+                .max_by(|a, b| {
+                    priority
+                        .tier(a.0)
+                        .cmp(&priority.tier(b.0))
+                        .then_with(|| a.1.total_cmp(&b.1))
+                        .then(b.0.cmp(&a.0))
+                })?;
             if cap == 1 {
                 return Some(1u64 << best_req_slot);
             }
@@ -986,7 +993,10 @@ impl RequestScheduler {
                 .copied()
                 .filter(|&(slot, _)| slot != best_req_slot)
                 .collect();
-            Some((1u64 << best_req_slot) | best_cohort::<REQUEST_LANES>(&rest, cap - 1))
+            Some(
+                (1u64 << best_req_slot)
+                    | best_cohort_vip::<REQUEST_LANES>(&rest, cap - 1, priority),
+            )
         };
         let unconstrained = best_required_cohort(shape.batch)?;
         let full_rows: usize = offers
@@ -1014,32 +1024,43 @@ impl RequestScheduler {
             let layers = if cardinality { count + 1 } else { 1 };
             let req_dims = if require_mask != 0 { 2 } else { 1 };
             let layer_size = layers * stride;
-            let mut states = vec![None; req_dims * layer_size];
-            states[0] = Some((0.0, 0u64));
+            let mut states: Vec<Option<((u32, u32), f64, u64)>> = vec![None; req_dims * layer_size];
+            states[0] = Some(((0, 0), 0.0, 0u64));
             let maximum_length = offers.iter().map(|offer| offer.1).max().unwrap();
             for (index, &(slot, length, value)) in offers.iter().enumerate() {
                 let first = usize::from(cardinality);
                 let last = if cardinality { count.min(index + 1) } else { 0 };
                 let satisfies_req = require_mask != 0 && (require_mask & (1u64 << slot)) != 0;
+                let slot_promoted = u32::from((priority.promoted & (1u64 << slot)) != 0);
+                let slot_vip = u32::from((priority.vip & (1u64 << slot)) != 0);
                 for lanes in (first..=last).rev() {
                     let previous = if cardinality { lanes - 1 } else { 0 };
                     let lower = length + if cardinality { minimum_rows[previous] } else { 0 };
                     let upper = budget.min(length + if cardinality { previous * maximum_length } else { budget });
                     for rows in (lower..=upper).rev() {
                         for prev_req in (0..req_dims).rev() {
-                            let Some((before, mask)) =
+                            let Some((before_counts, before, mask)) =
                                 states[prev_req * layer_size + previous * stride + rows - length]
                             else {
                                 continue;
                             };
                             let next_req = usize::from(prev_req != 0 || satisfies_req);
-                            let candidate = (before + value, mask | (1 << slot));
+                            let candidate = (
+                                (before_counts.0 + slot_promoted, before_counts.1 + slot_vip),
+                                before + value,
+                                mask | (1 << slot),
+                            );
                             let destination =
                                 &mut states[next_req * layer_size + lanes * stride + rows];
-                            if destination.is_none_or(|old: (f64, u64)| candidate.0 > old.0
-                                || candidate.0 == old.0 && (candidate.1.count_ones() > old.1.count_ones()
-                                    || candidate.1.count_ones() == old.1.count_ones() && candidate.1 < old.1))
-                            {
+                            if destination.is_none_or(|old| {
+                                candidate.0 > old.0
+                                    || (candidate.0 == old.0
+                                        && (candidate.1 > old.1
+                                            || candidate.1 == old.1
+                                                && (candidate.2.count_ones() > old.2.count_ones()
+                                                    || candidate.2.count_ones() == old.2.count_ones()
+                                                        && candidate.2 < old.2)))
+                            }) {
                                 *destination = Some(candidate);
                             }
                         }
@@ -1055,10 +1076,13 @@ impl RequestScheduler {
                 .iter()
                 .copied()
                 .flatten()
-                .max_by(|a, b| a.0.total_cmp(&b.0)
-                    .then(a.1.count_ones().cmp(&b.1.count_ones()))
-                    .then(b.1.cmp(&a.1)))?
-                .1
+                .max_by(|a, b| {
+                    a.0.cmp(&b.0)
+                        .then_with(|| a.1.total_cmp(&b.1))
+                        .then(a.2.count_ones().cmp(&b.2.count_ones()))
+                        .then(b.2.cmp(&a.2))
+                })?
+                .2
         };
         if mask == 0 { return None; }
         debug_assert!(require_mask == 0 || (mask & require_mask) != 0);
@@ -1155,6 +1179,7 @@ impl RequestScheduler {
     /// Price packed speculative rounds while reusing per-lane raw and powered curves for the same `optimistic` mode.
     pub(super) fn packed_round_candidates_with_curves(&self, output: &mut Vec<Candidate>,
         values: &[LaneValue; REQUEST_LANES], age: f64, optimistic: bool, curves: &mut CurveCache) {
+        let priority = self.cohort_priority();
         let mut scratch_guard = self.rounds_scratch.borrow_mut();
         let scratch = &mut *scratch_guard;
         scratch.available.clear();
@@ -1401,7 +1426,13 @@ impl RequestScheduler {
                             }),
                     );
                     // Only the leading cohort-size entries of the total order are used.
-                    let rank = |a: &(usize, f64), b: &(usize, f64)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+                    let rank = |a: &(usize, f64), b: &(usize, f64)| {
+                        priority
+                            .tier(b.0)
+                            .cmp(&priority.tier(a.0))
+                            .then_with(|| b.1.total_cmp(&a.1))
+                            .then(a.0.cmp(&b.0))
+                    };
                     let cohort = shape.batch.min(shape.tokens);
                     if cohort == 0 || scratch.order.is_empty() {
                         continue;
@@ -1484,10 +1515,16 @@ impl RequestScheduler {
                             };
                             pending_value + effective_draft
                         };
-                        if best.is_none_or(|(old_mask, old_value, _)|
-                            value > old_value || (value == old_value &&
-                                (mask.count_ones(), std::cmp::Reverse(mask)) >
-                                (old_mask.count_ones(), std::cmp::Reverse(old_mask)))) {
+                        let counts = priority.counts(mask);
+                        if best.is_none_or(|(old_mask, old_value, _)| {
+                            let old_counts = priority.counts(old_mask);
+                            counts > old_counts
+                                || (counts == old_counts
+                                    && (value > old_value
+                                        || (value == old_value
+                                            && (mask.count_ones(), std::cmp::Reverse(mask))
+                                                > (old_mask.count_ones(), std::cmp::Reverse(old_mask)))))
+                        }) {
                             best = Some((mask, value, host_ranking.map(|_| host_lengths)));
                         }
                     }

@@ -10,9 +10,6 @@
 //! windows, and work-conserving queue ordering without owning billing ledgers
 //! or client credentials.
 
-// Consumed by Commit 2d.2 (scheduler/runtime QoS integration).
-#![allow(dead_code)]
-
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt;

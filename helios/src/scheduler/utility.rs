@@ -223,8 +223,92 @@ pub(super) fn best_cohort<const N: usize>(offers: &[(usize, f64)], capacity: usi
         .fold(0, |mask, (slot, _)| mask | (1 << slot))
 }
 
+/// Per-slot cohort priority masks: promoted non-VIP liveness lanes outrank VIP lanes,
+/// which outrank ordinary backfill lanes. Both masks are zero when no runnable VIP is active.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct CohortPriority {
+    pub(super) promoted: u64,
+    pub(super) vip: u64,
+}
+
+impl CohortPriority {
+    pub(super) const NONE: Self = Self { promoted: 0, vip: 0 };
+
+    pub(super) fn is_empty(self) -> bool {
+        self.promoted == 0 && self.vip == 0
+    }
+
+    pub(super) fn tier(self, slot: usize) -> u8 {
+        let bit = 1u64 << slot;
+        if (self.promoted & bit) != 0 {
+            2
+        } else if (self.vip & bit) != 0 {
+            1
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn counts(self, mask: u64) -> (u32, u32) {
+        ((mask & self.promoted).count_ones(), (mask & self.vip).count_ones())
+    }
+}
+
+/// Prefer promoted liveness slots, then runnable VIP slots, before backfilling remaining
+/// capacity with ordinary offers.
+pub(super) fn best_cohort_vip<const N: usize>(
+    offers: &[(usize, f64)],
+    capacity: usize,
+    priority: CohortPriority,
+) -> u64 {
+    if offers.is_empty() || capacity == 0 {
+        return 0;
+    }
+    if priority.is_empty() {
+        return best_cohort::<N>(offers, capacity);
+    }
+    let mut promoted = [(0usize, 0.0); N];
+    let mut vip = [(0usize, 0.0); N];
+    let mut ordinary = [(0usize, 0.0); N];
+    let (mut promoted_count, mut vip_count, mut ordinary_count) = (0, 0, 0);
+    for &offer in offers {
+        match priority.tier(offer.0) {
+            2 => {
+                promoted[promoted_count] = offer;
+                promoted_count += 1;
+            }
+            1 => {
+                vip[vip_count] = offer;
+                vip_count += 1;
+            }
+            _ => {
+                ordinary[ordinary_count] = offer;
+                ordinary_count += 1;
+            }
+        }
+    }
+    if promoted_count == 0 && vip_count == 0 {
+        return best_cohort::<N>(offers, capacity);
+    }
+    let mut selected = if promoted_count > 0 {
+        best_cohort::<N>(&promoted[..promoted_count], capacity)
+    } else {
+        0
+    };
+    let mut remaining = capacity.saturating_sub(selected.count_ones() as usize);
+    if remaining > 0 && vip_count > 0 {
+        selected |= best_cohort::<N>(&vip[..vip_count], remaining);
+        remaining = capacity.saturating_sub(selected.count_ones() as usize);
+    }
+    if remaining > 0 && ordinary_count > 0 {
+        selected |= best_cohort::<N>(&ordinary[..ordinary_count], remaining);
+    }
+    selected
+}
+
 /// Maximize additive value across two fixed graph capacities. Preparing rows
 /// deliver in the second graph; finishing rows deliver in the first graph.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn best_two_stage_cohort<const N: usize>(
     preparing: &[(usize, f64)],
     ready: &[(usize, f64)],
@@ -233,11 +317,42 @@ pub(super) fn best_two_stage_cohort<const N: usize>(
     execution_capacity: usize,
     minimum_preparing: usize,
 ) -> Option<(u64, u64, f64)> {
-    fn prefixes<const N: usize>(offers: &[(usize, f64)]) -> [(u64, f64); N] {
+    best_two_stage_cohort_vip::<N>(
+        preparing,
+        ready,
+        finishing,
+        preparation_capacity,
+        execution_capacity,
+        minimum_preparing,
+        CohortPriority::NONE,
+    )
+}
+
+/// Like [`best_two_stage_cohort`], preferring promoted liveness slots then runnable VIP
+/// slots before backfilling remaining capacity with ordinary offers.
+pub(super) fn best_two_stage_cohort_vip<const N: usize>(
+    preparing: &[(usize, f64)],
+    ready: &[(usize, f64)],
+    finishing: &[(usize, f64)],
+    preparation_capacity: usize,
+    execution_capacity: usize,
+    minimum_preparing: usize,
+    priority: CohortPriority,
+) -> Option<(u64, u64, f64)> {
+    fn prefixes<const N: usize>(
+        offers: &[(usize, f64)],
+        priority: CohortPriority,
+    ) -> [(u64, f64); N] {
         debug_assert!(offers.len() <= N);
         let mut rows = [(0, 0.0); N];
         rows[..offers.len()].copy_from_slice(offers);
-        rows[..offers.len()].sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        rows[..offers.len()].sort_unstable_by(|a, b| {
+            priority
+                .tier(b.0)
+                .cmp(&priority.tier(a.0))
+                .then_with(|| b.1.total_cmp(&a.1))
+                .then(a.0.cmp(&b.0))
+        });
         let mut prefixes = [(0, 0.0); N];
         let mut prefix = (0, 0.0);
         for (i, &(slot, value)) in rows[..offers.len()].iter().enumerate() {
@@ -248,9 +363,9 @@ pub(super) fn best_two_stage_cohort<const N: usize>(
         }
         prefixes
     }
-    let prepared = prefixes::<N>(preparing);
-    let runnable = prefixes::<N>(ready);
-    let terminal = prefixes::<N>(finishing);
+    let prepared = prefixes::<N>(preparing, priority);
+    let runnable = prefixes::<N>(ready, priority);
+    let terminal = prefixes::<N>(finishing, priority);
     let prefix =
         |rows: &[(u64, f64); N], count: usize| count.checked_sub(1).map_or((0, 0.0), |i| rows[i]);
     let mut best: Option<(u64, u64, f64)> = None;
@@ -265,8 +380,13 @@ pub(super) fn best_two_stage_cohort<const N: usize>(
         let (finished, c) = prefix(&terminal, finishing.len().min(preparation_capacity - count));
         let candidate = (unlocked | finished, unlocked | ready, a + b + c);
         if best.is_none_or(|old| {
-            candidate.2.total_cmp(&old.2).is_gt()
-                || (candidate.2 == old.2 && candidate.0.count_ones() > old.0.count_ones())
+            let cand_counts = priority.counts(candidate.0 | candidate.1);
+            let old_counts = priority.counts(old.0 | old.1);
+            cand_counts > old_counts
+                || (cand_counts == old_counts
+                    && (candidate.2.total_cmp(&old.2).is_gt()
+                        || (candidate.2 == old.2
+                            && candidate.0.count_ones() > old.0.count_ones())))
         }) {
             best = Some(candidate);
         }
