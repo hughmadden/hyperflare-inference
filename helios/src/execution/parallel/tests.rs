@@ -1475,6 +1475,7 @@ mod coordinator_tests {
             poison: None,
             shutdown: None,
             timeout: Duration::from_secs(5),
+            last_poll: None,
         }
     }
 
@@ -5101,6 +5102,130 @@ mod coordinator_tests {
         assert!(coord.poison.is_none());
         assert!(coord.close().drained);
         assert!(peer_handle.join().unwrap().drained);
+    }
+
+    #[test]
+    fn poll_ranks_harvests_completed_frames_after_host_stall_past_deadline_and_skips_expired_commit() {
+        let manifest = crate::execution::tests::manifest();
+
+        // Case 1: Committed front frame 1 completed while host stalled past deadline, and
+        // uncommitted frame 2 also arrived READY past deadline. poll() must rescue frame 1
+        // without committing expired frame 2, then reject frame 2 on the subsequent poll().
+        {
+            let release = Arc::new(AtomicU64::new(0));
+            let (local, local_trace) =
+                FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+            let mut p1 = Channel::new(peer_stream).unwrap();
+            let mut coord = test_coordinator(local, [root_stream]);
+
+            // Submit and commit frame 1.
+            assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+            let _ = p1.receive(PREPARE).unwrap();
+            p1.send(READY, &identity(Fence(1), 0)).unwrap();
+            assert!(coord.poll().unwrap().is_none());
+            let commit1 = p1.receive(COMMIT).unwrap();
+            assert_eq!(read_identity(&commit1).unwrap(), (Fence(1), 0));
+            assert!(coord.pending[0].committed);
+            assert_eq!(*local_trace.submitted.lock().unwrap(), vec![Fence(1)]);
+
+            // Submit frame 2 (stays uncommitted while frame 1 runs).
+            assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
+            let _ = p1.receive(PREPARE).unwrap();
+            assert!(!coord.pending[1].committed);
+
+            // Queue local + peer COMPLETE for frame 1 and peer READY for frame 2, then stall
+            // both pending frames past coord.timeout.
+            release.store(1, Ordering::Release);
+            let comp1 = ok_completion(&manifest, Fence(1), 0);
+            let mut comp_buf = Vec::new();
+            wire::completion_into(&comp1, &mut comp_buf);
+            wire::append_output_digests(&mut comp_buf, &comp1.outputs);
+            p1.send(COMPLETE, &comp_buf).unwrap();
+            p1.send(READY, &identity(Fence(2), 0)).unwrap();
+
+            coord.timeout = Duration::from_millis(20);
+            let past = Instant::now().checked_sub(Duration::from_millis(50)).unwrap();
+            coord.pending[0].dispatched = past;
+            coord.pending[1].dispatched = past;
+
+            let rescued = coord
+                .poll()
+                .expect("completed front frame must be rescued past deadline")
+                .expect("expected completed frame 1");
+            assert_eq!(rescued.fence, Fence(1));
+
+            // Frame 2 must remain uncommitted and no COMMIT packet may be sent for it.
+            p1.nonblocking(true).unwrap();
+            assert_eq!(coord.pending.len(), 1);
+            assert_eq!(coord.pending[0].fence, Fence(2));
+            assert!(!coord.pending[0].committed);
+            assert_eq!(*local_trace.submitted.lock().unwrap(), vec![Fence(1)]);
+            assert_eq!(p1.poll().unwrap(), None);
+
+            // Next poll rejects the expired uncommitted frame 2 without committing it.
+            let err = coord
+                .poll()
+                .expect_err("expired uncommitted frame must fail with completion deadline");
+            let msg = err.to_string();
+            assert!(msg.contains("tensor-parallel graph completion deadline expired:"), "{msg}");
+            assert!(msg.contains("fence=2"), "{msg}");
+            assert!(!coord.pending[0].committed);
+            assert_eq!(*local_trace.submitted.lock().unwrap(), vec![Fence(1)]);
+            assert_eq!(p1.poll().unwrap(), None);
+            drop(p1);
+            assert!(!coord.close().drained);
+        }
+
+        // Case 2: Both frames already committed before host stall; frame 1 completed while
+        // frame 2 remains incomplete -> poll() rescues frame 1 and rejects frame 2 on next poll().
+        {
+            let release = Arc::new(AtomicU64::new(0));
+            let (local, local_trace) =
+                FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+            let mut p1 = Channel::new(peer_stream).unwrap();
+            let mut coord = test_coordinator(local, [root_stream]);
+
+            assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+            let _ = p1.receive(PREPARE).unwrap();
+            p1.send(READY, &identity(Fence(1), 0)).unwrap();
+            assert!(coord.poll().unwrap().is_none());
+            assert_eq!(read_identity(&p1.receive(COMMIT).unwrap()).unwrap(), (Fence(1), 0));
+            assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
+            let _ = p1.receive(PREPARE).unwrap();
+            p1.send(READY, &identity(Fence(2), 0)).unwrap();
+            assert!(coord.poll().unwrap().is_none());
+            assert_eq!(read_identity(&p1.receive(COMMIT).unwrap()).unwrap(), (Fence(2), 0));
+            assert_eq!(*local_trace.submitted.lock().unwrap(), vec![Fence(1), Fence(2)]);
+
+            release.store(1, Ordering::Release);
+            let comp1 = ok_completion(&manifest, Fence(1), 0);
+            let mut comp_buf = Vec::new();
+            wire::completion_into(&comp1, &mut comp_buf);
+            wire::append_output_digests(&mut comp_buf, &comp1.outputs);
+            p1.send(COMPLETE, &comp_buf).unwrap();
+
+            coord.timeout = Duration::from_millis(20);
+            let past = Instant::now().checked_sub(Duration::from_millis(50)).unwrap();
+            coord.pending[0].dispatched = past;
+            coord.pending[1].dispatched = past;
+
+            let rescued = coord
+                .poll()
+                .expect("completed front frame must be rescued past deadline")
+                .expect("expected completed frame 1");
+            assert_eq!(rescued.fence, Fence(1));
+
+            let err = coord
+                .poll()
+                .expect_err("incomplete committed frame past deadline must fail");
+            let msg = err.to_string();
+            assert!(msg.contains("tensor-parallel graph completion deadline expired:"), "{msg}");
+            assert!(msg.contains("fence=2"), "{msg}");
+            drop(p1);
+            assert!(!coord.close().drained);
+        }
     }
 }
 

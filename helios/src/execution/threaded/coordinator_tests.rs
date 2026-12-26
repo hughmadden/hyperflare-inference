@@ -568,6 +568,7 @@ fn spawn_coordinator(
         poison: None,
         shutdown: None,
         timeout,
+        last_poll: None,
     }
 }
 
@@ -1062,6 +1063,7 @@ fn poll_ranks_rejects_peer_error_unexpected_reply_disconnect_and_deadline_expiry
             poison: None,
             shutdown: None,
             timeout: TEST_TIMEOUT,
+            last_poll: None,
         };
         assert_err_contains(coord.poll(), "unexpected rank thread reply");
         let shutdown = coord.close();
@@ -1099,6 +1101,7 @@ fn poll_ranks_rejects_peer_error_unexpected_reply_disconnect_and_deadline_expiry
             poison: None,
             shutdown: None,
             timeout: TEST_TIMEOUT,
+            last_poll: None,
         };
         assert_err_contains(coord.poll(), "rank thread disconnected");
         let shutdown = coord.close();
@@ -1362,6 +1365,7 @@ fn close_peers_preserves_shutdown_error_after_drained_reply_and_submit_catches_i
             poison: None,
             shutdown: None,
             timeout: TEST_TIMEOUT,
+            last_poll: None,
         };
         let shutdown = coord.close();
         assert!(!shutdown.drained);
@@ -1409,6 +1413,7 @@ fn close_peers_preserves_shutdown_error_after_drained_reply_and_submit_catches_i
             poison: None,
             shutdown: None,
             timeout: TEST_TIMEOUT,
+            last_poll: None,
         };
         let shutdown = coord.close();
         assert!(!shutdown.drained);
@@ -1506,6 +1511,7 @@ fn close_peers_preserves_shutdown_error_after_drained_reply_and_submit_catches_i
             poison: None,
             shutdown: None,
             timeout: TEST_TIMEOUT,
+            last_poll: None,
         };
         assert_err_contains(coord.submit(0, &[], false), "idle peer 1 crashed");
         let shutdown = coord.close();
@@ -2451,4 +2457,54 @@ fn threaded_upload_buffers_and_read_conflict_from_persistent_worker_do_not_poiso
     );
     assert!(!coord.is_poisoned());
     assert!(coord.close().drained);
+}
+
+#[test]
+fn poll_ranks_harvests_completed_frames_after_host_stall_past_deadline() {
+    let manifest = test_manifest();
+    let release = Arc::new(AtomicU64::new(1));
+    let (local, _local_trace) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+    let (peer1, peer1_trace) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+    let mut coord = spawn_coordinator(local, vec![peer1], TEST_TIMEOUT);
+
+    // Submit frame 1 (already releasable) and frame 2 (held behind release=1).
+    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
+
+    // Wait until the peer thread has definitely queued Reply::Complete for Fence(1).
+    let wait_start = Instant::now();
+    while peer1_trace.poll_completions_sent.load(Ordering::Acquire) < 1 {
+        assert!(
+            wait_start.elapsed() < TEST_TIMEOUT,
+            "timed out waiting for peer completion"
+        );
+        thread::yield_now();
+    }
+
+    // Simulate a host-side poll stall that pushes BOTH pending frames past `self.timeout`.
+    coord.timeout = Duration::from_millis(20);
+    let past = Instant::now().checked_sub(Duration::from_millis(50)).unwrap();
+    coord.pending[0].dispatched = past;
+    coord.pending[1].dispatched = past;
+
+    // Frame 1 has both local and peer completions queued, so poll_ranks() MUST harvest
+    // and return Ok(Some(frame1)) despite both frames exceeding `self.timeout`.
+    let rescued = coord
+        .poll()
+        .expect("completed front frame must be rescued past deadline")
+        .expect("expected completed frame 1");
+    assert_eq!(rescued.fence, Fence(1));
+
+    // Frame 2 is genuinely incomplete and past deadline, so the next poll() rejects it.
+    let err = coord
+        .poll()
+        .expect_err("incomplete frame past deadline must fail");
+    let msg = err.to_string();
+    assert!(msg.contains("tensor-parallel graph completion deadline expired:"));
+    assert!(msg.contains("fence=2"));
+
+    coord.timeout = TEST_TIMEOUT;
+    release.store(2, Ordering::Release);
+    let shutdown = coord.close();
+    assert!(!shutdown.drained);
 }

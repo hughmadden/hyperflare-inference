@@ -402,6 +402,25 @@ impl<L> Index<L> {
         self.order.iter().map(|(_, key)| &self.nodes[key])
     }
 
+    #[cfg(test)]
+    pub fn ordered_after(&self, after: Option<(u64, PrefixKey)>) -> impl Iterator<Item = &Node<L>> {
+        self.ordered_keys_after(after).map(|(_, key)| &self.nodes[&key])
+    }
+
+    pub fn ordered_keys_after(
+        &self,
+        after: Option<(u64, PrefixKey)>,
+    ) -> impl Iterator<Item = (u64, PrefixKey)> + '_ {
+        let bounds = match after {
+            Some(prev) => (
+                std::ops::Bound::Excluded(prev),
+                std::ops::Bound::Unbounded,
+            ),
+            None => (std::ops::Bound::Unbounded, std::ops::Bound::Unbounded),
+        };
+        self.order.range(bounds).copied()
+    }
+
     fn tick(&mut self) -> u64 {
         self.clock += 1;
         self.clock

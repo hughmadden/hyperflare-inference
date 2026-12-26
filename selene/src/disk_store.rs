@@ -2983,6 +2983,30 @@ impl DiskStore {
         &self.layout
     }
 
+    pub(crate) fn record_bytes_for(
+        &self,
+        tail_pages: usize,
+        row: bool,
+        replication: crate::record::Replication,
+    ) -> u64 {
+        let page_bytes = if replication.pages {
+            self.layout.page_share(0)
+        } else {
+            self.layout.page_record_bytes
+        };
+        let row_bytes = if replication.row {
+            self.layout.row_share(0)
+        } else {
+            self.layout.row_record_bytes
+        };
+        let checksum_bytes = (tail_pages as u64 * 8).div_ceil(crate::geometry::BLOCK_BYTES)
+            * crate::geometry::BLOCK_BYTES;
+        (record::HEADER_BYTES as u64)
+            .saturating_add(checksum_bytes)
+            .saturating_add((tail_pages as u64).saturating_mul(page_bytes))
+            .saturating_add(if row { row_bytes } else { 0 })
+    }
+
     pub fn transport_mut(&mut self) -> &mut dyn DiskTransport {
         self.transport.as_mut()
     }
@@ -3120,6 +3144,9 @@ impl DiskStore {
         protected: Option<PrefixKey>,
         eligible: impl Fn(&PrefixKey) -> bool,
     ) -> Vec<PrefixKey> {
+        if self.committed_records == 0 {
+            return Vec::new();
+        }
         let mut protected_chain = HashSet::new();
         let mut cursor = protected;
         while let Some(key) = cursor {
@@ -3408,6 +3435,7 @@ impl DiskStore {
         row: bool,
         reserve: bool,
         capture_role: crate::CaptureRole,
+        replication: crate::record::Replication,
     ) -> Result<Option<(Header, PathBuf, PathBuf)>> {
         if self.has_pending_reclaim(key) {
             return Ok(None);
@@ -3449,7 +3477,7 @@ impl DiskStore {
         }
         let tail = u32::try_from(tail_pages)
             .map_err(|_| invalid(format!("a record cannot hold {tail_pages} tail pages")))?;
-        let header = Header::new(
+        let mut header = Header::new(
             &self.geometry,
             self.identity,
             self.fingerprint,
@@ -3460,6 +3488,7 @@ impl DiskStore {
             SystemTime::now(),
         )?
         .with_capture_role(capture_role);
+        header.set_replication(replication)?;
         let bytes = header.length(row);
         if let Some(parent) = &parent {
             self.index.pin(parent)?;
@@ -3769,7 +3798,15 @@ impl DiskStore {
         }
     }
 
-    fn free_retention_bytes(&self) -> u64 {
+    pub(crate) fn committed_records(&self) -> usize {
+        self.committed_records
+    }
+
+    pub(crate) fn reserved_records(&self) -> usize {
+        self.reserved_records
+    }
+
+    pub(crate) fn free_retention_bytes(&self) -> u64 {
         self.budget
             .as_ref()
             .map_or(self.limit, |budget| budget.checkpoint_limit())
@@ -3828,7 +3865,14 @@ impl DiskStore {
             self.thin_rows_for(bytes);
         }
         while self.free_retention_bytes() < bytes {
-            if self.preserves_all_committed() {
+            if self.preserves_all_committed() || self.committed_records == 0 {
+                if self.committed_records == 0
+                    && !self.preserves_all_committed()
+                    && request_input_reclaim
+                    && let Some(budget) = &self.budget
+                {
+                    budget.request_input_reclaim(bytes);
+                }
                 return Ok(false);
             }
             if self.drain_eviction.is_none() && self.spill && self.retire_for(bytes) {
@@ -4251,6 +4295,7 @@ impl DiskStore {
             row,
             true,
             checkpoint.capture_role,
+            Default::default(),
         )?
         else {
             self.stats.store_skipped += 1;
@@ -5284,6 +5329,7 @@ mod tests {
                                 true,
                                 true,
                                 crate::CaptureRole::Endpoint,
+                                Default::default(),
                             )
                             .unwrap()
                             .is_some()
@@ -5659,6 +5705,7 @@ mod tests {
                 true,
                 true,
                 crate::CaptureRole::Endpoint,
+                Default::default(),
             )
             .unwrap()
             .unwrap();
@@ -6079,7 +6126,8 @@ mod tests {
                     1,
                     true,
                     true,
-                    crate::CaptureRole::Endpoint
+                    crate::CaptureRole::Endpoint,
+                    Default::default(),
                 )
                 .unwrap()
                 .is_some()
@@ -6207,6 +6255,7 @@ mod tests {
                 true,
                 true,
                 crate::CaptureRole::Endpoint,
+                Default::default(),
             )
             .unwrap()
             .unwrap();
@@ -6556,6 +6605,7 @@ mod tests {
                     true,
                     true,
                     crate::CaptureRole::Endpoint,
+                    Default::default(),
                 )
                 .is_err()
         );
@@ -6587,6 +6637,7 @@ mod tests {
                 true,
                 true,
                 crate::CaptureRole::Endpoint,
+                Default::default(),
             )
             .unwrap()
             .unwrap();
@@ -6878,7 +6929,8 @@ mod tests {
                     4,
                     true,
                     true,
-                    crate::CaptureRole::Endpoint
+                    crate::CaptureRole::Endpoint,
+                    Default::default(),
                 )
                 .unwrap()
                 .is_some()
@@ -6895,6 +6947,7 @@ mod tests {
                     true,
                     true,
                     crate::CaptureRole::Endpoint,
+                    Default::default(),
                 )
                 .unwrap()
                 .is_none()
@@ -7139,7 +7192,8 @@ mod tests {
                     10,
                     true,
                     true,
-                    crate::CaptureRole::Endpoint
+                    crate::CaptureRole::Endpoint,
+                    Default::default(),
                 )
                 .is_err()
         );
@@ -7154,6 +7208,7 @@ mod tests {
                     true,
                     true,
                     crate::CaptureRole::Endpoint,
+                    Default::default(),
                 )
                 .is_err()
         );
@@ -7202,6 +7257,7 @@ mod tests {
                 true,
                 true,
                 crate::CaptureRole::Endpoint,
+                Default::default(),
             )
             .unwrap()
             .unwrap();
@@ -7256,7 +7312,8 @@ mod tests {
                     4,
                     true,
                     true,
-                    crate::CaptureRole::Endpoint
+                    crate::CaptureRole::Endpoint,
+                    Default::default(),
                 )
                 .unwrap()
                 .is_none()
@@ -7312,6 +7369,7 @@ mod tests {
                 true,
                 true,
                 crate::CaptureRole::Endpoint,
+                Default::default(),
             )
             .unwrap()
             .unwrap();
@@ -7391,7 +7449,8 @@ mod tests {
                     4,
                     true,
                     true,
-                    crate::CaptureRole::Endpoint
+                    crate::CaptureRole::Endpoint,
+                    Default::default(),
                 )
                 .unwrap()
                 .is_none()
@@ -7447,6 +7506,7 @@ mod tests {
                 true,
                 true,
                 crate::CaptureRole::Endpoint,
+                Default::default(),
             )
             .unwrap()
             .unwrap();
@@ -7760,6 +7820,7 @@ mod tests {
                 true,
                 true,
                 crate::CaptureRole::Endpoint,
+                Default::default(),
             )
             .unwrap()
             .unwrap();
@@ -10303,6 +10364,7 @@ mod tests {
                 true,
                 true,
                 crate::CaptureRole::Endpoint,
+                Default::default(),
             )
             .unwrap()
             .unwrap();
@@ -10746,6 +10808,7 @@ mod tests {
                     true,
                     true,
                     crate::CaptureRole::Endpoint,
+                    Default::default(),
                 )
                 .unwrap()
                 .is_none()
@@ -10813,6 +10876,7 @@ mod tests {
                     true,
                     true,
                     crate::CaptureRole::Endpoint,
+                    Default::default(),
                 )
                 .unwrap()
                 .is_none()
@@ -10984,6 +11048,7 @@ mod tests {
                     true,
                     false,
                     crate::CaptureRole::Endpoint,
+                    Default::default(),
                 )
                 .unwrap()
                 .is_some()

@@ -1362,6 +1362,7 @@ struct ThreadedCoordinator<E: ThreadedRankEngine> {
     poison: Option<Error>,
     shutdown: Option<Shutdown>,
     timeout: Duration,
+    last_poll: Option<Instant>,
 }
 
 pub(crate) struct ThreadedExecutor(ThreadedCoordinator<GraphExecutor>);
@@ -1435,6 +1436,7 @@ impl ThreadedExecutor {
             poison: None,
             shutdown: None,
             timeout: TIMEOUT,
+            last_poll: None,
         };
         for (index, manifest) in ranks.into_iter().enumerate() {
             let (sender, commands) = mpsc::channel();
@@ -2178,6 +2180,9 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         };
         match coordinated {
             Ok(Some(submitted_fence)) => {
+                if !queued {
+                    self.last_poll = Some(Instant::now());
+                }
                 self.pending.push_back(InFlightFrame {
                     fence: submitted_fence,
                     graph,
@@ -2259,24 +2264,51 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
     }
 
     fn poll_ranks(&mut self) -> Result<Option<FrameCompletion>> {
-        if let Some((frame, elapsed)) = self.pending.iter().find_map(|frame| {
-            let elapsed = frame.dispatched.elapsed();
-            (elapsed > self.timeout).then_some((frame, elapsed))
-        }) {
-            return Err(invalid(protocol::format_completion_deadline_error(
-                frame,
-                self.local.manifest(),
-                elapsed,
-                self.pending.len(),
-            )));
+        const HOST_POLL_STALL_WARN_THRESHOLD: Duration = Duration::from_secs(1);
+        let now = Instant::now();
+        let prev_poll = self.last_poll.replace(now);
+        if !self.pending.is_empty()
+            && let Some(prev) = prev_poll
+        {
+            let gap = now.saturating_duration_since(prev);
+            if gap >= HOST_POLL_STALL_WARN_THRESHOLD {
+                eprintln!(
+                    "warning: tensor-parallel host poll gap of {} ms with {} pending frame(s)",
+                    gap.as_millis(),
+                    self.pending.len(),
+                );
+            }
         }
         if let Some(completion) = self.local.poll()? {
             protocol::record_local_completion(&mut self.pending, completion)?;
         }
         self.drain_peer_replies()?;
         let Some(mut frame) = protocol::pop_completed_front(&mut self.pending) else {
+            if let Some((frame, elapsed)) = self.pending.iter().find_map(|frame| {
+                let elapsed = frame.dispatched.elapsed();
+                (elapsed > self.timeout).then_some((frame, elapsed))
+            }) {
+                return Err(invalid(protocol::format_completion_deadline_error(
+                    frame,
+                    self.local.manifest(),
+                    elapsed,
+                    self.pending.len(),
+                )));
+            }
+            self.last_poll = (!self.pending.is_empty()).then_some(now);
             return Ok(None);
         };
+        self.last_poll = (!self.pending.is_empty()).then_some(now);
+        let rescued_elapsed = frame.dispatched.elapsed();
+        if rescued_elapsed > self.timeout {
+            eprintln!(
+                "warning: tensor-parallel frame rescued past completion deadline (graph_index={}, fence={}, elapsed_ms={}, timeout_ms={})",
+                frame.graph,
+                frame.fence.0,
+                rescued_elapsed.as_millis(),
+                self.timeout.as_millis(),
+            );
+        }
         let mut root = frame.completions[0].take().unwrap();
         for index in 0..self.peers.len() {
             let completion = frame.completions[index + 1].take().unwrap();

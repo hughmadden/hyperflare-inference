@@ -508,6 +508,7 @@ struct ParallelCoordinator<E: ParallelRankEngine> {
     poison: Option<Error>,
     shutdown: Option<Shutdown>,
     timeout: Duration,
+    last_poll: Option<Instant>,
 }
 
 /// Rank zero owns request scheduling; peer processes execute identical graph steps.
@@ -676,6 +677,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             poison: None,
             shutdown: None,
             timeout: TIMEOUT,
+            last_poll: None,
         })
     }
 }
@@ -1163,6 +1165,9 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             self.poison = Some(error.clone());
             return Err(error);
         }
+        if !queued {
+            self.last_poll = Some(Instant::now());
+        }
         self.pending.push_back(Pending {
             fence,
             graph,
@@ -1520,6 +1525,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             self.rollover_collectives()?;
         }
         if self.pending.is_empty() {
+            self.last_poll = None;
             // When only a KV migration is active, `poll_kv_migration()` services peer sockets once
             // per worker tick; avoid duplicating socket reads inside `poll_ranks()`.
             if self.migration.is_none() {
@@ -1527,16 +1533,18 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             }
             return Ok(None);
         }
-        if let Some((frame, elapsed)) = self.pending.iter().find_map(|frame| {
-            let elapsed = frame.dispatched.elapsed();
-            (elapsed > self.timeout).then_some((frame, elapsed))
-        }) {
-            return Err(invalid(protocol::format_completion_deadline_error(
-                frame,
-                self.local.manifest(),
-                elapsed,
-                self.pending.len(),
-            )));
+        const HOST_POLL_STALL_WARN_THRESHOLD: Duration = Duration::from_secs(1);
+        let now = Instant::now();
+        let prev_poll = self.last_poll.replace(now);
+        if let Some(prev) = prev_poll {
+            let gap = now.saturating_duration_since(prev);
+            if gap >= HOST_POLL_STALL_WARN_THRESHOLD {
+                eprintln!(
+                    "warning: tensor-parallel host poll gap of {} ms with {} pending frame(s)",
+                    gap.as_millis(),
+                    self.pending.len(),
+                );
+            }
         }
         if let Some(completion) = self.local.poll()? {
             protocol::record_local_completion(&mut self.pending, completion)?;
@@ -1549,6 +1557,11 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         self.poll_peer_channels()?;
         for frame in &mut self.pending {
             if frame.committed { continue; }
+            if frame.dispatched.elapsed() > self.timeout {
+                // Never commit/launch an uncommitted frame that already exceeded its deadline;
+                // preserve FIFO order so it fails once any completed front frame is harvested.
+                break;
+            }
             if !protocol::ready_to_commit(frame) { break; }
             let uploads = frame.uploads();
             if self.local.validate_submission_step_with_sideband(
@@ -1590,8 +1603,31 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         }
         self.flush_grammar_masks()?;
         let Some(mut frame) = protocol::pop_completed_front(&mut self.pending) else {
+            if let Some((frame, elapsed)) = self.pending.iter().find_map(|frame| {
+                let elapsed = frame.dispatched.elapsed();
+                (elapsed > self.timeout).then_some((frame, elapsed))
+            }) {
+                return Err(invalid(protocol::format_completion_deadline_error(
+                    frame,
+                    self.local.manifest(),
+                    elapsed,
+                    self.pending.len(),
+                )));
+            }
+            self.last_poll = (!self.pending.is_empty()).then_some(now);
             return Ok(None);
         };
+        self.last_poll = (!self.pending.is_empty()).then_some(now);
+        let rescued_elapsed = frame.dispatched.elapsed();
+        if rescued_elapsed > self.timeout {
+            eprintln!(
+                "warning: tensor-parallel frame rescued past completion deadline (graph_index={}, fence={}, elapsed_ms={}, timeout_ms={})",
+                frame.graph,
+                frame.fence.0,
+                rescued_elapsed.as_millis(),
+                self.timeout.as_millis(),
+            );
+        }
         let mut root = frame.completions[0].take().unwrap();
         let descriptor = &self.local.manifest().graphs[root.graph_index];
         let root_digests = protocol::root_output_digests(&root, self.local.manifest())?;
