@@ -1559,7 +1559,12 @@ impl Server {
                     } else {
                         dedicated_admin_listener.as_ref().map(|(addr, _)| *addr)
                     };
-                    let mut main_router = router(state.clone(), &served_names, max_body_bytes);
+                    let mut main_router = router_with_admin_control(
+                        state.clone(),
+                        &served_names,
+                        max_body_bytes,
+                        mount_admin_on_main,
+                    );
                     if mount_admin_on_main {
                         main_router = main_router
                             .merge(overlays::admin_router(state.clone()))
@@ -1589,10 +1594,11 @@ impl Server {
                             managed::admin_only_router(state.clone())
                                 .layer(Extension(AdminListenerEnabled(true)))
                         } else {
-                            router(
+                            router_with_admin_control(
                                 state.clone(),
                                 &admin_served_names,
                                 admin_max_body_bytes,
+                                true,
                             )
                             .route_layer(middleware::from_fn(overlays::require_loopback_peer))
                             .merge(overlays::admin_router(state.clone()))
@@ -1862,9 +1868,31 @@ impl Drop for Server {
     }
 }
 
+/// Admin control routes (`/v1/sleep`, `/v1/wake_up`, `/v1/cache/reset`), mounted exclusively on
+/// `--admin-bind` when separated from the serving port.
+fn admin_control_router(state: Arc<HttpState>) -> Router {
+    Router::new()
+        .route("/v1/sleep", get(sleep_status_handler).post(sleep_handler))
+        .route("/v1/wake_up", post(wake_up_handler))
+        .route("/v1/cache/reset", post(cache_reset_handler))
+        .with_state(state.clone())
+        .route_layer(middleware::from_fn_with_state(state.clone(), admit_control))
+        .route_layer(middleware::from_fn_with_state(state, admin_authorize))
+}
+
 /// Routes generation and model discovery behind API-key authentication; health
 /// and metrics expose no request content and stay unauthenticated.
+#[cfg(test)]
 pub(crate) fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize) -> Router {
+    router_with_admin_control(state, served_names, max_body_bytes, true)
+}
+
+pub(in crate::server) fn router_with_admin_control(
+    state: Arc<HttpState>,
+    served_names: &[String],
+    max_body_bytes: usize,
+    include_admin_control: bool,
+) -> Router {
     if state.qos.is_some() {
         return managed::router(state, served_names, max_body_bytes);
     }
@@ -1935,13 +1963,6 @@ pub(crate) fn router(state: Arc<HttpState>, served_names: &[String], max_body_by
             .merge(tonic::service::Routes::new(grpc::service(state.clone())).into_axum_router());
     }
     let authed = authed.route_layer(middleware::from_fn_with_state(state.clone(), authorize));
-    let admin = Router::new()
-        .route("/v1/sleep", get(sleep_status_handler).post(sleep_handler))
-        .route("/v1/wake_up", post(wake_up_handler))
-        .route("/v1/cache/reset", post(cache_reset_handler))
-        .with_state(state.clone())
-        .route_layer(middleware::from_fn_with_state(state.clone(), admit_control))
-        .route_layer(middleware::from_fn_with_state(state.clone(), admin_authorize));
     let telemetry = Router::new()
         .route("/metrics", get(metrics))
         .route("/v1/worker", get(worker_telemetry))
@@ -1949,12 +1970,12 @@ pub(crate) fn router(state: Arc<HttpState>, served_names: &[String], max_body_by
         .route_layer(middleware::from_fn_with_state(state.clone(), admit_telemetry));
     let public = Router::new()
         .route("/health", get(health))
-        .with_state(state);
-    authed
-        .merge(admin)
-        .merge(telemetry)
-        .merge(public)
-        .layer(DefaultBodyLimit::max(max_body_bytes))
+        .with_state(state.clone());
+    let mut app = authed.merge(telemetry).merge(public);
+    if include_admin_control {
+        app = app.merge(admin_control_router(state));
+    }
+    app.layer(DefaultBodyLimit::max(max_body_bytes))
 }
 
 async fn health(State(state): State<Arc<HttpState>>) -> Response {

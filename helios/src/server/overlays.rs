@@ -14357,4 +14357,201 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// `W4A-P2-03`: Unmanaged servers with separated `--admin-bind` (`mount_admin_on_main = false`)
+    /// must NOT mount `/v1/sleep`, `/v1/wake_up`, or `/v1/cache/reset` on the serving port (`404`),
+    /// while keeping them exclusively on the separated admin router (`401` unauth / `200` with key).
+    /// When `mount_admin_on_main = true` (single loopback listener), main keeps `/v1/sleep` mounted.
+    #[tokio::test]
+    async fn unmanaged_admin_control_routes_follow_separated_admin_bind() {
+        let (config, manifest, frontend) = test_overlay_model_and_manifest(1);
+        let capabilities = Arc::new(
+            crate::model::CoreCapabilities::from_contract(&config.contract, &manifest).unwrap(),
+        );
+        let runtime = Arc::new(
+            super::super::ModelRuntime::start_with_executor(
+                manifest,
+                config.clone(),
+                8,
+                64,
+                frontend.clone(),
+                crate::scheduler::PolicyConfig::default(),
+                crate::scheduler::DiffusionPolicyConfig::default(),
+                |m| {
+                    let cap = m.request_capacity();
+                    Ok(MockOverlayExecutor {
+                        manifest: m,
+                        world_size: 1,
+                        next_fence: 1,
+                        outstanding: VecDeque::new(),
+                        slot_consumed: vec![0; cap],
+                        slot_generated: vec![0; cap],
+                        submitted_frames: Arc::new(AtomicUsize::new(0)),
+                        hold_frame: Arc::new(AtomicBool::new(false)),
+                        upload_log: Arc::new(Mutex::new(Vec::new())),
+                        rank0_store: Arc::new(Mutex::new(HashMap::new())),
+                    })
+                },
+            )
+            .unwrap(),
+        );
+        let aliases = Arc::new(RwLock::new(models::ModelAliases::new(
+            config.clone(),
+            capabilities.clone(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        )));
+        let state = Arc::new(HttpState {
+            first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
+            log_to_stderr: false,
+            runtime: super::super::ServingRuntime::Text {
+                model: runtime.clone(),
+                grammar: None,
+            },
+            capabilities,
+            frontend,
+            images: None,
+            frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            ingress_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            control_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            telemetry_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            websockets: Arc::default(),
+            max_body_bytes: 1024 * 1024,
+            frontend_capacity: 2,
+            ingress_capacity: 8,
+            run: super::super::run_id(),
+            ids: Default::default(),
+            api_key: Some("serving-key".to_owned()),
+            allowed_origins: Vec::new(),
+            admin_api_key: Some(TEST_ADMIN_KEY.to_owned()),
+            allow_unauthenticated_admin: false,
+            owner_header: None,
+            enable_grpc_continuations: false,
+            videos: None,
+            voice_store: None,
+            responses: Arc::new(super::super::responses::ResponseStore::default()),
+            continuations: Arc::new(super::super::continuations::ContinuationStore::default()),
+            served_names: Vec::new(),
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model: config.model_id.clone(),
+            aliases,
+            overlays: OverlayManager::empty(),
+            observatory: super::super::observatory::ObservatoryState::empty(),
+            started: Instant::now(),
+            generated: Mutex::new(VecDeque::new()),
+            accepting: Mutex::new(true),
+            sleep_paused_admission: AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Level2,
+            wake_on_request: false,
+            last_activity_ms: Default::default(),
+            shutdown_tx: tokio::sync::watch::channel(false).0,
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(super::super::http::ChatPrefixCache::default()),
+            traces: Arc::new(super::super::traces::TraceStore::default()),
+            qos: None,
+        });
+
+        let main_sep = super::super::router_with_admin_control(
+            state.clone(),
+            &[],
+            state.max_body_bytes,
+            false,
+        )
+        .layer(axum::Extension(super::super::AdminListenerEnabled(false)));
+        let admin_sep = super::super::router_with_admin_control(
+            state.clone(),
+            &[],
+            state.max_body_bytes,
+            true,
+        )
+        .route_layer(axum::middleware::from_fn(require_loopback_peer))
+        .merge(admin_router(state.clone()))
+        .layer(axum::Extension(super::super::AdminListenerEnabled(true)));
+        let main_loopback = super::super::router_with_admin_control(
+            state.clone(),
+            &[],
+            state.max_body_bytes,
+            true,
+        )
+        .layer(axum::Extension(super::super::AdminListenerEnabled(true)));
+
+        let spawn_router = |app: axum::Router| async move {
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = tcp.local_addr().unwrap();
+            let listener = super::super::listener::HttpListener::new(tcp);
+            let task = tokio::spawn(super::super::listener::serve_http(
+                listener,
+                app,
+                std::future::pending(),
+            ));
+            (addr, task)
+        };
+        let (main_sep_addr, main_sep_task) = spawn_router(main_sep).await;
+        let (admin_sep_addr, admin_sep_task) = spawn_router(admin_sep).await;
+        let (main_lb_addr, main_lb_task) = spawn_router(main_loopback).await;
+
+        let admin_bearer = format!("Bearer {TEST_ADMIN_KEY}");
+        for (method, path, body) in [
+            ("GET", "/v1/sleep", &b""[..]),
+            ("POST", "/v1/sleep", br#"{"level":1}"#),
+            ("POST", "/v1/wake_up", b"{}"),
+            ("POST", "/v1/cache/reset", b"{}"),
+        ] {
+            let bearer = admin_bearer.clone();
+            let (st, _) = tokio::task::spawn_blocking(move || {
+                http_request_raw_with_auth(
+                    main_sep_addr,
+                    method,
+                    path,
+                    Some("application/json"),
+                    Some(&bearer),
+                    body,
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                st, 404,
+                "separated serving port must return 404 for {method} {path}"
+            );
+        }
+
+        // Separated admin listener keeps /v1/sleep mounted behind admin_authorize.
+        let (st, _) = tokio::task::spawn_blocking(move || {
+            http_request_raw_with_auth(admin_sep_addr, "GET", "/v1/sleep", None, None, b"")
+        })
+        .await
+        .unwrap();
+        assert_eq!(st, 401);
+        let (st, body) = tokio::task::spawn_blocking(move || {
+            http_request_raw(admin_sep_addr, "GET", "/v1/sleep", None, b"")
+        })
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "{body}");
+
+        // Non-separated loopback main listener keeps /v1/sleep mounted behind admin_authorize.
+        let (st, _) = tokio::task::spawn_blocking(move || {
+            http_request_raw_with_auth(main_lb_addr, "GET", "/v1/sleep", None, None, b"")
+        })
+        .await
+        .unwrap();
+        assert_eq!(st, 401);
+        let (st, body) = tokio::task::spawn_blocking(move || {
+            http_request_raw(main_lb_addr, "GET", "/v1/sleep", None, b"")
+        })
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "{body}");
+
+        main_sep_task.abort();
+        admin_sep_task.abort();
+        main_lb_task.abort();
+        let _ = runtime.close();
+    }
 }
