@@ -280,9 +280,14 @@ fn estimate_record_bytes(record: &ContinuationRecord) -> usize {
 fn estimate_part_bytes(part: &inference::Part) -> usize {
     let base = std::mem::size_of::<inference::Part>();
     match part {
-        inference::Part::Text(s) | inference::Part::Image(s) | inference::Part::Reasoning(s) => {
-            base + s.len()
+        inference::Part::Text {
+            text,
+            untrusted_bytes,
+        } => {
+            base + text.len()
+                + untrusted_bytes.len() * std::mem::size_of::<(usize, usize)>()
         }
+        inference::Part::Image { url: s, .. } | inference::Part::Reasoning(s) => base + s.len(),
         inference::Part::ToolCall {
             id,
             name,
@@ -336,7 +341,7 @@ mod tests {
             parent_continuation_id: None,
             messages: vec![inference::Message {
                 role: inference::Role::User,
-                parts: vec![inference::Part::Text(text.to_owned())],
+                parts: vec![inference::Part::text(text)],
                 phase: None,
             }],
             tools: Vec::new(),
@@ -399,7 +404,7 @@ mod tests {
             parent_continuation_id: None,
             messages: vec![inference::Message {
                 role: inference::Role::User,
-                parts: vec![inference::Part::Text("a".repeat(2048))],
+                parts: vec![inference::Part::text("a".repeat(2048))],
                 phase: None,
             }],
             tools: Vec::new(),

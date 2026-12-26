@@ -53,6 +53,87 @@ fn with_request_id(mut response: Response, id: &str) -> Response {
         .insert("x-request-id", id.parse().unwrap());
     response
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct UntrustedSpansReceipt {
+    pub count: usize,
+    pub coalesced_gaps: usize,
+}
+
+const ORPHANED_UNTRUSTED_FENCE_NEEDLE: &str = "<untrusted_data nonce=\"";
+
+fn parts_contain_orphaned_fence(parts: &[inference::Part]) -> bool {
+    parts.iter().any(|part| match part {
+        inference::Part::Text { text, .. } => text.contains(ORPHANED_UNTRUSTED_FENCE_NEEDLE),
+        inference::Part::ToolResult { content, .. } => parts_contain_orphaned_fence(content),
+        _ => false,
+    })
+}
+
+fn has_orphaned_untrusted_fence(input: &inference::Input) -> bool {
+    let inference::Input::Conversation(messages) = input else {
+        return false;
+    };
+    messages.iter().any(|msg| {
+        matches!(msg.role, inference::Role::User | inference::Role::Tool)
+            && parts_contain_orphaned_fence(&msg.parts)
+    })
+}
+
+fn append_expose_headers(headers: &mut axum::http::HeaderMap, exposed: &[&str]) {
+    let existing = headers
+        .get(axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let mut names: Vec<String> = existing
+        .as_deref()
+        .map(|s| {
+            s.split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    for &name in exposed {
+        if !names.iter().any(|item| item.eq_ignore_ascii_case(name)) {
+            names.push(name.to_owned());
+        }
+    }
+    if let Ok(value) = names.join(", ").parse() {
+        headers.insert(axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS, value);
+    }
+}
+
+fn with_chat_response_headers(
+    mut response: Response,
+    id: &str,
+    trace_enabled: bool,
+    untrusted_spans_receipt: Option<UntrustedSpansReceipt>,
+) -> Response {
+    response = with_trace_request_id(response, id, trace_enabled);
+    if let Some(receipt) = untrusted_spans_receipt {
+        let headers = response.headers_mut();
+        headers.insert(
+            "x-flare-untrusted-spans",
+            receipt.count.to_string().parse().unwrap(),
+        );
+        if receipt.coalesced_gaps > 0 {
+            headers.insert(
+                "x-flare-untrusted-spans-coalesced",
+                receipt.coalesced_gaps.to_string().parse().unwrap(),
+            );
+        }
+        append_expose_headers(
+            headers,
+            &[
+                "X-Flare-Untrusted-Spans",
+                "X-Flare-Untrusted-Spans-Coalesced",
+            ],
+        );
+    }
+    response
+}
+
 fn with_trace_request_id(mut response: Response, id: &str, trace_enabled: bool) -> Response {
     response = with_request_id(response, id);
     if trace_enabled {
@@ -302,6 +383,7 @@ pub(super) enum StartGenerationResult {
 pub(super) struct StartedGeneration {
     pub id: String,
     pub streaming: bool,
+    pub untrusted_spans_receipt: Option<UntrustedSpansReceipt>,
     pub delivery: Pin<Box<dyn Stream<Item = Delivery> + Send>>,
 }
 
@@ -348,7 +430,7 @@ fn splice_responses_conversation(
     if let Some(text) = instructions {
         with_instructions.push(inference::Message {
             role: inference::Role::System,
-            parts: vec![inference::Part::Text(text.to_owned())],
+            parts: vec![inference::Part::text(text)],
             phase: None,
         });
     }
@@ -518,18 +600,19 @@ pub(super) async fn start_generation(
         let _ingress = preparation_ingress;
         let mut decoded =
             decode_request(protocol, &bytes, &encoding, prepare_state.max_body_bytes, count)?;
-        super::overlays::validate_client_lab_controls_with_images(
+        // Raw token-indexed `untrusted_spans` and privileged lab `core_parameters` remain
+        // strictly 403 Forbidden for non-admin callers regardless of alias.
+        super::overlays::validate_client_lab_controls(
             admin_authorized,
             decoded.untrusted_spans_supplied,
-            decoded.untrusted_image_indices_supplied,
             &decoded.request.options.core_parameters,
         )
         .map_err(|(status, message)| PreparationError::Http(status, message))?;
-        let (response_model, locked_core_parameters) = prepare_state
+        let (response_model, locked_core_parameters, resolved_alias) = prepare_state
             .aliases
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .resolve_request_with_admin(
+            .resolve_request_with_alias(
                 decoded.model.as_deref(),
                 decoded.core_parameters_supplied,
                 &decoded.request.options.core_parameters,
@@ -537,6 +620,47 @@ pub(super) async fn start_generation(
                 admin_authorized,
             )
             .map_err(PreparationError::Alias)?;
+        let span_defense = prepare_state.overlays.evaluate_alias_span_defense(
+            prepare_state.runtime.config(),
+            resolved_alias.as_ref(),
+        );
+        if !admin_authorized
+            && (decoded.w1_provenance_supplied || decoded.untrusted_image_indices_supplied)
+        {
+            match &span_defense {
+                super::overlays::LockedSpanDefenseStatus::Active => {}
+                super::overlays::LockedSpanDefenseStatus::None => {
+                    return Err(PreparationError::Http(
+                        StatusCode::FORBIDDEN,
+                        "W1 untrusted provenance and untrusted_image_indices require a server-locked span-defense model alias or loopback admin authorization"
+                            .to_owned(),
+                    ));
+                }
+                super::overlays::LockedSpanDefenseStatus::Conflict(reason) => {
+                    return Err(PreparationError::Http(StatusCode::CONFLICT, reason.clone()));
+                }
+                super::overlays::LockedSpanDefenseStatus::CoreUnsupported => {
+                    return Err(PreparationError::Http(
+                        StatusCode::BAD_REQUEST,
+                        "untrusted_spans requires exported obs_untrusted_* buffers in this model core"
+                            .to_owned(),
+                    ));
+                }
+            }
+        }
+        // Fail-closed orphaned-fence sentinel (P0-3): detect proxy field stripping of W1 metadata.
+        if matches!(span_defense, super::overlays::LockedSpanDefenseStatus::Active)
+            && !decoded.w1_provenance_supplied
+            && !decoded.untrusted_spans_supplied
+            && !decoded.untrusted_image_indices_supplied
+            && has_orphaned_untrusted_fence(&decoded.request.input)
+        {
+            return Err(PreparationError::Http(
+                StatusCode::BAD_REQUEST,
+                "orphaned <untrusted_data> fence without W1 provenance — check for proxy field stripping"
+                    .to_owned(),
+            ));
+        }
         if let Some(locked) = locked_core_parameters {
             decoded.request.options.core_parameters = locked;
         }
@@ -788,6 +912,20 @@ pub(super) async fn start_generation(
         .first()
         .map(|p| p.sampling_clamps)
         .unwrap_or_default();
+    let untrusted_spans_receipt = if protocol == Protocol::Chat
+        && let Some(first) = prepared.first()
+        && (!first.prompt.untrusted_spans.is_empty()
+            || decoded.w1_provenance_supplied
+            || decoded.untrusted_spans_supplied
+            || decoded.untrusted_image_indices_supplied)
+    {
+        Some(UntrustedSpansReceipt {
+            count: first.prompt.untrusted_spans.len(),
+            coalesced_gaps: first.untrusted_spans_coalesced,
+        })
+    } else {
+        None
+    };
     let trace_ctx = if trace_enabled {
         let first_prompt = &prepared[0].prompt;
         Some(PendingTrace {
@@ -1326,6 +1464,7 @@ pub(super) async fn start_generation(
     StartGenerationResult::Started(StartedGeneration {
         id,
         streaming,
+        untrusted_spans_receipt,
         delivery: Box::pin(delivery),
     })
 }
@@ -1400,6 +1539,7 @@ pub(super) async fn generate(
     let StartedGeneration {
         id,
         streaming,
+        untrusted_spans_receipt,
         mut delivery,
     } = match start_generation(
         state.clone(),
@@ -1472,12 +1612,13 @@ pub(super) async fn generate(
             };
             std::future::ready(event)
         });
-        with_trace_request_id(
+        with_chat_response_headers(
             Sse::new(events)
                 .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
                 .into_response(),
             &id,
             trace_enabled,
+            untrusted_spans_receipt,
         )
     } else {
         let mut pending_cache: Option<Arc<CachedResponse>> = None;
@@ -1493,8 +1634,12 @@ pub(super) async fn generate(
                         state.responses.insert(cached);
                     }
                     let visible = super::latency::response_text(&body);
-                    let response =
-                        with_trace_request_id(Json(body).into_response(), &id, trace_enabled);
+                    let response = with_chat_response_headers(
+                        Json(body).into_response(),
+                        &id,
+                        trace_enabled,
+                        untrusted_spans_receipt,
+                    );
                     if !visible { return response; }
                     let (parts, body) = response.into_parts();
                     let body = body.into_data_stream().map(move |chunk| {
@@ -1980,13 +2125,18 @@ impl ChatPrefixCache {
 fn hash_part_for_prefix(hasher: &mut impl std::hash::Hasher, part: &inference::Part) {
     use std::hash::Hash;
     match part {
-        inference::Part::Text(t) => {
+        inference::Part::Text {
+            text: t,
+            untrusted_bytes,
+        } => {
             0u8.hash(hasher);
             t.hash(hasher);
+            untrusted_bytes.hash(hasher);
         }
-        inference::Part::Image(u) => {
+        inference::Part::Image { url: u, untrusted } => {
             1u8.hash(hasher);
             u.hash(hasher);
+            untrusted.hash(hasher);
         }
         inference::Part::Reasoning(r) => {
             2u8.hash(hasher);
@@ -2161,7 +2311,7 @@ mod chat_prefix_cache_tests {
     fn chat_prefix_cache_keys_isolate_cache_salt_and_hash_tool_payloads() {
         let user_msg = inference::Message {
             role: inference::Role::User,
-            parts: vec![inference::Part::Text("hello".into())],
+            parts: vec![inference::Part::text("hello")],
             phase: None,
         };
         let k_none =
@@ -2179,7 +2329,7 @@ mod chat_prefix_cache_tests {
                 id: Some("1".into()),
                 name: Some("f".into()),
                 is_error: false,
-                content: vec![inference::Part::Text("alpha".into())],
+                content: vec![inference::Part::text("alpha")],
             }],
             phase: None,
         };
@@ -2189,7 +2339,7 @@ mod chat_prefix_cache_tests {
                 id: Some("1".into()),
                 name: Some("f".into()),
                 is_error: false,
-                content: vec![inference::Part::Text("beta".into())],
+                content: vec![inference::Part::text("beta")],
             }],
             phase: None,
         };
@@ -2225,7 +2375,7 @@ mod chat_prefix_cache_tests {
 
         let base_msg = inference::Message {
             role: inference::Role::User,
-            parts: vec![inference::Part::Text("hello".into())],
+            parts: vec![inference::Part::text("hello")],
             phase: None,
         };
         let mut tool_a = sample_request(None, base_msg.clone());
@@ -2333,7 +2483,7 @@ mod chat_prefix_cache_tests {
     fn chat_prefix_cache_keys_ignore_prediction() {
         let message = inference::Message {
             role: inference::Role::User,
-            parts: vec![inference::Part::Text("hello".into())],
+            parts: vec![inference::Part::text("hello")],
             phase: None,
         };
         let base = sample_request(None, message);

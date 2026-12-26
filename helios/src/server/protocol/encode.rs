@@ -258,7 +258,7 @@ impl Encoder {
         let mut parts = Vec::new();
         for block in &self.outputs[0].blocks {
             match block {
-                Block::Text(text) => parts.push(Part::Text(text.clone())),
+                Block::Text(text) => parts.push(Part::text(text.clone())),
                 Block::Reasoning(text) => parts.push(Part::Reasoning(text.clone())),
                 Block::Tool {
                     id,

@@ -210,7 +210,7 @@ pub(super) fn parse_client_core_parameters(
     Ok(parameters)
 }
 
-fn alias_locked_keys(alias: &ModelAlias) -> BTreeSet<String> {
+pub(super) fn alias_locked_keys(alias: &ModelAlias) -> BTreeSet<String> {
     if !alias.locked_keys.is_empty() {
         return alias.locked_keys.clone();
     }
@@ -503,6 +503,10 @@ impl AliasBindings {
         &self.aliases
     }
 
+    pub(super) fn alias_by_name(&self, name: &str) -> Option<&ModelAlias> {
+        self.by_name.get(name).map(|&idx| &self.aliases[idx])
+    }
+
     /// Resolve a generation request's `model` field against configured aliases.
     ///
     /// Without configured static aliases, base-model requests return the default response model
@@ -537,21 +541,39 @@ impl AliasBindings {
         default_response_model: &str,
         admin_authorized: bool,
     ) -> std::result::Result<(String, Option<CoreParameters>), AliasRejection> {
+        self.resolve_request_with_alias(
+            requested_model,
+            client_supplied_core_parameters,
+            client_core_parameters,
+            default_response_model,
+            admin_authorized,
+        )
+        .map(|(model, params, _)| (model, params))
+    }
+
+    pub(super) fn resolve_request_with_alias(
+        &self,
+        requested_model: Option<&str>,
+        client_supplied_core_parameters: bool,
+        client_core_parameters: &CoreParameters,
+        default_response_model: &str,
+        admin_authorized: bool,
+    ) -> std::result::Result<(String, Option<CoreParameters>, Option<ModelAlias>), AliasRejection> {
         if self.aliases.is_empty() && !self.strict_aliases && self.retired_aliases.is_empty() {
-            return Ok((default_response_model.to_owned(), None));
+            return Ok((default_response_model.to_owned(), None, None));
         }
         let requested = requested_model.filter(|m| !m.is_empty());
         let Some(model) = requested else {
             if self.strict_aliases {
                 return Err(AliasRejection::MissingModel);
             }
-            return Ok((default_response_model.to_owned(), None));
+            return Ok((default_response_model.to_owned(), None, None));
         };
         let Some(&idx) = self.by_name.get(model) else {
             if self.strict_aliases || self.retired_aliases.contains(model) {
                 return Err(AliasRejection::UnknownModel(model.to_owned()));
             }
-            return Ok((default_response_model.to_owned(), None));
+            return Ok((default_response_model.to_owned(), None, None));
         };
         let alias = &self.aliases[idx];
         if alias.allowed_core_parameters.is_empty() {
@@ -582,9 +604,13 @@ impl AliasBindings {
                     }
                     resolved.insert(key.clone(), canonical);
                 }
-                return Ok((alias.name.clone(), Some(resolved)));
+                return Ok((alias.name.clone(), Some(resolved), Some(alias.clone())));
             }
-            return Ok((alias.name.clone(), Some(alias.core_parameters.clone())));
+            return Ok((
+                alias.name.clone(),
+                Some(alias.core_parameters.clone()),
+                Some(alias.clone()),
+            ));
         }
         let mut resolved = alias.core_parameters.clone();
         if client_supplied_core_parameters {
@@ -623,7 +649,7 @@ impl AliasBindings {
                 resolved.insert(key.clone(), canonical);
             }
         }
-        Ok((alias.name.clone(), Some(resolved)))
+        Ok((alias.name.clone(), Some(resolved), Some(alias.clone())))
     }
 }
 
@@ -643,6 +669,7 @@ pub(super) struct ModelAliases {
     bindings: AliasBindings,
     catalog: Arc<ModelCatalog>,
     tokenizer_names: Arc<[String]>,
+    overlays: Option<Arc<super::overlays::OverlayManager>>,
 }
 
 impl ModelAliases {
@@ -667,9 +694,49 @@ impl ModelAliases {
                 by_name: HashMap::new(),
             }),
             tokenizer_names: Arc::from(Vec::<String>::new()),
+            overlays: None,
         };
         state.rebuild();
         state
+    }
+
+    pub(super) fn attach_overlays(&mut self, overlays: Arc<super::overlays::OverlayManager>) {
+        self.overlays = Some(overlays);
+    }
+
+    fn enrich_card_with_live_overlays(&self, card: &Value) -> Value {
+        let mut card = card.clone();
+        if let Some(overlays) = &self.overlays {
+            let alias = card
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| self.bindings.alias_by_name(id));
+            let supports = matches!(
+                overlays.evaluate_alias_span_defense(&self.model, alias),
+                super::overlays::LockedSpanDefenseStatus::Active
+            );
+            let max_spans = overlays.max_untrusted_spans();
+            if let Some(flare) = card.get_mut("flare").and_then(Value::as_object_mut)
+                && flare.contains_key("supports_untrusted_spans")
+            {
+                flare.insert("supports_untrusted_spans".into(), json!(supports));
+                flare.insert("max_untrusted_spans".into(), json!(max_spans));
+            }
+        }
+        card
+    }
+
+    pub(super) fn live_cards(&self) -> Vec<Value> {
+        self.catalog
+            .entries
+            .iter()
+            .map(|entry| self.enrich_card_with_live_overlays(&entry.card))
+            .collect()
+    }
+
+    pub(super) fn live_card(&self, model: &str) -> Option<Value> {
+        let &idx = self.catalog.by_name.get(model)?;
+        Some(self.enrich_card_with_live_overlays(&self.catalog.entries[idx].card))
     }
 
     #[cfg(test)]
@@ -769,6 +836,23 @@ impl ModelAliases {
         admin_authorized: bool,
     ) -> std::result::Result<(String, Option<CoreParameters>), AliasRejection> {
         self.bindings.resolve_request_with_admin(
+            requested_model,
+            client_supplied_core_parameters,
+            client_core_parameters,
+            default_response_model,
+            admin_authorized,
+        )
+    }
+
+    pub(super) fn resolve_request_with_alias(
+        &self,
+        requested_model: Option<&str>,
+        client_supplied_core_parameters: bool,
+        client_core_parameters: &CoreParameters,
+        default_response_model: &str,
+        admin_authorized: bool,
+    ) -> std::result::Result<(String, Option<CoreParameters>, Option<ModelAlias>), AliasRejection> {
+        self.bindings.resolve_request_with_alias(
             requested_model,
             client_supplied_core_parameters,
             client_core_parameters,
@@ -1108,6 +1192,11 @@ impl ModelCatalog {
                 json!(thinking_token_budget),
             );
             flare.insert("sampling_ranges".into(), json!(model.sampling_ranges));
+            flare.insert("supports_untrusted_spans".into(), json!(false));
+            flare.insert(
+                "max_untrusted_spans".into(),
+                json!(super::overlays::MAX_UNTRUSTED_SPANS),
+            );
         }
         if accepts_image || produces_text {
             flare.insert(
@@ -1536,6 +1625,7 @@ async fn ollama_show_dynamic(
     ollama_show_from(&catalog, request)
 }
 
+#[cfg(test)]
 fn list_from(catalog: &ModelCatalog) -> Json<Value> {
     let data: Vec<&Value> = catalog.entries.iter().map(|e| &e.card).collect();
     Json(json!({"object": "list", "data": data}))
@@ -1547,8 +1637,11 @@ async fn list_static(State(catalog): State<Arc<ModelCatalog>>) -> Json<Value> {
 }
 
 async fn list_dynamic(State(aliases): State<Arc<RwLock<ModelAliases>>>) -> Json<Value> {
-    let catalog = aliases.read().unwrap_or_else(|e| e.into_inner()).catalog();
-    list_from(&catalog)
+    let data = aliases
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .live_cards();
+    Json(json!({"object": "list", "data": data}))
 }
 
 fn model_info_from(catalog: &ModelCatalog) -> Json<Value> {
@@ -1575,6 +1668,7 @@ pub(super) fn model_not_found_body(model: &str) -> Value {
     }})
 }
 
+#[cfg(test)]
 fn retrieve_from(catalog: &ModelCatalog, model: String) -> Response {
     if let Some(&idx) = catalog.by_name.get(&model) {
         Json(catalog.entries[idx].card.clone()).into_response()
@@ -1595,8 +1689,14 @@ async fn retrieve_dynamic(
     State(aliases): State<Arc<RwLock<ModelAliases>>>,
     Path(model): Path<String>,
 ) -> Response {
-    let catalog = aliases.read().unwrap_or_else(|e| e.into_inner()).catalog();
-    retrieve_from(&catalog, model)
+    let card = aliases
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .live_card(&model);
+    match card {
+        Some(card) => Json(card).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(model_not_found_body(&model))).into_response(),
+    }
 }
 
 #[cfg(test)]

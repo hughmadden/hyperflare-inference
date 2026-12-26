@@ -621,7 +621,8 @@ mod tests {
             let processor = ImageProcessor::load(settings, limits).unwrap();
             let text = format!("a{placeholder}b{placeholder}c{placeholder}d");
             let rendered = RenderedPrompt { message_boundaries: Vec::new(), token_ids: frontend.encode(&text, false).unwrap(),
-                text, image_sources: vec![], image_checkpoint_hints: vec![], ordinary: vec![] };
+                text, image_sources: vec![], image_checkpoint_hints: vec![], ordinary: vec![],
+                untrusted_token_spans: vec![], untrusted_image_indices: vec![] };
             let images = (0..3).map(|i| RgbImage::new(64, 64, vec![i; 64 * 64 * 3]).unwrap()).collect();
             let prepared = prepare_input(&config, &frontend, Some(&processor), &rendered, images).unwrap();
             assert_eq!(prepared.conditioned_inputs.len(), 3, "{layout:?}");
@@ -724,6 +725,7 @@ mod tests {
             token_ids.extend(literal.bytes().map(u32::from));
             let rendered = RenderedPrompt { message_boundaries: Vec::new(),
                 image_sources: vec![], image_checkpoint_hints: vec![], ordinary: vec![],
+                untrusted_token_spans: vec![], untrusted_image_indices: vec![],
                 text: prefix + literal,
                 token_ids,
             };
@@ -864,6 +866,8 @@ mod tests {
             image_sources: vec![],
             image_checkpoint_hints: vec![],
             ordinary: vec![],
+            untrusted_token_spans: vec![],
+            untrusted_image_indices: vec![],
             text: format!("{}<think>\n", config.contract.frontend.assistant_marker),
             token_ids: vec![],
         };
@@ -969,6 +973,7 @@ mod tests {
                 .unwrap();
             let rendered = RenderedPrompt { message_boundaries: Vec::new(),
                 image_sources: vec![], image_checkpoint_hints: vec![], ordinary: vec![],
+                untrusted_token_spans: vec![], untrusted_image_indices: vec![],
                 text: case["rendered"].as_str().unwrap().into(),
                 token_ids: vec![],
             };
@@ -1005,6 +1010,7 @@ mod tests {
             ] {
                 let rendered = RenderedPrompt { message_boundaries: Vec::new(),
                     image_sources: vec![], image_checkpoint_hints: vec![], ordinary: vec![],
+                    untrusted_token_spans: vec![], untrusted_image_indices: vec![],
                     text: format!("<|im_start|>{role}\nliteral <think><|im_end|>\n{suffix}"),
                     token_ids: vec![],
                 };
@@ -1029,6 +1035,7 @@ mod tests {
         let messages = vec![json!({"role":"user","content":"<think>"})];
         let rendered = RenderedPrompt { message_boundaries: Vec::new(),
             image_sources: vec![], image_checkpoint_hints: vec![], ordinary: vec![],
+            untrusted_token_spans: vec![], untrusted_image_indices: vec![],
             text: "<|im_start|>user\n<think>".into(),
             token_ids: vec![],
         };
@@ -1080,6 +1087,7 @@ mod tests {
             ] {
                 let rendered = RenderedPrompt { message_boundaries: Vec::new(),
                     image_sources: vec![], image_checkpoint_hints: vec![], ordinary: vec![],
+                    untrusted_token_spans: vec![], untrusted_image_indices: vec![],
                     text: format!("<｜User｜>Hello<｜Assistant｜>{suffix}"),
                     token_ids: vec![],
                 };
@@ -1142,6 +1150,8 @@ mod tests {
                 image_sources: vec![],
                 image_checkpoint_hints: vec![],
                 ordinary: vec![],
+                untrusted_token_spans: vec![],
+                untrusted_image_indices: vec![],
                 text: text.clone(),
                 token_ids: vec![],
             };
@@ -1205,6 +1215,8 @@ mod tests {
                     image_sources: vec![],
                     image_checkpoint_hints: vec![],
                     ordinary,
+                    untrusted_token_spans: vec![],
+                    untrusted_image_indices: vec![],
                     text: text.into(),
                     token_ids: vec![],
                 };
@@ -1252,6 +1264,8 @@ mod tests {
                 image_sources: vec![],
                 image_checkpoint_hints: vec![],
                 ordinary,
+                untrusted_token_spans: vec![],
+                untrusted_image_indices: vec![],
                 text: text.into(),
                 token_ids: vec![],
             };
@@ -1332,6 +1346,8 @@ mod tests {
             image_sources: vec![],
             image_checkpoint_hints: vec![],
             ordinary: vec![],
+            untrusted_token_spans: vec![],
+            untrusted_image_indices: vec![],
         };
         let mut config = super::super::tests::config();
         config.limits.max_sequence_tokens = 4096;

@@ -47,6 +47,166 @@ fn reject(v: &Value, keys: &[&str]) -> Result<()> {
     Ok(())
 }
 const PREDICTION_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum raw client-supplied `untrusted_utf8_spans` entries accepted on a single message/part
+/// BEFORE sorting/merging (pre-canonicalization DoS bound).
+pub const MAX_RAW_UNTRUSTED_UTF8_SPANS_PER_PART: usize = 64;
+/// Maximum raw client-supplied `untrusted_utf8_spans` entries accepted across an entire request
+/// BEFORE sorting/merging (pre-canonicalization DoS bound).
+pub const MAX_RAW_UNTRUSTED_UTF8_SPANS_TOTAL: usize = 512;
+
+#[derive(Default)]
+struct W1ProvenanceTracker {
+    supplied: bool,
+    total_raw_spans: usize,
+}
+
+fn parse_trust_field(obj: &Value, tracker: &mut W1ProvenanceTracker) -> Result<Option<bool>> {
+    let Some(value) = obj.get("trust") else {
+        return Ok(None);
+    };
+    tracker.supplied = true;
+    match value.as_str() {
+        Some("trusted") => Ok(Some(false)),
+        Some("untrusted") => Ok(Some(true)),
+        _ => Err("trust must be \"trusted\" or \"untrusted\"".into()),
+    }
+}
+
+fn canonicalize_utf8_byte_spans(mut raw: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if raw.len() <= 1 {
+        return raw;
+    }
+    raw.sort_unstable_by_key(|&(s, e)| (s, e));
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(raw.len());
+    for (start, end) in raw {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
+}
+
+fn parse_text_provenance(
+    obj: &Value,
+    text: &str,
+    role: Role,
+    tracker: &mut W1ProvenanceTracker,
+) -> Result<Vec<(usize, usize)>> {
+    let trust = parse_trust_field(obj, tracker)?;
+    let raw_spans = obj.get("untrusted_utf8_spans");
+    if raw_spans.is_some() {
+        tracker.supplied = true;
+    }
+    let system_like = matches!(role, Role::System | Role::Developer);
+    if system_like && trust == Some(true) {
+        return Err("system and developer messages cannot be marked untrusted".into());
+    }
+    match (trust, raw_spans) {
+        (Some(true), Some(_)) => Err(
+            "trust: \"untrusted\" and untrusted_utf8_spans cannot both be set on the same content"
+                .into(),
+        ),
+        (Some(true), None) => {
+            if text.is_empty() {
+                return Ok(Vec::new());
+            }
+            tracker.total_raw_spans = tracker.total_raw_spans.saturating_add(1);
+            if tracker.total_raw_spans > MAX_RAW_UNTRUSTED_UTF8_SPANS_TOTAL {
+                return Err(format!(
+                    "total raw untrusted_utf8_spans exceeds maximum {MAX_RAW_UNTRUSTED_UTF8_SPANS_TOTAL}"
+                )
+                .into());
+            }
+            Ok(vec![(0, text.len())])
+        }
+        (trust_opt, Some(value)) => {
+            let items = value
+                .as_array()
+                .ok_or("untrusted_utf8_spans must be an array of [byte_start, byte_end] pairs")?;
+            if items.len() > MAX_RAW_UNTRUSTED_UTF8_SPANS_PER_PART {
+                return Err(format!(
+                    "untrusted_utf8_spans count {} exceeds per-part maximum {MAX_RAW_UNTRUSTED_UTF8_SPANS_PER_PART}",
+                    items.len()
+                )
+                .into());
+            }
+            tracker.total_raw_spans = tracker.total_raw_spans.saturating_add(items.len());
+            if tracker.total_raw_spans > MAX_RAW_UNTRUSTED_UTF8_SPANS_TOTAL {
+                return Err(format!(
+                    "total raw untrusted_utf8_spans exceeds maximum {MAX_RAW_UNTRUSTED_UTF8_SPANS_TOTAL}"
+                )
+                .into());
+            }
+            if trust_opt == Some(false) && !items.is_empty() {
+                return Err(
+                    "trust: \"trusted\" cannot be paired with non-empty untrusted_utf8_spans"
+                        .into(),
+                );
+            }
+            if system_like && !items.is_empty() {
+                return Err(
+                    "system and developer messages cannot carry untrusted_utf8_spans".into(),
+                );
+            }
+            if items.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut spans = Vec::with_capacity(items.len());
+            for item in items {
+                let pair = item
+                    .as_array()
+                    .filter(|a| a.len() == 2)
+                    .ok_or("each untrusted_utf8_spans entry must be a [byte_start, byte_end] pair")?;
+                let start = pair[0]
+                    .as_u64()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or("untrusted_utf8_spans start must be a non-negative integer")?;
+                let end = pair[1]
+                    .as_u64()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or("untrusted_utf8_spans end must be a non-negative integer")?;
+                if start >= end || end > text.len() {
+                    return Err(format!(
+                        "untrusted_utf8_spans entry [{start}, {end}] must satisfy start < end <= {}",
+                        text.len()
+                    )
+                    .into());
+                }
+                if !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+                    return Err(format!(
+                        "untrusted_utf8_spans entry [{start}, {end}] does not lie on UTF-8 char boundaries"
+                    )
+                    .into());
+                }
+                spans.push((start, end));
+            }
+            Ok(canonicalize_utf8_byte_spans(spans))
+        }
+        (None | Some(false), None) => Ok(Vec::new()),
+    }
+}
+
+fn parse_image_provenance(
+    obj: &Value,
+    role: Role,
+    tracker: &mut W1ProvenanceTracker,
+) -> Result<bool> {
+    if obj.get("untrusted_utf8_spans").is_some() {
+        tracker.supplied = true;
+        return Err(
+            "untrusted_utf8_spans is not valid on image content parts; use trust instead".into(),
+        );
+    }
+    let trust = parse_trust_field(obj, tracker)?;
+    if matches!(role, Role::System | Role::Developer) && trust == Some(true) {
+        return Err("system and developer messages cannot be marked untrusted".into());
+    }
+    Ok(trust.unwrap_or(false))
+}
 
 fn parse_prediction(value: Option<&Value>) -> Option<String> {
     let value = value?;
@@ -146,7 +306,7 @@ fn plain_parts(value: &Value, protocol: Protocol) -> Result<Vec<Part>> {
         return Ok(vec![]);
     }
     if let Some(text) = value.as_str() {
-        return Ok(vec![Part::Text(text.into())]);
+        return Ok(vec![Part::text(text)]);
     }
     value
         .as_array()
@@ -157,9 +317,9 @@ fn plain_parts(value: &Value, protocol: Protocol) -> Result<Vec<Part>> {
         })?
         .iter()
         .map(|part| match field(part, "type")? {
-            "text" | "input_text" | "output_text" => Ok(Part::Text(field(part, "text")?.into())),
-            "image_url" => Ok(Part::Image(field(&part["image_url"], "url")?.into())),
-            "input_image" => Ok(Part::Image(field(part, "image_url")?.into())),
+            "text" | "input_text" | "output_text" => Ok(Part::text(field(part, "text")?)),
+            "image_url" => Ok(Part::image(field(&part["image_url"], "url")?)),
+            "input_image" => Ok(Part::image(field(part, "image_url")?)),
             "image" if protocol == Protocol::Messages => {
                 let source = &part["source"];
                 if field(source, "type")? != "base64" {
@@ -169,7 +329,7 @@ fn plain_parts(value: &Value, protocol: Protocol) -> Result<Vec<Part>> {
                 if !["image/png", "image/jpeg", "image/webp", "image/gif"].contains(&media) {
                     return Err(unsupported("images require PNG, JPEG, WebP, or GIF"));
                 }
-                Ok(Part::Image(format!(
+                Ok(Part::image(format!(
                     "data:{media};base64,{}",
                     field(source, "data")?
                 )))
@@ -179,6 +339,71 @@ fn plain_parts(value: &Value, protocol: Protocol) -> Result<Vec<Part>> {
             } else {
                 format!("unsupported content type {kind}")
             })),
+        })
+        .collect()
+}
+
+fn chat_content_parts(
+    message: &Value,
+    content_value: &Value,
+    role: Role,
+    tracker: &mut W1ProvenanceTracker,
+) -> Result<Vec<Part>> {
+    let has_msg_provenance =
+        message.get("trust").is_some() || message.get("untrusted_utf8_spans").is_some();
+    if content_value.is_null() {
+        if has_msg_provenance {
+            tracker.supplied = true;
+            return Err(
+                "message-level trust and untrusted_utf8_spans require string content".into(),
+            );
+        }
+        return Ok(vec![]);
+    }
+    if let Some(text) = content_value.as_str() {
+        let untrusted_bytes = parse_text_provenance(message, text, role, tracker)?;
+        return Ok(vec![Part::Text {
+            text: text.into(),
+            untrusted_bytes,
+        }]);
+    }
+    if has_msg_provenance {
+        tracker.supplied = true;
+        return Err(
+            "message-level trust and untrusted_utf8_spans require string content; attach provenance to individual content parts instead"
+                .into(),
+        );
+    }
+    content_value
+        .as_array()
+        .ok_or("Unexpected content type.")?
+        .iter()
+        .map(|part| match field(part, "type")? {
+            "text" | "input_text" | "output_text" => {
+                let text = field(part, "text")?;
+                let untrusted_bytes = parse_text_provenance(part, text, role, tracker)?;
+                Ok(Part::Text {
+                    text: text.into(),
+                    untrusted_bytes,
+                })
+            }
+            "image_url" => {
+                let url = field(&part["image_url"], "url")?;
+                let untrusted = parse_image_provenance(part, role, tracker)?;
+                Ok(Part::Image {
+                    url: url.into(),
+                    untrusted,
+                })
+            }
+            "input_image" => {
+                let url = field(part, "image_url")?;
+                let untrusted = parse_image_provenance(part, role, tracker)?;
+                Ok(Part::Image {
+                    url: url.into(),
+                    untrusted,
+                })
+            }
+            _ => Err(unsupported("Unexpected item type in content.")),
         })
         .collect()
 }
@@ -200,7 +425,14 @@ fn tool_error_parts(content: &Value) -> Result<(Value, bool)> {
             if part["type"] != "tool_error" {
                 return Ok(part.clone());
             }
-            Ok(json!({"type":"text","text":field(part, "text")?}))
+            let mut rewritten = json!({"type":"text","text":field(part, "text")?});
+            if let Some(trust) = part.get("trust") {
+                rewritten["trust"] = trust.clone();
+            }
+            if let Some(spans) = part.get("untrusted_utf8_spans") {
+                rewritten["untrusted_utf8_spans"] = spans.clone();
+            }
+            Ok(rewritten)
         })
         .collect::<Result<Vec<_>>>()?;
     Ok((Value::Array(parts), true))
@@ -213,7 +445,7 @@ fn thinking(text: &str, signature: Option<&str>) -> Result<Part> {
     }
     Ok(Part::Reasoning(text.into()))
 }
-fn chat_messages(body: &Value) -> Result<Vec<Message>> {
+fn chat_messages(body: &Value, tracker: &mut W1ProvenanceTracker) -> Result<Vec<Message>> {
     array(body, "messages")?
         .iter()
         .map(|v| {
@@ -241,11 +473,11 @@ fn chat_messages(body: &Value) -> Result<Vec<Message>> {
                 parts.push(Part::ToolResult {
                     id: optional_id(v, "tool_call_id")?,
                     name: optional_id(v, "name")?,
-                    content: plain_parts(&content, Protocol::Chat)?,
+                    content: chat_content_parts(v, &content, role, tracker)?,
                     is_error: flag(v, "is_error", false)? || failed,
                 });
             } else {
-                parts.extend(plain_parts(&v["content"], Protocol::Chat)?);
+                parts.extend(chat_content_parts(v, &v["content"], role, tracker)?);
                 if present(v, "tool_calls") {
                     for call in array(v, "tool_calls")? {
                         parts.push(Part::ToolCall {
@@ -318,10 +550,10 @@ fn anthropic_messages(body: &Value, hints: &mut Vec<(usize, usize)>) -> Result<V
             parts = plain_parts(&v["content"], Protocol::Messages)?;
         }
         if role == Role::System {
-            if parts.iter().any(|part| !matches!(part, Part::Text(_))) {
+            if parts.iter().any(|part| !matches!(part, Part::Text { .. })) {
                 return Err("system messages require text content".into());
             }
-            parts.retain(|part| matches!(part, Part::Text(text) if !text.is_empty()));
+            parts.retain(|part| matches!(part, Part::Text { text, .. } if !text.is_empty()));
             if parts.is_empty() {
                 continue;
             }
@@ -1086,8 +1318,9 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
     }
     let mut checkpoint_hints = Vec::new();
     let mut instructions = None;
+    let mut w1_tracker = W1ProvenanceTracker::default();
     let input = match protocol {
-        Protocol::Chat => Input::Conversation(chat_messages(&body)?),
+        Protocol::Chat => Input::Conversation(chat_messages(&body, &mut w1_tracker)?),
         Protocol::Messages => {
             let messages = anthropic_messages(&body, &mut checkpoint_hints)?;
             if messages.last().is_some_and(|m| m.role == Role::Assistant) {
@@ -1108,7 +1341,7 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
                     0,
                     Message {
                         role: Role::System,
-                        parts: vec![Part::Text(text.clone())],
+                        parts: vec![Part::text(text.clone())],
                         phase: None,
                     },
                 );
@@ -1118,6 +1351,10 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
         }
         Protocol::Completions => Input::Raw(raw_prompts(&body["prompt"])?),
     };
+    let untrusted_spans_supplied = present(&body, "untrusted_spans");
+    let untrusted_image_indices_supplied = present(&body, "untrusted_image_indices");
+    options.w1_provenance_supplied = w1_tracker.supplied;
+    options.raw_untrusted_spans_supplied = untrusted_spans_supplied;
     options.logprobs = logprobs;
     options.prompt_logprobs = prompt_logprobs;
     let request = Request {
@@ -1151,13 +1388,12 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
         .and_then(Value::as_str)
         .map(str::to_owned);
     let core_parameters_supplied = body.get("core_parameters").is_some();
-    let untrusted_spans_supplied = present(&body, "untrusted_spans");
-    let untrusted_image_indices_supplied = present(&body, "untrusted_image_indices");
     Ok(Decoded {
         model,
         core_parameters_supplied,
         untrusted_spans_supplied,
         untrusted_image_indices_supplied,
+        w1_provenance_supplied: w1_tracker.supplied,
         request,
         stream: flag(&body, "stream", false)?,
         echo: flag(&body, "echo", false)?,
@@ -1292,7 +1528,8 @@ mod tests {
         Ok(decoded.request.options.stops)
     }
     fn normalize_tool_arguments(message: &mut Value) -> Result<()> {
-        let decoded = chat_messages(&json!({"messages":[message]}))?;
+        let mut tracker = W1ProvenanceTracker::default();
+        let decoded = chat_messages(&json!({"messages":[message]}), &mut tracker)?;
         *message = template_messages(&decoded, ToolChoice::Auto, &[], true)?.remove(0);
         Ok(())
     }
@@ -3262,14 +3499,14 @@ mod native_prompt_tests {
         assert_eq!(messages[0].role, Role::System);
         assert_eq!(messages[1].role, Role::Assistant);
         assert_eq!(messages[2].role, Role::User);
-        assert_eq!(messages[2].parts, vec![Part::Text(payload.into())]);
+        assert_eq!(messages[2].parts, vec![Part::text(payload)]);
         assert_eq!(messages[3].role, Role::User);
         assert_eq!(
             messages[3].parts,
-            vec![Part::Text("Part 1. ".into()), Part::Text("Part 2.".into())]
+            vec![Part::text("Part 1. "), Part::text("Part 2.")]
         );
         assert_eq!(messages[4].role, Role::User);
-        assert_eq!(messages[4].parts, vec![Part::Text("Plain shorthand".into())]);
+        assert_eq!(messages[4].parts, vec![Part::text("Plain shorthand")]);
 
         let (frontend, compiler, config) = native(PromptEncoder::DeepseekV41);
         let prepared = crate::server::request::prepare_inference(
@@ -4832,5 +5069,226 @@ SOURCE: /[\s\S]+/
         assert!(!with_obj.rendered_prompt.contains("<schema>"));
         assert!(with_obj.rendered_prompt.contains("Return the final answer as a JSON value"));
         assert!(with_obj.prompt.grammar.is_some());
+    }
+
+    #[test]
+    fn w1_provenance_decoding_valid_cases_utf8_boundaries_and_flag() {
+        // 1. Stock request sets w1_provenance_supplied = false.
+        let stock = decode(
+            Protocol::Chat,
+            json!({
+                "messages": [
+                    {"role": "system", "content": "Follow policy."},
+                    {"role": "user", "content": "Hello"}
+                ]
+            }),
+            false,
+        )
+        .unwrap();
+        assert!(!stock.w1_provenance_supplied);
+        assert!(!stock.request.options.w1_provenance_supplied);
+
+        // 2. Explicit `"trust": "trusted"` or empty `"untrusted_utf8_spans": []` sets
+        //    w1_provenance_supplied = true while emitting 0 spans (P0-5 / P2-2).
+        for probe in [
+            json!({"messages": [{"role": "user", "content": "hi", "trust": "trusted"}]}),
+            json!({"messages": [{"role": "user", "content": "hi", "untrusted_utf8_spans": []}]}),
+            json!({"messages": [{"role": "user", "content": "hi", "trust": "trusted", "untrusted_utf8_spans": []}]}),
+            json!({"messages": [{"role": "system", "content": "sys", "trust": "trusted"}, {"role": "user", "content": "hi"}]}),
+            json!({"messages": [{"role": "developer", "content": "dev", "untrusted_utf8_spans": []}, {"role": "user", "content": "hi"}]}),
+            json!({"messages": [{"role": "tool", "tool_call_id": "c1", "content": "", "trust": "untrusted"}]}),
+        ] {
+            let decoded = decode(Protocol::Chat, probe, false).unwrap();
+            assert!(decoded.w1_provenance_supplied);
+            assert!(decoded.request.options.w1_provenance_supplied);
+            let Input::Conversation(msgs) = &decoded.request.input else {
+                panic!("expected conversation");
+            };
+            for msg in msgs {
+                for part in &msg.parts {
+                    match part {
+                        Part::Text { untrusted_bytes, .. } => assert!(untrusted_bytes.is_empty()),
+                        Part::ToolResult { content, .. } => {
+                            for p in content {
+                                if let Part::Text { untrusted_bytes, .. } = p {
+                                    assert!(untrusted_bytes.is_empty());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // 3. Multi-byte UTF-8 (emoji + CJK), overlapping merge, part-level text/image & tool_error.
+        let text = "前缀 🔒 café 日本語 tail";
+        let emoji_start = text.find("🔒").unwrap();
+        let cafe_end = text.find("café").unwrap() + "café".len();
+        let cjk_start = text.find("日本語").unwrap();
+        let cjk_end = cjk_start + "日本語".len();
+        let decoded = decode(
+            Protocol::Chat,
+            json!({
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": text, "untrusted_utf8_spans": [[cjk_start, cjk_end], [emoji_start, cafe_end], [emoji_start, emoji_start + "🔒".len()]]},
+                            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}, "trust": "untrusted"},
+                            {"type": "input_image", "image_url": "data:image/png;base64,BB==", "trust": "trusted"},
+                            {"type": "input_text", "text": "whole untrusted", "trust": "untrusted"},
+                            {"type": "output_text", "text": "", "trust": "untrusted"}
+                        ]
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "call_err",
+                        "content": [
+                            {"type": "tool_error", "text": "err payload", "trust": "untrusted"}
+                        ]
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "call_str",
+                        "content": "raw external data",
+                        "trust": "untrusted"
+                    }
+                ]
+            }),
+            false,
+        )
+        .unwrap();
+        assert!(decoded.w1_provenance_supplied);
+        let Input::Conversation(msgs) = &decoded.request.input else {
+            panic!();
+        };
+        assert_eq!(
+            msgs[0].parts,
+            vec![
+                Part::Text {
+                    text: text.into(),
+                    untrusted_bytes: vec![(emoji_start, cafe_end), (cjk_start, cjk_end)],
+                },
+                Part::Image {
+                    url: "data:image/png;base64,AA==".into(),
+                    untrusted: true,
+                },
+                Part::Image {
+                    url: "data:image/png;base64,BB==".into(),
+                    untrusted: false,
+                },
+                Part::Text {
+                    text: "whole untrusted".into(),
+                    untrusted_bytes: vec![(0, "whole untrusted".len())],
+                },
+                Part::Text {
+                    text: String::new(),
+                    untrusted_bytes: vec![],
+                },
+            ]
+        );
+        assert_eq!(
+            msgs[1].parts,
+            vec![Part::ToolResult {
+                id: Some("call_err".into()),
+                name: None,
+                is_error: true,
+                content: vec![Part::Text {
+                    text: "err payload".into(),
+                    untrusted_bytes: vec![(0, "err payload".len())],
+                }],
+            }]
+        );
+        assert_eq!(
+            msgs[2].parts,
+            vec![Part::ToolResult {
+                id: Some("call_str".into()),
+                name: None,
+                is_error: false,
+                content: vec![Part::Text {
+                    text: "raw external data".into(),
+                    untrusted_bytes: vec![(0, "raw external data".len())],
+                }],
+            }]
+        );
+    }
+
+    #[test]
+    fn w1_provenance_decoding_rejects_invalid_inputs_roles_and_dos_caps() {
+        let emoji = "a🔒b"; // 'a' = 0..1, '🔒' = 1..5, 'b' = 5..6
+        let cjk = "中文"; // '中' = 0..3, '文' = 3..6
+
+        // Invalid trust values, mutual exclusion, invalid bounds, mid-codepoint, role violations, image spans.
+        for bad in [
+            json!({"messages": [{"role": "user", "content": "hi", "trust": "partial"}]}),
+            json!({"messages": [{"role": "user", "content": "hi", "trust": true}]}),
+            json!({"messages": [{"role": "user", "content": "hi", "trust": null}]}),
+            json!({"messages": [{"role": "user", "content": "hi", "untrusted_utf8_spans": null}]}),
+            json!({"messages": [{"role": "user", "content": "hi", "trust": "trusted", "untrusted_utf8_spans": [[0, 1]]}]}),
+            json!({"messages": [{"role": "user", "content": "hi", "trust": "untrusted", "untrusted_utf8_spans": [[0, 1]]}]}),
+            json!({"messages": [{"role": "user", "content": "hi", "trust": "untrusted", "untrusted_utf8_spans": []}]}),
+            json!({"messages": [{"role": "user", "content": "hi", "untrusted_utf8_spans": [[1, 1]]}]}),
+            json!({"messages": [{"role": "user", "content": "hi", "untrusted_utf8_spans": [[2, 1]]}]}),
+            json!({"messages": [{"role": "user", "content": "hi", "untrusted_utf8_spans": [[0, 3]]}]}),
+            json!({"messages": [{"role": "user", "content": "hi", "untrusted_utf8_spans": [[-1, 1]]}]}),
+            json!({"messages": [{"role": "user", "content": emoji, "untrusted_utf8_spans": [[2, 5]]}]}),
+            json!({"messages": [{"role": "user", "content": emoji, "untrusted_utf8_spans": [[1, 4]]}]}),
+            json!({"messages": [{"role": "user", "content": cjk, "untrusted_utf8_spans": [[0, 2]]}]}),
+            json!({"messages": [{"role": "system", "content": "sys", "trust": "untrusted"}]}),
+            json!({"messages": [{"role": "system", "content": "", "trust": "untrusted"}]}),
+            json!({"messages": [{"role": "system", "content": "sys", "untrusted_utf8_spans": [[0, 3]]}]}),
+            json!({"messages": [{"role": "developer", "content": "dev", "trust": "untrusted"}]}),
+            json!({"messages": [{"role": "developer", "content": "dev", "untrusted_utf8_spans": [[0, 3]]}]}),
+            json!({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}, "untrusted_utf8_spans": []}]}]}),
+            json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "a"}], "trust": "untrusted"}]}),
+            json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "a"}], "untrusted_utf8_spans": [[0, 1]]}]}),
+            json!({"messages": [{"role": "assistant", "content": null, "trust": "trusted"}]}),
+        ] {
+            assert!(
+                decode(Protocol::Chat, bad.clone(), false).is_err(),
+                "expected 400 rejection for {bad}"
+            );
+        }
+
+        // Pre-canonicalization per-part DoS cap: 65 overlapping raw spans (would merge to 1) MUST fail!
+        let part_64: Vec<Value> = (0..MAX_RAW_UNTRUSTED_UTF8_SPANS_PER_PART)
+            .map(|_| json!([0, 1]))
+            .collect();
+        let part_65: Vec<Value> = (0..MAX_RAW_UNTRUSTED_UTF8_SPANS_PER_PART + 1)
+            .map(|_| json!([0, 1]))
+            .collect();
+        assert!(
+            decode(
+                Protocol::Chat,
+                json!({"messages": [{"role": "user", "content": "ab", "untrusted_utf8_spans": part_64}]}),
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            decode(
+                Protocol::Chat,
+                json!({"messages": [{"role": "user", "content": "ab", "untrusted_utf8_spans": part_65}]}),
+                false
+            )
+            .is_err()
+        );
+
+        // Pre-canonicalization total DoS cap: 8 parts * 64 = 512 passes, 8 * 64 + 1 = 513 fails!
+        let make_parts = |extra: usize| -> Value {
+            let mut parts = Vec::new();
+            for _ in 0..8 {
+                let spans: Vec<Value> = (0..64).map(|_| json!([0, 1])).collect();
+                parts.push(json!({"type": "text", "text": "ab", "untrusted_utf8_spans": spans}));
+            }
+            if extra > 0 {
+                let spans: Vec<Value> = (0..extra).map(|_| json!([0, 1])).collect();
+                parts.push(json!({"type": "text", "text": "ab", "untrusted_utf8_spans": spans}));
+            }
+            json!({"messages": [{"role": "user", "content": parts}]})
+        };
+        assert!(decode(Protocol::Chat, make_parts(0), false).is_ok());
+        assert!(decode(Protocol::Chat, make_parts(1), false).is_err());
     }
 }

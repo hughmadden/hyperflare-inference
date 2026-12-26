@@ -48,6 +48,9 @@ pub(super) enum PrefixKind {
         /// Per-special-token `(byte_start, byte_end, token_end_after_special, is_image)`.
         special_cuts: Vec<(usize, usize, usize, bool)>,
         mark_ends: Vec<(usize, Option<usize>)>,
+        /// Sorted `((byte_start, byte_end), [tok_start, tok_end])` for pre-expansion
+        /// untrusted text spans recorded on this prefix.
+        untrusted_span_cache: Vec<((usize, usize), [u32; 2])>,
     },
     Tml {
         preamble_key: String,
@@ -99,11 +102,14 @@ impl RenderedPrefix {
                 token_ids,
                 special_cuts,
                 mark_ends,
+                untrusted_span_cache,
             } => {
                 base + text.len()
                     + token_ids.len() * std::mem::size_of::<u32>()
                     + special_cuts.len() * std::mem::size_of::<(usize, usize, usize, bool)>()
                     + mark_ends.len() * std::mem::size_of::<(usize, Option<usize>)>()
+                    + untrusted_span_cache.len()
+                        * std::mem::size_of::<((usize, usize), [u32; 2])>()
             }
             PrefixKind::Tml {
                 preamble_key,
@@ -405,4 +411,77 @@ pub(super) fn resolve_prefix_marks(
         }
     }
     Some((prefix_tokens, suffix_bytes))
+}
+
+/// Maps sorted, disjoint UTF-8 byte spans (relative to `global_byte_base`) to conservative
+/// half-open token spans `[tok_start, tok_end)` using exact tokenizer byte offsets.
+///
+/// A token `t` with offset `(ts, te)` overlaps `(bs, be)` iff `te > ts && te > bs && ts < be`.
+/// Handles non-monotonic / shared byte offsets (e.g. byte-level BPE multi-byte characters)
+/// via prefix-max-end / suffix-min-start bounds in `O(M + K log M)` time, with `O(1)` fast path
+/// when `byte_spans` is empty.
+pub(super) fn map_byte_spans_to_token_spans(
+    byte_spans: &[(usize, usize)],
+    global_byte_base: usize,
+    offsets: &[(usize, usize)],
+    token_base: usize,
+) -> crate::Result<Vec<((usize, usize), [u32; 2])>> {
+    if byte_spans.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut prefix_max_end = Vec::with_capacity(offsets.len() + 1);
+    prefix_max_end.push(0usize);
+    let mut running_max = 0usize;
+    for &(_, te) in offsets {
+        running_max = running_max.max(te);
+        prefix_max_end.push(running_max);
+    }
+    let mut suffix_min_start = vec![usize::MAX; offsets.len() + 1];
+    for i in (0..offsets.len()).rev() {
+        suffix_min_start[i] = suffix_min_start[i + 1].min(offsets[i].0);
+    }
+    let mut mapped = Vec::with_capacity(byte_spans.len());
+    for &(bs, be) in byte_spans {
+        let first = prefix_max_end[1..].partition_point(|&m| m <= bs);
+        let last = suffix_min_start[..offsets.len()].partition_point(|&m| m < be);
+        let mut min_tok: Option<usize> = None;
+        let mut max_tok: usize = 0;
+        for (t, &(ts, te)) in offsets[first..last].iter().enumerate() {
+            if te > ts && te > bs && ts < be {
+                let idx = first + t;
+                if min_tok.is_none() {
+                    min_tok = Some(idx);
+                }
+                max_tok = idx;
+            }
+        }
+        if let Some(min_t) = min_tok {
+            let tok_start = u32::try_from(token_base + min_t)
+                .map_err(|_| super::deepseek::invalid("untrusted token span start exceeds u32"))?;
+            let tok_end = u32::try_from(token_base + max_tok + 1)
+                .map_err(|_| super::deepseek::invalid("untrusted token span end exceeds u32"))?;
+            mapped.push(((global_byte_base + bs, global_byte_base + be), [tok_start, tok_end]));
+        }
+    }
+    Ok(mapped)
+}
+
+/// Sorts and merges overlapping or adjacent pre-expansion token spans.
+pub(super) fn merge_mapped_token_spans(entries: &[((usize, usize), [u32; 2])]) -> Vec<[u32; 2]> {
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let mut spans: Vec<[u32; 2]> = entries.iter().map(|&(_, span)| span).collect();
+    spans.sort_unstable_by_key(|&[s, e]| (s, e));
+    let mut merged: Vec<[u32; 2]> = Vec::with_capacity(spans.len());
+    for [start, end] in spans {
+        if let Some(last) = merged.last_mut()
+            && start <= last[1]
+        {
+            last[1] = last[1].max(end);
+        } else {
+            merged.push([start, end]);
+        }
+    }
+    merged
 }

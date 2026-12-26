@@ -4433,8 +4433,8 @@ fn responses_tool_outputs_decode_is_error_and_match_chat_and_messages() {
                     id: Some("call_1".into()),
                     name: None,
                     content: vec![
-                        Part::Text("timeout".into()),
-                        Part::Image(image_url.into()),
+                        Part::text("timeout"),
+                        Part::image(image_url),
                     ],
                     is_error: expected,
                 }]

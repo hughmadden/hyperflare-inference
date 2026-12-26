@@ -197,7 +197,7 @@ fn convert_message(msg: ConversationMessage) -> std::result::Result<inference::M
             return Err(Status::invalid_argument("message part must be populated"));
         };
         match inner {
-            message_part::Part::Text(text) => parts.push(inference::Part::Text(text)),
+            message_part::Part::Text(text) => parts.push(inference::Part::text(text)),
             message_part::Part::Reasoning(text) => parts.push(inference::Part::Reasoning(text)),
             message_part::Part::ToolCall(tc) => {
                 if tc.name.is_empty() {
@@ -235,7 +235,7 @@ fn convert_message(msg: ConversationMessage) -> std::result::Result<inference::M
             message_part::Part::ToolResult(tr) => {
                 let mut content = Vec::with_capacity(1 + tr.image_urls.len());
                 if !tr.content.is_empty() || tr.image_urls.is_empty() {
-                    content.push(inference::Part::Text(tr.content));
+                    content.push(inference::Part::text(tr.content));
                 }
                 for url in tr.image_urls {
                     if url.is_empty() {
@@ -243,7 +243,7 @@ fn convert_message(msg: ConversationMessage) -> std::result::Result<inference::M
                             "tool_result image_url must be nonempty",
                         ));
                     }
-                    content.push(inference::Part::Image(url));
+                    content.push(inference::Part::image(url));
                 }
                 parts.push(inference::Part::ToolResult {
                     id: (!tr.id.is_empty()).then_some(tr.id),
@@ -256,7 +256,7 @@ fn convert_message(msg: ConversationMessage) -> std::result::Result<inference::M
                 if url.is_empty() {
                     return Err(Status::invalid_argument("image_url must be nonempty"));
                 }
-                parts.push(inference::Part::Image(url));
+                parts.push(inference::Part::image(url));
             }
         }
     }
@@ -910,7 +910,7 @@ impl ContinuationService for ContinuationsGrpc {
                     parts: vec![inference::Part::ToolResult {
                         id: tool_call_id.clone(),
                         name: tool_name.clone(),
-                        content: vec![inference::Part::Text(text.to_owned())],
+                        content: vec![inference::Part::text(text)],
                         is_error,
                     }],
                     phase: None,
@@ -918,7 +918,7 @@ impl ContinuationService for ContinuationsGrpc {
             } else {
                 inference::Message {
                     role,
-                    parts: vec![inference::Part::Text(text.to_owned())],
+                    parts: vec![inference::Part::text(text)],
                     phase: None,
                 }
             };
@@ -1377,8 +1377,21 @@ fn merge_assistant_continuation(
     {
         for part in assistant.parts {
             match (last.parts.last_mut(), part) {
-                (Some(inference::Part::Text(existing)), inference::Part::Text(suffix)) => {
+                (
+                    Some(inference::Part::Text {
+                        text: existing,
+                        untrusted_bytes: existing_spans,
+                    }),
+                    inference::Part::Text {
+                        text: suffix,
+                        untrusted_bytes: suffix_spans,
+                    },
+                ) => {
+                    let base = existing.len();
                     existing.push_str(&suffix);
+                    existing_spans.extend(
+                        suffix_spans.into_iter().map(|(s, e)| (base + s, base + e)),
+                    );
                 }
                 (
                     Some(inference::Part::Reasoning(existing)),
@@ -1398,7 +1411,7 @@ fn assistant_message_from_output(blocks: &[output::Block]) -> Option<inference::
     let mut parts = Vec::new();
     for block in blocks {
         match block {
-            output::Block::Text(text) => parts.push(inference::Part::Text(text.clone())),
+            output::Block::Text(text) => parts.push(inference::Part::text(text.clone())),
             output::Block::Reasoning(text) => parts.push(inference::Part::Reasoning(text.clone())),
             output::Block::Tool {
                 id,
@@ -2232,7 +2245,7 @@ mod tests {
         assert_eq!(converted_user.parts.len(), 2);
         assert!(matches!(
             &converted_user.parts[1],
-            inference::Part::Image(url) if url == "data:image/png;base64,AAAA"
+            inference::Part::Image { url, .. } if url == "data:image/png;base64,AAAA"
         ));
 
         let tool_msg = ConversationMessage {
@@ -2264,9 +2277,9 @@ mod tests {
                 assert_eq!(name.as_deref(), Some("explore"));
                 assert!(!is_error);
                 assert_eq!(content.len(), 3);
-                assert!(matches!(&content[0], inference::Part::Text(t) if t == "Summary: header overlaps"));
-                assert!(matches!(&content[1], inference::Part::Image(u) if u == "data:image/png;base64,BBBB"));
-                assert!(matches!(&content[2], inference::Part::Image(u) if u == "data:image/jpeg;base64,CCCC"));
+                assert!(matches!(&content[0], inference::Part::Text { text: t, .. } if t == "Summary: header overlaps"));
+                assert!(matches!(&content[1], inference::Part::Image { url: u, .. } if u == "data:image/png;base64,BBBB"));
+                assert!(matches!(&content[2], inference::Part::Image { url: u, .. } if u == "data:image/jpeg;base64,CCCC"));
             }
             other => panic!("expected ToolResult part, got {other:?}"),
         }
@@ -2296,7 +2309,7 @@ mod tests {
         let mut messages = vec![
             inference::Message {
                 role: inference::Role::User,
-                parts: vec![inference::Part::Text("solve".into())],
+                parts: vec![inference::Part::text("solve")],
                 phase: None,
             },
             inference::Message {
@@ -2309,7 +2322,7 @@ mod tests {
             &mut messages,
             inference::Message {
                 role: inference::Role::Assistant,
-                parts: vec![inference::Part::Text("answer".into())],
+                parts: vec![inference::Part::text("answer")],
                 phase: None,
             },
             "content",
@@ -2318,28 +2331,28 @@ mod tests {
         assert_eq!(messages[1].role, inference::Role::Assistant);
         assert_eq!(messages[1].parts.len(), 2);
         assert!(matches!(&messages[1].parts[0], inference::Part::Reasoning(r) if r == "clean plan"));
-        assert!(matches!(&messages[1].parts[1], inference::Part::Text(t) if t == "answer"));
+        assert!(matches!(&messages[1].parts[1], inference::Part::Text { text: t, .. } if t == "answer"));
 
         // Continuing text concatenates directly into the trailing Text part.
         merge_assistant_continuation(
             &mut messages,
             inference::Message {
                 role: inference::Role::Assistant,
-                parts: vec![inference::Part::Text(" suffix".into())],
+                parts: vec![inference::Part::text(" suffix")],
                 phase: None,
             },
             "true",
         );
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[1].parts.len(), 2);
-        assert!(matches!(&messages[1].parts[1], inference::Part::Text(t) if t == "answer suffix"));
+        assert!(matches!(&messages[1].parts[1], inference::Part::Text { text: t, .. } if t == "answer suffix"));
 
         // Empty continue_final_message keeps normal append semantics.
         merge_assistant_continuation(
             &mut messages,
             inference::Message {
                 role: inference::Role::Assistant,
-                parts: vec![inference::Part::Text("next".into())],
+                parts: vec![inference::Part::text("next")],
                 phase: None,
             },
             "",

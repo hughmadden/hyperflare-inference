@@ -37,8 +37,14 @@ pub struct Message {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Part {
-    Text(String),
-    Image(String),
+    Text {
+        text: String,
+        untrusted_bytes: Vec<(usize, usize)>,
+    },
+    Image {
+        url: String,
+        untrusted: bool,
+    },
     Reasoning(String),
     ToolCall {
         id: Option<String>,
@@ -53,6 +59,21 @@ pub enum Part {
         content: Vec<Part>,
         is_error: bool,
     },
+}
+impl Part {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::Text {
+            text: text.into(),
+            untrusted_bytes: Vec::new(),
+        }
+    }
+
+    pub fn image(url: impl Into<String>) -> Self {
+        Self::Image {
+            url: url.into(),
+            untrusted: false,
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tool {
@@ -159,6 +180,11 @@ pub struct Options {
     pub core_parameters: crate::model::CoreParameters,
     pub untrusted_spans: Vec<[u32; 2]>,
     pub untrusted_image_indices: Vec<usize>,
+    /// True when any message or content part supplied client W1 provenance fields
+    /// (`"trust"` or `"untrusted_utf8_spans"`), including `"trusted"` or `[]`.
+    pub w1_provenance_supplied: bool,
+    /// True when the request explicitly supplied top-level raw token-indexed `untrusted_spans`.
+    pub raw_untrusted_spans_supplied: bool,
     pub logprobs: Option<LogprobOptions>,
     pub prompt_logprobs: Option<usize>,
     pub effort: Option<Effort>,
@@ -242,21 +268,40 @@ pub fn unsupported(message: impl Into<String>) -> Error {
     Error::admission(AdmissionError::Feature, message.into())
 }
 
-fn content(parts: &[Part]) -> Result<Value> {
+fn content(parts: &[Part]) -> Result<(Value, Option<Vec<(usize, usize)>>)> {
     let mut values = Vec::new();
+    let mut single_text_untrusted = None;
     for part in parts {
         match part {
-            Part::Text(text) => values.push(json!({"type":"text","text":text})),
-            Part::Image(url) => values.push(json!({"type":"image_url","image_url":{"url":url}})),
+            Part::Text {
+                text,
+                untrusted_bytes,
+            } => {
+                let mut obj = json!({"type":"text","text":text});
+                if !untrusted_bytes.is_empty() {
+                    obj["_untrusted_utf8_spans"] = json!(untrusted_bytes);
+                }
+                if parts.len() == 1 && !untrusted_bytes.is_empty() {
+                    single_text_untrusted = Some(untrusted_bytes.clone());
+                }
+                values.push(obj);
+            }
+            Part::Image { url, untrusted } => {
+                let mut obj = json!({"type":"image_url","image_url":{"url":url}});
+                if *untrusted {
+                    obj["_untrusted"] = json!(true);
+                }
+                values.push(obj);
+            }
             _ => return Err("tool result content must contain text or images".into()),
         }
     }
     if values.is_empty() {
-        Ok(Value::String(String::new()))
+        Ok((Value::String(String::new()), None))
     } else if values.len() == 1 && values[0]["type"] == "text" {
-        Ok(values[0]["text"].clone())
+        Ok((values[0]["text"].clone(), single_text_untrusted))
     } else {
-        Ok(Value::Array(values))
+        Ok((Value::Array(values), None))
     }
 }
 
@@ -284,9 +329,16 @@ pub fn template_messages(
         for instruction in instructions {
             let mut text = String::new();
             for part in &instruction.parts {
-                let Part::Text(value) = part else {
+                let Part::Text {
+                    text: value,
+                    untrusted_bytes,
+                } = part
+                else {
                     return Err("system and developer instructions require text".into());
                 };
+                if !untrusted_bytes.is_empty() {
+                    return Err("system and developer instructions cannot carry untrusted provenance".into());
+                }
                 text.push_str(value);
             }
             if labeled {
@@ -322,7 +374,11 @@ pub fn template_messages(
                      hints: &mut Vec<usize>,
                      out: &mut Vec<Value>|
          -> Result<()> {
-            current["content"] = content(ordinary)?;
+            let (content_value, msg_untrusted) = content(ordinary)?;
+            current["content"] = content_value;
+            if let Some(spans) = msg_untrusted {
+                current["_untrusted_utf8_spans"] = json!(spans);
+            }
             ordinary.clear();
             if !hints.is_empty() {
                 current["_checkpoint_hints"] = json!(hints);
@@ -339,7 +395,7 @@ pub fn template_messages(
         };
         for (part_index, part) in message.parts.iter().enumerate() {
             match part {
-                Part::Text(_) | Part::Image(_) => {
+                Part::Text { .. } | Part::Image { .. } => {
                     if current.get("tool_calls").is_some() {
                         flush(&mut current, &mut ordinary, &mut ordinary_hints, &mut out)?;
                     }
@@ -386,10 +442,14 @@ pub fn template_messages(
                     flush(&mut current, &mut ordinary, &mut ordinary_hints, &mut out)?;
                     let mut parts = parts.clone();
                     if *is_error && failure_text {
-                        parts.insert(0, Part::Text("Tool execution failed:".into()));
+                        parts.insert(0, Part::text("Tool execution failed:"));
                     }
+                    let (content_value, msg_untrusted) = content(&parts)?;
                     let mut result =
-                        json!({"role":"tool","content":content(&parts)?,"is_error":is_error});
+                        json!({"role":"tool","content":content_value,"is_error":is_error});
+                    if let Some(spans) = msg_untrusted {
+                        result["_untrusted_utf8_spans"] = json!(spans);
+                    }
                     if let Some(id) = id {
                         result["tool_call_id"] = json!(id);
                     }
@@ -517,9 +577,9 @@ mod tool_result_order_tests {
                 id: id.map(str::to_owned),
                 name: None,
                 content: vec![
-                    Part::Text(label.into()),
-                    Part::Image(format!("image:{label}:1")),
-                    Part::Image(format!("image:{label}:2")),
+                    Part::text(label),
+                    Part::image(format!("image:{label}:1")),
+                    Part::image(format!("image:{label}:2")),
                 ],
                 is_error: false,
             }],
@@ -530,7 +590,7 @@ mod tool_result_order_tests {
     fn user(text: &str) -> Message {
         Message {
             role: Role::User,
-            parts: vec![Part::Text(text.into())],
+            parts: vec![Part::text(text)],
             phase: None,
         }
     }
@@ -547,8 +607,8 @@ mod tool_result_order_tests {
         let text = Message {
             role: Role::User,
             parts: vec![
-                Part::Text("between".into()),
-                Part::Image("image:user".into()),
+                Part::text("between"),
+                Part::image("image:user"),
             ],
             phase: None,
         };
@@ -604,7 +664,7 @@ mod tool_result_order_tests {
     #[test]
     fn split_assistant_fragments_share_the_originating_call_batch() {
         let mut assistant = calls(&[Some("a"), Some("b"), Some("c")]);
-        assistant.parts.insert(1, Part::Text("continuing".into()));
+        assistant.parts.insert(1, Part::text("continuing"));
         let messages = lower(&[
             assistant,
             result(Some("c"), "gamma"),
@@ -673,7 +733,7 @@ mod tool_result_order_tests {
             calls(&[Some("a"), Some("b")]),
             Message {
                 role: Role::Assistant,
-                parts: vec![Part::Text("done".into())],
+                parts: vec![Part::text("done")],
                 phase: None,
             },
             result(Some("b"), "beta"),
@@ -722,5 +782,57 @@ mod tool_result_order_tests {
         );
         assert_eq!(expected.0.matches("\"type\":\"image\"").count(), 4);
         assert!(expected.0.find("alpha").unwrap() < expected.0.find("beta").unwrap());
+    }
+
+    #[test]
+    fn w1_template_messages_preserves_provenance_across_error_prefix_and_reorder() {
+        let msgs = vec![
+            calls(&[Some("a"), Some("b")]),
+            Message {
+                role: Role::Tool,
+                parts: vec![Part::ToolResult {
+                    id: Some("b".into()),
+                    name: Some("lookup_1".into()),
+                    is_error: true,
+                    content: vec![
+                        Part::Text {
+                            text: "hostile_beta".into(),
+                            untrusted_bytes: vec![(0, "hostile_beta".len())],
+                        },
+                        Part::Image {
+                            url: "data:image/png;base64,BB==".into(),
+                            untrusted: true,
+                        },
+                    ],
+                }],
+                phase: None,
+            },
+            Message {
+                role: Role::Tool,
+                parts: vec![Part::ToolResult {
+                    id: Some("a".into()),
+                    name: Some("lookup_0".into()),
+                    is_error: false,
+                    content: vec![Part::Text {
+                        text: "trusted_alpha".into(),
+                        untrusted_bytes: vec![],
+                    }],
+                }],
+                phase: None,
+            },
+        ];
+        let lowered = template_messages(&msgs, ToolChoice::Auto, &[], true).unwrap();
+        // call "a" sorted before call "b"; call "b" has trusted failure prefix + preserved spans/image flag!
+        assert_eq!(lowered[1]["tool_call_id"], "a");
+        assert_eq!(lowered[1]["content"], "trusted_alpha");
+        assert!(lowered[1].get("_untrusted_utf8_spans").is_none());
+
+        assert_eq!(lowered[2]["tool_call_id"], "b");
+        let b_parts = lowered[2]["content"].as_array().unwrap();
+        assert_eq!(b_parts[0]["text"], "Tool execution failed:");
+        assert!(b_parts[0].get("_untrusted_utf8_spans").is_none());
+        assert_eq!(b_parts[1]["text"], "hostile_beta");
+        assert_eq!(b_parts[1]["_untrusted_utf8_spans"], json!([[0, 12]]));
+        assert_eq!(b_parts[2]["_untrusted"], json!(true));
     }
 }

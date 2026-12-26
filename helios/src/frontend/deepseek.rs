@@ -26,18 +26,93 @@ pub(super) fn invalid(message: impl Into<String>) -> Error {
     Error::frontend(FrontendError::Input(Failure::new(message.into())))
 }
 
-fn content(value: &Json, hints: &[Json]) -> Result<(Prompt, Vec<ImageSource>)> {
+#[derive(Clone, Debug, Default)]
+struct MessageProvenance {
+    /// Sorted, disjoint byte ranges relative to this message's `content` string.
+    untrusted_bytes: Vec<(usize, usize)>,
+    /// Per-image untrusted flags, 1:1 with this message's `image_sources`.
+    untrusted_images: Vec<bool>,
+}
+
+fn parse_internal_utf8_spans(value: Option<&Json>, text: &str) -> Result<Vec<(usize, usize)>> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let items = value
+        .as_array()
+        .ok_or_else(|| invalid("_untrusted_utf8_spans must be an array of [start, end] pairs"))?;
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut spans = Vec::with_capacity(items.len());
+    for item in items {
+        let pair = item
+            .as_array()
+            .filter(|a| a.len() == 2)
+            .ok_or_else(|| invalid("each _untrusted_utf8_spans entry must be a [start, end] pair"))?;
+        let start = pair[0]
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| invalid("_untrusted_utf8_spans start must be a non-negative integer"))?;
+        let end = pair[1]
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| invalid("_untrusted_utf8_spans end must be a non-negative integer"))?;
+        if start >= end || end > text.len() || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+            return Err(invalid(format!(
+                "_untrusted_utf8_spans entry [{start}, {end}] is out of bounds or not on UTF-8 char boundaries"
+            )));
+        }
+        spans.push((start, end));
+    }
+    spans.sort_unstable_by_key(|&(s, e)| (s, e));
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    Ok(merged)
+}
+
+fn content(
+    value: &Json,
+    msg_untrusted_spans: Option<&Json>,
+    hints: &[Json],
+) -> Result<(Prompt, Vec<ImageSource>, MessageProvenance)> {
     let mut prompt = Prompt::new();
     let mut images = Vec::new();
+    let mut provenance = MessageProvenance::default();
     if value.is_null() {
-        return Ok((prompt, images));
+        if msg_untrusted_spans
+            .and_then(Json::as_array)
+            .is_some_and(|a| !a.is_empty())
+        {
+            return Err(invalid(
+                "_untrusted_utf8_spans cannot be set on null message content",
+            ));
+        }
+        return Ok((prompt, images, provenance));
     }
     if let Some(text) = value.as_str() {
+        provenance.untrusted_bytes = parse_internal_utf8_spans(msg_untrusted_spans, text)?;
         prompt.push_plain(text);
         for _ in hints {
             prompt.mark_checkpoint(text.len());
         }
-        return Ok((prompt, images));
+        return Ok((prompt, images, provenance));
+    }
+    if msg_untrusted_spans
+        .and_then(Json::as_array)
+        .is_some_and(|a| !a.is_empty())
+    {
+        return Err(invalid(
+            "message-level _untrusted_utf8_spans requires string content",
+        ));
     }
     let parts = value
         .as_array()
@@ -46,12 +121,19 @@ fn content(value: &Json, hints: &[Json]) -> Result<(Prompt, Vec<ImageSource>)> {
         if index != 0 {
             prompt.push_plain("\n\n");
         }
+        let part_base = prompt.as_str().len();
         match part["type"].as_str() {
-            Some("text") => prompt.push_plain(
-                part["text"]
+            Some("text") => {
+                let text = part["text"]
                     .as_str()
-                    .ok_or_else(|| invalid("text content must be a string"))?,
-            ),
+                    .ok_or_else(|| invalid("text content must be a string"))?;
+                let local_spans =
+                    parse_internal_utf8_spans(part.get("_untrusted_utf8_spans"), text)?;
+                for (s, e) in local_spans {
+                    provenance.untrusted_bytes.push((part_base + s, part_base + e));
+                }
+                prompt.push_plain(text);
+            }
             Some("image_url") => {
                 let url = part["image_url"]["url"]
                     .as_str()
@@ -68,6 +150,11 @@ fn content(value: &Json, hints: &[Json]) -> Result<(Prompt, Vec<ImageSource>)> {
                     detail: ImageDetail::Auto,
                     path: String::new(),
                 });
+                let untrusted = part
+                    .get("_untrusted")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false);
+                provenance.untrusted_images.push(untrusted);
             }
             _ => return Err(invalid("unsupported DeepSeek content block")),
         }
@@ -77,7 +164,7 @@ fn content(value: &Json, hints: &[Json]) -> Result<(Prompt, Vec<ImageSource>)> {
             prompt.mark_checkpoint(prompt.as_str().len());
         }
     }
-    Ok((prompt, images))
+    Ok((prompt, images, provenance))
 }
 
 fn tool_arguments(value: &Json) -> Result<String> {
@@ -97,7 +184,12 @@ fn conversation(
     frontend: &Frontend,
     messages: &[Json],
     options: &Map<String, Json>,
-) -> Result<(Conversation, Vec<(String, Vec<usize>)>, Option<u8>)> {
+) -> Result<(
+    Conversation,
+    Vec<(String, Vec<usize>)>,
+    Option<u8>,
+    Vec<MessageProvenance>,
+)> {
     if messages.is_empty() {
         return Err(invalid("cannot encode an empty conversation"));
     }
@@ -291,6 +383,7 @@ fn conversation(
     };
     let mut converted = Vec::new();
     let mut assistant_hints = Vec::new();
+    let mut provenances = Vec::with_capacity(messages.len());
     for message in messages {
         if message.get("task").is_some() || message.get("prefix").is_some() {
             return Err(invalid(
@@ -301,13 +394,26 @@ fn conversation(
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let (prompt, image_sources) = content(&message["content"], block_hints)?;
+        let (prompt, image_sources, provenance) = content(
+            &message["content"],
+            message.get("_untrusted_utf8_spans"),
+            block_hints,
+        )?;
         let role = message["role"]
             .as_str()
             .ok_or_else(|| invalid("message requires a role"))?;
         if !image_sources.is_empty() && !matches!(role, "user" | "tool") {
             return Err(invalid("images require user or tool messages"));
         }
+        if matches!(role, "system" | "developer")
+            && (!provenance.untrusted_bytes.is_empty()
+                || provenance.untrusted_images.iter().any(|&u| u))
+        {
+            return Err(invalid(
+                "system and developer messages cannot carry untrusted provenance",
+            ));
+        }
+        provenances.push(provenance);
         converted.push(match role {
             "system" | "developer" => InputMessage::System {
                 content: prompt,
@@ -386,6 +492,7 @@ fn conversation(
         },
         assistant_hints,
         reasoning_effort_score,
+        provenances,
     ))
 }
 
@@ -438,6 +545,451 @@ fn official(
     })
 }
 
+fn normalize_dsv41_with_provenance(
+    conversation: &Conversation,
+    provenances: &[MessageProvenance],
+) -> Vec<(InputMessage, MessageProvenance)> {
+    let mut norm: Vec<(InputMessage, MessageProvenance)> = Vec::with_capacity(conversation.messages.len());
+    for (message, prov) in conversation.messages.iter().cloned().zip(provenances.iter().cloned()) {
+        match (norm.last_mut(), message) {
+            (
+                Some((
+                    InputMessage::User {
+                        content: previous,
+                        image_sources: previous_image_sources,
+                    },
+                    prev_prov,
+                )),
+                InputMessage::User {
+                    content,
+                    image_sources,
+                },
+            ) => {
+                // Matches `dsv41::normalize_messages`: always inserts "\n\n" between adjacent Users.
+                let shift = previous.as_str().len() + 2;
+                previous.push_plain("\n\n");
+                *previous += content;
+                previous_image_sources.extend(image_sources);
+                prev_prov
+                    .untrusted_bytes
+                    .extend(prov.untrusted_bytes.into_iter().map(|(s, e)| (s + shift, e + shift)));
+                prev_prov.untrusted_images.extend(prov.untrusted_images);
+            }
+            (Some((InputMessage::LatestReminder { .. }, _)), InputMessage::LatestReminder { .. }) => {}
+            (_, message) => norm.push((message, prov)),
+        }
+    }
+    // Matches `dsv41::sort_tool_results_by_call_order` (stable sort within each User/Tool run).
+    let mut call_ids_in_order: Vec<String> = Vec::new();
+    let mut index = 0usize;
+    while index < norm.len() {
+        match &norm[index].0 {
+            InputMessage::Assistant {
+                tool_calls: Some(tool_calls),
+                ..
+            } if !tool_calls.is_empty() => {
+                call_ids_in_order = tool_calls.iter().map(|tc| tc.id.clone()).collect();
+                index += 1;
+            }
+            InputMessage::User { .. } | InputMessage::Tool { .. } => {
+                let start = index;
+                while index < norm.len()
+                    && matches!(norm[index].0, InputMessage::User { .. } | InputMessage::Tool { .. })
+                {
+                    index += 1;
+                }
+                let tool_result_indices: Vec<usize> = (start..index)
+                    .filter(|&ri| {
+                        matches!(
+                            norm[ri].0,
+                            InputMessage::Tool {
+                                tool_call_id: Some(_),
+                                ..
+                            }
+                        )
+                    })
+                    .collect();
+                if tool_result_indices.len() > 1 && !call_ids_in_order.is_empty() {
+                    let mut tools: Vec<(InputMessage, MessageProvenance)> = tool_result_indices
+                        .iter()
+                        .map(|&ri| {
+                            std::mem::replace(
+                                &mut norm[ri],
+                                (
+                                    InputMessage::LatestReminder {
+                                        content: String::new(),
+                                    },
+                                    MessageProvenance::default(),
+                                ),
+                            )
+                        })
+                        .collect();
+                    tools.sort_by_key(|(msg, _)| match msg {
+                        InputMessage::Tool { tool_call_id, .. } => call_ids_in_order
+                            .iter()
+                            .position(|id| Some(id) == tool_call_id.as_ref())
+                            .unwrap_or(0),
+                        _ => 0,
+                    });
+                    for (&ri, item) in tool_result_indices.iter().zip(tools) {
+                        norm[ri] = item;
+                    }
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    let renders_tool_prompt =
+        conversation.tool_choice != ToolChoice::None && !conversation.tools.is_empty();
+    let has_response_format = matches!(
+        conversation.response_format,
+        ResponseFormat::JsonObject | ResponseFormat::JsonSchema(_)
+    );
+    if (renders_tool_prompt || has_response_format)
+        && !matches!(norm.first().map(|(m, _)| m), Some(InputMessage::System { .. }))
+    {
+        norm.insert(
+            0,
+            (
+                InputMessage::System {
+                    content: Prompt::new(),
+                    image_sources: Vec::new(),
+                    tools: None,
+                },
+                MessageProvenance::default(),
+            ),
+        );
+    }
+    norm
+}
+
+fn normalize_dsv4_with_provenance(
+    conversation: &Conversation,
+    provenances: &[MessageProvenance],
+) -> Vec<(InputMessage, MessageProvenance)> {
+    let mut system_messages = Vec::new();
+    let mut other_messages: Vec<(InputMessage, MessageProvenance)> = Vec::new();
+    for (message, prov) in conversation.messages.iter().cloned().zip(provenances.iter().cloned()) {
+        match (other_messages.last_mut(), message) {
+            (
+                _,
+                InputMessage::System {
+                    content,
+                    image_sources,
+                    ..
+                },
+            ) => {
+                if !content.is_empty() {
+                    system_messages.push((
+                        InputMessage::System {
+                            content,
+                            image_sources,
+                            tools: None,
+                        },
+                        prov,
+                    ));
+                }
+            }
+            (
+                Some((
+                    InputMessage::User {
+                        content: previous,
+                        image_sources: previous_image_sources,
+                    },
+                    prev_prov,
+                )),
+                InputMessage::User {
+                    content,
+                    image_sources,
+                },
+            ) => {
+                // Matches `dsv4::normalize_messages`: inserts "\n\n" only when both are non-empty.
+                if !content.is_empty() {
+                    let shift = if !previous.is_empty() {
+                        let s = previous.as_str().len() + 2;
+                        previous.push_plain("\n\n");
+                        s
+                    } else {
+                        0
+                    };
+                    *previous += content;
+                    prev_prov
+                        .untrusted_bytes
+                        .extend(prov.untrusted_bytes.into_iter().map(|(s, e)| (s + shift, e + shift)));
+                }
+                previous_image_sources.extend(image_sources);
+                prev_prov.untrusted_images.extend(prov.untrusted_images);
+            }
+            (_, message) => other_messages.push((message, prov)),
+        }
+    }
+    let mut tool_result_ranges = Vec::new();
+    for (index, (message, _)) in other_messages.iter_mut().enumerate() {
+        if let InputMessage::Assistant {
+            tool_calls: Some(tool_calls),
+            ..
+        } = message
+        {
+            tool_calls.sort_by(|a, b| a.id.cmp(&b.id));
+            if !tool_calls.is_empty() {
+                tool_result_ranges.push(index + 1..index + 1 + tool_calls.len());
+            }
+        }
+    }
+    for range in tool_result_ranges {
+        let Some(results) = other_messages.get_mut(range) else {
+            continue;
+        };
+        fn tool_sort_key(m: &InputMessage) -> (bool, Option<&str>) {
+            match m {
+                InputMessage::Tool { tool_call_id, .. } => (false, tool_call_id.as_deref()),
+                _ => (true, None),
+            }
+        }
+        results.sort_by(|(a, _), (b, _)| tool_sort_key(a).cmp(&tool_sort_key(b)));
+    }
+    system_messages.extend(other_messages);
+    let renders_tool_prompt =
+        conversation.tool_choice != ToolChoice::None && !conversation.tools.is_empty();
+    let has_response_format = matches!(
+        conversation.response_format,
+        ResponseFormat::JsonObject | ResponseFormat::JsonSchema(_)
+    );
+    if renders_tool_prompt || has_response_format {
+        let mut insert_at = system_messages
+            .iter()
+            .position(|(m, _)| !matches!(m, InputMessage::System { .. }))
+            .unwrap_or(system_messages.len());
+        let empty_sys = || {
+            (
+                InputMessage::System {
+                    content: Prompt::new(),
+                    image_sources: Vec::new(),
+                    tools: None,
+                },
+                MessageProvenance::default(),
+            )
+        };
+        if insert_at == 0 {
+            system_messages.insert(0, empty_sys());
+            insert_at = 1;
+        }
+        if renders_tool_prompt {
+            system_messages.insert(insert_at, empty_sys());
+            insert_at += 1;
+        }
+        if has_response_format {
+            system_messages.insert(insert_at, empty_sys());
+        }
+    }
+    system_messages
+}
+
+/// Propagates part-attached UTF-8 byte spans and per-image untrusted flags through
+/// `DeepseekV4`/`DeepseekV41` normalization and rendering using exact closed-form byte
+/// arithmetic (zero substring search), guarded by fail-closed slice equality checks.
+fn propagate_provenance(
+    encoder: PromptEncoder,
+    conversation: &Conversation,
+    provenances: &[MessageProvenance],
+    rendered: &deepseek_recipe_encoding::RenderedPrompt,
+) -> Result<(Vec<(usize, usize)>, Vec<usize>)> {
+    if provenances
+        .iter()
+        .all(|p| p.untrusted_bytes.is_empty() && p.untrusted_images.is_empty())
+    {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let norm = match encoder {
+        PromptEncoder::DeepseekV41 => normalize_dsv41_with_provenance(conversation, provenances),
+        PromptEncoder::DeepseekV4 => normalize_dsv4_with_provenance(conversation, provenances),
+        PromptEncoder::Jinja | PromptEncoder::TmlV0 | PromptEncoder::RawText => unreachable!(),
+    };
+    if norm.len() + 1 != rendered.message_boundaries.len() {
+        return Err(invalid(format!(
+            "normalized DeepSeek message count {} does not match rendered boundary count {}",
+            norm.len(),
+            rendered.message_boundaries.len()
+        )));
+    }
+    const TOOL_OPEN: &str = "<tool_result>";
+    const TOOL_CLOSE: &str = "</tool_result>";
+    let user_token = SpecialToken::User.default_str();
+    let thinking_end_token = SpecialToken::ThinkingEnd.default_str();
+    let mut global_bytes: Vec<(usize, usize)> = Vec::new();
+    let mut all_untrusted_images: Vec<bool> = Vec::new();
+    for (idx, (msg, prov)) in norm.iter().enumerate() {
+        if matches!(
+            msg,
+            InputMessage::System { .. } | InputMessage::User { .. } | InputMessage::Tool { .. }
+        ) {
+            all_untrusted_images.extend(prov.untrusted_images.iter().copied());
+        }
+        if prov.untrusted_bytes.is_empty() {
+            continue;
+        }
+        let msg_start = rendered.message_boundaries[idx];
+        let msg_end = rendered.message_boundaries[idx + 1];
+        if msg_start > msg_end || msg_end > rendered.prompt.len() {
+            return Err(invalid("rendered DeepSeek message boundaries are out of range"));
+        }
+        match msg {
+            InputMessage::User { content, .. } => {
+                let text = content.as_str();
+                let content_end = msg_end;
+                let content_start = content_end
+                    .checked_sub(text.len())
+                    .filter(|&s| s >= msg_start)
+                    .ok_or_else(|| invalid("rendered DeepSeek user content length exceeds message bounds"))?;
+                let prefix = &rendered.prompt[msg_start..content_start];
+                if idx > 0 {
+                    let prev_is_user_or_tool = matches!(
+                        norm[idx - 1].0,
+                        InputMessage::User { .. } | InputMessage::Tool { .. }
+                    );
+                    let expected_prefix = if prev_is_user_or_tool { "\n\n" } else { user_token };
+                    if prefix != expected_prefix {
+                        return Err(invalid(
+                            "rendered DeepSeek user prefix does not match expected structural delimiter",
+                        ));
+                    }
+                } else if !prefix.ends_with(user_token) {
+                    return Err(invalid(
+                        "rendered leading DeepSeek user prefix does not end with user token",
+                    ));
+                }
+                if rendered.prompt.get(content_start..content_end) != Some(text) {
+                    return Err(invalid(
+                        "rendered DeepSeek user content failed fail-closed provenance alignment check",
+                    ));
+                }
+                for &(s, e) in &prov.untrusted_bytes {
+                    let (bs, be) = (content_start + s, content_start + e);
+                    if rendered.prompt.get(bs..be) != text.get(s..e) {
+                        return Err(invalid(
+                            "rendered DeepSeek user untrusted slice failed byte-exact verification",
+                        ));
+                    }
+                    global_bytes.push((bs, be));
+                }
+            }
+            InputMessage::Tool { content, .. } => {
+                let text = content.as_str();
+                let content_end = msg_end
+                    .checked_sub(TOOL_CLOSE.len())
+                    .ok_or_else(|| invalid("rendered DeepSeek tool message missing closing tag"))?;
+                let content_start = content_end
+                    .checked_sub(text.len())
+                    .ok_or_else(|| invalid("rendered DeepSeek tool content length exceeds message bounds"))?;
+                let open_start = content_start
+                    .checked_sub(TOOL_OPEN.len())
+                    .filter(|&s| s >= msg_start)
+                    .ok_or_else(|| invalid("rendered DeepSeek tool message missing opening tag"))?;
+                if rendered.prompt.get(open_start..content_start) != Some(TOOL_OPEN)
+                    || rendered.prompt.get(content_end..msg_end) != Some(TOOL_CLOSE)
+                    || rendered.prompt.get(content_start..content_end) != Some(text)
+                {
+                    return Err(invalid(
+                        "rendered DeepSeek tool_result failed fail-closed provenance alignment check",
+                    ));
+                }
+                let prefix = &rendered.prompt[msg_start..open_start];
+                if idx > 0 {
+                    let use_sep = match encoder {
+                        PromptEncoder::DeepseekV41 => matches!(
+                            norm[idx - 1].0,
+                            InputMessage::User { .. } | InputMessage::Tool { .. }
+                        ),
+                        PromptEncoder::DeepseekV4 => matches!(norm[idx - 1].0, InputMessage::Tool { .. }),
+                        _ => unreachable!(),
+                    };
+                    let expected_prefix = if use_sep { "\n\n" } else { user_token };
+                    if prefix != expected_prefix {
+                        return Err(invalid(
+                            "rendered DeepSeek tool prefix does not match expected structural delimiter",
+                        ));
+                    }
+                } else if !prefix.ends_with(user_token) {
+                    return Err(invalid(
+                        "rendered leading DeepSeek tool prefix does not end with user token",
+                    ));
+                }
+                for &(s, e) in &prov.untrusted_bytes {
+                    let (bs, be) = (content_start + s, content_start + e);
+                    if rendered.prompt.get(bs..be) != text.get(s..e) {
+                        return Err(invalid(
+                            "rendered DeepSeek tool untrusted slice failed byte-exact verification",
+                        ));
+                    }
+                    global_bytes.push((bs, be));
+                }
+            }
+            InputMessage::Assistant { content, .. } => {
+                let thinking_end = rendered
+                    .special_ranges
+                    .iter()
+                    .filter(|r| r.start >= msg_start && r.end <= msg_end)
+                    .find(|r| &rendered.prompt[(*r).clone()] == thinking_end_token)
+                    .ok_or_else(|| {
+                        invalid("rendered DeepSeek assistant message lacks a thinking delimiter")
+                    })?
+                    .end;
+                let content_start = thinking_end;
+                let content_end = content_start
+                    .checked_add(content.len())
+                    .filter(|&e| e <= msg_end)
+                    .ok_or_else(|| invalid("rendered DeepSeek assistant content exceeds message bounds"))?;
+                if rendered.prompt.get(content_start..content_end) != Some(content.as_str()) {
+                    return Err(invalid(
+                        "rendered DeepSeek assistant content failed fail-closed provenance alignment check",
+                    ));
+                }
+                for &(s, e) in &prov.untrusted_bytes {
+                    let (bs, be) = (content_start + s, content_start + e);
+                    if rendered.prompt.get(bs..be) != content.get(s..e) {
+                        return Err(invalid(
+                            "rendered DeepSeek assistant untrusted slice failed byte-exact verification",
+                        ));
+                    }
+                    global_bytes.push((bs, be));
+                }
+            }
+            InputMessage::System { .. } | InputMessage::LatestReminder { .. } => {
+                return Err(invalid(
+                    "system and reminder messages cannot carry untrusted provenance",
+                ));
+            }
+        }
+    }
+    if all_untrusted_images.len() != rendered.image_sources.len() {
+        return Err(invalid(format!(
+            "image provenance count {} does not match rendered image count {}",
+            all_untrusted_images.len(),
+            rendered.image_sources.len()
+        )));
+    }
+    if global_bytes.len() > 1 {
+        global_bytes.sort_unstable_by_key(|&(s, e)| (s, e));
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(global_bytes.len());
+        for (start, end) in global_bytes {
+            if let Some(last) = merged.last_mut()
+                && start <= last.1
+            {
+                last.1 = last.1.max(end);
+            } else {
+                merged.push((start, end));
+            }
+        }
+        global_bytes = merged;
+    }
+    let untrusted_image_indices = all_untrusted_images
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, untrusted)| untrusted.then_some(idx))
+        .collect();
+    Ok((global_bytes, untrusted_image_indices))
+}
+
 pub(super) fn render(
     frontend: &Frontend,
     messages: &[Json],
@@ -453,12 +1005,18 @@ pub(super) fn render_with_prefix(
     previous: Option<&super::RenderedPrefix>,
     build_prefix: bool,
 ) -> Result<(RenderedPrompt, Option<super::RenderedPrefix>, usize)> {
-    let (conversation, assistant_hints, reasoning_effort_score) =
+    let (conversation, assistant_hints, reasoning_effort_score, provenances) =
         conversation(frontend, messages, options)?;
     let rendered = official(
         frontend.prompt_encoder,
         &conversation,
         reasoning_effort_score,
+    )?;
+    let (global_untrusted_bytes, untrusted_image_indices) = propagate_provenance(
+        frontend.prompt_encoder,
+        &conversation,
+        &provenances,
+        &rendered,
     )?;
     let image_sources = rendered
         .image_sources
@@ -515,6 +1073,7 @@ pub(super) fn render_with_prefix(
                     token_ids: prev_ids,
                     special_cuts: prev_cuts,
                     mark_ends: prev_marks,
+                    untrusted_span_cache: prev_span_cache,
                 },
         }) = previous
     {
@@ -543,8 +1102,35 @@ pub(super) fn render_with_prefix(
                 prefix_images += 1;
             }
         }
+        // Fail closed to cold full-offset encode whenever any untrusted byte span
+        // straddles `cut_byte` OR misses `prev_span_cache` inside `[0..cut_byte)` (C2/C3 flip).
+        let mut prefix_span_entries: Vec<((usize, usize), [u32; 2])> = Vec::new();
+        let mut suffix_untrusted_bytes: Vec<(usize, usize)> = Vec::new();
+        let mut spans_cacheable = true;
+        if matched > 0 && cut_tok > 0 && !global_untrusted_bytes.is_empty() {
+            for &(bs, be) in &global_untrusted_bytes {
+                if bs < cut_byte && be > cut_byte {
+                    spans_cacheable = false;
+                    break;
+                }
+                if be <= cut_byte {
+                    match prev_span_cache.binary_search_by_key(&(bs, be), |&(range, _)| range) {
+                        Ok(idx) if (prev_span_cache[idx].1[1] as usize) <= cut_tok => {
+                            prefix_span_entries.push(prev_span_cache[idx]);
+                        }
+                        _ => {
+                            spans_cacheable = false;
+                            break;
+                        }
+                    }
+                } else {
+                    suffix_untrusted_bytes.push((bs - cut_byte, be - cut_byte));
+                }
+            }
+        }
         if matched > 0
             && cut_tok > 0
+            && spans_cacheable
             && !rendered
                 .message_boundaries
                 .iter()
@@ -593,6 +1179,16 @@ pub(super) fn render_with_prefix(
                         message_boundaries.push(shifted);
                     }
                 }
+                let suffix_span_entries = super::prefix::map_byte_spans_to_token_spans(
+                    &suffix_untrusted_bytes,
+                    cut_byte,
+                    &suffix_offsets,
+                    cut_tok,
+                )?;
+                let mut all_span_entries = prefix_span_entries;
+                all_span_entries.extend(suffix_span_entries);
+                let untrusted_token_spans =
+                    super::prefix::merge_mapped_token_spans(&all_span_entries);
                 let mut token_ids = Vec::with_capacity(total_tokens);
                 token_ids.extend_from_slice(&prev_ids[..cut_tok]);
                 token_ids.extend_from_slice(&suffix_ids);
@@ -619,6 +1215,7 @@ pub(super) fn render_with_prefix(
                             token_ids: token_ids.clone(),
                             special_cuts,
                             mark_ends,
+                            untrusted_span_cache: all_span_entries,
                         },
                     }
                 });
@@ -630,6 +1227,8 @@ pub(super) fn render_with_prefix(
                         image_checkpoint_hints: Vec::new(),
                         ordinary: Vec::new(),
                         message_boundaries,
+                        untrusted_token_spans,
+                        untrusted_image_indices,
                     },
                     next_prefix,
                     cut_tok,
@@ -656,6 +1255,13 @@ pub(super) fn render_with_prefix(
         &offsets,
         rendered.prompt.len(),
     )?;
+    let all_span_entries = super::prefix::map_byte_spans_to_token_spans(
+        &global_untrusted_bytes,
+        0,
+        &offsets,
+        0,
+    )?;
+    let untrusted_token_spans = super::prefix::merge_mapped_token_spans(&all_span_entries);
     let next_prefix = build_prefix.then(|| {
         let mark_ends = super::prefix::record_mark_ends(
             &rendered.message_boundaries,
@@ -668,6 +1274,7 @@ pub(super) fn render_with_prefix(
                 token_ids: token_ids.clone(),
                 special_cuts,
                 mark_ends,
+                untrusted_span_cache: all_span_entries,
             },
         }
     });
@@ -679,6 +1286,8 @@ pub(super) fn render_with_prefix(
             image_checkpoint_hints: Vec::new(),
             ordinary: Vec::new(),
             message_boundaries,
+            untrusted_token_spans,
+            untrusted_image_indices,
         },
         next_prefix,
         0,
@@ -797,17 +1406,17 @@ mod tests {
             {"type": "image_url", "image_url": {"url": "DATA:IMAGE/JPEG;CHARSET=UTF-8;BASE64,AA=="}},
             {"type": "text", "text": "describe"}
         ]);
-        let (_, images) = content(&blocks, &[]).unwrap();
+        let (_, images, _) = content(&blocks, None, &[]).unwrap();
         assert_eq!(images.len(), 1);
 
         let bad = serde_json::json!([
             {"type": "image_url", "image_url": {"url": "https://example.com/photo.png"}}
         ]);
-        assert!(content(&bad, &[]).is_err());
+        assert!(content(&bad, None, &[]).is_err());
 
         let non_ascii = serde_json::json!([
             {"type": "image_url", "image_url": {"url": "éééééééééééé"}}
         ]);
-        assert!(content(&non_ascii, &[]).is_err());
+        assert!(content(&non_ascii, None, &[]).is_err());
     }
 }

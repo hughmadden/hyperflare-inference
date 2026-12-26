@@ -938,6 +938,10 @@ impl Server {
                 )
             }
         };
+        aliases
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .attach_overlays(overlays.clone());
         let observatory = match &runtime {
             ServingRuntime::Text {
                 model: text_runtime,
@@ -1438,12 +1442,12 @@ impl Drop for Server {
 /// Routes generation and model discovery behind API-key authentication; health
 /// and metrics expose no request content and stay unauthenticated.
 fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize) -> Router {
-    if !served_names.is_empty() {
-        state
-            .aliases
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .sync_served_names(served_names);
+    {
+        let mut guard = state.aliases.write().unwrap_or_else(|e| e.into_inner());
+        guard.attach_overlays(state.overlays.clone());
+        if !served_names.is_empty() {
+            guard.sync_served_names(served_names);
+        }
     }
     let mut authed = Router::new()
         .merge(

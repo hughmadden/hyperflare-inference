@@ -249,6 +249,8 @@ mod tests {
             image_sources: vec![],
             image_checkpoint_hints: vec![],
             ordinary: vec![],
+            untrusted_token_spans: vec![],
+            untrusted_image_indices: vec![],
         };
         let layout = ImageTokenLayout {
             feature_token: img_id,

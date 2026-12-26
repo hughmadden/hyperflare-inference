@@ -93,6 +93,8 @@ pub(super) struct PreparedInference {
     pub echo: String,
     pub prefix: Option<crate::frontend::RenderedPrefix>,
     pub sampling_clamps: SamplingClamps,
+    /// Number of tail span gaps collapsed by KV-prefix-preserving coalescing (`0` when uncoalesced).
+    pub untrusted_spans_coalesced: usize,
 }
 
 impl PreparedInference {
@@ -109,8 +111,66 @@ impl PreparedInference {
             echo: self.echo.clone(),
             prefix: None,
             sampling_clamps: self.sampling_clamps,
+            untrusted_spans_coalesced: self.untrusted_spans_coalesced,
         }
     }
+}
+
+/// Shifts sorted, disjoint pre-expansion `[start, end)` token spans across `token_expansions`
+/// in a single `O(N + M)` sweep (matching `message_boundaries` expansion shifting).
+fn shift_untrusted_spans_across_expansions(
+    spans: &[[u32; 2]],
+    token_expansions: &[(usize, usize)],
+) -> Result<Vec<[u32; 2]>> {
+    if spans.is_empty() {
+        return Ok(Vec::new());
+    }
+    if token_expansions.is_empty() {
+        return Ok(spans.to_vec());
+    }
+    let mut expansions = token_expansions.iter().peekable();
+    let mut additional = 0usize;
+    let mut shifted = Vec::with_capacity(spans.len());
+    for &[start, end] in spans {
+        let orig_start = start as usize;
+        while let Some(&(index, count)) = expansions.peek() {
+            if *index >= orig_start {
+                break;
+            }
+            additional += *count;
+            expansions.next();
+        }
+        let new_start = orig_start
+            .checked_add(additional)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| {
+                Error::admission(
+                    AdmissionError::Invalid,
+                    "shifted untrusted span start exceeds u32",
+                )
+            })?;
+        let orig_end = end as usize;
+        while let Some(&(index, count)) = expansions.peek() {
+            if *index >= orig_end {
+                break;
+            }
+            additional += *count;
+            expansions.next();
+        }
+        let new_end = orig_end
+            .checked_add(additional)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| {
+                Error::admission(
+                    AdmissionError::Invalid,
+                    "shifted untrusted span end exceeds u32",
+                )
+            })?;
+        if new_end > new_start {
+            shifted.push([new_start, new_end]);
+        }
+    }
+    Ok(shifted)
 }
 
 pub(super) fn prepare_inference(
@@ -344,6 +404,8 @@ fn prepare_inference_inner(
                 image_sources: Vec::new(),
                 image_checkpoint_hints: Vec::new(),
                 ordinary: Vec::new(),
+                untrusted_token_spans: Vec::new(),
+                untrusted_image_indices: Vec::new(),
             },
             echo,
             None,
@@ -711,11 +773,25 @@ fn prepare_inference_inner(
     } else {
         Vec::new()
     };
-    let untrusted_spans = if opts.untrusted_image_indices.is_empty() {
-        opts.untrusted_spans.clone()
+    let has_w1_spans = !rendered.untrusted_token_spans.is_empty()
+        || !rendered.untrusted_image_indices.is_empty();
+    let (untrusted_spans, untrusted_spans_coalesced) = if !has_w1_spans
+        && opts.untrusted_image_indices.is_empty()
+    {
+        (opts.untrusted_spans.clone(), 0usize)
     } else {
         let mut merged = opts.untrusted_spans.clone();
-        for &img_idx in &opts.untrusted_image_indices {
+        if !rendered.untrusted_token_spans.is_empty() {
+            merged.extend(shift_untrusted_spans_across_expansions(
+                &rendered.untrusted_token_spans,
+                &token_expansions,
+            )?);
+        }
+        for &img_idx in opts
+            .untrusted_image_indices
+            .iter()
+            .chain(rendered.untrusted_image_indices.iter())
+        {
             let image = conditioned_inputs.get(img_idx).ok_or_else(|| {
                 Error::admission(
                     AdmissionError::Invalid,
@@ -735,7 +811,15 @@ fn prepare_inference_inner(
                 merged.push([start, end]);
             }
         }
-        super::overlays::canonicalize_untrusted_spans(&merged)?
+        if opts.w1_provenance_supplied && !opts.raw_untrusted_spans_supplied {
+            let coalesced = super::overlays::canonicalize_untrusted_spans_with_tail_coalescing(
+                &merged,
+                super::overlays::MAX_UNTRUSTED_SPANS,
+            )?;
+            (coalesced.spans, coalesced.coalesced_gaps)
+        } else {
+            (super::overlays::canonicalize_untrusted_spans(&merged)?, 0)
+        }
     };
     super::overlays::validate_untrusted_spans_within(&untrusted_spans, tokens.len())?;
     Ok(PreparedInference {
@@ -778,6 +862,7 @@ fn prepare_inference_inner(
         echo,
         prefix,
         sampling_clamps,
+        untrusted_spans_coalesced,
     })
 }
 
@@ -2384,3 +2469,90 @@ mod tml_tests;
 #[cfg(test)]
 #[path = "request/clamp_tests.rs"]
 mod clamp_tests;
+
+#[cfg(test)]
+mod w1_span_tests {
+    use super::*;
+    use crate::cache::{OverlayDigest, PrefixHistory, untrusted_span_conditioning_events};
+    use crate::server::overlays::{
+        MAX_UNTRUSTED_SPANS, canonicalize_untrusted_spans,
+        canonicalize_untrusted_spans_with_tail_coalescing, untrusted_spans_digest,
+    };
+
+    #[test]
+    fn w1_expansion_shifting_tail_coalescing_and_causal_prefix_hash_parity() {
+        // 1. O(N+M) shift across image expansions before, between, and after text spans.
+        //    Pre-expansion: [T0, T1, IMG0(idx=2, +9), T3, T4, IMG1(idx=5, +15), T6, T7]
+        let pre_spans = vec![[0, 2], [3, 5], [6, 8]];
+        let expansions = vec![(2, 9), (5, 15)];
+        let shifted = shift_untrusted_spans_across_expansions(&pre_spans, &expansions).unwrap();
+        assert_eq!(shifted, vec![[0, 2], [12, 14], [30, 32]]);
+
+        // Span straddling an image placeholder expands cleanly to cover the full image.
+        assert_eq!(
+            shift_untrusted_spans_across_expansions(&[[2, 3]], &[(2, 9)]).unwrap(),
+            vec![[2, 12]]
+        );
+
+        // 2. Tail coalescing preserves first 63 spans verbatim while admin strict cap rejects 65!
+        let spans_64: Vec<[u32; 2]> = (0..64).map(|i| [i * 10 + 1, i * 10 + 5]).collect();
+        let spans_70: Vec<[u32; 2]> = (0..70).map(|i| [i * 10 + 1, i * 10 + 5]).collect();
+        assert!(canonicalize_untrusted_spans(&spans_70).is_err());
+
+        let c64 =
+            canonicalize_untrusted_spans_with_tail_coalescing(&spans_64, MAX_UNTRUSTED_SPANS)
+                .unwrap();
+        assert_eq!(c64.spans, spans_64);
+        assert_eq!(c64.coalesced_gaps, 0);
+
+        let c70 =
+            canonicalize_untrusted_spans_with_tail_coalescing(&spans_70, MAX_UNTRUSTED_SPANS)
+                .unwrap();
+        assert_eq!(c70.spans.len(), MAX_UNTRUSTED_SPANS);
+        assert_eq!(c70.coalesced_gaps, 6);
+        assert_eq!(&c70.spans[..63], &spans_70[..63]);
+        assert_eq!(c70.spans[63], [spans_70[63][0], spans_70[69][1]]);
+
+        // 3. Causal-toggle PrefixHistory hash parity: extending a 64-span session to 70 spans
+        //    (tail-coalesced at span 63) preserves 100% identical checkpoint hashes for ALL
+        //    positions strictly before `spans[63][0]`!
+        let tokens_long: Vec<u32> = (0..800).map(|i| (i % 97) + 1).collect();
+        let model_id = [0x42u8; 32];
+        let params = [("span_lora_slot", 1.0_f32), ("span_lora_scale", 1.0_f32)];
+        let make_hist = |spans: &[[u32; 2]], len: usize| {
+            let digest = OverlayDigest {
+                span_lora_slot_digest: Some([0xAB; 32]),
+                span_lora_scale_bits: Some(1.0_f32.to_bits()),
+                untrusted_spans_digest: untrusted_spans_digest(spans),
+                ..Default::default()
+            };
+            let mut hist = PrefixHistory::with_core_parameters_salt_and_overlay(
+                model_id,
+                params,
+                None,
+                Some(digest),
+            );
+            hist.append(
+                &tokens_long[..len],
+                &untrusted_span_conditioning_events(spans, len),
+            )
+            .unwrap();
+            hist
+        };
+        let hist_64 = make_hist(&c64.spans, 650);
+        let hist_70 = make_hist(&c70.spans, 750);
+        let boundary = u64::from(spans_70[63][0]);
+        assert_eq!(
+            hist_64.key_at(boundary),
+            hist_70.key_at(boundary),
+            "KV prefix hash must stay 100% identical up to s_63 after tail coalescing"
+        );
+        // After the coalesced tail gap (inside [s_63, e_69]), hashes MUST diverge!
+        let after_tail_start = u64::from(spans_70[63][1] + 2);
+        assert_ne!(
+            hist_64.key_at(after_tail_start),
+            hist_70.key_at(after_tail_start),
+            "KV prefix hash must diverge once the coalesced tail span masks a former gap"
+        );
+    }
+}

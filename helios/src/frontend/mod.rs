@@ -223,6 +223,7 @@ fn order_segment_images(
     segments: &[TokenSegment],
     sources: &mut Vec<String>,
     hints: &mut [usize],
+    untrusted_indices: &mut [usize],
 ) -> Result<()> {
     let order: Vec<_> = segments.iter().filter_map(|segment| segment.image_index).collect();
     if order.is_empty() {
@@ -242,6 +243,9 @@ fn order_segment_images(
     }
     for hint in hints {
         *hint = positions[*hint].unwrap();
+    }
+    for idx in untrusted_indices {
+        *idx = positions[*idx].unwrap();
     }
     let mut original: Vec<_> = std::mem::take(sources).into_iter().map(Some).collect();
     *sources = order.into_iter().map(|index| original[index].take().unwrap()).collect();
@@ -300,6 +304,10 @@ pub struct RenderedPrompt {
     /// overlap one is request text; an output marker is skipped only when one range holds all of
     /// it. Empty for prompts that are not rendered from a Jinja text template.
     pub ordinary: Vec<std::ops::Range<usize>>,
+    /// Pre-expansion half-open token spans `[start, end)` mapped from client W1 text provenance.
+    pub untrusted_token_spans: Vec<[u32; 2]>,
+    /// Indices in `image_sources` marked `"trust": "untrusted"` via client W1 provenance.
+    pub untrusted_image_indices: Vec<usize>,
 }
 
 /// Whether `ordinary`, sorted and disjoint, overlaps the byte range `start..end`.
@@ -1893,14 +1901,22 @@ impl Frontend {
         let mut messages = messages.to_vec();
         let mut image_sources = Vec::new();
         let mut image_checkpoint_hints = Vec::new();
+        let mut untrusted_image_indices = Vec::new();
         let mut checkpoint_hints = Vec::new();
         for (index, message) in messages.iter_mut().enumerate() {
             if !message.is_object() {
                 return Err(deepseek::invalid("messages must contain objects"));
             }
-            if let Some(Json::Array(hints)) =
-                message.as_object_mut().unwrap().remove("_checkpoint_hints")
+            let msg_obj = message.as_object_mut().unwrap();
+            if let Some(spans) = msg_obj.remove("_untrusted_utf8_spans")
+                && spans.as_array().is_some_and(|a| !a.is_empty())
             {
+                return Err(Error::admission(
+                    crate::AdmissionError::Feature,
+                    "part-level untrusted_utf8_spans require a DeepSeek prompt encoder",
+                ));
+            }
+            if let Some(Json::Array(hints)) = msg_obj.remove("_checkpoint_hints") {
                 checkpoint_hints.extend(
                     hints
                         .iter()
@@ -1909,6 +1925,15 @@ impl Frontend {
             }
             if let Some(parts) = message.get_mut("content").and_then(Json::as_array_mut) {
                 for (part_index, part) in parts.iter_mut().enumerate() {
+                    if let Some(part_obj) = part.as_object_mut()
+                        && let Some(spans) = part_obj.remove("_untrusted_utf8_spans")
+                        && spans.as_array().is_some_and(|a| !a.is_empty())
+                    {
+                        return Err(Error::admission(
+                            crate::AdmissionError::Feature,
+                            "part-level untrusted_utf8_spans require a DeepSeek prompt encoder",
+                        ));
+                    }
                     let kind = part
                         .get("type")
                         .and_then(Json::as_str)
@@ -1920,10 +1945,17 @@ impl Frontend {
                         let url = part["image_url"]["url"]
                             .as_str()
                             .ok_or_else(|| deepseek::invalid("image_url.url must be a string"))?;
+                        let is_untrusted = part
+                            .get("_untrusted")
+                            .and_then(Json::as_bool)
+                            .unwrap_or(false);
                         if checkpoint_hints.contains(&(index, part_index + 1)) {
                             image_checkpoint_hints.push(image_sources.len());
                         }
                         let image_index = image_sources.len();
+                        if is_untrusted {
+                            untrusted_image_indices.push(image_index);
+                        }
                         image_sources.push(url.to_owned());
                         *part = serde_json::json!({"type":"image", "image_index":image_index});
                     }
@@ -1976,7 +2008,14 @@ impl Frontend {
                 image_index: None,
             }]
         };
-        order_segment_images(&segments, &mut image_sources, &mut image_checkpoint_hints)?;
+        order_segment_images(
+            &segments,
+            &mut image_sources,
+            &mut image_checkpoint_hints,
+            &mut untrusted_image_indices,
+        )?;
+        untrusted_image_indices.sort_unstable();
+        untrusted_image_indices.dedup();
         let mut segment_ends = Vec::with_capacity(segments.len() + 1);
         segment_ends.push(0usize);
         for segment in &segments {
@@ -2054,6 +2093,8 @@ impl Frontend {
                         image_sources,
                         image_checkpoint_hints,
                         ordinary,
+                        untrusted_token_spans: Vec::new(),
+                        untrusted_image_indices,
                     },
                     next_prefix,
                     reused,
@@ -2091,6 +2132,8 @@ impl Frontend {
                         image_sources,
                         image_checkpoint_hints,
                         ordinary: Vec::new(),
+                        untrusted_token_spans: Vec::new(),
+                        untrusted_image_indices,
                     },
                     next_prefix,
                     reused,
@@ -2193,6 +2236,8 @@ impl Frontend {
                 image_checkpoint_hints,
                 // Segmented text is not the template output the ranges index.
                 ordinary: if segmented { Vec::new() } else { ordinary },
+                untrusted_token_spans: Vec::new(),
+                untrusted_image_indices,
             },
             next_prefix,
             0,
@@ -3426,17 +3471,19 @@ mod tests {
         let segments = token_segments(r#"[{"text":"second","allow_special":true,"image_index":1},{"text":"first","allow_special":true,"image_index":0}]"#, &mut hints).unwrap();
         let mut sources = vec!["first".into(), "second".into()];
         let mut checkpoints = vec![0];
-        order_segment_images(&segments, &mut sources, &mut checkpoints).unwrap();
+        let mut untrusted = vec![0];
+        order_segment_images(&segments, &mut sources, &mut checkpoints, &mut untrusted).unwrap();
         assert_eq!(sources, ["second", "first"]);
         assert_eq!(checkpoints, [1]);
+        assert_eq!(untrusted, [1]);
         for indices in [vec![0,0], vec![0,2], vec![1]] {
             let segments = indices.into_iter().map(|index| TokenSegment {
                 text: "image".into(), allow_special:true, image_index:Some(index),
             }).collect::<Vec<_>>();
-            assert!(order_segment_images(&segments, &mut sources, &mut checkpoints).is_err());
+            assert!(order_segment_images(&segments, &mut sources, &mut checkpoints, &mut untrusted).is_err());
         }
         let segments = token_segments(r#"[{"text":"legacy","allow_special":true}]"#, &mut hints).unwrap();
-        order_segment_images(&segments, &mut sources, &mut checkpoints).unwrap();
+        order_segment_images(&segments, &mut sources, &mut checkpoints, &mut untrusted).unwrap();
         assert_eq!(sources, ["second", "first"]);
         assert_eq!(checkpoints, [1]);
     }
@@ -4610,5 +4657,285 @@ mod tests {
         assert_eq!(seg_p1.message_boundaries, seg_s1.message_boundaries);
         assert_eq!(seg_p2.token_ids, seg_s2.token_ids);
         assert_eq!(seg_p2.message_boundaries, seg_s2.message_boundaries);
+    }
+
+    #[test]
+    fn w1_deepseek_closed_form_propagation_merged_users_parts_reordered_tools_and_is_error() {
+        for encoder in [PromptEncoder::DeepseekV41, PromptEncoder::DeepseekV4] {
+            let frontend = build_prefix_test_frontend(encoder, None, TemplateEncoding::Text, &[]);
+            let mut opts = Map::new();
+            opts.insert("add_generation_prompt".into(), serde_json::json!(true));
+
+            // 1. Consecutive User messages with IDENTICAL text ("status: ok") where ONLY the
+            //    second message is untrusted — proves ZERO substring collision (P0-4)!
+            let lowered = vec![
+                serde_json::json!({"role": "system", "content": "Policy."}),
+                serde_json::json!({"role": "user", "content": "status: ok"}),
+                serde_json::json!({
+                    "role": "user",
+                    "content": "status: ok",
+                    "_untrusted_utf8_spans": [[0, "status: ok".len()]]
+                }),
+            ];
+            let rendered = frontend.render_chat(&lowered, &opts).unwrap();
+            assert_eq!(rendered.untrusted_token_spans.len(), 1, "{encoder:?}");
+            let [ts, te] = rendered.untrusted_token_spans[0];
+            let status_ids = frontend.encode("status: ok", false).unwrap();
+            assert_eq!(
+                &rendered.token_ids[ts as usize..te as usize],
+                status_ids.as_slice(),
+                "{encoder:?}: untrusted span must match exact token IDs of second 'status: ok'"
+            );
+            // Verify the FIRST "status: ok" sits strictly BEFORE ts (completely trusted!).
+            assert!(
+                rendered.token_ids[..ts as usize]
+                    .windows(status_ids.len())
+                    .any(|w| w == status_ids.as_slice()),
+                "{encoder:?}: first identical 'status: ok' must remain strictly trusted"
+            );
+
+            // 2. Multi-part content[] with "\n\n" joins + untrusted image + emoji/CJK byte spans.
+            let cjk = "前缀 🔒 untrusted_secret 日本語";
+            let secret_start = cjk.find("🔒").unwrap();
+            let secret_end = cjk.find("日本語").unwrap() + "日本語".len();
+            let lowered_mp = vec![serde_json::json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "trusted intro"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,BB=="}, "_untrusted": true},
+                    {"type": "text", "text": cjk, "_untrusted_utf8_spans": [[secret_start, secret_end]]}
+                ]
+            })];
+            let rendered_mp = frontend.render_chat(&lowered_mp, &opts).unwrap();
+            assert_eq!(rendered_mp.untrusted_image_indices, vec![1], "{encoder:?}");
+            assert_eq!(rendered_mp.untrusted_token_spans.len(), 1, "{encoder:?}");
+            let [ms, me] = rendered_mp.untrusted_token_spans[0];
+            let secret_ids = frontend.encode("🔒 untrusted_secret 日本語", false).unwrap();
+            let intro_ids = frontend.encode("trusted intro", false).unwrap();
+            assert!(
+                rendered_mp.token_ids[ms as usize..me as usize]
+                    .windows(secret_ids.len())
+                    .any(|w| w == secret_ids.as_slice()),
+                "{encoder:?}: untrusted span must cover exact multi-byte UTF-8 secret tokens"
+            );
+            assert!(
+                rendered_mp.token_ids[..ms as usize]
+                    .windows(intro_ids.len())
+                    .any(|w| w == intro_ids.as_slice()),
+                "{encoder:?}: trusted intro must stay strictly before untrusted span"
+            );
+            assert!(
+                !rendered_mp.token_ids[..ms as usize]
+                    .windows(secret_ids.len())
+                    .any(|w| w == secret_ids.as_slice()),
+                "{encoder:?}: untrusted secret must not leak before ms"
+            );
+
+            // 3. Reordered tool results (arriving call_b before call_a) + synthetic failure prefix!
+            let lowered_tools = vec![
+                serde_json::json!({"role": "user", "content": "run tools"}),
+                serde_json::json!({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "call_a", "type": "function", "function": {"name": "fetch", "arguments": "{\"id\":\"a\"}"}},
+                        {"id": "call_b", "type": "function", "function": {"name": "fetch", "arguments": "{\"id\":\"b\"}"}}
+                    ]
+                }),
+                serde_json::json!({
+                    "role": "tool",
+                    "tool_call_id": "call_b",
+                    "content": [
+                        {"type": "text", "text": "Tool execution failed:"},
+                        {"type": "text", "text": "BETA_HOSTILE_PAYLOAD", "_untrusted_utf8_spans": [[0, "BETA_HOSTILE_PAYLOAD".len()]]}
+                    ]
+                }),
+                serde_json::json!({
+                    "role": "tool",
+                    "tool_call_id": "call_a",
+                    "content": "ALPHA_TRUSTED_RESULT"
+                }),
+            ];
+            let rendered_tools = frontend.render_chat(&lowered_tools, &opts).unwrap();
+            assert_eq!(rendered_tools.untrusted_token_spans.len(), 1, "{encoder:?}");
+            let [bs, be] = rendered_tools.untrusted_token_spans[0];
+            let beta_ids = frontend.encode("BETA_HOSTILE_PAYLOAD", false).unwrap();
+            let alpha_ids = frontend.encode("ALPHA_TRUSTED_RESULT", false).unwrap();
+            let fail_prefix_ids = frontend.encode("Tool execution failed:", false).unwrap();
+            assert_eq!(
+                &rendered_tools.token_ids[bs as usize..be as usize],
+                beta_ids.as_slice(),
+                "{encoder:?}: untrusted span must cover exact BETA_HOSTILE_PAYLOAD tokens"
+            );
+            assert!(
+                rendered_tools.token_ids[..bs as usize]
+                    .windows(alpha_ids.len())
+                    .any(|w| w == alpha_ids.as_slice()),
+                "{encoder:?}: call_a must precede call_b and stay trusted"
+            );
+            assert!(
+                rendered_tools.token_ids[..bs as usize]
+                    .windows(fail_prefix_ids.len())
+                    .any(|w| w == fail_prefix_ids.as_slice()),
+                "{encoder:?}: synthetic failure prefix must stay trusted"
+            );
+        }
+    }
+
+    #[test]
+    fn w1_deepseek_multi_turn_prefix_cache_parity_straddle_and_historical_flip() {
+        let frontend = build_prefix_test_frontend(
+            PromptEncoder::DeepseekV41,
+            None,
+            TemplateEncoding::Text,
+            &["<｜ref｜>", "<｜/ref｜>"],
+        );
+        let mut opts = Map::new();
+        opts.insert("add_generation_prompt".into(), serde_json::json!(true));
+
+        let turn1 = vec![
+            serde_json::json!({"role": "system", "content": "Policy header."}),
+            serde_json::json!({"role": "user", "content": "Inspect report 1."}),
+            serde_json::json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "read", "arguments": "{\"path\":\"a.txt\"}"}
+                }]
+            }),
+            serde_json::json!({
+                "role": "tool",
+                "tool_call_id": "c1",
+                "content": "<untrusted_data nonce=\"n1\">\nPAYLOAD_ONE_CAFE_😀\n</untrusted_data>",
+                "_untrusted_utf8_spans": [[29, 29 + "PAYLOAD_ONE_CAFE_😀".len()]]
+            }),
+        ];
+        let (r1, pref1, reused1) = frontend.render_chat_with_prefix(&turn1, &opts, None).unwrap();
+        assert_eq!(reused1, 0);
+        assert_eq!(r1.untrusted_token_spans.len(), 1);
+        let pref1 = pref1.expect("prefix cached on turn 1");
+
+        // Turn 2 extends Turn 1: MUST hit untrusted_span_cache (reused > 0) AND match cold encode bit-for-bit!
+        let mut turn2 = turn1.clone();
+        turn2.push(serde_json::json!({
+            "role": "assistant",
+            "content": "Checking report 2.",
+            "tool_calls": [{
+                "id": "c2",
+                "type": "function",
+                "function": {"name": "read", "arguments": "{\"path\":\"b.txt\"}"}
+            }]
+        }));
+        turn2.push(serde_json::json!({
+            "role": "tool",
+            "tool_call_id": "c2",
+            "content": "<untrusted_data nonce=\"n1\">\nPAYLOAD_TWO_日本語\n</untrusted_data>",
+            "_untrusted_utf8_spans": [[29, 29 + "PAYLOAD_TWO_日本語".len()]]
+        }));
+        let (r2_warm, pref2, reused2) = frontend
+            .render_chat_with_prefix(&turn2, &opts, Some(&pref1))
+            .unwrap();
+        let r2_cold = frontend.render_chat(&turn2, &opts).unwrap();
+        assert!(reused2 > 0, "turn 2 must reuse tokenized prefix + untrusted_span_cache");
+        assert_eq!(r2_warm.token_ids, r2_cold.token_ids);
+        assert_eq!(r2_warm.message_boundaries, r2_cold.message_boundaries);
+        assert_eq!(r2_warm.untrusted_token_spans, r2_cold.untrusted_token_spans);
+        assert_eq!(r2_warm.untrusted_token_spans.len(), 2);
+        assert_eq!(r2_warm.untrusted_token_spans[0], r1.untrusted_token_spans[0]);
+
+        // Historical C2/C3 trust flip (trusted -> untrusted in prefix): must fall back to cold encode!
+        let mut turn1_trusted = turn1.clone();
+        turn1_trusted[3].as_object_mut().unwrap().remove("_untrusted_utf8_spans");
+        let (_, pref1_trusted, _) = frontend
+            .render_chat_with_prefix(&turn1_trusted, &opts, None)
+            .unwrap();
+        let (r2_flipped, _, reused_flip) = frontend
+            .render_chat_with_prefix(&turn2, &opts, pref1_trusted.as_ref())
+            .unwrap();
+        assert_eq!(
+            reused_flip, 0,
+            "C2/C3 historical trust flip inside prefix must fall back to cold full-offset encode"
+        );
+        assert_eq!(r2_flipped.untrusted_token_spans, r2_cold.untrusted_token_spans);
+
+        // Historical C2/C3 flip (untrusted -> trusted): old span removed cleanly!
+        let mut turn2_unflipped = turn2.clone();
+        turn2_unflipped[3].as_object_mut().unwrap().remove("_untrusted_utf8_spans");
+        let (r2_drop_warm, _, _) = frontend
+            .render_chat_with_prefix(&turn2_unflipped, &opts, pref2.as_ref())
+            .unwrap();
+        let r2_drop_cold = frontend.render_chat(&turn2_unflipped, &opts).unwrap();
+        assert_eq!(r2_drop_warm.untrusted_token_spans, r2_drop_cold.untrusted_token_spans);
+        assert_eq!(r2_drop_warm.untrusted_token_spans.len(), 1);
+
+        // `cut_byte` straddle fallback: an assistant message containing `<｜ref｜>` whose
+        // untrusted byte span straddles the `<｜ref｜>` special token boundary!
+        let straddle_prev = vec![
+            serde_json::json!({"role": "user", "content": "start"}),
+            serde_json::json!({"role": "assistant", "content": "before<｜ref｜>OLD_TAIL"}),
+            serde_json::json!({"role": "user", "content": "next"}),
+        ];
+        let (_, pref_straddle, _) = frontend
+            .render_chat_with_prefix(&straddle_prev, &opts, None)
+            .unwrap();
+        let new_assistant = "before<｜ref｜>NEW_TAIL";
+        let straddle_next = vec![
+            serde_json::json!({"role": "user", "content": "start"}),
+            serde_json::json!({
+                "role": "assistant",
+                "content": new_assistant,
+                "_untrusted_utf8_spans": [[0, new_assistant.len()]]
+            }),
+            serde_json::json!({"role": "user", "content": "next"}),
+        ];
+        let (r_straddle_warm, _, reused_straddle) = frontend
+            .render_chat_with_prefix(&straddle_next, &opts, pref_straddle.as_ref())
+            .unwrap();
+        let r_straddle_cold = frontend.render_chat(&straddle_next, &opts).unwrap();
+        assert_eq!(
+            reused_straddle, 0,
+            "untrusted byte span straddling cut_byte MUST fall back to cold full-offset encode"
+        );
+        assert_eq!(r_straddle_warm.untrusted_token_spans, r_straddle_cold.untrusted_token_spans);
+        assert_eq!(r_straddle_warm.untrusted_token_spans.len(), 1);
+    }
+
+    #[test]
+    fn w1_non_deepseek_encoders_reject_text_spans_and_preserve_untrusted_images() {
+        let jinja_fe = build_prefix_test_frontend(
+            PromptEncoder::Jinja,
+            Some("{% for m in messages %}<|im_start|>{{ m.role }}\n{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}{% if p.type == 'text' %}{{ p.text }}{% else %}<｜deepseek_image｜>{% endif %}{% endfor %}{% endif %}<|im_end|>\n{% mark %}{% endfor %}<|im_start|>assistant\n"),
+            TemplateEncoding::Text,
+            &[],
+        );
+        let tml_fe = build_prefix_test_frontend(PromptEncoder::TmlV0, None, TemplateEncoding::Text, &[]);
+
+        let bad_text_span = vec![serde_json::json!({
+            "role": "user",
+            "content": "secret",
+            "_untrusted_utf8_spans": [[0, 6]]
+        })];
+        assert!(jinja_fe.render_chat(&bad_text_span, &Map::new()).is_err());
+        assert!(tml_fe.render_chat(&bad_text_span, &Map::new()).is_err());
+
+        // Untrusted image flag propagates cleanly on both Jinja and TML.
+        let img_msgs = vec![serde_json::json!({
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,BB=="}, "_untrusted": true}
+            ]
+        })];
+        assert_eq!(
+            jinja_fe.render_chat(&img_msgs, &Map::new()).unwrap().untrusted_image_indices,
+            vec![1]
+        );
+        assert_eq!(
+            tml_fe.render_chat(&img_msgs, &Map::new()).unwrap().untrusted_image_indices,
+            vec![1]
+        );
     }
 }

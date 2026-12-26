@@ -76,6 +76,7 @@ pub(super) struct Decoded {
     pub core_parameters_supplied: bool,
     pub untrusted_spans_supplied: bool,
     pub untrusted_image_indices_supplied: bool,
+    pub w1_provenance_supplied: bool,
     pub request: inference::Request,
     pub stream: bool,
     pub echo: bool,

@@ -236,6 +236,7 @@ struct Prompt<'a> {
     text: String,
     boundaries: Vec<usize>,
     image_sources: Vec<String>,
+    untrusted_image_indices: Vec<usize>,
 }
 
 impl Prompt<'_> {
@@ -301,6 +302,9 @@ impl Prompt<'_> {
                     self.control(self.tokens.image)?;
                     self.control(placeholder)?;
                     self.control(self.tokens.end)?;
+                    if part.get("_untrusted").and_then(Json::as_bool) == Some(true) {
+                        self.untrusted_image_indices.push(self.image_sources.len());
+                    }
                     self.image_sources.push(url.to_owned());
                 }
                 _ => return Err(invalid("unsupported TMLv0 content block")),
@@ -417,6 +421,7 @@ pub(super) fn render_with_prefix(
         text: String::new(),
         boundaries: Vec::new(),
         image_sources: Vec::new(),
+        untrusted_image_indices: Vec::new(),
     };
     let declaration = (!tools.is_empty()).then(|| declarations(tools)).transpose()?;
     let first_turn = messages
@@ -442,7 +447,43 @@ pub(super) fn render_with_prefix(
     let mut call_bindings = Vec::new();
     let mut start_index = 0usize;
     let mut reused_tokens = 0usize;
+    for message in messages {
+        if message
+            .get("_untrusted_utf8_spans")
+            .and_then(Json::as_array)
+            .is_some_and(|a| !a.is_empty())
+        {
+            return Err(crate::Error::admission(
+                crate::AdmissionError::Feature,
+                "part-level untrusted_utf8_spans require a DeepSeek prompt encoder",
+            ));
+        }
+        if let Some(parts) = message.get("content").and_then(Json::as_array) {
+            for part in parts {
+                if part
+                    .get("_untrusted_utf8_spans")
+                    .and_then(Json::as_array)
+                    .is_some_and(|a| !a.is_empty())
+                {
+                    return Err(crate::Error::admission(
+                        crate::AdmissionError::Feature,
+                        "part-level untrusted_utf8_spans require a DeepSeek prompt encoder",
+                    ));
+                }
+            }
+        }
+    }
+    let has_untrusted_images = messages.iter().any(|m| {
+        m.get("content")
+            .and_then(Json::as_array)
+            .is_some_and(|parts| {
+                parts
+                    .iter()
+                    .any(|p| p.get("_untrusted").and_then(Json::as_bool) == Some(true))
+            })
+    });
     if continued.is_none()
+        && !has_untrusted_images
         && let Some(super::RenderedPrefix {
             kind: super::prefix::PrefixKind::Tml {
                 preamble_key: prev_key,
@@ -664,6 +705,8 @@ pub(super) fn render_with_prefix(
             image_checkpoint_hints: Vec::new(),
             ordinary: Vec::new(),
             message_boundaries: boundaries,
+            untrusted_token_spans: Vec::new(),
+            untrusted_image_indices: prompt.untrusted_image_indices,
         },
         next_prefix,
         reused_tokens,
