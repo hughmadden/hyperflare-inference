@@ -1193,10 +1193,7 @@ impl ModelCatalog {
             );
             flare.insert("sampling_ranges".into(), json!(model.sampling_ranges));
             flare.insert("supports_untrusted_spans".into(), json!(false));
-            flare.insert(
-                "max_untrusted_spans".into(),
-                json!(super::overlays::MAX_UNTRUSTED_SPANS),
-            );
+            flare.insert("max_untrusted_spans".into(), json!(0usize));
         }
         if accepts_image || produces_text {
             flare.insert(

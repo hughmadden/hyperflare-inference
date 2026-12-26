@@ -114,6 +114,7 @@ fn estimate_part_bytes(part: &inference::Part) -> usize {
         inference::Part::Text {
             text,
             untrusted_bytes,
+            ..
         } => {
             base + text.len()
                 + untrusted_bytes.len() * std::mem::size_of::<(usize, usize)>()

@@ -301,6 +301,15 @@ fn arguments(v: &Value) -> Result<Value> {
 fn qualified(name: &str, namespace: Option<&str>) -> String {
     namespace.map_or_else(|| name.to_owned(), |ns| format!("{ns}__{name}"))
 }
+fn reject_non_chat_w1_provenance(obj: &Value) -> Result<()> {
+    if obj.get("trust").is_some() || obj.get("untrusted_utf8_spans").is_some() {
+        return Err(unsupported(
+            "W1 trust and untrusted_utf8_spans require /v1/chat/completions",
+        ));
+    }
+    Ok(())
+}
+
 fn plain_parts(value: &Value, protocol: Protocol) -> Result<Vec<Part>> {
     if value.is_null() {
         return Ok(vec![]);
@@ -316,29 +325,32 @@ fn plain_parts(value: &Value, protocol: Protocol) -> Result<Vec<Part>> {
             "content must be text or an array"
         })?
         .iter()
-        .map(|part| match field(part, "type")? {
-            "text" | "input_text" | "output_text" => Ok(Part::text(field(part, "text")?)),
-            "image_url" => Ok(Part::image(field(&part["image_url"], "url")?)),
-            "input_image" => Ok(Part::image(field(part, "image_url")?)),
-            "image" if protocol == Protocol::Messages => {
-                let source = &part["source"];
-                if field(source, "type")? != "base64" {
-                    return Err(unsupported("images require base64 PNG, JPEG, WebP, or GIF"));
+        .map(|part| {
+            reject_non_chat_w1_provenance(part)?;
+            match field(part, "type")? {
+                "text" | "input_text" | "output_text" => Ok(Part::text(field(part, "text")?)),
+                "image_url" => Ok(Part::image(field(&part["image_url"], "url")?)),
+                "input_image" => Ok(Part::image(field(part, "image_url")?)),
+                "image" if protocol == Protocol::Messages => {
+                    let source = &part["source"];
+                    if field(source, "type")? != "base64" {
+                        return Err(unsupported("images require base64 PNG, JPEG, WebP, or GIF"));
+                    }
+                    let media = field(source, "media_type")?;
+                    if !["image/png", "image/jpeg", "image/webp", "image/gif"].contains(&media) {
+                        return Err(unsupported("images require PNG, JPEG, WebP, or GIF"));
+                    }
+                    Ok(Part::image(format!(
+                        "data:{media};base64,{}",
+                        field(source, "data")?
+                    )))
                 }
-                let media = field(source, "media_type")?;
-                if !["image/png", "image/jpeg", "image/webp", "image/gif"].contains(&media) {
-                    return Err(unsupported("images require PNG, JPEG, WebP, or GIF"));
-                }
-                Ok(Part::image(format!(
-                    "data:{media};base64,{}",
-                    field(source, "data")?
-                )))
+                kind => Err(unsupported(if protocol == Protocol::Chat {
+                    "Unexpected item type in content.".into()
+                } else {
+                    format!("unsupported content type {kind}")
+                })),
             }
-            kind => Err(unsupported(if protocol == Protocol::Chat {
-                "Unexpected item type in content.".into()
-            } else {
-                format!("unsupported content type {kind}")
-            })),
         })
         .collect()
 }
@@ -365,6 +377,7 @@ fn chat_content_parts(
         return Ok(vec![Part::Text {
             text: text.into(),
             untrusted_bytes,
+            provenance_declared: has_msg_provenance,
         }]);
     }
     if has_msg_provenance {
@@ -381,10 +394,13 @@ fn chat_content_parts(
         .map(|part| match field(part, "type")? {
             "text" | "input_text" | "output_text" => {
                 let text = field(part, "text")?;
+                let provenance_declared =
+                    part.get("trust").is_some() || part.get("untrusted_utf8_spans").is_some();
                 let untrusted_bytes = parse_text_provenance(part, text, role, tracker)?;
                 Ok(Part::Text {
                     text: text.into(),
                     untrusted_bytes,
+                    provenance_declared,
                 })
             }
             "image_url" => {
@@ -461,6 +477,15 @@ fn chat_messages(body: &Value, tracker: &mut W1ProvenanceTracker) -> Result<Vec<
                     .filter(|v| !v.is_null())
                     .map(|value| ("reasoning_content", value))
             };
+            if (reasoning_field.is_some() || present(v, "tool_calls"))
+                && v.get("trust").and_then(Value::as_str) == Some("untrusted")
+            {
+                tracker.supplied = true;
+                return Err(
+                    "message-level trust: \"untrusted\" cannot be set on messages with reasoning_content or tool_calls"
+                        .into(),
+                );
+            }
             if let Some((key, text)) = reasoning_field {
                 parts.push(Part::Reasoning(
                     text.as_str()
@@ -480,6 +505,17 @@ fn chat_messages(body: &Value, tracker: &mut W1ProvenanceTracker) -> Result<Vec<
                 parts.extend(chat_content_parts(v, &v["content"], role, tracker)?);
                 if present(v, "tool_calls") {
                     for call in array(v, "tool_calls")? {
+                        if call.get("trust").is_some()
+                            || call.get("untrusted_utf8_spans").is_some()
+                            || call["function"].get("trust").is_some()
+                            || call["function"].get("untrusted_utf8_spans").is_some()
+                        {
+                            tracker.supplied = true;
+                            return Err(
+                                "trust and untrusted_utf8_spans are not supported on tool_calls"
+                                    .into(),
+                            );
+                        }
                         parts.push(Part::ToolCall {
                             id: optional_id(call, "id")?,
                             name: field(&call["function"], "name")?.into(),
@@ -507,6 +543,7 @@ fn anthropic_messages(body: &Value, hints: &mut Vec<(usize, usize)>) -> Result<V
         });
     }
     for v in array(body, "messages")? {
+        reject_non_chat_w1_provenance(v)?;
         let role = match field(v, "role")? {
             "user" => Role::User,
             "assistant" => Role::Assistant,
@@ -516,6 +553,7 @@ fn anthropic_messages(body: &Value, hints: &mut Vec<(usize, usize)>) -> Result<V
         let mut parts = vec![];
         if let Some(blocks) = v["content"].as_array() {
             for block in blocks {
+                reject_non_chat_w1_provenance(block)?;
                 parts.extend(match field(block, "type")? {
                     "thinking" => vec![thinking(
                         field(block, "thinking")?,
@@ -581,6 +619,7 @@ fn responses_messages(body: &Value, allow_empty_input: bool) -> Result<(Option<S
         array(body, "input")?.to_vec()
     };
     for item in items {
+        reject_non_chat_w1_provenance(&item)?;
         let kind = item
             .get("type")
             .and_then(Value::as_str)
@@ -658,6 +697,7 @@ fn responses_messages(body: &Value, allow_empty_input: bool) -> Result<(Option<S
                         continue;
                     };
                     for part in source {
+                        reject_non_chat_w1_provenance(part)?;
                         let text = field(part, "text")?;
                         if !text.is_empty() {
                             parts.push(Part::Reasoning(text.into()));
@@ -1050,6 +1090,13 @@ pub(in crate::server) fn parse_untrusted_image_indices_value(value: &Value) -> R
     let items = value
         .as_array()
         .ok_or("untrusted_image_indices must be an array of non-negative integers")?;
+    if items.len() > MAX_RAW_UNTRUSTED_UTF8_SPANS_PER_PART {
+        return Err(format!(
+            "untrusted_image_indices count {} exceeds maximum {MAX_RAW_UNTRUSTED_UTF8_SPANS_PER_PART}",
+            items.len()
+        )
+        .into());
+    }
     let mut indices = Vec::with_capacity(items.len());
     for item in items {
         let idx = item
@@ -5169,6 +5216,7 @@ SOURCE: /[\s\S]+/
                 Part::Text {
                     text: text.into(),
                     untrusted_bytes: vec![(emoji_start, cafe_end), (cjk_start, cjk_end)],
+                    provenance_declared: true,
                 },
                 Part::Image {
                     url: "data:image/png;base64,AA==".into(),
@@ -5181,10 +5229,12 @@ SOURCE: /[\s\S]+/
                 Part::Text {
                     text: "whole untrusted".into(),
                     untrusted_bytes: vec![(0, "whole untrusted".len())],
+                    provenance_declared: true,
                 },
                 Part::Text {
                     text: String::new(),
                     untrusted_bytes: vec![],
+                    provenance_declared: true,
                 },
             ]
         );
@@ -5197,6 +5247,7 @@ SOURCE: /[\s\S]+/
                 content: vec![Part::Text {
                     text: "err payload".into(),
                     untrusted_bytes: vec![(0, "err payload".len())],
+                    provenance_declared: true,
                 }],
             }]
         );
@@ -5209,6 +5260,7 @@ SOURCE: /[\s\S]+/
                 content: vec![Part::Text {
                     text: "raw external data".into(),
                     untrusted_bytes: vec![(0, "raw external data".len())],
+                    provenance_declared: true,
                 }],
             }]
         );
@@ -5290,5 +5342,101 @@ SOURCE: /[\s\S]+/
         };
         assert!(decode(Protocol::Chat, make_parts(0), false).is_ok());
         assert!(decode(Protocol::Chat, make_parts(1), false).is_err());
+    }
+
+    #[test]
+    fn w1_rejects_provenance_on_responses_messages_and_assistant_reasoning_or_tool_calls() {
+        // 1. /v1/responses must fail closed whenever trust or untrusted_utf8_spans appears
+        //    on any input item, content part, output part, or reasoning block.
+        for bad_responses in [
+            json!({"input": [{"type": "message", "role": "user", "content": "hi", "trust": "untrusted"}]}),
+            json!({"input": [{"type": "message", "role": "user", "content": "hi", "untrusted_utf8_spans": [[0, 2]]}]}),
+            json!({"input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi", "trust": "untrusted"}]}]}),
+            json!({"input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi", "untrusted_utf8_spans": []}]}]}),
+            json!({"input": [{"type": "message", "role": "user", "content": [{"type": "input_image", "image_url": "data:image/png;base64,AA==", "trust": "untrusted"}]}]}),
+            json!({"input": [{"type": "function_call_output", "call_id": "c1", "output": "res", "trust": "untrusted"}]}),
+            json!({"input": [{"type": "function_call_output", "call_id": "c1", "output": [{"type": "input_text", "text": "res", "untrusted_utf8_spans": [[0, 3]]}]}]}),
+            json!({"input": [{"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{}", "trust": "untrusted"}]}),
+            json!({"input": [{"type": "reasoning", "summary": [{"type": "summary_text", "text": "t", "trust": "untrusted"}]}]}),
+        ] {
+            let err = decode(Protocol::Responses, bad_responses.clone(), false)
+                .err()
+                .expect("expected /v1/responses W1 provenance rejection");
+            assert!(
+                err.to_string()
+                    .contains("W1 trust and untrusted_utf8_spans require /v1/chat/completions"),
+                "unexpected error for {bad_responses}: {err}"
+            );
+        }
+
+        // 2. /v1/messages must fail closed on system blocks, messages, text/image/thinking/tool_use/tool_result blocks.
+        for bad_messages in [
+            json!({"max_tokens": 4, "messages": [{"role": "user", "content": "hi", "trust": "untrusted"}]}),
+            json!({"max_tokens": 4, "messages": [{"role": "user", "content": "hi", "untrusted_utf8_spans": []}]}),
+            json!({"max_tokens": 4, "messages": [{"role": "user", "content": [{"type": "text", "text": "hi", "trust": "untrusted"}]}]}),
+            json!({"max_tokens": 4, "system": [{"type": "text", "text": "sys", "trust": "trusted"}], "messages": [{"role": "user", "content": "hi"}]}),
+            json!({"max_tokens": 4, "messages": [{"role": "assistant", "content": [{"type": "thinking", "thinking": "t", "trust": "untrusted"}]}]}),
+            json!({"max_tokens": 4, "messages": [{"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "f", "input": {}, "trust": "untrusted"}]}]}),
+            json!({"max_tokens": 4, "messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok", "trust": "untrusted"}]}]}),
+            json!({"max_tokens": 4, "messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "ok", "untrusted_utf8_spans": [[0, 2]]}]}]}]}),
+        ] {
+            let err = decode(Protocol::Messages, bad_messages.clone(), false)
+                .err()
+                .expect("expected /v1/messages W1 provenance rejection");
+            assert!(
+                err.to_string()
+                    .contains("W1 trust and untrusted_utf8_spans require /v1/chat/completions"),
+                "unexpected error for {bad_messages}: {err}"
+            );
+        }
+
+        // 3. Chat assistant messages with reasoning_content/thinking/reasoning or tool_calls
+        //    must reject message-level `"trust": "untrusted"`, and tool_calls entries/functions
+        //    must reject `"trust"` or `"untrusted_utf8_spans"`.
+        for bad_chat in [
+            json!({"messages": [{"role": "assistant", "content": "ans", "reasoning_content": "thought", "trust": "untrusted"}]}),
+            json!({"messages": [{"role": "assistant", "content": "ans", "thinking": "thought", "trust": "untrusted"}]}),
+            json!({"messages": [{"role": "assistant", "content": "ans", "reasoning": "thought", "trust": "untrusted"}]}),
+            json!({"messages": [{"role": "assistant", "content": "calling", "trust": "untrusted", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]}]}),
+            json!({"messages": [{"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "trust": "untrusted", "function": {"name": "f", "arguments": "{}"}}]}]}),
+            json!({"messages": [{"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "untrusted_utf8_spans": [], "function": {"name": "f", "arguments": "{}"}}]}]}),
+            json!({"messages": [{"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}", "trust": "untrusted"}}]}]}),
+            json!({"messages": [{"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}", "untrusted_utf8_spans": [[0, 1]]}}]}]}),
+        ] {
+            assert!(
+                decode(Protocol::Chat, bad_chat.clone(), false).is_err(),
+                "expected 400 rejection for assistant reasoning/tool_calls provenance: {bad_chat}"
+            );
+        }
+
+        // Assistant with reasoning_content + explicit `"trust": "trusted"` remains valid.
+        let ok_assistant = decode(
+            Protocol::Chat,
+            json!({"messages": [{"role": "assistant", "content": "ans", "reasoning_content": "thought", "trust": "trusted"}]}),
+            false,
+        )
+        .unwrap();
+        assert!(ok_assistant.w1_provenance_supplied);
+    }
+
+    #[test]
+    fn w1_untrusted_image_indices_enforces_pre_dedup_cap() {
+        let dup_64: Vec<usize> = vec![0; MAX_RAW_UNTRUSTED_UTF8_SPANS_PER_PART];
+        let dup_65: Vec<usize> = vec![0; MAX_RAW_UNTRUSTED_UTF8_SPANS_PER_PART + 1];
+        assert_eq!(
+            parse_untrusted_image_indices_value(&json!(dup_64)).unwrap(),
+            vec![0]
+        );
+        let err = parse_untrusted_image_indices_value(&json!(dup_65)).unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum"), "{err}");
+
+        assert!(
+            decode(
+                Protocol::Chat,
+                json!({"messages": [{"role": "user", "content": "hi"}], "untrusted_image_indices": dup_65}),
+                false,
+            )
+            .is_err()
+        );
     }
 }

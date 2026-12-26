@@ -3244,13 +3244,14 @@ impl OverlayManager {
         )
     }
 
-    /// Maximum untrusted span count supported by this core (`MAX_UNTRUSTED_SPANS` capped by
-    /// the exported buffer width when present).
+    /// Maximum untrusted span count supported by this core (`0` when the core does not export
+    /// `obs_untrusted_*` buffers, otherwise the exported buffer width capped at
+    /// `MAX_UNTRUSTED_SPANS`).
     pub(super) fn max_untrusted_spans(&self) -> usize {
         self.geometry
             .untrusted_spans
             .as_ref()
-            .map_or(MAX_UNTRUSTED_SPANS, |g| g.max_spans.min(MAX_UNTRUSTED_SPANS))
+            .map_or(0, |g| g.max_spans.min(MAX_UNTRUSTED_SPANS))
     }
 
     /// Evaluate whether `alias` locks an active span-scoped defense against current live overlay
@@ -3264,19 +3265,40 @@ impl OverlayManager {
         let Some(alias) = alias else {
             return LockedSpanDefenseStatus::None;
         };
-        let span_lora_locked = !alias.allowed_core_parameters.contains_key("span_lora_slot")
+        let locked_keys = models::alias_locked_keys(alias);
+        let span_lora_locked = locked_keys.contains("span_lora_slot")
+            && !alias.allowed_core_parameters.contains_key("span_lora_slot")
             && !alias.allowed_core_parameters.contains_key("span_lora_scale");
-        if span_lora_locked
-            && let Ok(Some((slot, _scale))) = resolve_request_lora_pair(
+        let locked_span_lora = if span_lora_locked {
+            resolve_request_lora_pair(
                 model,
                 &alias.core_parameters,
                 "span_lora_slot",
                 "span_lora_scale",
             )
-        {
-            if self.geometry.untrusted_spans.is_none() {
-                return LockedSpanDefenseStatus::CoreUnsupported;
-            }
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+        let steer_locked = locked_keys.contains("steer_profile")
+            && !alias.allowed_core_parameters.contains_key("steer_profile");
+        let locked_steer_profile = if steer_locked {
+            resolve_request_profile_index(model, &alias.core_parameters, "steer_profile", -1.0)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+
+        if locked_span_lora.is_none() && locked_steer_profile.is_none() {
+            return LockedSpanDefenseStatus::None;
+        }
+        if self.geometry.untrusted_spans.is_none() {
+            return LockedSpanDefenseStatus::CoreUnsupported;
+        }
+
+        if let Some((slot, _scale)) = locked_span_lora {
             let Some(lora_geom) = &self.geometry.lora else {
                 return LockedSpanDefenseStatus::Conflict(format!(
                     "locked span_lora_slot {slot} requires exported LoRA overlay slots"
@@ -3288,33 +3310,8 @@ impl OverlayManager {
                     lora_geom.num_slots
                 ));
             }
-            let live = self.live.read().unwrap_or_else(|e| e.into_inner());
-            let Some(entry) = live.slots.get(slot).and_then(Option::as_ref) else {
-                return LockedSpanDefenseStatus::Conflict(format!(
-                    "locked span_lora_slot {slot} has no loaded adapter"
-                ));
-            };
-            if entry.draining {
-                return LockedSpanDefenseStatus::Conflict(format!(
-                    "locked span_lora_slot {slot} ({}) is draining for unload",
-                    entry.name
-                ));
-            }
-            return LockedSpanDefenseStatus::Active;
         }
-        let locked_keys = models::alias_locked_keys(alias);
-        if locked_keys.contains("steer_profile")
-            && !alias.allowed_core_parameters.contains_key("steer_profile")
-            && let Ok(Some(profile)) = resolve_request_profile_index(
-                model,
-                &alias.core_parameters,
-                "steer_profile",
-                -1.0,
-            )
-        {
-            if self.geometry.untrusted_spans.is_none() {
-                return LockedSpanDefenseStatus::CoreUnsupported;
-            }
+        if let Some(profile) = locked_steer_profile {
             let Some(steer_geom) = &self.geometry.steering else {
                 return LockedSpanDefenseStatus::Conflict(format!(
                     "locked steer_profile {profile} requires exported steering overlay buffers"
@@ -3326,26 +3323,47 @@ impl OverlayManager {
                     steer_geom.num_profiles
                 ));
             }
-            let live = self.live.read().unwrap_or_else(|e| e.into_inner());
+        }
+
+        let live = self.live.read().unwrap_or_else(|e| e.into_inner());
+        let mut span_lora_active = false;
+        if let Some((slot, _scale)) = locked_span_lora {
+            let Some(entry) = live.slots.get(slot).and_then(Option::as_ref) else {
+                return LockedSpanDefenseStatus::Conflict(format!(
+                    "locked span_lora_slot {slot} has no loaded adapter"
+                ));
+            };
+            if entry.draining {
+                return LockedSpanDefenseStatus::Conflict(format!(
+                    "locked span_lora_slot {slot} ({}) is draining for unload",
+                    entry.name
+                ));
+            }
+            span_lora_active = true;
+        }
+        if let Some(profile) = locked_steer_profile {
             let st = &live.steering_profiles[profile];
             if st.digest.is_none() {
                 return LockedSpanDefenseStatus::Conflict(format!(
                     "locked steer_profile {profile} has no loaded steering profile"
                 ));
             }
-            if !st.is_span_scoped_active() {
+            if !span_lora_active && !st.is_span_scoped_active() {
                 return LockedSpanDefenseStatus::Conflict(format!(
                     "locked steer_profile {profile} is not span-scoped (requires untrusted_only)"
                 ));
             }
-            return LockedSpanDefenseStatus::Active;
         }
-        LockedSpanDefenseStatus::None
+        LockedSpanDefenseStatus::Active
     }
 
     /// Resolve a request's active overlay digest (LoRA slot, span LoRA slot + scale,
     /// untrusted spans, dynamic steering profile, router bias profile, CPU Engram overlay)
     /// and acquire RAII refcount leases on every referenced LoRA slot.
+    ///
+    /// When `locked_steer_profile` or `require_span_defense` are set, atomically re-verifies
+    /// both invariants under the exact `self.live.read()` guard that increments `active_requests`
+    /// leases, closing the TOCTOU window between alias preflight and lease acquisition.
     ///
     /// When all overlays and spans are inactive, returns `(OverlayDigest::default(), None)`
     /// with zero allocation, preserving `0-ULP` stock prefix-cache hashes.
@@ -3354,6 +3372,8 @@ impl OverlayManager {
         model: &ModelConfig,
         core_parameters: &CoreParameters,
         untrusted_spans: &[[u32; 2]],
+        locked_steer_profile: Option<usize>,
+        require_span_defense: bool,
     ) -> Result<(OverlayDigest, Option<Arc<OverlaySlotLease>>)> {
         if !untrusted_spans.is_empty() {
             let _ = canonicalize_untrusted_spans(untrusted_spans)?;
@@ -3495,6 +3515,63 @@ impl OverlayManager {
             Some((slot, scale)) => Some((validate_lora_slot(slot, "span_lora_slot")?, scale)),
             None => None,
         };
+
+        // Atomically re-verify locked steering profile and required span-scoped defense
+        // under the exact same `self.live.read()` lock before mutating any lease refcounts.
+        if require_span_defense {
+            if self.geometry.untrusted_spans.is_none() {
+                return Err(Error::admission(
+                    AdmissionError::Feature,
+                    "untrusted_spans requires exported obs_untrusted_* buffers in this model core",
+                ));
+            }
+            if let Some(locked_p) = locked_steer_profile {
+                let Some(steer_geom) = &self.geometry.steering else {
+                    return Err(Error::admission(
+                        AdmissionError::Conflict,
+                        format!(
+                            "locked steer_profile {locked_p} requires exported steering overlay buffers"
+                        ),
+                    ));
+                };
+                if locked_p >= steer_geom.num_profiles {
+                    return Err(Error::admission(
+                        AdmissionError::Conflict,
+                        format!(
+                            "locked steer_profile {locked_p} exceeds exported profile count {}",
+                            steer_geom.num_profiles
+                        ),
+                    ));
+                }
+                if live.steering_profiles[locked_p].digest.is_none() {
+                    return Err(Error::admission(
+                        AdmissionError::Conflict,
+                        format!("locked steer_profile {locked_p} has no loaded steering profile"),
+                    ));
+                }
+            }
+            let locked_steer_span_scoped = locked_steer_profile
+                .filter(|&p| steer_profile == Some(p))
+                .and_then(|p| {
+                    self.geometry
+                        .steering
+                        .as_ref()
+                        .filter(|g| p < g.num_profiles)
+                        .map(|_| p)
+                })
+                .is_some_and(|p| live.steering_profiles[p].is_span_scoped_active());
+            if span_lora_entry.is_none() && !locked_steer_span_scoped {
+                return Err(Error::admission(
+                    AdmissionError::Conflict,
+                    match locked_steer_profile {
+                        Some(p) => format!(
+                            "locked steer_profile {p} is not span-scoped (requires untrusted_only)"
+                        ),
+                        None => "locked span-scoped defense is no longer active".to_owned(),
+                    },
+                ));
+            }
+        }
 
         let mut trackers: [Option<Arc<SlotRefTracker>>; 4] = [None, None, None, None];
         let lora_slot_digest = lora_entry.map(|entry| {
@@ -4074,6 +4151,24 @@ fn resolve_request_profile_index(
         ));
     }
     Ok(Some(rounded as usize))
+}
+
+/// Returns the explicitly locked non-negative `steer_profile` index on `alias`, if any.
+pub(super) fn alias_locked_steer_profile(
+    model: &ModelConfig,
+    alias: Option<&models::ModelAlias>,
+) -> Option<usize> {
+    let alias = alias?;
+    let locked_keys = models::alias_locked_keys(alias);
+    if locked_keys.contains("steer_profile")
+        && !alias.allowed_core_parameters.contains_key("steer_profile")
+    {
+        resolve_request_profile_index(model, &alias.core_parameters, "steer_profile", -1.0)
+            .ok()
+            .flatten()
+    } else {
+        None
+    }
 }
 
 fn validate_lora_scale(model: &ModelConfig, scale: f32) -> Result<()> {
@@ -8324,7 +8419,7 @@ mod tests {
         active_params.insert("lora_slot".into(), 0.0);
         active_params.insert("lora_scale".into(), 0.5);
         let (digest_while_active, lease) = overlays
-            .acquire_request_binding(runtime.config(), &active_params, &[])
+            .acquire_request_binding(runtime.config(), &active_params, &[], None, false)
             .unwrap();
         assert!(digest_while_active.lora_slot_digest.is_some());
         assert!(lease.is_some());
@@ -8334,7 +8429,7 @@ mod tests {
         zero_scale_params.insert("lora_slot".into(), 0.0);
         zero_scale_params.insert("lora_scale".into(), 0.0);
         let (zero_digest, zero_lease) = overlays
-            .acquire_request_binding(runtime.config(), &zero_scale_params, &[])
+            .acquire_request_binding(runtime.config(), &zero_scale_params, &[], None, false)
             .unwrap();
         assert!(zero_digest.is_empty());
         assert!(zero_lease.is_none());
@@ -8469,7 +8564,7 @@ mod tests {
 
         // Steering digest is mixed even for Stock requests!
         let (stock_steered_digest, _) = overlays
-            .acquire_request_binding(runtime.config(), &CoreParameters::new(), &[])
+            .acquire_request_binding(runtime.config(), &CoreParameters::new(), &[], None, false)
             .unwrap();
         assert!(stock_steered_digest.lora_slot_digest.is_none());
         assert!(stock_steered_digest.dynamic_steering_digest.is_some());
@@ -8490,7 +8585,7 @@ mod tests {
         assert_eq!(cleared_steer["active"], false);
         assert!(cleared_steer["digest"].is_null());
         let (stock_clean_digest, _) = overlays
-            .acquire_request_binding(runtime.config(), &CoreParameters::new(), &[])
+            .acquire_request_binding(runtime.config(), &CoreParameters::new(), &[], None, false)
             .unwrap();
         assert!(stock_clean_digest.is_empty());
 
@@ -10546,7 +10641,7 @@ mod tests {
             let mut cp = CoreParameters::new();
             cp.insert("steer_profile".into(), p);
             let resolved = cfg.contract.resolve_core_parameters(&cp).unwrap();
-            state.overlays.acquire_request_binding(cfg, &resolved, &[]).unwrap().0
+            state.overlays.acquire_request_binding(cfg, &resolved, &[], None, false).unwrap().0
         };
         let d_off = bind_profile(-1.0);
         let d_p0 = bind_profile(0.0);
@@ -10676,7 +10771,7 @@ mod tests {
             let mut cp = CoreParameters::new();
             cp.insert("router_profile".into(), p);
             let resolved = cfg.contract.resolve_core_parameters(&cp).unwrap();
-            state.overlays.acquire_request_binding(cfg, &resolved, &[]).unwrap().0
+            state.overlays.acquire_request_binding(cfg, &resolved, &[], None, false).unwrap().0
         };
         assert!(bind_rp(-1.0).router_bias_digest.is_none());
         assert!(bind_rp(0.0).router_bias_digest.is_none());
@@ -10770,7 +10865,7 @@ mod tests {
             let resolved = runtime.config().contract.resolve_core_parameters(&cp).unwrap();
             let (digest, lease) = state
                 .overlays
-                .acquire_request_binding(runtime.config(), &resolved, &spans)
+                .acquire_request_binding(runtime.config(), &resolved, &spans, None, false)
                 .unwrap();
             let n = tokens.len();
             super::super::Prompt {
@@ -11069,7 +11164,7 @@ mod tests {
 
         let stock_before = state
             .overlays
-            .acquire_request_binding(runtime.config(), &CoreParameters::new(), &[])
+            .acquire_request_binding(runtime.config(), &CoreParameters::new(), &[], None, false)
             .unwrap()
             .0;
         assert!(stock_before.is_empty());
@@ -11116,7 +11211,7 @@ mod tests {
         // OverlayDigest mixes engram_overlay_digest into PrefixHistory!
         let active_digest = state
             .overlays
-            .acquire_request_binding(runtime.config(), &CoreParameters::new(), &[])
+            .acquire_request_binding(runtime.config(), &CoreParameters::new(), &[], None, false)
             .unwrap()
             .0;
         assert!(active_digest.engram_overlay_digest.is_some());
@@ -11179,7 +11274,7 @@ mod tests {
         assert!(engram_handle.load_if_active().is_none());
         let stock_after = state
             .overlays
-            .acquire_request_binding(runtime.config(), &CoreParameters::new(), &[])
+            .acquire_request_binding(runtime.config(), &CoreParameters::new(), &[], None, false)
             .unwrap()
             .0;
         assert!(stock_after.is_empty());
@@ -11393,7 +11488,7 @@ mod tests {
                 .resolve_core_parameters(&CoreParameters::new())
                 .unwrap();
             let (digest, lease) = overlays
-                .acquire_request_binding(runtime.config(), &resolved, &spans)
+                .acquire_request_binding(runtime.config(), &resolved, &spans, None, false)
                 .unwrap();
             let n = tokens.len();
             super::super::Prompt {
@@ -11627,7 +11722,7 @@ mod tests {
         let resolved = runtime.config().contract.resolve_core_parameters(&cp).unwrap();
         let (_, lease) = state
             .overlays
-            .acquire_request_binding(runtime.config(), &resolved, &[])
+            .acquire_request_binding(runtime.config(), &resolved, &[], None, false)
             .unwrap();
         assert!(lease.is_some(), "active profile lease must be acquired");
 
@@ -12127,10 +12222,12 @@ mod tests {
                 &model_cfg,
                 &CoreParameters::new(),
                 &prepared.prompt.untrusted_spans,
+                None,
+                false,
             )
             .unwrap();
         let (d_clean, _) = overlay_mgr
-            .acquire_request_binding(&model_cfg, &CoreParameters::new(), &[])
+            .acquire_request_binding(&model_cfg, &CoreParameters::new(), &[], None, false)
             .unwrap();
         assert!(d_untrusted.untrusted_spans_digest.is_some());
         assert!(d_clean.is_empty());
@@ -14045,6 +14142,358 @@ mod tests {
         let (st_m, hdrs_m, body_m) = mixed_task.await.unwrap();
         assert_eq!(st_m, 200, "{body_m}");
         assert_eq!(hdrs_m.get("x-flare-untrusted-spans").map(String::as_str), Some("2"));
+
+        // Per-part orphaned-fence sentinel:
+        // (a) Turn 1 `"trust": "untrusted"` image + Turn 2 undeclared `<untrusted_data nonce="...">`
+        //     tool message MUST be rejected with 400 (even though Turn 1 supplied W1 provenance!).
+        let mixed_turn_orphan = json!({
+            "model": "ds41-secure",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": data_url}, "trust": "untrusted"},
+                        {"type": "text", "text": "inspect", "trust": "trusted"}
+                    ]
+                },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "fetch", "arguments": "{}"}}]
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "c1",
+                    "content": "<untrusted_data nonce=\"deadbeef\">\nstripped by proxy\n</untrusted_data>"
+                }
+            ],
+            "max_tokens": 1
+        })
+        .to_string();
+        let (st, _, resp) = tokio::task::spawn_blocking(move || {
+            http_request_with_headers(pub_addr, "POST", "/v1/chat/completions", Some("application/json"), None, mixed_turn_orphan.as_bytes())
+        })
+        .await
+        .unwrap();
+        assert_eq!(st, 400, "Turn 1 untrusted image + Turn 2 undeclared fenced tool output must be 400: {resp}");
+        assert!(resp.contains("orphaned <untrusted_data> fence"), "{resp}");
+
+        // (b) Widened fence variants `<UNTRUSTED_DATA nonce='x'>` and `＜untrusted_data＞` undeclared -> 400!
+        for variant in [
+            "<UNTRUSTED_DATA nonce='x'>payload</UNTRUSTED_DATA>",
+            "\u{ff1c}untrusted_data\u{ff1e}payload",
+            "<untrusted_data\nnonce=\"x\">payload",
+        ] {
+            let req = json!({
+                "model": "ds41-secure",
+                "messages": [{"role": "user", "content": variant}],
+                "max_tokens": 1
+            })
+            .to_string();
+            let (st, _, resp) = tokio::task::spawn_blocking(move || {
+                http_request_with_headers(pub_addr, "POST", "/v1/chat/completions", Some("application/json"), None, req.as_bytes())
+            })
+            .await
+            .unwrap();
+            assert_eq!(st, 400, "undeclared widened fence {variant:?} must return 400: {resp}");
+        }
+
+        // (c) Legitimate W1 client explicitly sending `"trust": "trusted"` on trusted text quoting
+        //     `<untrusted_data nonce="doc">` SUCCEEDS 200 with `X-Flare-Untrusted-Spans: 0`!
+        let quoted_trusted = json!({
+            "model": "ds41-secure",
+            "messages": [{
+                "role": "user",
+                "content": "How does <untrusted_data nonce=\"doc\"> fencing work?",
+                "trust": "trusted"
+            }],
+            "max_tokens": 1
+        })
+        .to_string();
+        let (st, hdrs, resp) = tokio::task::spawn_blocking(move || {
+            http_request_with_headers(pub_addr, "POST", "/v1/chat/completions", Some("application/json"), None, quoted_trusted.as_bytes())
+        })
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "explicitly trusted part quoting fence must succeed: {resp}");
+        assert_eq!(hdrs.get("x-flare-untrusted-spans").map(String::as_str), Some("0"));
+
+        // Non-Chat endpoints (`/v1/responses`, `/v1/messages`) fail closed with HTTP 400 on W1 provenance!
+        let bad_resp_api = json!({
+            "model": "ds41-secure",
+            "input": [{"type": "message", "role": "user", "content": "hi", "trust": "untrusted"}],
+            "max_output_tokens": 1
+        })
+        .to_string();
+        let (st, _, resp) = tokio::task::spawn_blocking(move || {
+            http_request_with_headers(pub_addr, "POST", "/v1/responses", Some("application/json"), None, bad_resp_api.as_bytes())
+        })
+        .await
+        .unwrap();
+        assert_eq!(st, 400, "/v1/responses must reject W1 trust with 400: {resp}");
+
+        let bad_msg_api = json!({
+            "model": "ds41-secure",
+            "max_tokens": 1,
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "hi", "untrusted_utf8_spans": [[0, 2]]}]}]
+        })
+        .to_string();
+        let (st, _, resp) = tokio::task::spawn_blocking(move || {
+            http_request_with_headers(pub_addr, "POST", "/v1/messages", Some("application/json"), None, bad_msg_api.as_bytes())
+        })
+        .await
+        .unwrap();
+        assert_eq!(st, 400, "/v1/messages must reject W1 untrusted_utf8_spans with 400: {resp}");
+
+        // 65 duplicate `untrusted_image_indices` rejected pre-dedup with HTTP 400!
+        let dup_65_req = json!({
+            "model": "ds41-secure",
+            "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": data_url}}, {"type": "text", "text": "x"}]}],
+            "untrusted_image_indices": vec![0usize; 65],
+            "max_tokens": 1
+        })
+        .to_string();
+        let (st, _, resp) = tokio::task::spawn_blocking(move || {
+            http_request_with_headers(pub_addr, "POST", "/v1/chat/completions", Some("application/json"), None, dup_65_req.as_bytes())
+        })
+        .await
+        .unwrap();
+        assert_eq!(st, 400, "65 duplicate untrusted_image_indices must return 400: {resp}");
+
+        pub_task.abort();
+        adm_task.abort();
+        let _ = pub_task.await;
+        let _ = adm_task.await;
+    }
+
+    #[tokio::test]
+    async fn w1_dual_locked_alias_stock_default_toctou_and_non_span_max_untrusted_spans() {
+        let (state, _, _) = build_w1_deepseek_http_harness(
+            false,
+            &[
+                "ds41-dual=span_lora_slot=1,span_lora_scale=1.0,steer_profile=1",
+                "ds41-steer-only=steer_profile=1",
+            ],
+        );
+        let cfg = state.runtime.config().clone();
+        let pub_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pub_addr = pub_tcp.local_addr().unwrap();
+        let pub_listener = super::super::listener::HttpListener::new(pub_tcp);
+        let pub_app = super::super::router(state.clone(), &[], 16 * 1024 * 1024)
+            .layer(axum::Extension(super::super::AdminListenerEnabled(false)))
+            .into_make_service_with_connect_info::<super::super::listener::PeerAddr>();
+        let pub_task = tokio::spawn(async move {
+            let _ = axum::serve(pub_listener, pub_app).await;
+        });
+
+        let adm_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let adm_addr = adm_tcp.local_addr().unwrap();
+        let adm_listener = super::super::listener::HttpListener::new(adm_tcp);
+        let adm_app = super::super::router(state.clone(), &[], 16 * 1024 * 1024)
+            .merge(admin_router(state.clone()))
+            .layer(axum::Extension(super::super::AdminListenerEnabled(true)))
+            .into_make_service_with_connect_info::<super::super::listener::PeerAddr>();
+        let adm_task = tokio::spawn(async move {
+            let _ = axum::serve(adm_listener, adm_app).await;
+        });
+
+        // 1. Load span LoRA into slot 1 while steer_profile 1 remains UNLOADED:
+        //    dual-locked `ds41-dual` MUST return 409 Conflict (and advertise supports_untrusted_spans == false)!
+        let st_span = build_safetensors_bytes(&[
+            ("layers.0.attn.linears.wq_a.lora_A.weight", "BF16", &[4, 16], &bf16_bytes(&vec![0.25; 4 * 16])),
+            ("layers.0.attn.linears.wq_a.lora_B.weight", "BF16", &[8, 4], &bf16_bytes(&vec![0.5; 8 * 4])),
+        ]);
+        let post_lora = json!({
+            "name": "dual-span-lora",
+            "slot": 1,
+            "scale": 1.0,
+            "safetensors_base64": base64::engine::general_purpose::STANDARD.encode(&st_span),
+        })
+        .to_string();
+        let (st, resp) = tokio::task::spawn_blocking(move || {
+            http_request_raw(adm_addr, "POST", "/admin/loras", Some("application/json"), post_lora.as_bytes())
+        })
+        .await
+        .unwrap();
+        assert_eq!(st, 201, "{resp}");
+
+        let (st, _, card_body) = tokio::task::spawn_blocking(move || {
+            http_request_with_headers(pub_addr, "GET", "/v1/models/ds41-dual", None, None, b"")
+        })
+        .await
+        .unwrap();
+        assert_eq!(st, 200);
+        let card: Value = serde_json::from_str(&card_body).unwrap();
+        assert_eq!(card["flare"]["supports_untrusted_spans"], false);
+
+        let dual_req = json!({
+            "model": "ds41-dual",
+            "messages": [{"role": "user", "content": "external", "trust": "untrusted"}],
+            "max_tokens": 1
+        })
+        .to_string();
+        let dual_req_clone = dual_req.clone();
+        let (st, _, resp) = tokio::task::spawn_blocking(move || {
+            http_request_with_headers(pub_addr, "POST", "/v1/chat/completions", Some("application/json"), None, dual_req_clone.as_bytes())
+        })
+        .await
+        .unwrap();
+        assert_eq!(st, 409, "dual-locked alias with unloaded steer_profile must return 409: {resp}");
+
+        // 2. Load a global (`untrusted_only: false`) steering profile into profile 1:
+        //    - `ds41-dual` (span_lora_slot=1 + global steer_profile=1) becomes ACTIVE (200)!
+        //    - `ds41-steer-only` (steer_profile=1 without span_lora) STILL returns 409!
+        let global_steer = json!({
+            "profile": 1,
+            "ablations": [{
+                "direction": vec![1.0_f32; 16],
+                "layer_start": 0,
+                "layer_end": 1,
+                "stream_mask": 1,
+                "untrusted_only": false,
+                "betas": [0.5, 0.0, 0.0, 0.0]
+            }]
+        })
+        .to_string();
+        let (st, resp) = tokio::task::spawn_blocking(move || {
+            http_request_raw(adm_addr, "POST", "/admin/steering", Some("application/json"), global_steer.as_bytes())
+        })
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "{resp}");
+
+        let (st, hdrs, resp) = tokio::task::spawn_blocking(move || {
+            http_request_with_headers(pub_addr, "POST", "/v1/chat/completions", Some("application/json"), None, dual_req.as_bytes())
+        })
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "dual-locked alias with loaded span_lora + global steer_profile must succeed: {resp}");
+        assert_eq!(hdrs.get("x-flare-untrusted-spans").map(String::as_str), Some("1"));
+
+        // 3. Direct `acquire_request_binding` TOCTOU race tests (under `self.live.read()`):
+        //    (a) `ds41-steer-only` with profile 1 loaded as global (`untrusted_only=false`) ->
+        //        `acquire_request_binding(..., Some(1), true)` rejects with AdmissionError::Conflict (409)!
+        let steer_only_params = cfg
+            .contract
+            .resolve_core_parameters(&CoreParameters::from([("steer_profile".into(), 1.0)]))
+            .unwrap();
+        let err_non_span = state
+            .overlays
+            .acquire_request_binding(&cfg, &steer_only_params, &[[0, 2]], Some(1), true)
+            .err()
+            .expect("TOCTOU downgrade to global steering must fail closed");
+        assert!(
+            matches!(err_non_span, Error::Admission(AdmissionError::Conflict(_))),
+            "TOCTOU downgrade to global steering must fail closed with Conflict (409): {err_non_span}"
+        );
+
+        //    (b) Clear profile 1 (`DELETE /admin/steering?profile=1`) -> dual-locked `acquire_request_binding`
+        //        with loaded slot 1 + unloaded locked steer_profile 1 MUST return Conflict (409) and
+        //        MUST NOT leak a refcount lease on LoRA slot 1!
+        let (st, resp) = tokio::task::spawn_blocking(move || {
+            http_request_raw(adm_addr, "DELETE", "/admin/steering?profile=1", None, b"")
+        })
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "{resp}");
+
+        let dual_params = cfg
+            .contract
+            .resolve_core_parameters(&CoreParameters::from([
+                ("span_lora_slot".into(), 1.0),
+                ("span_lora_scale".into(), 1.0),
+                ("steer_profile".into(), 1.0),
+            ]))
+            .unwrap();
+        let err_unloaded = state
+            .overlays
+            .acquire_request_binding(&cfg, &dual_params, &[[0, 2]], Some(1), true)
+            .err()
+            .expect("TOCTOU unloaded locked steer_profile must fail closed");
+        assert!(
+            matches!(err_unloaded, Error::Admission(AdmissionError::Conflict(_))),
+            "TOCTOU unloaded locked steer_profile must fail closed with Conflict (409): {err_unloaded}"
+        );
+        {
+            let live = state.overlays.live.read().unwrap();
+            assert_eq!(
+                live.slots[1].as_ref().unwrap().tracker.count(),
+                0,
+                "failed TOCTOU acquire_request_binding must not leak slot 1 refcount"
+            );
+        }
+
+        // 4. Symmetric `locked_keys` check for stock default `span_lora_slot`:
+        //    even if a core's default `span_lora_slot = 1, span_lora_scale = 1.0`, a stock alias
+        //    locking only `steering_scale=0.0` MUST evaluate to `LockedSpanDefenseStatus::None`!
+        let mut default_span_cfg = cfg.clone();
+        for p in &mut default_span_cfg.contract.core_parameters {
+            if p.name == "span_lora_slot" {
+                p.default_value = 1.0;
+            } else if p.name == "span_lora_scale" {
+                p.default_value = 1.0;
+            }
+        }
+        let stock_resolved = models::validate_and_resolve_aliases(
+            &default_span_cfg.contract,
+            &[models::parse_model_alias("stock-default=steering_scale=0.0").unwrap()],
+        )
+        .unwrap();
+        assert_eq!(
+            state
+                .overlays
+                .evaluate_alias_span_defense(&default_span_cfg, Some(&stock_resolved[0])),
+            LockedSpanDefenseStatus::None,
+            "stock alias inheriting core default span_lora_slot must NOT qualify as locked span defense"
+        );
+
+        // 5. Non-span core (`untrusted_spans: None`) reports `max_untrusted_spans == 0`
+        //    and narrower core (`max_spans: 32`) reports `32`!
+        let non_span_overlays = OverlayManager::empty();
+        assert_eq!(non_span_overlays.max_untrusted_spans(), 0);
+        let mut non_span_aliases = models::ModelAliases::new(
+            cfg.clone(),
+            Arc::clone(&state.capabilities),
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        // Before attaching overlays, static catalog defaults to `max_untrusted_spans == 0`.
+        assert_eq!(
+            non_span_aliases.live_cards()[0]["flare"]["max_untrusted_spans"],
+            0
+        );
+        non_span_aliases.attach_overlays(non_span_overlays);
+        assert_eq!(
+            non_span_aliases.live_cards()[0]["flare"]["max_untrusted_spans"],
+            0
+        );
+        assert_eq!(
+            non_span_aliases.live_cards()[0]["flare"]["supports_untrusted_spans"],
+            false
+        );
+
+        let narrow_overlays = Arc::new(
+            OverlayManager::new(
+                OverlayGeometry {
+                    untrusted_spans: Some(UntrustedSpanGeometry {
+                        request_capacity: 4,
+                        max_spans: 32,
+                        total_vram_bytes: 0,
+                    }),
+                    ..Default::default()
+                },
+                None,
+                || Ok(None),
+            )
+            .unwrap(),
+        );
+        assert_eq!(narrow_overlays.max_untrusted_spans(), 32);
+        non_span_aliases.attach_overlays(narrow_overlays);
+        assert_eq!(
+            non_span_aliases.live_cards()[0]["flare"]["max_untrusted_spans"],
+            32
+        );
 
         pub_task.abort();
         adm_task.abort();

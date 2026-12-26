@@ -1596,7 +1596,7 @@ async fn handle_speech(
     drop(req.input);
     let (overlay_digest, overlay_lease) = state
         .overlays
-        .acquire_request_binding(runtime.config(), &core_parameters, &[])?;
+        .acquire_request_binding(runtime.config(), &core_parameters, &[], None, false)?;
     let prompt = Prompt {
         tokens,
         prediction_tokens: Vec::new(),

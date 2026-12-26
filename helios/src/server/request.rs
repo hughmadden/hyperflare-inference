@@ -303,8 +303,49 @@ pub(super) fn prepare_validated_inference_with_prefix(
     previous_prefix: Option<&crate::frontend::RenderedPrefix>,
     capture_prefix: bool,
 ) -> Result<PreparedInference> {
-    prepare_inference_inner(frontend, processor, compiler, config, request, index, count_only,
-        input_store, previous_prefix, capture_prefix, false)
+    prepare_validated_inference_with_prefix_and_span_cap(
+        frontend,
+        processor,
+        compiler,
+        config,
+        request,
+        index,
+        count_only,
+        input_store,
+        previous_prefix,
+        capture_prefix,
+        super::overlays::MAX_UNTRUSTED_SPANS,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_validated_inference_with_prefix_and_span_cap(
+    frontend: &Frontend,
+    processor: Option<&ImageProcessor>,
+    compiler: &crate::grammar::GrammarCompiler,
+    config: &ModelConfig,
+    request: &super::inference::Request,
+    index: usize,
+    count_only: bool,
+    input_store: Option<&flare_selene::input::InputStore>,
+    previous_prefix: Option<&crate::frontend::RenderedPrefix>,
+    capture_prefix: bool,
+    max_untrusted_spans: usize,
+) -> Result<PreparedInference> {
+    prepare_inference_inner(
+        frontend,
+        processor,
+        compiler,
+        config,
+        request,
+        index,
+        count_only,
+        input_store,
+        previous_prefix,
+        capture_prefix,
+        false,
+        max_untrusted_spans,
+    )
 }
 
 pub(super) fn prepare_for_tokenization(
@@ -315,8 +356,20 @@ pub(super) fn prepare_for_tokenization(
     request: &super::inference::Request,
     input_store: Option<&flare_selene::input::InputStore>,
 ) -> Result<PreparedInference> {
-    prepare_inference_inner(frontend, processor, compiler, config, request, 0, true,
-        input_store, None, false, true)
+    prepare_inference_inner(
+        frontend,
+        processor,
+        compiler,
+        config,
+        request,
+        0,
+        true,
+        input_store,
+        None,
+        false,
+        true,
+        super::overlays::MAX_UNTRUSTED_SPANS,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -332,6 +385,7 @@ fn prepare_inference_inner(
     previous_prefix: Option<&crate::frontend::RenderedPrefix>,
     capture_prefix: bool,
     allow_over_context: bool,
+    max_untrusted_spans: usize,
 ) -> Result<PreparedInference> {
     use super::inference::{Constraint, RawPrompt};
     let opts = &request.options;
@@ -811,10 +865,17 @@ fn prepare_inference_inner(
                 merged.push([start, end]);
             }
         }
-        if opts.w1_provenance_supplied && !opts.raw_untrusted_spans_supplied {
+        if (opts.w1_provenance_supplied || !opts.untrusted_image_indices.is_empty())
+            && !opts.raw_untrusted_spans_supplied
+        {
+            let effective_max_spans = if max_untrusted_spans > 0 {
+                max_untrusted_spans
+            } else {
+                super::overlays::MAX_UNTRUSTED_SPANS
+            };
             let coalesced = super::overlays::canonicalize_untrusted_spans_with_tail_coalescing(
                 &merged,
-                super::overlays::MAX_UNTRUSTED_SPANS,
+                effective_max_spans,
             )?;
             (coalesced.spans, coalesced.coalesced_gaps)
         } else {
@@ -2554,5 +2615,14 @@ mod w1_span_tests {
             hist_70.key_at(after_tail_start),
             "KV prefix hash must diverge once the coalesced tail span masks a former gap"
         );
+
+        // 4. Dynamic buffer capacity (e.g. `max_spans = 32`): 40 spans coalesce to 32
+        //    (31 preserved verbatim + 1 coalesced tail, `coalesced_gaps == 8`).
+        let spans_40: Vec<[u32; 2]> = (0..40).map(|i| [i * 10 + 1, i * 10 + 5]).collect();
+        let c32 = canonicalize_untrusted_spans_with_tail_coalescing(&spans_40, 32).unwrap();
+        assert_eq!(c32.spans.len(), 32);
+        assert_eq!(c32.coalesced_gaps, 8);
+        assert_eq!(&c32.spans[..31], &spans_40[..31]);
+        assert_eq!(c32.spans[31], [spans_40[31][0], spans_40[39][1]]);
     }
 }

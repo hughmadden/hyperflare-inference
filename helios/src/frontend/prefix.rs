@@ -446,7 +446,7 @@ pub(super) fn map_byte_spans_to_token_spans(
         let last = suffix_min_start[..offsets.len()].partition_point(|&m| m < be);
         let mut min_tok: Option<usize> = None;
         let mut max_tok: usize = 0;
-        for (t, &(ts, te)) in offsets[first..last].iter().enumerate() {
+        for (t, &(ts, te)) in offsets.get(first..last).unwrap_or(&[]).iter().enumerate() {
             if te > ts && te > bs && ts < be {
                 let idx = first + t;
                 if min_tok.is_none() {
@@ -484,4 +484,22 @@ pub(super) fn merge_mapped_token_spans(entries: &[((usize, usize), [u32; 2])]) -
         }
     }
     merged
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn w1_map_byte_spans_defensive_slice_bound() {
+        // Inverted offset `(5, 2)` yields `first = 1 > last = 0` for byte span `(3, 4)`;
+        // defensive `offsets.get(first..last).unwrap_or(&[])` must return empty without panicking.
+        let inverted = map_byte_spans_to_token_spans(&[(3, 4)], 0, &[(5, 2)], 0).unwrap();
+        assert!(inverted.is_empty());
+
+        // Gap between non-contiguous token offsets maps to empty, while overlapping token maps cleanly.
+        let offsets = [(0, 2), (6, 9), (9, 12)];
+        let mapped = map_byte_spans_to_token_spans(&[(3, 5), (7, 10)], 10, &offsets, 4).unwrap();
+        assert_eq!(mapped, vec![((17, 20), [5, 7])]);
+    }
 }

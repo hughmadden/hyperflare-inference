@@ -368,6 +368,8 @@ pub(in crate::server) async fn generate(
                     model_cfg,
                     &prompt.core_parameters,
                     &prompt.untrusted_spans,
+                    None,
+                    false,
                 )
                 .map_err(|error| {
                     (

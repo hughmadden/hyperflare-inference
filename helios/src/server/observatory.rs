@@ -1271,7 +1271,7 @@ fn resolve_obs_core_parameters(
     let (digest, lease) =
         state
             .overlays
-            .acquire_request_binding(model, &resolved, &canonical_spans)?;
+            .acquire_request_binding(model, &resolved, &canonical_spans, None, false)?;
     Ok((resolved, digest, lease, canonical_spans))
 }
 
@@ -8584,7 +8584,7 @@ mod tests {
         assert_eq!(status, 200);
         let base_digest_before = state
             .overlays
-            .acquire_request_binding(runtime.config(), &CoreParameters::new(), &[])
+            .acquire_request_binding(runtime.config(), &CoreParameters::new(), &[], None, false)
             .unwrap()
             .0;
         assert!(base_digest_before.dynamic_steering_digest.is_some());
@@ -8671,7 +8671,7 @@ mod tests {
         // Live OverlayManager dynamic_steering_digest MUST remain identical to base steering.
         let base_digest_after = state
             .overlays
-            .acquire_request_binding(runtime.config(), &CoreParameters::new(), &[])
+            .acquire_request_binding(runtime.config(), &CoreParameters::new(), &[], None, false)
             .unwrap()
             .0;
         assert_eq!(base_digest_after, base_digest_before);

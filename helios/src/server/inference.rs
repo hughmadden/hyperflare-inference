@@ -40,6 +40,10 @@ pub enum Part {
     Text {
         text: String,
         untrusted_bytes: Vec<(usize, usize)>,
+        /// True iff the wire message or content part explicitly declared `"trust"` or
+        /// `"untrusted_utf8_spans"`. Used for per-part orphaned-fence detection and
+        /// intentionally excluded from KV/prefix cache hashing.
+        provenance_declared: bool,
     },
     Image {
         url: String,
@@ -65,6 +69,7 @@ impl Part {
         Self::Text {
             text: text.into(),
             untrusted_bytes: Vec::new(),
+            provenance_declared: false,
         }
     }
 
@@ -276,6 +281,7 @@ fn content(parts: &[Part]) -> Result<(Value, Option<Vec<(usize, usize)>>)> {
             Part::Text {
                 text,
                 untrusted_bytes,
+                ..
             } => {
                 let mut obj = json!({"type":"text","text":text});
                 if !untrusted_bytes.is_empty() {
@@ -332,6 +338,7 @@ pub fn template_messages(
                 let Part::Text {
                     text: value,
                     untrusted_bytes,
+                    ..
                 } = part
                 else {
                     return Err("system and developer instructions require text".into());
@@ -798,6 +805,7 @@ mod tool_result_order_tests {
                         Part::Text {
                             text: "hostile_beta".into(),
                             untrusted_bytes: vec![(0, "hostile_beta".len())],
+                            provenance_declared: true,
                         },
                         Part::Image {
                             url: "data:image/png;base64,BB==".into(),
@@ -816,6 +824,7 @@ mod tool_result_order_tests {
                     content: vec![Part::Text {
                         text: "trusted_alpha".into(),
                         untrusted_bytes: vec![],
+                        provenance_declared: false,
                     }],
                 }],
                 phase: None,

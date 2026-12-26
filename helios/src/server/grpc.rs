@@ -575,7 +575,7 @@ async fn run_prefill_anchor(
     let mut prepared = tokio::task::spawn_blocking(move || {
         let _permit = frontend_permit;
         request::compile_strict_validators_requiring_raw(&prep_grammar, &inf_request)?;
-        request::prepare_validated_inference_with_prefix(
+        request::prepare_validated_inference_with_prefix_and_span_cap(
             &prep_state.frontend,
             prep_state.images.as_deref(),
             &prep_grammar,
@@ -586,6 +586,7 @@ async fn run_prefill_anchor(
             prep_model.input_store(),
             previous_prefix.as_deref(),
             true,
+            prep_state.overlays.max_untrusted_spans(),
         )
     })
     .await
@@ -598,6 +599,8 @@ async fn run_prefill_anchor(
             model.config(),
             &prepared.prompt.core_parameters,
             &prepared.prompt.untrusted_spans,
+            None,
+            false,
         )
         .map_err(|e| map_error_to_status(&e))?;
     prepared.prompt.overlay_digest = overlay_digest;
@@ -1381,10 +1384,12 @@ fn merge_assistant_continuation(
                     Some(inference::Part::Text {
                         text: existing,
                         untrusted_bytes: existing_spans,
+                        provenance_declared: existing_declared,
                     }),
                     inference::Part::Text {
                         text: suffix,
                         untrusted_bytes: suffix_spans,
+                        provenance_declared: suffix_declared,
                     },
                 ) => {
                     let base = existing.len();
@@ -1392,6 +1397,7 @@ fn merge_assistant_continuation(
                     existing_spans.extend(
                         suffix_spans.into_iter().map(|(s, e)| (base + s, base + e)),
                     );
+                    *existing_declared = *existing_declared && suffix_declared;
                 }
                 (
                     Some(inference::Part::Reasoning(existing)),
@@ -1782,7 +1788,7 @@ async fn run_session_turn(
         let _permit = frontend_permit;
         let strict_validators =
             request::compile_strict_validators_requiring_raw(&prep_grammar, &inf_request)?;
-        let prepared = request::prepare_validated_inference_with_prefix(
+        let prepared = request::prepare_validated_inference_with_prefix_and_span_cap(
             &prep_state.frontend,
             prep_state.images.as_deref(),
             &prep_grammar,
@@ -1793,6 +1799,7 @@ async fn run_session_turn(
             prep_model.input_store(),
             parent_prefix.as_deref(),
             true,
+            prep_state.overlays.max_untrusted_spans(),
         )?;
         Ok::<_, Error>((prepared, strict_validators))
     })
@@ -1871,6 +1878,8 @@ async fn run_session_turn(
             model.config(),
             &prepared.prompt.core_parameters,
             &prepared.prompt.untrusted_spans,
+            None,
+            false,
         )
     {
         Ok(binding) => binding,

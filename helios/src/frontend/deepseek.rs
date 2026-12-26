@@ -796,7 +796,7 @@ fn propagate_provenance(
 ) -> Result<(Vec<(usize, usize)>, Vec<usize>)> {
     if provenances
         .iter()
-        .all(|p| p.untrusted_bytes.is_empty() && p.untrusted_images.is_empty())
+        .all(|p| p.untrusted_bytes.is_empty() && !p.untrusted_images.iter().any(|&u| u))
     {
         return Ok((Vec::new(), Vec::new()));
     }

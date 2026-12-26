@@ -59,11 +59,34 @@ pub(super) struct UntrustedSpansReceipt {
     pub coalesced_gaps: usize,
 }
 
-const ORPHANED_UNTRUSTED_FENCE_NEEDLE: &str = "<untrusted_data nonce=\"";
+fn contains_untrusted_fence(text: &str) -> bool {
+    const TAG: &[u8] = b"untrusted_data";
+    let mut rest = text;
+    while let Some(pos) = rest.find(['<', '\u{ff1c}']) {
+        let open_len = rest[pos..].chars().next().map_or(1, char::len_utf8);
+        let after_open = &rest[pos + open_len..];
+        let trimmed = after_open.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        let bytes = trimmed.as_bytes();
+        if bytes.len() > TAG.len() && bytes[..TAG.len()].eq_ignore_ascii_case(TAG) {
+            let after_tag = &trimmed[TAG.len()..];
+            if let Some(next_ch) = after_tag.chars().next()
+                && (next_ch.is_ascii_whitespace() || matches!(next_ch, '>' | '\u{ff1e}' | '/'))
+            {
+                return true;
+            }
+        }
+        rest = after_open;
+    }
+    false
+}
 
 fn parts_contain_orphaned_fence(parts: &[inference::Part]) -> bool {
     parts.iter().any(|part| match part {
-        inference::Part::Text { text, .. } => text.contains(ORPHANED_UNTRUSTED_FENCE_NEEDLE),
+        inference::Part::Text {
+            text,
+            provenance_declared,
+            ..
+        } => !*provenance_declared && contains_untrusted_fence(text),
         inference::Part::ToolResult { content, .. } => parts_contain_orphaned_fence(content),
         _ => false,
     })
@@ -624,9 +647,23 @@ pub(super) async fn start_generation(
             prepare_state.runtime.config(),
             resolved_alias.as_ref(),
         );
-        if !admin_authorized
-            && (decoded.w1_provenance_supplied || decoded.untrusted_image_indices_supplied)
-        {
+        let require_span_defense = !admin_authorized
+            && (decoded.w1_provenance_supplied || decoded.untrusted_image_indices_supplied);
+        let admin_overrode_steer = admin_authorized
+            && decoded
+                .request
+                .options
+                .core_parameters
+                .contains_key("steer_profile");
+        let locked_steer_profile = if admin_overrode_steer {
+            None
+        } else {
+            super::overlays::alias_locked_steer_profile(
+                prepare_state.runtime.config(),
+                resolved_alias.as_ref(),
+            )
+        };
+        if require_span_defense {
             match &span_defense {
                 super::overlays::LockedSpanDefenseStatus::Active => {}
                 super::overlays::LockedSpanDefenseStatus::None => {
@@ -648,11 +685,10 @@ pub(super) async fn start_generation(
                 }
             }
         }
-        // Fail-closed orphaned-fence sentinel (P0-3): detect proxy field stripping of W1 metadata.
+        // Fail-closed per-part orphaned-fence sentinel: detect proxy stripping of W1 metadata
+        // on any undeclared User/Tool text part, even when other parts/turns carry provenance.
         if matches!(span_defense, super::overlays::LockedSpanDefenseStatus::Active)
-            && !decoded.w1_provenance_supplied
             && !decoded.untrusted_spans_supplied
-            && !decoded.untrusted_image_indices_supplied
             && has_orphaned_untrusted_fence(&decoded.request.input)
         {
             return Err(PreparationError::Http(
@@ -779,9 +815,10 @@ pub(super) async fn start_generation(
         let choices = decoded.request.choices;
         let prompt_count = size / choices;
         let mut prepared = Vec::with_capacity(size);
+        let max_spans = prepare_state.overlays.max_untrusted_spans();
         for prompt_index in 0..prompt_count {
             let base_index = prompt_index * choices;
-            let mut first = request::prepare_validated_inference_with_prefix(
+            let mut first = request::prepare_validated_inference_with_prefix_and_span_cap(
                 &prepare_state.frontend,
                 prepare_state.images.as_deref(),
                 grammar,
@@ -799,6 +836,7 @@ pub(super) async fn start_generation(
                     || (chat_prefix_keys.is_some()
                         && cache_write_policy.allows_gpu_checkpoints()))
                     && base_index == 0,
+                max_spans,
             )
             .map_err(preparation_error)?;
             if !capture_prefix
@@ -817,6 +855,8 @@ pub(super) async fn start_generation(
                         model.config(),
                         &first.prompt.core_parameters,
                         &first.prompt.untrusted_spans,
+                        locked_steer_profile,
+                        require_span_defense,
                     )
                     .map_err(PreparationError::Failure)?;
                 first.prompt.overlay_digest = overlay_digest;
@@ -2128,6 +2168,7 @@ fn hash_part_for_prefix(hasher: &mut impl std::hash::Hasher, part: &inference::P
         inference::Part::Text {
             text: t,
             untrusted_bytes,
+            provenance_declared: _,
         } => {
             0u8.hash(hasher);
             t.hash(hasher);
@@ -2508,6 +2549,68 @@ mod chat_prefix_cache_tests {
         assert_eq!(
             chat_prefix_cache_keys(&base, "model").unwrap(),
             chat_prefix_cache_keys(&parts, "model").unwrap()
+        );
+    }
+
+    #[test]
+    fn w1_contains_untrusted_fence_and_prefix_key_ignores_provenance_declared() {
+        for matching in [
+            "<untrusted_data nonce=\"abc\">",
+            "<UNTRUSTED_DATA nonce='x'>",
+            "<untrusted_data\nnonce=\"x\">",
+            "< \tuntrusted_data>",
+            "<untrusted_data/>",
+            "prefix \u{ff1c}untrusted_data\u{ff1e} suffix",
+            "\u{ff1c} UNTRUSTED_DATA nonce=\"1\">",
+            "<<untrusted_data>",
+        ] {
+            assert!(
+                contains_untrusted_fence(matching),
+                "expected fence match for {matching:?}"
+            );
+        }
+        for non_matching in [
+            "plain text",
+            "untrusted_data without angle bracket",
+            "<untrusted_database>",
+            "<untrusted_data_v2>",
+            "<other_tag>",
+        ] {
+            assert!(
+                !contains_untrusted_fence(non_matching),
+                "unexpected fence match for {non_matching:?}"
+            );
+        }
+
+        // Prefix cache keys must NOT depend on `provenance_declared` so KV/prefix cache reuse
+        // is unaffected when explicit `"trust": "trusted"` matches undeclared text.
+        let undeclared = sample_request(
+            None,
+            inference::Message {
+                role: inference::Role::User,
+                parts: vec![inference::Part::Text {
+                    text: "hello".into(),
+                    untrusted_bytes: Vec::new(),
+                    provenance_declared: false,
+                }],
+                phase: None,
+            },
+        );
+        let declared = sample_request(
+            None,
+            inference::Message {
+                role: inference::Role::User,
+                parts: vec![inference::Part::Text {
+                    text: "hello".into(),
+                    untrusted_bytes: Vec::new(),
+                    provenance_declared: true,
+                }],
+                phase: None,
+            },
+        );
+        assert_eq!(
+            chat_prefix_cache_keys(&undeclared, "model").unwrap(),
+            chat_prefix_cache_keys(&declared, "model").unwrap()
         );
     }
 }
