@@ -4537,19 +4537,23 @@ mod tests {
         let shared_blob = find_blob("weights/tp2/shared-rank0.safetensors");
 
         // Replace rank1_blob with bit-flipped copy (unlinked first so entry_a's reader stays intact).
+        // Keep open descriptors on both damaged blobs until after the inode assertions so the
+        // filesystem cannot recycle their inode numbers once concurrent Root::collect() unlinks them.
         let mut flipped = fs::read(&rank1_blob).unwrap();
         let last = flipped.len() - 1;
         flipped[last] ^= 0xff;
         fs::remove_file(&rank1_blob).unwrap();
         fs::write(&rank1_blob, &flipped).unwrap();
         fs::set_permissions(&rank1_blob, fs::Permissions::from_mode(0o444)).unwrap();
-        let corrupt_rank1_ino = fs::metadata(&rank1_blob).unwrap().ino();
+        let corrupt_rank1_file = File::open(&rank1_blob).unwrap();
+        let corrupt_rank1_ino = corrupt_rank1_file.metadata().unwrap().ino();
 
         // Replace shared_blob with truncated partial bytes.
         let partial = fs::read(&shared_blob).unwrap();
         fs::remove_file(&shared_blob).unwrap();
         fs::write(&shared_blob, &partial[..partial.len() / 2]).unwrap();
-        let partial_shared_ino = fs::metadata(&shared_blob).unwrap().ino();
+        let partial_shared_file = File::open(&shared_blob).unwrap();
+        let partial_shared_ino = partial_shared_file.metadata().unwrap().ino();
 
         // Keep concurrent Root::collect() AND a live reader on entry_a running while build B
         // recovers cleanly over CX7 from both damaged blobs.
@@ -4598,6 +4602,8 @@ mod tests {
         );
         assert_ne!(fs::metadata(&b_rank1).unwrap().ino(), corrupt_rank1_ino);
         assert_ne!(fs::metadata(&b_shared).unwrap().ino(), partial_shared_ino);
+        drop(corrupt_rank1_file);
+        drop(partial_shared_file);
         // No staging trees leaked.
         assert_eq!(
             fs::read_dir(model_root.join("staging/trees")).unwrap().count(),
