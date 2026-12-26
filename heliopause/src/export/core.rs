@@ -732,6 +732,12 @@ fn publish_payload_with_fd_limits(
         .prefix(".flare-payload-")
         .tempdir_in(parent)?;
     let staging = staging_directory.path().to_path_buf();
+    let engram_staging_directory =
+        create_optional_engram_staging_dir(std::env::var_os("FLARE_ENGRAM_STAGING_DIR"))?;
+    let engram_staging = engram_staging_directory
+        .as_ref()
+        .map(tempfile::TempDir::path)
+        .unwrap_or(&staging);
     let progress = helios_core::startup::StartupProgress::stderr_rows();
     let result = (|| -> Result<serde_json::Value> {
         let assembly = progress.phase("Assemble core payloads", Some(ranks.len() as u64));
@@ -873,7 +879,7 @@ fn publish_payload_with_fd_limits(
                     core_engram_with_atoms(
                         engram,
                         root_payload,
-                        &staging,
+                        engram_staging,
                         &deployment_id,
                         &mut engram_payloads,
                         cache_root.as_ref(),
@@ -1160,8 +1166,26 @@ fn publish_payload_with_fd_limits(
     })();
     if result.is_err() {
         let _ = fs::remove_dir_all(&staging);
+        if let Some(dir) = &engram_staging_directory {
+            let _ = fs::remove_dir_all(dir.path());
+        }
     }
+    drop(engram_staging_directory);
     result
+}
+
+fn create_optional_engram_staging_dir(
+    configured: Option<std::ffi::OsString>,
+) -> Result<Option<tempfile::TempDir>> {
+    let Some(raw) = configured.filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let dir = PathBuf::from(raw);
+    fs::create_dir_all(&dir)?;
+    let temp = tempfile::Builder::new()
+        .prefix(".flare-engram-")
+        .tempdir_in(&dir)?;
+    Ok(Some(temp))
 }
 
 type Materialized = (helios_core::core::PayloadId, u64, PathBuf);
@@ -4770,6 +4794,28 @@ mod payload_export_tests {
         assert_eq!(source.digest().unwrap(), id);
         fs::write(base.path().join("retained.bin"), b"prefix-changed-suffix").unwrap();
         assert_ne!(source.digest().unwrap(), id);
+    }
+
+    #[test]
+    fn optional_engram_staging_dir_creates_and_cleans_separate_tempdir() {
+        assert!(create_optional_engram_staging_dir(None).unwrap().is_none());
+        assert!(
+            create_optional_engram_staging_dir(Some(std::ffi::OsString::new()))
+                .unwrap()
+                .is_none()
+        );
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("engram-tmp");
+        let created = create_optional_engram_staging_dir(Some(target.clone().into_os_string()))
+            .unwrap()
+            .expect("expected tempdir when FLARE_ENGRAM_STAGING_DIR is set");
+        let scratch = created.path().to_path_buf();
+        assert!(target.is_dir());
+        assert!(scratch.starts_with(&target));
+        assert!(scratch.is_dir());
+        fs::write(scratch.join("engram-0-w.payload"), b"scratch").unwrap();
+        drop(created);
+        assert!(!scratch.exists());
     }
 
     #[test]
