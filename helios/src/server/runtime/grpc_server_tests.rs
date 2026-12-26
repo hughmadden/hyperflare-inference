@@ -302,6 +302,7 @@ async fn spawn_grpc_http_server_with_admin(
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+        aliases: Arc::new(crate::server::models::AliasBindings::default()),
     });
     let app = router(state, &served_names, 1024 * 1024);
     let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

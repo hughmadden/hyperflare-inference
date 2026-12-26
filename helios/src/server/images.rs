@@ -252,7 +252,29 @@ fn parse_optional_f32(object: &Map<String, Value>, field: &str) -> Result<Option
     Ok(Some(narrowed))
 }
 
-pub(super) fn resolve_diffusion_core_parameters(
+pub(super) fn object_supplies_core_parameters(
+    contract: &PreparedContract,
+    object: &Map<String, Value>,
+) -> bool {
+    if object.get("core_parameters").is_some() {
+        return true;
+    }
+    for decl in &contract.core_parameters {
+        if !RESERVED_IMAGE_REQUEST_FIELDS.contains(&decl.name.as_str())
+            && !UNSUPPORTED_STANDARD_IMAGE_FIELDS.contains(&decl.name.as_str())
+            && object.get(decl.name.as_str()).is_some_and(|v| !v.is_null())
+        {
+            return true;
+        }
+    }
+    ["guidance_scale", "true_cfg_scale"]
+        .iter()
+        .any(|field| object.get(*field).is_some_and(|v| !v.is_null()))
+}
+
+/// Collect client-supplied diffusion core parameters from the JSON object without
+/// resolving defaults, preserving top-level Flare parameter aliases.
+pub(super) fn client_diffusion_core_parameters(
     contract: &PreparedContract,
     object: &Map<String, Value>,
 ) -> Result<CoreParameters> {
@@ -267,6 +289,12 @@ pub(super) fn resolve_diffusion_core_parameters(
             )
         })?;
         for (key, value) in map {
+            if key.is_empty() {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "core_parameters names must be nonempty",
+                ));
+            }
             let number = value.as_f64().ok_or_else(|| {
                 Error::admission(
                     AdmissionError::Invalid,
@@ -280,7 +308,7 @@ pub(super) fn resolve_diffusion_core_parameters(
                     format!("core_parameters.{key} is outside the finite FP32 range"),
                 ));
             }
-            requested.insert(key.clone(), narrowed);
+            requested.insert(key.clone(), canonical_core_parameter(narrowed));
         }
     }
 
@@ -318,11 +346,18 @@ pub(super) fn resolve_diffusion_core_parameters(
                     ));
                 }
             } else {
-                requested.insert(field.to_owned(), top_value);
+                requested.insert(field.to_owned(), canonical_core_parameter(top_value));
             }
         }
     }
+    Ok(requested)
+}
 
+pub(super) fn resolve_diffusion_core_parameters(
+    contract: &PreparedContract,
+    object: &Map<String, Value>,
+) -> Result<CoreParameters> {
+    let requested = client_diffusion_core_parameters(contract, object)?;
     contract
         .resolve_core_parameters(&requested)
         .map_err(|e| Error::admission(AdmissionError::Invalid, e.to_string()))
@@ -750,7 +785,33 @@ pub(super) async fn generate(
         }
     };
 
-    let decoded = match decode_request(
+    let locked_core_parameters = if let Some(object) = body.as_object() {
+        let supplied =
+            object_supplies_core_parameters(&state.runtime.config().contract, object);
+        let client_core_parameters = match client_diffusion_core_parameters(
+            &state.runtime.config().contract,
+            object,
+        ) {
+            Ok(params) => params,
+            Err(failure) => return rejection(&state, &id, "decode", failure),
+        };
+        match state.aliases.resolve_request(
+            object.get("model").and_then(Value::as_str),
+            supplied,
+            &client_core_parameters,
+            &state.response_model,
+        ) {
+            Ok((_, locked)) => locked,
+            Err(rejection) => {
+                let (status, err_body) = rejection.into_http_parts(Protocol::Chat);
+                return with_request_id((status, Json(err_body)).into_response(), &id);
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut decoded = match decode_request(
         body,
         &state.runtime.config().contract,
         &state.capabilities,
@@ -759,6 +820,9 @@ pub(super) async fn generate(
         Ok(decoded) => decoded,
         Err(failure) => return rejection(&state, &id, "decode", failure),
     };
+    if let Some(locked) = locked_core_parameters {
+        decoded.core_parameters = locked;
+    }
 
     let extra_ingress = if decoded.n > 1 {
         match state
@@ -1659,7 +1723,29 @@ pub(super) async fn edit(
         );
     }
 
-    let decoded = match decode_request(
+    let locked_core_parameters = if let Some(object) = body_value.as_object() {
+        let supplied = object_supplies_core_parameters(&config.contract, object);
+        let client_core_parameters = match client_diffusion_core_parameters(&config.contract, object) {
+            Ok(params) => params,
+            Err(failure) => return rejection(&state, &id, "decode", failure),
+        };
+        match state.aliases.resolve_request(
+            object.get("model").and_then(Value::as_str),
+            supplied,
+            &client_core_parameters,
+            &state.response_model,
+        ) {
+            Ok((_, locked)) => locked,
+            Err(rejection) => {
+                let (status, err_body) = rejection.into_http_parts(Protocol::Chat);
+                return with_request_id((status, Json(err_body)).into_response(), &id);
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut decoded = match decode_request(
         body_value,
         &config.contract,
         &state.capabilities,
@@ -1668,6 +1754,9 @@ pub(super) async fn edit(
         Ok(decoded) => decoded,
         Err(failure) => return rejection(&state, &id, "decode", failure),
     };
+    if let Some(locked) = locked_core_parameters {
+        decoded.core_parameters = locked;
+    }
 
     let extra_ingress = if decoded.n > 1 {
         match state
@@ -2361,6 +2450,7 @@ pub(crate) mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            aliases: Arc::new(crate::server::models::AliasBindings::default()),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4148,6 +4238,7 @@ pub(crate) mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            aliases: Arc::new(crate::server::models::AliasBindings::default()),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4695,6 +4786,7 @@ pub(crate) mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            aliases: Arc::new(crate::server::models::AliasBindings::default()),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5387,6 +5479,7 @@ pub(crate) mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            aliases: Arc::new(crate::server::models::AliasBindings::default()),
         });
         let app = router(state, &[], 4 * 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5829,6 +5922,7 @@ pub(crate) mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            aliases: Arc::new(crate::server::models::AliasBindings::default()),
         });
         let app = router(state, &[], 4 * 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6164,6 +6258,7 @@ pub(crate) mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            aliases: Arc::new(crate::server::models::AliasBindings::default()),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6348,6 +6443,7 @@ pub(crate) mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            aliases: Arc::new(crate::server::models::AliasBindings::default()),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6751,6 +6847,7 @@ pub(crate) mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            aliases: Arc::new(crate::server::models::AliasBindings::default()),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7000,6 +7097,7 @@ pub(crate) mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            aliases: Arc::new(crate::server::models::AliasBindings::default()),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -7253,6 +7351,7 @@ pub(crate) mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            aliases: Arc::new(crate::server::models::AliasBindings::default()),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -7619,6 +7718,7 @@ pub(crate) mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            aliases: Arc::new(crate::server::models::AliasBindings::default()),
         });
 
         let idle_state = state.clone();
@@ -7858,6 +7958,7 @@ pub(crate) mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            aliases: Arc::new(crate::server::models::AliasBindings::default()),
         });
 
         let idle_state = state.clone();

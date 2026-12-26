@@ -490,6 +490,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             }
         }
         validate_core_parameter_defaults(&authorized, &core_parameter_defaults)?;
+        validate_model_aliases(&authorized, &args.model_alias)?;
         configuration
             .apply_model(
                 &mut args.serving,
@@ -613,6 +614,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             }
         }
         validate_core_parameter_defaults(&authorized, &core_parameter_defaults)?;
+        validate_model_aliases(&authorized, &args.model_alias)?;
         configuration
             .apply_model(
                 &mut args.serving,
@@ -718,6 +720,24 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if !core_parameter_defaults.is_empty() {
         config["core_parameter_defaults"] = serde_json::json!(core_parameter_defaults);
     }
+    if !args.model_alias.is_empty() {
+        config["model_aliases"] = serde_json::json!(
+            args.model_alias
+                .iter()
+                .map(|alias| {
+                    let mut entry = serde_json::json!({
+                        "name": alias.name,
+                        "core_parameters": alias.core_parameters,
+                    });
+                    if !alias.allowed_core_parameters.is_empty() {
+                        entry["allowed_core_parameters"] =
+                            serde_json::json!(alias.allowed_core_parameters);
+                    }
+                    entry
+                })
+                .collect::<Vec<_>>()
+        );
+    }
     config["api_key"] = key.into();
     if !args.allow_origin.is_empty() {
         config["allowed_origins"] = serde_json::json!(args.allow_origin);
@@ -749,6 +769,21 @@ fn validate_core_parameter_defaults(
         .core_parameters()
         .map_err(|error| error.to_string())?;
     flare_helios::model::contract::apply_core_parameter_defaults(&mut declared, overrides)
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn validate_model_aliases(
+    authorized: &flare_helios::runtime_core::AuthorizedCore,
+    aliases: &[flare_helios::server::ModelAlias],
+) -> Result<(), Box<dyn std::error::Error>> {
+    if aliases.is_empty() {
+        return Ok(());
+    }
+    let declared = authorized
+        .core_parameters()
+        .map_err(|error| error.to_string())?;
+    flare_helios::server::validate_model_aliases_against_declarations(&declared, aliases)
         .map_err(|error| error.to_string())?;
     Ok(())
 }

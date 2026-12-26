@@ -9906,6 +9906,8 @@ mod tests {
 #[cfg(test)]
 #[path = "runtime/phase_tests.rs"]
 mod phase_tests;
+#[cfg(test)]
+pub(in crate::server) use phase_tests::grpc_alias_test_state;
 
 #[cfg(all(test, feature = "runtime-core"))]
 mod prompt_tests;

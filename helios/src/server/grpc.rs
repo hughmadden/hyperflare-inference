@@ -45,9 +45,21 @@ use tonic::{Request, Response, Status, Streaming};
 
 const SESSION_EVENT_BUFFER: usize = 256;
 const MIN_GRPC_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+const MODEL_ALIAS_GRPC_DISABLED: &str =
+    "--model-alias requires HTTP endpoints; gRPC ContinuationService is disabled while model aliases are configured";
 
 pub(super) struct ContinuationsGrpc {
     state: Arc<HttpState>,
+}
+
+impl ContinuationsGrpc {
+    fn ensure_enabled(&self) -> std::result::Result<(), Status> {
+        if self.state.aliases.is_configured() {
+            Err(Status::permission_denied(MODEL_ALIAS_GRPC_DISABLED))
+        } else {
+            Ok(())
+        }
+    }
 }
 
 pub(super) fn service(state: Arc<HttpState>) -> ContinuationServiceServer<ContinuationsGrpc> {
@@ -799,6 +811,7 @@ impl ContinuationService for ContinuationsGrpc {
         &self,
         _request: Request<GetCapabilitiesRequest>,
     ) -> std::result::Result<Response<CapabilitiesResponse>, Status> {
+        self.ensure_enabled()?;
         let config = self.state.runtime.config();
         let (text_model, has_grammar) = match &self.state.runtime {
             ServingRuntime::Text { model, grammar } => (Some(model), grammar.is_some()),
@@ -867,6 +880,7 @@ impl ContinuationService for ContinuationsGrpc {
         &self,
         request: Request<CreateContinuationRequest>,
     ) -> std::result::Result<Response<proto::ContinuationInfo>, Status> {
+        self.ensure_enabled()?;
         let req = request.into_inner();
         let (model, _) = self
             .state
@@ -968,6 +982,7 @@ impl ContinuationService for ContinuationsGrpc {
         &self,
         request: Request<GetContinuationRequest>,
     ) -> std::result::Result<Response<proto::ContinuationInfo>, Status> {
+        self.ensure_enabled()?;
         let id = request.into_inner().continuation_id;
         let record = self
             .state
@@ -981,6 +996,7 @@ impl ContinuationService for ContinuationsGrpc {
         &self,
         request: Request<DeleteContinuationRequest>,
     ) -> std::result::Result<Response<DeleteContinuationResponse>, Status> {
+        self.ensure_enabled()?;
         let req = request.into_inner();
         let Some(removed) = self.state.continuations.delete(&req.continuation_id) else {
             return Err(Status::not_found(format!(
@@ -1050,6 +1066,7 @@ impl ContinuationService for ContinuationsGrpc {
         &self,
         request: Request<Streaming<AppendRequest>>,
     ) -> std::result::Result<Response<AppendResponse>, Status> {
+        self.ensure_enabled()?;
         let started = Instant::now();
         let (model, _) = self
             .state
@@ -1330,6 +1347,7 @@ impl ContinuationService for ContinuationsGrpc {
         &self,
         request: Request<Streaming<SessionClientEvent>>,
     ) -> std::result::Result<Response<Self::SessionStream>, Status> {
+        self.ensure_enabled()?;
         let _ = self
             .state
             .text_runtime()
@@ -2710,5 +2728,128 @@ mod tests {
             common_conditioned_prefix_len(&tokens, &[img_a, img_late], &tokens_short, &[img_a]),
             5
         );
+    }
+
+    async fn spawn_grpc_test_server(
+        state: Arc<HttpState>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let app = crate::server::router(state, &[], 1024 * 1024);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (addr, server)
+    }
+
+    async fn grpc_client(
+        addr: std::net::SocketAddr,
+    ) -> proto::continuation_service_client::ContinuationServiceClient<
+        tonic::transport::Channel,
+    > {
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        proto::continuation_service_client::ContinuationServiceClient::new(channel)
+    }
+
+    fn assert_model_alias_grpc_disabled(err: Status) {
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        assert_eq!(err.message(), MODEL_ALIAS_GRPC_DISABLED);
+    }
+
+    #[tokio::test]
+    async fn model_aliases_fail_closed_on_all_grpc_continuation_rpcs() {
+        let aliases = vec![
+            crate::server::parse_model_alias("stock-only=steering_scale=0.0").unwrap(),
+        ];
+        let state = crate::server::runtime::grpc_alias_test_state(&aliases);
+        assert!(state.aliases.is_configured());
+        let (addr, server) = spawn_grpc_test_server(state).await;
+        let mut client = grpc_client(addr).await;
+
+        assert_model_alias_grpc_disabled(
+            client
+                .get_capabilities(GetCapabilitiesRequest {})
+                .await
+                .unwrap_err(),
+        );
+        assert_model_alias_grpc_disabled(
+            client
+                .create_continuation(CreateContinuationRequest {
+                    messages: Vec::new(),
+                    tools: Vec::new(),
+                    core_parameters: std::collections::HashMap::new(),
+                    cache_salt: String::new(),
+                    prefill: true,
+                    reasoning_effort: None,
+                })
+                .await
+                .unwrap_err(),
+        );
+        assert_model_alias_grpc_disabled(
+            client
+                .get_continuation(GetContinuationRequest {
+                    continuation_id: "missing".into(),
+                })
+                .await
+                .unwrap_err(),
+        );
+        assert_model_alias_grpc_disabled(
+            client
+                .delete_continuation(DeleteContinuationRequest {
+                    continuation_id: "missing".into(),
+                    evict_prefix_cache: false,
+                    evict_stop_continuation_id: String::new(),
+                })
+                .await
+                .unwrap_err(),
+        );
+        assert_model_alias_grpc_disabled(
+            client
+                .append(futures_util::stream::empty::<AppendRequest>())
+                .await
+                .unwrap_err(),
+        );
+        assert_model_alias_grpc_disabled(
+            client
+                .session(futures_util::stream::empty::<SessionClientEvent>())
+                .await
+                .unwrap_err(),
+        );
+
+        drop(client);
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn grpc_capabilities_report_core_parameters_without_model_aliases() {
+        let state = crate::server::runtime::grpc_alias_test_state(&[]);
+        assert!(!state.aliases.is_configured());
+        let (addr, server) = spawn_grpc_test_server(state).await;
+        let mut client = grpc_client(addr).await;
+
+        let caps = client
+            .get_capabilities(GetCapabilitiesRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(caps.model_id, "qwen-worker-phases");
+        assert!(caps.served_names.contains(&"qwen-worker-phases".to_owned()));
+        assert_eq!(caps.max_model_len, 128);
+        assert_eq!(caps.max_concurrency, 4);
+        assert_eq!(caps.core_parameters.len(), 1);
+        let steering = &caps.core_parameters[0];
+        assert_eq!(steering.name, "steering_scale");
+        assert_eq!(steering.default_value, 0.0);
+        assert_eq!(steering.min_value, 0.0);
+        assert_eq!(steering.max_value, 2.0);
+
+        drop(client);
+        server.abort();
+        let _ = server.await;
     }
 }

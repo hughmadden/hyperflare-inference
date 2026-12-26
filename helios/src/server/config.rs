@@ -470,6 +470,110 @@ impl Bootstrap {
             }
             Some(_) => return Err("allowed_origins must be an array".into()),
         };
+        let model_aliases = match object.get("model_aliases").filter(|v| !v.is_null()) {
+            None => Vec::new(),
+            Some(Value::Array(entries)) => {
+                let mut parsed = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    let map = entry
+                        .as_object()
+                        .ok_or("model_aliases entries must be JSON objects")?;
+                    let name = map
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .ok_or("model_aliases entry requires string name")?
+                        .to_owned();
+                    let mut core_parameters = crate::model::CoreParameters::new();
+                    match map.get("core_parameters").filter(|v| !v.is_null()) {
+                        None => {}
+                        Some(Value::Object(params)) => {
+                            for (key, value) in params {
+                                if key.is_empty() {
+                                    return Err(
+                                        "model_aliases core_parameters names must be nonempty"
+                                            .into(),
+                                    );
+                                }
+                                let wide = value.as_f64().ok_or_else(|| {
+                                    format!(
+                                        "model_aliases.{name}.core_parameters.{key} must be a finite FP32 number"
+                                    )
+                                })?;
+                                let narrowed = crate::model::contract::narrow_core_parameter(wide)
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "model_aliases.{name}.core_parameters.{key} is outside the finite FP32 range"
+                                        )
+                                    })?;
+                                core_parameters.insert(key.clone(), narrowed);
+                            }
+                        }
+                        Some(_) => {
+                            return Err(
+                                "model_aliases entry requires object core_parameters".into()
+                            );
+                        }
+                    }
+                    let mut allowed_core_parameters = std::collections::BTreeMap::new();
+                    match map.get("allowed_core_parameters").filter(|v| !v.is_null()) {
+                        None => {}
+                        Some(Value::Object(allowed)) => {
+                            for (key, values) in allowed {
+                                if key.is_empty() {
+                                    return Err(
+                                        "model_aliases allowed_core_parameters names must be nonempty"
+                                            .into(),
+                                    );
+                                }
+                                let entries = values.as_array().ok_or_else(|| {
+                                    format!(
+                                        "model_aliases.{name}.allowed_core_parameters.{key} must be an array of finite FP32 numbers"
+                                    )
+                                })?;
+                                if entries.is_empty() {
+                                    return Err(format!(
+                                        "model_aliases.{name}.allowed_core_parameters.{key} must not be empty"
+                                    )
+                                    .into());
+                                }
+                                let mut parsed_values = Vec::with_capacity(entries.len());
+                                for value in entries {
+                                    let wide = value.as_f64().ok_or_else(|| {
+                                        format!(
+                                            "model_aliases.{name}.allowed_core_parameters.{key} values must be finite FP32 numbers"
+                                        )
+                                    })?;
+                                    let narrowed = crate::model::contract::narrow_core_parameter(
+                                        wide,
+                                    )
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "model_aliases.{name}.allowed_core_parameters.{key} value is outside the finite FP32 range"
+                                        )
+                                    })?;
+                                    parsed_values.push(narrowed);
+                                }
+                                allowed_core_parameters.insert(key.clone(), parsed_values);
+                            }
+                        }
+                        Some(_) => {
+                            return Err(
+                                "model_aliases allowed_core_parameters must be an object".into()
+                            );
+                        }
+                    }
+                    let locked_keys = core_parameters.keys().cloned().collect();
+                    parsed.push(super::models::ModelAlias {
+                        name,
+                        core_parameters,
+                        locked_keys,
+                        allowed_core_parameters,
+                    });
+                }
+                super::models::validate_and_resolve_aliases(&model.contract, &parsed)?
+            }
+            Some(_) => return Err("model_aliases must be an array".into()),
+        };
         let (mut scheduling_policy, diffusion_scheduling_policy) = match object.get("scheduler_policy") {
             None => (
                 crate::scheduler::PolicyConfig::default(),
@@ -649,6 +753,7 @@ impl Bootstrap {
             api_key: Some(optional_text("api_key")?).filter(|key| !key.is_empty()),
             allowed_origins,
             served_names,
+            model_aliases,
             context_hint: optional_text("context_hint")?,
             capacity_hint: optional_text("capacity_hint")?,
             video_dir: Some(optional_text("video_dir")?)
