@@ -1050,6 +1050,47 @@ fn encode_with_budget(
     add_special_tokens: bool,
     budget: &EncodeThreadBudget,
 ) -> Result<(Vec<u32>, Vec<(usize, usize)>)> {
+    // Guard against Oniguruma memory/retry bombs on pathological long runs of any single
+    // Unicode character class (Item 17), regardless of `add_special_tokens`. On normal text
+    // `split_long_homogeneous_runs` returns `None` with zero overhead.
+    if let Some(ranges) = crate::security::split_long_homogeneous_runs(
+        text,
+        crate::security::MAX_TOKENIZER_HOMOGENEOUS_RUN_CHARS,
+    ) {
+        if !add_special_tokens {
+            let mut ids = Vec::new();
+            let mut offsets = Vec::new();
+            for range in ranges {
+                let start = range.start;
+                let encoding = tokenizer
+                    .encode(&text[range], false)
+                    .map_err(map_tokenizer_error)?;
+                ids.extend_from_slice(encoding.get_ids());
+                offsets.extend(
+                    encoding
+                        .get_offsets()
+                        .iter()
+                        .map(|&(a, b)| (start + a, start + b)),
+                );
+            }
+            return Ok((ids, offsets));
+        }
+        let mut encodings = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            let encoding = tokenizer
+                .encode(&text[range], false)
+                .map_err(map_tokenizer_error)?;
+            encodings.push(encoding);
+        }
+        let merged = tokenizers::Encoding::merge(encodings, true);
+        let processed = tokenizer
+            .post_process(merged, None, true)
+            .map_err(map_tokenizer_error)?;
+        return Ok((
+            processed.get_ids().to_vec(),
+            processed.get_offsets().to_vec(),
+        ));
+    }
     let desired = text.len() / PARALLEL_ENCODE_TARGET_CHUNK_BYTES;
     if text.len() < PARALLEL_ENCODE_MIN_BYTES
         || desired < 2

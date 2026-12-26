@@ -15,7 +15,6 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{sync::Arc, sync::atomic::Ordering, time::Duration};
-use tokio::sync::OwnedSemaphorePermit;
 
 /// Upper bound on counted tokens for one request. Over-context prompts remain
 /// countable (unlike `/v1/messages/count_tokens`, which rejects them), but a
@@ -173,11 +172,8 @@ fn tokenize(state: &HttpState, body: Value, raw: &[u8], opts: Options) -> Result
 pub(super) async fn handle(
     State(state): State<Arc<HttpState>>,
     Extension(names): Extension<Arc<[String]>>,
-    Extension(ingress): Extension<Arc<OwnedSemaphorePermit>>,
     request: Request,
 ) -> Response {
-    // Count at handler entry like `generate` does: behind auth and
-    // admission, before the body is read, so transport failures count too.
     state.runtime.metrics().http_requests[Metrics::HTTP_REQUEST_TOKENIZE].fetch_add(1, Ordering::Relaxed);
     let encoding = request
         .headers()
@@ -185,8 +181,9 @@ pub(super) async fn handle(
         .and_then(|value| value.to_str().ok())
         .unwrap_or("identity")
         .to_owned();
+    // Item 7: read the bounded body BEFORE taking an admission slot.
     let bytes = match tokio::time::timeout(
-        Duration::from_secs(60),
+        Duration::from_secs(30),
         axum::body::to_bytes(request.into_body(), state.max_body_bytes),
     )
     .await
@@ -194,6 +191,10 @@ pub(super) async fn handle(
         Ok(Ok(bytes)) => bytes,
         Ok(Err(error)) => return wire_error(StatusCode::PAYLOAD_TOO_LARGE, error),
         Err(_) => return wire_error(StatusCode::REQUEST_TIMEOUT, "request body read timed out"),
+    };
+    let ingress = match super::admit_generation_with_wake(&state).await {
+        Ok(permit) => permit,
+        Err((status, message)) => return wire_error(status, message),
     };
     let permit = match state.frontend_slots.clone().acquire_owned().await {
         Ok(permit) => permit,

@@ -346,7 +346,12 @@ fn prepare_inference_inner(
     } else {
         (frontend.render_chat(&normalized, &options)?, String::new(), None)
     };
-    let images = describe_images(&rendered.image_sources, processor, input_store)?;
+    let images = describe_images_salted(
+        &rendered.image_sources,
+        processor,
+        input_store,
+        opts.cache_salt.as_deref().map(str::as_bytes),
+    )?;
     let output = if raw.is_some() {
         None
     } else {
@@ -1665,7 +1670,9 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("image 2 of 3"), "{error}");
-        assert_eq!(processor.preparation_counts().decoded_images, 2);
+        // Item 10 Pass-1 peeks header dimensions and short-circuits on image 2 before any full
+        // pixel decode and before touching trailing_invalid.
+        assert_eq!(processor.preparation_counts().decoded_images, 0);
 
         // The overrun image is never cached in input_store; trailing images are never decoded.
         let overrun_encoded = base64::engine::general_purpose::STANDARD
@@ -1696,6 +1703,46 @@ mod tests {
             }
         });
         assert_eq!(coalesce_processor.preparation_counts().decoded_images, 2);
+    }
+
+    #[test]
+    fn item2_owner_salt_isolates_input_store_entries() {
+        use crate::frontend::images::{ImageLimits, ImageSettings};
+        use flare_selene::input::{DiskBudget, InputStore};
+        let processor = ImageProcessor::load(
+            ImageSettings::Deepseek4 {},
+            ImageLimits::default(),
+        )
+        .unwrap();
+        let store = InputStore::start(2 << 20, None, DiskBudget::new(0, 0)).unwrap();
+        let source = png_data_url(64, 64);
+        // Owner A populates the InputStore.
+        let _ = describe_images_salted(
+            std::slice::from_ref(&source),
+            Some(&processor),
+            Some(&store),
+            Some(b"owner-alice"),
+        )
+        .unwrap();
+        assert_eq!(processor.preparation_counts().decoded_images, 1);
+        // Same owner A gets a cache hit (no extra decode).
+        let _ = describe_images_salted(
+            std::slice::from_ref(&source),
+            Some(&processor),
+            Some(&store),
+            Some(b"owner-alice"),
+        )
+        .unwrap();
+        assert_eq!(processor.preparation_counts().decoded_images, 1);
+        // Distinct owner B must NOT share owner A's InputStore entry (decoded_images increments).
+        let _ = describe_images_salted(
+            std::slice::from_ref(&source),
+            Some(&processor),
+            Some(&store),
+            Some(b"owner-bob"),
+        )
+        .unwrap();
+        assert_eq!(processor.preparation_counts().decoded_images, 2);
     }
 
     #[test]
@@ -2877,16 +2924,41 @@ fn decode_bounded_base64(
     Ok(bytes)
 }
 
+#[cfg(test)]
 fn describe_images(
     sources: &[String],
     processor: Option<&ImageProcessor>,
     input_store: Option<&flare_selene::input::InputStore>,
 ) -> Result<Vec<crate::frontend::images::ImageInput>> {
-    use crate::frontend::images::{ImageDescription, ImageInput};
+    describe_images_salted(sources, processor, input_store, None)
+}
+
+fn describe_images_salted(
+    sources: &[String],
+    processor: Option<&ImageProcessor>,
+    input_store: Option<&flare_selene::input::InputStore>,
+    owner_salt: Option<&[u8]>,
+) -> Result<Vec<crate::frontend::images::ImageInput>> {
+    use crate::frontend::images::{ImageDescription, ImageEncoding, ImageInput};
     use std::sync::Arc;
+
+    enum ParsedMedia {
+        Video(ImageInput),
+        Image(ImageEncoding, Vec<u8>),
+    }
 
     if sources.is_empty() {
         return Ok(Vec::new());
+    }
+    if sources.len() > crate::security::MAX_IMAGES_PER_REQUEST {
+        return Err(Error::admission(
+            AdmissionError::Image,
+            format!(
+                "request contains {} images, exceeding the maximum of {} images per request",
+                sources.len(),
+                crate::security::MAX_IMAGES_PER_REQUEST
+            ),
+        ));
     }
     let processor = processor.ok_or_else(|| {
         Error::admission(
@@ -2898,13 +2970,16 @@ fn describe_images(
         .check_batch(sources.len(), 0)
         .map_err(|error| error.admission_context(AdmissionError::Image))?;
 
-    // Short-circuit immediately on the first visual item that crosses max_total_patches so
-    // the crossing item is never cached and trailing items are never base64-decoded,
-    // decompressed, hashed, or cached. Valid pre-overrun metadata records are published
-    // while holding `source_guard` so concurrent multi-image requests coalesce decodes.
-    let mut images = Vec::with_capacity(sources.len());
-    let mut image_patches = 0usize;
+    // Pass 1 (Item 10 + #1326 short-circuit): Base64-decode, inspect header-only image
+    // dimensions (or zero-NVDEC MP4 container metadata), and enforce the total batch & patch
+    // budget BEFORE performing any full pixel decode. Short-circuit immediately on the first
+    // item that crosses max_total_patches so trailing items are never decoded or cached.
+    let mut parsed_entries = Vec::with_capacity(sources.len());
+    let mut pre_patches = 0usize;
     for (index, url) in sources.iter().enumerate() {
+        processor
+            .check_batch(index + 1, 0)
+            .map_err(|error| error.admission_context(AdmissionError::Image))?;
         if let Some(video_b64) = parse_video_data_url(url) {
             let processor = require_video_processor(Some(processor))?;
             let bytes = decode_bounded_base64(video_b64, processor.max_encoded_bytes(), "video")?;
@@ -2912,12 +2987,12 @@ fn describe_images(
                 .describe_video_mp4(bytes.into())
                 .map_err(map_video_admission_error)?;
             let geometry = input.description.geometry;
-            image_patches = image_patches
+            pre_patches = pre_patches
                 .checked_add(geometry.patches)
                 .ok_or_else(|| {
                     Error::admission(AdmissionError::Image, "image patch count overflow")
                 })?;
-            if image_patches > processor.limits().max_total_patches {
+            if pre_patches > processor.limits().max_total_patches {
                 let overrun = crate::frontend::images::ImageOverrun {
                     ordinal: index + 1,
                     width: input.description.width,
@@ -2925,11 +3000,11 @@ fn describe_images(
                     tokens: geometry.tokens,
                 };
                 return Err(processor
-                    .check_budget(sources.len(), image_patches, Some(overrun))
+                    .check_budget(sources.len(), pre_patches, Some(overrun))
                     .unwrap_err()
                     .admission_context(AdmissionError::Image));
             }
-            images.push(input);
+            parsed_entries.push(ParsedMedia::Video(input));
             continue;
         }
 
@@ -2940,7 +3015,64 @@ fn describe_images(
             )
         })?;
         let bytes = decode_bounded_base64(data, processor.max_encoded_bytes(), "image")?;
-        let source_key = processor.source_identity(encoding, &bytes);
+        let (w, h) = processor
+            .peek_dimensions(encoding, &bytes)
+            .map_err(|error| error.admission_context(AdmissionError::Image))?;
+        let geom = processor
+            .geometry(w, h)
+            .map_err(|error| error.admission_context(AdmissionError::Image))?;
+        pre_patches = pre_patches
+            .checked_add(geom.patches)
+            .ok_or_else(|| Error::admission(AdmissionError::Image, "image patch count overflow"))?;
+        if pre_patches > processor.limits().max_total_patches {
+            let overrun = crate::frontend::images::ImageOverrun {
+                ordinal: index + 1,
+                width: w,
+                height: h,
+                tokens: geom.tokens,
+            };
+            return Err(processor
+                .check_budget(sources.len(), pre_patches, Some(overrun))
+                .unwrap_err()
+                .admission_context(AdmissionError::Image));
+        }
+        parsed_entries.push(ParsedMedia::Image(encoding, bytes));
+    }
+    processor
+        .check_budget(sources.len(), pre_patches, None)
+        .map_err(|error| error.admission_context(AdmissionError::Image))?;
+
+    // Pass 2: Full pixel decode under per-source coalescing lock (`source_guard`) with
+    // owner-salted cache keys (Item 2).
+    let mut images = Vec::with_capacity(parsed_entries.len());
+    let mut image_patches = 0usize;
+    for (index, entry) in parsed_entries.into_iter().enumerate() {
+        let (encoding, bytes) = match entry {
+            ParsedMedia::Video(input) => {
+                let geometry = input.description.geometry;
+                image_patches = image_patches
+                    .checked_add(geometry.patches)
+                    .ok_or_else(|| {
+                        Error::admission(AdmissionError::Image, "image patch count overflow")
+                    })?;
+                if image_patches > processor.limits().max_total_patches {
+                    let overrun = crate::frontend::images::ImageOverrun {
+                        ordinal: index + 1,
+                        width: input.description.width,
+                        height: input.description.height,
+                        tokens: geometry.tokens,
+                    };
+                    return Err(processor
+                        .check_budget(sources.len(), image_patches, Some(overrun))
+                        .unwrap_err()
+                        .admission_context(AdmissionError::Image));
+                }
+                images.push(input);
+                continue;
+            }
+            ParsedMedia::Image(encoding, bytes) => (encoding, bytes),
+        };
+        let source_key = processor.source_identity_with_salt(encoding, &bytes, owner_salt);
         let _source_guard = input_store.map(|store| store.source_guard(source_key));
         let cached_description = input_store.and_then(|store| {
             let record = store.get_blocking(source_key, false)?;

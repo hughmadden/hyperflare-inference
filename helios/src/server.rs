@@ -149,6 +149,17 @@ pub struct ServerConfig {
     /// for cross-origin WebSocket upgrades and unauthenticated state-changing HTTP requests.
     /// Wildcards, paths, queries, fragments, userinfo, and `"null"` are rejected.
     pub allowed_origins: Vec<String>,
+    /// Dedicated admin key required for `/v1/sleep`, `/v1/wake_up`, and `/v1/cache/reset`
+    /// (Item 1). Regular serving keys are never accepted on admin routes.
+    pub admin_api_key: Option<String>,
+    /// Explicitly allow unauthenticated access to admin routes when `admin_api_key` is
+    /// unset (default `false` — fail closed with HTTP 403).
+    pub allow_unauthenticated_admin: bool,
+    /// Optional trusted proxy header name (e.g. `X-Flare-Owner`) used to derive per-caller
+    /// ownership for stored responses/videos/voices (N1) and prefix/image cache isolation (Item 2).
+    pub owner_header: Option<String>,
+    /// Mount the HTTP/2 gRPC `ContinuationService` router (default `false` — N6).
+    pub enable_grpc_continuations: bool,
     /// Names requests may use for the model in addition to its identifier.
     pub served_names: Vec<String>,
     /// Server-side model aliases binding each advertised model name to locked `core_parameters`.
@@ -186,6 +197,10 @@ impl Default for ServerConfig {
             max_body_bytes: 32 * 1024 * 1024,
             api_key: None,
             allowed_origins: Vec::new(),
+            admin_api_key: None,
+            allow_unauthenticated_admin: false,
+            owner_header: None,
+            enable_grpc_continuations: false,
             served_names: Vec::new(),
             model_aliases: Vec::new(),
             thinking_token_budget: None,
@@ -394,6 +409,8 @@ pub(crate) struct HttpState {
     frontend_slots: Arc<Semaphore>,
     ingress_slots: Arc<Semaphore>,
     websockets: Arc<websocket::WebSocketLimits>,
+    control_slots: Arc<Semaphore>,
+    telemetry_slots: Arc<Semaphore>,
     max_body_bytes: usize,
     frontend_capacity: usize,
     ingress_capacity: usize,
@@ -402,6 +419,10 @@ pub(crate) struct HttpState {
     ids: AtomicU64,
     api_key: Option<String>,
     allowed_origins: Vec<String>,
+    admin_api_key: Option<String>,
+    allow_unauthenticated_admin: bool,
+    owner_header: Option<axum::http::header::HeaderName>,
+    enable_grpc_continuations: bool,
     videos: Option<Arc<videos::VideoStore>>,
     voice_store: Option<Arc<audio::VoiceStore>>,
     responses: Arc<responses::ResponseStore>,
@@ -440,19 +461,9 @@ fn run_id() -> u64 {
 }
 
 /// Generates a 128-bit cryptographically random lowercase hexadecimal identifier.
+#[cfg(test)]
 pub(super) fn random_id_hex() -> std::result::Result<String, &'static str> {
-    use ring::rand::{SecureRandom, SystemRandom};
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut bytes = [0u8; 16];
-    SystemRandom::new()
-        .fill(&mut bytes)
-        .map_err(|_| "operating system random number generator failed")?;
-    let mut hex = String::with_capacity(32);
-    for byte in bytes {
-        hex.push(HEX[(byte >> 4) as usize] as char);
-        hex.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    Ok(hex)
+    crate::security::try_random_id("")
 }
 
 fn default_port_for_scheme(scheme: &str) -> u16 {
@@ -1096,10 +1107,25 @@ impl Server {
         flare_eos::trim_host_heap();
         let (shutdown_watch_tx, _) = watch::channel(false);
         let continuations = Arc::new(continuations::ContinuationStore::default());
-        let max_connections = ingress_capacity
-            .max(64)
-            .saturating_mul(4)
-            .min(4096);
+        let owner_header = match config
+            .owner_header
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(name) => Some(
+                axum::http::header::HeaderName::from_bytes(name.as_bytes()).map_err(|err| {
+                    StartFailure::from(Error::admission(
+                        AdmissionError::Invalid,
+                        format!("invalid owner_header {name:?}: {err}"),
+                    ))
+                })?,
+            ),
+            None => None,
+        };
+        let max_connections = ingress_capacity.max(64).saturating_mul(4).min(4096);
+        let control_capacity = (max_connections / 2).clamp(16, 128);
+        let telemetry_capacity = control_capacity.min(32);
         let state = Arc::new(HttpState {
             first_response: Arc::new(latency::FirstResponseSamples::default()),
             log_to_stderr: config.log_to_stderr,
@@ -1112,13 +1138,19 @@ impl Server {
             websockets: Arc::new(websocket::WebSocketLimits::for_http_connections(
                 max_connections,
             )),
+            control_slots: Arc::new(Semaphore::new(control_capacity)),
+            telemetry_slots: Arc::new(Semaphore::new(telemetry_capacity)),
             max_body_bytes: config.max_body_bytes,
             frontend_capacity: config.frontend_workers,
             ingress_capacity,
             run,
             ids: AtomicU64::new(1),
-            api_key: config.api_key.clone(),
+            api_key: config.api_key.clone().filter(|k| !k.is_empty()),
             allowed_origins,
+            admin_api_key: config.admin_api_key.clone().filter(|k| !k.is_empty()),
+            allow_unauthenticated_admin: config.allow_unauthenticated_admin,
+            owner_header,
+            enable_grpc_continuations: config.enable_grpc_continuations,
             videos: video_store,
             voice_store,
             responses: Arc::new(responses::ResponseStore::default()),
@@ -1455,64 +1487,87 @@ pub(crate) fn router(state: Arc<HttpState>, served_names: &[String], max_body_by
         state.aliases.aliases(),
         state.thinking_token_budget,
     ));
-    let authed = Router::new()
-        .merge(models::router_with_catalog(model_catalog.clone()))
-        .route("/v1/images/generations", post(images::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
-        .route("/v1/images/edits", post(images::edit).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
-        .route("/tokenize", post(tokenize::handle).layer(Extension(tokenizer_names)).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
+    let mut authed = Router::new()
+        .merge(
+            models::router_with_catalog(model_catalog.clone())
+                .layer(middleware::from_fn_with_state(state.clone(), admit_control)),
+        )
+        .route("/v1/images/generations", post(images::generate))
+        .route("/v1/images/edits", post(images::edit))
+        .route("/tokenize", post(tokenize::handle).layer(Extension(tokenizer_names)))
         .route(
             "/v1/videos",
             MethodRouter::new()
-                .post(
-                    videos::create
-                        .layer(Extension(model_catalog.clone()))
-                        .layer(middleware::from_fn_with_state(state.clone(), admit_http)),
-                )
-                .get(videos::list),
+                .post(videos::create.layer(Extension(model_catalog.clone())))
+                .get(videos::list.layer(middleware::from_fn_with_state(state.clone(), admit_control))),
         )
-        .route("/v1/videos/{id}", get(videos::retrieve).delete(videos::delete))
-        .route("/v1/videos/{id}/content", get(videos::content))
+        .route(
+            "/v1/videos/{id}",
+            get(videos::retrieve)
+                .delete(videos::delete)
+                .layer(middleware::from_fn_with_state(state.clone(), admit_control)),
+        )
+        .route(
+            "/v1/videos/{id}/content",
+            get(videos::content).layer(middleware::from_fn_with_state(state.clone(), admit_control)),
+        )
         .route(
             "/v1/audio/speech",
-            post(audio::create_speech)
-                .layer(Extension(model_catalog))
-                .layer(middleware::from_fn_with_state(state.clone(), admit_http)),
+            post(audio::create_speech).layer(Extension(model_catalog)),
         )
         .route(
             "/v1/audio/voices",
             MethodRouter::new()
-                .get(audio::list_voices)
+                .get(audio::list_voices.layer(middleware::from_fn_with_state(state.clone(), admit_control)))
                 .post(audio::create_voice),
         )
-        .route("/v1/audio/voices/{voice_id}", delete(audio::delete_voice))
-        .route("/v1/chat/completions", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
-        .route("/v1/completions", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
-        .route("/v1/messages", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
-        .route("/v1/messages/count_tokens", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
+        .route(
+            "/v1/audio/voices/{voice_id}",
+            delete(audio::delete_voice)
+                .layer(middleware::from_fn_with_state(state.clone(), admit_control)),
+        )
+        .route("/v1/chat/completions", post(http::generate))
+        .route("/v1/completions", post(http::generate))
+        .route("/v1/messages", post(http::generate))
+        .route("/v1/messages/count_tokens", post(http::generate))
         .route(
             "/v1/responses",
             MethodRouter::new()
-                .post(http::generate.layer(middleware::from_fn_with_state(state.clone(), admit_http)))
+                .post(http::generate)
                 .get(websocket::responses_websocket),
         )
         .route(
             "/v1/responses/{id}",
-            get(responses::retrieve).delete(responses::delete),
+            get(responses::retrieve)
+                .delete(responses::delete)
+                .layer(middleware::from_fn_with_state(state.clone(), admit_control)),
         )
-        .route("/v1/systemone", post(protocol::decisions::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
-        .route("/v1/decisions", post(protocol::decisions::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
+        .route("/v1/systemone", post(protocol::decisions::generate))
+        .route("/v1/decisions", post(protocol::decisions::generate))
+        .with_state(state.clone());
+    if state.enable_grpc_continuations {
+        authed = authed
+            .merge(tonic::service::Routes::new(grpc::service(state.clone())).into_axum_router());
+    }
+    let authed = authed.route_layer(middleware::from_fn_with_state(state.clone(), authorize));
+    let admin = Router::new()
         .route("/v1/sleep", get(sleep_status_handler).post(sleep_handler))
         .route("/v1/wake_up", post(wake_up_handler))
         .route("/v1/cache/reset", post(cache_reset_handler))
         .with_state(state.clone())
-        .merge(tonic::service::Routes::new(grpc::service(state.clone())).into_axum_router())
-        .route_layer(middleware::from_fn_with_state(state.clone(), authorize));
-    let public = Router::new()
-        .route("/health", get(health))
+        .route_layer(middleware::from_fn_with_state(state.clone(), admit_control))
+        .route_layer(middleware::from_fn_with_state(state.clone(), admin_authorize));
+    let telemetry = Router::new()
         .route("/metrics", get(metrics))
         .route("/v1/worker", get(worker_telemetry))
+        .with_state(state.clone())
+        .route_layer(middleware::from_fn_with_state(state.clone(), admit_telemetry));
+    let public = Router::new()
+        .route("/health", get(health))
         .with_state(state);
     authed
+        .merge(admin)
+        .merge(telemetry)
         .merge(public)
         .layer(DefaultBodyLimit::max(max_body_bytes))
 }
@@ -1609,9 +1664,14 @@ fn parse_sleep_params(
             }
         }
     }
+    if body.len() > 64 * 1024 {
+        return Err("sleep request body exceeds 64 KiB limit".to_owned());
+    }
     let body_req: SleepRequestBody = if body.iter().all(u8::is_ascii_whitespace) {
         SleepRequestBody::default()
     } else {
+        crate::security::validate_json_safety(body, crate::security::MAX_JSON_NESTING_DEPTH)
+            .map_err(|(_, msg)| msg)?;
         serde_json::from_slice(body).map_err(|e| format!("invalid JSON body: {e}"))?
     };
     if let (Some(q), Some(b)) = (query_level, body_req.level)
@@ -1834,6 +1894,11 @@ async fn wake_up_handler(
         Err((code, message)) => return error(code, message),
     };
     if !body.iter().all(u8::is_ascii_whitespace) {
+        if let Err((code, msg)) =
+            crate::security::validate_json_safety(&body, crate::security::MAX_JSON_NESTING_DEPTH)
+        {
+            return error(code, msg);
+        }
         let parsed: std::result::Result<serde_json::Map<String, Value>, _> =
             serde_json::from_slice(&body);
         if let Err(err) = parsed {
@@ -2133,6 +2198,12 @@ async fn cache_reset_handler(
         Err((code, message)) => return error(code, message),
     };
     if !body.iter().all(u8::is_ascii_whitespace) {
+        if let Err((status, msg)) = crate::security::validate_json_safety(
+            &body,
+            crate::security::MAX_JSON_NESTING_DEPTH,
+        ) {
+            return error(status, msg);
+        }
         let parsed: std::result::Result<serde_json::Map<String, Value>, _> =
             serde_json::from_slice(&body);
         if let Err(err) = parsed {
@@ -2335,6 +2406,49 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
             == 0
 }
 
+/// Dedicated authorization layer for admin routes (`/v1/sleep`, `/v1/wake_up`,
+/// `/v1/cache/reset`) — Item 1. Regular serving keys are never accepted here.
+async fn admin_authorize(
+    State(state): State<Arc<HttpState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if let Some(admin_key) = &state.admin_api_key {
+        let bearer = request
+            .headers()
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "));
+        if !bearer.is_some_and(|v| constant_time_eq(v, admin_key.as_bytes())) {
+            return error(StatusCode::UNAUTHORIZED, "missing or invalid admin API key");
+        }
+        return next.run(request).await;
+    }
+    if state.allow_unauthenticated_admin {
+        return next.run(request).await;
+    }
+    error(
+        StatusCode::FORBIDDEN,
+        "admin routes are disabled unless --admin-api-key-file is configured",
+    )
+}
+
+/// Bounded concurrency guard for non-generation HTTP routes (`N3`), preventing
+/// HTTP/2 stream multiplexing from building unbounded in-memory responses while
+/// generation slots are saturated.
+async fn admit_control(
+    State(state): State<Arc<HttpState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Ok(_permit) = state.control_slots.clone().try_acquire_owned() else {
+        return error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "control route concurrency limit reached",
+        );
+    };
+    next.run(request).await
+}
+
 async fn authorize(State(state): State<Arc<HttpState>>, request: Request, next: Next) -> Response {
     let protocol = protocol::Protocol::from_path(request.uri().path());
     if let Some(key) = &state.api_key {
@@ -2457,6 +2571,31 @@ fn admit_generation(
     }
 }
 
+/// Bounded concurrency guard for public telemetry routes (`/metrics`, `/v1/worker`)
+/// so HTTP/2 floods cannot saturate host CPU while keeping `/health` unthrottled (N3 / P2-1).
+async fn admit_telemetry(
+    State(state): State<Arc<HttpState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Ok(_permit) = state.telemetry_slots.clone().try_acquire_owned() else {
+        return error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "telemetry route concurrency limit reached",
+        );
+    };
+    next.run(request).await
+}
+
+/// Drop guard that records request completion time for idle auto-sleep tracking.
+struct ActivityTouchGuard(Arc<HttpState>);
+
+impl Drop for ActivityTouchGuard {
+    fn drop(&mut self) {
+        self.0.touch_activity();
+    }
+}
+
 async fn admit_generation_with_wake(
     state: &Arc<HttpState>,
 ) -> std::result::Result<Arc<OwnedSemaphorePermit>, (StatusCode, String)> {
@@ -2472,26 +2611,7 @@ async fn admit_generation_with_wake(
     Ok(permit)
 }
 
-async fn admit_http(
-    State(state): State<Arc<HttpState>>,
-    mut request: Request,
-    next: Next,
-) -> Response {
-    let protocol = protocol::Protocol::from_path(request.uri().path());
-    let ingress = match admit_generation_with_wake(&state).await {
-        Ok(permit) => permit,
-        Err((status, message)) => return http::error(protocol, status, message),
-    };
-    request.extensions_mut().insert(ingress);
-    request.extensions_mut().insert(AdmittedAt(Instant::now()));
-    let response = next.run(request).await;
-    state.touch_activity();
-    response
-}
-
 enum IngressRejection { Paused, Full }
-#[derive(Clone, Copy)]
-struct AdmittedAt(Instant);
 
 fn acquire_ingress_checked(
     accepting: &Mutex<bool>,
@@ -2539,6 +2659,8 @@ pub(crate) fn test_pure_diffusion_http_state(
         frontend_slots: Arc::new(Semaphore::new(2)),
         ingress_slots: Arc::new(Semaphore::new(8)),
         websockets: Arc::default(),
+        control_slots: Arc::new(Semaphore::new(16)),
+        telemetry_slots: Arc::new(Semaphore::new(16)),
         max_body_bytes: 1024 * 1024,
         frontend_capacity: 2,
         ingress_capacity: 8,
@@ -2546,6 +2668,10 @@ pub(crate) fn test_pure_diffusion_http_state(
         ids: AtomicU64::new(1),
         api_key: None,
         allowed_origins: Vec::new(),
+        admin_api_key: None,
+        allow_unauthenticated_admin: true,
+        owner_header: None,
+        enable_grpc_continuations: false,
         videos: None,
         voice_store: None,
         responses: Arc::new(responses::ResponseStore::default()),

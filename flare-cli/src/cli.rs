@@ -1016,6 +1016,18 @@ pub struct OrbitRun {
     )]
     pub allow_origin: Vec<String>,
 
+    /// File on rank zero's node containing the dedicated admin API key for /v1/sleep, /v1/wake_up, and /v1/cache/reset.
+    #[arg(long, value_name = "PATH", help_heading = "Serving options")]
+    pub admin_api_key_file: Option<PathBuf>,
+
+    /// Trusted proxy HTTP header name (e.g. X-Flare-Owner) used to isolate stored responses, videos, voices, and prefix cache per caller.
+    #[arg(long, value_name = "HEADER", help_heading = "Serving options")]
+    pub owner_header: Option<String>,
+
+    /// Mount the HTTP/2 gRPC ContinuationService router (disabled by default).
+    #[arg(long, help_heading = "Serving options")]
+    pub enable_grpc_continuations: bool,
+
     #[command(flatten)]
     pub scheduler: SchedulerOptions,
 
@@ -1073,6 +1085,15 @@ impl OrbitRun {
         for origin in &self.allow_origin {
             options.extend(["--allow-origin".into(), origin.clone()]);
         }
+        if let Some(path) = &self.admin_api_key_file {
+            options.extend(["--admin-api-key-file".into(), path.display().to_string()]);
+        }
+        if let Some(header) = &self.owner_header {
+            options.extend(["--owner-header".into(), header.clone()]);
+        }
+        if self.enable_grpc_continuations {
+            options.push("--enable-grpc-continuations".into());
+        }
         if let Some(idle) = self.sleep_on_idle {
             let value = if idle.is_zero() {
                 "off".to_owned()
@@ -1120,6 +1141,9 @@ impl OrbitRun {
             transfer_streams: self.transfer_streams,
             api_key_file: self.api_key_file.clone(),
             allow_origin: self.allow_origin.clone(),
+            admin_api_key_file: self.admin_api_key_file.clone(),
+            owner_header: self.owner_header.clone(),
+            enable_grpc_continuations: self.enable_grpc_continuations,
             scheduler: self.scheduler.clone(),
             serving: self.serving.clone(),
             ..Run::orbit_defaults()
@@ -1386,6 +1410,18 @@ pub struct Run {
         help_heading = "Serving options"
     )]
     pub allow_origin: Vec<String>,
+
+    /// File containing the dedicated admin API key for /v1/sleep, /v1/wake_up, and /v1/cache/reset (Item 1).
+    #[arg(long, value_name = "PATH", help_heading = "Serving options")]
+    pub admin_api_key_file: Option<PathBuf>,
+
+    /// Trusted proxy HTTP header name (e.g. X-Flare-Owner) used to isolate stored responses, videos, voices, and prefix cache per caller (N1, Item 2).
+    #[arg(long, value_name = "HEADER", help_heading = "Serving options")]
+    pub owner_header: Option<String>,
+
+    /// Mount the HTTP/2 gRPC ContinuationService router (disabled by default — N6).
+    #[arg(long, help_heading = "Serving options")]
+    pub enable_grpc_continuations: bool,
 
     /// Directory for /v1/videos jobs and completed MP4 files [default: paths.video_dir, else ~/.cache/flare/videos].
     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
@@ -1854,6 +1890,9 @@ impl Run {
             prestaged: false,
             api_key_file: None,
             allow_origin: Vec::new(),
+            admin_api_key_file: None,
+            owner_header: None,
+            enable_grpc_continuations: false,
             video_dir: None,
             audio_voices_dir: None,
             scheduler: SchedulerOptions::default(),

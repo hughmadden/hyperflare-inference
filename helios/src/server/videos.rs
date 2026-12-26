@@ -169,6 +169,24 @@ impl VideoStore {
         self.dir.join(format!("{id}.mp4"))
     }
 
+    fn owner_path(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{id}.owner"))
+    }
+
+    pub(super) fn write_owner(&self, id: &str, owner: &crate::security::CallerOwner) {
+        if let Some(tag) = owner.persistence_tag() {
+            let _ = self.write_atomic(&self.owner_path(id), tag.as_bytes());
+        }
+    }
+
+    pub(super) fn owner_of(&self, id: &str) -> crate::security::CallerOwner {
+        let tag = fs::read_to_string(self.owner_path(id))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        crate::security::CallerOwner::from_persistence_tag(tag.as_deref())
+    }
+
     fn write_atomic(&self, final_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let nonce = self.tmp_nonce.fetch_add(1, Ordering::Relaxed);
         let file_name = final_path
@@ -240,14 +258,34 @@ impl VideoStore {
         }
     }
 
+    #[cfg(test)]
     fn register_active(
         &self,
         record: VideoJobRecord,
         cancel_flag: Arc<AtomicBool>,
         cancel_notify: Arc<tokio::sync::Notify>,
     ) -> std::io::Result<Arc<AtomicBool>> {
+        self.register_active_with_owner(
+            record,
+            &crate::security::CallerOwner::Unauthenticated,
+            cancel_flag,
+            cancel_notify,
+        )
+    }
+
+    fn register_active_with_owner(
+        &self,
+        record: VideoJobRecord,
+        owner: &crate::security::CallerOwner,
+        cancel_flag: Arc<AtomicBool>,
+        cancel_notify: Arc<tokio::sync::Notify>,
+    ) -> std::io::Result<Arc<AtomicBool>> {
         let deleted = Arc::new(AtomicBool::new(false));
-        self.write_record(&record)?;
+        self.write_owner(&record.id, owner);
+        if let Err(err) = self.write_record(&record) {
+            let _ = fs::remove_file(self.owner_path(&record.id));
+            return Err(err);
+        }
         self.active.lock().unwrap_or_else(|e| e.into_inner()).insert(
             record.id.clone(),
             ActiveVideoJob {
@@ -427,6 +465,7 @@ impl VideoStore {
         };
         let mp4_removed = fs::remove_file(self.mp4_path(id)).is_ok();
         let json_removed = fs::remove_file(self.json_path(id)).is_ok();
+        let _ = fs::remove_file(self.owner_path(id));
         active_removed || mp4_removed || json_removed
     }
 
@@ -488,6 +527,7 @@ impl VideoStore {
             let mut entries: Vec<(String, u64, SystemTime)> = Vec::new();
             let mut seen_json: std::collections::HashSet<String> = std::collections::HashSet::new();
             let mut mp4_ids: Vec<String> = Vec::new();
+            let mut owner_ids: Vec<String> = Vec::new();
             let Ok(read_dir) = fs::read_dir(&self.dir) else {
                 return;
             };
@@ -502,6 +542,12 @@ impl VideoStore {
                 if let Some(id) = name.strip_suffix(".mp4") {
                     if !active_ids.contains(id) {
                         mp4_ids.push(id.to_owned());
+                    }
+                    continue;
+                }
+                if let Some(id) = name.strip_suffix(".owner") {
+                    if !active_ids.contains(id) {
+                        owner_ids.push(id.to_owned());
                     }
                     continue;
                 }
@@ -528,16 +574,22 @@ impl VideoStore {
                 if expired {
                     let _ = fs::remove_file(&mp4_path);
                     let _ = fs::remove_file(&path);
+                    let _ = fs::remove_file(self.owner_path(id));
                     continue;
                 }
 
                 let size = json_meta.map_or(0, |m| m.len()) + mp4_meta.map_or(0, |m| m.len());
                 entries.push((id.to_owned(), size, mtime));
             }
-            // Remove orphaned `.mp4` files that lack a `.json` index and are not active.
+            // Remove orphaned `.mp4` and `.owner` files that lack a `.json` index and are not active.
             for id in mp4_ids {
                 if !seen_json.contains(&id) {
                     let _ = fs::remove_file(self.mp4_path(&id));
+                }
+            }
+            for id in owner_ids {
+                if !seen_json.contains(&id) {
+                    let _ = fs::remove_file(self.owner_path(&id));
                 }
             }
 
@@ -551,6 +603,7 @@ impl VideoStore {
                     }
                     let _ = fs::remove_file(self.mp4_path(&id));
                     let _ = fs::remove_file(self.json_path(&id));
+                    let _ = fs::remove_file(self.owner_path(&id));
                     total_bytes = total_bytes.saturating_sub(size);
                 }
             }
@@ -870,6 +923,15 @@ async fn parse_multipart_video_request(
             format!("invalid multipart form data: {e}"),
         )
     })? {
+        // Reject duplicate Content-Disposition or Content-Type headers per part (Item 26).
+        if field.headers().get_all(header::CONTENT_DISPOSITION).iter().count() > 1
+            || field.headers().get_all(header::CONTENT_TYPE).iter().count() > 1
+        {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "multipart part contains duplicate Content-Disposition or Content-Type headers",
+            ));
+        }
         let Some(name) = field.name().map(str::to_owned) else {
             continue;
         };
@@ -938,12 +1000,19 @@ async fn parse_multipart_video_request(
                 "false" => Value::Bool(false),
                 _ => Value::String(text.to_owned()),
             },
-            "core_parameters" => serde_json::from_str::<Value>(text).map_err(|e| {
-                Error::admission(
-                    AdmissionError::Invalid,
-                    format!("multipart field 'core_parameters' must be valid JSON: {e}"),
+            "core_parameters" => {
+                crate::security::validate_json_safety(
+                    text.as_bytes(),
+                    crate::security::MAX_JSON_NESTING_DEPTH,
                 )
-            })?,
+                .map_err(|(_, msg)| Error::admission(AdmissionError::Invalid, msg))?;
+                serde_json::from_str::<Value>(text).map_err(|e| {
+                    Error::admission(
+                        AdmissionError::Invalid,
+                        format!("multipart field 'core_parameters' must be valid JSON: {e}"),
+                    )
+                })?
+            }
             _ => {
                 if let Ok(num) = text.trim().parse::<f64>()
                     && let Some(n) = serde_json::Number::from_f64(num)
@@ -985,28 +1054,18 @@ pub(super) async fn create(
     Extension(model_catalog): Extension<Arc<models::ModelCatalog>>,
     request: Request,
 ) -> Response {
-    let req_id = match super::random_id_hex() {
-        Ok(hex) => format!("vid_{hex}"),
+    let req_id = match crate::security::try_random_id("vid_") {
+        Ok(id) => id,
         Err(message) => {
             return http::error(Protocol::Chat, StatusCode::INTERNAL_SERVER_ERROR, message);
         }
     };
+    let caller_owner = crate::security::CallerOwner::from_headers(
+        request.headers(),
+        state.owner_header.as_ref(),
+    );
     state.runtime.metrics().http_requests[super::metrics::Metrics::HTTP_REQUEST_VIDEOS]
         .fetch_add(1, Ordering::Relaxed);
-    let ingress = request
-        .extensions()
-        .get::<Arc<OwnedSemaphorePermit>>()
-        .cloned();
-    let Some(ingress) = ingress else {
-        return images::with_request_id(
-            http::error(
-                Protocol::Chat,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "missing ingress permit",
-            ),
-            &req_id,
-        );
-    };
 
     let Some(store) = state.videos.clone() else {
         return images::rejection(
@@ -1054,6 +1113,7 @@ pub(super) async fn create(
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
+    // Item 7: read bounded body BEFORE taking an admission slot.
     let bytes = match images::read_request_body(body, state.max_body_bytes).await {
         Ok(bytes) => bytes,
         Err((status, message)) => {
@@ -1063,6 +1123,16 @@ pub(super) async fn create(
             );
         }
     };
+    let ingress = match super::admit_generation_with_wake(&state).await {
+        Ok(permit) => permit,
+        Err((status, message)) => {
+            return images::with_request_id(
+                http::error(Protocol::Chat, status, message),
+                &req_id,
+            );
+        }
+    };
+    let _activity_guard = super::ActivityTouchGuard(state.clone());
 
     let parsed = if is_multipart {
         if !matches!(encoding.as_str(), "" | "identity") {
@@ -1420,6 +1490,7 @@ pub(super) async fn create(
     match register_and_spawn_video_job(
         store,
         record.clone(),
+        caller_owner,
         generation,
         ingress,
         Some(state.clone()),
@@ -1449,6 +1520,7 @@ impl Drop for VideoJobIngressGuard {
 async fn register_and_spawn_video_job(
     store: Arc<VideoStore>,
     record: VideoJobRecord,
+    owner: crate::security::CallerOwner,
     generation: DiffusionGeneration,
     ingress: Arc<OwnedSemaphorePermit>,
     activity_state: Option<Arc<HttpState>>,
@@ -1462,7 +1534,7 @@ async fn register_and_spawn_video_job(
     let (reg_tx, reg_rx) = tokio::sync::oneshot::channel::<Result<()>>();
     let job_id = record.id.clone();
     // Run registration inside the spawned driver task so a client disconnect while
-    // `register_active` is awaiting disk sync still cancels `generation` and unlinks
+    // `register_active_with_owner` is awaiting disk sync still cancels `generation` and unlinks
     // the job rather than leaving an orphaned entry in `store.active`.
     tokio::spawn(async move {
         let _ingress_guard = ingress_guard;
@@ -1470,7 +1542,7 @@ async fn register_and_spawn_video_job(
         let reg_cancel_flag = cancel_flag.clone();
         let reg_cancel_notify = cancel_notify.clone();
         let reg_result = tokio::task::spawn_blocking(move || {
-            reg_store.register_active(record, reg_cancel_flag, reg_cancel_notify)
+            reg_store.register_active_with_owner(record, &owner, reg_cancel_flag, reg_cancel_notify)
         })
         .await;
         let deleted = match reg_result {
@@ -1634,14 +1706,24 @@ fn require_video_store(state: &HttpState) -> std::result::Result<Arc<VideoStore>
 }
 
 /// Handler for `GET /v1/videos`.
-pub(super) async fn list(State(state): State<Arc<HttpState>>) -> Response {
+pub(super) async fn list(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+) -> Response {
     let store = match require_video_store(&state) {
         Ok(store) => store,
         Err(resp) => return resp,
     };
-    let items = tokio::task::spawn_blocking(move || store.list())
-        .await
-        .unwrap_or_default();
+    let caller = crate::security::CallerOwner::from_headers(&headers, state.owner_header.as_ref());
+    let items = tokio::task::spawn_blocking(move || {
+        store
+            .list()
+            .into_iter()
+            .filter(|rec| caller.owns(&store.owner_of(&rec.id)))
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
     Json(json!({
         "object": "list",
         "data": items,
@@ -1652,6 +1734,7 @@ pub(super) async fn list(State(state): State<Arc<HttpState>>) -> Response {
 /// Handler for `GET /v1/videos/{id}`.
 pub(super) async fn retrieve(
     State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     let store = match require_video_store(&state) {
@@ -1665,11 +1748,17 @@ pub(super) async fn retrieve(
             "invalid video id",
         );
     }
+    let caller = crate::security::CallerOwner::from_headers(&headers, state.owner_header.as_ref());
     let lookup_id = id.clone();
-    let record = tokio::task::spawn_blocking(move || store.get(&lookup_id))
-        .await
-        .ok()
-        .flatten();
+    let record = tokio::task::spawn_blocking(move || {
+        if !caller.owns(&store.owner_of(&lookup_id)) {
+            return None;
+        }
+        store.get(&lookup_id)
+    })
+    .await
+    .ok()
+    .flatten();
     match record {
         Some(rec) => Json(rec).into_response(),
         None => http::error(
@@ -1683,6 +1772,7 @@ pub(super) async fn retrieve(
 /// Handler for `DELETE /v1/videos/{id}`.
 pub(super) async fn delete(
     State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     let store = match require_video_store(&state) {
@@ -1696,10 +1786,16 @@ pub(super) async fn delete(
             "invalid video id",
         );
     }
+    let caller = crate::security::CallerOwner::from_headers(&headers, state.owner_header.as_ref());
     let del_id = id.clone();
-    let existed = tokio::task::spawn_blocking(move || store.delete(&del_id))
-        .await
-        .unwrap_or(false);
+    let existed = tokio::task::spawn_blocking(move || {
+        if !caller.owns(&store.owner_of(&del_id)) {
+            return false;
+        }
+        store.delete(&del_id)
+    })
+    .await
+    .unwrap_or(false);
     if !existed {
         return http::error(
             Protocol::Chat,
@@ -1804,8 +1900,12 @@ pub(super) async fn content(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
 
+    let caller = crate::security::CallerOwner::from_headers(&headers, state.owner_header.as_ref());
     let lookup_id = id.clone();
     let result = tokio::task::spawn_blocking(move || {
+        if !caller.owns(&store.owner_of(&lookup_id)) {
+            return Err((StatusCode::NOT_FOUND, format!("video '{lookup_id}' not found")));
+        }
         let Some(record) = store.get(&lookup_id) else {
             return Err((StatusCode::NOT_FOUND, format!("video '{lookup_id}' not found")));
         };
@@ -2406,6 +2506,8 @@ mod tests {
             frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             ingress_slots: Arc::new(tokio::sync::Semaphore::new(8)),
             websockets: Arc::default(),
+            control_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            telemetry_slots: Arc::new(tokio::sync::Semaphore::new(16)),
             max_body_bytes: 4 * 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
@@ -2413,6 +2515,10 @@ mod tests {
             ids: AtomicU64::new(1),
             api_key: None,
             allowed_origins: Vec::new(),
+            admin_api_key: None,
+            allow_unauthenticated_admin: false,
+            owner_header: None,
+            enable_grpc_continuations: false,
             videos: Some(store),
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
@@ -3023,6 +3129,7 @@ mod tests {
             let mut fut = Box::pin(register_and_spawn_video_job(
                 store.clone(),
                 record,
+                crate::security::CallerOwner::Unauthenticated,
                 generation,
                 permit,
                 None,
@@ -3159,6 +3266,8 @@ mod tests {
             frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             ingress_slots: Arc::new(tokio::sync::Semaphore::new(8)),
             websockets: Arc::default(),
+            control_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            telemetry_slots: Arc::new(tokio::sync::Semaphore::new(16)),
             max_body_bytes: 4 * 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
@@ -3166,6 +3275,10 @@ mod tests {
             ids: AtomicU64::new(1),
             api_key: None,
             allowed_origins: Vec::new(),
+            admin_api_key: None,
+            allow_unauthenticated_admin: true,
+            owner_header: None,
+            enable_grpc_continuations: false,
             videos: Some(store),
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),

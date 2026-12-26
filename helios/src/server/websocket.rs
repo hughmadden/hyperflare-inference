@@ -11,6 +11,7 @@ use super::{
     HttpState, admit_generation_with_wake, check_browser_origin_headers, http, protocol::Protocol,
     responses::CachedResponse,
 };
+use crate::security::CallerOwner;
 use axum::{
     extract::{
         State,
@@ -39,6 +40,10 @@ const WEBSOCKET_MIN_CONNECTIONS: usize = 16;
 const WEBSOCKET_MAX_CONNECTIONS: usize = 256;
 pub(super) const WEBSOCKET_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub(super) const WEBSOCKET_PING_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bound per-frame and per-message tungstenite allocations (Item 9).
+const WEBSOCKET_MAX_FRAME_BYTES: usize = 1024 * 1024;
+const WEBSOCKET_MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+const WEBSOCKET_READ_BUFFER_BYTES: usize = 8 * 1024;
 
 /// Concurrency and connection-local cache byte budgets shared across WebSocket sessions.
 pub(super) struct WebSocketLimits {
@@ -217,6 +222,7 @@ pub(super) async fn responses_websocket_with_limits(
         return non_websocket_error();
     };
     let cache_write_policy = http::parse_cache_control_write_policy(headers);
+    let owner = CallerOwner::from_headers(headers, state.owner_header.as_ref());
     if let Err(failure) = state.text_runtime() {
         let (status, body) = http::failure_body(&state, Protocol::Responses, failure);
         return (status, axum::Json(body)).into_response();
@@ -235,11 +241,21 @@ pub(super) async fn responses_websocket_with_limits(
             "maximum concurrent WebSocket connections reached",
         );
     };
-    let limit = state.max_body_bytes;
-    ws.max_message_size(limit)
-        .max_frame_size(limit)
+    let msg_limit = state.max_body_bytes.min(WEBSOCKET_MAX_MESSAGE_BYTES);
+    let frame_limit = msg_limit.min(WEBSOCKET_MAX_FRAME_BYTES);
+    ws.max_message_size(msg_limit)
+        .max_frame_size(frame_limit)
+        .read_buffer_size(WEBSOCKET_READ_BUFFER_BYTES)
         .on_upgrade(move |socket| {
-            serve_socket(state, socket, ws_permit, local_max_bytes, timeouts, cache_write_policy)
+            serve_socket(
+                state,
+                socket,
+                ws_permit,
+                local_max_bytes,
+                timeouts,
+                cache_write_policy,
+                owner,
+            )
         })
 }
 
@@ -271,6 +287,7 @@ async fn serve_socket(
     local_max_bytes: usize,
     timeouts: WebSocketTimeouts,
     cache_write_policy: crate::cache::PrefixCacheWritePolicy,
+    owner: CallerOwner,
 ) {
     let mut shutdown = state.shutdown_tx.subscribe();
     let mut local_cache = LocalCacheSlot::new(state.websockets.clone(), local_max_bytes);
@@ -319,6 +336,7 @@ async fn serve_socket(
                     &mut shutdown,
                     &mut local_cache,
                     cache_write_policy,
+                    &owner,
                     text.into(),
                 )
                 .await
@@ -359,17 +377,43 @@ async fn handle_text_frame(
     shutdown: &mut watch::Receiver<bool>,
     local_cache: &mut LocalCacheSlot,
     cache_write_policy: crate::cache::PrefixCacheWritePolicy,
+    owner: &CallerOwner,
     raw_bytes: axum::body::Bytes,
 ) -> bool {
-    let parsed: Value = match serde_json::from_slice(&raw_bytes) {
-        Ok(value) => value,
+    // Admit BEFORE parsing the JSON frame and parse off the HTTP runtime threads (Item 8).
+    let ingress = match admit_generation_with_wake(state).await {
+        Ok(permit) => permit,
+        Err((status, message)) => {
+            return send_ws_error(socket, status, Protocol::Responses.error(status, message)).await;
+        }
+    };
+    let parse_bytes = raw_bytes.clone();
+    let parsed_result = tokio::task::spawn_blocking(move || {
+        crate::security::validate_json_safety(
+            &parse_bytes,
+            crate::security::MAX_JSON_NESTING_DEPTH,
+        )?;
+        let parsed: Value = serde_json::from_slice(&parse_bytes).map_err(|error| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("invalid JSON WebSocket frame: {error}"),
+            )
+        })?;
+        Ok::<Value, (StatusCode, String)>(parsed)
+    })
+    .await;
+    let parsed = match parsed_result {
+        Ok(Ok(value)) => value,
+        Ok(Err((status, message))) => {
+            return send_ws_error(socket, status, Protocol::Responses.error(status, message)).await;
+        }
         Err(error) => {
             return send_ws_error(
                 socket,
-                StatusCode::BAD_REQUEST,
+                StatusCode::INTERNAL_SERVER_ERROR,
                 Protocol::Responses.error(
-                    StatusCode::BAD_REQUEST,
-                    format!("invalid JSON WebSocket frame: {error}"),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("WebSocket JSON parse task failed: {error}"),
                 ),
             )
             .await;
@@ -422,12 +466,6 @@ async fn handle_text_frame(
         )
         .await;
     }
-    let ingress = match admit_generation_with_wake(state).await {
-        Ok(permit) => permit,
-        Err((status, message)) => {
-            return send_ws_error(socket, status, Protocol::Responses.error(status, message)).await;
-        }
-    };
     struct TouchActivityOnDrop<'a>(&'a HttpState);
     impl Drop for TouchActivityOnDrop<'_> {
         fn drop(&mut self) {
@@ -450,6 +488,7 @@ async fn handle_text_frame(
             bytes: raw_bytes,
             encoding: "identity".into(),
             cache_write_policy,
+            owner: owner.clone(),
             ingress,
             ws_local_cache: local_cache.get(),
             admitted_at,
@@ -563,10 +602,12 @@ async fn handle_text_frame(
                         }
                     }
                     Some(Ok(Message::Text(mid_text))) => {
-                        let is_cancel = serde_json::from_str::<Value>(mid_text.as_str())
-                            .ok()
-                            .and_then(|v| v.get("type").and_then(Value::as_str).map(|t| t == "response.cancel"))
-                            .unwrap_or(false);
+                        let is_cancel = mid_text.len() <= 4096
+                            && crate::security::validate_json_safety(mid_text.as_bytes(), 8).is_ok()
+                            && serde_json::from_str::<Value>(mid_text.as_str())
+                                .ok()
+                                .and_then(|v| v.get("type").and_then(Value::as_str).map(|t| t == "response.cancel"))
+                                .unwrap_or(false);
                         if is_cancel {
                             drop(delivery);
                             let cancelled = json!({

@@ -439,6 +439,26 @@ fn official(
     conversation: &Conversation,
     reasoning_effort_score: Option<u8>,
 ) -> Result<deepseek_recipe_encoding::RenderedPrompt> {
+    // Cap total tool calls + tool results before `DeepseekV41Encoding::render_conversation`
+    // whose `sort_tool_results_by_call_order` is O(N^2) in tool results (Item 15).
+    let mut tool_items: usize = 0;
+    for msg in &conversation.messages {
+        match msg {
+            InputMessage::Tool { .. } => tool_items = tool_items.saturating_add(1),
+            InputMessage::Assistant { tool_calls, .. } => {
+                if let Some(calls) = tool_calls {
+                    tool_items = tool_items.saturating_add(calls.len());
+                }
+            }
+            _ => {}
+        }
+        if tool_items > crate::security::MAX_DEEPSEEK_TOOL_MESSAGES {
+            return Err(invalid(format!(
+                "conversation exceeds maximum of {} tool calls/results per request",
+                crate::security::MAX_DEEPSEEK_TOOL_MESSAGES
+            )));
+        }
+    }
     Ok(match encoder {
         PromptEncoder::DeepseekV4 => DeepseekV4Encoding::new().render_conversation(conversation),
         PromptEncoder::DeepseekV41 => {

@@ -35,6 +35,8 @@ pub(super) const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 /// Maximum time an HTTP/2 peer may take to acknowledge a server PING frame before closing.
 pub(super) const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Maximum concurrent HTTP/2 streams per connection (N3).
+pub(super) const HTTP2_MAX_CONCURRENT_STREAMS: u32 = 64;
 const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 #[cfg(test)]
@@ -471,8 +473,8 @@ async fn read_protocol_preface(
 /// multiplexing (supporting single-port REST, SSE, WebSocket upgrades, and gRPC).
 ///
 /// Enforces bounded initial protocol detection and HTTP/1.1 `header_read_timeout`
-/// (covering Slowloris headers and idle keep-alive intervals), plus HTTP/2 PING
-/// keep-alive deadlines so unresponsive HTTP/2 peers release connection permits.
+/// (Item 6), HTTP/2 PING keep-alive deadlines, per-connection HTTP/2
+/// `max_concurrent_streams` (N3), and `ConnectInfo<SocketAddr>` peer propagation.
 pub(super) async fn serve_http<F>(
     mut listener: HttpListener,
     router: Router,
@@ -493,14 +495,17 @@ where
         .http2()
         .timer(TokioTimer::new())
         .keep_alive_interval(listener.http2_keep_alive_interval)
-        .keep_alive_timeout(listener.http2_keep_alive_timeout);
+        .keep_alive_timeout(listener.http2_keep_alive_timeout)
+        .max_concurrent_streams(HTTP2_MAX_CONCURRENT_STREAMS);
     loop {
-        let stream = tokio::select! {
+        let (stream, peer) = tokio::select! {
             _ = &mut shutdown => break,
-            accepted = listener.accept() => accepted.0,
+            accepted = listener.accept() => accepted,
         };
         let builder = builder.clone();
-        let router = router.clone();
+        let router = router
+            .clone()
+            .layer(axum::Extension(axum::extract::ConnectInfo(peer)));
         let mut close_rx = close_rx.clone();
         tokio::spawn(async move {
             let Some(prefixed) =
@@ -1048,5 +1053,36 @@ mod tests {
 
         let _ = shutdown_tx.send(());
         server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn serve_http_preserves_connect_info_peer_addr() {
+        use axum::{extract::ConnectInfo, routing::get};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/peer",
+            get(|ConnectInfo(addr): ConnectInfo<SocketAddr>| async move { addr.ip().to_string() }),
+        );
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve_http(HttpListener::new(listener), app, async move {
+            let _ = stop_rx.await;
+        }));
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client
+            .write_all(b"GET /peer HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let text = String::from_utf8_lossy(&buf);
+        assert!(text.starts_with("HTTP/1.1 200 OK"), "unexpected response: {text:?}");
+        assert!(text.ends_with("127.0.0.1"), "expected loopback ConnectInfo, got: {text:?}");
+        let _ = stop_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
     }
 }
