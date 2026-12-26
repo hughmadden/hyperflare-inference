@@ -293,34 +293,39 @@ impl<'a> SnapshotQuotePool<'a> {
                 return Some(quote);
             }
             check_now = true;
-            let page_pressure =
-                !scheduler.snapshot_pages.is_empty() && self.available_pages < keep_pages;
+            let page_pressure = self.available_pages < keep_pages
+                && (!scheduler.snapshot_pages.is_empty() || scheduler.has_shared_host_kv());
             let (id, spent) = if page_pressure {
-                let has_prefix = match prefix_state {
-                    Some(has_prefix) => has_prefix,
-                    None => {
-                        let evictable_count = self
-                            .cache
-                            .evictable_snapshots(Some(rank), true, remaining_budget)
-                            .count();
-                        if evictable_count == 0 {
-                            return None;
+                let has_prefix = if scheduler.snapshot_pages.is_empty() {
+                    prefix_state = Some(false);
+                    false
+                } else {
+                    match prefix_state {
+                        Some(has_prefix) => has_prefix,
+                        None => {
+                            let evictable_count = self
+                                .cache
+                                .evictable_snapshots(Some(rank), true, remaining_budget)
+                                .count();
+                            if evictable_count == 0 {
+                                return None;
+                            }
+                            let total_owned = (scheduler.limits.snapshots as usize)
+                                .saturating_sub(self.free_snapshots.len());
+                            let built = fill_freeable_page_prefix(
+                                &mut scratch,
+                                &scheduler.snapshot_pages,
+                                &self.refs,
+                                total_owned,
+                                evictable_count,
+                                self.cache
+                                    .evictable_snapshots(Some(rank), true, remaining_budget),
+                                0,
+                                std::iter::empty(),
+                            );
+                            prefix_state = Some(built);
+                            built
                         }
-                        let total_owned = (scheduler.limits.snapshots as usize)
-                            .saturating_sub(self.free_snapshots.len());
-                        let built = fill_freeable_page_prefix(
-                            &mut scratch,
-                            &scheduler.snapshot_pages,
-                            &self.refs,
-                            total_owned,
-                            evictable_count,
-                            self.cache
-                                .evictable_snapshots(Some(rank), true, remaining_budget),
-                            0,
-                            std::iter::empty(),
-                        );
-                        prefix_state = Some(built);
-                        built
                     }
                 };
                 let freeable_prefix = has_prefix.then_some(scratch.as_slice());
@@ -1354,7 +1359,9 @@ impl RequestScheduler {
         backing_pressure: bool,
         prefix_state: &mut Option<bool>,
     ) -> EvictionReport {
-        let page_pressure = !self.snapshot_pages.is_empty() && need_pages > 0 && backing_pressure;
+        let page_pressure = need_pages > 0
+            && backing_pressure
+            && (!self.snapshot_pages.is_empty() || self.has_shared_host_kv());
         if !page_pressure {
             *prefix_state = None;
             return self.evict(EvictionTarget {
@@ -1362,41 +1369,47 @@ impl RequestScheduler {
                 snapshots: need_snapshots,
             });
         }
-        let has_prefix = match *prefix_state {
-            Some(has_prefix) => has_prefix,
-            None => {
-                let evictable_count = self.cache.evictable_snapshots(None, false, None).count();
-                if evictable_count == 0 {
-                    return EvictionReport::default();
+        let has_prefix = if self.snapshot_pages.is_empty() {
+            *prefix_state = Some(false);
+            false
+        } else {
+            match *prefix_state {
+                Some(has_prefix) => has_prefix,
+                None => {
+                    let evictable_count =
+                        self.cache.evictable_snapshots(None, false, None).count();
+                    if evictable_count == 0 {
+                        return EvictionReport::default();
+                    }
+                    let retiring: BTreeSet<SnapshotId> =
+                        if self.cache.pending_retirement().is_empty() && self.retired.is_empty() {
+                            BTreeSet::new()
+                        } else {
+                            self.cache
+                                .pending_retirement()
+                                .iter()
+                                .map(|retirement| retirement.snapshot)
+                                .chain(self.retired.iter().flat_map(|retirement| {
+                                    retirement.snapshots.iter().flatten().copied()
+                                }))
+                                .collect()
+                        };
+                    let total_owned =
+                        (self.limits.snapshots as usize).saturating_sub(self.free_snapshots.len());
+                    let scratch = self.freeable_prefix_scratch.get_mut();
+                    let built = fill_freeable_page_prefix(
+                        scratch,
+                        &self.snapshot_pages,
+                        &self.page_snapshot_refs,
+                        total_owned,
+                        evictable_count,
+                        self.cache.evictable_snapshots(None, false, None),
+                        retiring.len(),
+                        retiring.iter().copied(),
+                    );
+                    *prefix_state = Some(built);
+                    built
                 }
-                let retiring: BTreeSet<SnapshotId> =
-                    if self.cache.pending_retirement().is_empty() && self.retired.is_empty() {
-                        BTreeSet::new()
-                    } else {
-                        self.cache
-                            .pending_retirement()
-                            .iter()
-                            .map(|retirement| retirement.snapshot)
-                            .chain(self.retired.iter().flat_map(|retirement| {
-                                retirement.snapshots.iter().flatten().copied()
-                            }))
-                            .collect()
-                    };
-                let total_owned =
-                    (self.limits.snapshots as usize).saturating_sub(self.free_snapshots.len());
-                let scratch = self.freeable_prefix_scratch.get_mut();
-                let built = fill_freeable_page_prefix(
-                    scratch,
-                    &self.snapshot_pages,
-                    &self.page_snapshot_refs,
-                    total_owned,
-                    evictable_count,
-                    self.cache.evictable_snapshots(None, false, None),
-                    retiring.len(),
-                    retiring.iter().copied(),
-                );
-                *prefix_state = Some(built);
-                built
             }
         };
         let writable_page_limit = self.writable_page_limit() as u32;
@@ -4519,5 +4532,109 @@ mod tests {
         );
         assert_eq!(s.stats().checkpoint_skip_storage, 0);
         assert!(s.cache.checkpoint(pinned).is_ok());
+    }
+
+    #[test]
+    fn shared_host_kv_pure_paged_kv_eviction_filters_by_writable_page_limit() {
+        use crate::cache::RetentionRole;
+
+        // Pure paged-KV topology (`snapshot_pages.is_empty()`): 0..4 writable device VRAM,
+        // 4..12 read-only shared host VMM.
+        let mut s = super::super::tests::scheduler(2, 12, 6);
+        s.set_device_pages(4);
+        s.set_shared_host_kv(true);
+        assert!(s.snapshot_pages.is_empty());
+        assert!(s.has_shared_host_kv());
+
+        for snap in 0..2u32 {
+            s.reserve_snapshot_id(SnapshotId(snap));
+        }
+        for page in [0u32, 1, 2, 3, 4, 5] {
+            assert!(s.remove_free_page(PageId(page)));
+        }
+
+        // Cold host-VMM checkpoint (epoch 1, pages [4, 5] >= writable_page_limit=4).
+        let host_cold = publish_at(
+            &mut s,
+            &history_fill(11, 128),
+            None,
+            128,
+            vec![PageId(4), PageId(5)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+        // Warmer device-VRAM checkpoint (epoch 10, pages [0, 1] < writable_page_limit=4).
+        let dev_warm = publish_at(
+            &mut s,
+            &history_fill(22, 128),
+            None,
+            128,
+            vec![PageId(0), PageId(1)],
+            SnapshotId(1),
+            RetentionRole::Endpoint,
+            10,
+        );
+        // Pages [2, 3] remain occupied externally, leaving 0 free writable VRAM pages.
+        assert_eq!(s.free_writable_page_count(), 0);
+
+        // 1. SnapshotQuotePool::simulate_quote_after_check under writable page pressure must
+        //    select dev_warm rather than evicting host_cold (which frees 0 writable pages).
+        let quote = s
+            .quote_snapshots(
+                1,
+                2,
+                crate::cache::RetentionRank {
+                    use_epoch: 20,
+                    role: RetentionRole::Anchor,
+                    consumed_tokens: 128,
+                },
+            )
+            .expect("quote should succeed by evicting dev_warm");
+        assert_eq!(
+            quote.victims,
+            vec![dev_warm],
+            "pure paged-KV shared-host snapshot quote must evict writable VRAM victim, not host-VMM"
+        );
+
+        // 2. evict_for_pressure / ensure_resources must evict dev_warm directly and preserve
+        //    host_cold with zero wasted host-VMM evictions.
+        let evictions_before = s.stats().snapshot_evictions;
+        s.ensure_resources(2, 0).unwrap();
+        assert_eq!(s.free_writable_page_count(), 2);
+        assert_eq!(
+            s.stats().snapshot_evictions,
+            evictions_before + 1,
+            "ensure_resources must free writable VRAM in one eviction without evicting host-VMM checkpoints"
+        );
+        assert!(s.cache.checkpoint(dev_warm).is_err());
+        assert!(
+            s.cache.checkpoint(host_cold).is_ok(),
+            "read-only host-VMM checkpoint must remain cached under writable VRAM pressure"
+        );
+
+        // 3. Direct scheduler.evict also respects writable_page_limit on pure paged-KV cores.
+        s.reserve_snapshot_id(SnapshotId(2));
+        assert!(s.remove_free_page(PageId(0)));
+        let dev_warm_2 = publish_at(
+            &mut s,
+            &history_fill(33, 64),
+            None,
+            64,
+            vec![PageId(0)],
+            SnapshotId(2),
+            RetentionRole::Endpoint,
+            20,
+        );
+        let direct = s.evict(crate::cache::EvictionTarget {
+            pages: 1,
+            snapshots: 0,
+        });
+        assert_eq!(direct.retired.len(), 1);
+        assert_eq!(
+            direct.retired[0].checkpoint, dev_warm_2,
+            "direct scheduler.evict must filter by writable_page_limit on shared host-VMM"
+        );
+        assert!(s.cache.checkpoint(host_cold).is_ok());
     }
 }

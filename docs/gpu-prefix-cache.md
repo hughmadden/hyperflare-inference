@@ -237,15 +237,24 @@ readmission unchanged; duplicate publication retains maximum role,
 Removable victims are unpinned leaves and single-child ancestors with no direct
 request pin. Under page pressure (`need_pages > 0`, for both non-aliased and
 snapshot-aliased caches), the allocator prefers checkpoints releasing usable KV
-pages (leaf tail pages or unblocked snapshot-backing pages) over zero-page
-compactions or blocked rows, ordering within each group by optional-capture
-protected-budget preference (`spends_protected_budget`) and GDSF priority using
-exact freeable snapshot-page counts. When free KV pages suffice and only a
-non-conflicting snapshot row is needed, GDSF priority runs directly so
-cost-zero interior compactions and lowest-density victims reclaim without
-displacing hotter high-cost prefixes. Two-tier online VMM device-to-host
-demotion (`demotion_key`) intentionally keeps binary subtree reuse-protection
-and demand-recency ordering independently of VRAM eviction.
+pages (leaf tail pages below `writable_page_limit`, or unblocked
+snapshot-backing pages) over zero-page compactions or blocked rows, ordering
+within each group by optional-capture protected-budget preference
+(`spends_protected_budget`) and GDSF priority using exact freeable
+snapshot-page counts. On shared read-only host-VMM topologies
+(`has_shared_host_kv()`), writable page-pressure filtering applies to both
+snapshot-aliased and pure paged-KV cores so read-only host-VMM checkpoints are
+not evicted ahead of checkpoints releasing writable device VRAM. When free KV
+pages suffice and only a non-conflicting snapshot row is needed, GDSF priority
+runs directly so cost-zero interior compactions and lowest-density victims
+reclaim without displacing hotter high-cost prefixes. Two-tier online VMM
+device-to-host demotion (`demotion_key`) intentionally keeps binary subtree
+reuse-protection and demand-recency ordering independently of VRAM eviction;
+when host VMM lacks unaliased free slots, demotion first compacts lossless
+role-preserving single-child ancestors whose snapshots free host VMM pages (on
+snapshot-aliased cores) and then evicts only strictly colder quiescent
+host-tier leaves ranked on `(is_protected, accessed)` without displacing a
+candidate's own hottest descendant or an equally-hot host leaf.
 
 Optional capture cannot displace an equal or higher `RetentionRank`. Optional
 `Anchor` and `Message` captures reclaim lower-rank victims in GDSF priority

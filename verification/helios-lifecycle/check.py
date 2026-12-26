@@ -38,7 +38,7 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
           ("CopyEngineGate", "offload::copy_gate::tests::copy_engine_gate_matches_model",
            "COPY_ENGINE_GATE_EDGE ", 14),
           ("KvMigration", "scheduler::kv_migration_lifecycle_tests::kv_migration_matches_model",
-           "KV_MIGRATION_EDGE ", 11),
+           "KV_MIGRATION_EDGE ", 17),
           ("ReclaimedPageMasking",
            "scheduler::reclaimed_masking_lifecycle_tests::reclaimed_page_masking_matches_model",
            "RECLAIMED_PAGE_MASKING_EDGE ", 10),
@@ -802,8 +802,8 @@ def main():
                  "                !.inD2h = 0])",
                  "FaultedDmaRetainsOwnership"),
                 ("KvMigration",
-                 "    /\\ before.lastUse <= before.done\n    /\\ before.cpPage \\in DevicePages",
-                 "    /\\ TRUE\n    /\\ before.cpPage \\in DevicePages",
+                 "    /\\ before.lastUse <= before.done\n    /\\ before.cpPage \\in DevicePages\n    /\\ UnaliasedHostFree(before) # {}",
+                 "    /\\ TRUE\n    /\\ before.cpPage \\in DevicePages\n    /\\ UnaliasedHostFree(before) # {}",
                  "MigrationRequiresQuiescence"),
                 ("KvMigration",
                  "CommitDemote(before, after) ==\n    /\\ before.migDir = 1\n    /\\ LET quiescent == before.cpPins = 1 /\\ before.lastUse <= before.done\n           unquiescent == before.cpPins # 1 \\/ before.lastUse > before.done\n       IN after = IF quiescent THEN [before EXCEPT",
@@ -825,6 +825,22 @@ def main():
                  "              !.migDir = 2,\n              !.migSrc = before.cpPage,\n              !.migDst = dst,\n              !.cpPins = @ + 1,",
                  "              !.migDir = 2,\n              !.migSrc = before.cpPage,\n              !.migDst = dst,\n              !.cpPins = @,",
                  "MigrationHoldsPinAndTier"),
+                ("KvMigration",
+                 "    /\\ before.ancPinned = 0\n    /\\ before.ancLastUse <= before.done",
+                 "    /\\ before.ancPinned = 0\n    /\\ TRUE",
+                 "MigrationRequiresQuiescence"),
+                ("KvMigration",
+                 "    /\\ before.ancPinned = 0\n    /\\ before.ancLastUse <= before.done",
+                 "    /\\ TRUE\n    /\\ before.ancLastUse <= before.done",
+                 "MigrationRequiresQuiescence"),
+                ("KvMigration",
+                 "    /\\ before.coldPinned = 0\n    /\\ before.coldLastUse <= before.done",
+                 "    /\\ before.coldPinned = 0\n    /\\ TRUE",
+                 "MigrationRequiresQuiescence"),
+                ("KvMigration",
+                 "    /\\ before.coldPinned = 0\n    /\\ before.coldLastUse <= before.done",
+                 "    /\\ TRUE\n    /\\ before.coldLastUse <= before.done",
+                 "MigrationRequiresQuiescence"),
                 ("ParallelProtocol",
                  "    /\\ LET hasReadyFrame == before.peerPhase[p] = \"Serving\"\n"
                  "                            /\\ before.peerPrepared[p] # 0\n"
@@ -1169,7 +1185,56 @@ def main():
                  "        if !node.ready || node.pins != 0 || node.last_use > self.completed {",
                  "        if !node.ready || node.pins != 0 {",
                  "remap_tail_pages accepted pinned or non-quiescent checkpoint"),
+                ("is_evictable_host_leaf ignores last_use quiescence",
+                 "            && node.last_use.max(node.ready_after) <= self.completed\n",
+                 "",
+                 "host_leaf_eviction_candidates victim must immediately free at least one unaliased host page"),
+                ("is_compactable_host_snapshot_ancestor ignores last_write_fence quiescence",
+                 "            && node.last_write_fence() <= self.completed\n",
+                 "",
+                 "compactable host-snapshot ancestor must immediately free at least one unaliased host page"),
+                ("is_compactable_host_snapshot_ancestor ignores pins",
+                 "            && node.pins == 0\n            && node.child_count == 1\n",
+                 "            && node.child_count == 1\n",
+                 "pinned or non-quiescent host-snapshot ancestor must not be compacted"),
             ])
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/cache.rs",
+                "scheduler::tests::host_full_demotion_compaction_guards_and_deferred_alias_recovery",
+                [
+                    ("is_compactable_host_snapshot_ancestor ignores is_role_preserving",
+                     "            && !excluded.contains(&node.id)\n            && self.is_role_preserving(node)\n",
+                     "            && !excluded.contains(&node.id)\n",
+                     "non-role-preserving or preserve_boundary ancestor must not compact"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::tests::host_full_demotion_compaction_refreshes_stale_subtree_heat_single_and_batch",
+                [
+                    ("reclaim_colder_host_pages_for_demotion skips post-compaction candidate_heat refresh",
+                     "        if candidate_heat_stale\n            && let Some(refreshed) = self.cache.demotion_heat_for(candidate)\n        {\n            candidate_heat = refreshed;\n        }",
+                     "        let _ = candidate_heat_stale;",
+                     "post-compaction candidate_heat refresh must prevent p from cannibalizing b"),
+                    ("compaction omits ancestor recording in evicted_ancestors for batch re-rank",
+                     "                    self.record_evicted_ancestors(\n                        ancestor_parent,\n                        ancestor_accessed,\n                        ancestor_protected,\n                        &mut rerank.evicted_ancestors,\n                    );",
+                     "                    let _ = (ancestor_parent, ancestor_accessed, ancestor_protected);",
+                     "re-ranked p with refreshed heat (false, 40) must not demote by evicting b or h_warm"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/cache.rs",
+                "scheduler::tests::host_full_demotion_protects_own_hottest_descendant_and_equal_recency_anchor",
+                [
+                    ("is_strictly_colder_host_victim allows descendant cannibalization",
+                     "        if self.has_ancestor(node.id, candidate) {\n            return node.accessed < candidate_heat.subtree_accessed\n                && (!node_protected || candidate_heat.self_protected);\n        }",
+                     "",
+                     "single demotion must not cannibalize parent's own latest host-tier descendant"),
+                ],
+            )
             check_mutations(cargo, ROOT / "helios/src/scheduler.rs", CHECKS[10][1], [
                 ("unconfirmed abort returns destination page",
                  "        if drained {\n            self.release_unaliased_destinations(&plan.pairs);",
@@ -1189,6 +1254,17 @@ def main():
                      "        for ancestor_id in self.chain(child_id)? {",
                      "        for ancestor_id in [child_id] {",
                      "concurrent split of transferred ancestor must resolve holder along chain"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/cache.rs",
+                "scheduler::cache_memory::tests::shared_host_kv_pure_paged_kv_eviction_filters_by_writable_page_limit",
+                [
+                    ("evict_within_page_limit ignores writable_page_limit",
+                     "                        let can_free_page = (node.child_count == 0\n                            && node.tail_pages.iter().any(|p| p.0 < writable_page_limit))\n                            || node.snapshot_backing_pages > 0;",
+                     "                        let can_free_page = (node.child_count == 0 && !node.tail_pages.is_empty())\n                            || node.snapshot_backing_pages > 0;",
+                     "direct scheduler.evict must filter by writable_page_limit on shared host-VMM"),
                 ],
             )
             check_mutations(
@@ -1229,6 +1305,17 @@ def main():
                      "        {",
                      "        if let Some(id) = lookup.checkpoint {",
                      "split admission must succeed when ensure_resources compacts lookup.checkpoint"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/cache_memory.rs",
+                "scheduler::cache_memory::tests::shared_host_kv_pure_paged_kv_eviction_filters_by_writable_page_limit",
+                [
+                    ("snapshot quote skips writable_page_limit on pure paged-KV shared host",
+                     "            let page_pressure = self.available_pages < keep_pages\n                && (!scheduler.snapshot_pages.is_empty() || scheduler.has_shared_host_kv());",
+                     "            let page_pressure =\n                !scheduler.snapshot_pages.is_empty() && self.available_pages < keep_pages;",
+                     "pure paged-KV shared-host snapshot quote must evict writable VRAM victim, not host-VMM"),
                 ],
             )
             check_mutations(

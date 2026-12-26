@@ -11190,3 +11190,1576 @@ fn joining_inbound_ticket_succeeds_when_ensure_resources_evicts_unpinned_lookup_
     let _ = s.stats();
     let _ = s.cache.stats();
 }
+
+#[test]
+fn host_full_demotion_evicts_strictly_colder_host_checkpoints_and_protects_hotter_and_excluded() {
+    // 8 total pages: [0..4) device VRAM, [4..8) host VMM.
+    let mut s = scheduler(4, 8, 6);
+    s.set_device_pages(4);
+
+    let publish_pair = |s: &mut RequestScheduler, token: u32, fence_base: u64| -> CheckpointId {
+        let mut req = spec(128, 0);
+        req.prefill_only = true;
+        req.prompt[0] = token;
+        let h = s.admit(req).unwrap();
+        let init = s.plan().unwrap();
+        s.commit(&init, Fence(fence_base)).unwrap();
+        s.complete(
+            Fence(fence_base),
+            &state_records(s, &init, fence_base),
+            Default::default(),
+        )
+        .unwrap();
+        let prefill = s.plan().unwrap();
+        assert_eq!(prefill.kind, GraphKind::Prefill);
+        s.commit(&prefill, Fence(fence_base + 1)).unwrap();
+        s.complete(
+            Fence(fence_base + 1),
+            &records(h, fence_base + 1, 128, 0, -1, 1),
+            Default::default(),
+        )
+        .unwrap();
+        let snap = s.plan().unwrap();
+        assert_eq!(snap.kind, GraphKind::Snapshot);
+        s.commit(&snap, Fence(fence_base + 2)).unwrap();
+        s.complete(
+            Fence(fence_base + 2),
+            &state_records(s, &snap, fence_base + 2),
+            Default::default(),
+        )
+        .unwrap();
+        s.finish(h).unwrap().unwrap()
+    };
+
+    // Publish two cold 2-page checkpoints and demote them to fill host VMM [4..8).
+    let host_cold_1 = publish_pair(&mut s, 101, 1);
+    let d1 = s.begin_device_demotion(2).unwrap().unwrap();
+    assert_eq!(s.commit_device_demotion(d1).unwrap(), 2);
+
+    let host_cold_2 = publish_pair(&mut s, 102, 4);
+    let d2 = s.begin_device_demotion(2).unwrap().unwrap();
+    assert_eq!(s.commit_device_demotion(d2).unwrap(), 2);
+    assert_eq!(s.stats().free_host_pages, 0);
+    assert_eq!(s.stats().free_device_pages, 4);
+
+    // Publish two warmer 2-page checkpoints filling device VRAM [0..4).
+    let dev_warm_1 = publish_pair(&mut s, 201, 7);
+    let dev_warm_2 = publish_pair(&mut s, 202, 10);
+    assert_eq!(s.stats().free_device_pages, 0);
+    assert_eq!(s.stats().free_host_pages, 0);
+
+    // Non-quiescent host checkpoint (last_use > completed) must not be evicted.
+    let future_fence = Fence(s.completed().0 + 1);
+    s.cache.mark_used(host_cold_1, future_fence).unwrap();
+    s.cache.mark_used(host_cold_2, future_fence).unwrap();
+    assert!(
+        s.begin_device_demotion_batch_excluding(2, None)
+            .unwrap()
+            .is_none(),
+        "host-full demotion must not evict non-quiescent host checkpoints"
+    );
+    assert!(s.cache().checkpoint(host_cold_1).is_ok());
+    assert!(s.cache().checkpoint(host_cold_2).is_ok());
+
+    // Advance completion so both host checkpoints become quiescent again.
+    let _ = s.cache.advance_completed(future_fence).unwrap();
+    s.completed = future_fence;
+
+    // Pinned host checkpoint must not be evicted.
+    s.cache.pin(host_cold_1).unwrap();
+    s.cache.pin(host_cold_2).unwrap();
+    assert!(
+        s.begin_device_demotion_batch_excluding(2, None)
+            .unwrap()
+            .is_none(),
+        "host-full demotion must not evict pinned host checkpoints"
+    );
+    s.cache.unpin(host_cold_1).unwrap();
+    s.cache.unpin(host_cold_2).unwrap();
+
+    // Excluding host_cold_1 (as an imminent prefix-hit candidate) must skip host_cold_1 and
+    // evict host_cold_2 instead to demote dev_warm_1.
+    let batch = s
+        .begin_device_demotion_batch_excluding(2, Some(host_cold_1))
+        .unwrap()
+        .expect("host-full demotion should evict unexcluded colder host checkpoint");
+    assert_eq!(batch.plans.len(), 1);
+    assert_eq!(batch.plans[0].checkpoint, dev_warm_1);
+    assert_eq!(batch.pairs.len(), 2);
+    assert!(s.cache().checkpoint(host_cold_1).is_ok());
+    assert!(s.cache().checkpoint(host_cold_2).is_err());
+    assert_eq!(s.commit_device_demotion_batch_lenient(batch).unwrap(), 2);
+    assert_eq!(s.free_device_page_count(), 2);
+
+    // Promote host_cold_1's retention priority (reused + newer epoch) above dev_warm_2 and
+    // fill host VMM so every host checkpoint is warmer than dev_warm_2.
+    let new_epoch = s.cache.new_use_epoch().unwrap();
+    s.cache.touch_hit(host_cold_1, new_epoch).unwrap();
+    s.cache.touch_hit(dev_warm_1, new_epoch).unwrap();
+    assert_eq!(s.stats().free_host_pages, 0);
+    assert!(
+        s.begin_device_demotion_batch_excluding(2, None)
+            .unwrap()
+            .is_none(),
+        "host-full demotion must not evict hotter or reused host checkpoints for a colder VRAM checkpoint"
+    );
+    assert!(s.cache().checkpoint(host_cold_1).is_ok());
+    assert!(s.cache().checkpoint(dev_warm_1).is_ok());
+    assert!(s.cache().checkpoint(dev_warm_2).is_ok());
+}
+
+#[test]
+fn host_full_demotion_protects_own_hottest_descendant_and_equal_recency_anchor() {
+    use crate::cache::{PrefixHistory, Publication, RetentionRole, StateSnapshot};
+
+    let publish_raw = |s: &mut RequestScheduler,
+                       history: &PrefixHistory,
+                       parent: Option<CheckpointId>,
+                       pages: Vec<PageId>,
+                       snapshot: SnapshotId,
+                       role: RetentionRole,
+                       epoch: u64|
+     -> CheckpointId {
+        for &p in &pages {
+            assert!(s.remove_free_page(p));
+        }
+        s.reserve_snapshot_id(snapshot);
+        s.cache
+            .publish_with_retention(
+                history,
+                &Publication {
+                    parent,
+                    consumed_tokens: history.token_count(),
+                    tail_pages: pages,
+                    snapshot: StateSnapshot {
+                        id: snapshot,
+                        consumed_tokens: history.token_count(),
+                    },
+                    ready_after: Fence(0),
+                },
+                role,
+                epoch,
+            )
+            .unwrap()
+            .id()
+    };
+
+    // Case A: Multi-turn parent in device VRAM (`reused=true, accessed=2`) and its own latest
+    // turn leaf in host VMM (`reused=false, accessed=2`, long tail > 2x parent so reuse is not
+    // inherited). Neither single nor batch demotion may evict the latest turn to demote its
+    // ancestor.
+    {
+        let mut s = scheduler(4, 4, 4);
+        s.set_device_pages(1);
+        let mut hist = PrefixHistory::new([9; 32]);
+        let turn1: Vec<u32> = (0..64).collect();
+        hist.append(&turn1, &[]).unwrap();
+        let parent = publish_raw(
+            &mut s,
+            &hist,
+            None,
+            vec![PageId(0)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+        s.cache.touch_hit(parent, 2).unwrap();
+        let turn2: Vec<u32> = (64..256).collect();
+        hist.append(&turn2, &[]).unwrap();
+        let child = publish_raw(
+            &mut s,
+            &hist,
+            Some(parent),
+            vec![PageId(1), PageId(2), PageId(3)],
+            SnapshotId(1),
+            RetentionRole::Endpoint,
+            2,
+        );
+        assert_eq!(s.free_device_page_count(), 0);
+        assert_eq!(s.stats().free_host_pages, 0);
+
+        assert!(
+            s.begin_device_demotion(1).unwrap().is_none(),
+            "single demotion must not cannibalize parent's own latest host-tier descendant"
+        );
+        assert!(
+            s.begin_device_demotion_batch_excluding(1, None)
+                .unwrap()
+                .is_none(),
+            "batch demotion must not cannibalize parent's own latest host-tier descendant"
+        );
+        assert!(s.cache().checkpoint(parent).is_ok());
+        assert!(s.cache().checkpoint(child).is_ok());
+
+        // Also protect a reused (protected) descendant with higher epoch than its parent.
+        s.cache.touch_hit(child, 10).unwrap();
+        assert!(
+            s.begin_device_demotion_batch_excluding(1, None)
+                .unwrap()
+                .is_none(),
+            "batch demotion must not evict parent's own reused hottest host descendant"
+        );
+        assert!(s.cache().checkpoint(child).is_ok());
+    }
+
+    // Case B: Equal-recency role inversion. An interior device Endpoint (`reused=true,
+    // accessed=10, child_count > 0`) must not displace an unrelated equally-hot host Anchor
+    // leaf (`reused=true, accessed=10`).
+    {
+        let mut s = scheduler(4, 6, 6);
+        s.set_device_pages(2);
+        let mut chain_hist = PrefixHistory::new([9; 32]);
+        let p_tokens: Vec<u32> = (0..64).collect();
+        chain_hist.append(&p_tokens, &[]).unwrap();
+        let dev_interior = publish_raw(
+            &mut s,
+            &chain_hist,
+            None,
+            vec![PageId(0)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            10,
+        );
+        s.cache.touch_hit(dev_interior, 10).unwrap();
+        let c_tokens: Vec<u32> = (64..128).collect();
+        chain_hist.append(&c_tokens, &[]).unwrap();
+        let _dev_child = publish_raw(
+            &mut s,
+            &chain_hist,
+            Some(dev_interior),
+            vec![PageId(1)],
+            SnapshotId(1),
+            RetentionRole::Endpoint,
+            10,
+        );
+        // Pin `_dev_child` so `dev_interior` (with `child_count == 1`) is the sole demotable
+        // device candidate.
+        s.cache.pin(_dev_child).unwrap();
+        let mut host_hist = PrefixHistory::new([9; 32]);
+        let h_tokens: Vec<u32> = (1000..1256).collect();
+        host_hist.append(&h_tokens, &[]).unwrap();
+        let host_anchor = publish_raw(
+            &mut s,
+            &host_hist,
+            None,
+            vec![PageId(2), PageId(3), PageId(4), PageId(5)],
+            SnapshotId(2),
+            RetentionRole::Anchor,
+            10,
+        );
+        s.cache.touch_hit(host_anchor, 10).unwrap();
+        assert_eq!(s.stats().free_host_pages, 0);
+
+        assert!(
+            s.begin_device_demotion_batch_excluding(1, None)
+                .unwrap()
+                .is_none(),
+            "interior device Endpoint must not displace an equally-hot host Anchor leaf"
+        );
+        assert!(s.cache().checkpoint(host_anchor).is_ok());
+
+        // Unknown `exclude_leaf` fails closed on both scheduler and cache APIs.
+        let missing = CheckpointId::new(999_999);
+        assert!(s.begin_device_demotion_excluding(1, Some(missing)).is_err());
+        assert!(
+            s.begin_device_demotion_batch_excluding(1, Some(missing))
+                .is_err()
+        );
+        assert!(
+            s.cache()
+                .demotable_device_checkpoint_excluding(2, Some(missing))
+                .is_none()
+        );
+        assert!(
+            s.cache()
+                .demotable_device_checkpoints_excluding(2, Some(missing))
+                .is_empty()
+        );
+        s.cache.unpin(_dev_child).unwrap();
+    }
+}
+
+#[test]
+fn host_full_demotion_batch_refreshes_stale_subtree_heat_and_bounds_evictions() {
+    use crate::cache::{PrefixHistory, Publication, RetentionRole, StateSnapshot};
+
+    let publish_raw = |s: &mut RequestScheduler,
+                       history: &PrefixHistory,
+                       parent: Option<CheckpointId>,
+                       pages: Vec<PageId>,
+                       snapshot: SnapshotId,
+                       epoch: u64|
+     -> CheckpointId {
+        for &p in &pages {
+            assert!(s.remove_free_page(p));
+        }
+        s.reserve_snapshot_id(snapshot);
+        s.cache
+            .publish_with_retention(
+                history,
+                &Publication {
+                    parent,
+                    consumed_tokens: history.token_count(),
+                    tail_pages: pages,
+                    snapshot: StateSnapshot {
+                        id: snapshot,
+                        consumed_tokens: history.token_count(),
+                    },
+                    ready_after: Fence(0),
+                },
+                RetentionRole::Endpoint,
+                epoch,
+            )
+            .unwrap()
+            .id()
+    };
+
+    // Case A: Stale batch key refresh.
+    // Device `d0` has heat `(true, 50)`. Device `p` has self `(false, 10)` and two host
+    // children: unpinned `h1` `(true, 40)` and pinned `h2` `(false, 100)`, giving `p` initial
+    // subtree heat `(true, 100) > d0 (true, 50)` so `d0` runs first. Unrelated host leaf
+    // `h_warm` has `(true, 80)` — warmer than `d0` and warmer than `p`'s true post-eviction
+    // heat `(false, 100)`, but colder than `p`'s stale heat `(true, 100)`. When `d0` evicts
+    // `h1`, `p`'s subtree heat must refresh so `p` does not evict `h_warm`.
+    {
+        let mut s = scheduler(4, 5, 6);
+        s.set_device_pages(2);
+
+        let mut d0_hist = PrefixHistory::new([9; 32]);
+        d0_hist.append(&vec![10u32; 64], &[]).unwrap();
+        let d0 = publish_raw(&mut s, &d0_hist, None, vec![PageId(0)], SnapshotId(0), 50);
+        s.cache.touch_hit(d0, 50).unwrap();
+
+        let mut p_hist = PrefixHistory::new([9; 32]);
+        p_hist.append(&vec![20u32; 64], &[]).unwrap();
+        let p = publish_raw(&mut s, &p_hist, None, vec![PageId(1)], SnapshotId(1), 10);
+
+        let mut h1_hist = p_hist.clone();
+        h1_hist.append(&vec![21u32; 64], &[]).unwrap();
+        let h1 = publish_raw(&mut s, &h1_hist, Some(p), vec![PageId(2)], SnapshotId(2), 40);
+        s.cache.touch_hit(h1, 40).unwrap();
+
+        let mut h2_hist = p_hist.clone();
+        h2_hist.append(&vec![22u32; 64], &[]).unwrap();
+        let h2 = publish_raw(&mut s, &h2_hist, Some(p), vec![PageId(3)], SnapshotId(3), 100);
+        s.cache.pin(h2).unwrap();
+
+        let mut warm_hist = PrefixHistory::new([9; 32]);
+        warm_hist.append(&vec![30u32; 64], &[]).unwrap();
+        let h_warm = publish_raw(
+            &mut s,
+            &warm_hist,
+            None,
+            vec![PageId(4)],
+            SnapshotId(4),
+            80,
+        );
+        s.cache.touch_hit(h_warm, 80).unwrap();
+        assert_eq!(s.stats().free_host_pages, 0);
+
+        let batch = s
+            .begin_device_demotion_batch_excluding(2, None)
+            .unwrap()
+            .expect("d0 should demote by evicting strictly colder h1");
+        assert_eq!(batch.plans.len(), 1);
+        assert_eq!(batch.plans[0].checkpoint, d0);
+        assert!(s.cache().checkpoint(h1).is_err());
+        assert!(
+            s.cache().checkpoint(h_warm).is_ok(),
+            "refreshed subtree heat for p must prevent evicting warmer h_warm"
+        );
+        assert!(s.cache().checkpoint(h2).is_ok());
+        assert_eq!(s.commit_device_demotion_batch_lenient(batch).unwrap(), 1);
+        s.cache.unpin(h2).unwrap();
+    }
+
+    // Case B: Per-call host eviction cap bounds synchronous admission/demotion work.
+    {
+        let host_count = MAX_DEMOTION_HOST_EVICTIONS + 10;
+        let dev_pages = (host_count + 6) as u32;
+        let total_pages = dev_pages + host_count as u32;
+        let mut s = scheduler(4, total_pages, (host_count + 4) as u32);
+        s.set_device_pages(dev_pages);
+
+        for i in 0..host_count {
+            let mut hist = PrefixHistory::new([9; 32]);
+            let prompt: Vec<u32> = (0..64).map(|k| (i as u32) * 100 + k).collect();
+            hist.append(&prompt, &[]).unwrap();
+            publish_raw(
+                &mut s,
+                &hist,
+                None,
+                vec![PageId(dev_pages + i as u32)],
+                SnapshotId(i as u32),
+                (i + 1) as u64,
+            );
+        }
+        let mut hot_hist = PrefixHistory::new([9; 32]);
+        let hot_prompt: Vec<u32> = (0..(dev_pages * 64)).map(|k| 1_000_000 + k).collect();
+        hot_hist.append(&hot_prompt, &[]).unwrap();
+        let dev_cp = publish_raw(
+            &mut s,
+            &hot_hist,
+            None,
+            (0..dev_pages).map(PageId).collect(),
+            SnapshotId(host_count as u32),
+            10_000,
+        );
+        assert_eq!(s.stats().free_host_pages, 0);
+
+        let batch = s
+            .begin_device_demotion_batch_excluding(dev_pages as usize, None)
+            .unwrap()
+            .expect("should demote up to the per-call host eviction bound");
+        assert_eq!(batch.plans.len(), 1);
+        assert_eq!(batch.plans[0].checkpoint, dev_cp);
+        assert_eq!(batch.pairs.len(), MAX_DEMOTION_HOST_EVICTIONS);
+        assert_eq!(s.stats().snapshot_evictions, MAX_DEMOTION_HOST_EVICTIONS as u64);
+        assert_eq!(
+            s.commit_device_demotion_batch_lenient(batch).unwrap(),
+            MAX_DEMOTION_HOST_EVICTIONS
+        );
+
+        // A second pass evicts the remaining 10 colder host checkpoints.
+        let batch2 = s
+            .begin_device_demotion_batch_excluding(dev_pages as usize, None)
+            .unwrap()
+            .expect("second pass should evict remaining colder host checkpoints");
+        assert_eq!(batch2.pairs.len(), 10);
+        assert_eq!(s.commit_device_demotion_batch_lenient(batch2).unwrap(), 10);
+    }
+}
+
+#[test]
+fn host_full_demotion_batch_shared_heap_and_narrowed_rerank_invariants() {
+    use crate::cache::{PrefixHistory, Publication, RetentionRole, StateSnapshot};
+
+    let publish_raw = |s: &mut RequestScheduler,
+                       history: &PrefixHistory,
+                       parent: Option<CheckpointId>,
+                       pages: Vec<PageId>,
+                       snapshot: SnapshotId,
+                       epoch: u64|
+     -> CheckpointId {
+        for &p in &pages {
+            assert!(s.remove_free_page(p));
+        }
+        s.reserve_snapshot_id(snapshot);
+        s.cache
+            .publish_with_retention(
+                history,
+                &Publication {
+                    parent,
+                    consumed_tokens: history.token_count(),
+                    tail_pages: pages,
+                    snapshot: StateSnapshot {
+                        id: snapshot,
+                        consumed_tokens: history.token_count(),
+                    },
+                    ready_after: Fence(0),
+                },
+                RetentionRole::Endpoint,
+                epoch,
+            )
+            .unwrap()
+            .id()
+    };
+
+    // Case 1: Narrowed re-rank on `max_evicted_accessed >= heat.subtree_accessed`.
+    // `p` has self `(false, 10)` with host children `h1 (false, 84)` (unpinned) and `h2 (true, 10)`
+    // (pinned), so `p` initially ranks with `(true, 84)` behind `d0 (false, 85)`. When `d0` evicts
+    // `h1`, `p`'s `subtree_accessed` drops from `84` to `10` (while `subtree_protected` stays
+    // `true` via `h2`), so refreshed heat `(true, 10)` must prevent `p` from evicting warmer
+    // `h_mid (true, 50)`.
+    {
+        let mut s = scheduler(4, 5, 6);
+        s.set_device_pages(2);
+
+        let mut d0_hist = PrefixHistory::new([9; 32]);
+        d0_hist.append(&vec![10u32; 64], &[]).unwrap();
+        let d0 = publish_raw(&mut s, &d0_hist, None, vec![PageId(0)], SnapshotId(0), 85);
+
+        let mut p_hist = PrefixHistory::new([9; 32]);
+        p_hist.append(&vec![20u32; 64], &[]).unwrap();
+        let p = publish_raw(&mut s, &p_hist, None, vec![PageId(1)], SnapshotId(1), 10);
+
+        let mut h1_hist = p_hist.clone();
+        h1_hist.append(&vec![21u32; 64], &[]).unwrap();
+        let h1 = publish_raw(&mut s, &h1_hist, Some(p), vec![PageId(2)], SnapshotId(2), 84);
+
+        let mut h2_hist = p_hist.clone();
+        h2_hist.append(&vec![22u32; 64], &[]).unwrap();
+        let h2 = publish_raw(&mut s, &h2_hist, Some(p), vec![PageId(3)], SnapshotId(3), 10);
+        s.cache.touch_hit(h2, 10).unwrap();
+        s.cache.pin(h2).unwrap();
+
+        let mut mid_hist = PrefixHistory::new([9; 32]);
+        mid_hist.append(&vec![30u32; 64], &[]).unwrap();
+        let h_mid = publish_raw(
+            &mut s,
+            &mid_hist,
+            None,
+            vec![PageId(4)],
+            SnapshotId(4),
+            50,
+        );
+        s.cache.touch_hit(h_mid, 50).unwrap();
+        assert_eq!(s.stats().free_host_pages, 0);
+
+        let batch = s
+            .begin_device_demotion_batch_excluding(2, None)
+            .unwrap()
+            .expect("d0 should demote by evicting strictly colder h1");
+        assert_eq!(batch.plans.len(), 1);
+        assert_eq!(batch.plans[0].checkpoint, d0);
+        assert!(s.cache().checkpoint(h1).is_err());
+        assert!(
+            s.cache().checkpoint(h_mid).is_ok(),
+            "refreshed subtree_accessed for p must prevent evicting warmer h_mid"
+        );
+        assert_eq!(s.commit_device_demotion_batch_lenient(batch).unwrap(), 1);
+        s.cache.unpin(h2).unwrap();
+    }
+
+    // Case 2: Narrowed re-rank when `child_count` drops to 0.
+    // `p` (published first, lower CheckpointId) has `(false, 50)` and one unpinned host child
+    // `h1 (false, 20)`. `d1` (published after `p`, higher CheckpointId) is a leaf `(false, 50)`.
+    // `d0` is a leaf `(false, 30)`. Initially order is `d0`, `d1` (leaf), `p` (child_count == 1).
+    // When `d0` evicts `h1`, `p.child_count` drops to 0 and re-ranking must place `p` ahead of `d1`
+    // (tie-breaking on smaller CheckpointId) when budget only covers 2 pages (d0 + one more).
+    {
+        let mut s = scheduler(4, 5, 6);
+        s.set_device_pages(3);
+
+        let mut p_hist = PrefixHistory::new([9; 32]);
+        p_hist.append(&vec![10u32; 64], &[]).unwrap();
+        let p = publish_raw(&mut s, &p_hist, None, vec![PageId(0)], SnapshotId(0), 50);
+
+        let mut h1_hist = p_hist.clone();
+        h1_hist.append(&vec![11u32; 64], &[]).unwrap();
+        let h1 = publish_raw(&mut s, &h1_hist, Some(p), vec![PageId(3)], SnapshotId(1), 20);
+
+        let mut d0_hist = PrefixHistory::new([9; 32]);
+        d0_hist.append(&vec![20u32; 64], &[]).unwrap();
+        let d0 = publish_raw(&mut s, &d0_hist, None, vec![PageId(1)], SnapshotId(2), 30);
+
+        let mut d1_hist = PrefixHistory::new([9; 32]);
+        d1_hist.append(&vec![30u32; 64], &[]).unwrap();
+        let _d1 = publish_raw(&mut s, &d1_hist, None, vec![PageId(2)], SnapshotId(3), 50);
+
+        let mut h2_hist = PrefixHistory::new([9; 32]);
+        h2_hist.append(&vec![40u32; 64], &[]).unwrap();
+        let h2 = publish_raw(&mut s, &h2_hist, None, vec![PageId(4)], SnapshotId(4), 25);
+        assert_eq!(s.stats().free_host_pages, 0);
+
+        let batch = s
+            .begin_device_demotion_batch_excluding(2, None)
+            .unwrap()
+            .expect("batch should demote d0 then re-ranked p");
+        assert_eq!(batch.plans.len(), 2);
+        assert_eq!(batch.plans[0].checkpoint, d0);
+        assert_eq!(
+            batch.plans[1].checkpoint, p,
+            "dropping p.child_count to 0 must re-rank p ahead of higher-ID leaf d1"
+        );
+        assert!(s.cache().checkpoint(h1).is_err());
+        assert!(s.cache().checkpoint(h2).is_err());
+        assert_eq!(s.commit_device_demotion_batch_lenient(batch).unwrap(), 2);
+    }
+
+    // Case 3: Shared batch heap preserves a descendant-guarded victim for a later non-ancestor
+    // candidate AND exposes a newly-leaf host parent for a later warmer candidate.
+    // `d0` (1 page, `(true, 50)`) skips descendant `h_desc (false, 50)` and evicts `h_child
+    // (false, 10)`, exposing `h_parent (true, 60)`. Then `d1` (2 pages, `(true, 100)`) runs next
+    // in the same batch and evicts both `h_desc` (preserved from `deferred_descendants`) and
+    // `h_parent` (pushed into the shared heap when `h_child` retired).
+    {
+        let mut s = scheduler(4, 6, 6);
+        s.set_device_pages(3);
+
+        let mut d0_hist = PrefixHistory::new([9; 32]);
+        d0_hist.append(&vec![10u32; 64], &[]).unwrap();
+        let d0 = publish_raw(&mut s, &d0_hist, None, vec![PageId(0)], SnapshotId(0), 50);
+        s.cache.touch_hit(d0, 50).unwrap();
+
+        let mut desc_hist = d0_hist.clone();
+        desc_hist.append(&vec![11u32; 64], &[]).unwrap();
+        let h_desc = publish_raw(
+            &mut s,
+            &desc_hist,
+            Some(d0),
+            vec![PageId(3)],
+            SnapshotId(1),
+            50,
+        );
+
+        let mut hp_hist = PrefixHistory::new([9; 32]);
+        hp_hist.append(&vec![20u32; 64], &[]).unwrap();
+        let h_parent = publish_raw(&mut s, &hp_hist, None, vec![PageId(4)], SnapshotId(2), 60);
+        s.cache.touch_hit(h_parent, 60).unwrap();
+
+        let mut hc_hist = hp_hist.clone();
+        hc_hist.append(&vec![21u32; 64], &[]).unwrap();
+        let h_child = publish_raw(
+            &mut s,
+            &hc_hist,
+            Some(h_parent),
+            vec![PageId(5)],
+            SnapshotId(3),
+            10,
+        );
+
+        let mut d1_hist = PrefixHistory::new([9; 32]);
+        d1_hist.append(&vec![30u32; 128], &[]).unwrap();
+        let d1 = publish_raw(
+            &mut s,
+            &d1_hist,
+            None,
+            vec![PageId(1), PageId(2)],
+            SnapshotId(4),
+            100,
+        );
+        s.cache.touch_hit(d1, 100).unwrap();
+        assert_eq!(s.stats().free_host_pages, 0);
+
+        let batch = s
+            .begin_device_demotion_batch_excluding(3, None)
+            .unwrap()
+            .expect("batch should demote d0 and d1 using shared heap");
+        assert_eq!(batch.plans.len(), 2);
+        assert_eq!(batch.plans[0].checkpoint, d0);
+        assert_eq!(batch.plans[1].checkpoint, d1);
+        assert_eq!(batch.pairs.len(), 3);
+        assert!(s.cache().checkpoint(h_child).is_err());
+        assert!(
+            s.cache().checkpoint(h_desc).is_err(),
+            "descendant-guarded victim skipped for d0 must stay in shared heap for d1"
+        );
+        assert!(
+            s.cache().checkpoint(h_parent).is_err(),
+            "newly-exposed host parent from d0's eviction must be available in shared heap for d1"
+        );
+        assert_eq!(s.commit_device_demotion_batch_lenient(batch).unwrap(), 3);
+    }
+
+    // Case 4: Shared-prefix root in VRAM with 64 small device checkpoints and 64 cold host leaves
+    // under the root demotes all 64 device checkpoints cleanly without displacing the root.
+    {
+        let n = MAX_DEMOTION_HOST_EVICTIONS;
+        let dev_pages = (n + 1) as u32;
+        let total_pages = dev_pages + (n as u32);
+        let mut s = scheduler(4, total_pages, (2 * n + 4) as u32);
+        s.set_device_pages(dev_pages);
+
+        let mut root_hist = PrefixHistory::new([9; 32]);
+        root_hist.append(&vec![1u32; 64], &[]).unwrap();
+        let root = publish_raw(&mut s, &root_hist, None, vec![PageId(0)], SnapshotId(0), 10_000);
+        s.cache.touch_hit(root, 10_000).unwrap();
+
+        for i in 0..n {
+            let mut h_hist = root_hist.clone();
+            let tail: Vec<u32> = (0..64).map(|k| 1000 + (i as u32) * 100 + k).collect();
+            h_hist.append(&tail, &[]).unwrap();
+            publish_raw(
+                &mut s,
+                &h_hist,
+                Some(root),
+                vec![PageId(dev_pages + i as u32)],
+                SnapshotId((i + 1) as u32),
+                (i + 1) as u64,
+            );
+        }
+        let mut dev_ids = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut d_hist = PrefixHistory::new([9; 32]);
+            let prompt: Vec<u32> = (0..64).map(|k| 100_000 + (i as u32) * 100 + k).collect();
+            d_hist.append(&prompt, &[]).unwrap();
+            let id = publish_raw(
+                &mut s,
+                &d_hist,
+                None,
+                vec![PageId((i + 1) as u32)],
+                SnapshotId((n + 1 + i) as u32),
+                (1000 + i) as u64,
+            );
+            s.cache.touch_hit(id, (1000 + i) as u64).unwrap();
+            dev_ids.push(id);
+        }
+        assert_eq!(s.stats().free_host_pages, 0);
+
+        let batch = s
+            .begin_device_demotion_batch_excluding(n, None)
+            .unwrap()
+            .expect("shared-prefix host-full batch should demote all 64 device checkpoints");
+        assert_eq!(batch.plans.len(), n);
+        assert_eq!(batch.pairs.len(), n);
+        assert_eq!(s.stats().snapshot_evictions, n as u64);
+        assert!(
+            batch.plans.iter().all(|plan| plan.checkpoint != root),
+            "hot shared root must not be demoted ahead of colder device checkpoints"
+        );
+        assert_eq!(s.commit_device_demotion_batch_lenient(batch).unwrap(), n);
+        assert!(s.cache().checkpoint(root).is_ok());
+        for id in dev_ids {
+            assert!(
+                s.cache()
+                    .checkpoint(id)
+                    .unwrap()
+                    .tail_pages()
+                    .iter()
+                    .all(|p| p.0 >= dev_pages)
+            );
+        }
+    }
+
+    // Case 5: On snapshot-aliased two-tier pools, host-full demotion compacts lossless
+    // role-preserving single-child ancestors whose snapshot frees host VMM pages before
+    // destroying cold host leaves.
+    {
+        // Device pages 0..3, host tail pages 3..6, host snapshot-alias pages 6..10
+        // (4 snapshots: snap 0 -> 6..7, snap 1 -> 7..8, snap 2 -> 8..9, snap 3 -> 9..10).
+        let mut s = scheduler(4, 10, 4);
+        s.set_device_pages(3);
+        s.share_snapshot_pages(&[6..7, 7..8, 8..9, 9..10]).unwrap();
+
+        // Cold host leaf `h_cold` holds host page 3 + snap 0 (aliases host page 6).
+        let mut cold_hist = PrefixHistory::new([9; 32]);
+        cold_hist.append(&vec![10u32; 64], &[]).unwrap();
+        let h_cold = publish_raw(&mut s, &cold_hist, None, vec![PageId(3)], SnapshotId(0), 10);
+
+        // Two-checkpoint host chain: `mid` (Endpoint, role-preserving, epoch 90, page 4, snap 1
+        // aliasing host page 7) -> `leaf` (Endpoint, epoch 95, page 5, snap 2 aliasing host page 8).
+        let mut mid_hist = PrefixHistory::new([9; 32]);
+        mid_hist.append(&vec![20u32; 64], &[]).unwrap();
+        let mid = publish_raw(&mut s, &mid_hist, None, vec![PageId(4)], SnapshotId(1), 90);
+        let mut leaf_hist = mid_hist.clone();
+        leaf_hist.append(&vec![21u32; 64], &[]).unwrap();
+        let leaf = publish_raw(
+            &mut s,
+            &leaf_hist,
+            Some(mid),
+            vec![PageId(5)],
+            SnapshotId(2),
+            95,
+        );
+
+        // Device checkpoint `dev` holds device page 0 + snap 3 (aliases host page 9), epoch 50.
+        // All 7 host pages (3,4,5 owned as tails; 6,7,8,9 snapshot-aliased) are unavailable.
+        let mut dev_hist = PrefixHistory::new([9; 32]);
+        dev_hist.append(&vec![30u32; 64], &[]).unwrap();
+        let dev = publish_raw(&mut s, &dev_hist, None, vec![PageId(0)], SnapshotId(3), 50);
+        assert_eq!(s.collect_unaliased_free_host_pages(4).len(), 0);
+
+        let batch = s
+            .begin_device_demotion_batch_excluding(1, None)
+            .unwrap()
+            .expect("compacting mid should free host alias page 7 for dev");
+        assert_eq!(batch.plans.len(), 1);
+        assert_eq!(batch.plans[0].checkpoint, dev);
+        assert_eq!(batch.pairs, vec![(PageId(0), PageId(7))]);
+        assert!(
+            s.cache().checkpoint(mid).is_err(),
+            "role-preserving intermediate ancestor mid should compact first"
+        );
+        assert!(
+            s.cache().checkpoint(h_cold).is_ok(),
+            "lossless compaction must avoid destroying cold host leaf h_cold"
+        );
+        assert_eq!(
+            s.cache().checkpoint(leaf).unwrap().tail_pages(),
+            &[PageId(4), PageId(5)],
+            "compaction must preserve all of mid's KV pages in leaf"
+        );
+        assert_eq!(s.commit_device_demotion_batch_lenient(batch).unwrap(), 1);
+    }
+}
+
+#[test]
+fn host_full_demotion_and_only_child_handle_split_parent_with_higher_id() {
+    use crate::cache::{CheckpointCost, PrefixHistory, Publication, RetentionRole, StateSnapshot};
+
+    // 4 total pages: [0..2) device VRAM, [2..4) host VMM.
+    let mut s = scheduler(4, 4, 4);
+    s.set_device_pages(2);
+
+    let mut full_history = PrefixHistory::new([9; 32]);
+    let tokens: Vec<u32> = (0..128).collect();
+    full_history.append(&tokens, &[]).unwrap();
+    let mut branch_history = PrefixHistory::new([9; 32]);
+    let mut branch_tokens: Vec<u32> = (0..64).collect();
+    branch_tokens.extend(500..564);
+    branch_history.append(&branch_tokens, &[]).unwrap();
+
+    for p in [0u32, 2, 3] {
+        assert!(s.remove_free_page(PageId(p)));
+    }
+    let snap_a = s.reserve_snapshot(0).unwrap();
+    let snap_b = s.reserve_snapshot(0).unwrap();
+    let a = s
+        .cache
+        .publish_with_retention(
+            &full_history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![PageId(0)],
+                snapshot: StateSnapshot {
+                    id: snap_a,
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Endpoint,
+            10,
+        )
+        .unwrap()
+        .id();
+    let b = s
+        .cache
+        .publish_with_retention(
+            &full_history,
+            &Publication {
+                parent: Some(a),
+                consumed_tokens: 128,
+                tail_pages: vec![PageId(2)],
+                snapshot: StateSnapshot {
+                    id: snap_b,
+                    consumed_tokens: 128,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Endpoint,
+            40,
+        )
+        .unwrap()
+        .id();
+
+    // Compact `a` into `b`, then split `a` back out so `split_a > b`.
+    let retired = s.cache.evict_checkpoint(a).unwrap();
+    assert_eq!(retired.heir, Some(b));
+    let update = s.cache.advance_completed(Fence(0)).unwrap();
+    s.apply_completion(update);
+    let snap_split = s.reserve_snapshot(0).unwrap();
+    let split_a = s
+        .cache
+        .split_compacted_ancestor(
+            b,
+            &full_history,
+            64,
+            StateSnapshot {
+                id: snap_split,
+                consumed_tokens: 64,
+            },
+            Fence(0),
+            RetentionRole::Endpoint,
+            60,
+            false,
+            CheckpointCost::default(),
+            true,
+        )
+        .unwrap()
+        .id();
+    assert!(split_a > b, "split parent must receive a higher CheckpointId than child");
+    assert!(
+        s.checkpoint_has_ancestor(b, split_a),
+        "has_ancestor must walk split parent even when parent.id > child.id"
+    );
+
+    // Promote `b` at epoch 40 while `split_a` remains non-protected at epoch 60:
+    // `split_a` borrows `subtree_protected = true` from `b` with `subtree_accessed = 60`,
+    // so `(b.protected, b.accessed) = (true, 40) < (true, 60)` reaches the `has_ancestor`
+    // descendant guard. Also publish and retire a second child `c` to verify `only_child`
+    // recovery finds `b < split_a`.
+    s.cache.touch_hit(b, 40).unwrap();
+    let snap_c = s.reserve_snapshot(0).unwrap();
+    let c = s
+        .cache
+        .publish_with_retention(
+            &branch_history,
+            &Publication {
+                parent: Some(split_a),
+                consumed_tokens: 128,
+                tail_pages: vec![PageId(3)],
+                snapshot: StateSnapshot {
+                    id: snap_c,
+                    consumed_tokens: 128,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Endpoint,
+            55,
+        )
+        .unwrap()
+        .id();
+    assert_eq!(s.cache.checkpoint(split_a).unwrap().child_count(), 2);
+    assert_eq!(s.cache.checkpoint(split_a).unwrap().only_child(), None);
+    let _ = s.cache.evict_checkpoint(c).unwrap();
+    let update = s.cache.advance_completed(Fence(0)).unwrap();
+    s.apply_completion(update);
+    assert_eq!(
+        s.cache.checkpoint(split_a).unwrap().only_child(),
+        Some(b),
+        "retiring a sibling must recover surviving only_child even when child.id < parent.id"
+    );
+
+    // Occupy host page 3 with a pinned host checkpoint so host VMM is full and `b` is the
+    // only unpinned host leaf. Non-protected `split_a` must not borrow `b`'s protection to
+    // cannibalize `b` even though `b < split_a`.
+    assert!(s.remove_free_page(PageId(3)));
+    let snap_pin = s.reserve_snapshot(0).unwrap();
+    let mut pin_hist = PrefixHistory::new([9; 32]);
+    pin_hist.append(&vec![777u32; 64], &[]).unwrap();
+    let pinned_host = s
+        .cache
+        .publish_with_retention(
+            &pin_hist,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![PageId(3)],
+                snapshot: StateSnapshot {
+                    id: snap_pin,
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Endpoint,
+            1,
+        )
+        .unwrap()
+        .id();
+    s.cache.pin(pinned_host).unwrap();
+    assert_eq!(s.stats().free_host_pages, 0);
+
+    assert!(
+        s.begin_device_demotion_excluding(1, None).unwrap().is_none(),
+        "split parent in VRAM must not cannibalize its own protected host descendant when parent.id > child.id"
+    );
+    assert!(s.cache.checkpoint(b).is_ok());
+}
+
+#[test]
+fn host_full_demotion_compaction_refreshes_stale_subtree_heat_single_and_batch() {
+    use crate::cache::{PrefixHistory, Publication, RetentionRole, StateSnapshot};
+
+    let publish_raw = |s: &mut RequestScheduler,
+                       history: &PrefixHistory,
+                       parent: Option<CheckpointId>,
+                       pages: Vec<PageId>,
+                       snapshot: SnapshotId,
+                       epoch: u64|
+     -> CheckpointId {
+        for &p in &pages {
+            assert!(s.remove_free_page(p));
+        }
+        s.reserve_snapshot_id(snapshot);
+        s.cache
+            .publish_with_retention(
+                history,
+                &Publication {
+                    parent,
+                    consumed_tokens: history.token_count(),
+                    tail_pages: pages,
+                    snapshot: StateSnapshot {
+                        id: snapshot,
+                        consumed_tokens: history.token_count(),
+                    },
+                    ready_after: Fence(0),
+                },
+                RetentionRole::Endpoint,
+                epoch,
+            )
+            .unwrap()
+            .id()
+    };
+
+    // Case 1 (same-call single & batch): device candidate `p` (2 device pages, self (false, 10))
+    // has host-only child `a` (Endpoint, (true, 100), snapshot aliasing host page 6) -> host leaf
+    // `b` ((false, 40), host page 3). Unrelated warmer host leaf `h_warm` ((true, 80), host page
+    // 4) also resides in host VMM. Compacting `a` into `b` frees 1 host page (6), leaving
+    // `reclaimed = 1 < 2`, and drops `p`'s true subtree heat from (true, 100) to (false, 40).
+    // Refreshed `candidate_heat` must prevent `p` from cannibalizing `b` or evicting `h_warm`.
+    for use_batch in [false, true] {
+        // Device pages 0..2, host tail pages 2..5 (a=2, b=3, h_warm=4), host alias pages 5..9:
+        // snap 0 (p) -> 5..6, snap 1 (a) -> 6..7, snap 2 (b) -> 7..8, snap 3 (h_warm) -> 8..9.
+        let mut s = scheduler(4, 9, 4);
+        s.set_device_pages(2);
+        s.share_snapshot_pages(&[5..6, 6..7, 7..8, 8..9]).unwrap();
+
+        let mut p_hist = PrefixHistory::new([9; 32]);
+        p_hist.append(&vec![10u32; 128], &[]).unwrap();
+        let p = publish_raw(
+            &mut s,
+            &p_hist,
+            None,
+            vec![PageId(0), PageId(1)],
+            SnapshotId(0),
+            10,
+        );
+
+        let mut a_hist = p_hist.clone();
+        a_hist.append(&vec![11u32; 64], &[]).unwrap();
+        let a = publish_raw(&mut s, &a_hist, Some(p), vec![PageId(2)], SnapshotId(1), 100);
+
+        let mut b_hist = a_hist.clone();
+        b_hist.append(&vec![12u32; 64], &[]).unwrap();
+        let b = publish_raw(&mut s, &b_hist, Some(a), vec![PageId(3)], SnapshotId(2), 40);
+        // Touch `a` after publishing `b` so `a` is `(true, 100)` while `b` remains `(false, 40)`.
+        s.cache.touch_hit(a, 100).unwrap();
+
+        let mut warm_hist = PrefixHistory::new([9; 32]);
+        warm_hist.append(&vec![20u32; 64], &[]).unwrap();
+        let h_warm = publish_raw(
+            &mut s,
+            &warm_hist,
+            None,
+            vec![PageId(4)],
+            SnapshotId(3),
+            80,
+        );
+        s.cache.touch_hit(h_warm, 80).unwrap();
+        assert_eq!(s.collect_unaliased_free_host_pages(4).len(), 0);
+
+        let pairs = if use_batch {
+            let batch = s
+                .begin_device_demotion_batch_excluding(2, None)
+                .unwrap()
+                .expect("compacting a should demote 1 of p's 2 pages");
+            assert_eq!(batch.plans.len(), 1);
+            assert_eq!(batch.plans[0].checkpoint, p);
+            let pairs = batch.pairs.clone();
+            assert!(
+                s.cache().checkpoint(b).is_ok(),
+                "post-compaction candidate_heat refresh must prevent p from cannibalizing b"
+            );
+            assert!(
+                s.cache().checkpoint(h_warm).is_ok(),
+                "post-compaction candidate_heat refresh must prevent p from evicting warmer h_warm"
+            );
+            assert_eq!(s.commit_device_demotion_batch_lenient(batch).unwrap(), 1);
+            pairs
+        } else {
+            let plan = s
+                .begin_device_demotion_excluding(2, None)
+                .unwrap()
+                .expect("compacting a should demote 1 of p's 2 pages");
+            assert_eq!(plan.checkpoint, p);
+            let pairs = plan.pairs.clone();
+            assert!(
+                s.cache().checkpoint(b).is_ok(),
+                "post-compaction candidate_heat refresh must prevent p from cannibalizing b"
+            );
+            assert!(
+                s.cache().checkpoint(h_warm).is_ok(),
+                "post-compaction candidate_heat refresh must prevent p from evicting warmer h_warm"
+            );
+            assert_eq!(s.commit_device_demotion(plan).unwrap(), 1);
+            pairs
+        };
+
+        assert_eq!(pairs, vec![(PageId(0), PageId(6))]);
+        assert!(s.cache().checkpoint(a).is_err(), "a should have compacted into b");
+        assert_eq!(
+            s.cache().checkpoint(b).unwrap().tail_pages(),
+            &[PageId(2), PageId(3)],
+            "b must preserve a's KV pages after compaction"
+        );
+    }
+
+    // Case 2 (cross-iteration batch): earlier candidate `d0` ((true, 50), 1 device page) runs
+    // ahead of `p` (1 device page, self (false, 10) -> host-only `a` (true, 100) -> host leaf `b`
+    // (false, 40)). `d0` compacts host-only `a` (`had_device_pages == false`) to demote `d0`.
+    // Recording `a` in `evicted_ancestors` must re-rank `p` with refreshed heat (false, 40) so
+    // `p` neither cannibalizes `b` nor evicts unrelated warmer host leaf `h_warm` (true, 80).
+    {
+        // Device pages 0..2 (d0=0, p=1), host tail pages 2..5 (a=2, b=3, h_warm=4),
+        // host alias pages 5..10 (5 snapshots: d0=5, p=6, a=7, b=8, h_warm=9).
+        let mut s = scheduler(4, 10, 5);
+        s.set_device_pages(2);
+        s.share_snapshot_pages(&[5..6, 6..7, 7..8, 8..9, 9..10])
+            .unwrap();
+
+        let mut d0_hist = PrefixHistory::new([9; 32]);
+        d0_hist.append(&vec![1u32; 64], &[]).unwrap();
+        let d0 = publish_raw(&mut s, &d0_hist, None, vec![PageId(0)], SnapshotId(0), 50);
+        s.cache.touch_hit(d0, 50).unwrap();
+
+        let mut p_hist = PrefixHistory::new([9; 32]);
+        p_hist.append(&vec![10u32; 64], &[]).unwrap();
+        assert!(s.remove_free_page(PageId(1)));
+        s.reserve_snapshot_id(SnapshotId(1));
+        let p = s
+            .cache
+            .publish_with_retention(
+                &p_hist,
+                &Publication {
+                    parent: None,
+                    consumed_tokens: p_hist.token_count(),
+                    tail_pages: vec![PageId(1)],
+                    snapshot: StateSnapshot {
+                        id: SnapshotId(1),
+                        consumed_tokens: p_hist.token_count(),
+                    },
+                    ready_after: Fence(0),
+                },
+                RetentionRole::Anchor,
+                10,
+            )
+            .unwrap()
+            .id();
+
+        let mut a_hist = p_hist.clone();
+        a_hist.append(&vec![11u32; 64], &[]).unwrap();
+        let a = publish_raw(&mut s, &a_hist, Some(p), vec![PageId(2)], SnapshotId(2), 100);
+
+        let mut b_hist = a_hist.clone();
+        b_hist.append(&vec![12u32; 64], &[]).unwrap();
+        let b = publish_raw(&mut s, &b_hist, Some(a), vec![PageId(3)], SnapshotId(3), 40);
+        s.cache.touch_hit(a, 100).unwrap();
+
+        let mut warm_hist = PrefixHistory::new([9; 32]);
+        warm_hist.append(&vec![20u32; 64], &[]).unwrap();
+        let h_warm = publish_raw(
+            &mut s,
+            &warm_hist,
+            None,
+            vec![PageId(4)],
+            SnapshotId(4),
+            80,
+        );
+        s.cache.touch_hit(h_warm, 80).unwrap();
+        assert_eq!(s.collect_unaliased_free_host_pages(4).len(), 0);
+
+        let batch = s
+            .begin_device_demotion_batch_excluding(2, None)
+            .unwrap()
+            .expect("d0 should demote by compacting a");
+        assert_eq!(
+            batch.plans.len(),
+            1,
+            "re-ranked p with refreshed heat (false, 40) must not demote by evicting b or h_warm"
+        );
+        assert_eq!(batch.plans[0].checkpoint, d0);
+        assert_eq!(batch.pairs, vec![(PageId(0), PageId(7))]);
+        assert!(s.cache().checkpoint(a).is_err());
+        assert!(
+            s.cache().checkpoint(b).is_ok(),
+            "cross-iteration compaction must re-rank p and preserve b"
+        );
+        assert!(
+            s.cache().checkpoint(h_warm).is_ok(),
+            "cross-iteration compaction must re-rank p and preserve warmer h_warm"
+        );
+        assert_eq!(s.commit_device_demotion_batch_lenient(batch).unwrap(), 1);
+    }
+}
+
+#[test]
+fn host_full_demotion_compaction_guards_and_deferred_alias_recovery() {
+    use crate::cache::{PrefixHistory, Publication, RetentionRole, StateSnapshot};
+
+    let publish_role = |s: &mut RequestScheduler,
+                        history: &PrefixHistory,
+                        parent: Option<CheckpointId>,
+                        pages: Vec<PageId>,
+                        snapshot: SnapshotId,
+                        role: RetentionRole,
+                        epoch: u64|
+     -> CheckpointId {
+        for &p in &pages {
+            assert!(s.remove_free_page(p));
+        }
+        s.reserve_snapshot_id(snapshot);
+        s.cache
+            .publish_with_retention(
+                history,
+                &Publication {
+                    parent,
+                    consumed_tokens: history.token_count(),
+                    tail_pages: pages,
+                    snapshot: StateSnapshot {
+                        id: snapshot,
+                        consumed_tokens: history.token_count(),
+                    },
+                    ready_after: Fence(0),
+                },
+                role,
+                epoch,
+            )
+            .unwrap()
+            .id()
+    };
+
+    // Guard 1 & 2: `preserve_boundary` and non-role-preserving (`Anchor -> Endpoint`) refuse
+    // compaction.
+    for preserve_boundary_case in [true, false] {
+        // Device page 0 (dev), host tail pages 1..3 (anc=1, leaf=2), host alias pages 3..6
+        // (snap 0 dev -> 3..4, snap 1 anc -> 4..5, snap 2 leaf -> 5..6).
+        let mut s = scheduler(4, 6, 3);
+        s.set_device_pages(1);
+        s.share_snapshot_pages(&[3..4, 4..5, 5..6]).unwrap();
+
+        let mut dev_hist = PrefixHistory::new([9; 32]);
+        dev_hist.append(&vec![1u32; 64], &[]).unwrap();
+        let _dev = publish_role(
+            &mut s,
+            &dev_hist,
+            None,
+            vec![PageId(0)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            10,
+        );
+
+        let mut anc_hist = PrefixHistory::new([9; 32]);
+        anc_hist.append(&vec![2u32; 64], &[]).unwrap();
+        let anc_role = if preserve_boundary_case {
+            RetentionRole::Endpoint
+        } else {
+            RetentionRole::Anchor
+        };
+        let anc = publish_role(
+            &mut s,
+            &anc_hist,
+            None,
+            vec![PageId(1)],
+            SnapshotId(1),
+            anc_role,
+            50,
+        );
+        if preserve_boundary_case {
+            s.cache.preserve_boundary(anc).unwrap();
+        }
+        let mut leaf_hist = anc_hist.clone();
+        leaf_hist.append(&vec![3u32; 64], &[]).unwrap();
+        let _leaf = publish_role(
+            &mut s,
+            &leaf_hist,
+            Some(anc),
+            vec![PageId(2)],
+            SnapshotId(2),
+            RetentionRole::Endpoint,
+            60,
+        );
+        assert_eq!(s.collect_unaliased_free_host_pages(4).len(), 0);
+
+        assert!(
+            s.begin_device_demotion_batch_excluding(1, None)
+                .unwrap()
+                .is_none(),
+            "non-role-preserving or preserve_boundary ancestor must not compact"
+        );
+        assert!(
+            s.cache().checkpoint(anc).is_ok(),
+            "protected boundary or Anchor->Endpoint ancestor must remain intact"
+        );
+    }
+
+    // Guards 3, 4, and 5: non-quiescent `last_write_fence() > completed`, pinned ancestor/child
+    // (`pins > 0`), and `excluded` chain all block compaction; clearing each guard allows it.
+    {
+        let mut s = scheduler(4, 6, 3);
+        s.set_device_pages(1);
+        s.share_snapshot_pages(&[3..4, 4..5, 5..6]).unwrap();
+
+        let mut dev_hist = PrefixHistory::new([9; 32]);
+        dev_hist.append(&vec![1u32; 64], &[]).unwrap();
+        let _dev = publish_role(
+            &mut s,
+            &dev_hist,
+            None,
+            vec![PageId(0)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            10,
+        );
+
+        let mut anc_hist = PrefixHistory::new([9; 32]);
+        anc_hist.append(&vec![2u32; 64], &[]).unwrap();
+        let anc = publish_role(
+            &mut s,
+            &anc_hist,
+            None,
+            vec![PageId(1)],
+            SnapshotId(1),
+            RetentionRole::Endpoint,
+            50,
+        );
+        let mut leaf_hist = anc_hist.clone();
+        leaf_hist.append(&vec![3u32; 64], &[]).unwrap();
+        let leaf = publish_role(
+            &mut s,
+            &leaf_hist,
+            Some(anc),
+            vec![PageId(2)],
+            SnapshotId(2),
+            RetentionRole::Endpoint,
+            60,
+        );
+
+        // Guard 3: non-quiescent last_write_fence > completed.
+        s.cache.mark_used(anc, Fence(5)).unwrap();
+        assert!(
+            s.begin_device_demotion_excluding(1, None).unwrap().is_none(),
+            "non-quiescent host-snapshot ancestor must not compact"
+        );
+        assert!(s.cache().checkpoint(anc).is_ok());
+        let update = s.cache.advance_completed(Fence(5)).unwrap();
+        s.apply_completion(update);
+        s.completed = Fence(5);
+
+        // Guard 4a: direct pin on ancestor.
+        s.cache.pin(anc).unwrap();
+        assert!(
+            s.begin_device_demotion_excluding(1, None).unwrap().is_none(),
+            "directly pinned ancestor must not compact"
+        );
+        s.cache.unpin(anc).unwrap();
+
+        // Guard 4b: pin on child (`anc.pins == 1`, `anc.direct_pins == 0`).
+        s.cache.pin(leaf).unwrap();
+        assert!(
+            s.begin_device_demotion_excluding(1, None).unwrap().is_none(),
+            "ancestor with pinned child must not compact"
+        );
+        s.cache.unpin(leaf).unwrap();
+
+        // Guard 5: excluded via `exclude_leaf = Some(leaf)`.
+        assert!(
+            s.begin_device_demotion_excluding(1, Some(leaf))
+                .unwrap()
+                .is_none(),
+            "ancestor in excluded prefix chain must not compact"
+        );
+        assert!(s.cache().checkpoint(anc).is_ok());
+
+        // Once all guards clear, compaction succeeds.
+        let plan = s
+            .begin_device_demotion_excluding(1, None)
+            .unwrap()
+            .expect("quiescent unpinned non-excluded ancestor should compact");
+        assert_eq!(plan.pairs, vec![(PageId(0), PageId(4))]);
+        assert!(s.cache().checkpoint(anc).is_err());
+        assert_eq!(s.commit_device_demotion(plan).unwrap(), 1);
+    }
+
+    // Guard 6: `ancestor == candidate` and `only_child == Some(candidate)` are never compacted.
+    {
+        // Chain: host `parent` (page 1, snap 0 -> 3..4) -> device `cand` (page 0, snap 1 -> 4..5)
+        // -> host `child` (page 2, snap 2 -> 5..6). Demoting `cand` must skip compacting both
+        // `cand` (`ancestor == candidate`) and `parent` (`only_child == Some(candidate)`).
+        let mut s = scheduler(4, 6, 3);
+        s.set_device_pages(1);
+        s.share_snapshot_pages(&[3..4, 4..5, 5..6]).unwrap();
+
+        let mut p_hist = PrefixHistory::new([9; 32]);
+        p_hist.append(&vec![1u32; 64], &[]).unwrap();
+        let parent = publish_role(
+            &mut s,
+            &p_hist,
+            None,
+            vec![PageId(1)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            20,
+        );
+        let mut c_hist = p_hist.clone();
+        c_hist.append(&vec![2u32; 64], &[]).unwrap();
+        let cand = publish_role(
+            &mut s,
+            &c_hist,
+            Some(parent),
+            vec![PageId(0)],
+            SnapshotId(1),
+            RetentionRole::Endpoint,
+            30,
+        );
+        let mut ch_hist = c_hist.clone();
+        ch_hist.append(&vec![3u32; 64], &[]).unwrap();
+        let _child = publish_role(
+            &mut s,
+            &ch_hist,
+            Some(cand),
+            vec![PageId(2)],
+            SnapshotId(2),
+            RetentionRole::Endpoint,
+            40,
+        );
+        assert_eq!(s.collect_unaliased_free_host_pages(4).len(), 0);
+
+        assert!(
+            s.begin_device_demotion_excluding(1, None).unwrap().is_none(),
+            "compaction must skip both candidate itself and candidate's direct parent"
+        );
+        assert!(s.cache().checkpoint(parent).is_ok());
+        assert!(s.cache().checkpoint(cand).is_ok());
+    }
+
+    // Guard 7: `had_device_pages` compaction moves device pages into `heir` and triggers batch
+    // re-ranking so `heir` (now holding device pages) can demote in the same batch.
+    {
+        // Device pages 0..2 (d0=0, dev_anc=1), host tail page 2 (heir=2),
+        // host alias pages 3..7 (snap 0 d0 -> 3..4, snap 1 dev_anc -> 4..6 (2 host pages!),
+        // snap 2 heir -> 6..7).
+        let mut s = scheduler(4, 7, 3);
+        s.set_device_pages(2);
+        s.share_snapshot_pages(&[3..4, 4..6, 6..7]).unwrap();
+
+        let mut d0_hist = PrefixHistory::new([9; 32]);
+        d0_hist.append(&vec![1u32; 64], &[]).unwrap();
+        let d0 = publish_role(
+            &mut s,
+            &d0_hist,
+            None,
+            vec![PageId(0)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            10,
+        );
+
+        let mut anc_hist = PrefixHistory::new([9; 32]);
+        anc_hist.append(&vec![2u32; 64], &[]).unwrap();
+        let dev_anc = publish_role(
+            &mut s,
+            &anc_hist,
+            None,
+            vec![PageId(1)],
+            SnapshotId(1),
+            RetentionRole::Endpoint,
+            20,
+        );
+        let mut heir_hist = anc_hist.clone();
+        heir_hist.append(&vec![3u32; 64], &[]).unwrap();
+        let heir = publish_role(
+            &mut s,
+            &heir_hist,
+            Some(dev_anc),
+            vec![PageId(2)],
+            SnapshotId(2),
+            RetentionRole::Endpoint,
+            30,
+        );
+        assert_eq!(s.collect_unaliased_free_host_pages(4).len(), 0);
+
+        // `d0` compacts `dev_anc` (freeing 2 host alias pages 4 and 5 and moving device page 1
+        // into `heir`). `had_device_pages` must force re-ranking so `heir` is discovered and
+        // demoted in the same batch using host page 5.
+        let batch = s
+            .begin_device_demotion_batch_excluding(2, None)
+            .unwrap()
+            .expect("d0 and newly device-holding heir should both demote in one batch");
+        assert_eq!(batch.plans.len(), 2);
+        assert_eq!(batch.plans[0].checkpoint, d0);
+        assert_eq!(batch.plans[1].checkpoint, heir);
+        assert_eq!(batch.pairs, vec![(PageId(0), PageId(4)), (PageId(1), PageId(5))]);
+        assert!(s.cache().checkpoint(dev_anc).is_err());
+        assert_eq!(s.commit_device_demotion_batch_lenient(batch).unwrap(), 2);
+    }
+
+    // Deferred alias recovery: an ancestor whose host snapshot alias is temporarily shared
+    // (`page_snapshot_refs == 2`) is stashed and reconsidered once a later compaction drops
+    // the shared reference to 1, freeing 2 host pages without destroying a cold host leaf.
+    {
+        // Device pages 0..2 (dev holds [0, 1]), host tail pages 2..7
+        // (h_cold=2, anc1=3, leaf1=4, anc2=5, leaf2=6), host alias pages 7..12:
+        // snap 0 (dev) -> 7..8, snap 1 (h_cold) -> 7..8, snap 2 (anc1, epoch 10) -> 8..9,
+        // snap 3 (leaf1) -> 10..11, snap 4 (anc2, epoch 20) -> 8..10, snap 5 (leaf2) -> 11..12.
+        // Initially refs[8]=2 (anc1+anc2) and refs[9]=1 (anc2). `anc1` pops first (epoch 10 < 20),
+        // sees refs[8]==2 (0 freeable), and is stashed in `deferred_compactions_aliased`. `anc2`
+        // compacts next, freeing page 9 and dropping refs[8] to 1, restoring `anc1` so `anc1`
+        // compacts immediately and frees page 8.
+        let mut s = scheduler(4, 12, 6);
+        s.set_device_pages(2);
+        s.share_snapshot_pages(&[7..8, 7..8, 8..9, 10..11, 8..10, 11..12])
+            .unwrap();
+
+        let mut dev_hist = PrefixHistory::new([9; 32]);
+        dev_hist.append(&vec![1u32; 128], &[]).unwrap();
+        let dev = publish_role(
+            &mut s,
+            &dev_hist,
+            None,
+            vec![PageId(0), PageId(1)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            50,
+        );
+
+        let mut cold_hist = PrefixHistory::new([9; 32]);
+        cold_hist.append(&vec![2u32; 64], &[]).unwrap();
+        let h_cold = publish_role(
+            &mut s,
+            &cold_hist,
+            None,
+            vec![PageId(2)],
+            SnapshotId(1),
+            RetentionRole::Endpoint,
+            5,
+        );
+
+        let mut a1_hist = PrefixHistory::new([9; 32]);
+        a1_hist.append(&vec![3u32; 64], &[]).unwrap();
+        let anc1 = publish_role(
+            &mut s,
+            &a1_hist,
+            None,
+            vec![PageId(3)],
+            SnapshotId(2),
+            RetentionRole::Endpoint,
+            10,
+        );
+        let mut l1_hist = a1_hist.clone();
+        l1_hist.append(&vec![4u32; 64], &[]).unwrap();
+        let _leaf1 = publish_role(
+            &mut s,
+            &l1_hist,
+            Some(anc1),
+            vec![PageId(4)],
+            SnapshotId(3),
+            RetentionRole::Endpoint,
+            60,
+        );
+
+        let mut a2_hist = PrefixHistory::new([9; 32]);
+        a2_hist.append(&vec![5u32; 64], &[]).unwrap();
+        let anc2 = publish_role(
+            &mut s,
+            &a2_hist,
+            None,
+            vec![PageId(5)],
+            SnapshotId(4),
+            RetentionRole::Endpoint,
+            20,
+        );
+        let mut l2_hist = a2_hist.clone();
+        l2_hist.append(&vec![6u32; 64], &[]).unwrap();
+        let _leaf2 = publish_role(
+            &mut s,
+            &l2_hist,
+            Some(anc2),
+            vec![PageId(6)],
+            SnapshotId(5),
+            RetentionRole::Endpoint,
+            70,
+        );
+        assert_eq!(s.collect_unaliased_free_host_pages(4).len(), 0);
+
+        let batch = s
+            .begin_device_demotion_batch_excluding(2, None)
+            .unwrap()
+            .expect("deferred anc1 should compact once anc2 drops shared alias ref");
+        assert_eq!(batch.plans.len(), 1);
+        assert_eq!(batch.plans[0].checkpoint, dev);
+        assert_eq!(batch.pairs, vec![(PageId(0), PageId(8)), (PageId(1), PageId(9))]);
+        assert!(s.cache().checkpoint(anc2).is_err());
+        assert!(
+            s.cache().checkpoint(anc1).is_err(),
+            "deferred aliased compaction anc1 should compact once anc2 drops refcount to 1"
+        );
+        assert!(
+            s.cache().checkpoint(h_cold).is_ok(),
+            "recovering deferred compaction must avoid destroying cold host leaf h_cold"
+        );
+        assert_eq!(s.commit_device_demotion_batch_lenient(batch).unwrap(), 2);
+    }
+}

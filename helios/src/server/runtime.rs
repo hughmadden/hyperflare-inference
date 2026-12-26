@@ -3974,10 +3974,11 @@ struct Worker<'a> {
     /// Highest fence observed completed by `complete_with_executor`.
     last_completed_fence: u64,
     /// Set when a proactive demotion attempt found no batch to start (every device checkpoint
-    /// pinned, in use, or excluded, or no unaliased free host page). Pins, completed fences,
-    /// free pages, and published checkpoints change only through worker-loop progress, admin
-    /// commands, or sleep transitions, which clear it; while it stays set, the spin-wait on
-    /// in-flight frames skips rescanning the prefix tree.
+    /// pinned, in use, or excluded, or no unaliased free host page and no strictly colder
+    /// host leaf to evict). Pins, completed fences, free pages, and published checkpoints
+    /// change only through worker-loop progress, admin commands, or sleep transitions, which
+    /// clear it; while it stays set, the spin-wait on in-flight frames skips rescanning the
+    /// prefix tree.
     proactive_demotion_exhausted: bool,
     /// Non-blocking cache-reset drain in progress, advanced each worker pass.
     pending_cache_reset: Option<PendingCacheReset>,

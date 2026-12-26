@@ -647,11 +647,18 @@ admission plan, the runtime performs demand-driven checkpoint page migration
 across local, threaded, and socket-coordinated ranks without mutating VRAM on
 failed admissions: unrelated idle checkpoints demote device pages to host RAM
 (propagating descendant recency and reuse protection upward so shared
-system-prompt roots demote last), and decode-bound prefix hits
+system-prompt roots demote last, first compacting lossless role-preserving
+host-snapshot ancestors on snapshot-aliased cores and then evicting a bounded
+batch of strictly colder quiescent host-tier leaf checkpoints when unaliased
+free host pages run short without displacing a candidate's own hottest
+descendant), and decode-bound prefix hits
 (`!prompt_logprobs && max_new_tokens >= 8`) promote host pages back into device
 VRAM and refresh the admission plan in place while reserving device pages for
 new prompt tail and Selene inbound pages; a background demotion also restores
-free device pages when fewer than 10 percent remain. Local, threaded, and
+free device pages when fewer than 10 percent remain. On shared read-only
+host-VMM topologies (`has_shared_host_kv()`), writable page-pressure eviction
+and snapshot quoting filter victims below `device_pages` on both
+snapshot-aliased and pure paged-KV cores. Local, threaded, and
 socket-coordinated multi-host ranks copy pages on a per-rank lowest-priority
 copy stream (`KvMigrationWorker`) that overlaps graph execution, gated by the
 shared `CopyEngineGate`

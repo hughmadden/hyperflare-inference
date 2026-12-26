@@ -73,6 +73,19 @@ impl PublishResult {
 /// eviction ordering (`f = 4` for reused entries, `1` for un-reused entries).
 const REUSE_PRIORITY_MULTIPLIER: u128 = 4;
 
+/// Subtree heat for a device-VRAM demotion candidate, separating subtree protection and
+/// access recency from `child_count > 0` / role tie-breakers so destructive host-tier
+/// eviction only displaces strictly colder host leaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DemotionHeat {
+    pub(crate) subtree_protected: bool,
+    pub(crate) subtree_accessed: u64,
+    pub(crate) self_protected: bool,
+}
+
+/// Ordering key for host-tier leaf eviction victims (coldest evicted first).
+pub(crate) type HostEvictionKey = (bool, u64, RetentionRole, CheckpointId);
+
 /// Cold-start prefill cost fallback (8,000 tokens/s = 125,000 ns/token) used
 /// when a checkpoint is published before prefill graphs have been measured.
 pub(crate) const FALLBACK_NS_PER_TOKEN: u64 = 125_000;
@@ -1299,13 +1312,49 @@ impl PrefixCheckpointCache {
         Ok(())
     }
 
+    /// Returns true when `ancestor` is `leaf` itself or any parent in `leaf`'s prefix chain.
+    pub(crate) fn has_ancestor(&self, leaf: CheckpointId, ancestor: CheckpointId) -> bool {
+        if leaf == ancestor {
+            return true;
+        }
+        let Some(ancestor_tokens) = self
+            .nodes
+            .get(&ancestor)
+            .map(|cp| cp.prefix.consumed_tokens)
+        else {
+            return false;
+        };
+        let mut cur = self.nodes.get(&leaf);
+        while let Some(node) = cur {
+            if node.id == ancestor {
+                return true;
+            }
+            if node.prefix.consumed_tokens <= ancestor_tokens {
+                return false;
+            }
+            cur = node.parent.and_then(|parent_id| self.nodes.get(&parent_id));
+        }
+        false
+    }
+
     /// Checkpoints that demotion must skip: `exclude_leaf` and its ancestor chain, or an empty
-    /// set (which does not allocate) when `exclude_leaf` is `None`.
-    fn demotion_excluded(&self, exclude_leaf: Option<CheckpointId>) -> HashSet<CheckpointId> {
-        exclude_leaf
-            .and_then(|leaf| self.chain(leaf).ok())
-            .map(|chain| chain.into_iter().collect())
-            .unwrap_or_default()
+    /// set (which does not allocate) when `exclude_leaf` is `None`. Fails closed if `exclude_leaf`
+    /// names an unknown checkpoint.
+    pub(crate) fn demotion_excluded_set(
+        &self,
+        exclude_leaf: Option<CheckpointId>,
+    ) -> Result<HashSet<CheckpointId>> {
+        self.demotion_excluded(exclude_leaf)
+    }
+
+    fn demotion_excluded(
+        &self,
+        exclude_leaf: Option<CheckpointId>,
+    ) -> Result<HashSet<CheckpointId>> {
+        match exclude_leaf {
+            None => Ok(HashSet::new()),
+            Some(leaf) => Ok(self.chain(leaf)?.into_iter().collect()),
+        }
     }
 
     /// Whether `node` is idle, unpinned, GPU-quiescent, outside `excluded`, and still holds a
@@ -1355,18 +1404,85 @@ impl PrefixCheckpointCache {
         (subtree_accessed, subtree_protected)
     }
 
-    fn demotion_key(
+    fn demotion_heat(
+        &self,
         node: &Checkpoint,
         subtree_accessed: &HashMap<CheckpointId, u64>,
         subtree_protected: &HashMap<CheckpointId, bool>,
+    ) -> DemotionHeat {
+        DemotionHeat {
+            subtree_protected: subtree_protected.get(&node.id).copied().unwrap_or(false),
+            subtree_accessed: subtree_accessed
+                .get(&node.id)
+                .copied()
+                .unwrap_or(node.accessed),
+            self_protected: self.is_protected(node),
+        }
+    }
+
+    /// Recomputes `DemotionHeat` for a single checkpoint `id` after cache mutations (such as
+    /// compacting a hotter single-child descendant under `id`).
+    pub(crate) fn demotion_heat_for(&self, id: CheckpointId) -> Option<DemotionHeat> {
+        let node = self.nodes.get(&id)?;
+        if node.child_count == 0 {
+            let self_protected = self.is_protected(node);
+            return Some(DemotionHeat {
+                subtree_protected: self_protected,
+                subtree_accessed: node.accessed,
+                self_protected,
+            });
+        }
+        let (subtree_accessed, subtree_protected) = self.demotion_subtree_state();
+        Some(self.demotion_heat(node, &subtree_accessed, &subtree_protected))
+    }
+
+    fn demotion_key(
+        node: &Checkpoint,
+        heat: DemotionHeat,
     ) -> (bool, u64, bool, RetentionRole, CheckpointId) {
         (
-            subtree_protected.get(&node.id).copied().unwrap_or(false),
-            subtree_accessed.get(&node.id).copied().unwrap_or(node.accessed),
+            heat.subtree_protected,
+            heat.subtree_accessed,
             node.child_count > 0,
             node.role,
             node.id,
         )
+    }
+
+    pub(crate) fn host_eviction_key(&self, node: &Checkpoint) -> HostEvictionKey {
+        debug_assert_eq!(node.child_count, 0);
+        (self.is_protected(node), node.accessed, node.role, node.id)
+    }
+
+    /// Returns all idle, unpinned, GPU-quiescent checkpoints that still hold at least one
+    /// device-VRAM page (`page_id < device_pages`) together with their subtree heat, excluding
+    /// `excluded`, ordered from lowest to highest demotion priority.
+    pub(crate) fn demotable_device_checkpoints_with_heat_excluding(
+        &self,
+        device_pages: u32,
+        excluded: &HashSet<CheckpointId>,
+    ) -> Vec<(CheckpointId, DemotionHeat)> {
+        let eligible: Vec<&Checkpoint> = self
+            .nodes
+            .values()
+            .filter(|node| self.demotion_eligible(node, device_pages, excluded))
+            .collect();
+        if eligible.is_empty() {
+            return Vec::new();
+        }
+        let (subtree_accessed, subtree_protected) = self.demotion_subtree_state();
+        let mut candidates: Vec<_> = eligible
+            .into_iter()
+            .map(|node| {
+                let heat = self.demotion_heat(node, &subtree_accessed, &subtree_protected);
+                (Self::demotion_key(node, heat), node.id, heat)
+            })
+            .collect();
+        candidates.sort_unstable_by_key(|&(key, _, _)| key);
+        candidates
+            .into_iter()
+            .map(|(_, id, heat)| (id, heat))
+            .collect()
     }
 
     /// Returns all idle, unpinned, GPU-quiescent checkpoints that still hold at least one
@@ -1381,45 +1497,31 @@ impl PrefixCheckpointCache {
     ///
     /// Without an eligible checkpoint it returns before building the subtree state, so a
     /// caller polling under device pressure with every device checkpoint pinned or in use
-    /// allocates nothing.
-    pub fn demotable_device_checkpoints_excluding(
+    /// allocates nothing. Fails closed to an empty list if `exclude_leaf` is unknown.
+    #[cfg(test)]
+    pub(crate) fn demotable_device_checkpoints_excluding(
         &self,
         device_pages: u32,
         exclude_leaf: Option<CheckpointId>,
     ) -> Vec<CheckpointId> {
-        let excluded = self.demotion_excluded(exclude_leaf);
-        let eligible: Vec<&Checkpoint> = self
-            .nodes
-            .values()
-            .filter(|node| self.demotion_eligible(node, device_pages, &excluded))
-            .collect();
-        if eligible.is_empty() {
+        let Ok(excluded) = self.demotion_excluded(exclude_leaf) else {
             return Vec::new();
-        }
-        let (subtree_accessed, subtree_protected) = self.demotion_subtree_state();
-        let mut candidates: Vec<_> = eligible
+        };
+        self.demotable_device_checkpoints_with_heat_excluding(device_pages, &excluded)
             .into_iter()
-            .map(|node| {
-                (
-                    Self::demotion_key(node, &subtree_accessed, &subtree_protected),
-                    node.id,
-                )
-            })
-            .collect();
-        candidates.sort_unstable_by_key(|&(key, _)| key);
-        candidates.into_iter().map(|(_, id)| id).collect()
+            .map(|(id, _)| id)
+            .collect()
     }
 
     /// Selects the lowest-priority idle, unpinned, GPU-quiescent checkpoint that still holds at
-    /// least one device-VRAM page (`page_id < device_pages`), excluding `exclude_leaf` and its
-    /// ancestor chain when specified.
-    pub fn demotable_device_checkpoint_excluding(
+    /// least one device-VRAM page (`page_id < device_pages`) together with its subtree heat,
+    /// excluding `excluded`.
+    pub(crate) fn demotable_device_checkpoint_with_heat_excluding(
         &self,
         device_pages: u32,
-        exclude_leaf: Option<CheckpointId>,
-    ) -> Option<CheckpointId> {
-        let excluded = self.demotion_excluded(exclude_leaf);
-        let eligible = |node: &&Checkpoint| self.demotion_eligible(node, device_pages, &excluded);
+        excluded: &HashSet<CheckpointId>,
+    ) -> Option<(CheckpointId, DemotionHeat)> {
+        let eligible = |node: &&Checkpoint| self.demotion_eligible(node, device_pages, excluded);
         if !self.nodes.values().any(|node| eligible(&node)) {
             return None;
         }
@@ -1427,8 +1529,184 @@ impl PrefixCheckpointCache {
         self.nodes
             .values()
             .filter(eligible)
-            .min_by_key(|node| Self::demotion_key(node, &subtree_accessed, &subtree_protected))
-            .map(|node| node.id)
+            .map(|node| {
+                let heat = self.demotion_heat(node, &subtree_accessed, &subtree_protected);
+                (node.id, heat, Self::demotion_key(node, heat))
+            })
+            .min_by_key(|&(_, _, key)| key)
+            .map(|(id, heat, _)| (id, heat))
+    }
+
+    /// Selects the lowest-priority idle, unpinned, GPU-quiescent checkpoint that still holds at
+    /// least one device-VRAM page (`page_id < device_pages`), excluding `exclude_leaf` and its
+    /// ancestor chain when specified. Fails closed to `None` if `exclude_leaf` is unknown.
+    #[cfg(test)]
+    pub(crate) fn demotable_device_checkpoint_excluding(
+        &self,
+        device_pages: u32,
+        exclude_leaf: Option<CheckpointId>,
+    ) -> Option<CheckpointId> {
+        let Ok(excluded) = self.demotion_excluded(exclude_leaf) else {
+            return None;
+        };
+        self.demotable_device_checkpoint_with_heat_excluding(device_pages, &excluded)
+            .map(|(id, _)| id)
+    }
+
+    /// Whether `node` is strictly colder than `candidate` (with `candidate_heat`) for destructive
+    /// host-tier eviction during demotion.
+    ///
+    /// Comparing strictly on `(is_protected, accessed)` excludes `child_count > 0`, role, and ID
+    /// tie-breakers so an interior device checkpoint cannot displace an equally-hot host `Anchor`
+    /// or its own hottest descendant. For descendants of `candidate`, `node.accessed` must also
+    /// be strictly older than `candidate_heat.subtree_accessed` (and a non-protected ancestor
+    /// cannot borrow a descendant's protection to evict a protected descendant), preventing a
+    /// reused parent in VRAM from cannibalizing its own latest turn in host VMM.
+    pub(crate) fn is_strictly_colder_host_victim(
+        &self,
+        node: &Checkpoint,
+        candidate: CheckpointId,
+        candidate_heat: DemotionHeat,
+    ) -> bool {
+        let node_protected = self.is_protected(node);
+        if (node_protected, node.accessed)
+            >= (
+                candidate_heat.subtree_protected,
+                candidate_heat.subtree_accessed,
+            )
+        {
+            return false;
+        }
+        if self.has_ancestor(node.id, candidate) {
+            return node.accessed < candidate_heat.subtree_accessed
+                && (!node_protected || candidate_heat.self_protected);
+        }
+        true
+    }
+
+    /// Whether `node` is a ready, unpinned, GPU-quiescent host-tier leaf outside `excluded`
+    /// that can be considered for destructive host-tier eviction during demotion.
+    pub(crate) fn is_evictable_host_leaf(
+        &self,
+        node: &Checkpoint,
+        device_pages: u32,
+        excluded: &HashSet<CheckpointId>,
+    ) -> bool {
+        node.ready
+            && node.pins == 0
+            && node.child_count == 0
+            && node.last_use.max(node.ready_after) <= self.completed
+            && !excluded.contains(&node.id)
+            && node.tail_pages.iter().all(|p| p.0 >= device_pages)
+    }
+
+    pub(crate) fn compact_ancestor_key(&self, node: &Checkpoint) -> HostEvictionKey {
+        debug_assert_eq!(node.child_count, 1);
+        (self.is_protected(node), node.accessed, node.role, node.id)
+    }
+
+    /// Whether `node` is a ready, unpinned, GPU-quiescent, role-preserving single-child ancestor
+    /// outside `excluded` whose compaction preserves all KV pages while retiring its snapshot.
+    pub(crate) fn is_compactable_host_snapshot_ancestor(
+        &self,
+        node: &Checkpoint,
+        excluded: &HashSet<CheckpointId>,
+    ) -> bool {
+        node.ready
+            && node.pins == 0
+            && node.child_count == 1
+            && node.last_write_fence() <= self.completed
+            && !excluded.contains(&node.id)
+            && self.is_role_preserving(node)
+    }
+
+    /// Whether `node`'s snapshot aliases at least one host VMM page (`page_id >= device_pages`).
+    pub(crate) fn snapshot_has_host_pages(
+        node: &Checkpoint,
+        device_pages: u32,
+        snapshot_pages: &[std::ops::Range<u32>],
+    ) -> bool {
+        snapshot_pages
+            .get(node.snapshot.0 as usize)
+            .is_some_and(|range| range.start.max(device_pages) < range.end)
+    }
+
+    /// Whether immediately retiring `node`'s snapshot drops at least one host VMM page
+    /// (`page_id >= device_pages`) from `page_snapshot_refs == 1` to `0`.
+    pub(crate) fn snapshot_frees_unaliased_host_page(
+        node: &Checkpoint,
+        device_pages: u32,
+        page_snapshot_refs: &[u32],
+        snapshot_pages: &[std::ops::Range<u32>],
+    ) -> bool {
+        snapshot_pages
+            .get(node.snapshot.0 as usize)
+            .is_some_and(|range| {
+                let start = range.start.max(device_pages);
+                start < range.end && (start..range.end).any(|p| page_snapshot_refs[p as usize] == 1)
+            })
+    }
+
+    /// Whether immediately retiring host-tier leaf `node` frees at least one unaliased host VMM
+    /// page (`page_id >= device_pages`).
+    pub(crate) fn host_leaf_frees_unaliased_page(
+        node: &Checkpoint,
+        device_pages: u32,
+        page_snapshot_refs: &[u32],
+        snapshot_pages: &[std::ops::Range<u32>],
+    ) -> bool {
+        let frees_tail = node
+            .tail_pages
+            .iter()
+            .any(|p| page_snapshot_refs[p.0 as usize] == 0);
+        frees_tail
+            || Self::snapshot_frees_unaliased_host_page(
+                node,
+                device_pages,
+                page_snapshot_refs,
+                snapshot_pages,
+            )
+    }
+
+    /// Collects all ready, unpinned, GPU-quiescent, role-preserving single-child ancestors
+    /// outside `excluded` whose snapshot overlaps host VMM pages, ordered coldest first by
+    /// `(is_protected, accessed, role, id)` so demotion can free host-aliased snapshot pages
+    /// without losing KV history.
+    pub(crate) fn compactable_host_snapshot_ancestors(
+        &self,
+        device_pages: u32,
+        snapshot_pages: &[std::ops::Range<u32>],
+        excluded: &HashSet<CheckpointId>,
+    ) -> Vec<(HostEvictionKey, CheckpointId)> {
+        self.nodes
+            .values()
+            .filter(|node| {
+                self.is_compactable_host_snapshot_ancestor(node, excluded)
+                    && Self::snapshot_has_host_pages(node, device_pages, snapshot_pages)
+            })
+            .map(|node| (self.compact_ancestor_key(node), node.id))
+            .collect()
+    }
+
+    /// Collects ready, unpinned, GPU-quiescent host-tier leaf checkpoints outside `excluded` in a
+    /// single pass, keyed by `(is_protected, accessed, role, id)` for min-heap eviction order.
+    /// When `colder_than` is provided, retains only leaves strictly colder than that candidate.
+    pub(crate) fn host_leaf_eviction_candidates(
+        &self,
+        device_pages: u32,
+        colder_than: Option<(CheckpointId, DemotionHeat)>,
+        excluded: &HashSet<CheckpointId>,
+    ) -> Vec<(HostEvictionKey, CheckpointId)> {
+        self.nodes
+            .values()
+            .filter(|node| {
+                self.is_evictable_host_leaf(node, device_pages, excluded)
+                    && colder_than.is_none_or(|(candidate, heat)| {
+                        self.is_strictly_colder_host_victim(node, candidate, heat)
+                    })
+            })
+            .map(|node| (self.host_eviction_key(node), node.id))
+            .collect()
     }
 
     /// Returns every idle, unpinned, GPU-quiescent checkpoint in `leaf`'s chain (including
@@ -1725,12 +2003,16 @@ impl PrefixCheckpointCache {
         Ok(self.retire_leaf(id))
     }
 
+    fn is_eviction_candidate(node: &Checkpoint) -> bool {
+        node.ready
+            && ((node.pins == 0 && node.child_count == 0)
+                || (node.direct_pins == 0 && node.child_count == 1))
+    }
+
     fn eviction_candidates(&self) -> impl Iterator<Item = &Checkpoint> {
-        self.nodes.values().filter(|node| {
-            node.ready
-                && ((node.pins == 0 && node.child_count == 0)
-                    || (node.direct_pins == 0 && node.child_count == 1))
-        })
+        self.nodes
+            .values()
+            .filter(|node| Self::is_eviction_candidate(node))
     }
 
     fn age_discounted_protected_cost_ns(&self, node: &Checkpoint, rank: RetentionRank) -> u64 {
@@ -1872,10 +2154,14 @@ impl PrefixCheckpointCache {
         id: CheckpointId,
         freeable_snapshot_pages: Option<usize>,
     ) -> Result<RetiredResources> {
-        if !self.eviction_candidates().any(|node| node.id == id) {
+        let Some(node) = self.nodes.get(&id) else {
+            return Err("checkpoint is pinned or required by cache branches".into());
+        };
+        if !Self::is_eviction_candidate(node) {
             return Err("checkpoint is pinned or required by cache branches".into());
         }
-        Ok(if self.nodes[&id].child_count == 0 {
+        let is_leaf = node.child_count == 0;
+        Ok(if is_leaf {
             self.retire_leaf_with_only_child(id, None, freeable_snapshot_pages)
         } else {
             self.compact_ancestor_with_freeable_snapshot_pages(id, freeable_snapshot_pages)
@@ -1887,17 +2173,34 @@ impl PrefixCheckpointCache {
     /// page-releasing victims first when KV pages are required). Only
     /// advance_completed permits reuse of the returned storage.
     pub fn evict(&mut self, target: EvictionTarget) -> EvictionReport {
+        self.evict_within_page_limit(target, self.page_capacity)
+    }
+
+    /// Like [`Self::evict`], but treats only tail pages below `writable_page_limit` as
+    /// releasable under page pressure so shared read-only host-VMM checkpoints are not
+    /// evicted ahead of checkpoints that release writable device VRAM.
+    ///
+    /// Snapshot-aliased page-pressure paths route through `evict_for_pressure_cached`, which
+    /// additionally clamps `snapshot_pages` alias spans to `< writable_page_limit`.
+    pub(crate) fn evict_within_page_limit(
+        &mut self,
+        target: EvictionTarget,
+        writable_page_limit: u32,
+    ) -> EvictionReport {
         let mut report = EvictionReport::default();
-        while report.pages_scheduled < target.pages || report.snapshots_scheduled < target.snapshots
+        let mut writable_pages_scheduled = 0usize;
+        while writable_pages_scheduled < target.pages
+            || report.snapshots_scheduled < target.snapshots
         {
-            let need_pages = report.pages_scheduled < target.pages;
+            let need_pages = writable_pages_scheduled < target.pages;
             let id = if need_pages {
                 self.eviction_candidate_with_priority(
                     None,
                     false,
                     None,
                     |node, role_preserving, spends_protected_budget| {
-                        let can_free_page = (node.child_count == 0 && !node.tail_pages.is_empty())
+                        let can_free_page = (node.child_count == 0
+                            && node.tail_pages.iter().any(|p| p.0 < writable_page_limit))
                             || node.snapshot_backing_pages > 0;
                         (
                             !can_free_page,
@@ -1914,6 +2217,11 @@ impl PrefixCheckpointCache {
                 break;
             };
             let retired = self.evict_checkpoint(id).unwrap();
+            writable_pages_scheduled += retired
+                .pages
+                .iter()
+                .filter(|p| p.0 < writable_page_limit)
+                .count();
             report.pages_scheduled += retired.pages.len();
             report.snapshots_scheduled += 1;
             report.retired.push(retired);
@@ -2194,15 +2502,17 @@ impl PrefixCheckpointCache {
         }
         self.completed = completed;
         let mut update = CompletionUpdate::default();
-        for node in self.nodes.values_mut() {
-            if !node.ready && node.ready_after <= completed {
-                node.ready = true;
-                self.ready_tail_pages += node.tail_pages.len();
-                update.published.push(node.id);
+        if self.unready_checkpoints > 0 {
+            for node in self.nodes.values_mut() {
+                if !node.ready && node.ready_after <= completed {
+                    node.ready = true;
+                    self.ready_tail_pages += node.tail_pages.len();
+                    update.published.push(node.id);
+                }
             }
+            self.unready_checkpoints -= update.published.len();
+            self.ready_checkpoints += update.published.len();
         }
-        self.unready_checkpoints -= update.published.len();
-        self.ready_checkpoints += update.published.len();
         self.retirement.retain(|record| {
             if record.retire_after > completed {
                 return true;
