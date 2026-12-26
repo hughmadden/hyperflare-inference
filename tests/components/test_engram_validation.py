@@ -254,7 +254,7 @@ def test_cuda_compact_engram_lookup_and_sampling_grammar_split():
     grammar_enabled = torch.tensor([1, 1, 0, 0], dtype=torch.int32, device=device)
     sampling._scores[(2, 1)](
         logits, scores, slots, epochs, live, generation, status, counts, params,
-        grammar, grammar_enabled, V=V, WORDS=WORDS, BLOCK=128, SLOTS=4,
+        grammar, grammar_enabled, V=V, VALID=V, WORDS=WORDS, BLOCK=128, SLOTS=4,
     )
     torch.cuda.synchronize(device)
     torch.testing.assert_close(scores[0, 0], logits[0, 0])

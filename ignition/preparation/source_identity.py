@@ -190,7 +190,12 @@ def _source_identity(
 
     source_root, flashinfer_package = source_root.resolve(), flashinfer_package.resolve()
     data = flashinfer_package / "data"
-    native = {name: (data / name).resolve() for name in ("include", "csrc")}
+    native_root = (
+        data
+        if (data / "include").is_dir() and (data / "csrc").is_dir()
+        else flashinfer_package.parent
+    )
+    native = {name: (native_root / name).resolve() for name in ("include", "csrc")}
     for name, source in native.items():
         if not source.is_dir():
             raise RuntimeError(f"FlashInfer native source directory is unavailable: {data / name}; "

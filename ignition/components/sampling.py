@@ -304,9 +304,18 @@ def _compile(kernel, args, grid):
     return prepare_triton(kernel, args, grid, num_warps=4, enable_fp_fusion=False)
 
 
+def _resolve_valid_vocabulary(valid_vocabulary: int | None, vocab_size: int) -> int:
+    """Resolve and validate the valid prefix width of a padded vocabulary."""
+    if valid_vocabulary is None:
+        return vocab_size
+    if type(valid_vocabulary) is not int or not 1 <= valid_vocabulary <= vocab_size:
+        raise ValueError(f"valid_vocabulary must be an integer in [1, {vocab_size}]")
+    return valid_vocabulary
+
+
 @triton.jit
 def _scores(Logits, Scores, Slots, Epochs, Live, Generation, Status, Counts, Params, Grammar, GrammarEnabled,
-            V: tl.constexpr, WORDS: tl.constexpr, BLOCK: tl.constexpr, SLOTS: tl.constexpr = 4):
+            V: tl.constexpr, VALID: tl.constexpr, WORDS: tl.constexpr, BLOCK: tl.constexpr, SLOTS: tl.constexpr = 4):
     row, block = tl.program_id(0), tl.program_id(1)
     token = block * BLOCK + tl.arange(0, BLOCK)
     slot = tl.load(Slots + row)
@@ -331,6 +340,8 @@ def _scores(Logits, Scores, Slots, Epochs, Live, Generation, Status, Counts, Par
         bits = tl.load(Grammar + slot * WORDS + token // 32, valid & (token < V), other=0).to(tl.uint32)
         allowed = (bits >> (token % 32)) & 1 != 0
     x = x / tl.where(valid & (temperature > 0.), temperature, 1.)
+    if VALID < V:
+        valid = valid & (token < VALID)
     tl.store(Scores + row * V + token, tl.where(valid & allowed, x, -float("inf")), token < V)
 
 
@@ -338,7 +349,7 @@ def _scores(Logits, Scores, Slots, Epochs, Live, Generation, Status, Counts, Par
 def _scores_row_masks(
     Logits, Scores, Slots, Epochs, Live, Generation, Status, Counts, Params,
     GrammarMask, GrammarEnabled, RowMaskIndex, CompactMasks,
-    V: tl.constexpr, GRAMMAR_WORDS: tl.constexpr, WORDS: tl.constexpr, MAX_MASK_ROWS: tl.constexpr,
+    V: tl.constexpr, VALID: tl.constexpr, GRAMMAR_WORDS: tl.constexpr, WORDS: tl.constexpr, MAX_MASK_ROWS: tl.constexpr,
     BLOCK: tl.constexpr, SLOTS: tl.constexpr = 4,
 ):
     row, block = tl.program_id(0), tl.program_id(1)
@@ -368,6 +379,8 @@ def _scores_row_masks(
         bits = tl.load(GrammarMask + slot * GRAMMAR_WORDS + (token // 32), valid & (token < V), other=0).to(tl.uint32)
         allowed = ((bits >> (token % 32)) & 1) != 0
     x = x / tl.where(valid & (temperature > 0.), temperature, 1.)
+    if VALID < V:
+        valid = valid & (token < VALID)
     tl.store(Scores + row * V + token, tl.where(valid & allowed, x, -float("inf")), token < V)
 
 
@@ -611,6 +624,9 @@ class PreparedSampling:
     the logical counter advances once. FlashInfer's temporary outputs remain
     inside the captured graph. ``scratch_tensors``
     enumerates mutable storage retained through graph replay.
+    ``valid_vocabulary`` limits sampling to padded vocabulary columns below
+    that width by masking columns at or above it to ``-inf`` inside the score
+    kernel before every filter, fallback, and sampling path.
     """
 
     @staticmethod
@@ -624,9 +640,10 @@ class PreparedSampling:
 
     def __init__(self, logits, state: DeviceRequestState, row_slot_ids, row_generations, live_rows,
                  completion: CompletionOutputs, frame_index, submission_sequence, *, sample_enabled: torch.Tensor | None = None,
-                 workspace=None, grammar_delivery=None):
-        records = completion.records
+                 workspace=None, grammar_delivery=None, valid_vocabulary: int | None = None):
         rows, vocab = logits.shape
+        valid_vocab = _resolve_valid_vocabulary(valid_vocabulary, vocab)
+        records = completion.records
         if not 1 <= rows <= state.capacity or vocab != state.vocab_size or logits.dtype not in (torch.float32, torch.bfloat16):
             raise ValueError("sampling logits require rows within request capacity and the state vocabulary in FP32 or BF16")
         device = logits.device
@@ -639,6 +656,7 @@ class PreparedSampling:
             _check_tensor(tensor, shape, dtype, device, name)
         self.state, self.logits, self.slots = state, logits, row_slot_ids
         self.generations, self.live_rows = row_generations, live_rows
+        self.valid_vocabulary = valid_vocab
         if grammar_delivery is False:
             grammar_delivery = None
         elif grammar_delivery is None:
@@ -666,7 +684,7 @@ class PreparedSampling:
             self._score_kernel = _scores_row_masks
             self._score_args = (logits, self.scores, row_slot_ids, row_generations, live_rows, state.generation,
                 state.status, state.histogram, state.parameters, state.grammar_mask, state.grammar_enabled,
-                grammar_delivery.row_mask_index, grammar_delivery.masks, vocab,
+                grammar_delivery.row_mask_index, grammar_delivery.masks, vocab, valid_vocab,
                 state.grammar_mask.shape[1], grammar_delivery.mask_words,
                 grammar_delivery.max_packed_rows, 1024, state.capacity)
             commit_cap = grammar_delivery.commit_token_capacity
@@ -679,7 +697,7 @@ class PreparedSampling:
             self._score_kernel = _scores
             self._score_args = (logits, self.scores, row_slot_ids, row_generations, live_rows, state.generation,
                 state.status, state.histogram, state.parameters, state.grammar_mask, state.grammar_enabled,
-                vocab, state.grammar_mask.shape[1], 1024, state.capacity)
+                vocab, valid_vocab, state.grammar_mask.shape[1], 1024, state.capacity)
             self._grammar_commit_args = None
         from flashinfer import sampling
         self._flashinfer = sampling
@@ -715,7 +733,7 @@ class PreparedSampling:
 
     def prepare(self) -> None:
         """Compile and warm all operators before CUDA graph capture."""
-        self.logprobs = PreparedLogprobs(*self._logprob_args)
+        self.logprobs = PreparedLogprobs(*self._logprob_args, valid_vocabulary=self.valid_vocabulary)
         self.logprobs.prepare()
         self._scores = _compile(self._score_kernel, self._score_args, self._grid)
         if self._grammar_commit_args is not None:

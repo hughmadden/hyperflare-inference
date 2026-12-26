@@ -126,12 +126,17 @@ alternatives (`flare.max_top_logprobs`; requesting more returns HTTP 400).
   collision unless `return_tokens_as_token_ids: true`. Cores without explicit-ID
   inputs reject nonempty selections with HTTP 400. `/v1/messages` rejects all
   logprob fields (HTTP 400).
-- **Chat token observation (`return_token_ids`, `return_token_timestamps`).**
+- **Token observation (`return_token_ids`, `return_token_timestamps`).**
+  Supported on Chat and single-prompt `n=1` Completions (text or token-ID
+  prompts); Messages, Responses, and multi-prompt or `n>1` Completions reject
+  these extensions.
   Flags accept boolean or null (`null == false`). `return_token_ids: true` adds
-  top-level `prompt_token_ids` and per-choice `choices[i].token_ids` in JSON,
-  and in SSE emits `prompt_token_ids` on the first chunk plus one metadata-only
-  chunk (`delta: {}`, `choices[0].index: i`, `choices[0].token_ids: [id]`) per
-  generated token (including EOS and stop-omitted tokens).
+  top-level `prompt_token_ids` and per-choice `choices[i].token_ids` in JSON
+  (raw token IDs include terminating EOS and stop-omitted tokens). Chat SSE
+  emits `prompt_token_ids` on the first chunk plus one metadata-only chunk
+  (`delta: {}`, `choices[0].index: i`, `choices[0].token_ids: [id]`) per
+  generated token; Completions SSE emits `prompt_token_ids` and the complete
+  `choices[0].token_ids` list on its final choice chunk.
   `return_token_timestamps: true` (requires `return_token_ids: true`) adds
   per-choice `choices[i].token_timestamps_ns` (monotonic nanoseconds since
   native startup, recorded immediately after `scheduler.complete` before

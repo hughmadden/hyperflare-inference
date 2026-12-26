@@ -57,14 +57,14 @@ def _position(Records, Frame, Requested, Slots, Epochs, Live, row, col,
 
 @triton.jit(do_not_specialize=["width"])
 def _statistics(Logits, Records, Frame, Requested, Slots, Epochs, Live, Stats,
-                V: tl.constexpr, width, TILES: tl.constexpr,
+                V: tl.constexpr, VALID_V: tl.constexpr, width, TILES: tl.constexpr,
                 SLOTS: tl.constexpr, FIELDS: tl.constexpr, BLOCK: tl.constexpr):
     row, col, tile = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     _, _, valid = _position(Records, Frame, Requested, Slots, Epochs, Live, row, col, SLOTS, FIELDS)
     if valid:
         pos = row.to(tl.int64) * width + col
         ids = tile * BLOCK + tl.arange(0, BLOCK)
-        x = tl.load(Logits + pos * V + ids, ids < V, other=-float("inf")).to(tl.float32)
+        x = tl.load(Logits + pos * V + ids, ids < VALID_V, other=-float("inf")).to(tl.float32)
         maximum = tl.max(x, 0)
         mass = tl.sum(tl.exp(x - tl.where(maximum == -float("inf"), 0., maximum)), 0)
         index = pos * TILES + tile
@@ -91,7 +91,7 @@ def _normalization(Records, Frame, Requested, Slots, Epochs, Live, Stats, Lse,
 
 @triton.jit(do_not_specialize=["width"])
 def _candidates(Logits, Records, Frame, Requested, Slots, Epochs, Live, Lse, Keys,
-                V: tl.constexpr, width, TILES: tl.constexpr,
+                V: tl.constexpr, VALID_V: tl.constexpr, width, TILES: tl.constexpr,
                 SLOTS: tl.constexpr, FIELDS: tl.constexpr, BLOCK: tl.constexpr,
                 CANDIDATES: tl.constexpr):
     row, col, tile = tl.program_id(0), tl.program_id(1), tl.program_id(2)
@@ -99,10 +99,10 @@ def _candidates(Logits, Records, Frame, Requested, Slots, Epochs, Live, Lse, Key
     if valid:
         pos = row.to(tl.int64) * width + col
         ids = tile * BLOCK + tl.arange(0, BLOCK)
-        x = tl.load(Logits + pos * V + ids, ids < V, other=-float("inf")).to(tl.float32)
+        x = tl.load(Logits + pos * V + ids, ids < VALID_V, other=-float("inf")).to(tl.float32)
         x -= tl.load(Lse + pos)
         # Rank the reported FP32 values, including ties introduced by subtraction.
-        keys = tl.sort(tl.where(ids < V, _sort_key(x, ids), 0), descending=True)
+        keys = tl.sort(tl.where(ids < VALID_V, _sort_key(x, ids), 0), descending=True)
         index = pos * TILES + tile
         k = tl.arange(0, BLOCK)
         tl.store(Keys + index * CANDIDATES + k, keys, k < CANDIDATES)
@@ -110,7 +110,7 @@ def _candidates(Logits, Records, Frame, Requested, Slots, Epochs, Live, Lse, Key
 
 @triton.jit(do_not_specialize=["width"])
 def _finish(Logits, Records, Frame, Requested, Slots, Epochs, Live, Lse, Keys, Output, TokenIds, Counts,
-            V: tl.constexpr, width, TILES: tl.constexpr,
+            V: tl.constexpr, VALID_V: tl.constexpr, width, TILES: tl.constexpr,
             SLOTS: tl.constexpr, FIELDS: tl.constexpr, BLOCK: tl.constexpr,
             CANDIDATES: tl.constexpr, TOP: tl.constexpr, IDS: tl.constexpr,
             OUTPUT_TOKENS: tl.constexpr, OUTPUT_FIELDS: tl.constexpr, PAIR_FIELDS: tl.constexpr):
@@ -119,7 +119,7 @@ def _finish(Logits, Records, Frame, Requested, Slots, Epochs, Live, Lse, Keys, O
     if valid:
         pos = row.to(tl.int64) * width + col
         out = Output + ((tl.load(Frame) * SLOTS + slot) * OUTPUT_TOKENS + col) * OUTPUT_FIELDS
-        chosen = tl.load(Logits + pos * V + token).to(tl.float32) - tl.load(Lse + pos)
+        chosen = tl.load(Logits + pos * V + token, (token >= 0) & (token < VALID_V), other=float("nan")).to(tl.float32) - tl.load(Lse + pos)
         tl.store(out, token.to(tl.int32))
         tl.store(out + 1, chosen.to(tl.int32, bitcast=True))
         count = tl.load(Counts + slot)
@@ -127,7 +127,7 @@ def _finish(Logits, Records, Frame, Requested, Slots, Epochs, Live, Lse, Keys, O
             selected = tl.arange(0, IDS)
             requested_ids = tl.load(TokenIds + slot * IDS + selected, selected < count, other=-1)
             requested_values = tl.load(Logits + pos * V + requested_ids,
-                             (selected < count) & (requested_ids >= 0) & (requested_ids < V), other=float("nan")).to(tl.float32)
+                             (selected < count) & (requested_ids >= 0) & (requested_ids < VALID_V), other=float("nan")).to(tl.float32)
             requested_values -= tl.load(Lse + pos)
             tl.store(out + (1 + selected) * PAIR_FIELDS, requested_ids, selected < count)
             tl.store(out + (1 + selected) * PAIR_FIELDS + 1, requested_values.to(tl.int32, bitcast=True), selected < count)
@@ -150,18 +150,22 @@ def _finish(Logits, Records, Frame, Requested, Slots, Epochs, Live, Lse, Keys, O
 
 
 class PreparedLogprobs:
-    def __init__(self, logits, completion, slots, epochs, live, frame):
+    def __init__(self, logits, completion, slots, epochs, live, frame, *, valid_vocabulary: int | None = None):
         validate_completion_buffers(completion.buffers(), completion.records.shape[1])
         if logits.ndim == 2:
             logits = logits[:, None, :]
         batch, width, vocab = logits.shape
+        valid_vocab = vocab if valid_vocabulary is None else valid_vocabulary
+        if type(valid_vocab) is not int or not 1 <= valid_vocab <= vocab:
+            raise ValueError(f"valid_vocabulary must be an integer in [1, {vocab}], got {valid_vocabulary!r}")
         if not logits.is_contiguous() or logits.dtype not in (torch.bfloat16, torch.float32):
             raise ValueError("raw logprob logits require contiguous BF16 or FP32 storage")
         if not 1 <= width <= completion.token_capacity:
             raise ValueError("raw logprob width exceeds completion token capacity")
-        tiles = triton.cdiv(vocab, _VOCAB_TILE)
+        tiles = triton.cdiv(valid_vocab, _VOCAB_TILE)
         merge_block = min(triton.next_power_of_2(tiles * _TILE_CANDIDATES), _MERGE_BLOCK)
         self.logits = logits
+        self.valid_vocabulary = valid_vocab
         self.row_inputs = (slots, epochs, live)
         self.layout = {
             "stats": ((batch, width, tiles, 2), torch.float32),
@@ -171,10 +175,10 @@ class PreparedLogprobs:
         for name, (shape, dtype) in self.layout.items():
             setattr(self, name, torch.empty(shape, dtype=dtype, device=logits.device))
         common = (logits, completion.records, frame, completion.requested, slots, epochs, live)
-        dimensions = (vocab, width, tiles, completion.records.shape[1], completion.records.shape[2])
+        dimensions = (vocab, valid_vocab, width, tiles, completion.records.shape[1], completion.records.shape[2])
         self._preparation = (
             (_statistics, (*common, self.stats, *dimensions, _VOCAB_TILE), (batch, width, tiles), _REDUCTION_WARPS),
-            (_normalization, (*common[1:], self.stats, self.lse, *dimensions[1:],
+            (_normalization, (*common[1:], self.stats, self.lse, *dimensions[2:],
                 triton.next_power_of_2(tiles)), (batch, width, 1), _REDUCTION_WARPS),
             (_candidates, (*common, self.lse, self.keys, *dimensions, _VOCAB_TILE,
                 _TILE_CANDIDATES), (batch, width, tiles), _REDUCTION_WARPS),

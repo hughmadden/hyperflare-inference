@@ -961,3 +961,104 @@ fn string_format_supports_positional_keyword_escapes_and_provenance() {
         1
     );
 }
+
+#[test]
+fn map_filter_and_sequence_count_index_methods() {
+    let ctx = json!({
+        "items": [
+            {"id": "c1", "nested": {"k": "v1"}},
+            {},
+            {"id": null, "nested": {"k": "v2"}},
+            {"id": 0},
+            {"id": false}
+        ],
+        "nums": [10, 20, 10, 30, 20],
+        "words": ["Alpha", "BETA", "gAmMa"],
+        "text": "αβγαβ",
+        "pairs": [["a", "b"], ["c", "d"]]
+    });
+
+    // map(attribute=..., default=...) replaces only Undefined, preserving None/0/false.
+    let compiled = CompiledTemplate::compile(
+        "{{ items | map(attribute='id', default='DEF') | list | tojson }}",
+    )
+    .unwrap();
+    assert_eq!(
+        compiled.render(ctx.as_object().unwrap(), &[]).unwrap().text,
+        r#"["c1", "DEF", null, 0, false]"#
+    );
+
+    // Dotted attribute path & integer attribute index.
+    let dotted = CompiledTemplate::compile(
+        "{{ items | map(attribute='nested.k', default='-') | list | tojson }}|{{ pairs | map(attribute=1) | list | tojson }}",
+    )
+    .unwrap();
+    assert_eq!(
+        dotted.render(ctx.as_object().unwrap(), &[]).unwrap().text,
+        r#"["v1", "-", "v2", "-", "-"]|["b", "d"]"#
+    );
+
+    // Filter-name forwarding in map().
+    let filtered = CompiledTemplate::compile(
+        "{{ words | map('lower') | list | tojson }}|{{ ['a', 'b'] | map('replace', 'a', 'z') | list | tojson }}",
+    )
+    .unwrap();
+    assert_eq!(
+        filtered.render(ctx.as_object().unwrap(), &[]).unwrap().text,
+        r#"["alpha", "beta", "gamma"]|["z", "b"]"#
+    );
+
+    // list.count, list.index with optional start/stop and negative bounds.
+    let seq = CompiledTemplate::compile(
+        "{{ nums.count(10) }},{{ nums.count(99) }},{{ nums.index(20) }},{{ nums.index(20, 2) }},{{ nums.index(10, -4, -1) }}",
+    )
+    .unwrap();
+    assert_eq!(
+        seq.render(ctx.as_object().unwrap(), &[]).unwrap().text,
+        "2,0,1,4,2"
+    );
+
+    // str.count and str.index on multi-byte Unicode strings (char indices, not bytes).
+    let str_ops = CompiledTemplate::compile(
+        "{{ text.count('αβ') }},{{ text.count('αβ', 1) }},{{ text.count('') }},{{ text.index('γ') }},{{ text.index('α', 1) }}",
+    )
+    .unwrap();
+    assert_eq!(
+        str_ops.render(ctx.as_object().unwrap(), &[]).unwrap().text,
+        "2,1,6,2,3"
+    );
+
+    // Provenance: map(attribute=...) preserves request ordinary ranges while keeping template default non-ordinary.
+    let prov = CompiledTemplate::compile(
+        "{%- for x in items | map(attribute='id', default='<ctrl>') | list -%}[{{ x }}]{%- endfor -%}",
+    )
+    .unwrap();
+    let rendered = prov.render(ctx.as_object().unwrap(), &[]).unwrap();
+    assert_eq!(rendered.text, "[c1][<ctrl>][None][0][False]");
+    let c1_start = rendered.text.find("c1").unwrap();
+    assert!(crate::frontend::within_ordinary(&rendered.ordinary, c1_start, c1_start + 2));
+    let ctrl_start = rendered.text.find("<ctrl>").unwrap();
+    assert!(!crate::frontend::overlaps_ordinary(
+        &rendered.ordinary,
+        ctrl_start,
+        ctrl_start + "<ctrl>".len()
+    ));
+
+    // Error cases fail cleanly without panicking.
+    for bad in [
+        "{{ items | map }}",
+        "{{ items | map('lower', attribute='id') }}",
+        "{{ items | map(attribute='id', unknown=1) }}",
+        "{{ items | map(attribute='') }}",
+        "{{ nums.count() }}",
+        "{{ nums.index(999) }}",
+        "{{ nums.index(10, 3) }}",
+        "{{ text.index('missing') }}",
+    ] {
+        let compiled = CompiledTemplate::compile(bad).unwrap();
+        assert!(
+            compiled.render(ctx.as_object().unwrap(), &[]).is_err(),
+            "{bad}"
+        );
+    }
+}

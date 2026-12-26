@@ -1309,10 +1309,21 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
         }
     }
     let observation = ObservationOptions::parse(body.as_object().unwrap())?;
-    if protocol != Protocol::Chat && (observation.token_ids || observation.timestamps) {
-        return Err(unsupported(
-            "token observation extensions require /v1/chat/completions",
-        ));
+    let completions_observation_allowed = matches!(
+        &request.input,
+        Input::Raw(prompts) if prompts.len() == 1
+    ) && choices == 1;
+    if (observation.token_ids || observation.timestamps)
+        && protocol != Protocol::Chat
+        && !(protocol == Protocol::Completions && completions_observation_allowed)
+    {
+        return Err(if protocol == Protocol::Completions {
+            unsupported(
+                "token observation extensions on /v1/completions require a single prompt and n=1",
+            )
+        } else {
+            unsupported("token observation extensions require /v1/chat/completions")
+        });
     }
     let model = body
         .get("model")
@@ -2115,6 +2126,72 @@ mod native_prompt_tests {
         let error = crate::server::request::prepare_inference(
             &frontend, None, &compiler, &config, &chat.request, 0, false).err().unwrap();
         assert!(error.to_string().contains("output limit must be between 1"), "{error}");
+    }
+
+    #[test]
+    fn completions_token_observations_require_a_single_prompt_and_choice() {
+        for body in [
+            json!({"prompt":[7,42],"max_tokens":4,"return_token_ids":true}),
+            json!({"prompt":[7,42],"max_tokens":4,"return_token_ids":true,"stream":true}),
+            json!({"prompt":[7,42],"max_tokens":4,"return_token_ids":true,"return_token_timestamps":true}),
+            json!({"prompt":"hello","max_tokens":4,"return_token_ids":true}),
+        ] {
+            let decoded = decode(Protocol::Completions, body, false).unwrap();
+            assert!(decoded.observation.token_ids);
+        }
+        assert!(
+            decode(
+                Protocol::Completions,
+                json!({"prompt":[7,42],"max_tokens":4,"return_token_ids":true,
+                    "return_token_timestamps":true}),
+                false,
+            )
+            .unwrap()
+            .observation
+            .timestamps
+        );
+        for (body, expected) in [
+            (
+                json!({"prompt":[[7],[42]],"max_tokens":4,"return_token_ids":true}),
+                "token observation",
+            ),
+            (
+                json!({"prompt":["a","b"],"max_tokens":4,"return_token_ids":true}),
+                "token observation",
+            ),
+            (
+                json!({"prompt":[7,42],"max_tokens":4,"n":2,"return_token_ids":true}),
+                "token observation",
+            ),
+            (
+                json!({"prompt":[7,42],"max_tokens":4,"return_token_timestamps":true}),
+                "return_token_timestamps",
+            ),
+        ] {
+            let error = decode(Protocol::Completions, body, false).err().unwrap();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        for (protocol, body) in [
+            (
+                Protocol::Messages,
+                json!({"messages":[{"role":"user","content":"hi"}],"max_tokens":4,
+                    "return_token_ids":true}),
+            ),
+            (
+                Protocol::Responses,
+                json!({"input":"hi","max_output_tokens":4,"return_token_ids":true}),
+            ),
+        ] {
+            assert!(decode(protocol, body, false).is_err());
+        }
+        assert!(
+            decode(
+                Protocol::Completions,
+                json!({"prompt":[7,42],"max_tokens":4,"n":2}),
+                false,
+            )
+            .is_ok()
+        );
     }
 
     #[test]

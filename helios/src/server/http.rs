@@ -726,7 +726,8 @@ pub(super) async fn start_generation(
     let submitted = if prompts.is_empty() {
         Ok(vec![])
     } else {
-        let observation = (continuous_usage || (observation.token_ids && protocol == Protocol::Chat))
+        let observation = (continuous_usage
+            || (observation.token_ids && matches!(protocol, Protocol::Chat | Protocol::Completions)))
             .then_some(observation.timestamps);
         model.generate_for_output(prompts, observation)
     };
@@ -914,7 +915,20 @@ pub(super) async fn start_generation(
                     {
                         yield Delivery::Cached(cached);
                     }
-                    for frame in frames {
+                    for mut frame in frames {
+                        if protocol == Protocol::Completions
+                            && !frame.done
+                            && frame.data["choices"][0]["finish_reason"].is_string()
+                        {
+                            if let Some(ids) = &prompt_ids {
+                                frame.data["prompt_token_ids"] = json!(ids);
+                                frame.data["choices"][0]["token_ids"] = json!(&raw_tokens[i]);
+                            }
+                            if observation.timestamps {
+                                frame.data["choices"][0]["token_timestamps_ns"] =
+                                    json!(&timestamps[i]);
+                            }
+                        }
                         yield Delivery::Frame(frame)
                     }
                 }
@@ -1052,7 +1066,7 @@ pub(super) async fn start_generation(
                                 reused_prompt_tokens,
                                 stop_sequence,
                             )?;
-                            if protocol == Protocol::Chat
+                            if matches!(protocol, Protocol::Chat | Protocol::Completions)
                                 && final_frames.iter().any(|frame| frame.done)
                             {
                                 let cached = encoder.cached_tokens();
@@ -1060,6 +1074,17 @@ pub(super) async fn start_generation(
                                     if !frame.done
                                         && frame.data["choices"][0]["finish_reason"].is_string()
                                     {
+                                        if protocol == Protocol::Completions {
+                                            if let Some(ids) = &prompt_ids {
+                                                frame.data["prompt_token_ids"] = json!(ids);
+                                                frame.data["choices"][0]["token_ids"] =
+                                                    json!(&raw_tokens[index]);
+                                            }
+                                            if observation.timestamps {
+                                                frame.data["choices"][0]["token_timestamps_ns"] =
+                                                    json!(&timestamps[index]);
+                                            }
+                                        }
                                         observation.finish(
                                             &mut frame.data,
                                             &encoder.usage_value(),
@@ -1130,7 +1155,7 @@ pub(super) async fn start_generation(
             }
         }
         let mut response = encoder.complete_response();
-        if protocol == Protocol::Chat {
+        if matches!(protocol, Protocol::Chat | Protocol::Completions) {
             if let Some(ids) = prompt_ids {
                 response["prompt_token_ids"] = json!(ids);
                 for (i, tokens) in raw_tokens.into_iter().enumerate() {

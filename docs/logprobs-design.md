@@ -9,9 +9,10 @@ scheduling or cache policy. Wire formats are defined in
 
 ## Numerical meaning
 
-For every returned token `t`, logprobs report `logits[t] - logsumexp(logits)`
-accumulated in FP32 over the full vocabulary received by the sampler before any
-sampling transform (penalties, grammar, temperature, top-k, top-p, min-p).
+For every returned token `t`, logprobs report `logits[t] - logsumexp(logits[:valid_vocabulary])`
+accumulated in FP32 over the full valid model vocabulary (`[0, valid_vocabulary)`, excluding
+trailing padded `lm_head` rows when `valid_vocabulary < vocabulary`) received by the sampler
+before any sampling transform (penalties, grammar, temperature, top-k, top-p, min-p).
 Speculative positions always use raw target logits (including correction
 tokens, width-one rounds, and packed speculative rounds); draft probabilities
 never enter reporting, and forced tokens (such as `thinking_token_budget`
